@@ -7615,11 +7615,10 @@ async def test_physical_contact_expires_while_waiting_in_speaker_queue(
 
 
 def test_camera_observer_passes_original_receipt_into_speech_scheduler():
-    src = (
-        Path(__file__).resolve().parents[1]
-        / "laptop/src/desk_robot/pet.py"
-    ).read_text()
-    assert "camera_derived=True,\n                                received_at=received," in src
+    root = Path(__file__).resolve().parents[1] / "laptop/src/desk_robot"
+    src = (root / "pet.py").read_text()
+    cam_src = (root / "pet_camera.py").read_text()
+    assert "camera_derived=True,\n                            received_at=received," in cam_src
     assert "offered_at = received_at if received_at is not None else now" in src
     assert "PetController._observation_age_s(offered_at, offered_continuous_at)" in src
     assert "age_s > self.max_observation_age" in src
@@ -8741,8 +8740,10 @@ async def test_model_face_send_rechecks_original_observation_at_handoff(
 
     wait_for = asyncio.wait_for
 
+    from desk_robot.pet_camera import MODEL_FACE_REQUEST_TIMEOUT_S
+
     async def handoff(awaitable, timeout):
-        if timeout == pet_module._MODEL_FACE_REQUEST_TIMEOUT_S:
+        if timeout == MODEL_FACE_REQUEST_TIMEOUT_S:
             # Use the actual wait_for child scheduling; wake before it runs.
             asyncio.get_running_loop().call_soon(resume)
         return await wait_for(awaitable, timeout)

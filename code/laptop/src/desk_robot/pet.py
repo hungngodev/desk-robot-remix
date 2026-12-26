@@ -38,7 +38,6 @@ from typing import (
     Mapping,
     Protocol,
     Sequence,
-    TypeAlias,
     TypedDict,
     TypeVar,
 )
@@ -62,7 +61,7 @@ from .brain_context import (
 from .config import Settings, quiet_hours_active
 from .conversation import Conversation
 from .dock_evidence import DockContactInhibit
-from .expression_policy import model_mood_event, reserve_face_cue
+from .expression_policy import model_mood_event
 from .habituation import HabituationWindow
 from .handling import HandlingGate
 from .initiative_policy import (
@@ -79,10 +78,9 @@ from .initiative_policy import (
     receipt_veto,
     visual_episode_identity,
 )
-from .memory import CameraProvenance, MemoryStore, MemoryWriteSealed
+from .memory import MemoryStore, MemoryWriteSealed
 from .memory_worker import MemoryWriteBackpressure
 from .motion_authority import HostStopState
-from .observation_policy import camera_receipt_is_current, prepare_camera_receipt
 from .operations import OperationError
 from .operations import bounded_head_reply as _bounded_head_reply
 from .personality_policy import (
@@ -121,6 +119,34 @@ from .pet_body import (
 )
 from .pet_body import (
     verified_side_threshold as _body_verified_side_threshold,
+)
+from .pet_camera import (
+    CameraMultimodalAdapter as _CameraMultimodalAdapter,
+)
+from .pet_camera import (
+    cue_decided_face as _camera_cue_decided_face,
+)
+from .pet_camera import (
+    cue_person_face as _camera_cue_person_face,
+)
+from .pet_camera import (
+    observe_camera_loop as _camera_observe_loop,
+)
+from .pet_memory import (
+    ObservationReceipt,
+    PeerShareReceipt,
+)
+from .pet_memory import (
+    PeerBatchResult as PeerBatchResult,
+)
+from .pet_memory import (
+    persist_observation_eyewitness as _memory_persist_eyewitness,
+)
+from .pet_memory import (
+    share_with_peer as _memory_share_with_peer,
+)
+from .pet_memory import (
+    store_observation as _memory_store_observation,
 )
 from .pet_proactive import (
     ACTIVITY_RECONSIDERATION_KIND as _ACTIVITY_RECONSIDERATION_KIND,
@@ -182,7 +208,7 @@ from .sleep_clock import (
     validate_elapsed_with_sleep,
 )
 from .transport import Head, HeadError
-from .vision import OllamaScene, SceneChange, VisualChangeGate
+from .vision import SceneChange, VisualChangeGate
 from .vision_admission import VisionCallAdmission
 
 _FLEET_COOLDOWN_WRITE_LOCK = Lock()
@@ -199,13 +225,6 @@ _CAMERA_STOPWORDS = frozenset({
     "now", "just", "again", "vanished", "disappeared", "removed", "gone", "missing",
     "no", "longer", "there", "it", "here", "back",
 })
-# Cosmetic OLED delivery and retry budgets are distinct from speech cooldowns.
-_PERSON_FACE_CUE_COOLDOWN_S = 10.0
-_PERSON_FACE_ATTEMPT_INTERVAL_S = 2.0
-_PERSON_FACE_REQUEST_TIMEOUT_S = 1.0
-_MODEL_FACE_CUE_COOLDOWN_S = 4.0
-_MODEL_FACE_ATTEMPT_INTERVAL_S = 1.0
-_MODEL_FACE_REQUEST_TIMEOUT_S = 0.7
 
 
 class SceneComparator(Protocol):
@@ -246,7 +265,6 @@ _PROACTIVE_BACKCHANNEL_ONLY = frozenset({
     "yeah", "yes", "yep", "uh", "huh", "uh-huh", "mm", "mhm",
     "mm-hm", "mm-hmm", "okay", "ok", "right", "sure",
 })
-PeerBatchResult: TypeAlias = bool | BaseException
 _T = TypeVar("_T")
 
 
@@ -312,18 +330,6 @@ class PetStatus(TypedDict):
     source_capture_timestamp_verified: Literal[False]
     physical_audio_interruption_verified: Literal[False]
     host_stop_state: HostStopState | None
-
-
-class PeerShareReceipt(TypedDict):
-    """Text-only secondhand memory relay, never new physical evidence."""
-
-    from_robot: str
-    to_robot: str
-    source_robot: str
-    event_id: str
-    stored: bool
-    witnessed: Literal[False]
-    text_only: Literal[True]
 
 
 @dataclass
@@ -1863,475 +1869,45 @@ class PetController:
         camera_received_wall_at: float | None = None,
         camera_received_continuous_at: float | None = None,
     ) -> str | None:
-        """Same text/event ID, different eyewitness provenance per local DB.
-
-        Use the existing MemoryStore and its provenance validation. Never send
-        JPEG/PCM to another head and never claim a peer saw this firsthand.
-        Operator must explicitly enable text sharing in local settings.
-        Return the ID only for a newly admitted observation; a replay or
-        invalidated source must not trigger a new proactive action.
-        """
-        current_visual_epoch, camera_receipt_current, camera_permitted = (
-            self._observation_guards(
-                robot_id, camera_derived, camera_generation, camera_consent_generation,
-                preemption_epoch, camera_received_at,
-                camera_received_continuous_at=camera_received_continuous_at,
-            )
-        )
-        if not current_visual_epoch() or not camera_permitted():
-            return None
-        receipt = self._prepare_observation_receipt(
-            robot_id, camera_derived, camera_received_at, camera_source_identity,
+        return await _memory_store_observation(
+            self,
+            robot_id,
+            change,
+            camera_derived=camera_derived,
+            camera_generation=camera_generation,
+            camera_consent_generation=camera_consent_generation,
+            preemption_epoch=preemption_epoch,
+            camera_received_at=camera_received_at,
+            camera_source_identity=camera_source_identity,
             camera_received_wall_at=camera_received_wall_at,
             camera_received_continuous_at=camera_received_continuous_at,
+            now_monotonic=lambda: time.monotonic(),
+            now_wall=lambda: time.time(),
+            continuous_now=lambda: continuous_monotonic(),
         )
-        if receipt is None:
-            return None
-        # The operator can edit a committed sighting before the writer resumes.
-        # Keep the ID reserved until this writer exits, even after invalidation.
-        event_id = receipt[0]
-        writes = self.states[robot_id].camera_writes if camera_derived else None
-        if writes is not None:
-            if event_id in writes:
-                return None
-            writes[event_id] = True
-        try:
-            if not await self._persist_observation_eyewitness(
-                robot_id, change, receipt, current_visual_epoch,
-                camera_receipt_current, camera_permitted,
-            ):
-                return None
-            if (self.settings.fleet_text_sharing_enabled
-                    and self.settings.fleet_text_auto_fanout_enabled
-                    and current_visual_epoch() and camera_permitted()):
-                if writes is not None and not writes[event_id]:
-                    return None
-                if not await self._fanout_observation(
-                    robot_id, change, receipt, current_visual_epoch,
-                    camera_receipt_current, camera_permitted,
-                ):
-                    return None
-            return event_id if writes is None or writes[event_id] else None
-        finally:
-            if writes is not None:
-                del writes[event_id]
-
-    def _observation_guards(
-        self, robot_id: str, camera_derived: bool, camera_generation: int | None,
-        camera_consent_generation: int | None, preemption_epoch: int | None,
-        camera_received_at: float | None,
-        *,
-        camera_received_continuous_at: float | None = None,
-    ) -> tuple[Callable[[], bool], Callable[[], bool], Callable[[], bool]]:
-        admitted_camera_grant = (
-            self.settings.camera_consent_generation
-            if camera_consent_generation is None else camera_consent_generation
-        )
-
-        def current_visual_epoch() -> bool:
-            # SQLite work runs in a native thread and can outlive the awaiter.
-            # Capture both the camera reconnect identity and the direct-look
-            # priority epoch, so an obsolete worker retracts its own insert.
-            return (
-                not camera_derived
-                or ((preemption_epoch is None
-                     or self._vision_preemption_epoch == preemption_epoch)
-                    and self._camera_generation_current(robot_id, camera_generation)
-                    and (self.settings.mode != "hardware"
-                         or (self.settings.voice_vision_tools_enabled
-                             and self.settings.camera_consent_generation
-                             == admitted_camera_grant)))
-            )
-
-        def camera_receipt_current() -> bool:
-            return camera_received_at is None or camera_receipt_is_current(
-                received_at=camera_received_at,
-                now=time.monotonic(),
-                max_age=self.max_observation_age,
-                received_continuous_at=camera_received_continuous_at,
-                now_continuous=continuous_monotonic(),
-            )
-
-        def camera_permitted() -> bool:
-            return (not camera_derived or self.settings.mode != "hardware"
-                    or self.settings.voice_vision_tools_enabled)
-
-        return current_visual_epoch, camera_receipt_current, camera_permitted
-
-    def _prepare_observation_receipt(
-        self, robot_id: str, camera_derived: bool, camera_received_at: float | None,
-        camera_source_identity: tuple[int, int, int] | None,
-        *,
-        camera_received_wall_at: float | None = None,
-        camera_received_continuous_at: float | None = None,
-    ) -> tuple[str, float, CameraProvenance | None] | None:
-        # Camera evidence retains the original authenticated Mac receive
-        # chronology, not the later, variably delayed semantic completion.
-        # Device capture-completion ticks cannot be converted to Mac time
-        # without a calibrated clock offset, so preserve them as identity.
-        event_id, observed_at = uuid.uuid4().hex, time.time()
-        interpreted_at = observed_at
-        camera_provenance = None
-        if camera_received_at is not None or camera_source_identity is not None:
-            if not camera_derived or camera_received_at is None:
-                raise ValueError("Camera receipt provenance requires a camera observation")
-            receipt = prepare_camera_receipt(
-                robot_id=robot_id, event_id=event_id, wall_now=observed_at,
-                monotonic_now=time.monotonic(), received_at=camera_received_at,
-                max_age=self.max_observation_age, source_identity=camera_source_identity,
-                receipt_wall_at=camera_received_wall_at,
-                received_continuous_at=camera_received_continuous_at,
-                now_continuous=continuous_monotonic(),
-            )
-            if receipt is None:
-                return None
-            event_id, observed_at = receipt
-            camera_provenance = CameraProvenance(
-                received_at=observed_at, interpreted_at=interpreted_at,
-                source_identity=camera_source_identity,
-            )
-        return event_id, observed_at, camera_provenance
 
     async def _persist_observation_eyewitness(
         self, robot_id: str, change: SceneChange,
-        receipt: tuple[str, float, CameraProvenance | None],
+        receipt: ObservationReceipt,
         current_visual_epoch: Callable[[], bool],
         camera_receipt_current: Callable[[], bool],
         camera_permitted: Callable[[], bool],
     ) -> bool:
-        event_id, observed_at, camera_provenance = receipt
-
-        def persist_eyewitness() -> bool:
-            # Cancelling an await never cancels the SQLite worker. Retraction
-            # must be owned by that worker if visual consent was withdrawn.
-            if not current_visual_epoch() or not camera_receipt_current():
-                return False
-            inserted = self.memory.remember(
-                robot_id, event_id, change.description,
-                kind=change.kind, source_robot=robot_id, witnessed=True,
-                observed_at=observed_at, confidence=change.confidence,
-                camera_provenance=camera_provenance,
-            )
-            if (inserted and (not current_visual_epoch()
-                    or not camera_receipt_current()
-                    or not camera_permitted())):
-                self.memory.forget_episode(robot_id, event_id)
-                return False
-            return inserted
-
-        inserted = await asyncio.to_thread(persist_eyewitness)
-        if not inserted:
-            # A late revoked observation or duplicate cannot be shared just
-            # because camera consent changed back before this await resumed.
-            return False
-        if (not current_visual_epoch()
-                or not camera_permitted()):
-            if inserted:
-                # Permission can change while a SQLite write is in flight.
-                # Retract only this new visual guess, not a physical sensor
-                # or previously consented firsthand memory.
-                await asyncio.to_thread(
-                    self.memory.forget_episode, robot_id, event_id,
-                )
-            return False
-        self._record_stored_change_event_id(robot_id, change, event_id)
-        return True
-
-    def _record_stored_change_event_id(
-        self, robot_id: str, change: SceneChange, event_id: str,
-    ) -> None:
-        if change.kind in SOUND_EVENT_KINDS:
-            return
-        ids = getattr(self, "_stored_change_event_ids", None)
-        if not isinstance(ids, OrderedDict):
-            return
-        key = (robot_id, id(change))
-        ids[key] = event_id
-        ids.move_to_end(key)
-        while len(ids) > 64:
-            ids.popitem(last=False)
-
-    async def _fanout_observation(
-        self, robot_id: str, change: SceneChange,
-        receipt: tuple[str, float, CameraProvenance | None],
-        current_visual_epoch: Callable[[], bool],
-        camera_receipt_current: Callable[[], bool],
-        camera_permitted: Callable[[], bool],
-    ) -> bool:
-        event_id, _, _ = receipt
-        # Per-robot SQLite databases are independent. A failed or busy
-        # peer must not erase the eyewitness fact or suppress its reply.
-        sharing_grant = self.settings.fleet_sharing_consent_generation
-        fanout_grant = self.settings.fleet_auto_fanout_consent_generation
-        destinations = [r.id for r in self.settings.robots if r.id != robot_id]
-        relay_tokens = {peer_id: uuid.uuid4().hex for peer_id in destinations}
-        # Captured after the newly inserted eyewitness record is durable.
-        # Operator PATCH/DELETE advances this generation, including a
-        # correction away from and back to the same description.
-        source_revision = await asyncio.to_thread(
-            self.memory.witnessed_episode_revision, robot_id, event_id,
+        return await _memory_persist_eyewitness(
+            self,
+            robot_id,
+            change,
+            receipt,
+            current_visual_epoch,
+            camera_receipt_current,
+            camera_permitted,
+            stored_change_event_ids=getattr(self, "_stored_change_event_ids", None),
         )
-        if source_revision is None or source_revision[0] != change.description:
-            return False
-
-        source_current, permitted = self._observation_fanout_guards(
-            robot_id, event_id, source_revision, sharing_grant, fanout_grant,
-            current_visual_epoch, camera_receipt_current, camera_permitted,
-        )
-        def persist_peer_batch() -> list[PeerBatchResult]:
-            return self._persist_observation_peer_batch(
-                robot_id, change, receipt, destinations, relay_tokens,
-                source_current, permitted,
-            )
-
-        results = await asyncio.to_thread(persist_peer_batch)
-        return await self._reconcile_observation_peer_batch(
-            robot_id, event_id, destinations, relay_tokens, results,
-            source_current, permitted, current_visual_epoch,
-        )
-
-    def _observation_fanout_guards(
-        self, robot_id: str, event_id: str, source_revision: tuple[str, int],
-        sharing_grant: int, fanout_grant: int,
-        current_visual_epoch: Callable[[], bool],
-        camera_receipt_current: Callable[[], bool],
-        camera_permitted: Callable[[], bool],
-    ) -> tuple[Callable[[], bool], Callable[[], bool]]:
-        def source_current() -> bool:
-            # Invoke only inside a SQLite worker, NEVER the Mac event loop.
-            # The source can be removed or edited without a fleet consent
-            # change. Fail closed on busy/unavailable local SQLite.
-            try:
-                return (
-                    self.memory.witnessed_episode_revision(robot_id, event_id)
-                    == source_revision
-                )
-            except (sqlite3.Error, OSError):
-                return False
-
-        def permitted() -> bool:
-            if not (
-                self.settings.fleet_text_sharing_enabled
-                and self.settings.fleet_sharing_consent_generation
-                == sharing_grant
-                and self.settings.fleet_text_auto_fanout_enabled
-                and self.settings.fleet_auto_fanout_consent_generation
-                == fanout_grant
-                and current_visual_epoch()
-            ):
-                return False
-            try:
-                current = camera_receipt_current()
-            except OSError:
-                # Let the worker retract its own pending copies on clock failure.
-                return False
-            return current and camera_permitted()
-
-        return source_current, permitted
-
-    def _persist_observation_peer_batch(
-        self, robot_id: str, change: SceneChange,
-        receipt: tuple[str, float, CameraProvenance | None],
-        destinations: list[str], relay_tokens: dict[str, str],
-        source_current: Callable[[], bool], permitted: Callable[[], bool],
-    ) -> list[PeerBatchResult]:
-        event_id, observed_at, camera_provenance = receipt
-        # One off-loop worker owns ALL newly inserted copies. If a
-        # peer stalls and the coroutine is cancelled on opt out, a
-        # completed sibling cannot escape the old gather cleanup.
-        results, new_copies = [], []
-        for peer_id in destinations:
-            if not permitted() or not source_current():
-                break
-            try:
-                inserted = self.memory.remember(
-                    peer_id, event_id, change.description,
-                    kind=change.kind, source_robot=robot_id,
-                    witnessed=False, observed_at=observed_at,
-                    confidence=change.confidence,
-                    camera_provenance=camera_provenance,
-                    relay_token=relay_tokens[peer_id],
-                )
-                results.append(inserted)
-                if inserted:
-                    new_copies.append(peer_id)
-            except Exception as exc:
-                # One failed peer must not erase the eyewitness event
-                # or suppress independent peers.
-                results.append(exc)
-        if not permitted() or not source_current():
-            for peer_id in new_copies:
-                # Only copies from THIS request, not older duplicates.
-                self.memory.retract_peer_copy(
-                    peer_id, event_id, relay_tokens[peer_id],
-                )
-            results = [
-                item if isinstance(item, BaseException) else False
-                for item in results
-            ]
-        return results + [False] * (len(destinations) - len(results))
-
-    async def _reconcile_observation_peer_batch(
-        self, robot_id: str, event_id: str, destinations: list[str],
-        relay_tokens: dict[str, str], results: Sequence[PeerBatchResult],
-        source_current: Callable[[], bool], permitted: Callable[[], bool],
-        current_visual_epoch: Callable[[], bool],
-    ) -> bool:
-        # Reading the source here is offloaded too: the SQLite database
-        # can stall even after the peer worker has completed its check.
-        source_still_current = await asyncio.to_thread(source_current)
-        for peer_id, result in zip(destinations, results, strict=True):
-            if isinstance(result, BaseException):
-                self.states[robot_id].last_error = (
-                    f"Peer memory {peer_id}: {type(result).__name__}: {str(result)[:80]}"
-                )
-            elif result is True and (not permitted() or not source_still_current):
-                # A newly inserted peer copy may finish after the
-                # operator revokes sharing while SQLite is running.
-                # The original eyewitness record remains untouched;
-                # never erase an older idempotent peer memory.
-                await asyncio.to_thread(
-                    self.memory.retract_peer_copy, peer_id, event_id,
-                    relay_tokens[peer_id],
-                )
-        # A reconnect during the peer copy loop invalidates the source
-        # eyewitness as well as every newly inserted secondhand copy.
-        if not current_visual_epoch():
-            await asyncio.to_thread(
-                self.memory.forget_episode, robot_id, event_id
-            )
-            return False
-        return True
 
     async def share_with_peer(
         self, from_robot: str, to_robot: str, event_id: str
     ) -> PeerShareReceipt:
-        """Copy one eyewitness event to a peer pet's local memory as secondhand context.
-
-        A stored eyewitness event is copied to another robot's private SQLite
-        store as secondhand context. Never copy an image, synthesize an
-        observation, reclassify a relay as eyewitness evidence, or grant motion.
-        The automatic fanout, when enabled, already uses the same event ID so
-        a manual copy of that event is an idempotent no-op.
-        """
-        self.settings.robot(from_robot)
-        self.settings.robot(to_robot)
-        if not self.settings.fleet_text_sharing_enabled:
-            raise ValueError("Enable explicit local fleet text sharing first")
-        # A revoke/regrant is a new consent epoch, even when sharing is ON.
-        sharing_generation = self.settings.fleet_sharing_consent_generation
-        def sharing_grant_active() -> bool:
-            return (self.settings.fleet_text_sharing_enabled
-                    and self.settings.fleet_sharing_consent_generation
-                    == sharing_generation)
-
-        if from_robot == to_robot:
-            raise ValueError("Source and receiving robot must be different")
-        if not isinstance(event_id, str) or not 1 <= len(event_id) <= 96:
-            raise ValueError("Invalid memory event ID")
-
-        # Operator-selected sharing addresses an exact retained event, not
-        # just the last 50 of the pet's 250 locally stored episodes.
-        source = await asyncio.to_thread(
-            self.memory.get_episode, from_robot, event_id,
-        )
-        if source is None:
-            raise ValueError("Unknown or expired source event")
-        # Refuse secondhand relay so peer stores never misrepresent provenance.
-        if not source.witnessed or source.source_robot != from_robot:
-            raise ValueError("Only the original eyewitness may share this event")
-        if not sharing_grant_active():
-            raise ValueError("Fleet sharing consent revoked before peer write")
-        relay_token = uuid.uuid4().hex
-        def persist_shared_copy() -> bool:
-            if not sharing_grant_active():
-                return False
-            # An operator may delete or correct the original while the first
-            # thread is retrieving it. A stale pre-deletion eyewitness must
-            # not be propagated as a newly accepted private peer episode.
-            if self.memory.get_episode(from_robot, event_id) != source:
-                raise ValueError("Original eyewitness memory changed or expired")
-            original_camera = self.memory.get_camera_provenance(
-                from_robot, event_id,
-            )
-            stored = self.memory.remember(
-                to_robot, source.event_id, source.summary,
-                kind=source.kind, source_robot=source.source_robot,
-                witnessed=False, observed_at=source.observed_at,
-                confidence=source.confidence,
-                camera_provenance=original_camera,
-                relay_token=relay_token,
-            )
-            if not stored:
-                # A duplicate is idempotent only if the receiver already has
-                # THIS exact secondhand episode. It might instead hold its own
-                # eyewitness ID, a different story, or a deletion tombstone.
-                prior = self.memory.get_episode(to_robot, source.event_id)
-                if prior is None:
-                    raise ValueError(
-                        "Receiving pet deleted or blocked this shared event"
-                    )
-                if not (
-                    prior.source_robot == source.source_robot
-                    and prior.witnessed is False
-                    and prior.kind == source.kind
-                    and prior.summary == source.summary
-                    and prior.observed_at == source.observed_at
-                    and prior.confidence == source.confidence
-                    and self.memory.get_camera_provenance(
-                        to_robot, source.event_id,
-                    ) == original_camera
-                ):
-                    raise ValueError(
-                        "Receiving pet has a conflicting memory event ID"
-                    )
-            if stored and (
-                not sharing_grant_active()
-                or self.memory.get_episode(from_robot, event_id) != source
-            ):
-                # The worker survives cancellation of an operator HTTP
-                # request. Retract only THIS newly inserted secondhand copy.
-                self.memory.retract_peer_copy(
-                    to_robot, source.event_id, relay_token,
-                )
-                if not sharing_grant_active():
-                    return False
-                raise ValueError("Original eyewitness memory changed or expired")
-            return stored
-
-        stored = await asyncio.to_thread(persist_shared_copy)
-        if not sharing_grant_active():
-            if stored:
-                # A repeated share of a preexisting event must not erase
-                # older consent.
-                await asyncio.to_thread(
-                    self.memory.retract_peer_copy, to_robot, source.event_id,
-                    relay_token,
-                )
-            raise ValueError("Fleet sharing consent revoked during peer write")
-        # The caller may have been suspended while the source was deleted.
-        # Do not return a new share success without one final current read.
-        current_source = await asyncio.to_thread(
-            self.memory.get_episode, from_robot, event_id,
-        )
-        if current_source != source or not sharing_grant_active():
-            if stored:
-                await asyncio.to_thread(
-                    self.memory.retract_peer_copy, to_robot, source.event_id,
-                    relay_token,
-                )
-            if not sharing_grant_active():
-                raise ValueError("Fleet sharing consent revoked during peer write")
-            raise ValueError("Original eyewitness memory changed or expired")
-        return {
-            "from_robot": from_robot,
-            "to_robot": to_robot,
-            "source_robot": source.source_robot,
-            "event_id": source.event_id,
-            "stored": stored,
-            "witnessed": False,
-            "text_only": True,
-        }
+        return await _memory_share_with_peer(self, from_robot, to_robot, event_id)
 
     def discard_camera_episode(self, robot_id: str, event_id: str) -> None:
         """Retire only the affected pet's offer after an operator edit or deletion."""
@@ -3044,440 +2620,49 @@ class PetController:
             state.last_hub_generation = hub_generation
         return hub_generation
 
+    def _camera_multimodal_adapter(self) -> _CameraMultimodalAdapter | None:
+        mm = self.multimodal
+        if mm is None:
+            return None
+        owns = getattr(mm, "stream_owns_camera", None)
+        wake = getattr(mm, "wait_for_proactive_frame", None)
+        burst = getattr(mm, "sensor_burst_pending", None)
+        capture = getattr(mm, "capture", None)
+        offer = getattr(mm, "offer_proactive", None)
+        turn_at = getattr(mm, "latest_fleet_human_turn_at", None)
+        return _CameraMultimodalAdapter(
+            hub=mm.hub,
+            stream_owns_camera=owns if callable(owns) else None,
+            wait_for_proactive_frame=wake if callable(wake) else None,
+            sensor_burst_pending=burst if callable(burst) else None,
+            capture=capture if callable(capture) else None,
+            offer_proactive=offer if callable(offer) else None,
+            latest_fleet_human_turn_at=turn_at if callable(turn_at) else None,
+            extract_frame=lambda f: (
+                f.jpeg,
+                f.received_at,
+                getattr(f, "source_identity", None),
+                getattr(f, "received_wall_at", None),
+                getattr(f, "received_continuous_at", None),
+            ),
+        )
+
+    def _head_face_event(
+        self, robot_id: str,
+    ) -> Callable[[str], Awaitable[Any]] | None:
+        cue = getattr(self.heads.get(robot_id), "face_event", None)
+        return cue if callable(cue) else None
+
     async def _observe(self, robot_id: str, generation: int) -> None:
-        """The one semantic camera owner also consumes sensor burst frames.
-
-        An existing sensor-triggered XIAO snapshot is already in the bounded
-        camera hub. Reusing it avoids a duplicate device request, and unlike
-        the older code this path actually evaluates sensor-triggered frames
-        for a visible change. The cheap VisualChangeGate, not the LLM,
-        decides whether two genuinely new frames merit expensive inference.
-        """
-        state = self.states[robot_id]
-
-        def frame_watermark() -> float:
-            # A cached frame retired by quiet cannot wake the observer again.
-            last = state.last_scene_frame_at
-            return state.quiet_changed_at if last is None else max(last, state.quiet_changed_at)
-
-        while state.enabled and state.generation == generation and not self._closed:
-            try:
-                hub_generation = self._sync_visual_generation(robot_id)
-                camera_consent_generation = self.settings.camera_consent_generation
-                scheduled_quiet = self._quiet_hours_active()
-
-                def current_camera_grant(
-                    admitted_grant: int = camera_consent_generation,
-                    admitted_quiet_epoch: float = state.quiet_changed_at,
-                    admitted_quiet_rev: int = state.quiet_revision,
-                ) -> bool:
-                    return (
-                        not self._quiet_hours_active()
-                        and state.quiet_changed_at == admitted_quiet_epoch
-                        and state.quiet_revision == admitted_quiet_rev
-                        and (self.settings.mode != "hardware"
-                             or (self.settings.voice_vision_tools_enabled
-                                 and self.settings.camera_consent_generation
-                                     == admitted_grant))
-                    )
-                admitted_quiet_revision = state.quiet_revision
-                if (scheduled_quiet or (self.settings.mode == "hardware"
-                        and not self.settings.voice_vision_tools_enabled)):
-                    state.gate.reset()
-                    state.camera_habituation.reset()
-                    state.last_scene_frame_at = None
-                    await asyncio.sleep(self.interval)
-                    continue
-                if self.conversation.active is not None or (
-                    self._speech_task is not None and not self._speech_task.done()
-                ):
-                    await asyncio.sleep(self.interval)
-                    continue
-
-                # A direct look can begin and end while the first frame is decoding.
-                # Bind the entire selection, including any pending capture, just once.
-                preemption_epoch = (
-                    None if self._direct_vision_requests else self._vision_preemption_epoch
-                )
-                candidates: list[tuple[
-                    bytes, float, tuple[int, int, int] | None, float | None, float | None
-                ]] = []
-                if self.multimodal is not None:
-                    hub = self.multimodal.hub
-                    # Camera captures have exactly one per-robot source owner,
-                    # already identity checked and chronologically ordered.
-                    after = frame_watermark()
-                    candidates = [
-                        (frame.jpeg, frame.received_at,
-                         getattr(frame, "source_identity", None),
-                         getattr(frame, "received_wall_at", None),
-                         getattr(frame, "received_continuous_at", None))
-                        for frame in tuple(hub.frames[robot_id])
-                        if frame.source in ("sensor", "proactive")
-                        and frame.received_at > after
-                    ]
-                    if not candidates:
-                        # Continuous head video populates the shared ring.
-                        # The pet must CONSUME the feed, not start periodic
-                        # physical JPEG requests while its stream owns capture.
-                        owns_stream = getattr(
-                            self.multimodal, "stream_owns_camera", None
-                        )
-                        if callable(owns_stream) and owns_stream(robot_id):
-                            # Wake when the existing JPEG stream publishes
-                            # evidence, not after a fixed hub polling delay.
-                            wake = getattr(
-                                self.multimodal, "wait_for_proactive_frame", None
-                            )
-                            if callable(wake):
-                                await wake(
-                                    robot_id, after,
-                                    timeout_s=self.interval,
-                                )
-                            else:
-                                await asyncio.sleep(self.interval)
-                            continue
-                    if not candidates and hub.due(robot_id, time.monotonic()):
-                        # The same XIAO cannot serve a sensor confirmation
-                        # burst and an unrelated low-priority sampler. Wait
-                        # for the authenticated sensor owner to publish.
-                        burst = getattr(self.multimodal, "sensor_burst_pending", None)
-                        if callable(burst) and burst(robot_id):
-                            await asyncio.sleep(self.interval)
-                            continue
-                        # A pending VAD utterance is never a license to
-                        # launch another low-priority background HTTP capture.
-                        if self._human_active_in_fleet(time.monotonic()):
-                            await asyncio.sleep(self.interval)
-                            continue
-                        capture = getattr(self.multimodal, "capture", None)
-                        if callable(capture):
-                            try:
-                                evidence = await capture(
-                                    robot_id, source="proactive"
-                                )
-                            except asyncio.CancelledError:
-                                if asyncio.current_task().cancelling():
-                                    raise
-                                # Xiaozhi/explicit question cancelled only
-                                # the transient JPEG, not this observer.
-                                await asyncio.sleep(self.interval)
-                                continue
-                            candidates = [(
-                                evidence.jpeg, evidence.received_at,
-                                getattr(evidence, "source_identity", None),
-                                getattr(evidence, "received_wall_at", None),
-                                getattr(evidence, "received_continuous_at", None),
-                            )]
-                        else:
-                            # Lightweight test adaptors without a real
-                            # orchestrator retain the original head path.
-                            started = time.monotonic()
-                            jpeg = await self.heads[robot_id].snapshot()
-                            received = time.monotonic()
-                            received_cont = continuous_monotonic()
-                            if received - started <= 2.0:
-                                offer = getattr(self.multimodal, "offer_proactive", None)
-                                if callable(offer):
-                                    await offer(robot_id, jpeg, received)
-                                candidates = [(
-                                    jpeg, received, None, time.time(), received_cont,
-                                )]
-                else:
-                    started = time.monotonic()
-                    jpeg = await self.heads[robot_id].snapshot()
-                    received = time.monotonic()
-                    received_cont = continuous_monotonic()
-                    if received - started <= 2.0:
-                        candidates = [(
-                            jpeg, received, None, time.time(), received_cont,
-                        )]
-
-                for jpeg, received, camera_identity, camera_wall, camera_cont in candidates:
-                    frame_turn_gen = self._fleet_human_turn_generation()
-                    if (not state.enabled or state.generation != generation
-                            or self._closed or not current_camera_grant()):
-                        break
-                    if not self._camera_generation_current(robot_id, hub_generation):
-                        state.stale_camera_events += 1
-                        break
-                    if (state.last_scene_frame_at is not None
-                            and received <= state.last_scene_frame_at):
-                        continue
-                    state.last_scene_frame_at = received
-                    if preemption_epoch != self._vision_preemption_epoch:
-                        state.stale_camera_events += 1
-                        continue
-                    # A brief human turn can begin and finish before this
-                    # permanent observer reaches the frame. The current VAD
-                    # flag alone would wrongly treat an old image as fresh.
-                    voice_started_at = getattr(
-                        self.multimodal, "latest_fleet_human_turn_at", None
-                    )
-                    if (callable(voice_started_at)
-                            and received <= voice_started_at()):
-                        state.stale_camera_events += 1
-                        continue
-                    age_s = PetController._observation_age_s(received, camera_cont)
-                    if age_s is None or age_s > self.max_observation_age:
-                        state.stale_camera_events += 1
-                        continue
-                    # Never analyze a proactive photo while a real person
-                    # is speaking; Xiaozhi controls that private camera turn.
-                    if self._human_active_in_fleet(time.monotonic()):
-                        continue
-                    # Only Pillow runs off-thread. Never allow a late native
-                    # image decode to mutate the scene baseline after a human
-                    # VAD, explicit question or pause. The actual gate update
-                    # occurs synchronously on the event-loop owner.
-                    gray = await asyncio.to_thread(state.gate._reduced, jpeg)
-                    age_after_decode = PetController._observation_age_s(received, camera_cont)
-                    if (not state.enabled or state.generation != generation
-                            or self._closed or not current_camera_grant()
-                            or (self.settings.mode == "hardware"
-                                and not self.settings.voice_vision_tools_enabled)
-                            or self._vision_preemption_epoch != preemption_epoch
-                            or not self._camera_generation_current(robot_id, hub_generation)
-                            or self._direct_vision_requests
-                            or self._human_active_in_fleet(time.monotonic())
-                            or (callable(voice_started_at)
-                                and received <= voice_started_at())
-                            or age_after_decode is None
-                            or age_after_decode > self.max_observation_age):
-                        state.stale_camera_events += 1
-                        continue
-                    previous = state.gate.observe_reduced(jpeg, gray)
-                    if previous is None:
-                        continue
-                    # A later frame in this batch can move the gate while speech waits.
-                    camera_region_key = state.gate.last_region_key
-                    if state.gate.last_is_recurring_nuisance:
-                        state.suppress_initiative("recurring_visual_nuisance")
-                        continue
-                    async with self._vision_lock:
-                        # A direct human visual question may queue behind an
-                        # existing comparator. All older background waiters
-                        # must yield, even if they lacked an inference task
-                        # when the explicit question called preempt().
-                        if (preemption_epoch != self._vision_preemption_epoch
-                                or not current_camera_grant()
-                                or not self._camera_generation_current(robot_id, hub_generation)
-                                or self._direct_vision_requests
-                                or (self.settings.mode == "hardware"
-                                    and not self.settings.voice_vision_tools_enabled)):
-                            state.stale_camera_events += 1
-                            continue
-                        if self._human_active_in_fleet(time.monotonic()):
-                            continue
-                        # An observation that has expired while queued for
-                        # another robot's VLM must never start inference.
-                        age = PetController._observation_age_s(received, camera_cont)
-                        if age is None or age >= self.max_observation_age:
-                            state.stale_camera_events += 1
-                            continue
-                        remaining = self.max_observation_age - age
-
-                        def admit_comparison(
-                            admitted_received=received,
-                            admitted_continuous=camera_cont,
-                            admitted_hub=hub_generation,
-                            admitted_preemption=preemption_epoch,
-                            grant_valid=current_camera_grant,
-                        ) -> bool:
-                            now = time.monotonic()
-                            if not (
-                                state.enabled and state.generation == generation
-                                and not self._closed and grant_valid()
-                                and admitted_preemption == self._vision_preemption_epoch
-                                and not self._direct_vision_requests
-                                and self._camera_generation_current(robot_id, admitted_hub)
-                                and not self._human_active_in_fleet(now)
-                            ):
-                                return False
-                            elapsed = PetController._observation_age_s(
-                                admitted_received, admitted_continuous, now_monotonic=now,
-                            )
-                            if elapsed is None or elapsed >= self.max_observation_age:
-                                raise TimeoutError("Proactive scene comparison expired")
-                            return True
-
-                        async def bounded_comparison(
-                            previous=previous, jpeg=jpeg, remaining=remaining,
-                            admit_comparison=admit_comparison,
-                        ):
-                            # Construct the request inside its cancellable owner:
-                            # preemption before the first scheduling step must
-                            # not leave an unawaited comparison coroutine.
-                            async def compare_current():
-                                # The actual model child may start a tick later.
-                                if not admit_comparison():
-                                    return None
-                                if isinstance(self.scene, OllamaScene):
-                                    return await self.scene.compare(
-                                        previous, jpeg, admit=admit_comparison
-                                    )
-                                return await self.scene.compare(previous, jpeg)
-
-                            # A retired model call can outlive the shared lock.
-                            # Leave the second slot for a direct question.
-                            admission = self._vision_admission
-                            if admission is None:
-                                comparison = compare_current()
-                            elif admission.active():
-                                return None
-                            else:
-                                comparison = admission.start(
-                                    compare_current, cancel_owner=asyncio.current_task(),
-                                )
-                            return await _bounded_head_reply(
-                                comparison, seconds=remaining,
-                                timeout_message="Proactive scene comparison expired",
-                            )
-
-                        # Cancel the bounded waiter, not just the underlying
-                        # model task: an adapter suppressing cancellation must
-                        # not retain the fleet vision lock until its deadline.
-                        inference = asyncio.create_task(bounded_comparison())
-                        self._vision_inflight = inference
-                        try:
-                            change = await inference
-                        except TimeoutError:
-                            # Cancel the expensive speculative request at its
-                            # provenance deadline. A timeout is NOT a new
-                            # scene or evidence that anyone stopped talking.
-                            state.stale_camera_events += 1
-                            continue
-                        except asyncio.CancelledError:
-                            # User speech cancelled the speculative VLM,
-                            # not the permanent sensor/camera observation loop.
-                            if asyncio.current_task().cancelling():
-                                raise
-                            continue
-                        finally:
-                            if self._vision_inflight is inference:
-                                self._vision_inflight = None
-                    age_after_vlm = PetController._observation_age_s(received, camera_cont)
-                    if (age_after_vlm is None
-                            or age_after_vlm > self.max_observation_age
-                            or not current_camera_grant()
-                            # A direct visual question may take precedence
-                            # just as the speculative VLM returns. The model
-                            # result is not yet permission to persist/share
-                            # a camera memory or animate the face.
-                            or preemption_epoch != self._vision_preemption_epoch
-                            or self._direct_vision_requests
-                            or not self._camera_generation_current(robot_id, hub_generation)
-                            or (self.settings.mode == "hardware"
-                                and not self.settings.voice_vision_tools_enabled)
-                            or (callable(voice_started_at)
-                                and received <= voice_started_at())):
-                        state.stale_camera_events += 1
-                        continue
-                    if (change is not None and state.enabled
-                            and state.generation == generation
-                            and (self.settings.mode != "hardware"
-                                 or self.settings.voice_vision_tools_enabled)
-                            and not self._human_active_in_fleet(time.monotonic())):
-                        episode_id = await self._store_observation(
-                            robot_id, change, camera_derived=True,
-                            camera_generation=hub_generation,
-                            camera_consent_generation=camera_consent_generation,
-                            preemption_epoch=preemption_epoch,
-                            camera_received_at=received,
-                            camera_source_identity=camera_identity,
-                            camera_received_wall_at=camera_wall,
-                            camera_received_continuous_at=camera_cont,
-                        )
-                        if not episode_id:
-                            state.stale_camera_events += 1
-                            state.suppressed += 1
-                            state.last_initiative_suppression = "camera_receipt_not_admitted"
-                            continue
-                        if (not current_camera_grant()
-                                or not self._camera_generation_current(robot_id, hub_generation)):
-                            state.stale_camera_events += 1
-                            continue
-                        # Wait until _consider_speech decides whether a proactive
-                        # model task owns this observation so one camera person
-                        # event emits at most ONE cosmetic OLED cue.
-                        age_before_speak = PetController._observation_age_s(received, camera_cont)
-                        if (not state.enabled or state.generation != generation
-                                or self._closed or not current_camera_grant()
-                                or self._vision_preemption_epoch != preemption_epoch
-                                or not self._camera_generation_current(robot_id, hub_generation)
-                                or (self.settings.mode == "hardware"
-                                    and not self.settings.voice_vision_tools_enabled)
-                                or self._human_active_in_fleet(time.monotonic())
-                                or (callable(voice_started_at)
-                                    and received <= voice_started_at())
-                                or age_before_speak is None
-                                or age_before_speak > self.max_observation_age):
-                            state.stale_camera_events += 1
-                            continue
-                        if (self.settings.mode != "hardware"
-                                or self.settings.voice_vision_tools_enabled):
-                            # A revoked camera guess may not even become a
-                            # public pet status event or speech candidate.
-                            state.events += 1
-                            state.last_event = change.description
-                            person_cue = (
-                                (lambda rid=robot_id, ch=change, gen=generation, rec=received,
-                                 pe=preemption_epoch, ccg=camera_consent_generation,
-                                 cg=hub_generation, cont=camera_cont,
-                                 qrev=admitted_quiet_revision: self._cue_person_face(
-                                     rid, ch, gen, rec, pe, captured_continuous_at=cont,
-                                     camera_consent_generation=ccg,
-                                     camera_generation=cg,
-                                     admitted_quiet_revision=qrev,
-                                 ))
-                                if change.kind == "person" else None
-                            )
-                            started_proactive = self._consider_speech(
-                                robot_id, change, generation,
-                                camera_derived=True,
-                                received_at=received,
-                                received_continuous_at=camera_cont,
-                                offered_turn_gen=frame_turn_gen,
-                                offered_quiet_revision=admitted_quiet_revision,
-                                vision_epoch=preemption_epoch,
-                                camera_consent_generation=camera_consent_generation,
-                                camera_generation=hub_generation,
-                                camera_episode_id=episode_id,
-                                camera_region_key=camera_region_key,
-                                person_cue_fallback=person_cue,
-                            )
-                            if person_cue is not None and not started_proactive:
-                                self._schedule_face_cue(robot_id, person_cue)
-                # The camera stream owns the observation clock. Keep its
-                # wait in the same error boundary as frame processing.
-                wake = getattr(
-                    self.multimodal, "wait_for_proactive_frame", None
-                ) if self.multimodal is not None else None
-                owns_stream = getattr(
-                    self.multimodal, "stream_owns_camera", None
-                ) if self.multimodal is not None else None
-                if (callable(wake) and callable(owns_stream)
-                        and owns_stream(robot_id)):
-                    await wake(
-                        robot_id, frame_watermark(),
-                        timeout_s=self.interval,
-                    )
-                else:
-                    await asyncio.sleep(self.interval)
-            except asyncio.CancelledError:
-                raise
-            except HeadError:
-                # Camera/provider exception messages may contain private media,
-                # paths or context. Publish only a fixed diagnostic category.
-                state.last_error = "Camera observer: HeadError"
-                # A failed authenticated device requires explicit re-enable.
-                state.enabled = False
-                break
-            except Exception:
-                state.last_error = "Camera observer: processing failed"
-                # A broken wait or processing step must not kill the observer
-                # or cause a tight retry loop.
-                await asyncio.sleep(self.interval)
+        await _camera_observe_loop(
+            self,
+            robot_id,
+            generation,
+            get_multimodal=self._camera_multimodal_adapter,
+            now_monotonic=lambda: time.monotonic(),
+            now_wall=lambda: time.time(),
+            continuous_now=lambda: continuous_monotonic(),
+        )
 
     async def _cue_person_face(
         self, robot_id: str, change: SceneChange,
@@ -3487,144 +2672,33 @@ class PetController:
         captured_continuous_at: float | None = None,
         admitted_quiet_revision: int | None = None,
     ) -> None:
-        """Animate this head only for a fresh, credible live person observation.
-
-        Never infer identity, wake the mic, retry a physical command, or
-        permit an obsolete camera comparison to affect the OLED.
-        """
-        def fresh(at: float) -> bool:
-            try:
-                age = PetController._observation_age_s(
-                    captured_at, captured_continuous_at, now_monotonic=at,
-                )
-            except OSError:
-                return False
-            return age is not None and age <= self.max_observation_age
-
-        state = self.states[robot_id]
-        now = time.monotonic()
-        if (self.settings.mode != "hardware"
-                or change.kind != "person"
-                or not _initiative_evidence(change)
-                or not state.enabled or state.generation != generation
-                or self.is_quiet(robot_id) or captured_at < state.quiet_changed_at
-                or (admitted_quiet_revision is not None
-                    and state.quiet_revision != admitted_quiet_revision)
-                or self._closed or not self.settings.voice_vision_tools_enabled
-                or (camera_consent_generation is not None
-                    and self.settings.camera_consent_generation
-                        != camera_consent_generation)
-                or not self._camera_generation_current(robot_id, camera_generation)
-                or self._human_active_in_fleet(now)
-                or not fresh(now)):
-            return
-        cue = getattr(self.heads.get(robot_id), "face_event", None)
-        if not callable(cue):
-            return
-
-        def current(confirmed_at: float) -> bool:
-            return (
-                self.settings.mode == "hardware"
-                and state.enabled and state.generation == generation
-                and not self.is_quiet(robot_id)
-                and captured_at >= state.quiet_changed_at
-                and (admitted_quiet_revision is None
-                     or state.quiet_revision == admitted_quiet_revision)
-                and not self._closed and self.settings.voice_vision_tools_enabled
-                and (camera_consent_generation is None
-                     or self.settings.camera_consent_generation
-                        == camera_consent_generation)
-                and self._camera_generation_current(robot_id, camera_generation)
-                and self._vision_preemption_epoch == preemption_epoch
-                and not self._human_active_in_fleet(confirmed_at)
-                and fresh(confirmed_at)
-            )
-
-        reservation = None
-
-        async def submit() -> None:
-            nonlocal reservation
-            # A direct look can preempt this cue before wait_for starts it.
-            if not current(time.monotonic()):
-                return
-            reservation = reserve_face_cue(
-                now, last_cue_at=state.last_person_face_cue_at,
-                last_attempt_at=state.last_person_face_attempt_at,
-                cooldown_s=_PERSON_FACE_CUE_COOLDOWN_S, retry_s=_PERSON_FACE_ATTEMPT_INTERVAL_S,
-            )
-            if reservation is not None:
-                state.last_person_face_attempt_at = reservation.at
-                state.last_person_face_cue_at = reservation.at
-                await cue("person_detected")
-
-        acknowledged = False
-        try:
-            await asyncio.wait_for(submit(), timeout=_PERSON_FACE_REQUEST_TIMEOUT_S)
-            # A delayed OLED receipt must still belong to the same live
-            # visual and human-voice grant before consuming the cue budget.
-            # A device frame already rendered cannot be recalled from Mac.
-            acknowledged = reservation is not None and current(time.monotonic())
-        except (HeadError, TimeoutError, OSError) as error:
-            state.last_error = f"Head cosmetic cue unavailable: {type(error).__name__}"
-        finally:
-            # An unacknowledged or cancelled HTTP send is not a real cue.
-            # Only this attempt may restore its previous cooldown.
-            if reservation is not None:
-                state.last_person_face_cue_at = reservation.settled_cue_at(
-                    state.last_person_face_cue_at, acknowledged=acknowledged,
-                )
+        await _camera_cue_person_face(
+            self,
+            robot_id,
+            change,
+            generation,
+            captured_at,
+            preemption_epoch,
+            camera_consent_generation=camera_consent_generation,
+            camera_generation=camera_generation,
+            captured_continuous_at=captured_continuous_at,
+            admitted_quiet_revision=admitted_quiet_revision,
+            initiative_evidence=_initiative_evidence,
+            get_head_face_event=self._head_face_event,
+            now_monotonic=lambda: time.monotonic(),
+        )
 
     async def _cue_decided_face(
         self, robot_id: str, mood: object, permitted: Callable[[], bool],
     ) -> None:
-        """Queue only a current model-selected cosmetic OLED expression.
-
-        No independent sensor-to-emotion mapping, motor, TTS, wake, second
-        model, or speaker arbitration. Invalid or obsolete decisions fail
-        silently without disturbing the actual speech owner.
-        """
-        event = model_mood_event(mood)
-        if event is None or self.settings.mode != "hardware" or not permitted():
-            return
-        state = self.states[robot_id]
-        now = time.monotonic()
-        cue = getattr(self.heads.get(robot_id), "face_event", None)
-        if not callable(cue):
-            return
-
-        reservation = None
-
-        async def submit() -> None:
-            nonlocal reservation
-            candidate = reserve_face_cue(
-                now, last_cue_at=state.last_model_face_cue_at,
-                last_attempt_at=state.last_model_face_attempt_at,
-                cooldown_s=_MODEL_FACE_CUE_COOLDOWN_S, retry_s=_MODEL_FACE_ATTEMPT_INTERVAL_S,
-            )
-            # The timeout child can start after the original context expires.
-            if candidate is None or not permitted():
-                return
-            reservation = candidate
-            state.last_model_face_attempt_at = reservation.at
-            state.last_model_face_cue_at = reservation.at
-            await cue(event)
-
-        acknowledged = False
-        try:
-            await asyncio.wait_for(submit(), timeout=_MODEL_FACE_REQUEST_TIMEOUT_S)
-            # A queued head request can outlive the Mac voice/consent grant.
-            # Do not count its late receipt as a current accepted expression.
-            # This cannot undo a frame already displayed by the device.
-            acknowledged = reservation is not None and permitted()
-        except (HeadError, TimeoutError, OSError, ValueError) as error:
-            state.last_error = (
-                f"Optional contextual OLED cue unavailable: {type(error).__name__}"
-            )
-        finally:
-            if reservation is not None:
-                state.last_model_face_cue_at = reservation.settled_cue_at(
-                    state.last_model_face_cue_at, acknowledged=acknowledged,
-                )
+        await _camera_cue_decided_face(
+            self,
+            robot_id,
+            mood,
+            permitted,
+            get_head_face_event=self._head_face_event,
+            now_monotonic=lambda: time.monotonic(),
+        )
 
     def _human_active_in_fleet(self, now: float) -> bool:
         """Human VAD and brief post-turn quiet protect the fleet speech floor.
@@ -5597,7 +4671,7 @@ class PetController:
             camera_context_generation=camera_context_generation,
             camera_generation_current=self._camera_generation_current,
             non_focus_exempt=non_focus_exempt,
-            is_quiet=self.is_quiet(robot_id),
+            is_quiet=partial(self.is_quiet, robot_id),
             human_active_in_fleet=self._human_active_in_fleet,
             newer_human_turn=newer_human_turn,
             spoken_history_entries=spoken_history,
@@ -5740,7 +4814,7 @@ class PetController:
         return _proactive_precheck(
             state,
             quiet_hours_active=self._quiet_hours_active(),
-            timed_quiet_active=self._timed_quiet_active(robot_id),
+            timed_quiet_active=partial(self._timed_quiet_active, robot_id),
             offered_at=offered_at,
             offered_quiet_revision=offered_quiet_revision,
             offered_deep_focus_revision=offered_deep_focus_revision,

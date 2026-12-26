@@ -42,7 +42,7 @@ delivered cap, physical HOLD, or license requirements.
 
 ### Mac package
 
-All 86 direct Python modules, including the package initializer.
+All 88 direct Python modules, including the package initializer.
 API and policy helpers are part of the same runtime, not additional services.
 
 | File | Responsibility |
@@ -104,6 +104,8 @@ API and policy helpers are part of the same runtime, not additional services.
 | [pet.py](../code/laptop/src/desk_robot/pet.py) | Explicitly enabled pet initiative, source-aged fuel claims and speech orchestration |
 | [pet_aux.py](../code/laptop/src/desk_robot/pet_aux.py) | Pure aux-sensor, battery, belly-squeeze and boot-epoch transitions for PetController |
 | [pet_body.py](../code/laptop/src/desk_robot/pet_body.py) | Cohesive WROOM IMU, safety, CAP1188, optional-sensor, side-range and touch observation handlers |
+| [pet_camera.py](../code/laptop/src/desk_robot/pet_camera.py) | Camera observer loop, visual admission guards, and cosmetic OLED face cue scheduling |
+| [pet_memory.py](../code/laptop/src/desk_robot/pet_memory.py) | Observation persistence, camera receipt validation, and secondhand peer fanout |
 | [pet_proactive.py](../code/laptop/src/desk_robot/pet_proactive.py) | Pure proactive prompt, consent-grant, claim-grant and pre-TTS gate helpers |
 | [private_files.py](../code/laptop/src/desk_robot/private_files.py) | Private file, directory and SQLite path utilities |
 | [proactive_brain.py](../code/laptop/src/desk_robot/proactive_brain.py) | Proactive deliberation and read-only context receipts. Recall requires explicit fleet sharing before querying and returning peer reports. |
