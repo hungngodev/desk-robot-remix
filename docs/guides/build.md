@@ -379,7 +379,7 @@ reachable Mac LAN IPv4 address. Use your actual robot ID in place of
 `robot-01`. From `code/`:
 
 ```sh
-python3 firmware/head/private_config.py --board sense --config config/local.toml --robot robot-01 --server-ip "${MAC_LAN_IP:?Set MAC_LAN_IP to the Mac LAN IPv4}" &&
+uv run --no-sync python firmware/head/private_config.py --board sense --config config/local.toml --robot robot-01 --server-ip "${MAC_LAN_IP:?Set MAC_LAN_IP to the Mac LAN IPv4}" &&
 bash scripts/build_head.sh --board sense --private
 ```
 
