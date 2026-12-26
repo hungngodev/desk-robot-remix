@@ -1528,7 +1528,7 @@ async def test_queued_proactive_recall_retires_after_memory_correction(fleet, tm
             offered_at=time.monotonic(), model_context_permitted=lambda: turn_current,
         )
         if edit == "initial_turn":
-            assert seen == [[]] and not corrected and line is None
+            assert seen == [] and not corrected and line is None
             assert pet.states[rid].last_initiative_suppression == "model_context_superseded"
             return
         assert corrected == ([] if edit == "none" else [True])
