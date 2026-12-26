@@ -1057,3 +1057,77 @@ async def test_proactive_vetoes_do_not_expire_timed_quiet(fleet, tmp_path, monke
             assert set(json.loads(quiet_file.read_text(encoding="utf-8"))["by_robot"]) == {peer}
     finally:
         await pet.close()
+
+
+@pytest.mark.asyncio
+async def test_expired_timed_quiet_disk_failure_does_not_stop_activity(
+    fleet, tmp_path, monkeypatch, caplog,
+):
+    from desk_robot import conversation as conversation_mod
+
+    fleet.pet_quiet_hours = None
+    rid, peer = (robot.id for robot in fleet.robots[:2])
+    memory = MemoryStore(tmp_path, [robot.id for robot in fleet.robots])
+    conversation = Conversation(fleet, None, SimulatedSpeaker(), memory=memory)
+    pet = PetController(fleet, {}, conversation, memory, SimulatedScene())
+    for robot_id in (rid, peer):
+        pet.states[robot_id].enabled = True
+    pet.set_voice_monitor_ready(True)
+    offers, failed_writes = [], []
+    offered = asyncio.Event()
+    wall = 1000.0
+
+    async def speak(robot_id, change, *_args, **_kwargs):
+        offers.append((robot_id, change.kind))
+        offered.set()
+
+    def unavailable_write(*_args, **_kwargs):
+        error = OSError("private fake disk detail")
+        failed_writes.append((asyncio.current_task(), error))
+        raise error
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(conversation_mod, "time", SimpleNamespace(time=lambda: wall))
+            conversation.set_timed_quiet(1.0, robot_id=rid, event_id="expired")
+            peer_until = conversation.set_timed_quiet(60.0, robot_id=peer, event_id="peer")
+            saved = fleet.memory_dir / "timed_quiet.json"
+            original = saved.read_bytes()
+            wall += 2.0
+            patch.setattr(conversation_mod, "replace_private_text", unavailable_write)
+            delays = iter((0.0, 60.0))
+            patch.setattr(pet._activity_rng, "uniform", lambda *_args: next(delays))
+            patch.setattr(pet, "_speak", speak)
+            activity = asyncio.create_task(pet._activity_loop())
+            ready = asyncio.create_task(offered.wait())
+            try:
+                done, _ = await asyncio.wait(
+                    {activity, ready}, timeout=5, return_when=asyncio.FIRST_COMPLETED,
+                )
+                if activity in done:
+                    await activity
+                assert ready in done and not activity.done()
+                assert offers == [(rid, "activity_reconsideration")]
+                assert [owner for owner, _ in failed_writes] == [activity]
+            finally:
+                for task in (activity, ready):
+                    task.cancel()
+                await asyncio.gather(activity, ready, return_exceptions=True)
+
+            assert not conversation.timed_quiet_active(rid)
+            assert conversation.timed_quiet_active(peer)
+            assert saved.read_bytes() == original
+            warnings = [r.getMessage() for r in caplog.records
+                        if r.name == conversation_mod.__name__]
+            assert warnings == ["Could not prune expired timed quiet state"]
+            with pytest.raises(OSError) as caught:
+                conversation.set_timed_quiet(120.0, robot_id=peer, event_id="new-request")
+            assert len(failed_writes) == 2
+            assert failed_writes[1] == (asyncio.current_task(), caught.value)
+            assert conversation.set_timed_quiet(120.0, robot_id=peer, event_id="peer") == peer_until
+            assert saved.read_bytes() == original
+    finally:
+        try:
+            await pet.close()
+        finally:
+            conversation.memory_admission.close()
