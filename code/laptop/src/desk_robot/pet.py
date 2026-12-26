@@ -2840,8 +2840,11 @@ class PetController:
         if self._closed:
             return
         robots = self.settings.robots
-        now = time.monotonic()
-        offered_continuous_at = continuous_monotonic()
+        try:
+            now = time.monotonic()
+            offered_continuous_at = continuous_monotonic()
+        except OSError:
+            return
         offered_turn_gen = self._fleet_human_turn_generation()
         self.sweep_proactive_bids(now)
         # Use a stable fleet index and skip locally unavailable pets. A quiet
@@ -2882,6 +2885,12 @@ class PetController:
         if state.last_initiative_gate_reason is not None:
             state.last_activity_decision = "defer"
             return
+        try:
+            cont_now = None if state.deep_focus else continuous_monotonic()
+        except OSError:
+            state.last_initiative_gate_reason = "invalid_fleet_speech_clock"
+            state.last_activity_decision = "defer"
+            return
         # Advance on an admitted consideration, including deliberate silence.
         # A busy floor must not consume rotation; a quiet choice should.
         state.personality_wait_anchor = now
@@ -2892,7 +2901,6 @@ class PetController:
             state.last_initiative_suppression = "deep_focus_active"
             state.last_initiative_gate_reason = "deep_focus_active"
             return
-        cont_now = continuous_monotonic()
         if (state.session_habituation.recent_repeats(now, continuous_at=cont_now)
                 or state.camera_habituation.recent_repeats(now, continuous_at=cont_now)):
             state.activity_silences += 1
