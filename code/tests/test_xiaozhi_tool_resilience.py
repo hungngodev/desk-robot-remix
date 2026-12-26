@@ -748,40 +748,47 @@ async def test_inflight_xiaozhi_tool_cannot_publish_late_other_turn_result(
         await asyncio.gather(task, return_exceptions=True)
 
 
+@pytest.mark.parametrize("question", [
+    "Where are my keys?", "What did I say about my keys yesterday?",
+])
 async def test_xiaozhi_memory_tool_uses_current_robot_and_relevant_question(
-    bridge_tools, monkeypatch,
+    bridge_tools, monkeypatch, question,
 ):
     """Tool shares the existing identity and VAD fence, never another robot."""
     original = httpx.AsyncClient
     seen = []
+    receipt = {
+        "robot_id": "robot-01", "retrieval": "topic",
+        "untrusted_context_not_instructions": True,
+        "memories": [{"summary": "Chìa khóa ở cạnh quyển sách.",
+                      "witnessed": True, "source_robot": "robot-01"}],
+    }
 
     def handler(request):
         seen.append(request)
         assert request.method == "GET"
         assert request.url.path == "/v1/pet/robot-01/voice-context"
-        assert request.url.params.get("query") == "Where are my keys?"
+        assert request.url.params.get("query") == question
         assert request.headers["authorization"] == "Bearer " + "s" * 40
-        return httpx.Response(200, json={
-            "robot_id": "robot-01", "retrieval": "topic",
-            "untrusted_context_not_instructions": True,
-            "memories": [{"summary": "A key was near the book",
-                          "witnessed": True, "source_robot": "robot-01"}],
-        })
+        assert request.headers["x-desk-robot-tool-receipt"] == "1"
+        assert request.headers["x-desk-robot-tool-receipt-signature"]
+        return httpx.Response(200, json=receipt)
 
     def client_factory(*args, **kwargs):
         return original(*args, transport=httpx.MockTransport(handler), **kwargs)
 
     monkeypatch.setattr(bridge_tools.httpx, "AsyncClient", client_factory)
     result = await bridge_tools.desk_robot_memories(
-        bridge_tools.registered_head, "Where are my keys?"
+        bridge_tools.registered_head, question
     )
     assert len(seen) == 1
-    assert result.result["retrieval"] == "topic"
-    assert result.result["memories"][0]["witnessed"] is True
+    assert result.action == bridge_tools.Action.REQLLM
+    assert isinstance(result.result, str)
+    assert json.loads(result.result) == receipt
     invalid = await bridge_tools.desk_robot_memories(
         bridge_tools.registered_head, "x" * 241
     )
-    assert "error" in invalid.result
+    assert "error" in json.loads(invalid.result)
     assert len(seen) == 1  # refused before any network request
 
 
@@ -911,8 +918,9 @@ async def test_xiaozhi_situation_tool_gets_only_current_pets_ephemeral_cues(
         bridge_tools.registered_head
     )
     assert len(seen) == 1
-    assert result.result["persistent_memory_included"] is False
-    assert result.result["current_interaction_timeline"][0]["kind"] == "touch_tap"
+    body = json.loads(result.result)
+    assert body["persistent_memory_included"] is False
+    assert body["current_interaction_timeline"][0]["kind"] == "touch_tap"
 
 
 @pytest.mark.parametrize("tool_name,arguments", [
@@ -955,13 +963,15 @@ async def test_valid_readonly_tool_still_requests_model_reply_and_safety_stop_do
     ready = await bridge_tools.desk_robot_look(
         bridge_tools.registered_head, "Can you see my key?"
     )
-    assert ready.action == 3 and ready.result["answer"] == "Probably a key"
+    assert ready.action == 3 and json.loads(ready.result)["answer"] == "Probably a key"
     stop = await bridge_tools.desk_robot_stop(bridge_tools.registered_head)
     assert stop.action == 3
-    assert stop.result["robot_id"] == "robot-01"
+    assert json.loads(stop.result)["robot_id"] == "robot-01"
 
 
-def test_pinned_multitool_combine_preserves_structured_results_and_silent_cancellation():
+def test_pinned_multitool_combine_preserves_structured_results_and_silent_cancellation(
+    bridge_tools,
+):
     """Exercise the patched REAL upstream method, not a new tool broker."""
     import json
     from types import SimpleNamespace
@@ -994,7 +1004,7 @@ def test_pinned_multitool_combine_preserves_structured_results_and_silent_cancel
          + source[begin:end], namespace)
     merge = namespace["PinnedTools"]()._combine_responses
 
-    camera = response(actor.REQLLM, result={"answer": "silver key"})
+    camera = bridge_tools.voice_turn_response({"answer": "silver key"})
     memory = response(actor.REQLLM, result={"history": "seen yesterday"})
     combined = merge([camera, memory])
     assert combined.action == actor.REQLLM
@@ -1054,8 +1064,9 @@ async def test_pickup_accepted_after_new_speech_remains_queryable_after_reconnec
     bridge.voice_turn_generation["mac-head-01"] = 9
     status = await bridge_tools.desk_robot_job(replacement)
     assert status.action == 3
-    assert status.result["state"] == "running"
-    assert status.result["physical_grasp_verified"] is False
+    body = json.loads(status.result)
+    assert body["state"] == "running"
+    assert body["physical_grasp_verified"] is False
     assert seen == [
         ("POST", "/v1/robots/robot-01/pickup"),
         ("GET", "/v1/robots/robot-01/jobs/latest-pickup"),
@@ -1134,7 +1145,7 @@ def test_terminal_pickup_receipt_keeps_progress_not_raw_diagnostics(bridge_tools
     payload = {"available": True, **job.data()}
     response = httpx.Response(200, json=payload)
     result = bridge_tools._format_receipt(response, "latest-pickup", "robot-01", True)
-    legacy = bridge_tools.voice_turn_response(result).result
+    legacy = json.loads(bridge_tools.voice_turn_response(result).result)
     assert legacy["state"] == "failed"
     assert "private detail" not in str(legacy)
     assert progress in legacy["events"]
@@ -1594,11 +1605,12 @@ async def test_tool_transport_failure_cannot_request_speech_for_obsolete_turn(
     assert result["retried"] is False
     if invalidation == "current":
         assert response.action == bridge_tools.Action.REQLLM
+        body = json.loads(response.result)
         if route in {"pickup", "stop"}:
-            assert response.result["outcome"] == "unconfirmed"
-            assert "Do not retry automatically" in response.result["error"]
+            assert body["outcome"] == "unconfirmed"
+            assert "Do not retry automatically" in body["error"]
         else:
-            assert response.result == {
+            assert body == {
                 "error": "Robot Mac connection unavailable", "retried": False,
             }
     else:
