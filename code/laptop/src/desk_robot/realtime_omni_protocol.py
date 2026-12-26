@@ -415,11 +415,7 @@ class OmniDuplexWire:
             self.accept_output = True
             return None
         if kind == "response.listen":
-            # Model-native silence can arrive without response.created. Its
-            # accepted epoch still advances the monotonic session fence, so
-            # a delayed older listen cannot later count as a fresh decision.
-            if self.model_listen_current(event):
-                self._server_epoch_seen = event["epoch"]
+            self.model_listen_current(event)
             return None
         if kind == "response.created":
             # A queued response from before an interruption must not restart
@@ -539,7 +535,7 @@ class OmniDuplexWire:
         return None
 
     def model_listen_current(self, event: dict) -> bool:
-        """Count only native model silence belonging to the current input.
+        """Consume only native model silence belonging to the current input.
 
         Model-owned listen decisions can arrive with no response.created, but
         always carry the upstream epoch. Delayed prior-turn decisions may not
@@ -547,9 +543,10 @@ class OmniDuplexWire:
         """
         if not isinstance(event, dict) or event.get("type") != "response.listen":
             return False
-        seq_present = "seq" in event or "event_seq" in event
-        raw_seq = event["seq"] if "seq" in event else event.get("event_seq")
-        if seq_present and (type(raw_seq) is not int or raw_seq < 0):
+        sequences = [event[key] for key in ("server_event_seq", "seq", "event_seq")
+                     if key in event]
+        raw_seq = sequences[0] if sequences else None
+        if any(type(value) is not int or value < 0 or value != raw_seq for value in sequences):
             return False
         epoch = event.get("epoch")
         response_id = event.get("response_id")
@@ -561,11 +558,12 @@ class OmniDuplexWire:
             and (response_id is None or response_id == self.response_id)
         ):
             return False
-        if seq_present:
+        if raw_seq is not None:
             seq_key = (epoch, raw_seq)
             if seq_key in self._seen_listen_seqs:
                 return False
             self._seen_listen_seqs.append(seq_key)
+        self._server_epoch_seen = epoch
         return True
 
     def playback_ack(self, *, response_id: str, actually_played_ms: int,
