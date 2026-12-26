@@ -849,6 +849,12 @@ def main() -> None:
                     detail = " The selected part produced no geometry."
                     break
             parser.exit(1, f"OpenSCAD render failed (status {exc.returncode}).{detail}\n")
+        except subprocess.TimeoutExpired as exc:
+            parser.exit(
+                1,
+                f"OpenSCAD render timed out after {exc.timeout:g}s. "
+                "This export did not produce a new fit-kit manifest.\n",
+            )
     if args.build_volume_mm is not None:
         output_dir = args.output or (args.repo / "docs/cad/remixes")
         report = dict(report)

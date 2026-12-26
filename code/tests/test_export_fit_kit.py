@@ -1847,6 +1847,44 @@ def deterministic_fit_kit(monkeypatch, tmp_path, determinism_checkout):
     return source, determinism_checkout, output, report
 
 
+def test_fit_kit_cli_reports_timeout_without_publishing_partial_export(
+    deterministic_fit_kit, monkeypatch, capsys,
+):
+    source, checkout, output, report = deterministic_fit_kit
+    first_mesh = output / report["parts"][0]["location"]
+    original = first_mesh.read_bytes()
+    rendered = []
+    staged = _box_binary_stl(2, 2, 2)
+    assert staged != original
+
+    def timeout_after_first_part(command, **kwargs):
+        rendered.append(command)
+        assert kwargs["timeout"] == 180
+        if len(rendered) == 1:
+            Path(command[command.index("-o") + 1]).write_bytes(staged)
+            return subprocess.CompletedProcess(command, 0)
+        raise subprocess.TimeoutExpired(
+            command, kwargs["timeout"], output=b"private stdout", stderr=b"private stderr",
+        )
+
+    monkeypatch.setattr(source.subprocess, "run", timeout_after_first_part)
+    monkeypatch.setattr("sys.argv", [
+        "export_fit_kit.py", "--repo", str(checkout), "--output", str(output),
+    ])
+    with pytest.raises(SystemExit) as failure:
+        source.main()
+    assert failure.value.code == 1 and len(rendered) == 2
+    out, err = capsys.readouterr()
+    assert not out
+    assert err == (
+        "OpenSCAD render timed out after 180s. "
+        "This export did not produce a new fit-kit manifest.\n"
+    )
+    assert first_mesh.read_bytes() == original
+    assert not (output / "fit_kit_manifest.json").exists()
+    assert not list(output.glob("desk-fit-*"))
+
+
 def test_fit_kit_manifest_bytes_repeat_across_output_paths(deterministic_fit_kit, tmp_path):
     source, checkout, output, report = deterministic_fit_kit
     manifest = output / "fit_kit_manifest.json"
