@@ -59,6 +59,7 @@ def test_private_config_rejects_redirected_build_directory(tmp_path, monkeypatch
 @pytest.mark.parametrize("address", [
     "224.0.0.1", "239.255.255.250", "255.255.255.255", "240.0.0.1", "0.1.2.3",
     "127.0.0.1", "0.0.0.0", "::1",
+    "192.168.1.999", SYNTHETIC_TOKEN,
 ])
 @pytest.mark.parametrize("existing", [False, True])
 def test_non_host_address_rejected_before_provisioning(
