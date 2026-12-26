@@ -2266,7 +2266,6 @@ async def test_request_local_viewpoint_cursor_advances_only_after_verified_negat
         rt.spatial.invalidate_robot("robot-01", reason="pickup")
         assert st.inspected_viewpoints == {}
     finally:
-        rt.spatial.close()
         await rt.close()
 
 
@@ -2353,7 +2352,6 @@ async def test_controller_navigate_advances_cursor_on_admitted_negative(
         assert j2.result["search_viewpoint_id"] == "vp-b"
         assert j2.result["search_exhausted"] is True
     finally:
-        rt.spatial.close()
         await rt.close()
 
 
@@ -2442,7 +2440,6 @@ async def test_plan_navigation_async_off_loop_and_queued_preemption_fence(
         assert fresh_route.status == "planned"
     finally:
         release.set()
-        rt.spatial.close()
         await rt.close()
 
 

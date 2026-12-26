@@ -269,22 +269,35 @@ class SpatialRuntime:
             for robot in settings.robots
         }
         self._plan_executor: ThreadPoolExecutor | None = None
+        self._plan_executor_closed = False
+        self._plan_shutdown: asyncio.Task[None] | None = None
         self._executor_lock = threading.Lock()
 
     def _get_plan_executor(self) -> ThreadPoolExecutor:
         with self._executor_lock:
+            if self._plan_executor_closed:
+                raise RuntimeError("Spatial planner is closed")
             if self._plan_executor is None:
                 self._plan_executor = ThreadPoolExecutor(
                     max_workers=1, thread_name_prefix="spatial-plan",
                 )
             return self._plan_executor
 
-    def close(self) -> None:
+    async def close(self) -> None:
         with self._executor_lock:
+            self._plan_executor_closed = True
             executor = self._plan_executor
-            self._plan_executor = None
-        if executor is not None:
-            executor.shutdown(wait=False, cancel_futures=True)
+            if executor is None:
+                return
+            task = self._plan_shutdown
+            if task is None:
+                # Keep the real join owned after a caller's shutdown deadline.
+                task = asyncio.create_task(asyncio.to_thread(
+                    executor.shutdown, wait=True, cancel_futures=True,
+                ))
+                self._plan_shutdown = task
+                task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        await asyncio.shield(task)
 
     @staticmethod
     def now_us() -> int:
