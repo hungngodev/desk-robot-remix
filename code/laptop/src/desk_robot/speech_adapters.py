@@ -372,28 +372,41 @@ class KokoroHeadSpeaker:
 
         async def _bounded_release() -> bool:
             release_task = asyncio.create_task(self._bridge("/session", release_request))
-            done, pending = await asyncio.wait({release_task}, timeout=2.0)
-            if pending:
-                release_task.cancel()
-                release_task.add_done_callback(
-                    lambda task: None if task.cancelled() else task.exception()
-                )
-                self._uncertain_lease_retirement = lease_id
-                return False
-            if release_task.cancelled():
-                self._uncertain_lease_retirement = lease_id
-                return False
-            exc = release_task.exception()
-            if exc is not None:
-                self._uncertain_lease_retirement = lease_id
-                return False
-            released = release_task.result()
-            if not matches(released, False) or released.get("lease_id") != lease_id:
-                self._uncertain_lease_retirement = lease_id
-                return False
-            if self._uncertain_lease_retirement == lease_id:
-                self._uncertain_lease_retirement = None
-            return True
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 2.0
+            cancellation = None
+            try:
+                # Keep the exact release owned through its original deadline, even on STOP.
+                while not release_task.done():
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        break
+                    try:
+                        await asyncio.wait({release_task}, timeout=remaining)
+                    except asyncio.CancelledError as exc:
+                        cancellation = exc
+                if not release_task.done():
+                    release_task.cancel()
+                    release_task.add_done_callback(
+                        lambda task: None if task.cancelled() else task.exception()
+                    )
+                    self._uncertain_lease_retirement = lease_id
+                    return False
+                if release_task.cancelled() or release_task.exception() is not None:
+                    self._uncertain_lease_retirement = lease_id
+                    return False
+                released = release_task.result()
+                if not matches(released, False) or released.get("lease_id") != lease_id:
+                    self._uncertain_lease_retirement = lease_id
+                    return False
+                if self._uncertain_lease_retirement == lease_id:
+                    self._uncertain_lease_retirement = None
+                return True
+            finally:
+                if cancellation is not None:
+                    if self._uncertain_lease_retirement == lease_id:
+                        cancellation.add_note("Xiaozhi speaker lease retirement unconfirmed")
+                    raise cancellation
 
         try:
             # The bridge may have applied a lease even when its grant
