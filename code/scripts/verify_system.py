@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -390,8 +391,10 @@ def main() -> int:
     parser.add_argument("--report", type=Path,
                         default=Path("verification-result.json"),
                         help="Unused file under real directories (no symlinks or ..)")
-    parser.add_argument("--build-dir", type=Path,
-                        default=Path(tempfile.gettempdir()) / "desk-robot-body-verify")
+    parser.add_argument(
+        "--build-dir", type=Path,
+        help="Keep or reuse a body CMake build directory (default: fresh temporary directory)",
+    )
     args = parser.parse_args()
     # Verification receipts are immutable evidence, not scratch output.
     # Refuse even a dangling symlink before starting expensive checks.
@@ -406,8 +409,17 @@ def main() -> int:
     # A workspace or remote environment failing before pytest/cmake/Pio is
     # explicitly INCOMPLETE. Never manufacture a green CI result.
     # Body stages run from ROOT; resolve the CLI path before changing their cwd.
-    jobs = steps(args.suite, args.build_dir.absolute())
-    records = run_stages(jobs)
+    with ExitStack() as stack:
+        build = args.build_dir
+        if build is None and args.suite in ("body", "all"):
+            try:
+                build = Path(stack.enter_context(
+                    tempfile.TemporaryDirectory(prefix="desk-robot-body-verify-"),
+                ))
+            except OSError:
+                parser.exit(1, "Cannot create temporary body build directory; use --build-dir.\n")
+        jobs = steps(args.suite, (build or CODE).absolute())
+        records = run_stages(jobs)
     checkout_after = source_snapshot()
     clean_same_commit = (
         checkout_before["sha"] is not None
