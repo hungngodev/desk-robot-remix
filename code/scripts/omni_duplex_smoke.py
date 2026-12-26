@@ -22,7 +22,12 @@ from tempfile import NamedTemporaryFile
 
 import aiohttp
 from _cli_common import validate_endpoint_url
-from desk_robot.realtime_omni_protocol import OmniDuplexWire, verify_native_server
+from desk_robot.realtime_omni_protocol import (
+    MAX_IMAGE_BYTES,
+    OmniDuplexWire,
+    is_bounded_jpeg,
+    verify_native_server,
+)
 
 
 def server_url(url: str) -> str:
@@ -58,9 +63,7 @@ def read_wav(path: Path) -> bytes:
 
 
 def validate_jpeg(jpeg: bytes) -> None:
-    if (not isinstance(jpeg, bytes) or not 10 <= len(jpeg) <= 1_000_000
-            or not jpeg.startswith(b"\xff\xd8")
-            or not jpeg.endswith(b"\xff\xd9")):
+    if not is_bounded_jpeg(jpeg):
         raise ValueError("A complete <=1MB JPEG image is required")
 
 
@@ -68,7 +71,7 @@ def read_jpeg(path: Path | None) -> bytes | None:
     if path is None:
         return None
     with path.open("rb") as stream:
-        jpeg = stream.read(1_000_001)
+        jpeg = stream.read(MAX_IMAGE_BYTES + 1)
     validate_jpeg(jpeg)
     return jpeg
 
