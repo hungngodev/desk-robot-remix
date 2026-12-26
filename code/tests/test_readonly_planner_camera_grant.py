@@ -12,6 +12,10 @@ from fastapi.testclient import TestClient
     "initial,transition,model_route,transcript,expected_status,expected_routes",
     [
         (True, "none", "look", "Please look at my desk", 200, ["look"]),
+        (True, "none", "look", "Which items are visible on the desk?", 200, ["look"]),
+        (False, "none", "look", "Which items are visible on the desk?", 200, []),
+        (True, "revoke_regrant", "look", "Which items are visible on the desk?", 409, None),
+        (True, "none", "status", "Which items are visible on the desk?", 200, []),
         (True, "revoke_regrant", "look", "Please look at my desk", 409, None),
         (True, "revoke", "look", "Please look at my desk", 403, None),
         (False, "grant", "look", "Please look at my desk", 409, None),
@@ -63,6 +67,12 @@ def test_readonly_look_cannot_survive_camera_grant_change_without_frames(
     "question,expected",
     [
         ("How many days until my exam?", []),
+        ("Which day is our meeting?", []),
+        ("Which items were visible on the desk?", []),
+        ("Which items are not visible on the desk?", []),
+        ('"Which items are visible on the desk?" is what the sign said.', []),
+        ("Which items are visible in the photo?", []),
+        ("Which items are visible on the desk, don't look.", []),
         ("What size battery should I buy?", []),
         ("What shape should my future robot be?", []),
         ("What color is my favorite book cover?", []),
