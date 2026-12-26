@@ -104,7 +104,7 @@ footer{border-top:1px solid var(--line);padding:18px 0 30px}
     <svg viewBox="0 0 48 42" role="img" aria-label="Pet face"><g fill="none" stroke="#12353c" stroke-width="3" stroke-linecap="round"><path d="M24 10V4"/><rect x="4" y="10" width="40" height="28" rx="10" fill="#12353c"/><path stroke="#a9efd4" stroke-width="5" d="M16 21v6m16-6v6"/><circle cx="24" cy="4" r="3" fill="#56b995"/></g></svg>
     Desk Robot Remix
   </div>
-  <nav><a href="brain-architecture.md">Field guide</a><a href="../product-definition.md#brain-behavior">31 decisions</a><a id="revision" class="mono"></a></nav>
+  <nav><a href="brain-architecture.md">Field guide</a><a href="../product-definition.md#brain-behavior">43 decisions</a><a id="revision" class="mono"></a></nav>
 </header>
 <main>
   <div class="bar">
@@ -151,6 +151,11 @@ const definitions = {
   "_generate_proactive_line": 4421,
   "say_proactive": 1688,
   "ProactiveBidTracker": 243,
+  "_social_peer": 2742,
+  "_social_safety_clear": 2726,
+  "_dispatch_social_proactive_turn": 4987,
+  "_speak_social": 3896,
+  "run": 1071,
   "route_audio": 4865,
   "_receive_model": 3063,
   "_reserve_tool_speech": 1708,
@@ -177,6 +182,13 @@ const definitions = {
   "validated_claim_grant": 1291
 };
 const cases = {
+  invite:"tests/test_pet.py::test_opt_in_sensor_event_invites_one_peer_without_extra_audio_owner",
+  ready:"tests/test_pet.py::test_social_invitation_needs_both_ready_reports_after_sleep",
+  revoke:"tests/test_pet.py::test_sensor_social_dialogue_rechecks_live_permission_after_model_await",
+  handoff:"tests/test_pet.py::test_social_camera_invitation_rechecks_source_after_handoff",
+  peer:"tests/test_pet.py::test_unstarted_peer_invitation_keeps_next_peer_available_across_restart",
+  bothquiet:"tests/test_pet.py::test_quiet_on_listening_peer_cancels_shared_social_turn",
+  left:"tests/test_pet.py::test_social_group_inherits_the_event_time_left",
   pending:"tests/test_sota_brain_arbitration.py::test_proactive_recall_fences_a_real_pending_operator_patch",
   eyes:"firmware/head/tests/test_face_eye_animator_boundaries.py",
   writer:"tests/test_sota_end_to_end_wiring.py::test_memory_admission_wired_through_runtime_conversation_and_api",
@@ -219,6 +231,18 @@ const now=[
   ]
 },
 {
+  label:"Peer chat",title:"One event, two pets talking",summary:"A sensor event can prompt one pet to invite another into a short conversation. Each pet has its own speaker. The current Mac code serializes their audio.",
+  note:"This is the automatic invitation path. Its two utterances do not set a limit for every group conversation. An invitation never starts a drive.",
+  steps:[
+    ["Source","Offer an event","Use a current cue","Keep the original observation time. A camera handoff cannot make old information fresh.","pet","_consider_speech","handoff"],
+    ["Peer","Find a listener","Choose an eligible pet","Check sharing, availability, timing and both pets’ current state. Rotate eligible partners.","pet","_social_peer","peer"],
+    ["Safety","Check both pets","After a sleep or fault","Inspect the ready reports for each participant. A prior success cannot stand in for a current report.","pet","_social_safety_clear","ready"],
+    ["Choice","Offer the topic","The model can decline","The structured path can choose silence. Check that the invitation is still permitted when the model returns.","pet","_dispatch_social_proactive_turn","revoke"],
+    ["Pair","Start a chat","Two lines today","The Mac currently asks for two lines. The group loop picks the speaker by position. This is a fixed rotation.","pet","_speak_social","invite"],
+    ["Yield","Recheck the turn","Either pet may go quiet","The conversation checks permission as turns progress. A quiet listener or a human interruption can retire the exchange.","talk","run","bothquiet"]
+  ]
+},
+{
   label:"Voice & tools",title:"“Where did I leave my keys?”",summary:"This trace follows the optional native Xiaozhi path. A question that needs evidence takes a different route from an ordinary conversational reply.",
   note:"Two schedulers · The native session can own a separate scheduler from the Mac runtime. Inspect the instance that actually admitted the question.",
   steps:[
@@ -251,13 +275,13 @@ const now=[
     ["Head","Flush old audio","Urgent stop path","Invalidate pending output before remote cleanup. A requested flush and a physically silent speaker are separate observations.","native","_invalidate_head_first","barge"],
     ["Mac","Hand over focus","Protect the new turn","Check the event listener and camera generation. The user’s turn must be prepared before a slow speaker stop can block it.","runtime","_on_voice_interrupt","cut"],
     ["Tools","Retire the lease","Check the right queue","Cancellation before the worker starts must still release capacity. Ignore results from a different connection, pet or retired turn.","turn","cancel_turn","lease"],
-    ["Floor","Admit new speech","One speaker","Verify the exclusive speaker lease is available. A speech-end event slows sampling and should not cancel the new answer.","native","claim_speaker","reservation"]
+    ["Audio","Route speech","Current Mac lock","The Mac currently allows one caller to play audio. Each pet has its own amplifier and speaker. A speech-end event slows sampling and should not cancel the new answer.","native","claim_speaker","reservation"]
   ]
 }];
 const proposed=[
 {
  label:"Reminders",title:"“When you see my keys, remind me”",summary:"A commitment outlives one turn. One pet may hear it, another may observe it, and just one should deliver it.",
- note:"A promise has no invented deadline. A self-started idea, such as asking how an exam went, expires on its own and is reconsidered after restart.",
+ note:"If the model is unavailable, wait without a fallback notification. Recheck the request and deadline when it returns. A promise has no invented expiry.",
  steps:[
  ["Voice","Save the request","Local commitment","Save a clear request and acknowledge the save. An unknown speaker can correct it immediately. Later changes by that speaker need Mac confirmation.","Restart before a sighting. The reminder survives. Interrupted motion does not."],
  ["Trigger","Observe again","Fresh evidence","A relevant event makes this worth reconsidering. A vague sighting may justify asking whether these are the right keys. It never consumes the promise.","Show two different sets of keys. A question about identity keeps the reminder open."],
@@ -265,6 +289,18 @@ const proposed=[
  ["Choice","Check the moment","Privacy and priority","Quiet, active human speech or stale evidence defer delivery. Show a neutral private cue if someone else may be present.","Interrupt before any send. Reconsider on fresh evidence, keeping the original request."],
  ["Speech","Track the outcome","Bind pet, turn and attempt","After a possible send, preserve uncertainty. A device completion for a different turn cannot close this request.","Lose the connection midway. Restart without replaying the original message."],
  ["Result","Resolve once","One check-in allowed","Close on matching playback completion or user confirmation. When delivery is uncertain, allow one discreet check-in. A reply may explicitly request a replay.","Ignore the check-in. Keep the outcome visible and never start a chain of retries."]
+ ]
+},
+{
+ label:"Gossip",title:"Pip and Bean compare notes",summary:"Pip remembers your keys near the laptop. Bean saw a similar ring by the dock. Each decides whether to join, listen, speak over a friend or check again.",
+ note:"Each pet has a private mind and its own speaker. They may overlap, wait or simply listen. Your instructions and their personalities guide them.",
+ steps:[
+ ["Idea","Find a topic","Character and context","Use only eligible memories. A playful pet can invent a game while another prefers to listen.","Keep the same scene and change the character. Neither may claim an invented sighting."],
+ ["Audience","Select a peer","Respect privacy","Pip can choose to tell Bean one detail. Bean can also remember what it really heard when allowed. Neither can browse the other’s history.","Add a private fact. Check that no peer prompt, gesture or spoken hint reveals it."],
+ ["Distance","Meet or stay","Motion is separate","The brain may propose moving closer. Check current permission, a clear route and the single moving pet rule.","Disable Motion. A suitable conversation can still happen from where the pets are."],
+ ["Witness","Compare reports","Keep the uncertainty","Ask a witness to look again, compare notes silently or chat aloud. No pet owes a reply. A copy is still one source.","Make the newest sighting ambiguous. Neither pet can claim it proves the keys are yours."],
+ ["Answer","Give one answer","Credit the witness","The pets can laugh together or interject while giving a clear answer. A shared reminder still gets one delivery.","Present one report through both pets. Verify one answer with no inflated certainty."],
+ ["Yield","Leave room for you","Cancel obsolete work","A new human turn takes priority. Discard old movement commands and recheck any unfinished goal.","Speak during the exchange. A late reply must never seize the floor back."]
  ]
 },
 {
@@ -339,7 +375,7 @@ const reuse=[
   summary:"Retain the existing Xiaozhi audio transport and human turn owner. Borrow upstream tests for the order in which events arrive.",
   before:["Two kinds of completion","The model can finish while the head still has buffered sound. A successful send cannot prove that playback finished.",["Model done","Audio queue"],["Head","Drain receipt"]],
   after:["Separate outcomes","Join model and playback events for the same attempt. An old completion must leave a newer question intact.",["Turn","Send","Outcome"],["Human","Interrupt"]],
-  why:"Qwen tests both event orders. Reuse those scenarios while preserving the current speaker lease, early STOP and Silero path.",
+  why:"Qwen tests both event orders. Reuse those scenarios while preserving distinct device ownership, early STOP and the Silero path.",
   check:"Interrupt before reply, during speech and after a possible send. A new human question must win in every case.",
   note:"One check-in at most · An uncertain message stays visible. Do not replay the whole message automatically.",
   upstream:["Qwen Live · delivery tests","https://github.com/QwenLM/Qwen-Live-Harness/blob/b2d17b8706b226ff7792683ecd8f050f18f9752e/packages/qwen-live-harness/src/orchestrator/proactive-delivery.test.ts"]},
@@ -352,7 +388,7 @@ const reuse=[
   note:"Keep the character flexible · Offer only available tools. The pet chooses how to respond. Code enforces permission and evidence age.",
   upstream:["Ollama · structured outputs","https://docs.ollama.com/capabilities/structured-outputs"]},
  {label:"Expression",title:"What happens when the Mac goes quiet?",strength:"Timing · Open Duck",owner:"pet",symbol:"_dispatch_proactive_face_cue",test:"eyes",
-  summary:"The head already times blinks locally. Let it keep a recognizable style when the Mac is slow or offline.",
+  summary:"The head already times blinks locally. Save only timing and movement preferences through restarts. Reset the style with the character.",
   before:["Local timing","The Mac can request a mood. The head animates the eyes between requests.",["Mac","Mood","Eyes"],["Local clock","Blink"]],
   after:["Character survives a pause","Let the local animator settle, glance and blink in character through a disconnect.",["Character","Style"],["Head","Gaze","Rest"]],
   why:"Use Open Duck as an expression reference. Keep timing in our existing face animator. A gesture carries no permission to drive, speak or start recording.",
@@ -518,7 +554,8 @@ $("#next").onclick=()=>advance(1);
 $("#revision").href=root.replace("/blob/","/tree/");
 $("#revision").textContent=revision.slice(0,8)+" ↗";
 Object.entries(views).forEach(([key,[label]])=>$(".modes").append(button(label,()=>showView(key))));
-showView(location.hash==="#reuse" ? "reuse" : "now");
+showView(location.hash==="#reuse" ? "reuse" : location.hash==="#gossip" ? "next" : "now");
+if (location.hash==="#peers" || location.hash==="#gossip") showRoute(1);
 </script>
 </body>
 </html>

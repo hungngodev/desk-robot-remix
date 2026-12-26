@@ -1,6 +1,6 @@
 # How the pet thinks, remembers and speaks
 
-[Open the interactive map](brain-map.html) · [Decisions Q1–Q31](../product-definition.md#brain-behavior) · [Transport details](multimodal-voice-video-orchestration.md) · [Handbook](../README.md)
+[Open the interactive map](brain-map.html) · [Decisions Q1–Q43](../product-definition.md#brain-behavior) · [Transport details](multimodal-voice-video-orchestration.md) · [Handbook](../README.md)
 
 Open `docs/guides/brain-map.html` in a browser from your checkout. It works offline.
 On GitHub, the diagrams below render directly. Both describe [source at
@@ -22,6 +22,70 @@ and start conversations. We found no durable request connecting those two
 abilities. A comment like “I see keys” can occur even when the pet has no saved request.
 
 [Reuse decisions and experiments](#what-to-reuse-first) · [Upstream code and licenses](../source-map.md#brain-reuse-register) · [Debugging](#debug-a-symptom)
+
+## Five speakers, one model
+
+Every pet has its own microphone and physical speaker. The [parts list](../hardware/fleet-components.csv)
+allocates five speakers and five MAX98357A amplifiers for five pets. The
+[Mac audio adapter](../../code/laptop/src/desk_robot/speech_adapters.py)
+sends each synthesized line to a specific `device_id`. The restriction on
+two pets talking at once comes from software.
+
+**Proposed design.** Pip and Bean illustrate two of the five independent pets.
+The shared model processes each request with that pet’s own context.
+
+```mermaid
+flowchart TB
+  P["Pip’s memory, goals and character"] --> A["Pip decides"]
+  B["Bean’s memory, goals and character"] --> C["Bean decides"]
+  A <-->|Pip context| M["Mac inference"]
+  C <-->|Bean context| M
+  A -->|chosen detail| S["Attributed message"]
+  S -->|to Bean only| C
+  A --> PA["Pip’s amplifier and speaker"]
+  C --> BA["Bean’s amplifier and speaker"]
+  H["Human interruption"] --> PA
+  H --> BA
+```
+
+If Pip sees the keys, Bean starts out unaware. Pip might tell Bean one
+detail. Bean could instead hear Pip describe them through an enabled mic
+when that conversation is shareable. Either way, Bean learned a report.
+Only a separate observation would make Bean an eyewitness. Keep these paths
+distinct and deduplicate an utterance heard and received digitally.
+
+## Who decides who speaks?
+
+**Current code.** The [Mac runtime](../../code/laptop/src/desk_robot/runtime.py)
+creates a shared conversation service and, in the local setup, one model
+adapter. Each pet has a separate character, dialogue history and SQLite
+file. In [group dialogue](../../code/laptop/src/desk_robot/conversation.py),
+the program picks `robots[index % len(robots)]` before asking for the next
+line. That enforces a fixed order. It does not show the pets independently
+deciding when to yield.
+
+**Design direction.** Let each character decide whether it has something to
+say, wants to listen or should leave the conversation. The other pet owes
+no reply. They may speak over each other according to personality, context
+and your instructions. They might also deliberately wait. Human speech, STOP,
+permissions and cancellation remain enforceable even during a lively exchange.
+
+### Why the current code feels scripted
+
+The [original two-pet integration](https://github.com/hungngodev/desk-robot-remix/commit/134961ddd)
+reused the existing audio path for a short, event-triggered exchange.
+[Later changes](https://github.com/hungngodev/desk-robot-remix/commit/6ec6dd3f2)
+kept invitations apart after playback and [bounded the lifetime of an event](https://github.com/hungngodev/desk-robot-remix/commit/24841a8bc).
+These solve different problems. Retain the evidence checks while separating
+them from choices about personality.
+
+| Current behavior on the pinned revision | Renovation |
+| --- | --- |
+| [Peer selection](../../code/laptop/src/desk_robot/pet.py) tests a six-kind event list, [a default 300-second gap](../../code/laptop/src/desk_robot/config.py), focus and partner rotation before an invitation. | Offer elapsed time, attention and recent activity as context. Let the pets choose whether to engage, with whom and about what. |
+| [The prompt](../../code/laptop/src/desk_robot/pet_proactive.py) calls every character an unobtrusive companion. | Keep the character the user wrote. Distinguish a new idea from an observation. |
+| The automatic exchange asks for two lines. The group loop picks the next pet and serializes playback. | Let each pet decide independently. Track outstanding audio by pet and device. Prevent duplicate sends on one head. Allow others to speak concurrently. |
+| Text sharing can automatically distribute observations. | Keep personal records private. Send only a selected, permitted detail with its source. Never expose unrelated prompts to a peer. |
+| Quiet, consent, device identity, stale work, human interruption and body safety can deny an action. | Keep these promises at their real enforcement points. An expired sighting invalidates that evidence. It does not forbid a pet from thinking of something else. |
 
 ## Current paths
 
@@ -46,10 +110,10 @@ flowchart TB
   D -->|optional bounded read| P2["Check evidence"]
   P2 --> D
   D --> F["Eyes or silence"]
-  D -->|speak| S["Conversation and Mac speaker"]
-  A --> L["Exclusive head speaker access"]
+  D -->|speak| S["Mac synthesizes a voice"]
+  A --> L["Current software lock"]
   S --> L
-  L --> X["Sense playback path"]
+  L --> X["Selected pet’s own speaker"]
   V -.->|cut-in| S
   O["Operator permit"] --> K["Coordinator"]
   K -->|bounded request| U["WROOM guards"]
@@ -90,6 +154,18 @@ already times blinks locally and processes gaze and mood separately. The
 covers animation logic. Character-specific behavior through a Mac outage is a
 separate acceptance case below.
 
+### How two pets talk today
+
+Follow **Today → Peer chat** in the [interactive map](brain-map.html#peers).
+For an eligible event, [PetController](../../code/laptop/src/desk_robot/pet.py)
+uses `_social_peer` to rotate among available peers. It checks sharing, quiet,
+focus, safety, timing and both pets’ availability. The structured model
+can decline the invitation. `_speak_social` requests two utterances from
+[Conversation.run](../../code/laptop/src/desk_robot/conversation.py) with
+`origin="autonomous_social"`. Permission is checked again while the pair
+takes turns. This limit belongs to that invitation path. Other group sessions
+have their own budgets. Inviting a peer issues no drive command.
+
 ### Where memory goes
 
 ```mermaid
@@ -108,6 +184,7 @@ flowchart TB
 ```
 
 - **Storage.** [MemoryStore](../../code/laptop/src/desk_robot/memory.py) binds a SQLite file to each configured pet. `_store_observation` persists the eyewitness first. A manual share or enabled automatic fanout preserves source and event ID with `witnessed=False` for the recipient. A peer's statement is different from a pet's own observation.
+- **What travels today.** [Settings](../../code/laptop/src/desk_robot/config.py) default to sharing off. With sharing and automatic distribution enabled, [pet memory](../../code/laptop/src/desk_robot/pet_memory.py) can copy an eligible observation without asking a character to select it. In hardware mode, group participants may also store an attributed copy of a spoken line when sharing is permitted. A separate database alone cannot guarantee selective sharing.
 - **Writing.** [MemoryAdmissionController](../../code/laptop/src/desk_robot/memory_worker.py) separates required mutations from optional work. Some eyewitness writes use a tracked off-loop path. A completed [native transcript](../../code/laptop/src/desk_robot/api_native_omni_routes.py) can enter temporary context without becoming a stored episode. The native spoken route is volatile.
 - **Reading.** A targeted proactive read checks curated facts, rechecks its deadline and grants, then searches episodes. A general read can use recent episodes. Distinguish “no matching evidence” from “memory access revoked.” FTS candidate ranking preserves complete numbered locations such as drawer 1 versus drawer 10. Curated preference retrieval distinguishes liking from disliking. Group recall deduplicates overlapping history by event ID, so similar descriptions can still represent different events.
 - **Forgetting.** The [operator routes](../../code/laptop/src/desk_robot/api_memory_routes.py) reserve mutations, update the local store and invalidate affected live context. An episode tombstone blocks a stale write from resurrecting it. An already shared copy has its own lifetime. The proposed household deletion below must account for every copy and derived idea.
@@ -123,9 +200,40 @@ flowchart TB
 | You name A and B saw the keys | The brain may choose either eligible pet. | Exercise both choices with the same sighting. Identify B as the witness, send one reply and exclude private observations from other pets. |
 | You interrupt an investigation | The pet may reconsider the goal after your turn ends. | Move the target during the interruption. Require new evidence and permission before any new step. Repeat with STOP and verify the retired task stays canceled. |
 
+### What gossip could sound like
+
+[Walk through Pip and Bean’s choices](brain-map.html#gossip).
+
+You ask Pip about the keys. Pip remembers the laptop. Bean saw something
+similar by the dock more recently. They might have this exchange.
+
+> **Pip** — I saw them by the laptop earlier. Bean, did you get a better look?
+>
+> **Bean** — There’s a key ring near the dock. I can’t tell if it’s yours.
+
+Alternatively they can confer silently, check again with current permission
+or leave the question open. A secondhand report must never become a second
+independent sighting. A newer but ambiguous observation cannot settle identity.
+If you start talking, each talking pet yields. A possible move toward a friend
+goes through the existing coordinator independently of the decision to speak.
+
+**Replay the variation.** Keep the scene fixed and change the character.
+A playful pet can invite a game without inventing a sighting. Another may
+stay quiet. Repeat with no route, disabled Motion, an expired sensor sample
+and a private memory. Check both permitted behavior and the specific
+restriction. A blocked route alone need not silence the room.
+
+**Test natural overlap.** Give Pip and Bean separate simulated audio sinks.
+Let Pip begin, have Bean join before Pip finishes and observe two different
+device IDs with overlapping intervals. Repeat with a request to take turns,
+then with one pet choosing silence. Interrupt both and preserve the first
+human words. On hardware, verify echo cancellation across different heads
+and distinguish human speech from another pet’s voice. Removing a lock
+alone cannot establish that behavior.
+
 ### From observation to reminder
 
-Keep one Mac brain. Add the ability to remember a future request, choose a
+Keep the Mac as the host. Add the ability to remember a future request, choose a
 suitable opportunity and account for the outcome. The brain can change its
 plan as the situation changes. Fixed code owns privacy, deadlines, spending,
 cancellation and actuator permission. These are **proposed changes**.
@@ -167,6 +275,11 @@ another one. Confirmed playback describes the device, never proof of hearing.
 | **Witness, speaker, requester** | Keep source pet and event ID on every copy. Reserve a shared request in one Mac transaction across pets, with an attempt ID separate from duplicate sighting IDs. A private request remains scoped to its original pet. Two simultaneous matches must yield one eligible speaker. |
 | **Choice, admission, result** | The character may wait, inspect, invite help or stay quiet. Recheck eligibility after each await. Carry the request, attempt, pet and turn through delivery. A late completion from another attempt must leave the current one unchanged. Keep canceled and expired work terminal. |
 | **History and forgetting** | Track dependencies from memories to copies, ideas, habits and reminders. Remove current no-save material immediately. Pause older linked requests during a disputed deletion. Erase linked data on confirmation, including derived text and queued answers. Retain only seven days of brief reasons, separately from active requests. |
+
+**If the selected model goes offline**, leave the reminder pending without a
+fallback notification. Restore access after a cancellation, after a deadline
+and after an uncertain send. Re-evaluate each case before deciding whether
+to deliver. A reconnect cannot reset the one-check-in limit.
 
 ### Local data in cloud mode
 
@@ -258,7 +371,8 @@ on the default branch. Frequent edits alone do not establish a defect.
 | Order | Existing code to deepen | Remove or avoid | Evidence to move on |
 | --- | --- | --- | --- |
 | 1 · One decision path | Give [SimulatedChat](../../code/laptop/src/desk_robot/simulator.py) deterministic `proactive_decision` replies. Feed them through the same inspection loop as [OllamaChat](../../code/laptop/src/desk_robot/speech_adapters.py). | Remove the separate unstructured initiative loop. Keep ordinary text chat. Apply the same tool and cancellation rules to every autonomous provider. | At the runtime entry point exercise inspect → silence, successful speech, and a new human turn before output. The same model-call budget holds for both adapters. |
-| 2 · Speech and interruption | Share the static claim schema and ceilings using the [overlay installer's](../../code/laptop/server/install_overlay.py) existing shared protocol pattern. Let [ProactiveBidTracker](../../code/laptop/src/desk_robot/brain_arbiter.py) own send, uncertainty, cancellation and finalization. | Remove direct edits of `_bids` from the pet controller. Keep the bridge's device, lease and current-time checks. | A 0.50 s fuel allowance passes both validators. At 0.51 s or an unknown kind the Mac should reject before synthesis. Test both completion orders, a late receipt from an old turn and a lost connection. |
+| 1b · Independent minds | Keep per-pet context, goals, decisions and allowed observations separate on the same model. | Replace compulsory invitations, automatic copying and fixed speaker order. | Replay one idea with two characters. Verify silence, a voluntary reply, natural overlap and selective sharing. |
+| 2 · Speech and interruption | Share the static claim schema and ceilings using the [overlay installer's](../../code/laptop/server/install_overlay.py) existing shared protocol pattern. Let [ProactiveBidTracker](../../code/laptop/src/desk_robot/brain_arbiter.py) own send, uncertainty, cancellation and finalization. | Remove direct edits of `_bids` from the pet controller. Scope audio ownership to the destination head. Keep device identity and current-time checks. | A 0.50 s fuel allowance passes both validators. At 0.51 s or an unknown kind the Mac should reject before synthesis. Test both completion orders, a late receipt from an old turn and a lost connection. |
 | 2b · Interrupted turns | Share the synchronous cleanup in `_advance_human_turn` and `_invalidate_head_first`. | Keep urgent head flushing separate. `_reserve_tool_speech` must preserve the question. | Interrupt a pending tool while disconnected, reconnect, then answer a new question. Only the new turn may speak. |
 | 3 · Recall and persistence | Reuse [memory admission](../../code/laptop/src/desk_robot/memory_worker.py) through the injected controller. Share scope, revision and permission checks between [voice](../../code/laptop/src/desk_robot/api_memory_routes.py) and [proactive recall](../../code/laptop/src/desk_robot/proactive_brain.py). | Retire the module-global writer selection in `Conversation` after migrating its replacement-based tests and preserving worker cleanup. Keep eyewitness writes with distinct return and cancellation semantics. | Revoke access during a query. Keep the second pet working. Test cancellation during commit, queue pressure, shutdown, correction, identical descriptions from distinct events, and a lost response after commit. |
 | 4 · Future requests | Route an explicit request to a Mac mutation outside the seven read-only routes. Persist through `submit_required`. Add durable uniqueness in the originating pet's SQLite store. | Avoid a second agent daemon, a polling LLM or separate mutable copies in every pet. The admission controller caches at most 256 successful receipts in process. It cannot deduplicate across restart. | Acknowledge only after commit. Same-turn correction, later unknown-speaker edits, private cues, no-save and linked deletion follow [Q5–Q24](../product-definition.md#brain-behavior). |
@@ -300,11 +414,22 @@ log the user's utterance or media.
 | Vision and range disagree | Compare the Mac receipt ages and the selected cue slots. Range cannot identify the object. | `tests/test_range_context.py` |
 | Pet treats silence as rejection | Check for evidence of playback, monitored speech and user presence. | `tests/test_sota_brain_arbitration.py::test_b02_pet_controller_live_proactive_bid_lifecycle_and_restart` |
 
+### Check behavior before release
+
+Run offline replays on each change. Use scripted model choices to test
+natural choices, interruptions, privacy and duplicate reminder prevention.
+Before release, repeat the synthetic scenes with each supported real model.
+Compare two characters on the same quiet desk, interrupt a peer mid-turn
+and ask about conflicting observations with the camera disabled. Record
+the model version, chosen action, permission outcome and any missed
+interruption. Judge the behavior without requiring a fixed line of dialogue.
+Physical playback and motion are separate observations.
+
 ### Reproduce the walkthrough
 
 From `code/`, use the [locked host setup](../../.github/workflows/host-verification.yml).
 The command below selects the documented paths and neighboring regressions.
-On `7323a2e4` the local Python 3.11 run passed **348 cases** with two dependency
+On `7323a2e4` the local Python 3.11 run passed **374 cases** with two dependency
 deprecation warnings. This does not exercise a physical microphone, a real
 cloud account, an assembled fleet or the proposed reminder implementation.
 
@@ -364,7 +489,14 @@ uv run --no-sync pytest -q -ra \
   tests/test_wave1b_memory_pet_regressions.py::test_proactive_feedback_distinguishes_deferral_from_later_mentions \
   firmware/head/tests/test_face_eye_animator_boundaries.py \
   tests/test_streamed_ollama.py::test_streamed_sentences_preserve_next_pet_quote \
-  tests/test_pet.py::test_deep_focus_forces_deterministic_activity_silence_without_recent_repeats
+  tests/test_pet.py::test_deep_focus_forces_deterministic_activity_silence_without_recent_repeats \
+  tests/test_pet.py::test_opt_in_sensor_event_invites_one_peer_without_extra_audio_owner \
+  tests/test_pet.py::test_social_invitation_needs_both_ready_reports_after_sleep \
+  tests/test_pet.py::test_sensor_social_dialogue_rechecks_live_permission_after_model_await \
+  tests/test_pet.py::test_social_camera_invitation_rechecks_source_after_handoff \
+  tests/test_pet.py::test_unstarted_peer_invitation_keeps_next_peer_available_across_restart \
+  tests/test_pet.py::test_quiet_on_listening_peer_cancels_shared_social_turn \
+  tests/test_pet.py::test_social_group_inherits_the_event_time_left
 ```
 
 When fixing a bug, first reproduce it at the entry point above. Change one

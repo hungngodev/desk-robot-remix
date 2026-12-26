@@ -61,6 +61,16 @@ calibration before purchase. Software checks never fabricate physical results.
 
 ## Brain behavior
 
+**Five individuals share a Mac.** Each pet chooses what to do from its own
+character, priorities, relationship with you, memory, curiosity, mood,
+surroundings and your instructions. A pet can do something nobody scripted.
+Examples below illustrate possibilities. They are never a menu of permitted
+behaviors. Courtesy between pets comes from those choices.
+
+Each pet has its own microphone, amplifier and physical speaker. The Mac
+provides model inference and coordinates resources. It has no role as a
+sixth character deciding whose turn comes next.
+
 **Design decisions, December 13, 2026.** These are the targets for the Mac and
 the five pets. For what works today, see the [implementation map](guides/brain-architecture.md).
 The numbers preserve the design interview order. They are reference IDs, never
@@ -98,7 +108,7 @@ win. A remembered goal cannot rearm hardware.
 | --- | --- |
 | Q5 · Voice | Save a clear spoken reminder immediately. Acknowledge briefly after saving. Support edits and cancellation by voice or on the Mac. Clarify only material ambiguity. |
 | Q6 · Uncertain identity | Seeing keys may justify asking whether they are yours. The reminder stays open until the condition is established and the message delivered. |
-| Q7 · Household | Share useful conversations and observations with attribution. One eligible pet may speak for another with the witness identified. One shared request gets one speaker. “Keep this between us” stays with the original pet. |
+| Q7 · Household | A deliberately shared request can be delivered by another eligible pet. Preserve the witness and deliver once. Q40–Q43 clarify that personal histories stay separate. |
 | Q8 · Uncertain output | If playback may have started, keep the outcome visible. Allow one well-timed check that the person caught it. Never blindly repeat the message. |
 | Q10 · Unknown voice | Accept ordinary creation and immediate same-conversation corrections. Later unverified edits or cancellation of an existing reminder need Mac confirmation. Hearing speech does not authenticate the speaker. |
 | Q11 · Privacy | If a bystander may be present, show a neutral cue on the original pet. Reveal details on the Mac or after an explicit private request. Apply this to follow-ups too. |
@@ -129,10 +139,32 @@ silently. The Mac always manages permissions, recall and the physical controls.
 | Q25 · Working branch | Keep the [living plan](guides/brain-architecture.md) and subsequent code together on `codex/brain-renovation`. Refresh current behavior from GitHub’s default branch before each change. Label proposals separately. |
 | Q26 · Local expression | Let the head blink, glance, settle and respond subtly through Mac delays or disconnection. The character shapes the style. This local behavior cannot start speech, capture or driving. |
 | Q27 · Attention | Inferred focus usually favors waiting. The character can choose a particularly relevant interruption. Explicit Quiet, timed silence and human speech still take priority. |
-| Q28 · Speaker | A name tells the household it was addressed. The brain may choose a different eligible pet to answer. Keep one speaker at a time, credit the actual witness and keep private details with the original pet. |
+| Q28 · Speaker | A name tells the household it was addressed. A different eligible pet may choose to answer. Credit the actual witness and keep private details with the original pet. |
 | Q29 · Interrupted search | Yield to the person immediately. Discard the old command. Reconsider an unfinished goal only with fresh observations and current authority. STOP or cancellation retires the task. Motion Off blocks movement. |
 | Q30 · Decision path | Simulation and capable providers share the same decision loop, tool limits and interruption rules. A text-only provider can still chat. Autonomous decisions require the shared contract. |
 | Q31 · Reuse | Try the supported upstream interface first. Next consider a small licensed, attributed module with its tests. A maintained fork needs evidence that it saves substantial ongoing work, including upgrades. |
+
+### Social behavior and continuity
+
+| Decision | Agreed direction |
+| --- | --- |
+| Q32 · Expression after restart | Save a compact expression style locally and reset it with the character. Store only timing and movement preferences on the head for this feature. Keep prompts and personal history off the head. |
+| Q33 · Original ideas | A pet may invent a game or open a topic on a quiet desk. Character and context can justify the idea without a new observation or unfinished task. Never present an invention as something the pet witnessed. |
+| Q34 · Gossip | Pets can invite each other into a conversation without waiting for the user. Each pet may listen, respond, change the subject or let the conversation end. Avoid a fixed order or mandatory line count. An interruption takes priority across the group. |
+| Q35 · Model unavailable | Keep a due reminder pending until the selected model returns. Do not switch providers or issue a fallback notification. Recheck the request, deadline, trigger, privacy and any earlier delivery attempt before acting. |
+| Q36 · Quality checks | Replay synthetic interactions offline on every change. Before release, evaluate real model behavior for personality, interruptions and tool selection separately. Routine CI needs no paid calls or personal data. |
+| Q37 · Meeting up | Pets may converse in place or propose an approach. Require enabled Motion, current route clearance and one moving pet at a time. The existing movement owner decides whether to execute. A blocked approach need not prevent a conversation. |
+| Q38 · Conflicting accounts | The brain can compare observations silently, discuss them aloud or ask an eligible peer to check again. Give one clear answer, credit witnesses and explain remaining uncertainty. |
+| Q39 · Topic choice | Each character may draw on eligible memories and current context to decide what suits the audience, including choosing silence. Shared access alone does not mean a topic is appropriate to discuss aloud. Exclude private, forgotten and disputed material from social turns. |
+
+### Independent minds
+
+| Decision | Agreed direction |
+| --- | --- |
+| Q40 · Individuality | Run the same model on the Mac with separate context, history, goals, opinions, habits and initiative for each pet. Two pets can disagree or reach different decisions. |
+| Q41 · Selective sharing | Memory is private to its owner by default. A pet can choose a specific shareable detail and recipient. Preserve who learned it and how. Never give peers general access to another pet’s memory. Respect explicit privacy, no-save requests and deletions. |
+| Q42 · Natural speech | Your directions, context and personalities shape when pets speak, overlap, listen, interrupt, yield or fall silent. No fixed rotation, line count or universal overlap duration. Human speech still takes priority. |
+| Q43 · Hearing | With permission, a pet may remember what it actually heard through its enabled microphone. Being nearby or connected to the Mac proves nothing about what it heard. Exclude private exchanges. Distinguish hearing a report from seeing the event. |
 
 ## Appearance and shape
 
@@ -230,22 +262,17 @@ These are requirements, **not a list of finished features**.
 | Idle | Blink, glance and change between neutral, curious, happy and sleepy faces without waiting for a voice question. Keep animation local so the face remains responsive during Mac/network delay. |
 | User speaks | Start a conversational session, show listening/thinking/speaking states and support multiple turns. **Ordinary speech during TTS interrupts playback and captures the new request without a button or special phrase.** Mac performs STT, LLM and TTS; playback-reference AEC and the abort chain must pass the audio gate. |
 | A visible person or object appears | With observation enabled, derive a fresh event without a voice prompt/button, coalesce repeats and choose a suitable expression or short comment. Respect quiet mode, speech ownership and recent-event memory. Observation does not authorize movement. Face identity recognition is not required. |
-| Pet mode enabled | Choose short curiosity, attention, rest or social activities without needing a new user question each time. Use a state machine, timers and observations; occasional LLM choices supply meaning, not motor timing. |
+| Pet mode enabled | Each pet can take initiative for its own reasons, including a new idea during an uneventful afternoon. Let it reconsider as circumstances change. |
 | Exploration permitted | Stay enabled until the user pauses/stops, without recurring two-minute renewal. Stop/look, make a bounded short movement, then observe again. Fault/disconnect/shutdown cancels the session. Blocked path means stop/wait/report; reverse/turn only in qualified clear swept space. No blind retreat. |
 | Asked to pick something up | Observe → approach → align → lower → grip → lift → visually verify → hold → place. Stop/report rather than claim success if the object is absent, slips or cannot be confirmed. Use calibrated sequences, not arbitrary LLM joint angles. |
-| Peers interact | Give each robot a unique ID/name, mood and local history. Exchange digital peer events through the Mac, serialize spoken turns, and react with expressions. Begin with five stationary peers and only one moving robot. |
+| Peers interact | Each pet can choose to approach, chat, react or ignore a conversation. Audio can overlap across different heads. Initially only one robot moves at a time. |
 | Quiet mode | No unsolicited speech or movement. An optional daily fleet quiet-hours window follows the Mac local wall clock; independent manual quiet remains in effect after it ends. Local quiet face animation may continue. User-requested interaction remains available. |
 | Mac/Wi-Fi/sensor failure | Cancel activity, stop drive, preserve the current gripper target where powered, show fault/offline state. No automatic motor restart after reconnect or fault recovery. |
 
-Proposed tuning defaults: blink every 3–7seconds, occasional gaze shifts every 6–15
-seconds, activity reconsideration every 30–90seconds, and at most one
-passive camera/ambient spontaneous spoken initiation per group every
-120 seconds. Deliberate physical contact (such as a real touch) has a
-separate default 12-second interaction cooldown and does not wait for
-the passive 120-second budget; it still shares the single global speaker
-lease and must yield to human speech, quiet, STOP and consent revocation.
-These are configurable personality timings, not real-time deadlines.
-Explicit conversation turns use their own bounded session.
+Historical cooldowns, personality timers and group turn counts describe
+earlier experiments. Treat elapsed time, repetition, apparent focus and
+recent contact as context. A timer cannot compel a greeting or determine
+whether a conversation is worthwhile. Explicit silence requests still apply.
 
 ## Control and compute boundary
 
@@ -268,9 +295,8 @@ Local Mac is the default compute route; cloud is optional. Camera capture starts
 around one fresh JPEG per second during observation, subject to measured audio/
 camera coexistence. Keep only the latest usable frame, reject stale/disconnected
 camera data, and derive scene/person/target events before requesting expensive
-vision reasoning. An activity controller chooses inspect/react/rest/social
-activities without waiting for a user question. Deduplicate group observations
-and serialize speech. No raw audio/image archive is required. WROOM retains
+vision reasoning. Each pet may act without a user question. Deduplicate repeated
+reports of one observation while preserving independent reactions. No raw audio/image archive is required. WROOM retains
 immediate local edge protection.
 
 Priority is local stop/fault → explicit stop → manual or pickup task → pet/social
@@ -282,10 +308,11 @@ Pause/stop, fault, disconnect or shutdown cancels queued activity. Reconnection
 and restart do not enable motion. Fault recovery is body-local and leaves motion
 disarmed. This supersedes the earlier 120/300-second session proposal.
 
-Use digital peer messages as the authoritative group conversation, not each robot
-transcribing the other four speakers. Schedule microphones/audio to avoid
-self-triggering. Pair conversations default to six total utterances; five robots
-to ten. Initial interaction does not require simultaneous free roaming.
+Distinguish a deliberate message to a peer from a sound picked up in the
+room. Match playback to its source so a pet cannot mistake its own voice
+or a friend's echo for a user command. If a person talks over several pets,
+preserve the beginning of the person's request and interrupt every affected
+output. Never pass a private transcript to all pets for convenience.
 
 ## Compatibility verdict
 
@@ -316,7 +343,7 @@ unmatched binaries, sensor wiring or the new case.
 | A4 Local edge stop | Test every sensor disconnect, invalid/stale reading, bus fault and relevant edge approach with a tether/catch setup. Log actual detection latency and coast distance; require measured margin before the support footprint crosses an edge. No universal stop distance is assumed. |
 | A5 Manipulation | At least 8/10 actual flat-key trials and 8/10 wrapped-candy trials: lift visibly10mm, hold3seconds, then place under control. Record object dimensions/mass, slips and human assistance. Assisted trials fail. Blocks are supplementary, not a substitute for keys. |
 | A6 Power/mechanics | Loaded drive/turns and lift/grip with Wi-Fi/audio do not reset the robot, loosen mounts or exceed component ratings. Record peak current/voltage and temperatures. Verify camera/sensor views throughout mechanism travel. Before the first robot is complete, qualify its own dock with safe approach and seated alignment, normally unpowered contacts, protected charging with measured net pack charge and temperature, bounded retries and safe departure. |
-| A7 Five peers | Five distinct stationary robots complete ten coordinated utterances with one speaker at a time, no unintended motion and clean stop/disconnect cleanup. Repeat calibration/power/stopping checks on each unit before its permitted movement. |
+| A7 Five peers | Test five stationary pets with distinct voices. Exercise listening, voluntary silence, user-directed turn taking and natural overlap. Interrupt two active outputs. Verify no duplicate reminder, echo loop, lost human speech, unintended motion or stale playback after reconnect. Repeat power, calibration and stopping checks per unit before movement. |
 | A8 Initiative | In a five-minute stationary, non-quiet pet-mode trial, at least one attention, curiosity, rest or social activity starts without a new user prompt. Verify the 120-second group cooldown between spontaneous spoken initiations. No movement is needed for this test. |
 | A9 Proactive camera | Introduce a visible person/object or scene change without speaking or pressing a button. Require a fresh observation and suitable reaction. Repeated/stationary events must not trigger repeated announcements; quiet mode suppresses unsolicited speech; stale/disconnected frames cannot trigger claims/actions. Run simultaneous audio/camera and record latency. Test five observation feeds for deduplication and one-speaker ownership. |
 | A10 Touch | Detect pat/tap/hold through the real shell; reject bounce and repeated events. Touch during exploration pauses locally before expression/voice; no touch gesture rearms motors. |
@@ -388,16 +415,16 @@ enabling physical movement; assemble and accept one unit before duplication.
 
 Five independent, identical functional cores, with distinct removable costumes, voices, names, memories and evolving behavior profiles. Each has a fixed expressive 128×64 monochrome face, Sense camera/PDM microphone, speaker, head touch, handling awareness, two independent 28BYJ-48/ULN2003 tracks, a front lift and *closing* gripper using two positional MG90S servos, four downward views and separate forward ranging, its own power and credentials. One shared M1 Max Mac performs speech, visual reasoning, LLM decisions and peer coordination; no Pi/Uno/Pico added.
 
-End experience: robots look alive while idle; notice real scene/person/object events on their own; initiate brief context-grounded speech or activity; notice a person talking and **allow ordinary speech to interrupt their own ongoing TTS**; remember *what each observed* and relevant prior conversations; decide when to be curious, social, sleepy, engaged or quiet; respond to touch, shake, sound and being lifted; continue safe operator-enabled desk exploration until paused; pick up flat real keys and wrapped candy; invite each other to games and conversations with one audible speaker at a time. These are **hard product requirements**, not optional upgrades or demo decorations.
+End experience: robots look alive while idle; notice real scene/person/object events on their own; initiate brief context-grounded speech or activity; notice a person talking and **allow ordinary speech to interrupt their own ongoing TTS**; remember *what each observed* and relevant prior conversations; decide when to be curious, social, sleepy, engaged or quiet; respond to touch, shake, sound and being lifted; continue safe operator-enabled desk exploration until paused; pick up flat real keys and wrapped candy; invite each other to games and conversations with natural timing and independent voices. These are **hard product requirements**, not optional upgrades or demo decorations.
 
 ## Compute, credentials and interfaces
 
 | Owner | Final responsibility | Forbidden authority |
 | --- | --- | --- |
-| XIAO ESP32S3 Sense head | Camera capture and timestamp, local OLED animation, PDM microphone and playback-reference AEC, MAX98357A speaker, optional local wake/sound classification, authenticated Mac transport and UART body bridge | No bypass of body cliff guard; never grant local USB recovery or mint motion authorization |
+| XIAO ESP32S3 Sense head | Camera capture and timestamp, local OLED animation, PDM microphone and playback-reference AEC, MAX98357A amplifier and speaker, optional local wake/sound classification, authenticated Mac transport and UART body bridge | No bypass of body cliff guard; never grant local USB recovery or mint motion authorization |
 | ESP32-WROOM body | 2 steppers, 2 servos, four downward sensors/forward range, 500ms general watchdog (200ms while guarded wheel output is nonzero), 250ms bounded drive, local fault latch, physical input handling, measured state | No prompt/model driven arming; no continued motion after fault, unknown sensor state or link loss |
 | Mac per-robot session | Live media and epochs, VAD/ASR, TTS/LLM/VLM adapters, per robot memory and persona, typed observation source and activity candidate | No direct serial motor drive or rearm rights |
-| Mac shared coordinator | Fleet world events, deduplication, one speaker token, one rover motion owner initially, social turns, user pause/quiet and immutable event log | Never invent observations or grant motion from AI recommendations |
+| Mac shared coordinator | Route permitted messages and device-specific audio, share inference capacity, deduplicate delivery attempts, coordinate motion and respect user controls | Never dictate social order, pool private histories or grant motion from a model suggestion |
 | Mac operator gateway | Authenticated human enable, one bounded job or continuing pet permission until paused, hard revocation and audited permits | Never accept LLM/model token as human operator |
 
 **Mac cold start:** The operator-authenticated `GET /v1/health` reports
@@ -428,10 +455,10 @@ Use explicit types for `person_entered`, `person_left`, `new_object`, `object_mo
 1. **Notice.** Head keeps a fresh image. Reuse Google's camera poller/frame difference and event bus concepts, with bounded queue and observed quality. Proposed ~1 frame/s and 2s freshness from the existing `LiveTurns` state are *starting points*. Source proposals for 3-frame confirmation/12-frame release, on-device person model, spatial tracking, a 5-minute person cooldown and shared scene fingerprints are experiments, **not yet measured policies**.
 2. **Interpret.** Mac combines fresh visual observations with touch/motion/sound events. A local object/person model or VLM labels only what the image supports. Uncertain sighting remains uncertain; no invented names, precise distances, positions or memory.
 3. **Remember.** Store recent episodic observations per robot ID and provenance, explicit user preferences, previous interactions, peer encounters, and bounded long-term semantic memory. Each robot remembers what it witnessed, not whatever another robot saw. Shared peer messages are tagged second-hand. Single writer, bounded retention, restart recovery and no movement authorization persisted.
-4. **Choose.** A deterministic, testable activity owner with scored options and hard vetoes chooses `observe`, `look`, `inspect`, `react`, `rest`, `invite_chat`, `offer_help`, `social_play`, `explore_patch` or supervised `pickup_target`. Curiosity/mood/social drives influence selection; LLM/VLM **suggest content or high-level intent only**. Hard vetoes: stop/fault > human explicit turn or pickup/manual > tool busy > current speech > quiet > pet/social > idle. A future utility scorer is preferred over LLM-chosen actuator commands.
-5. **Initiate.** For a true observation change, choose one robot to speak once, with a relevant concise remark grounded in captured context. The initial group spontaneous speech ceiling is one initiation per **120 seconds total**, configurable; reevaluate candidate activities roughly every **30–90 seconds**, without generic timed greetings standing in for camera events. A group event coalescer stops five identical announcements. Silence can be the correct activity.
+4. **Choose.** Give each pet context and its available capabilities. Let its character and your instructions guide the next decision. Enforce actual permissions, evidence validity and device limits where an action is executed. Keep physical control with the existing owner.
+5. **Initiate.** An observation, an association, a shared moment or an original idea can start an exchange. A pet can also do nothing. Keep a shared reminder single-delivery while allowing independent comments and reactions.
 6. **Yield.** Human speech wins the floor even over spontaneous TTS. Normal speech, without wake phrase/button, interrupts and flushes Mac transport plus ESP32 decoder/I²S DMA while preserving the *new spoken request*. Pauses are not mistaken for a finished conversation. Tool/session activity stays busy until actual device playback completes. Quiet, stop, reconnect and generation changes invalidate stale queued speech.
-7. **Interact.** Shared Mac coordinates five different voices, per-robot speaker/mic state, digitally delivered peer transcripts, cooldown and identity. The existing 2–5 robot group chat limits of **6/8/10 utterances** and 5min overall apply to bounded sessions, not an excuse to disable ongoing future pet activity. One audible speaker at first; one moving robot initially; the end-state possibility of simultaneous roaming and object handoff remains a separate qualified research requirement.
+7. **Interact.** Each pet chooses if and when to join. Preserve separate audio paths and selective sharing. A polite pause, simultaneous laughter and stopping mid-thought are all possible. Motion coordination remains separate from speech.
 8. **Act safely.** Physical motion is a locally guarded outcome of explicit operator enable, never a side effect of a scene description. Without qualified cliff coverage the robot can animate, observe and speak, but **cannot roam**. A sensor fault or lost link cancels movement and does not auto-resume when health returns.
 
 **Do not mislabel reactive eye animation or an LLM greeting as a contextual proactive conversation.** Required test includes appearing in view without speech, fresh semantic observation, relevant self initiation, response to interruption, correct memory provenance, quiet mode and five-camera deduplication. See [acceptance](records/verification.md).

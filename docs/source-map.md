@@ -16,7 +16,7 @@ that all components have been integrated. The product requirements remain in
 
 [Walk the production paths](guides/brain-architecture.md) · [Compare the alternatives offline](guides/brain-map.html#reuse) · [Product decisions](product-definition.md#brain-behavior)
 
-The [Mac and voice source](https://github.com/hungngodev/desk-robot-remix/tree/7323a2e477a59699e3b51a78c74e65644c2b40bc) already runs the orchestration. Preserve the user's choice of one local or cloud model, keep memory local, and let the existing conversation owner decide who can speak. Use an upstream release through its supported interface where possible. If taking code, pin the exact source and tests, keep the license and required notices, record local deltas in [attribution](ATTRIBUTION.md), and name the code the import replaces. A project listed here does not imply a dependency.
+The [Mac and voice source](https://github.com/hungngodev/desk-robot-remix/tree/7323a2e477a59699e3b51a78c74e65644c2b40bc) already runs the orchestration. Preserve the user's choice of one local or cloud model, keep memory local, and give each pet independent decisions and use the existing device routing to play its voice on its own head. Use an upstream release through its supported interface where possible. If taking code, pin the exact source and tests, keep the license and required notices, record local deltas in [attribution](ATTRIBUTION.md), and name the code the import replaces. A project listed here does not imply a dependency.
 
 ### Use through existing interfaces
 
