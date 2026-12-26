@@ -48,7 +48,7 @@ def test_required_nc_bumper_and_reed_are_real_but_pir_remains_lab_only():
     ini = (ROOT / "code/firmware/body/platformio.ini").read_text()
     main = (ROOT / "code/firmware/body/src/main.cpp").read_text()
     sensors = (ROOT / "code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp").read_text()
-    pet = (ROOT / "code/laptop/src/desk_robot/pet.py").read_text()
+    pet_body = (ROOT / "code/laptop/src/desk_robot/pet_body.py").read_text()
     full = ini.split("[env:esp32_full]", 1)[1].split("[env:", 1)[0]
     dc = ini.split("[env:esp32_dc_full]", 1)[1].split("[env:", 1)[0]
     lab = ini.split("[env:esp32_full_interaction_lab]", 1)[1].split("[env:", 1)[0]
@@ -64,7 +64,7 @@ def test_required_nc_bumper_and_reed_are_real_but_pir_remains_lab_only():
     assert "write8(0x20, 0x0D, 0x01)" in sensors  # GPIOB0 pullup
     assert "extension_fresh" in main
     assert "mask |= 2U;" in main
-    assert "(\"reed_count\", 2, \"magnet\"" in pet
+    assert "(\"reed_count\", 2, \"magnet\"" in pet_body
 
 
 def test_nc_bumper_is_sampled_before_bus_commands_and_motor_outputs():
