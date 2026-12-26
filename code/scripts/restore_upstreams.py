@@ -126,3 +126,8 @@ if __name__ == "__main__":
         main()
     except (RuntimeError, TimeoutError) as exc:
         raise SystemExit(str(exc)) from None
+    except subprocess.CalledProcessError:
+        raise SystemExit(
+            "Git could not finish restoring the pinned upstream checkout. "
+            "Preserve local files and check the Git error above before retrying."
+        ) from None
