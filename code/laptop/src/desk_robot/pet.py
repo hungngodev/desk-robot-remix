@@ -1376,6 +1376,11 @@ class PetController:
                 state.quiet_revision += 1
         return active
 
+    def _record_timed_quiet_extension(self, robot_id: str, changed_at: float) -> None:
+        state = self.states[robot_id]
+        state.quiet_changed_at = changed_at
+        state.quiet_revision += 1
+
     def _timed_quiet_active(self, robot_id: str) -> bool:
         check = getattr(getattr(self, "conversation", None), "timed_quiet_active", None)
         return bool(callable(check) and check(robot_id))
