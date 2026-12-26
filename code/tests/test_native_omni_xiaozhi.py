@@ -6367,9 +6367,17 @@ def test_previous_exchanges_fit_as_complete_fields(native_sensor_speech):
     assert "playback unverified" in answer_only and answer_only.endswith(history[-1][2])
 
 
-@pytest.mark.parametrize("spoken", ["", "Hello from the robot.", "A" * 278 + "12", "A" * 279 + "12"])
+@pytest.mark.parametrize(("spoken", "delta_width"), [
+    ("", 1),
+    ("Hello from the robot.", 5),
+    ("A" * 278 + "12", 279),  # 280 characters is a complete bounded quote.
+    ("A" * 279 + "12", 280),
+    ("A" * 279 + "12", 281),
+    ("B" * 800 + "34", 280),
+    ("B" * 800 + "34", 802),
+])
 async def test_native_duplex_speech_text_enters_dialogue_only_after_opus_stop(
-    native, monkeypatch, spoken,
+    native, monkeypatch, spoken, delta_width,
 ):
     """Real upstream text events + audio delivery give next turn continuity."""
     module, bridge = native
@@ -6409,10 +6417,11 @@ async def test_native_duplex_speech_text_enters_dialogue_only_after_opus_stop(
                       "metadata": {"duplex_event": {"epoch": 0}}}},
         {"type": "response.output_text.delta", "response_id": "native_1",
          "delta": "Model text guess"},
-        {"type": "response.output_audio_transcript.delta",
-         "response_id": "native_1", "delta": spoken[:-1]},
-        {"type": "response.output_audio_transcript.delta",
-         "response_id": "native_1", "delta": spoken[-1:]},
+        *[
+            {"type": "response.output_audio_transcript.delta",
+             "response_id": "native_1", "delta": spoken[start:start + delta_width]}
+            for start in range(0, len(spoken), delta_width)
+        ],
         {"type": "response.output_audio.delta", "response_id": "native_1",
          "format": "pcm16", "sample_rate_hz": 24000,
          "delta": pcm, "metadata": {"epoch": 0}},
@@ -6449,8 +6458,12 @@ async def test_native_duplex_speech_text_enters_dialogue_only_after_opus_stop(
         if 0 < len(spoken) <= 280:
             assert message.endswith(spoken)
         else:
-            assert "no matching spoken transcript" in message and "AAA" not in message
+            assert "no matching spoken transcript" in message
+            assert session._tool_dialogue[-1][2] == ""
         assert "Model text guess" not in message
+        if spoken:
+            assert session._spoken_queue.get_nowait()[1] == spoken[:200]
+        assert session._spoken_queue.empty()
     finally:
         session.closed = True
         playing.cancel()
