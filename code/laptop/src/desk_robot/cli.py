@@ -18,6 +18,7 @@ import httpx
 
 from .body_setup import USBReplyError
 from .calibration import Calibration
+from .command_framing import command_ack_matches, expected_ack
 from .config import RobotConfig, Settings, api_credentials, load_settings, read_private_env, secret
 from .conversation import conversation_turns
 from .operations import OperationError
@@ -652,6 +653,10 @@ def main() -> None:
             result = asyncio.run(request(args, settings))
             if args.action == "status":
                 exit_code = _status_exit_code(result, args.robot)
+            elif args.action == "stop" and not command_ack_matches(
+                result, args.robot, expected_ack("halt"),
+            ):
+                p.exit(1, "Coordinator STOP acknowledgement invalid; completion unconfirmed.\n")
         print(json.dumps(result, indent=2))
         if exit_code:
             p.exit(exit_code)
