@@ -327,8 +327,8 @@ class HttpHead:
         self, method: str, path: str, *, extra_headers: dict[str, str] | None = None, **kwargs,
     ) -> httpx.Response:
         loop = asyncio.get_running_loop()
-        continuous_deadline = sleep_clock.continuous_monotonic() + _REQUEST_DEADLINE_SECONDS
         try:
+            continuous_deadline = sleep_clock.continuous_monotonic() + _REQUEST_DEADLINE_SECONDS
             async with asyncio.timeout(_REQUEST_DEADLINE_SECONDS) as deadline:
                 response = await self.client.request(
                     method,
