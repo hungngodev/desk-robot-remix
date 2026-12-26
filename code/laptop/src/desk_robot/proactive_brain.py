@@ -168,7 +168,7 @@ async def proactive_memory_recall_receipt(
     loop = asyncio.get_running_loop()
     deadline = loop.time() + 1.5
 
-    has_pending = getattr(owner, "_has_pending_memory_mutations", None)
+    has_pending = getattr(conversation, "_has_pending_memory_mutations", None)
 
     def require_current() -> None:
         if loop.time() >= deadline:
