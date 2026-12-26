@@ -403,9 +403,17 @@ def test_health_does_not_turn_missing_room_usb_into_simulation(settings, tokens)
     async def noop():
         pass
 
+    robot_id = settings.robots[0].id
+
+    async def robot_status():
+        return {"robot_id": robot_id, "armed": False}
+
     runtime = SimpleNamespace(
         start=noop, close=noop, _closed=False,
         room_feed=SimpleNamespace(last_error="SerialException"),
+        coordinator=SimpleNamespace(
+            robot=settings.robot, heads={robot_id: SimpleNamespace(status=robot_status)},
+        ),
     )
     operator = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
     with TestClient(create_app(settings, runtime=runtime)) as client:
@@ -420,7 +428,33 @@ def test_health_does_not_turn_missing_room_usb_into_simulation(settings, tokens)
                 {"code": "room_usb_unavailable"},
             ],
         }
+        status_url = f"/v1/robots/{robot_id}/status"
+        runtime.room_feed.last_error = "Room observation callback failed: RuntimeError"
+        response = client.get(status_url, headers=operator)
+        assert response.status_code == 200
+        assert response.json()["health"]["room_station"] == "callback_error"
+
         runtime.room_feed.last_error = None
+        response = client.get("/v1/health", headers=operator)
+        assert {"code": "room_usb_unavailable"} not in response.json()["warnings"]
+        runtime.room_station_degraded = True
+        response = client.get("/v1/health", headers=operator)
+        assert response.status_code == 200
+        assert response.json()["runtime_ready"] is True
+        assert response.json()["warnings"].count({"code": "room_usb_unavailable"}) == 1
+        response = client.get(status_url, headers=operator)
+        assert response.status_code == 200
+        assert response.json()["health"] == {
+            "head": "responded", "body": "status_received",
+            "room_station": "unavailable", "state": "degraded",
+            "physical_acceptance_pass": False,
+        }
+
+        runtime.room_feed = None
+        runtime.room_station_last_error = "pyserial_unavailable"
+        response = client.get(status_url, headers=operator)
+        assert response.status_code == 200
+        assert response.json()["health"]["room_station"] == "not_started"
         response = client.get("/v1/health", headers=operator)
         assert {"code": "room_usb_unavailable"} not in response.json()["warnings"]
         runtime._fatal_service_error = RuntimeError("service stopped")
