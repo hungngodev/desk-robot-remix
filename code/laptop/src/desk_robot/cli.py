@@ -21,6 +21,7 @@ from .calibration import Calibration
 from .config import RobotConfig, Settings, api_credentials, load_settings, read_private_env, secret
 from .conversation import conversation_turns
 from .operations import OperationError
+from .private_files import parse_private_env
 from .runtime import Runtime
 from .serial_device import require_local_serial_device
 
@@ -49,14 +50,7 @@ def write_secrets(path: Path, settings: Settings, *, add_missing: bool = False) 
         os.fchmod(out.fileno(), 0o600)
         out.seek(0)
         content = out.read()
-        existing = {}
-        for line in content.splitlines():
-            if line.strip() and not line.lstrip().startswith("#") and "=" in line:
-                name, value = line.split("=", 1)
-                if name in names:
-                    if name in existing or not value.strip():
-                        raise ValueError(f"Repair the duplicate or empty credential {name} first")
-                    existing[name] = value
+        existing = parse_private_env(content)
         missing = sorted(names - existing.keys())
         if missing:
             if not content:
