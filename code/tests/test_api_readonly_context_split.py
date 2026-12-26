@@ -539,6 +539,45 @@ def test_live_context_private_revision_is_scoped_and_consent_gated(settings):
         assert revoked.json()["private_memory_generation"] is None
 
 
+def test_native_context_reports_effective_transcript_permission_after_memory_revoke(
+    settings, tokens,
+):
+    from desk_robot.config import Settings
+    from desk_robot.multimodal import CameraFrameHub
+    from fastapi.testclient import TestClient
+
+    robot = settings.robots[0]
+    settings = Settings(
+        robots=[robot], mode="hardware", voice_vision_tools_enabled=True,
+        voice_memory_tools_enabled=True, voice_transcript_memory_enabled=True,
+        memory_dir=settings.memory_dir,
+    )
+
+    async def close():
+        pass
+
+    runtime = SimpleNamespace(
+        coordinator=SimpleNamespace(robot=settings.robot, jobs={}),
+        multimodal=SimpleNamespace(hub=CameraFrameHub([robot.id])),
+        conversation=SimpleNamespace(_private_memory_generation={robot.id: 7}),
+        close=close,
+    )
+    prefix = f"/v1/pet/{robot.id}"
+    auth = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    startup_headers = {**auth, "X-Desk-Robot-Omni-Context": "policy-only"}
+    with TestClient(create_app(settings, runtime=runtime)) as client:
+        for enabled in (True, False, True):
+            settings.voice_memory_tools_enabled = enabled
+            startup = client.get(f"{prefix}/omni-context", headers=startup_headers)
+            live = client.get(f"{prefix}/interaction-context", headers=auth)
+            assert startup.status_code == live.status_code == 200
+            assert startup.json()["memory_enabled"] is enabled
+            assert live.json()["memory_tools_enabled"] is enabled
+            assert startup.json()["transcript_memory_enabled"] is enabled
+            assert live.json()["transcript_memory_enabled"] is enabled
+            assert settings.voice_transcript_memory_enabled is True
+
+
 def test_readonly_voice_planner_drops_room_context_after_opt_out(settings):
     """Slow model planning cannot turn revoked USB room data into a reply."""
     import time
