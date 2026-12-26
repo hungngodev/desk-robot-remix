@@ -2248,8 +2248,8 @@ async def test_group_history_expires_from_last_transition_across_sleep(
             nonlocal elapsed
             elapsed += 50
             # The task still owns its speaking and waiting goals beyond 45 s.
-            assert owner.active_dialogue_timeline(first)
-            assert owner.active_dialogue_timeline(peer)
+            assert owner.group_activity_timeline(first)[0]["status"] == "speaking"
+            assert owner.group_activity_timeline(peer)[0]["status"] == "waiting"
             if outcome == "interrupted":
                 raise asyncio.CancelledError
             if outcome == "failed":
@@ -2265,7 +2265,7 @@ async def test_group_history_expires_from_last_transition_across_sleep(
             with pytest.raises(error):
                 await turn
 
-        assert owner.active_dialogue_timeline(first) == []
+        assert owner.group_activity_timeline(first)[0]["status"] == outcome
         assert owner.group_activity_timeline(outsider) == []
         assert owner.group_activity_timeline(peer)[0]["age_ms"] == 0
         assert owner.group_activity_timeline(peer, now=awake - 1) == []

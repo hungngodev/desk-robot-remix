@@ -272,7 +272,7 @@ async def test_cancelled_conversation_marks_attention_interrupted_not_played(set
     ended = ledger.timeline(ids[0], time.monotonic())
     assert "Earlier interrupted conversation" in ended[0]["content"]
     assert "Earlier speech transmitted" not in ended[0]["content"]
-    assert conversation.active_dialogue_timeline(ids[0]) == []
+    assert conversation.group_activity_timeline(ids[0])[0]["status"] == "interrupted"
     release.set()
 
 
