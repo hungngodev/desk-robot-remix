@@ -12,7 +12,7 @@ from collections.abc import AsyncIterable, AsyncIterator
 
 from .json_strict import loads_strict
 
-_TITLES = re.compile(r"\b(?:Mr|Mrs|Ms|Dr|Prof|TS|ThS|GS|PGS)\.\Z", re.IGNORECASE)
+_NAME_ABBREVIATIONS = re.compile(r"\b(?:(?i:Mr|Mrs|Ms|Dr|Prof|TS|ThS|GS|PGS)|TP)\.\Z")
 _END = re.compile(r"""(?:[.!?。！？]+|…+)["'”’»」』）)\]}]*""")
 
 
@@ -45,16 +45,16 @@ def _cut(buffer: str, target: int) -> tuple[str, str] | None:
             break
         if not buffer[end].isspace() and buffer[mark.start()] not in "。！？":
             continue
-        if mark[0] == "." and _TITLES.search(buffer, 0, end):
+        if mark[0] == "." and _NAME_ABBREVIATIONS.search(buffer, 0, end):
             continue
         return buffer[:end], buffer[end:]
-    # A run-on can split before a title but not between the title and name.
+    # A run-on can split before an abbreviation but not between it and the name.
     # The preceding sentence's gap is neither a word nor part of the TTS budget.
     start = len(buffer) - len(buffer.lstrip())
     if len(buffer) >= start + target:
         for end in range(min(len(buffer) - 1, start + target), start + target // 2, -1):
             if (buffer[end] == " " and not buffer[end - 1].isspace()
-                    and not _TITLES.search(buffer, 0, end)):
+                    and not _NAME_ABBREVIATIONS.search(buffer, 0, end)):
                 return buffer[:end], buffer[end:]
     return None
 
