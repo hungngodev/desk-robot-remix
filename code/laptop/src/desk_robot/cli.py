@@ -259,7 +259,7 @@ async def _request_live_read(
     if settings.mode != "hardware":
         raise ValueError("Live camera tools require a physical XIAO head")
     _configured_robot(settings, args.robot)  # Validate configured robot identity.
-    if args.action in ("look", "situation") and not settings.voice_vision_tools_enabled:
+    if args.action == "look" and not settings.voice_vision_tools_enabled:
         raise ValueError("Live vision consent is disabled in local configuration")
     if args.action == "look":
         question = args.question.strip()
