@@ -1065,7 +1065,7 @@ async def test_expired_timed_quiet_disk_failure_does_not_stop_activity(
 ):
     from desk_robot import conversation as conversation_mod
 
-    fleet.pet_quiet_hours = None
+    fleet = fleet.model_copy(update={"pet_quiet_hours": None})
     rid, peer = (robot.id for robot in fleet.robots[:2])
     memory = MemoryStore(tmp_path, [robot.id for robot in fleet.robots])
     conversation = Conversation(fleet, None, SimulatedSpeaker(), memory=memory)
