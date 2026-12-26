@@ -47,6 +47,9 @@ def fleet_device_and_voice_maps(robots: list[dict]) -> tuple[dict[str, str], dic
                 or not isinstance(voice, str)
                 or re.fullmatch(r"[a-z]{2}_[a-z][a-z0-9_]{0,31}", voice) is None):
             raise ValueError("Provisioned robot needs an ID, device and Kokoro voice")
+        # Python also treats U+001C..U+001F as spaces; the Mac device field does not.
+        if re.fullmatch(r"[\S\x1c-\x1f]+", device) is None:
+            raise ValueError("Configured device_id must not contain whitespace")
         assert isinstance(robot_id, str)
         device_key = device_identity_key(device)
         if (not valid_unique_robot_ids([*devices.keys(), robot_id])
