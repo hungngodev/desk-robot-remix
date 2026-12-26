@@ -404,7 +404,7 @@ def _numbered_locations(text: str) -> frozenset[tuple[str, str]]:
         label = match["english"]
         after = match.end()
         if label is not None:
-            if _ENGLISH_LOCATOR_UNIT.match(canonical, after):
+            if match["separator"] != "#" and _ENGLISH_LOCATOR_UNIT.match(canonical, after):
                 continue
         else:
             label = "ngăn kéo"
