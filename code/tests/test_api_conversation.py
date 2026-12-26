@@ -1,4 +1,5 @@
 import asyncio
+import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -9,6 +10,7 @@ from unittest.mock import create_autospec
 
 import httpx
 import pytest
+from desk_robot import runtime as runtime_module
 from desk_robot.api import create_app
 from desk_robot.brain_context import compose_brain_context
 from desk_robot.config import load_settings
@@ -2942,6 +2944,112 @@ async def test_unrelated_pet_memory_revision_does_not_cancel_group(tmp_path):
     owner = Conversation(settings, Chat(), speaker, memory=store)
     transcript = await owner.run(ids[:2], "Continue", 2)
     assert len(transcript) == 2 and len(speaker.spoken) == 2
+
+
+@pytest.mark.parametrize("failure", ["ollama_connection", "ollama_model", "kokoro_timeout"])
+async def test_operator_group_reports_backend_unavailable_and_releases_speaker(
+    settings, tokens, monkeypatch, failure,
+):
+    settings.mode = "hardware"
+    settings.fleet_text_sharing_enabled = True
+    for robot in settings.robots:
+        robot.device_id = f"head-{robot.id}"
+    monkeypatch.setenv(settings.speech_bridge_token_env, "s" * 40)
+    routes = []
+    lease = None
+    failing = True
+
+    async def backend(request):
+        nonlocal lease
+        path = request.url.path
+        routes.append(path)
+        payload = json.loads(request.content)
+        if path == "/api/chat":
+            assert payload["stream"] is True
+            if failing and failure == "ollama_connection":
+                raise httpx.ConnectError("private backend address", request=request)
+            if failing and failure == "ollama_model":
+                return httpx.Response(404, text="private missing model")
+            return httpx.Response(200, text=json.dumps({
+                "message": {"role": "assistant", "content": "I heard you."},
+                "done": True, "done_reason": "stop",
+            }) + "\n")
+        if path == "/v1/audio/speech":
+            if failing and failure == "kokoro_timeout":
+                raise httpx.ReadTimeout("private speech provider address", request=request)
+            return httpx.Response(200, content=b"RIFF")
+        if path == "/session":
+            if payload["enabled"]:
+                assert lease is None
+                lease = payload["lease_id"]
+            else:
+                assert lease == payload["lease_id"]
+                lease = None
+            return httpx.Response(200, json={
+                "device_ids": sorted(payload["device_ids"]),
+                "enabled": payload["enabled"], "lease_id": payload["lease_id"],
+                "expires_in_seconds": 60 if payload["enabled"] else 0,
+            })
+        if path == "/interrupt":
+            return httpx.Response(200, json={
+                "device_id": payload["device_id"], "interrupted": True,
+                "head_flush_requested": True, "head_flush_acknowledged": True,
+                "head_queue_drained": True, "queued_pcm_samples": 0,
+                "flush_generation": int(failing and failure == "kokoro_timeout"),
+            })
+        if path == "/speak":
+            assert payload["lease_id"] == lease
+            return httpx.Response(200, json={
+                "device_id": payload["device_id"], "transmitted": True,
+                "physical_playback_verified": False,
+            })
+        raise AssertionError(path)
+
+    async def absent_unrelated_devices():
+        pass
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(backend)) as transports:
+        monkeypatch.setattr(
+            runtime_module, "httpx", SimpleNamespace(AsyncClient=lambda **_: transports),
+        )
+        runtime = await runtime_module.Runtime.create(settings)
+        monkeypatch.setattr(runtime, "start", absent_unrelated_devices)
+        monkeypatch.setattr(runtime.coordinator, "close", absent_unrelated_devices)
+        app = create_app(settings, runtime)
+        headers = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
+        body = {
+            "robot_ids": [r.id for r in settings.robots],
+            "topic": "Compare what you each noticed",
+            "utterances": 2,
+        }
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+                base_url="http://test", headers=headers,
+            ) as client,
+        ):
+            response = await client.post("/v1/conversation", json=body)
+            assert routes == [
+                "/session", "/api/chat",
+                *(["/v1/audio/speech"] if failure == "kokoro_timeout" else []),
+                "/interrupt", "/session",
+            ]
+            assert lease is None
+            assert runtime.conversation.active is None
+            assert not runtime.conversation.speaker_stop_unconfirmed
+            assert not runtime.conversation.speaker.lease_retirement_uncertain
+            assert response.status_code == 503
+            assert response.json() == {"detail": "Conversation backend unavailable"}
+
+            failing = False
+            response = await client.post("/v1/conversation", json=body)
+            assert response.status_code == 200
+            assert response.json()["transcript"] == [
+                {"robot_id": robot_id, "text": "I heard you."} for robot_id in body["robot_ids"]
+            ]
+            assert response.json()["physical_playback_verified"] is False
+            assert lease is None
 
 
 def test_operator_group_api_requires_peer_sharing_before_interrupting(
