@@ -32,7 +32,7 @@ def _settings(**overrides):
 
 def _invoke(monkeypatch, settings, action):
     monkeypatch.setattr(cli, "load_settings", lambda _: settings)
-    monkeypatch.setattr(cli, "load_env", lambda _: None)
+    monkeypatch.setattr(cli, "load_env", lambda _path, *, missing_ok: None)
     monkeypatch.setattr(sys, "argv", ["desk-robot", action])
     cli.main()
 
