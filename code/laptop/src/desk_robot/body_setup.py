@@ -325,6 +325,8 @@ def _measure_open_jaw_baseline_adc(port, *, pause=time.sleep) -> int:
 
 def configure_jaw(port, limits: JawLimits, *, pause=time.sleep) -> dict:
     """Commit jaw endstops and open ADC baseline/force thresholds to WROOM NVS."""
+    position_command = f"caljaw {limits.open_deg} {limits.closed_deg}"
+    _local_setup_ack(position_command)
     transact_serial(port, "disarm")
     _require_disarmed_detached(port)
     baseline = (
@@ -332,12 +334,9 @@ def configure_jaw(port, limits: JawLimits, *, pause=time.sleep) -> dict:
         if limits.baseline_adc is not None
         else _measure_open_jaw_baseline_adc(port, pause=pause)
     )
-    for command in (
-        "caljawreset",
-        f"caljaw {limits.open_deg} {limits.closed_deg}",
-        f"caljawforce {baseline} {limits.force_sign} {limits.max_delta_adc}",
-        "caljawcommit",
-    ):
+    force_command = f"caljawforce {baseline} {limits.force_sign} {limits.max_delta_adc}"
+    _local_setup_ack(force_command)  # Validate both replacements before clearing saved limits.
+    for command in ("caljawreset", position_command, force_command, "caljawcommit"):
         transact_serial(port, command)
     return {
         "stage": "jaw",
@@ -355,13 +354,11 @@ def configure_directional_clearance(
 ) -> dict:
     """Commit side and rear ToF clearance minimums and freshness to WROOM NVS."""
     cfg = DirectionalClearanceLimits() if limits is None else limits
+    direction_command = f"caldir {cfg.left_mm} {cfg.right_mm} {cfg.rear_mm} {cfg.freshness_ms}"
+    _local_setup_ack(direction_command)  # Validate replacement before clearing saved limits.
     transact_serial(port, "disarm")
     _require_disarmed_detached(port)
-    for command in (
-        "caldirreset",
-        f"caldir {cfg.left_mm} {cfg.right_mm} {cfg.rear_mm} {cfg.freshness_ms}",
-        "caldircommit",
-    ):
+    for command in ("caldirreset", direction_command, "caldircommit"):
         transact_serial(port, command)
     return {
         "stage": "direction",

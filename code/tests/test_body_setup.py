@@ -261,6 +261,25 @@ def test_guided_floor_lift_and_jaw_setup_with_measured_adc_baseline():
     ]
 
 
+@pytest.mark.parametrize(("limits", "jaw_adc"), [
+    (JawLimits(59, 105, 1, 1500), 1420),
+    (JawLimits(65, 105, 1, 1500, 32765), 1420),
+    (JawLimits(65, 105, 1, 1500), 32000),
+])
+def test_invalid_jaw_replacement_sends_no_reset_command(limits, jaw_adc):
+    port = SetupPort(jaw_adc=jaw_adc)
+    with pytest.raises(ValueError, match="outside firmware bounds"):
+        configure_jaw(port, limits, pause=lambda _: None)
+    assert set(port.writes) <= {"disarm", "status", "aux"}
+
+
+def test_invalid_directional_replacement_sends_no_reset_command():
+    port = SetupPort()
+    with pytest.raises(ValueError, match="outside firmware bounds"):
+        configure_directional_clearance(port, DirectionalClearanceLimits(left_mm=0))
+    assert port.writes == []
+
+
 @pytest.mark.parametrize("reply", [b"OK calfloor\n", b"OK calfloor channel=1\n"])
 def test_guided_floor_setup_requires_ack_for_the_requested_lane(monkeypatch, reply):
     from desk_robot import body_setup
