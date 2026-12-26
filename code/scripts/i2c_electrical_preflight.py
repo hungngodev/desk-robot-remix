@@ -16,7 +16,11 @@ import re
 from fractions import Fraction
 from pathlib import Path
 
-from desk_robot.json_strict import make_nonfinite_rejector, make_unique_pairs_hook
+from desk_robot.json_strict import (
+    is_nonnegative_finite_number,
+    make_nonfinite_rejector,
+    make_unique_pairs_hook,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 PLAN = ROOT / "docs/hardware/full-feature-plan.json"
@@ -225,13 +229,7 @@ def screen_selected_segment(upstream: dict, selected: dict) -> dict:
             if "measured_low_v" in part:
                 # A real low may be 0V; only reject bool/NaN/negative.
                 v = part["measured_low_v"]
-                if type(v) not in (float, int):
-                    raise ValueError(f"{label}.{line}.measured_low_v invalid")
-                try:
-                    valid_low = math.isfinite(v) and v >= 0
-                except OverflowError:
-                    valid_low = False
-                if not valid_low:
+                if not is_nonnegative_finite_number(v):
                     raise ValueError(f"{label}.{line}.measured_low_v invalid")
                 measured_lows.append(float(v))
         if not pullups:
