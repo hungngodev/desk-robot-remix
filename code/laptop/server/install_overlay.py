@@ -283,7 +283,7 @@ def overlay_sources() -> dict[str, str]:
         names.add(path.name)
     return {
         (f"plugins_func/functions/{name}" if name == "desk_robot_tools.py" else name):
-        (overlay / name).read_text()
+        (overlay / name).read_text(encoding="utf-8")
         for name in sorted(names)
     }
 
@@ -291,7 +291,7 @@ def overlay_sources() -> dict[str, str]:
 def files(root):
     changes = {}
     path = "core/connection.py"
-    source = (root / path).read_text()
+    source = (root / path).read_text(encoding="utf-8")
     source = once(
         source,
         "            self.websocket = ws",
@@ -330,7 +330,7 @@ def files(root):
         )
     changes[path] = source
     path = "core/api/vision_handler.py"
-    source = (root / path).read_text()
+    source = (root / path).read_text(encoding="utf-8")
     source = once(
         source,
         '            select_vllm_module = current_config["selected_module"].get("VLLM")\n'
@@ -343,7 +343,7 @@ def files(root):
     )
     changes[path] = source
     path = "core/websocket_server.py"
-    source = (root / path).read_text()
+    source = (root / path).read_text(encoding="utf-8")
     source = once(
         source,
         "        finally:\n            # 强制关闭连接",
@@ -351,7 +351,7 @@ def files(root):
     )
     changes[path] = source
     path = "core/handle/receiveAudioHandle.py"
-    source = (root / path).read_text()
+    source = (root / path).read_text(encoding="utf-8")
     source = once(
         source,
         "    # 服务端AEC功能需要实时触发打断",
@@ -418,7 +418,7 @@ def files(root):
     )
     changes[path] = source
     path = "app.py"
-    source = (root / path).read_text()
+    source = (root / path).read_text(encoding="utf-8")
     source = once(
         source,
         "    ws_server = WebSocketServer(config)",
@@ -436,23 +436,23 @@ def files(root):
     # Reuse the same vLLM Omni protocol from the Mac package.
     changes["desk_robot_omni_wire.py"] = (
         HERE.parent / "src/desk_robot/realtime_omni_protocol.py"
-    ).read_text()
+    ).read_text(encoding="utf-8")
     changes["desk_robot_personality_policy.py"] = once(
-        (HERE.parent / "src/desk_robot/personality_policy.py").read_text(),
+        (HERE.parent / "src/desk_robot/personality_policy.py").read_text(encoding="utf-8"),
         "from .sensor_event_contract import is_finite_number",
         "from desk_robot_json_strict import is_finite_number",
     )
     path = "core/providers/tools/server_plugins/plugin_executor.py"
-    changes[path] = patch_plugin_executor((root / path).read_text())
+    changes[path] = patch_plugin_executor((root / path).read_text(encoding="utf-8"))
     path = "core/providers/tools/unified_tool_handler.py"
-    changes[path] = patch_unified_tool_handler((root / path).read_text())
+    changes[path] = patch_unified_tool_handler((root / path).read_text(encoding="utf-8"))
     path = "core/handle/intentHandler.py"
-    changes[path] = patch_intent_speech_guard((root / path).read_text())
+    changes[path] = patch_intent_speech_guard((root / path).read_text(encoding="utf-8"))
     # Pinned Xiaozhi (MIT) reuses the ASR instance across listen modes.
     # Snapshot the mode before connecting; never change later tasks' silence.
     path = "core/providers/asr/aliyunbl_stream.py"
     source = once(
-        (root / path).read_text(),
+        (root / path).read_text(encoding="utf-8"),
         '            if conn.client_listen_mode == "manual":\n'
         '                self.max_sentence_silence = 6000',
         '            manual = conn.client_listen_mode == "manual"',
@@ -606,7 +606,7 @@ def _publish_overlay(output: Path, writes: dict[Path, str]) -> None:
             relative = path.relative_to(output)
             staged = stage / "new" / relative
             staged.parent.mkdir(parents=True, exist_ok=True)
-            staged.write_text(source)
+            staged.write_text(source, encoding="utf-8")
             backup = None
             if path.exists():
                 backup = stage / "old" / relative

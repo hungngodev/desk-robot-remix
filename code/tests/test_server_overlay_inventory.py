@@ -1,6 +1,7 @@
 import hashlib
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -119,7 +120,7 @@ def test_generated_omni_wire_matches_mac_protocol_and_manifest(installer, tmp_pa
     ):
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("# unrelated upstream fixture\n")
+        path.write_text("# Pinned upstream fixture: 声音\n", encoding="utf-8")
     subprocess.run(["git", "init", "-q"], cwd=upstream, check=True)
     subprocess.run(["git", "add", "."], cwd=upstream, check=True)
     subprocess.run(
@@ -178,7 +179,7 @@ def _setup_overlay_repo(tmp_path: Path, installer, monkeypatch) -> tuple[object,
     ):
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("# unrelated upstream fixture\n")
+        path.write_text("# Pinned upstream fixture: 声音\n", encoding="utf-8")
     subprocess.run(["git", "init", "-q"], cwd=upstream, check=True)
     subprocess.run(["git", "add", "."], cwd=upstream, check=True)
     subprocess.run(
@@ -335,3 +336,36 @@ def test_failed_refresh_keeps_prior_install_and_retry(installer, tmp_path, monke
     assert first.stat().st_mode & 0o777 == 0o750
     assert private.read_bytes() == original[private]
     assert private.stat().st_mode & 0o777 == 0o600
+
+
+def test_overlay_installs_utf8_source_under_ascii_locale(
+    installer, tmp_path, monkeypatch, offline_git,
+):
+    module, upstream = _setup_overlay_repo(tmp_path, installer, monkeypatch)
+    output = tmp_path / "installed"
+    name = "desk_robot_bridge.py"
+    payload = "# Xin chào\n".encode("utf-8")
+    (installer[1] / name).write_bytes(payload)
+    subprocess.run(
+        [sys.executable, "-X", "utf8=0", "-c", '''
+import codecs
+import locale
+from pathlib import Path
+import runpy
+import sys
+
+assert codecs.lookup(locale.getpreferredencoding(False)).name == "ascii"
+script, here, pin, upstream, output = sys.argv[1:]
+functions = runpy.run_path(script)
+install = functions["install"]
+install.__globals__.update(HERE=Path(here), PIN=pin, once=lambda source, old, new: source)
+install(Path(upstream), Path(output))
+functions["verify_installed_overlay"](Path(upstream), Path(output))
+''', str(ROOT / "laptop/server/install_overlay.py"), str(module.HERE), module.PIN,
+         str(upstream), str(output)],
+        check=True,
+        env={**os.environ, "LC_ALL": "C", "PYTHONCOERCECLOCALE": "0"},
+    )
+    assert (output / "main/xiaozhi-server" / name).read_bytes() == payload
+    marker = output / ".desk-robot-server-overlay.json"
+    assert json.loads(marker.read_bytes())[name] == hashlib.sha256(payload).hexdigest()
