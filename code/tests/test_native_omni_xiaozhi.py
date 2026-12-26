@@ -14232,6 +14232,42 @@ async def test_native_readonly_batch_launches_arrival_before_slow_look_without_d
     assert reads._carry_out == [("look", {"question": "Again?"}, 0, 0)]
 
 
+async def test_native_initial_clock_failure_keeps_unavailable_clause(native, monkeypatch):
+    module, _ = native
+    session = _fleet_read_session(native, "clock-failure")
+    reads = module._TurnReads(voice=session._voice_turn_generation())
+    fail_start = True
+    calls = []
+
+    def clock():
+        nonlocal fail_start
+        if fail_start:
+            fail_start = False
+            raise OSError("start clock unavailable")
+        return 100.0
+
+    async def call(_conn, route, _payload):
+        calls.append(route)
+        return {"robot_id": session.robot, "armed": False, "safety": {"fault": "none"}}
+
+    monkeypatch.setattr(module, "continuous_monotonic", clock)
+    await _patch_plugins_tools(monkeypatch, call)
+    assert await session._run_readonly_batch(
+        [("look", {"question": "Cup?"}, 0, 0)], reads=reads,
+    ) == []
+    assert calls == []
+    facts = await session._run_readonly_batch([("status", {}, 0, 0)], reads=reads)
+    assert calls == ["status"]
+    assert [fact["source"] for fact in facts] == ["mac_tool_execution_unavailable", "wroom_status"]
+    assert facts[0] == {
+        "source": "mac_tool_execution_unavailable",
+        "route": "look",
+        "available": False,
+        "physical_action_verified": False,
+    }
+    assert facts[1]["armed"] is False
+
+
 async def test_native_planner_unavailable_speaks_limitation_while_empty_or_late_stay_silent(
     native, monkeypatch,
 ):
