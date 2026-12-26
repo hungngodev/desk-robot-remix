@@ -500,3 +500,92 @@ async def test_proactive_comparison_rejects_near_flat_latest_image(condition):
         recovered = await scene.compare(_jpeg(images[condition]), _jpeg(_clear()))
         assert recovered is not None
         assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["status", "aux_status"])
+@pytest.mark.parametrize(("travel_s", "fresh"), [(1.4375, True), (1.5, False), (4.0, False)])
+async def test_proactive_head_read_does_not_renew_timeout_after_sleep(
+    fleet, tmp_path, monkeypatch, tool, travel_s, fresh,
+):
+    from desk_robot.brain_context import compose_brain_context
+    from desk_robot.conversation import Conversation
+    from desk_robot.memory import MemoryStore
+    from desk_robot.simulator import SimulatedScene, SimulatedSpeaker
+
+    rid = fleet.robots[0].id
+    awake, continuous = 100.0, 500.0
+    reads, decisions, received = [], [], []
+    raw = {"robot_id": rid, "armed": False}
+    if tool == "aux_status":
+        raw.update(
+            force={"boot_id": 7}, proximity={"boot_id": 7},
+            bmp280={
+                "present": True, "valid": True, "chip_id": 0x58, "seq": 9,
+                "age_ms": 10, "pressure_pa": 101200, "temp_centi": 2300,
+            },
+        )
+
+    async def read():
+        nonlocal awake, continuous
+        reads.append(tool)
+        awake += 0.125
+        continuous += travel_s
+        return raw
+
+    async def decide(history, *, tools):
+        decisions.append(tools)
+        if len(decisions) == 1:
+            assert tool in tools
+            return {"action": "inspect", "text": "", "tool": tool}
+        assert tools == () and history[-1]["role"] == "tool"
+        assert history[-1]["tool_name"] == tool
+        received.append(json.loads(history[-1]["content"]))
+        return {"action": "silence", "text": "", "tool": "none"}
+
+    memory = MemoryStore(tmp_path, [robot.id for robot in fleet.robots])
+    speaker = SimulatedSpeaker()
+    conv = Conversation(fleet, SimpleNamespace(proactive_decision=decide), speaker, memory=memory)
+    pet = PetController(
+        fleet, {rid: SimpleNamespace(**{tool: read})}, conv, memory, SimulatedScene(),
+    )
+    state = pet.states[rid]
+    state.enabled = True
+    pet.set_voice_monitor_ready(True)
+    evidence = pet_module.ProactiveEvidence()
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(pet_module, "time", SimpleNamespace(
+                monotonic=lambda: awake, time=pet_module.time.time,
+            ))
+            patch.setattr(pet_module, "continuous_monotonic", lambda: continuous)
+            assert await pet._generate_proactive_line(
+                rid, SceneChange("touch_tap", "A touch on the pad", 1.0),
+                compose_brain_context((), (), []), offered_at=awake,
+                offered_continuous_at=continuous, evidence=evidence,
+                model_context_permitted=lambda: True,
+            ) is None
+        assert reads == [tool] and not speaker.spoken
+        assert len(decisions) == (2 if fresh else 1)
+        if not fresh:
+            assert received == [] and evidence.receipt is None
+            assert not pet._proactive_aux_cursors
+            assert state.last_initiative_suppression == "read_only_tool_unavailable"
+        else:
+            receipt, = received
+            assert receipt == evidence.receipt
+            assert receipt["received_at"] == 100.125
+            assert receipt["received_continuous_at"] == 501.4375
+            assert receipt["verified_motion"] is receipt["verified_charging"] is False
+            if tool == "status":
+                assert receipt["data"] == {"armed": False}
+            else:
+                assert receipt["data"] == {"bmp280": {
+                    "pressure_pa": 101200, "physically_verified": False,
+                }}
+                assert pet._proactive_aux_cursors[(rid, "bmp280")] == (7, 9)
+    finally:
+        try:
+            await pet.close()
+        finally:
+            conv.memory_admission.close()
