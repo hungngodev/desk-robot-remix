@@ -396,7 +396,7 @@ def test_spatial_invalidation_failure_does_not_skip_fleet_shutdown(monkeypatch):
         runtime.coordinator = SimpleNamespace(
             close=AsyncMock(), shutdown_stop_failures={}
         )
-        runtime.spatial = SimpleNamespace(invalidate_robot=invalidate)
+        runtime.spatial = SimpleNamespace(invalidate_robot=invalidate, close=AsyncMock())
         runtime.pet = SimpleNamespace(
             close=AsyncMock(), set_voice_monitor_ready=lambda ready: None,
         )
@@ -423,6 +423,7 @@ def test_spatial_invalidation_failure_does_not_skip_fleet_shutdown(monkeypatch):
                 speaker.monitor_lost.assert_any_await(robot)
             runtime.coordinator.close.assert_awaited_once()
             runtime.pet.close.assert_awaited_once()
+            runtime.spatial.close.assert_awaited_once()
             runtime.multimodal.close.assert_awaited_once()
             runtime.conversation.stop.assert_awaited_once()
             runtime.client.aclose.assert_awaited_once()
@@ -836,3 +837,68 @@ def test_runtime_room_acquisition_scope_and_outage_recovery_dual_clock(monkeypat
     monkeypatch.setattr(rt, "continuous_monotonic", lambda: 202.0)
     runtime._on_room_observation(obs, epoch=4, grant_generation=9)
     assert runtime._room_context_outage_active is False
+
+
+@pytest.mark.asyncio
+async def test_runtime_retains_timed_out_spatial_join_until_native_worker_stops(
+    settings, monkeypatch,
+):
+    runtime = await Runtime.create(settings)
+    spatial = runtime.spatial
+    executor = spatial._get_plan_executor()
+    shutdown = executor.shutdown
+    loop = asyncio.get_running_loop()
+    entered, joining, queued_retired = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    join_count = []
+
+    def worker():
+        loop.call_soon_threadsafe(entered.set)
+        release.wait()
+
+    def observe_shutdown(wait=True, *, cancel_futures=False):
+        if wait:
+            join_count.append(1)
+            loop.call_soon_threadsafe(joining.set)
+        shutdown(wait=wait, cancel_futures=cancel_futures)
+
+    active = executor.submit(worker)
+    queued = executor.submit(lambda: None)
+    queued.add_done_callback(lambda _: loop.call_soon_threadsafe(queued_retired.set))
+    real_wait = asyncio.wait
+    force_once = True
+
+    async def waiter(tasks, **kwargs):
+        nonlocal force_once
+        tasks = set(tasks)
+        if force_once and len(tasks) == 1:
+            (task,) = tasks
+            if (isinstance(task, asyncio.Task)
+                    and task.get_coro().__qualname__ == "SpatialRuntime.close"):
+                assert kwargs["timeout"] == 2.0
+                await asyncio.wait_for(joining.wait(), 5)
+                await asyncio.wait_for(queued_retired.wait(), 5)
+                force_once = False
+                return set(), tasks
+        return await real_wait(tasks, **kwargs)
+
+    monkeypatch.setattr(executor, "shutdown", observe_shutdown)
+    monkeypatch.setattr(asyncio, "wait", waiter)
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        with pytest.raises(TimeoutError, match="Spatial planner shutdown unconfirmed"):
+            await runtime.close()
+        assert runtime.client.is_closed and not runtime.process_shutdown_confirmed
+        assert queued.cancelled() and not active.done()
+        owned_join = spatial._plan_shutdown
+        assert owned_join is not None and not owned_join.done()
+        with pytest.raises(RuntimeError, match="Spatial planner is closed"):
+            spatial._get_plan_executor()
+        release.set()
+        await runtime.close()
+        assert runtime.process_shutdown_confirmed and active.done()
+        assert spatial._plan_shutdown is owned_join and owned_join.done()
+        assert join_count == [1]
+    finally:
+        release.set()
+        await asyncio.to_thread(shutdown, wait=True)
