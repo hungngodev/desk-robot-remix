@@ -495,21 +495,18 @@ def runtime_with_room():
     return runtime
 
 
-@pytest.mark.parametrize("failure", ["missing_serial", "invalid_soil", "invalid_port"])
+@pytest.mark.parametrize("failure", ["invalid_soil", "invalid_port"])
 async def test_room_preflight_failure_never_starts_camera(monkeypatch, failure):
     runtime = runtime_with_room()
-    if failure == "missing_serial":
-        runtime.settings.room_station_required = True
-    monkeypatch.setitem(sys.modules, "serial", None if failure == "missing_serial" else Mock())
+    monkeypatch.setitem(sys.modules, "serial", Mock())
     factory = Mock()
     monkeypatch.setattr("desk_robot.runtime.RoomSerialFeed", factory)
-    error = RuntimeError if failure == "missing_serial" else ValueError
     if failure == "invalid_soil":
         runtime.settings.room_station_soil_wet_adc = 3000
     if failure == "invalid_port":
         factory.side_effect = ValueError("Room station requires an explicit local serial device")
 
-    with pytest.raises(error):
+    with pytest.raises(ValueError):
         await runtime.start()
 
     runtime.multimodal.start_streams.assert_not_called()
@@ -519,11 +516,15 @@ async def test_room_preflight_failure_never_starts_camera(monkeypatch, failure):
         factory.assert_not_called()
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-async def test_valid_room_preflight_preserves_camera_and_reader(monkeypatch, enabled):
+@pytest.mark.parametrize(
+    ("enabled", "serial_available"), [(False, False), (True, True), (True, False)],
+)
+async def test_valid_room_preflight_preserves_camera_and_reader(
+    monkeypatch, enabled, serial_available,
+):
     runtime = runtime_with_room()
     runtime.settings.room_station_enabled = enabled
-    monkeypatch.setitem(sys.modules, "serial", Mock() if enabled else None)
+    monkeypatch.setitem(sys.modules, "serial", Mock() if serial_available else None)
     feed = SimpleNamespace(run=AsyncMock())
     factory = Mock(return_value=feed)
     monkeypatch.setattr("desk_robot.runtime.RoomSerialFeed", factory)
@@ -534,7 +535,7 @@ async def test_valid_room_preflight_preserves_camera_and_reader(monkeypatch, ena
     await runtime.start()
 
     runtime.multimodal.start_streams.assert_called_once_with()
-    if enabled:
+    if enabled and serial_available:
         assert [call[0] for call in order.mock_calls] == ["room", "camera"]
         assert runtime.room_feed is feed
         await runtime._room_task
@@ -543,6 +544,10 @@ async def test_valid_room_preflight_preserves_camera_and_reader(monkeypatch, ena
         factory.assert_not_called()
         assert runtime._room_task is None
         assert runtime.room_feed is None
+        if enabled:
+            assert runtime.room_station_degraded is True
+            assert runtime.room_station_last_error == "pyserial_unavailable"
+            runtime._on_service_done.assert_not_called()
 
 
 async def test_camera_start_failure_does_not_launch_room_reader(monkeypatch):
