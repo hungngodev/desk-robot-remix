@@ -269,10 +269,18 @@ These are requirements, **not a list of finished features**.
 | Quiet mode | No unsolicited speech or movement. An optional daily fleet quiet-hours window follows the Mac local wall clock; independent manual quiet remains in effect after it ends. Local quiet face animation may continue. User-requested interaction remains available. |
 | Mac/Wi-Fi/sensor failure | Cancel activity, stop drive, preserve the current gripper target where powered, show fault/offline state. No automatic motor restart after reconnect or fault recovery. |
 
-Historical cooldowns, personality timers and group turn counts describe
-earlier experiments. Treat elapsed time, repetition, apparent focus and
+**Current software on [the reviewed default branch](https://github.com/hungngodev/desk-robot-remix/tree/7323a2e477a59699e3b51a78c74e65644c2b40bc).**
+[PetController](../code/laptop/src/desk_robot/pet.py) uses a 120-second default
+for passive camera/ambient spontaneous spoken initiation. Deliberate touch
+has a separate default 12-second interaction cooldown. The
+[conversation service](../code/laptop/src/desk_robot/conversation.py) uses a
+single global speaker lock in software. Each pet has a separate physical
+speaker. These limits explain current behavior and are slated for replacement.
+
+**Target behavior.** Treat elapsed time, repetition, apparent focus and
 recent contact as context. A timer cannot compel a greeting or determine
 whether a conversation is worthwhile. Explicit silence requests still apply.
+See [independent minds](#independent-minds) for the agreed speech behavior.
 
 ## Control and compute boundary
 
