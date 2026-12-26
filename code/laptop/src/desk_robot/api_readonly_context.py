@@ -292,7 +292,10 @@ def register_readonly_context_routes(
             # invalidate an older native startup persona containing facts.
             "memory_tools_enabled": settings.voice_memory_tools_enabled,
             "private_memory_generation": private_memory_generation,
-            "transcript_memory_enabled": settings.voice_transcript_memory_enabled,
+            "transcript_memory_enabled": (
+                settings.voice_transcript_memory_enabled
+                and settings.voice_memory_tools_enabled
+            ),
             "persistent_memory_included": False,
             "raw_media_included": False,
             "source_exposure_timestamp_verified": False,
