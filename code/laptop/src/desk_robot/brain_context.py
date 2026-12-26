@@ -238,8 +238,11 @@ def memory_provenance_label(entry: Memory) -> str:
             return f"{owner} camera guess, operator edit"
         return ("My camera model suggested" if local
                 else f"{entry.source_robot} reported a camera model guess")
-    return ("I observed" if entry.witnessed and entry.source_robot == entry.robot_id
-            else f"{entry.source_robot} reported")
+    local = entry.witnessed and entry.source_robot == entry.robot_id
+    if getattr(entry, "operator_edited", False) is True:
+        return ("My observation (operator edit)" if local
+                else f"{entry.source_robot}'s report (operator edit)")
+    return "I observed" if local else f"{entry.source_robot} reported"
 
 
 _HOST_STOP_STATES = {"local_fault_latched", "unconfirmed", "pending", "fleet_blocked"}
