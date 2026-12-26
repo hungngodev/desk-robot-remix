@@ -26,8 +26,8 @@ uv run --no-sync python scripts/restore_upstreams.py
    from scratch, run:
 
 ```sh
-python3 laptop/server/install_overlay.py --upstream upstream/xiaozhi-esp32-server --output laptop/server/build/xiaozhi
-uv venv ../.tools/speech-env --python 3.11
+python3 laptop/server/install_overlay.py --upstream upstream/xiaozhi-esp32-server --output laptop/server/build/xiaozhi &&
+uv venv ../.tools/speech-env --python 3.11 &&
 uv pip install --python ../.tools/speech-env/bin/python -r laptop/server/build/xiaozhi/main/xiaozhi-server/requirements.txt
 ```
 

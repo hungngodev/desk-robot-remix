@@ -709,3 +709,38 @@ def test_jaw_guide_states_strict_adc_range_and_power_gate_matches_bq24075():
     assert "buck-boost 5 V regulator" in power_gate
     assert "Pololu #4082 S13V30F5" in power_gate
     assert "uv run --no-sync python scripts/power_preflight.py" in power_gate
+
+
+@pytest.mark.parametrize(("failed_step", "expected_status", "expected_calls"), [
+    ("", 0, ["overlay", "venv", "pip"]),
+    ("overlay", 17, ["overlay"]),
+    ("venv", 17, ["overlay", "venv"]),
+    ("pip", 17, ["overlay", "venv", "pip"]),
+])
+def test_local_speech_setup_stops_after_a_failed_prerequisite(
+    tmp_path, failed_step, expected_status, expected_calls,
+):
+    block = guide_block("local-ai.md", "laptop/server/install_overlay.py")
+    script = (
+        '#!/bin/sh\n'
+        'case "${0##*/}:$1" in\n'
+        '  python3:laptop/server/install_overlay.py) step=overlay ;;\n'
+        '  uv:venv) step=venv ;;\n'
+        '  uv:pip) step=pip ;;\n'
+        '  *) exit 99 ;;\n'
+        'esac\n'
+        'printf "%s\\n" "$step"\n'
+        'if [ "$step" = "$FAIL" ]; then exit 17; fi\n'
+        'exit 0\n'
+    )
+    for name in ("python3", "uv"):
+        path = tmp_path / name
+        path.write_text(script, encoding="utf-8")
+        path.chmod(0o700)
+    result = subprocess.run(
+        ["/bin/bash", "-c", block], cwd=tmp_path,
+        env={"PATH": str(tmp_path), "FAIL": failed_step},
+        capture_output=True, text=True, check=False, timeout=5,
+    )
+    assert result.returncode == expected_status
+    assert result.stdout.splitlines() == expected_calls
