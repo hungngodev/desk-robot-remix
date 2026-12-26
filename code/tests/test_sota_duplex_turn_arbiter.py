@@ -1442,8 +1442,11 @@ async def test_native_overlap_ambiguous_silence_and_punctuation_fire_bounded_dea
         await release.wait()
         return "running"
 
+    now = time.monotonic()
     scheduler.admit(
-        AsyncToolLease("t0", "look", "robot-01", conn.session_id, 0, 0, "WHEN_IDLE", 0.0, 999999.0),
+        AsyncToolLease(
+            "t0", "look", "robot-01", conn.session_id, 0, 0, "WHEN_IDLE", now, now + 60.0,
+        ),
         active_tool,
     )
     await entered.wait()

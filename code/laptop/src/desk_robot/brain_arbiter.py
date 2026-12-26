@@ -724,7 +724,7 @@ def _battery_claim_violates_grant(claimed: str, fields: Mapping[str, object]) ->
 
 def _distance_claim_violates_grant(distance: re.Match[str], measured: object) -> bool:
     unit = distance.group("unit").lower()
-    scale = 1 if unit.startswith("mm") or unit.startswith("milli") else (
+    scale = 1 if unit.startswith(("mm", "milli")) else (
         10 if unit.startswith("c") else 1000
     )
     claimed_mm = float(distance.group("value").replace("−", "-").replace(",", "")) * scale
