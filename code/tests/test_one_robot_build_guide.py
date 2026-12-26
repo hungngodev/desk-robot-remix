@@ -266,6 +266,9 @@ def test_head_preparation_must_succeed_before_build(tmp_path, guide, boards):
         suffix = " --private" if private else ""
         assert calls[-1] == f"scripts/build_head.sh --board {board}{suffix}"
         if private:
+            assert shlex.split(calls[-2])[:4] == [
+                "run", "--no-sync", "python", "firmware/head/private_config.py",
+            ]
             steps = ([] if board == "sense" else ["run"]) + ["firmware/head/private_config.py"]
             for call in calls[:-1]:
                 args = shlex.split(call)
