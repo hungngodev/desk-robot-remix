@@ -216,6 +216,48 @@ def test_overlap_decision_arbiter_backchannel_vs_interrupt():
     assert arbiter.resolve(k6, now=15.1, connection_current=False) == ("unknown", False)
 
 
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_retired_overlap_candidates_do_not_evict_a_pending_peer(disconnect):
+    arbiter = OverlapDecisionArbiter()
+    pending = OverlapKey("conn-1", "robot-01", 0, 1)
+    arbiter.begin_overlap(pending, now=10.0)
+
+    for index in range(arbiter.MAX_ENTRIES):
+        retired = OverlapKey("conn-2", "robot-02", 0, index)
+        arbiter.begin_overlap(retired, now=10.1 + index * 0.001)
+        if disconnect:
+            arbiter.invalidate_connection("conn-2", robot_id="robot-02")
+        else:
+            arbiter.retire_key(retired)
+        assert arbiter.entry_state(retired) is None
+
+    assert arbiter.suppress_unsolicited_p3("robot-01", now=10.3)
+    assert arbiter.resolve(pending, now=10.46, timed_out=True) == ("interrupt", True)
+    assert arbiter.resolve(pending, now=10.46, timed_out=True) == ("interrupt", False)
+
+
+def test_overlap_capacity_still_evicts_oldest_retained_decision():
+    arbiter = OverlapDecisionArbiter()
+    keys = [
+        OverlapKey("conn-1", "robot-01", 0, index)
+        for index in range(arbiter.MAX_ENTRIES + 1)
+    ]
+    oldest = keys[0]
+    arbiter.begin_overlap(oldest, now=10.0)
+    assert arbiter.resolve(oldest, now=10.1, transcript="wait") == ("interrupt", True)
+    arbiter.retire_key(oldest)
+
+    for key in keys[1:-1]:
+        arbiter.begin_overlap(key, now=10.2)
+    # Committed decisions occupy the bounded ledger and reads do not refresh their order.
+    assert arbiter.begin_overlap(oldest, now=10.3) == "interrupt"
+    assert arbiter.resolve(oldest, now=10.3, transcript="wait") == ("interrupt", False)
+    arbiter.begin_overlap(keys[-1], now=10.4)
+    assert arbiter.entry_state(oldest) is None
+    assert arbiter.resolve(oldest, now=10.4, transcript="wait") == ("unknown", False)
+    assert all(arbiter.entry_state(key) == "pending_overlap" for key in keys[1:])
+
+
 @pytest.mark.asyncio
 async def test_retried_vad_event_idempotent_and_preserves_current_asr():
     """#210 & #214: retrying same source turn must not wipe active ASR or double-count."""
@@ -1593,6 +1635,52 @@ async def test_overlap_completion_rechecks_decoder_owner(monkeypatch, order):
         await deadline
     expected = None if order == "clean_reconnect" else session.device
     assert native._output_owner == native._output_owner_unverified == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalidate", [False, True])
+async def test_native_overlap_deadline_survives_retired_peer_candidates(monkeypatch, invalidate):
+    native, bridge = _load_native(monkeypatch)
+    robots = {"mac-01": "robot-01", "mac-02": "robot-02"}
+    monkeypatch.setattr(bridge, "robot_for_device", robots.get)
+    now = [20.0]
+    monkeypatch.setattr(native, "time", SimpleNamespace(
+        monotonic=lambda: now[0], monotonic_ns=lambda: int(now[0] * 1_000_000_000),
+    ))
+    monkeypatch.setattr(native, "_preroll_continuous_time", lambda: now[0])
+    speaker, conn, sent = _make_overlap_test_session(native, bridge)
+    peer, _, peer_sent = _make_overlap_test_session(
+        native, bridge, device_id="mac-02", session_id="peer-session",
+    )
+    remote = []
+    monkeypatch.setattr(speaker, "_schedule_remote_cancel", remote.extend)
+
+    try:
+        assert speaker.note_voice_overlap() == "pending_overlap"
+        key = speaker._active_overlap_key
+        assert key is not None
+        for index in range(native._overlap_arbiter.MAX_ENTRIES):
+            now[0] = 20.1 + index * 0.001
+            assert peer.note_voice_overlap() == "pending_overlap"
+            peer._clear_overlap_state(
+                invalidate_connection=invalidate, retire_active=not invalidate,
+            )
+
+        now[0] = 20.46
+        # Drive the real callback directly instead of waiting for real time.
+        assert await speaker._handle_overlap_deadline(key)
+        assert [json.loads(packet) for packet in sent] == [{
+            "type": "tts", "state": "stop", "flush": True, "session_id": conn.session_id,
+        }]
+        assert [event["type"] for event in remote] == [
+            "response.cancel", "output_audio_buffer.clear",
+        ]
+        assert peer_sent == []
+        assert not await speaker._handle_overlap_deadline(key)
+        assert len(sent) == 1 and len(remote) == 2
+    finally:
+        speaker._clear_overlap_state(invalidate_connection=True)
+        peer._clear_overlap_state(invalidate_connection=True)
 
 
 @pytest.mark.asyncio
