@@ -189,8 +189,8 @@ def test_launcher_rejects_case_colliding_robot_ids(launcher):
     [
         ("AA:BB:CC:DD:EE:FF", "aa:bb:cc:dd:ee:ff"),
         ("aa:bb:cc:dd:ee:ff", "AA-BB-CC-DD-EE-FF"),
-        ("aa:bb:cc:dd:ee:ff", " aabbccddeeff "),
-        ("Head-01", " head-01 "),
+        ("aa:bb:cc:dd:ee:ff", "aabbccddeeff"),
+        ("Head-01", "head-01"),
     ],
 )
 def test_launcher_rejects_normalized_device_collisions(launcher, first_device, second_device):
@@ -202,15 +202,40 @@ def test_launcher_rejects_normalized_device_collisions(launcher, first_device, s
         launcher.fleet_device_and_voice_maps(robots)
 
 
+@pytest.mark.parametrize("device_id", [
+    " head-01", "head-01 ", "head 01", "head\t01", "head\n01", "head\u00a001",
+])
+def test_launcher_rejects_whitespace_in_copied_fleet(
+    launcher, tmp_path, monkeypatch, capsys, device_id,
+):
+    fleet = tmp_path / "local.toml"
+    example = (ROOT / "config/fleet.example.toml").read_text(encoding="utf-8")
+    fleet.write_text(
+        example.replace('device_id = ""', f'device_id = {json.dumps(device_id)}', 1),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "argv", ["run_server.py", "--config", str(fleet)])
+    monkeypatch.setattr(launcher.os, "environ", {})
+    monkeypatch.setattr(launcher, "ROOT", tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        launcher.main()
+    assert exc.value.code == 2
+    assert "Configured device_id must not contain whitespace" in capsys.readouterr().err
+    assert "DESK_ROBOT_DEVICE_MAP" not in launcher.os.environ
+
+
+@pytest.mark.parametrize("literal", ["Head_Mac-03", "head\x1c03"])
 @pytest.mark.parametrize("unmapped", [{}, {"device_id": ""}])
-def test_launcher_preserves_exact_routing_ids_and_unprovisioned_siblings(launcher, unmapped):
+def test_launcher_preserves_exact_routing_ids_and_unprovisioned_siblings(
+    launcher, unmapped, literal,
+):
     robots = [
         {"id": "Desk_Bot-01", "device_id": "AA:BB:CC:11:22:33", "voice": "af_heart"},
         {"id": "Desk_Bot-02", "voice": "af_bella", **unmapped},
-        {"id": "Desk_Bot-03", "device_id": "  Head_Mac-03  ", "voice": "am_adam"},
+        {"id": "Desk_Bot-03", "device_id": literal, "voice": "am_adam"},
     ]
     assert launcher.fleet_device_and_voice_maps(robots) == (
-        {"Desk_Bot-01": "AA:BB:CC:11:22:33", "Desk_Bot-03": "  Head_Mac-03  "},
+        {"Desk_Bot-01": "AA:BB:CC:11:22:33", "Desk_Bot-03": literal},
         {"Desk_Bot-01": "af_heart", "Desk_Bot-03": "am_adam"},
     )
 
