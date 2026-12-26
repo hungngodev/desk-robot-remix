@@ -380,10 +380,11 @@ def parse_ws_output_delta(
         and accept_output
         and isinstance(delta, str)
         and "\x00" not in delta
-        and 1 <= len(delta) <= 280
+        and delta
     ):
         key = "spoken" if kind == "response.output_audio_transcript.delta" else "text"
-        return response_id, key, delta
+        # Keep the extra character the receiver uses to reject a truncated quote.
+        return response_id, key, delta[:281]
     return None
 
 
