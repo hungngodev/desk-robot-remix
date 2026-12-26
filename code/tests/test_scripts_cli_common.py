@@ -24,6 +24,7 @@ def test_validate_endpoint_url_accepts_loopback_http_and_https(url):
     "http://127.0.0.1:8765\x7f",
     "http://127.0.0.1:8765\\",
     "http://127.0.0.1:abc",
+    "http://127.0.0.1:0",
     "http://127.0.0.1:65536",
     "http://127.0.0.1:99999",
     "http://192.168.1.50:8765",
@@ -50,6 +51,7 @@ def test_validate_endpoint_url_ws_rules_reject_bad_port_and_remote_plaintext():
         query="duplex=1",
     ) == "ws://127.0.0.1:8099/v1/realtime?duplex=1"
     for bad in (
+        "ws://127.0.0.1:0/v1/realtime?duplex=1",
         "ws://127.0.0.1:70000/v1/realtime?duplex=1",
         "ws://127.0.0.1:nope/v1/realtime?duplex=1",
         "ws://10.0.0.5:8099/v1/realtime?duplex=1",
@@ -108,6 +110,19 @@ def test_load_jsonl_objects_strict_checks_and_unicode_preservation():
     with pytest.raises(ValueError, match=r"\Aline 1: Expecting value\Z"):
         cli.load_jsonl_objects(
             '{"secret-key": }\n',
+            line_prefix="line",
+            redact_error_details=True,
+        )
+
+
+def test_load_jsonl_objects_redacts_recursion_error_accurately(monkeypatch):
+    def explode(*_args, **_kwargs):
+        raise RecursionError("private nesting detail")
+
+    monkeypatch.setattr(cli.json, "loads", explode)
+    with pytest.raises(ValueError, match=r"\Aline 1: JSON is nested too deeply\Z"):
+        cli.load_jsonl_objects(
+            '{"secret-key":1}\n',
             line_prefix="line",
             redact_error_details=True,
         )

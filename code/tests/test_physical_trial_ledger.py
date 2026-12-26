@@ -92,7 +92,7 @@ def test_duplicate_summary_count_is_rejected(tmp_path):
 def trial_cli(tmp_path):
     scripts = tmp_path / "code/scripts"
     scripts.mkdir(parents=True)
-    for name in ("check_trials.py", "physical_trial_ledger.py"):
+    for name in ("_cli_common.py", "check_trials.py", "physical_trial_ledger.py"):
         shutil.copyfile(SCRIPT.parent / name, scripts / name)
     return [sys.executable, str(scripts / "check_trials.py")]
 

@@ -39,9 +39,11 @@ def validate_endpoint_url(
     except ValueError as exc:
         raise ValueError(f"Invalid {label}") from exc
     try:
-        _ = parsed.port  # urlsplit alone does not validate an explicitly supplied port.
+        port = parsed.port  # urlsplit alone does not validate an explicitly supplied port.
     except ValueError as exc:
         raise ValueError(f"Invalid {label} or port") from exc
+    if port == 0:
+        raise ValueError(f"Invalid {label} or port")
     if (
         parsed.scheme not in schemes
         or not parsed.hostname
@@ -134,6 +136,8 @@ def load_jsonl_objects(
                     reason = duplicate_prefix.rstrip(": ")
                 elif str(exc) == non_object_msg:
                     reason = non_object_msg
+                elif isinstance(exc, RecursionError):
+                    reason = "JSON is nested too deeply"
                 else:
                     reason = nonfinite_prefix.rstrip(": ")
             else:

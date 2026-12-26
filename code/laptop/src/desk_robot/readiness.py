@@ -172,6 +172,7 @@ def _dock_state(
     dock_inhibited: bool,
     dock_setup_blockers: tuple[str, ...],
 ) -> CapabilityState:
+    has_dock_setup_blockers = len(dock_setup_blockers) > 0
     if host_blocked:
         return CapabilityState(False, "fault", ("host_stop_blocked",))
     if dock_inhibited:
@@ -182,7 +183,7 @@ def _dock_state(
     if fault in _DOCK_FAULTS:
         state: CapabilityStatus = "unavailable" if fault in _UNAVAILABLE_FAULTS else "fault"
         return CapabilityState(False, state, (fault,))
-    if not simulation and len(dock_setup_blockers) > 0:
+    if not simulation and has_dock_setup_blockers:
         return CapabilityState(False, "needs_setup", dock_setup_blockers)
     return _actuator_state(
         snap,
