@@ -218,6 +218,31 @@ def test_refresh_refuses_missing_unmanaged_tracked_requirement(
     module.verify_installed_overlay(upstream, output)
 
 
+def test_launch_and_refresh_require_visible_installed_worktree(
+    installer, tmp_path, monkeypatch,
+):
+    module, upstream = _setup_overlay_repo(tmp_path, installer, monkeypatch)
+    output = tmp_path / "installed"
+    module.install(upstream, output)
+    marker = output / ".desk-robot-server-overlay.json"
+    installed = output / "main/xiaozhi-server/desk_robot_bridge.py"
+    before = {path: path.read_bytes() for path in (marker, installed)}
+    changed = b"# refreshed overlay\n"
+
+    with monkeypatch.context() as hidden_index:
+        hidden_index.setattr(module, "_has_hidden_git_worktree_flags", lambda repo: repo == output)
+        with pytest.raises(ValueError, match="Cannot verify installed server build with hidden"):
+            module.verify_installed_overlay(upstream, output)
+        (installer[1] / installed.name).write_bytes(changed)
+        with pytest.raises(ValueError, match="Cannot verify installed server build with hidden"):
+            module.install(upstream, output)
+
+    assert {path: path.read_bytes() for path in before} == before
+    module.install(upstream, output)
+    assert installed.read_bytes() == changed
+    module.verify_installed_overlay(upstream, output)
+
+
 def test_install_preflight_blocks_conflicting_ancestor_on_first_install(
     installer, tmp_path, monkeypatch,
 ):

@@ -508,12 +508,20 @@ def verify_upstream(upstream: Path) -> None:
         raise ValueError("Preserve upstream source changes before installing")
 
 
-def _has_unmanaged_tracked_changes(output: Path, overlay_names: Iterable[str]) -> bool:
+def _require_managed_worktree(
+    output: Path, overlay_names: Iterable[str], *, dirty_message: str,
+) -> None:
     tracked = subprocess.check_output(
         ["git", "diff", "--name-only", "-z", "HEAD", "--"], cwd=output,
     )
     allowed = {f"main/xiaozhi-server/{name}".encode() for name in overlay_names}
-    return bool(set(tracked.split(b"\0")) - allowed - {b""})
+    if set(tracked.split(b"\0")) - allowed - {b""}:
+        raise ValueError(dirty_message)
+    if _has_hidden_git_worktree_flags(output):
+        raise ValueError(
+            "Cannot verify installed server build with hidden Git worktree flags; "
+            "use a clean build copy"
+        )
 
 
 def verify_installed_overlay(upstream: Path, output: Path) -> None:
@@ -538,8 +546,10 @@ def verify_installed_overlay(upstream: Path, output: Path) -> None:
             path = checked_path(root, name)
             if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
                 raise ValueError(f"Server overlay file differs before launch: {name}")
-        if _has_unmanaged_tracked_changes(output, changes):
-            raise ValueError("Unmanaged tracked changes in server build; preserve before launch")
+        _require_managed_worktree(
+            output, changes,
+            dirty_message="Unmanaged tracked changes in server build; preserve before launch",
+        )
     except (OSError, subprocess.CalledProcessError) as exc:
         raise ValueError("Cannot verify installed pinned server build") from exc
 
@@ -673,10 +683,12 @@ def install(upstream: Path, output: Path):
                 or hashlib.sha256(path.read_bytes()).hexdigest() != checksum
             ):
                 raise ValueError(f"Preserve changed overlaid file before refresh: {name}")
-        if _has_unmanaged_tracked_changes(output, changes):
-            raise ValueError(
+        _require_managed_worktree(
+            output, changes,
+            dirty_message=(
                 "Unmanaged tracked changes in server build; preserve them and use a clean build copy"
-            )
+            ),
+        )
     else:
         output.parent.mkdir(parents=True, exist_ok=True)
         created_output = True
