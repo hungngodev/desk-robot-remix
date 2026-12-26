@@ -301,7 +301,7 @@ class PetStatus(TypedDict):
     quiet_hours_active: bool
     deep_focus: bool
     deep_focus_detector_qualified: Literal[False]
-    camera_change_events: int
+    observation_events: int
     spontaneous_speech_turns: int
     suppressed_speech_candidates: int
     low_value_speech_candidates: int
@@ -1406,7 +1406,7 @@ class PetController:
             "quiet_hours_active": scheduled_quiet,
             "deep_focus": state.deep_focus,
             "deep_focus_detector_qualified": False,
-            "camera_change_events": state.events,
+            "observation_events": state.events,
             "spontaneous_speech_turns": state.spoken,
             "suppressed_speech_candidates": state.suppressed,
             "low_value_speech_candidates": state.low_value_speech_candidates,
