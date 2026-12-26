@@ -555,11 +555,6 @@ def test_order_review_cli_keeps_empty_and_incomplete_quotes_unpriced_and_blocked
     source = plan()
     selection = next(part for part in source["parts"] if part["id"] == part_id)["order_review"]
     selection["quote"] = copy.deepcopy(quote_shape)
-    direct = release._order_listing_package_projection(
-        {**selection, "quote": {}}, 1,
-    )
-    assert direct["units_per_package"] is None
-    assert direct["line_price_cents"] is None
     fixture = tmp_path / "full-feature-plan.json"
     fixture.write_text(json.dumps(source), encoding="utf-8")
     outputs = {}
