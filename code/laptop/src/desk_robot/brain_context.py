@@ -12,7 +12,7 @@ import time
 import unicodedata
 from dataclasses import dataclass
 from difflib import SequenceMatcher
-from typing import Iterable, Mapping, Sequence, TypedDict
+from typing import Iterable, Mapping, Sequence, TypedDict, TypeVar
 
 from .memory import (
     FICTIONAL_MEMORY_KINDS,
@@ -313,6 +313,18 @@ def host_stop_timeline(source: object, robot_id: str) -> list[dict[str, object]]
         "physical_action_verified": False,
         "motor_authorized": False,
     }]
+
+
+_JobT = TypeVar("_JobT")
+
+
+def latest_pickup_job(jobs: Iterable[_JobT], robot_id: str) -> _JobT | None:
+    """Return the last admitted pickup in Coordinator registry order."""
+    latest: _JobT | None = None
+    for job in jobs:
+        if getattr(job, "robot_id", None) == robot_id and getattr(job, "kind", None) == "pickup":
+            latest = job
+    return latest
 
 
 def active_job_timeline(jobs: Iterable[object], robot_id: str) -> list[dict[str, object]]:
