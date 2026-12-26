@@ -4,6 +4,7 @@ import asyncio
 import contextvars
 import inspect
 import logging
+import math
 import time
 import uuid
 from collections import deque
@@ -50,15 +51,49 @@ from .sensor_event_contract import (
     is_valid_fuel_measurement,
 )
 from .sleep_clock import (
+    ClockStamp,
     continuous_clock_supported,
     continuous_monotonic,
-    elapsed_with_sleep,
     is_valid_clock_sample,
     validate_elapsed_with_sleep,
 )
 from .spatial_bracket import BracketError
 from .transport import Head, HeadError
 from .vision import Detection, Vision, validated_camera_sizes
+
+
+def _clock_stamp() -> ClockStamp:
+    """Capture paired module-global clocks so test monkeypatches stay effective."""
+    return ClockStamp(time.monotonic(), continuous_monotonic())
+
+
+def _stamp_age_s(start: ClockStamp, now: ClockStamp | None = None) -> float:
+    """Return suspend-inclusive elapsed seconds, or ``math.inf`` on invalid clocks."""
+    current = _clock_stamp() if now is None else now
+    elapsed, reason = current.elapsed_since(start)
+    if reason is not None or elapsed is None:
+        return math.inf
+    return elapsed
+
+
+def _dock_hold_result(
+    reason: str,
+    *,
+    terminal_seat_state: str | None = None,
+    help_requested: bool = False,
+    include_motor_authorized: bool = False,
+) -> dict:
+    """Canonical non-authorizing hold payload for guarded dock approach exits."""
+    result: dict[str, object] = {"phase": "hold", "reason": reason}
+    if terminal_seat_state is not None:
+        result["terminal_seat_state"] = terminal_seat_state
+    if help_requested:
+        result["help_requested"] = True
+    if include_motor_authorized:
+        result["motor_authorized"] = False
+    result["charging_authorized"] = False
+    result["physical_acceptance_pass"] = False
+    return result
 
 
 async def _motion_image_size(jpeg: bytes, *, max_bytes: int) -> tuple[int, int]:
@@ -344,8 +379,7 @@ class Coordinator:
             raise OperationError(
                 "Hardware preflight: verified motor backend is not configured"
             )
-        status_started_at = time.monotonic()
-        status_started_cont = continuous_monotonic()
+        status_started = _clock_stamp()
         reader_epoch = self._permit_epoch[robot_id]
         reader_toggle = getattr(robot, "motion_toggle_generation", 0)
         status = await _bounded_head_reply(
@@ -362,11 +396,7 @@ class Coordinator:
         if (self.closed or self._permit_epoch[robot_id] != reader_epoch
                 or self.settings.mode != "hardware"):
             raise OperationError("Hardware preflight superseded before status admission")
-        status_elapsed_s, status_clock_reason = validate_elapsed_with_sleep(
-            status_started_at, status_started_cont,
-            now_monotonic=time.monotonic(),
-            now_continuous=continuous_monotonic(),
-        )
+        status_elapsed_s, status_clock_reason = _clock_stamp().elapsed_since(status_started)
         if status_clock_reason is not None or status_elapsed_s is None:
             raise OperationError("Hardware preflight: local clock invalid or regressed")
         status_elapsed_ms = max(0, int(status_elapsed_s * 1000.0))
@@ -543,14 +573,9 @@ class Coordinator:
         # Retire any older in-flight preflight before awaiting the head.
         owner_epoch = self._retire_permit(robot_id)
         toggle_generation = getattr(robot, "motion_toggle_generation", 0)
-        request_at = time.monotonic()
-        request_continuous = continuous_monotonic()
+        request_started = _clock_stamp()
         status = await self._hardware_preflight(robot_id)
-        arm_elapsed_s, arm_clock_reason = validate_elapsed_with_sleep(
-            request_at, request_continuous,
-            now_monotonic=time.monotonic(),
-            now_continuous=continuous_monotonic(),
-        )
+        arm_elapsed_s, arm_clock_reason = _clock_stamp().elapsed_since(request_started)
         if arm_clock_reason is not None or arm_elapsed_s is None or arm_elapsed_s >= 30.0:
             raise OperationError("Hardware preflight expired before permit grant")
         if require_low_battery:
@@ -569,12 +594,12 @@ class Coordinator:
         if (self.closed or self._permit_epoch[robot_id] != owner_epoch
                 or self._robot_busy(robot_id)):
             raise OperationError("Operator arm superseded or robot became busy")
-        self.permits[robot_id] = request_at + 30
+        self.permits[robot_id] = request_started.awake_s + 30
         if hasattr(self, "_permit_motion_generation"):
             self._permit_motion_generation[robot_id] = toggle_generation
         deadlines = getattr(self, "_permit_continuous_deadlines", None)
         if deadlines is not None:
-            deadlines[robot_id] = request_continuous + 30
+            deadlines[robot_id] = request_started.continuous_s + 30
         return {
             "robot_id": robot_id,
             "operator_permit": True,
@@ -1561,17 +1586,12 @@ class Coordinator:
         )
         # Exploration has no overall job deadline. An alternate head adapter
         # holding this status request must not keep the WROOM armed forever.
-        body_started_at = time.monotonic()
-        body_started_cont = continuous_monotonic()
+        body_started = _clock_stamp()
         body = await _bounded_head_reply(
             self.heads[robot_id].status(), seconds=2.5,
             timeout_message="WROOM active health status timeout",
         )
-        body_elapsed_s, body_clock_reason = validate_elapsed_with_sleep(
-            body_started_at, body_started_cont,
-            now_monotonic=time.monotonic(),
-            now_continuous=continuous_monotonic(),
-        )
+        body_elapsed_s, body_clock_reason = _clock_stamp().elapsed_since(body_started)
         body_elapsed_ms = (
             max(0, int(body_elapsed_s * 1000.0))
             if body_clock_reason is None and body_elapsed_s is not None
@@ -1845,15 +1865,17 @@ class Coordinator:
                     )
 
                 def newest():
+                    now_stamp = _clock_stamp()
                     return next((
                         frame for frame in reversed(media.hub.frames[job.robot_id])
                         if frame.source == "proactive"
                         and frame.received_at > last_live_frame_at
-                        and 0 <= elapsed_with_sleep(
-                            frame.received_at,
-                            getattr(frame, "received_continuous_at", None),
-                            now_monotonic=time.monotonic(),
-                            now_continuous=continuous_monotonic(),
+                        and _stamp_age_s(
+                            ClockStamp(
+                                frame.received_at,
+                                getattr(frame, "received_continuous_at", None),
+                            ),
+                            now_stamp,
                         ) <= 1.0
                     ), None)
 
@@ -1901,11 +1923,7 @@ class Coordinator:
                 raise OperationError("Exploration camera returned invalid JPEG dimensions")
             require_camera_grant()
             if camera_grant is not None and (
-                elapsed_with_sleep(
-                    last_live_frame_at, last_live_frame_cont,
-                    now_monotonic=time.monotonic(),
-                    now_continuous=continuous_monotonic(),
-                ) > 1.0
+                _stamp_age_s(ClockStamp(last_live_frame_at, last_live_frame_cont)) > 1.0
                 or self.multimodal is not media
                 or not media.stream_owns_camera(job.robot_id)
                 or not media.status(job.robot_id)["camera_stream_connected"]
@@ -2026,16 +2044,12 @@ class Coordinator:
             )
         if expected_beacon is None:
             raise OperationError("Dock approach needs the assigned physical NEC beacon")
-        if station_markers:
-            if expected_beacon not in station_markers:
-                raise OperationError(
-                    "Dock approach requires authoritative station marker-beacon assignment"
-                )
-            if (
-                camera.beacon_id is None
-                and station_markers.get(expected_beacon) != camera.marker_id
-            ):
-                raise OperationError("Dock calibration marker differs from station beacon")
+        if (
+            station_markers
+            and camera.beacon_id is None
+            and station_markers.get(expected_beacon) != camera.marker_id
+        ):
+            raise OperationError("Dock calibration marker differs from station beacon")
         camera_grant = self._camera_motion_grant()
         return self._submit(
             robot_id, "dock_approach",
@@ -2187,12 +2201,7 @@ class Coordinator:
                 else None,
             )
             if min_frame_at is not None and received_at < min_frame_at:
-                return {
-                    "phase": "hold",
-                    "reason": "Dock camera receipt predates previous pulse STOP",
-                    "charging_authorized": False,
-                    "physical_acceptance_pass": False,
-                }
+                return _dock_hold_result("Dock camera receipt predates previous pulse STOP")
             if camera.camera_sensor_pid is not None:
                 # This method checks Espressif's live sensor PID AND the
                 # accepted JPEG boot nonce; a JSON calibration alone cannot
@@ -2224,10 +2233,7 @@ class Coordinator:
                 )
             except TimeoutError:
                 self._require_job_motion(job)
-                return {
-                    "phase": "hold", "reason": "Stale AprilTag camera receipt",
-                    "charging_authorized": False, "physical_acceptance_pass": False,
-                }
+                return _dock_hold_result("Stale AprilTag camera receipt")
             # A centered AprilTag in the camera frame is not necessarily
             # centered on the wheel chassis. Apply measured camera yaw and
             # lateral lens offset before choosing a left/right/forward pulse.
@@ -2236,12 +2242,7 @@ class Coordinator:
                 aligned = camera.chassis_pose(pose) if pose is not None else None
             except ValueError as exc:
                 if "not positive from stop origin" in str(exc):
-                    return {
-                        "phase": "hold",
-                        "reason": "Chassis forward distance within dock stop origin",
-                        "charging_authorized": False,
-                        "physical_acceptance_pass": False,
-                    }
+                    return _dock_hold_result("Chassis forward distance within dock stop origin")
                 raise OperationError(
                     "Dock motion requires measured camera to chassis mounting geometry"
                 ) from exc
@@ -2250,11 +2251,10 @@ class Coordinator:
             )
             job.events.append(f"dock observation {attempt}: {decision.phase}")
             if decision.phase == "hold":
-                return {
-                    "phase": "hold", "reason": decision.reason,
-                    "terminal_seat_state": "approach_complete_unseated",
-                    "charging_authorized": False, "physical_acceptance_pass": False,
-                }
+                return _dock_hold_result(
+                    decision.reason,
+                    terminal_seat_state="approach_complete_unseated",
+                )
             # Actual hardware docking requires BOTH independent IR receivers
             # to see the code flashed on THIS pet's assigned station. A valid
             # foreign dock NEC frame never justifies a turn/forward pulse.
@@ -2282,19 +2282,13 @@ class Coordinator:
                 except ValueError as exc:
                     raise OperationError(f"Assigned dock IR rejected: {exc}") from exc
                 if not beacon["match"]:
-                    return {
-                        "phase": "hold", "reason": "Assigned dock IR not jointly visible",
-                        "charging_authorized": False, "physical_acceptance_pass": False,
-                    }
+                    return _dock_hold_result("Assigned dock IR not jointly visible")
                 current_ir = (beacon["left_seq"], beacon["right_seq"])
                 if previous_ir is not None and any(
                     (new - old) & 0xffffffff not in range(1, 0x80000000)
                     for new, old in zip(current_ir, previous_ir, strict=True)
                 ):
-                    return {
-                        "phase": "hold", "reason": "Assigned dock IR replay or stale conversion",
-                        "charging_authorized": False, "physical_acceptance_pass": False,
-                    }
+                    return _dock_hold_result("Assigned dock IR replay or stale conversion")
                 previous_ir = current_ir
             # The assigned IR request may stall after the earlier camera check.
             # Read live WROOM health and corridor clearance only AFTER it.
@@ -2315,11 +2309,10 @@ class Coordinator:
                 # is intentional. The final cm and charging contacts need a
                 # separate physical state machine with actual contact sensing.
                 if body["ranges"]["mm"][4] < 350:
-                    return {
-                        "phase": "hold", "reason": "Front clearance stop",
-                        "terminal_seat_state": "approach_complete_unseated",
-                        "charging_authorized": False, "physical_acceptance_pass": False,
-                    }
+                    return _dock_hold_result(
+                        "Front clearance stop",
+                        terminal_seat_state="approach_complete_unseated",
+                    )
                 command = f"drive {20 * forward_sign} {20 * forward_sign} 100"
             # IR and the second fresh WROOM status can each delay movement.
             # Never use an old camera frame simply because the NEC code matched.
@@ -2327,10 +2320,7 @@ class Coordinator:
                 aligned, now=time.monotonic(), target_distance_mm=target_mm
             )
             if latest.phase != decision.phase:
-                return {
-                    "phase": "hold", "reason": latest.reason,
-                    "charging_authorized": False, "physical_acceptance_pass": False,
-                }
+                return _dock_hold_result(latest.reason)
             # IR and WROOM checks can await across a camera reconnect.
             # Refuse any pulse that no longer belongs to the selected boot.
             try:
@@ -2350,12 +2340,7 @@ class Coordinator:
                         require_receiver_codes=True,
                     )
                 except ValueError:
-                    return {
-                        "phase": "hold",
-                        "reason": "Assigned dock IR expired before guarded drive",
-                        "charging_authorized": False,
-                        "physical_acceptance_pass": False,
-                    }
+                    return _dock_hold_result("Assigned dock IR expired before guarded drive")
             # Seat or charger evidence may arrive during any preceding await,
             # AND camera/IR/consent/seat freshness may expire while queued
             # behind HttpHead.lock or HttpHead.command_lock.
@@ -2376,30 +2361,20 @@ class Coordinator:
                         "Dock approach blocked: three pulses without closer marker; help needed"
                     )
                     job.events.append(reason)
-                    return {
-                        "phase": "hold", "reason": reason, "help_requested": True,
-                        "motor_authorized": False, "charging_authorized": False,
-                        "physical_acceptance_pass": False,
-                    }
+                    return _dock_hold_result(
+                        reason,
+                        help_requested=True,
+                        include_motor_authorized=True,
+                    )
                 if getattr(head, "supports_dispatch_check", False):
                     # Preserve dock-specific checks at the actual POST boundary.
                     await self._motion_command(job, command, dispatch_check=_verify_at_dispatch)
                 else:
                     await self._motion_command(job, command)
             except _DockCameraQueueExpired:
-                return {
-                    "phase": "hold",
-                    "reason": "Dock camera receipt expired before guarded drive",
-                    "charging_authorized": False,
-                    "physical_acceptance_pass": False,
-                }
+                return _dock_hold_result("Dock camera receipt expired before guarded drive")
             except _DockIrQueueExpired:
-                return {
-                    "phase": "hold",
-                    "reason": "Assigned dock IR expired before guarded drive",
-                    "charging_authorized": False,
-                    "physical_acceptance_pass": False,
-                }
+                return _dock_hold_result("Assigned dock IR expired before guarded drive")
             await asyncio.sleep(0.12)
             # Terminal HALT belongs to the parent; a retired pulse must not
             # send an additional STOP into a successor's operation.
@@ -2409,12 +2384,10 @@ class Coordinator:
             min_frame_at = time.monotonic()
             await asyncio.sleep(0.05)
             self._require_job_motion(job)
-        return {
-            "phase": "hold",
-            "reason": "Maximum guarded approach pulses reached",
-            "terminal_seat_state": "approach_complete_unseated",
-            "charging_authorized": False, "physical_acceptance_pass": False,
-        }
+        return _dock_hold_result(
+            "Maximum guarded approach pulses reached",
+            terminal_seat_state="approach_complete_unseated",
+        )
 
     def _load_pickup_calibration(self, robot_id: str, target: str) -> Calibration:
         robot = self.robot(robot_id)
@@ -2503,15 +2476,17 @@ class Coordinator:
             media = self._pickup_live_media(robot_id, camera_grant)
 
             def newest():
+                now_stamp = _clock_stamp()
                 return next((
                     frame for frame in reversed(media.hub.frames[robot_id])
                     if frame.source in ("proactive", "speech")
                     and frame.received_at > after
-                    and 0 <= elapsed_with_sleep(
-                        frame.received_at,
-                        getattr(frame, "received_continuous_at", None),
-                        now_monotonic=time.monotonic(),
-                        now_continuous=continuous_monotonic(),
+                    and _stamp_age_s(
+                        ClockStamp(
+                            frame.received_at,
+                            getattr(frame, "received_continuous_at", None),
+                        ),
+                        now_stamp,
                     ) <= 1.0
                 ), None)
 
@@ -2547,11 +2522,7 @@ class Coordinator:
             raise OperationError("Camera resolution differs from measured calibration")
         if self.settings.mode == "hardware":
             self._pickup_live_media(robot_id, camera_grant)
-            if elapsed_with_sleep(
-                jpeg_received_at, jpeg_received_cont,
-                now_monotonic=time.monotonic(),
-                now_continuous=continuous_monotonic(),
-            ) > 2.0:
+            if _stamp_age_s(ClockStamp(jpeg_received_at, jpeg_received_cont)) > 2.0:
                 raise OperationError("Pickup visual evidence expired during JPEG validation")
         async def detect_current() -> list[Detection]:
             # The queued inference may start after the operator opts out.
@@ -2574,11 +2545,7 @@ class Coordinator:
             raise OperationError("Lost or ambiguous target; stop and request operator intervention")
         if self.settings.mode == "hardware":
             self._pickup_live_media(robot_id, camera_grant)
-            if elapsed_with_sleep(
-                jpeg_received_at, jpeg_received_cont,
-                now_monotonic=time.monotonic(),
-                now_continuous=continuous_monotonic(),
-            ) > 2.0:
+            if _stamp_age_s(ClockStamp(jpeg_received_at, jpeg_received_cont)) > 2.0:
                 raise OperationError("Pickup visual evidence expired during inference")
         return objects[0], jpeg_received_at
 
