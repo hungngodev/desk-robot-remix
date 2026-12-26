@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from .json_strict import is_finite_number, make_nonfinite_rejector, make_unique_pairs_hook
+from .sensor_event_contract import is_uint
 from .serial_device import is_local_serial_path, require_local_serial_device
 from .sleep_clock import ClockStamp, continuous_monotonic, is_valid_clock_sample
 from .soil_calibration import SoilCalibration
@@ -75,8 +76,8 @@ _pairs = make_unique_pairs_hook("Duplicate room station JSON property: ")
 _reject_constant = make_nonfinite_rejector("Nonfinite room JSON token ")
 
 
-def _uint(value: object, *, zero: bool = True) -> int:
-    if type(value) is not int or not (0 if zero else 1) <= value <= UINT32:
+def _uint(value: object) -> int:
+    if not is_uint(value, UINT32):
         raise ValueError("Room counter or sample timestamp is not a uint32")
     return value
 
