@@ -13,7 +13,7 @@ import time
 from collections.abc import Mapping
 from typing import Any, Literal, TypedDict
 
-from .brain_context import memory_provenance_label
+from .brain_context import latest_pickup_job, memory_provenance_label
 from .json_strict import is_nonnegative_finite_number
 from .memory import (
     FICTIONAL_MEMORY_KINDS,
@@ -237,14 +237,10 @@ def proactive_pickup_status_receipt(owner: Any, robot_id: str) -> ProactiveConte
     jobs = getattr(owner, "coordinator_jobs", None)
     if not isinstance(jobs, Mapping):
         raise RuntimeError("Coordinator job registry unavailable")
-    matches = [
-        job for job in jobs.values()
-        if getattr(job, "robot_id", None) == robot_id and getattr(job, "kind", None) == "pickup"
-    ]
-    if not matches:
+    job = latest_pickup_job(jobs.values(), robot_id)
+    if job is None:
         payload: dict[str, object] = {"available": False, "physical_grasp_verified": False}
     else:
-        job = matches[-1]
         events = getattr(job, "events", ()) or ()
         payload = {
             "available": True,
