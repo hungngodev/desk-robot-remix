@@ -113,6 +113,18 @@ async def _call_with_receipt(tools, monkeypatch, route, payload, body):
 
 
 @pytest.mark.asyncio
+async def test_tool_receipt_uses_buffered_bytes_without_decoding_text(tools, monkeypatch):
+    def unexpected_text(_response):
+        pytest.fail("Tool receipt should not decode response.text before JSON parsing")
+
+    monkeypatch.setattr(httpx.Response, "text", property(unexpected_text))
+    result = await _call_with_receipt(
+        tools, monkeypatch, "status", None, '{"robot_id":"robot-01","armed":false}',
+    )
+    assert result == {"robot_id": "robot-01", "armed": False}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("route,payload", [("status", None), ("stop", None),
                                            ("pickup", {"target": "key"})])
 @pytest.mark.parametrize("number", ["NaN", "Infinity", "-Infinity", "1e400", "-1e400", "1.25"])
