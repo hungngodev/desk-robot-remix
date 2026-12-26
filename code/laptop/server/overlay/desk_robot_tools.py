@@ -452,14 +452,14 @@ def _format_receipt(response, route, robot, readonly):
         }
         if route == "look":
             result["error_code"] = "observation_unavailable"
-            if response.status_code == 409:
+            if response.status_code == 409 and len(response.content) <= _MAX_TOOL_RESPONSE_BYTES:
                 try:
                     err_body = response.json(object_pairs_hook=unique_json_pairs)
                 except (ValueError, TypeError, RecursionError):
                     err_body = None
                 if (
                     isinstance(err_body, dict)
-                    and err_body.get("detail")
+                    and err_body.get("error")
                     == "observation_unavailable: local vision provider failed"
                 ):
                     result["provider_unavailable"] = True
