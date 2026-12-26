@@ -1433,7 +1433,7 @@ async def test_five_robot_social_history_labels_observation_and_speech_correctly
         assert memory.count(robot_id) == (6 if robot_id in ids[:2] else 5)
     assert "I sent for speech (playback unverified): " in context
     assert "I said: " not in context
-    assert "robot-01 said (peer report, not my sighting): " in context
+    assert "robot-01 sent (peer; playback unverified): " in context
     assert "I witnessed: I see a candy" not in context
     assert c.histories[ids[0]] is not c.histories[ids[1]]
 
