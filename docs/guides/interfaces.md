@@ -234,7 +234,7 @@ status, not a guarantee that a request passes consent or runtime checks.
 | `GET /v1/jobs/{job_id}` | tool or operator | 200 | Job data; unknown job returns 404 |
 | `GET /v1/robots/{robot_id}/deferred/{request_id}` | tool or operator | 200 | Deferred voice-motion status (`queued`, `dispatched`, `discarded`, `expired`, `failed`), `job_id`, `status_url`, `physical_action_verified` (false); unknown or cross-robot returns 404 |
 | `POST /v1/conversation` | operator | 200 | JSON `robot_ids`, `topic`, optional `utterances`; response `mode`, `transcript`, `physical_playback_verified` (false) |
-| `POST /v1/conversation/stop` | tool or operator | 200 | `stopped` |
+| `POST /v1/conversation/stop` | tool or operator | 200 | `stopped` reports a local dialogue stop. Optional `speaker_release_unconfirmed: true` means new speaker sessions are blocked; it does not report decoder drain or physical playback. |
 | `POST /v1/robots/{robot_id}/dock/approach` | operator | 202 | Guarded job admission, not charging authorization |
 | `GET /v1/robots/{robot_id}/dock/observe` | tool or operator | 200 | Passive marker observation; camera consent required (403); changed grant (409); disconnect cancels only this observation (internal 499, no result), not an accepted approach job |
 | `GET /v1/robots/{robot_id}/dock/ir` | tool or operator | 200 | Simulation: `available`, `physical_qualified`, `motor_authorized`, `charging_authorized` all false |
