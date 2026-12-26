@@ -5597,7 +5597,7 @@ class PetController:
             camera_context_generation=camera_context_generation,
             camera_generation_current=self._camera_generation_current,
             non_focus_exempt=non_focus_exempt,
-            is_quiet=self.is_quiet(robot_id),
+            is_quiet=partial(self.is_quiet, robot_id),
             human_active_in_fleet=self._human_active_in_fleet,
             newer_human_turn=newer_human_turn,
             spoken_history_entries=spoken_history,
@@ -5740,7 +5740,7 @@ class PetController:
         return _proactive_precheck(
             state,
             quiet_hours_active=self._quiet_hours_active(),
-            timed_quiet_active=self._timed_quiet_active(robot_id),
+            timed_quiet_active=partial(self._timed_quiet_active, robot_id),
             offered_at=offered_at,
             offered_quiet_revision=offered_quiet_revision,
             offered_deep_focus_revision=offered_deep_focus_revision,
