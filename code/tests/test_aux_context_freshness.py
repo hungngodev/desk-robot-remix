@@ -335,7 +335,8 @@ def test_positive_max_age_boundaries_are_accepted(monkeypatch, sensor, max_valid
     from desk_robot import api_robot_status
 
     # Isolate the wire age boundary from host request timing.
-    monkeypatch.setattr(api_robot_status, "monotonic_ns", lambda: 0)
+    monkeypatch.setattr(api_robot_status, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(api_robot_status.sleep_clock, "continuous_monotonic", lambda: 0.0)
     payload = _climate(seq=99, age_ms=max_valid_age) if sensor == "climate" else _bmp(seq=99, age_ms=max_valid_age)
     app, _data, heard, _owner = _route({sensor: payload})
     headers = {"x-test-turn": "active", "x-desk-robot-tool-receipt": "1"}
@@ -346,7 +347,10 @@ def test_positive_max_age_boundaries_are_accepted(monkeypatch, sensor, max_valid
 
 
 @pytest.mark.parametrize("sensor,ttl", [("climate", 1000), ("bmp280", 2000)])
-def test_transport_elapsed_expires_ambient_without_consuming_sequence(monkeypatch, sensor, ttl):
+@pytest.mark.parametrize("awake_first_elapsed", [0.010, 0.001], ids=["awake", "suspended"])
+def test_transport_elapsed_expires_ambient_without_consuming_sequence(
+    monkeypatch, sensor, ttl, awake_first_elapsed,
+):
     from desk_robot import api_robot_status
 
     payload = _climate(seq=99, age_ms=ttl - 10) if sensor == "climate" else _bmp(
@@ -354,8 +358,12 @@ def test_transport_elapsed_expires_ambient_without_consuming_sequence(monkeypatc
     )
     app, _data, heard, _owner = _route({sensor: payload})
     # Exact TTL, then 1 ms below TTL, then a duplicate fresh sample.
-    ticks = iter([0, 10_000_000, 20_000_000, 29_000_000, 30_000_000, 30_000_000])
-    monkeypatch.setattr(api_robot_status, "monotonic_ns", lambda: next(ticks))
+    awake_ticks = iter((0.0, awake_first_elapsed, 0.020, 0.029, 0.030, 0.030))
+    continuous_ticks = iter((0.0, 0.010, 0.020, 0.029, 0.030, 0.030))
+    monkeypatch.setattr(api_robot_status, "monotonic", lambda: next(awake_ticks))
+    monkeypatch.setattr(
+        api_robot_status.sleep_clock, "continuous_monotonic", lambda: next(continuous_ticks),
+    )
     headers = {"x-test-turn": "active", "x-desk-robot-tool-receipt": "1"}
     with TestClient(app) as client:
         url = "/v1/robots/robot-01/aux"
