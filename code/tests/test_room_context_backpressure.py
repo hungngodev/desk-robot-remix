@@ -275,10 +275,8 @@ def test_room_outage_requires_a_new_admitted_stamp(monkeypatch, cleared):
     assert not runtime._room_context_outage_active
 
 
-@pytest.mark.parametrize("required", [False, True])
-async def test_failed_room_invalidation_does_not_mask_terminal_exit(monkeypatch, caplog, required):
+async def test_failed_room_invalidation_does_not_mask_terminal_exit(monkeypatch, caplog):
     runtime, _ = make_runtime()
-    runtime.settings.room_station_required = required
 
     def fail(**kwargs):
         raise RuntimeError("private room reading")
@@ -292,10 +290,8 @@ async def test_failed_room_invalidation_does_not_mask_terminal_exit(monkeypatch,
     assert runtime._room_task is None
     assert runtime.room_context_failures == 1
     assert "private room reading" not in caplog.text
-    if required:
-        assert escalations == [("Shared room USB", task)]
-    else:
-        assert not escalations and runtime.room_station_degraded
+    assert not escalations and runtime.room_station_degraded
+    assert runtime.room_station_last_error == "stopped"
 
 
 def test_room_disabled_flood_never_schedules_dispatch():

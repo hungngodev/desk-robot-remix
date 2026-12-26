@@ -491,11 +491,7 @@ class Runtime:
         if self.settings.room_station_enabled and self._room_task is None:
             try:
                 import serial  # noqa: F401, room extra only
-            except ImportError as exc:
-                if getattr(self.settings, "room_station_required", False) is True:
-                    raise RuntimeError(
-                        "Room station requires pip install '.[room]' for pyserial"
-                    ) from exc
+            except ImportError:
                 self.room_station_degraded = True
                 self.room_station_last_error = "pyserial_unavailable"
                 logging.getLogger(__name__).warning(
@@ -1121,9 +1117,6 @@ class Runtime:
             return
         cause = None if task.cancelled() else task.exception()
         self._on_room_disconnect()
-        if getattr(self.settings, "room_station_required", False) is True:
-            self._on_service_done("Shared room USB", task)
-            return
         self.room_station_degraded = True
         self.room_station_last_error = (
             "cancelled" if task.cancelled()
