@@ -5218,6 +5218,50 @@ def test_timeline_expired_vad_still_fences_prior_turn_transcript(monkeypatch):
     assert not hub.interaction_timeline(robot, 130.001)
 
 
+def test_live_context_reports_sleep_in_transcript_age(settings, tokens, monkeypatch):
+    from desk_robot import api_readonly_context, multimodal
+    from desk_robot.api import create_app
+    from fastapi.testclient import TestClient
+
+    robot = settings.robots[0].id
+    settings.voice_vision_tools_enabled = True
+    source_at = settings.camera_consent_started_at + 1.0
+    clock = [source_at, 200.0]
+    fake_time = SimpleNamespace(monotonic=lambda: clock[0])
+    monkeypatch.setattr(multimodal, "time", fake_time)
+    monkeypatch.setattr(api_readonly_context, "time", fake_time)
+    monkeypatch.setattr(multimodal, "continuous_monotonic", lambda: clock[1])
+    hub = CameraFrameHub([robot])
+    assert hub.remember_heard(
+        robot, "omni_" + "a" * 12 + "_" + "b" * 20, "A retained question",
+        source_at, voice_turn_generation=7,
+    )
+
+    async def close():
+        pass
+
+    runtime = SimpleNamespace(
+        coordinator=SimpleNamespace(jobs={}),
+        multimodal=SimpleNamespace(hub=hub),
+        _voice_turn_generations={robot: 7},
+        close=close,
+    )
+    path = f"/v1/pet/{robot}/interaction-context"
+    headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    with TestClient(create_app(settings, runtime=runtime)) as client:
+        clock[:] = [source_at + 0.125, 204.0]
+        current = client.get(path, headers=headers)
+        assert current.status_code == 200
+        (cue,) = current.json()["current_interaction_timeline"]
+        assert cue["channel"] == "human_transcript"
+        assert cue["source_at"] == source_at and cue["age_ms"] == 4000
+        assert cue["voice_turn_generation"] == 7
+        clock[:] = [source_at + 0.25, 230.001]
+        expired = client.get(path, headers=headers)
+        assert expired.status_code == 200
+        assert expired.json()["current_interaction_timeline"] == []
+
+
 @pytest.mark.parametrize("bad_output", [
     "x" * 401,
     "",
