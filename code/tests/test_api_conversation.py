@@ -3467,6 +3467,73 @@ def test_group_startup_cannot_outlive_stop(settings, tokens, monkeypatch, stop_p
         assert len(run_spy.await_args_list) == 1
 
 
+@pytest.mark.parametrize("during_startup", [False, True])
+async def test_group_start_requires_a_live_runtime(settings, tokens, monkeypatch, during_startup):
+    app = create_app(settings)
+    headers = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
+    body = {
+        "robot_ids": [settings.robots[0].id, settings.robots[1].id],
+        "topic": "Compare what you each noticed",
+        "utterances": 2,
+    }
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test", headers=headers,
+        ) as client,
+    ):
+        rt = app.state.runtime
+        owner = rt.conversation
+        first = await client.post("/v1/conversation", json=body)
+        assert first.status_code == 200
+        initial_speech = list(owner.speaker.spoken)
+        assert len(initial_speech) == 2
+        initial_stop_generation = owner.stop_generation
+
+        shutdown_entered, release_shutdown = asyncio.Event(), asyncio.Event()
+        preempted, release_preemption = asyncio.Event(), asyncio.Event()
+        real_close, real_interrupt = rt.coordinator.close, rt.pet.interrupt
+        interrupts = []
+
+        async def held_close():
+            shutdown_entered.set()
+            await release_shutdown.wait()
+            await real_close()
+
+        async def held_interrupt(robot_id):
+            interrupts.append(robot_id)
+            await real_interrupt(robot_id)
+            if during_startup and len(interrupts) == 1:
+                preempted.set()
+                await release_preemption.wait()
+
+        monkeypatch.setattr(rt.coordinator, "close", held_close)
+        monkeypatch.setattr(rt.pet, "interrupt", held_interrupt)
+        pending = closing = None
+        try:
+            if during_startup:
+                pending = asyncio.create_task(client.post("/v1/conversation", json=body))
+                await asyncio.wait_for(preempted.wait(), 5)
+            closing = asyncio.create_task(rt.close())
+            await asyncio.wait_for(shutdown_entered.wait(), 5)
+            health = await client.get("/v1/health")
+            assert health.status_code == 503 and health.json()["runtime_ready"] is False
+            release_preemption.set()
+            response = (
+                await pending if pending is not None
+                else await client.post("/v1/conversation", json=body)
+            )
+            assert response.status_code == 503
+            assert response.json() == {"detail": "Runtime unavailable"}
+            assert owner.stop_generation == initial_stop_generation
+            assert owner.active is None and owner.speaker.spoken == initial_speech
+            assert interrupts == ([settings.robots[0].id] if during_startup else [])
+        finally:
+            release_preemption.set()
+            release_shutdown.set()
+            await asyncio.gather(*(task for task in (pending, closing) if task is not None))
+
+
 @asynccontextmanager
 async def _blocked_speaker(settings, monkeypatch, *, block_at="speak"):
     import json as json_mod
