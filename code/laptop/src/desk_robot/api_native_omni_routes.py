@@ -49,7 +49,7 @@ _TIMED_QUIET_NUM_PAT = (
 )
 _TIMED_QUIET_RE = re.compile(
     rf"^(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?|please\s+)?"
-    rf"(?:be\s+quiet|stay\s+quiet|quiet|hush|shush|stop\s+talking)"
+    rf"(?:be\s+quiet|stay\s+quiet|quiet|hush|shush|stop\s+talking|shut\s+up)"
     rf"\s+for\s+{_TIMED_QUIET_NUM_PAT}(?:[,\s]+please)?$",
     re.IGNORECASE,
 )
