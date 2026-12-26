@@ -27,9 +27,9 @@ from .serial_device import require_local_serial_device
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def load_env(path: Path) -> None:
+def load_env(path: Path, *, missing_ok: bool) -> None:
     """Read generated KEY=value secrets without executing shell content."""
-    for key, value in read_private_env(path).items():
+    for key, value in read_private_env(path, missing_ok=missing_ok).items():
         os.environ.setdefault(key, value)
 
 
@@ -628,13 +628,24 @@ def main() -> None:
             return
         settings = load_settings(args.config)
         if args.action != "demo":
-            if args.secrets is None:
+            explicit_secrets = args.secrets is not None
+            if not explicit_secrets:
                 args.secrets = args.config.resolve().with_name("local.env")
             if args.action == "secrets":
                 count = write_secrets(args.secrets, settings, add_missing=args.add_missing)
                 print(f"Added {count} private credentials at {args.secrets}; values hidden")
                 return
-            load_env(args.secrets)
+            try:
+                load_env(args.secrets, missing_ok=not explicit_secrets)
+            except FileNotFoundError:
+                if not explicit_secrets:
+                    raise
+                exit_diagnostic = (
+                    "Required local file unavailable. "
+                    "The file specified with --secrets does not exist."
+                )
+            if exit_diagnostic is not None:
+                p.exit(1, exit_diagnostic + "\n")
         if args.action == "serve":
             from .api import create_app
 

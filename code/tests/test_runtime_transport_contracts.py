@@ -304,7 +304,8 @@ def test_cli_filesystem_diagnostic_omits_private_error_chain(
     monkeypatch.setattr(cli, "load_settings", lambda _: settings)
     monkeypatch.setattr(sys, "argv", ["desk-robot", "--secrets", "local.env", "doctor"])
 
-    def denied(_path):
+    def denied(_path, *, missing_ok):
+        assert missing_ok is False
         # OSError(13, ...) is automatically a PermissionError in Python.
         errno = 5 if failure is OSError else 13
         raise failure(

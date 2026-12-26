@@ -376,7 +376,7 @@ def test_cli_unknown_robot_is_clean_error(command, monkeypatch, capsys, tmp_path
         id="robot-01", motion_enabled=False, calibration=None,
     )]
     monkeypatch.setattr(cli, "load_settings", lambda path: settings)
-    monkeypatch.setattr(cli, "load_env", lambda path: None)
+    monkeypatch.setattr(cli, "load_env", lambda _path, *, missing_ok: None)
     monkeypatch.setenv("DESK_ROBOT_API_TOKEN", "a" * 40)
     transport, calls = simulated_mac()
     original_client = httpx.AsyncClient
@@ -510,7 +510,7 @@ def test_simulation_power_refuses_before_token_or_http(monkeypatch, capsys):
 
     settings = SimpleNamespace(mode="simulation", coordinator_token_env="TOKEN")
     monkeypatch.setattr(cli, "load_settings", lambda path: settings)
-    monkeypatch.setattr(cli, "load_env", lambda path: None)
+    monkeypatch.setattr(cli, "load_env", lambda _path, *, missing_ok: None)
     monkeypatch.setattr(cli, "secret", unexpected)
     monkeypatch.setattr(cli.httpx, "AsyncClient", unexpected)
     monkeypatch.setattr(sys, "argv", ["desk-robot", "power", "robot-01"])
@@ -703,7 +703,7 @@ def test_cli_status_preserves_only_matching_degraded_error_report(
         return response.json()
 
     monkeypatch.setattr(cli, "load_settings", lambda _: SimpleNamespace(mode="hardware"))
-    monkeypatch.setattr(cli, "load_env", lambda _: None)
+    monkeypatch.setattr(cli, "load_env", lambda _path, *, missing_ok: None)
     monkeypatch.setattr(cli, "request", request_status)
     monkeypatch.setattr(sys, "argv", ["desk-robot", "status", "pet"])
     if exit_code:

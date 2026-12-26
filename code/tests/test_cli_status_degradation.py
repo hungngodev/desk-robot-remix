@@ -39,7 +39,7 @@ def test_status_cli_degraded_json_and_exit(
     monkeypatch.setattr(cli, "load_settings", lambda _: SimpleNamespace(
         coordinator_token_env="OPERATOR", mode="hardware",
     ))
-    monkeypatch.setattr(cli, "load_env", lambda _: None)
+    monkeypatch.setattr(cli, "load_env", lambda _path, *, missing_ok: None)
     monkeypatch.setattr(sys, "argv", ["desk-robot", action, "pet"])
     if exit_code:
         with pytest.raises(SystemExit) as stopped:
@@ -54,6 +54,48 @@ def test_status_cli_degraded_json_and_exit(
         assert output.out == ""
         assert output.err
     assert requests == [("GET" if action == "status" else "POST", f"/v1/robots/pet/{action}")]
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_only_default_secrets_file_may_be_missing(
+    explicit, settings, tokens, tmp_path, monkeypatch, capsys,
+):
+    packet = {"robot_id": "robot-01", "health": {"state": "reported"}}
+    requests = []
+
+    async def request(args, config):
+        requests.append(args.action)
+        assert cli.secret(config.coordinator_token_env) == tokens["DESK_ROBOT_API_TOKEN"]
+        return packet
+
+    missing = tmp_path / "PRIVATE-SELECTED-SECRET-PATH.env"
+    argv = ["desk-robot", "--config", str(tmp_path / "robot.toml")]
+    if explicit:
+        argv.extend(["--secrets", str(missing)])
+    monkeypatch.setattr(cli, "load_settings", lambda _: settings)
+    monkeypatch.setattr(cli, "request", request)
+    monkeypatch.setattr(sys, "argv", [*argv, "status", "robot-01"])
+
+    if explicit:
+        with pytest.raises(SystemExit) as stopped:
+            cli.main()
+        assert stopped.value.code == 1 and stopped.value.__context__ is None
+        output = capsys.readouterr()
+        assert output.out == ""
+        assert output.err == (
+            "Required local file unavailable. The file specified with --secrets does not exist.\n"
+        )
+        assert str(missing) not in output.err
+        assert tokens["DESK_ROBOT_API_TOKEN"] not in output.err
+        assert not requests
+    else:
+        cli.main()
+        output = capsys.readouterr()
+        assert json.loads(output.out) == packet
+        assert not output.err
+        assert requests == ["status"]
+    assert not missing.exists()
+    assert not (tmp_path / "local.env").exists()
 
 
 @pytest.mark.parametrize(("error", "expected"), [
@@ -75,7 +117,7 @@ def test_http_failure_is_sanitized_and_not_retried(monkeypatch, capsys, error, e
 
     monkeypatch.setattr(cli, "request", request)
     monkeypatch.setattr(cli, "load_settings", lambda _: SimpleNamespace())
-    monkeypatch.setattr(cli, "load_env", lambda _: None)
+    monkeypatch.setattr(cli, "load_env", lambda _path, *, missing_ok: None)
     monkeypatch.setattr(sys, "argv", ["desk-robot", "stop", "pet"])
     with pytest.raises(SystemExit) as stopped:
         cli.main()
@@ -113,7 +155,7 @@ def test_enabled_room_station_no_receipt_reports_unverified_and_exits_2(
         room_feed=SimpleNamespace(last_error=None),
     )
     monkeypatch.setattr(cli, "load_settings", lambda _: settings)
-    monkeypatch.setattr(cli, "load_env", lambda _: None)
+    monkeypatch.setattr(cli, "load_env", lambda _path, *, missing_ok: None)
     monkeypatch.setattr(sys, "argv", ["desk-robot", "status", "robot-01"])
 
     app = create_app(settings, runtime=runtime)
