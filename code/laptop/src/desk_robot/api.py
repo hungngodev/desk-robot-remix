@@ -152,9 +152,9 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app):
-        # Separate operator and model credentials: models cannot mint motion permits.
-        app.state.operator_token, app.state.tool_token = api_credentials(settings)
         async def create_runtime() -> Runtime:
+            # Separate operator and model credentials: models cannot mint motion permits.
+            app.state.operator_token, app.state.tool_token = api_credentials(settings)
             return runtime if runtime is not None else await Runtime.create(settings)
 
         async with runtime_lifespan(app.state, create_runtime=create_runtime):

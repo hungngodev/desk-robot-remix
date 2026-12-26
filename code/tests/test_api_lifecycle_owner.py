@@ -53,6 +53,49 @@ async def test_lifespan_preserves_primary_failure_and_reports_cleanup_failure(
     assert "STOP unconfirmed" in caplog.text
 
 
+@pytest.mark.asyncio
+async def test_app_lifespan_only_loads_credentials_for_the_claimed_owner(settings, monkeypatch):
+    current_tokens = ("a" * 32, "b" * 32)
+    next_tokens = ("c" * 32, "d" * 32)
+    credentials = Mock(return_value=current_tokens)
+    owner = SimpleNamespace(start=AsyncMock(), close=AsyncMock())
+    replacement = SimpleNamespace(start=AsyncMock(), close=AsyncMock())
+    factory = AsyncMock(side_effect=[owner, replacement])
+    monkeypatch.setattr("desk_robot.api.api_credentials", credentials)
+    monkeypatch.setattr(Runtime, "create", staticmethod(factory))
+    app = create_app(settings)
+
+    async with app.router.lifespan_context(app):
+        assert app.state.runtime is owner and runtime_ready(app.state)
+        credentials.return_value = next_tokens
+        with pytest.raises(RuntimeError, match="Runtime lifespan already active"):
+            async with app.router.lifespan_context(app):
+                pytest.fail("Overlapping runtime was admitted")
+        credentials.assert_called_once_with(settings)
+        factory.assert_awaited_once_with(settings)
+        assert (app.state.operator_token, app.state.tool_token) == current_tokens
+        assert app.state.runtime is owner and runtime_ready(app.state)
+        owner.start.assert_awaited_once()
+        owner.close.assert_not_awaited()
+    owner.close.assert_awaited_once()
+
+    credentials.side_effect = ValueError("invalid synthetic credentials")
+    with pytest.raises(ValueError, match="invalid synthetic credentials"):
+        async with app.router.lifespan_context(app):
+            pytest.fail("Invalid credentials admitted a runtime")
+    factory.assert_awaited_once_with(settings)
+    assert not runtime_ready(app.state) and not app.state.runtime_lifespan_active
+    assert (app.state.operator_token, app.state.tool_token) == current_tokens
+    owner.close.assert_awaited_once()
+
+    credentials.side_effect = None
+    async with app.router.lifespan_context(app):
+        assert app.state.runtime is replacement and runtime_ready(app.state)
+        assert (app.state.operator_token, app.state.tool_token) == next_tokens
+        replacement.start.assert_awaited_once()
+    replacement.close.assert_awaited_once()
+
+
 def _runtime_with_cleanup(*, pet_close=None, motion_close=None):
     runtime = Runtime.__new__(Runtime)
     runtime.settings = SimpleNamespace(mode="simulation")
