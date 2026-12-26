@@ -12,6 +12,9 @@ from desk_robot.api import create_app
 from desk_robot.api_spatial_pose import NavigateRequest, register_spatial_pose_route
 from desk_robot.controller import Coordinator
 from desk_robot.conversation import Conversation
+from desk_robot.memory import CameraProvenance, MemoryStore
+from desk_robot.spatial_memory import SpatialEvidence
+from desk_robot.spatial_runtime import SpatialRuntime
 from desk_robot.transport import HttpHead
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
@@ -642,3 +645,107 @@ async def test_spatial_memory_concurrent_interleaving_fences(
             recall_release.set()
             if not req.done():
                 await asyncio.gather(req, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_spatial_recall_withholds_coordinates_during_operator_correction(
+    fleet, tokens, monkeypatch,
+):
+    store = MemoryStore(fleet.memory_dir, [r.id for r in fleet.robots])
+    conversation = Conversation(fleet, None, None, memory=store)
+    spatial = SpatialRuntime(fleet, store)
+    robot, peer = "robot-01", "robot-02"
+    key, event_id = "flat_key", "seen1"
+    when = time.time() - 1
+    for rid in (robot, peer):
+        state = spatial.state(rid)
+        state.body_boot, state.origin_id = 7, "odom-1"
+        assert store.remember(
+            rid, event_id, "A key was seen", kind="vision", source_robot=rid,
+            witnessed=True, observed_at=when,
+            camera_provenance=CameraProvenance(when, when + .01, (11, 4, 900_000)),
+        )
+        assert spatial.spatial_memory.attach(rid, event_id, SpatialEvidence(
+            object_key=key, observed_at=when, body_boot=7, origin_id="odom-1",
+            pose_seq=10, pose_sample_us=800_000, camera_boot=11, camera_seq=4,
+            camera_complete_us=900_000, calibration_id="cal-a", x_mm=120,
+            y_mm=-40, yaw_mrad=100, uncertainty_mm=35,
+        ))
+    admission = conversation.memory_admission
+
+    async def close():
+        await conversation.drain_memory_reads()
+        await admission.drain()
+        admission.close()
+        spatial.close()
+
+    app = create_app(fleet, runtime=SimpleNamespace(
+        coordinator=SimpleNamespace(robot=fleet.robot), conversation=conversation,
+        memory=store, spatial=spatial, memory_admission=admission, close=close,
+    ))
+    read_ready, read_release = threading.Event(), threading.Event()
+    edit_ready, edit_release = threading.Event(), threading.Event()
+    recall, reserve = spatial.recall_memory, store.reserve_episode_mutation
+    calls = []
+
+    def gated_recall(robot_id, object_key):
+        calls.append(robot_id)
+        payload = recall(robot_id, object_key)
+        if robot_id == robot and not read_ready.is_set():
+            assert (payload["x_mm"], payload["y_mm"]) == (120, -40)
+            assert payload["event_id"] == event_id
+            assert payload["navigation_authorized"] is False
+            read_ready.set()
+            assert read_release.wait(8)
+        return payload
+
+    def gated_reserve(robot_id, target_event, summary=None):
+        assert (robot_id, target_event, summary) == (robot, event_id, "Corrected key")
+        edit_ready.set()
+        assert edit_release.wait(8)
+        return reserve(robot_id, target_event, summary)
+
+    monkeypatch.setattr(spatial, "recall_memory", gated_recall)
+    monkeypatch.setattr(store, "reserve_episode_mutation", gated_reserve)
+    tool = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    operator = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    edit_url = f"/v1/pet/{robot}/memories/{event_id}"
+    edit = {"summary": "Corrected key"}
+
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as client:
+        async def fetch(rid, headers):
+            return await client.get(
+                f"/v1/robots/{rid}/spatial/memory",
+                params={"object_key": key}, headers=headers,
+            )
+
+        unauthorized = await client.patch(edit_url, json=edit, headers=tool)
+        assert unauthorized.status_code == 403
+        pending = [asyncio.create_task(fetch(robot, tool))]
+        try:
+            assert await asyncio.to_thread(read_ready.wait, 3)
+            pending.append(asyncio.create_task(client.patch(
+                edit_url, json=edit, headers=operator,
+            )))
+            assert await asyncio.to_thread(edit_ready.wait, 3)
+            assert conversation._private_memory_generation[robot] == 0
+            during = await fetch(robot, tool)
+            other = await fetch(peer, operator)
+            read_release.set()
+            before = await asyncio.wait_for(pending[0], timeout=3)
+            for response in (during, before):
+                assert response.status_code == 409
+                assert response.json() == {"detail": "Private memory mutation in progress"}
+            assert calls == [robot, peer]
+            assert other.status_code == 200 and other.json()["x_mm"] == 120
+        finally:
+            read_release.set()
+            edit_release.set()
+            await asyncio.gather(*pending, return_exceptions=True)
+        assert pending[1].result().status_code == 200
+        assert pending[1].result().json()["corrected"] is True
+        fresh = await fetch(robot, tool)
+        assert fresh.status_code == 200 and fresh.json()["status"] == "unknown"
+        assert "x_mm" not in fresh.json() and "y_mm" not in fresh.json()
