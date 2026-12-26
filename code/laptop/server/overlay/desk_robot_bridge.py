@@ -587,17 +587,6 @@ async def inject_live_context_into_legacy_llm(conn) -> None:
     )
     if system is None:
         return
-    # Remove this bridge's previous temporary call/receipt pair. A Mac
-    # outage must not leave old observations in another conversation turn.
-    # Also migrate old in-place SYSTEM context from earlier overlay builds.
-    marker = "\n<desk_robot_live_context>"
-    system.content = system.content.split(marker, 1)[0]
-    prefix = "desk_mac_context_"
-    dialogue[:] = [
-        message for message in dialogue
-        if not (isinstance(getattr(message, "uniq_id", None), str)
-                and message.uniq_id.startswith(prefix))
-    ]
     generation = voice_turn_generation.get(device, 0)
     nonce = secrets.token_hex(12)
     conn._desk_live_context_request = nonce
