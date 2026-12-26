@@ -11,6 +11,7 @@ import re
 import time
 from dataclasses import dataclass
 
+import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -25,6 +26,8 @@ from .config import Settings
 from .controller import OperationError
 from .json_strict import loads_strict
 from .sleep_clock import ClockStamp, continuous_monotonic
+
+_PLANNER_UNAVAILABLE = object()
 
 
 class ReadonlyPlanRequest(BaseModel):
@@ -356,9 +359,10 @@ async def _model_choices(reply, transcript: str, context: str) -> object:
         if not isinstance(model_text, str) or not 1 <= len(model_text) <= 1200:
             return None
         parsed = loads_strict(model_text)
+    except (TimeoutError, httpx.TransportError, httpx.HTTPStatusError):
+        return _PLANNER_UNAVAILABLE
     except Exception:
-        # An unavailable or malformed optional Ollama plan must never
-        # become a guessed physical action or stall live microphone I/O.
+        # Malformed optional plans never become guessed physical actions.
         return None
     if not isinstance(parsed, dict) or parsed.keys() != {"tools"}:
         return None
@@ -644,6 +648,8 @@ def register_readonly_planner_routes(
         _revalidate_context(app, settings, robot_id, snapshot)
         recall_only, intents = _request_intents(transcript)
         _revalidate_selected_grants(settings, snapshot, choices, intents)
+        if choices is _PLANNER_UNAVAILABLE:
+            raise OperationError("Existing Mac language model unavailable")
         plan = validate_readonly_observation_plan(
             choices, recall_only=recall_only, intents=intents,
             camera_enabled=settings.voice_vision_tools_enabled,

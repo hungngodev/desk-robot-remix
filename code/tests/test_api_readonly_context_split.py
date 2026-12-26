@@ -1662,6 +1662,75 @@ def test_readonly_model_failure_is_empty_but_cancellation_propagates():
         asyncio.run(_model_choices(cancelled, "Check safety", ""))
 
 
+@pytest.mark.parametrize(("outcome", "status"), [
+    ("connect", 409), ("read_timeout", 409), ("missing_model", 409),
+    ("revoked", 403), ("empty", 200), ("malformed", 200),
+])
+async def test_existing_ollama_planner_distinguishes_outage_from_empty_plan(
+    settings, tokens, outcome, status,
+):
+    import json
+    import time
+
+    import httpx
+    from desk_robot.multimodal import CameraFrameHub
+    from desk_robot.speech_adapters import OllamaChat
+
+    settings.mode = "hardware"
+    settings.voice_vision_tools_enabled = True
+    robot_id = settings.robots[0].id
+    hub = CameraFrameHub([robot.id for robot in settings.robots])
+    if outcome == "revoked":
+        hub.remember_tool(robot_id, "visual_look", "Seen desk object", time.monotonic())
+
+    async def noop():
+        pass
+
+    requests = []
+
+    def ollama(request):
+        body = json.loads(request.content)
+        requests.append((request.url.path, body["model"], body["messages"]))
+        if outcome == "revoked":
+            settings.voice_vision_tools_enabled = False
+        if outcome in {"connect", "revoked"}:
+            raise httpx.ConnectError("Ollama unreachable", request=request)
+        if outcome == "read_timeout":
+            raise httpx.ReadTimeout("Ollama timed out", request=request)
+        if outcome == "missing_model":
+            return httpx.Response(404, json={"error": "model not installed"})
+        content = '{"tools":[]}' if outcome == "empty" else "not JSON"
+        return httpx.Response(200, json={"message": {"content": content}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(ollama)) as provider:
+        runtime = SimpleNamespace(
+            conversation=SimpleNamespace(chat=OllamaChat(settings, provider)),
+            multimodal=SimpleNamespace(hub=hub), start=noop, close=noop,
+        )
+        app = create_app(settings, runtime=runtime)
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test",
+        ) as client:
+            response = await client.post(
+                f"/v1/pet/{robot_id}/plan-readonly",
+                headers={"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]},
+                json={"transcript": "What is your safety status?"},
+            )
+    [(path, model, messages)] = requests
+    assert (path, model) == ("/api/chat", settings.ollama_model)
+    assert response.status_code == status
+    if status == 409:
+        assert response.json() == {"error": "Existing Mac language model unavailable"}
+    elif status == 403:
+        assert "Seen desk object" in str(messages)
+        assert response.json() == {"detail": "Live observation consent revoked during planning"}
+    else:
+        body = response.json()
+        assert body["tools"] == []
+        assert body["motor_authorized"] is False
+        assert body["charging_authorized"] is False
+
+
 @pytest.mark.parametrize(("recall_requested", "memory_allowed", "unavailable"), [
     (True, False, ["voice-context"]),
     (False, False, None),
