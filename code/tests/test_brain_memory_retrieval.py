@@ -1170,3 +1170,45 @@ def test_capped_recall_keeps_distinct_numbered_locations(settings, tokens, entry
             )
         assert [row["event_id"] for row in recall("drawer #2 ngày hôm nay")] == ["today_2"]
         assert [row["event_id"] for row in recall("drawer #2")] == ["today_2"]
+
+
+@pytest.mark.parametrize("entrypoint", ["voice", "proactive"])
+def test_explicit_english_location_survives_adjacent_time_words(settings, tokens, entrypoint):
+    from functools import partial
+
+    from desk_robot.proactive_brain import execute_extended_proactive_tool
+
+    settings.voice_memory_tools_enabled = True
+    robot = "robot-01"
+    headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    with TestClient(create_app(settings)) as client:
+        runtime = client.app.state.runtime
+        for event, summary in (
+            ("right", "I saw the brass cog in drawer #2 days ago."),
+            ("wrong", "I saw the brass cog in drawer #1."),
+        ):
+            assert runtime.memory.remember(
+                robot, event, summary, kind="heard_human", source_robot=robot, witnessed=True,
+            )
+
+        def recalled(query):
+            if entrypoint == "proactive":
+                receipt = client.portal.call(partial(
+                    execute_extended_proactive_tool, runtime.pet, robot, "memory_recall",
+                    query_hint=query,
+                ))
+                rows = receipt["data"]["memory_recall"]["episodes"]
+            else:
+                response = client.get(
+                    f"/v1/pet/{robot}/voice-context", headers=headers, params={"query": query},
+                )
+                assert response.status_code == 200
+                rows = response.json()["memories"]
+            return {row["event_id"] for row in rows}
+
+        assert recalled("Do you remember the brass cog in drawer #2 days ago?") == {"right"}
+        assert recalled("brass cog in drawer #2") == {"right"}
+        assert recalled("brass cog in drawer #1") == {"wrong"}
+        assert recalled("brass cog in drawer #9 days ago") == set()
+        assert recalled("brass cog in locker #2") == set()
+        assert recalled("brass cog in drawer 2 days ago") == {"right", "wrong"}
