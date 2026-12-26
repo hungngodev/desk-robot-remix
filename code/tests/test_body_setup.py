@@ -186,6 +186,64 @@ def test_setup_cli_works_without_loading_network_credentials(settings, monkeypat
     assert json.loads(capsys.readouterr().out) == {"saved": True}
 
 
+@pytest.mark.parametrize("stage", [None, "imu", "floor", "lift", "jaw", "direction", "all"])
+@pytest.mark.parametrize("owner", ["lift", "jaw", "direction"])
+def test_setup_cli_rejects_limit_arguments_for_unselected_stages(
+    monkeypatch, capsys, stage, owner,
+):
+    from desk_robot import body_setup, cli
+
+    flags = {
+        "lift": ["--lift-min", "72", "--lift-max", "114"],
+        "jaw": [
+            "--jaw-open", "70", "--jaw-closed", "110", "--jaw-sign", "1",
+            "--jaw-max-delta", "25", "--jaw-baseline", "900",
+        ],
+        "direction": ["--dir-right-mm", "130"],
+    }
+    port = "/dev/cu.fake"
+    command = ["desk-robot", "setup", "--port", port]
+    if stage is not None:
+        command.extend(["--stage", stage])
+    if stage is None and owner == "jaw":
+        command.extend(["--jaw-baseline", "900"])
+    elif stage == "floor" and owner == "direction":
+        command.extend(["--dir-right-mm", "0"])
+    else:
+        command.extend(flags[owner])
+    if stage == "all":
+        for required in ("lift", "jaw"):
+            if required != owner:
+                command.extend(flags[required])
+
+    calls = []
+    monkeypatch.setattr(body_setup, "run_imu_setup", lambda dev: calls.append(("imu", dev)))
+    monkeypatch.setattr(
+        body_setup, "run_setup",
+        lambda dev, **kwargs: calls.append(("setup", dev, kwargs)) or {"saved": True},
+    )
+    monkeypatch.setattr("sys.argv", command)
+    if stage not in (owner, "all"):
+        with pytest.raises(SystemExit) as caught:
+            cli.main()
+        assert caught.value.code == 2 and calls == []
+        out, err = capsys.readouterr()
+        assert out == "" and f"{owner} options require --stage {owner} or --stage all" in err
+        return
+
+    cli.main()
+    assert calls == [("setup", port, {
+        "stage": stage,
+        "lift_limits": LiftLimits(72, 114) if stage in ("lift", "all") else None,
+        "jaw_limits": JawLimits(70, 110, 1, 25, baseline_adc=900)
+        if stage in ("jaw", "all") else None,
+        "direction_limits": DirectionalClearanceLimits(right_mm=130)
+        if owner == "direction" else None,
+    })]
+    out, err = capsys.readouterr()
+    assert not err and json.loads(out) == {"saved": True}
+
+
 @pytest.mark.parametrize("stage,error,diagnostic", [
     ("imu", TimeoutError, "USB setup timed out; completion unconfirmed"),
     ("floor", TimeoutError, "USB setup timed out; completion unconfirmed"),
