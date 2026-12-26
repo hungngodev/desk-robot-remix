@@ -1265,7 +1265,8 @@ class PetController:
         if target is None or target.finalized or target.robot_id != robot_id:
             return None
         state = self._states[robot_id]
-        if target.generation != state.generation or ts > target.response_window_end:
+        if (target.generation != state.generation
+                or not target.issued_at <= ts <= target.response_window_end):
             return None
         if not self._bid_fence_valid(robot_id, target.bid_id):
             self.proactive_bids.cancel_neutral(target.bid_id, reason="fence_revoked")
