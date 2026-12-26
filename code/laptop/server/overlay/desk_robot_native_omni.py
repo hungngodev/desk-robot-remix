@@ -2229,7 +2229,11 @@ class NativeOmniSession:
 
         async def invoke(index: int, route: str, payload: dict):
             started_mono = time.monotonic()
-            started_cont = continuous_monotonic()
+            try:
+                started_cont = continuous_monotonic()
+            except OSError:
+                # Without the start clock there can be no admissible result.
+                return index, route, None, False, started_mono, None
             if not current():
                 return index, route, None, True, started_mono, started_cont
 
