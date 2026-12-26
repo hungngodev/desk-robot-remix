@@ -7,9 +7,10 @@ is created here. Fragments are never treated as machine commands.
 from __future__ import annotations
 
 import asyncio
-import json
 import re
 from collections.abc import AsyncIterable, AsyncIterator
+
+from .json_strict import loads_strict
 
 _TITLES = re.compile(r"\b(?:Mr|Mrs|Ms|Dr|Prof|TS|ThS|GS|PGS)\.\Z", re.IGNORECASE)
 _END = re.compile(r"""(?:[.!?。！？]+|…+)["'”’»」』）)\]}]*""")
@@ -81,7 +82,7 @@ async def ollama_speech_segments(
         if done:
             raise RuntimeError("Ollama streaming data after done marker")
         try:
-            packet = json.loads(line)
+            packet = loads_strict(line)
         except (ValueError, TypeError) as exc:
             raise RuntimeError("Malformed Ollama streaming frame") from exc
         if not isinstance(packet, dict):
