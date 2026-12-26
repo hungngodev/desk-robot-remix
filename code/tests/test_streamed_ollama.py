@@ -810,24 +810,28 @@ async def test_ollama_nonstop_terminal_never_emits_unsent_partial_tail(reason):
         await anext(stream)
 
 
-async def test_ollama_token_exhaustion_aborts_head_and_keeps_only_sent_private_text(
-    settings, tmp_path,
+@pytest.mark.parametrize(("terminal", "error"), [
+    ('{"message":{"role":"assistant","content":"It seems to be"},'
+     '"done":true,"done_reason":"length"}', "before normal completion"),
+    ('{"message":{"role":"assistant","content":"The mug is blue.",'
+     '"content":"The mug is green."},"done":true}', "Malformed Ollama streaming frame"),
+])
+async def test_failed_ollama_terminal_aborts_head_and_keeps_only_sent_private_text(
+    settings, tmp_path, terminal, error,
 ):
     """Actual NDJSON -> OllamaChat -> Conversation -> speaker abort -> SQLite."""
     from desk_robot.memory import MemoryStore
 
-    frames = [
-        {"message": {"role": "assistant", "content": "I saw the silver key. "},
-         "done": False},
-        {"message": {"role": "assistant", "content": "It seems to be"},
-         "done": True, "done_reason": "length"},
-    ]
+    first_frame = json.dumps({
+        "message": {"role": "assistant", "content": "I saw the silver key. "},
+        "done": False,
+    })
     requests = []
     def respond(request):
         assert request.url.path == "/api/chat"
         assert json.loads(request.content)["stream"] is True
         requests.append(request)
-        return httpx.Response(200, text="\n".join(json.dumps(p) for p in frames))
+        return httpx.Response(200, text=first_frame + "\n" + terminal)
 
     events = []
     class Speaker:
@@ -852,9 +856,10 @@ async def test_ollama_token_exhaustion_aborts_head_and_keeps_only_sent_private_t
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         chat = OllamaChat(model_settings, client)
         conversation = Conversation(settings, chat, Speaker(), memory=store)
-        with pytest.raises(RuntimeError, match="before normal completion"):
+        with pytest.raises(RuntimeError, match=error):
             await conversation.run(["robot-01", "robot-02"], "what is the key?", 2)
 
+    await asyncio.wait_for(conversation.memory_admission.drain(), timeout=5)
     assert len(requests) == 1  # The second pet cannot inherit a cut-off answer.
     assert events == [
         "session_begin",
