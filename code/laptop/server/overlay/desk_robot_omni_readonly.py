@@ -28,6 +28,7 @@ from desk_robot_voice_intents import (
 )
 
 PLANNER_SOURCE = "existing_mac_ollama_readonly_route_selection"
+READONLY_BATCH_MAX_AGE_S = 24.0
 SampleDeadline = tuple[float, float, float]
 SampleEntry = tuple[dict, SampleDeadline]
 
@@ -326,7 +327,7 @@ def is_provider_unavailable_result(
         and isinstance(result, dict)
         and result.get("robot_id") in (None, robot)
         and result.get("provider_unavailable") is True
-        and elapsed is not None and elapsed < 24.0
+        and elapsed is not None and elapsed < READONLY_BATCH_MAX_AGE_S
     )
 
 
@@ -339,7 +340,7 @@ def is_planner_error_result(
         and bool(result.get("error"))
         and not result.get("_desk_robot_turn_superseded")
         and result.get("robot_id") in (None, robot)
-        and elapsed is not None and elapsed < 24.0
+        and elapsed is not None and elapsed < READONLY_BATCH_MAX_AGE_S
     )
 
 
@@ -351,7 +352,7 @@ def is_trusted_readonly_result(result: object, robot: str, elapsed: float | None
         and ("charging_authorized" not in result or result["charging_authorized"] is False)
         and not result.get("error")
         and not result.get("_desk_robot_turn_superseded")
-        and elapsed is not None and elapsed < 24.0
+        and elapsed is not None and elapsed < READONLY_BATCH_MAX_AGE_S
     )
 
 

@@ -61,6 +61,7 @@ from desk_robot_omni_mac import (
 )
 from desk_robot_omni_readonly import (
     PLANNER_SOURCE,
+    READONLY_BATCH_MAX_AGE_S,
     _TurnReads,
     _WakeupQueue,
     build_grounded_readonly_fact,
@@ -2242,6 +2243,15 @@ class NativeOmniSession:
                 # another turn has retired this batch.
                 if not current():
                     return None
+                try:
+                    elapsed = check_batch_elapsed_s(
+                        started_mono, started_cont,
+                        now_mono=time.monotonic(), now_cont=continuous_monotonic(),
+                    )
+                except OSError:
+                    return None
+                if elapsed is None or elapsed >= READONLY_BATCH_MAX_AGE_S:
+                    return None
                 return await call(self.conn, route, payload)
 
             scheduler = getattr(self, "_tool_scheduler", None)
@@ -2264,7 +2274,7 @@ class NativeOmniSession:
                     consent_epoch=consent_epoch,
                     delivery_policy="WHEN_IDLE",
                     created_at=created_at,
-                    deadline_at=created_at + 24.0,
+                    deadline_at=created_at + READONLY_BATCH_MAX_AGE_S,
                 )
                 try:
                     admitted_id = scheduler.admit(
@@ -2276,7 +2286,9 @@ class NativeOmniSession:
                 except Exception:
                     return index, route, None, True, started_mono, started_cont
                 try:
-                    retired = await scheduler.await_retired(admitted_id, timeout=24.5)
+                    retired = await scheduler.await_retired(
+                        admitted_id, timeout=READONLY_BATCH_MAX_AGE_S + 0.5,
+                    )
                 except asyncio.CancelledError:
                     cancel_call = getattr(scheduler, "cancel_call", None)
                     if callable(cancel_call):
@@ -2320,7 +2332,7 @@ class NativeOmniSession:
                     started_mono, started_cont,
                 )
             try:
-                result = await asyncio.wait_for(dispatch(), timeout=24)
+                result = await asyncio.wait_for(dispatch(), timeout=READONLY_BATCH_MAX_AGE_S)
             except asyncio.CancelledError:
                 if asyncio.current_task().cancelling():
                     raise
