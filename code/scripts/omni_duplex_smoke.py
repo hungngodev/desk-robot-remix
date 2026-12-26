@@ -55,8 +55,8 @@ def read_wav(path: Path) -> bytes:
                 or wav.getframerate() != 16000
                 or not 0 < frames <= 16000 * 60):
             raise ValueError("Input must be <=60s mono 16kHz PCM16 WAV")
-        pcm = wav.readframes(frames)
-        if len(pcm) != frames * 2:
+        pcm = wav.readframes(frames + 1)
+        if len(pcm) < frames * 2:
             raise ValueError("Truncated PCM16 WAV data")
         validate_pcm(pcm)
         return pcm
