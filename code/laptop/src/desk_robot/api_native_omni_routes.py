@@ -278,7 +278,8 @@ def register_native_omni_routes(
                         app.state.runtime.memory.core_facts, robot_id, limit=6
                     ),
                     asyncio.to_thread(
-                        app.state.runtime.memory.recent, robot_id, limit=6
+                        app.state.runtime.memory.recent, robot_id, limit=6,
+                        own_only=not sharing_at_start,
                     ),
                 ),
                 timeout=2.0,
