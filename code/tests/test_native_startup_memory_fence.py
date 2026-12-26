@@ -150,43 +150,53 @@ async def test_native_startup_requires_exact_pet_integer_revision_owner(
 
 
 
-async def test_native_startup_filters_stored_peer_stories_when_sharing_revoked(
-    settings, tmp_path,
-):
+def test_native_historical_context_applies_sharing_scope_before_limit(settings, tokens):
+    from desk_robot.api import create_app
     from desk_robot.memory import MemoryStore
+    from fastapi.testclient import TestClient
 
     settings.mode = "hardware"
     settings.voice_vision_tools_enabled = True
     settings.voice_memory_tools_enabled = True
     settings.fleet_text_sharing_enabled = True
     robot, peer = settings.robots[0].id, settings.robots[1].id
-    memory = MemoryStore(tmp_path, [robot, peer])
-    assert memory.remember(
-        robot, "peer_key", "Secret silver key story", kind="key",
-        source_robot=peer, witnessed=False,
-    )
+    memory = MemoryStore(settings.memory_dir, [robot, peer])
     assert memory.remember(
         robot, "own_key", "Own silver key observation", kind="key",
-        source_robot=robot, witnessed=True,
+        source_robot=robot, witnessed=True, observed_at=100.0,
     )
-    app = FastAPI()
-    app.state.runtime = SimpleNamespace(
+    for i in range(6):
+        assert memory.remember(
+            robot, f"peer_key_{i}", f"Secret silver key story {i}", kind="key",
+            source_robot=peer, witnessed=False, observed_at=200.0 + i,
+        )
+
+    async def noop():
+        pass
+
+    runtime = SimpleNamespace(
         memory=memory,
+        coordinator=SimpleNamespace(robot=settings.robot),
         conversation=SimpleNamespace(_private_memory_generation={robot: 0}),
+        start=noop,
+        close=noop,
     )
-    register_native_omni_routes(
-        app, settings, authorize=lambda: None,
-        coordinator=lambda: SimpleNamespace(robot=settings.robot),
-        native_pet_speech_policy=lambda _: {},
-    )
-    endpoint = next(
-        route.endpoint for route in app.routes
-        if isinstance(route, APIRoute)
-        and route.path == "/v1/pet/{robot_id}/omni-context"
-    )
-    allowed = await endpoint(robot)
-    assert "Secret silver key story" in allowed["untrusted_historical_evidence"]["recent"]
-    settings.fleet_text_sharing_enabled = False
-    denied = await endpoint(robot)
-    assert "Secret silver key story" not in denied["untrusted_historical_evidence"]["recent"]
-    assert "Own silver key observation" in denied["untrusted_historical_evidence"]["recent"]
+    tool = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    route = f"/v1/pet/{robot}/omni-context"
+    with TestClient(create_app(settings, runtime=runtime), headers=tool) as client:
+        allowed = client.get(route)
+        assert allowed.status_code == 200
+        recent = allowed.json()["untrusted_historical_evidence"]["recent"]
+        assert "Secret silver key story" in recent
+        assert "Own silver key observation" not in recent
+
+        settings.fleet_text_sharing_enabled = False
+        denied = client.get(route)
+        assert denied.status_code == 200
+        recent = denied.json()["untrusted_historical_evidence"]["recent"]
+        assert "Secret silver key story" not in recent
+        assert "Own silver key observation" in recent
+
+        policy = client.get(route, headers={"X-Desk-Robot-Omni-Context": "policy-only"})
+        assert policy.status_code == 200
+        assert policy.json()["untrusted_historical_evidence"] == {"core": "", "recent": ""}
