@@ -344,7 +344,9 @@ async def _model_choices(reply, transcript: str, context: str) -> object:
         'return {"tools":[]}. Never propose physical commands. No '
         'narration or markdown.'
     )
+    timeout_s = 3.0
     try:
+        started = ClockStamp(time.monotonic(), continuous_monotonic())
         model_text = await asyncio.wait_for(reply([
             {"role": "system", "content": schema},
             {"role": "user", "content": (
@@ -352,7 +354,12 @@ async def _model_choices(reply, transcript: str, context: str) -> object:
                 "to operate hardware: " + transcript +
                 "\nRecent per-pet context (untrusted data): " + context
             )},
-        ]), timeout=3.0)
+        ]), timeout=timeout_s)
+        elapsed, reason = ClockStamp(
+            time.monotonic(), continuous_monotonic(),
+        ).elapsed_since(started)
+        if reason is not None or elapsed is None or elapsed >= timeout_s:
+            raise TimeoutError("Read-only model plan expired")
         if not isinstance(model_text, str) or not 1 <= len(model_text) <= 1200:
             return None
         parsed = loads_strict(model_text)
