@@ -2099,8 +2099,10 @@ async def test_wave7b_memory_conv_brain_regressions(tmp_path):
             voice_memory_consent_generation=0, fleet_text_sharing_enabled=False,
             fleet_sharing_consent_generation=0,
         ),
-        conversation=SimpleNamespace(_private_memory_generation={"robot-01": 0}),
-        _has_pending_memory_mutations=lambda rid: rid == "robot-01",
+        conversation=SimpleNamespace(
+            _private_memory_generation={"robot-01": 0},
+            _has_pending_memory_mutations=lambda rid: rid == "robot-01",
+        ),
     )
     with pytest.raises(RuntimeError, match="mutation in progress"):
         await proactive_memory_recall_receipt(owner, "robot-01")
@@ -2127,3 +2129,99 @@ async def test_wave7b_memory_conv_brain_regressions(tmp_path):
     assert _filter_voice_cues(
         s_cfg, v_grant, ([], [], []), voice_turn_generations={"robot-01": 3}, robot_id="robot-01",
     ) == ([], [], [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending_at", ["admission", "publication"])
+async def test_proactive_recall_fences_a_real_pending_operator_patch(
+    fleet, tokens, monkeypatch, pending_at,
+):
+    from threading import Event
+
+    from desk_robot.api import create_app
+    from desk_robot.proactive_brain import execute_extended_proactive_tool
+
+    fleet.voice_memory_tools_enabled = True
+    app = create_app(fleet)
+    robot, peer = "robot-01", "robot-02"
+    url = f"/v1/pet/{robot}/memories/episode"
+    operator = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    tool = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    old, new = "Blue metronome on the shelf", "Red metronome in the drawer"
+    peer_summary = "Silver metronome by the window"
+
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as client:
+        runtime = app.state.runtime
+        store, pet = runtime.memory, runtime.pet
+        for rid, summary in ((robot, old), (peer, peer_summary)):
+            assert store.remember(
+                rid, "episode", summary, kind="object", source_robot=rid, witnessed=True,
+            )
+
+        loop = asyncio.get_running_loop()
+        edit_ready, read_ready = asyncio.Event(), asyncio.Event()
+        edit_release, read_release = Event(), Event()
+        reserve, search = store.reserve_episode_mutation, store.search
+        reads = []
+
+        def hold_reservation(robot_id, event_id, summary=None):
+            assert (robot_id, event_id, summary) == (robot, "episode", new)
+            loop.call_soon_threadsafe(edit_ready.set)
+            assert edit_release.wait(6)
+            return reserve(robot_id, event_id, summary)
+
+        def hold_old_search(robot_id, query, **kwargs):
+            reads.append(robot_id)
+            rows = search(robot_id, query, **kwargs)
+            if pending_at == "publication" and robot_id == robot and not read_release.is_set():
+                assert [row.summary for row in rows] == [old]
+                loop.call_soon_threadsafe(read_ready.set)
+                assert read_release.wait(6)
+            return rows
+
+        monkeypatch.setattr(store, "reserve_episode_mutation", hold_reservation)
+        monkeypatch.setattr(store, "search", hold_old_search)
+
+        async def recall(rid):
+            return await execute_extended_proactive_tool(
+                pet, rid, "memory_recall", query_hint="metronome",
+            )
+
+        tasks = []
+        try:
+            if pending_at == "publication":
+                reading = asyncio.create_task(recall(robot))
+                tasks.append(reading)
+                await asyncio.wait_for(read_ready.wait(), timeout=2)
+            editing = asyncio.create_task(client.patch(
+                url, json={"summary": new}, headers=operator,
+            ))
+            tasks.append(editing)
+            await asyncio.wait_for(edit_ready.wait(), timeout=2)
+            assert runtime.conversation._private_memory_generation[robot] == 0
+            if pending_at == "admission":
+                reading = asyncio.create_task(recall(robot))
+                tasks.append(reading)
+            read_release.set()
+            with pytest.raises(RuntimeError, match="^Private memory mutation in progress$"):
+                await reading
+            assert reads == ([] if pending_at == "admission" else [robot])
+
+            voice = await client.get(
+                f"/v1/pet/{robot}/voice-context", params={"query": "metronome"}, headers=tool,
+            )
+            assert voice.status_code == 409
+            assert voice.json() == {"detail": "Private memory mutation in progress"}
+            other = (await recall(peer))["data"]["memory_recall"]
+            assert [ep["summary"] for ep in other["episodes"]] == [peer_summary]
+            assert not editing.done()
+        finally:
+            read_release.set()
+            edit_release.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        assert editing.result().status_code == 200
+        assert editing.result().json()["corrected"] is True
+        fresh = (await recall(robot))["data"]["memory_recall"]
+        assert [ep["summary"] for ep in fresh["episodes"]] == [new]
