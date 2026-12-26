@@ -51,7 +51,6 @@ class OverlapDecisionArbiter:
             raise ValueError("Pending overlap window must be positive")
         self._max_pending_s = float(max_pending_s)
         self._entries: dict[OverlapKey, _OverlapEntry] = {}
-        self._order: deque[OverlapKey] = deque()
 
     def begin_overlap(
         self, key: OverlapKey, *, now: float, deadline_s: float | None = None,
@@ -67,16 +66,14 @@ class OverlapDecisionArbiter:
         if existing is not None:
             self._expire_pending(existing, now=now, now_continuous=now_continuous)
             return existing.state
-        while len(self._order) >= self.MAX_ENTRIES:
-            oldest = self._order.popleft()
-            self._entries.pop(oldest, None)
+        while len(self._entries) >= self.MAX_ENTRIES:
+            del self._entries[next(iter(self._entries))]
         self._entries[key] = _OverlapEntry(
             state="pending_overlap", started_at=now, deadline_at=now + window,
             deadline_continuous_at=(
                 now_continuous + window if _valid_stamp(now_continuous) else None
             ),
         )
-        self._order.append(key)
         return "pending_overlap"
 
     @staticmethod
@@ -207,7 +204,7 @@ class OverlapDecisionArbiter:
             self._entries.pop(key, None)
 
     def invalidate_connection(self, connection_id: str, *, robot_id: str | None = None) -> None:
-        for key in list(self._order):
+        for key in tuple(self._entries):
             if key.connection_id == connection_id and (
                 robot_id is None or key.robot_id == robot_id
             ):
