@@ -44,6 +44,7 @@ from .api_readonly_planner import (
 )
 from .api_robot_status import register_robot_status_routes
 from .api_spatial_pose import register_spatial_pose_route
+from .brain_context import latest_pickup_job
 from .config import Settings, api_credentials, secret
 from .controller import OperationError
 from .conversation import conversation_turns
@@ -912,11 +913,8 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
         owner = requested_tool_context(request, robot_id)
         if request.headers.get("x-desk-robot-tool-receipt") == "1":
             current_tool_context(owner, robot_id, "Voice tool receipt missing or superseded")
-        matches = [
-            job for job in coordinator().jobs.values()
-            if job.robot_id == robot_id and job.kind == "pickup"
-        ]
-        if not matches:
+        job = latest_pickup_job(coordinator().jobs.values(), robot_id)
+        if job is None:
             remember_tool_context(
                 owner, robot_id, "pickup_status",
                 "No Mac pickup job recorded; no grasp verified",
@@ -925,7 +923,6 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
                 "robot_id": robot_id, "available": False,
                 "physical_grasp_verified": False,
             }
-        job = matches[-1]
         loss = any(event.startswith("object_lost:") for event in job.events)
         hold_note = (
             "object_lost: fresh jaw contact low; hold unverified; no retry; "
