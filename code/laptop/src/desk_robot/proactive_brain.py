@@ -164,7 +164,6 @@ async def proactive_memory_recall_receipt(
     rev_start = conversation._private_memory_generation.get(robot_id)
     clean_query = " ".join(query_hint.split())[:240] if isinstance(query_hint, str) else ""
     clean_exclude = exclude_event_id.strip() if isinstance(exclude_event_id, str) else ""
-    row_fetch_limit = 4 if clean_exclude else 3
     loop = asyncio.get_running_loop()
     deadline = loop.time() + 1.5
 
@@ -191,7 +190,7 @@ async def proactive_memory_recall_receipt(
     read = conversation._run_tracked_memory_read
     speech_scope, query = voice_recall_scope(clean_query or None)
     time_scope, query = voice_recall_time_scope(query)
-    kwargs = {"own_only": own_only, "limit": row_fetch_limit}
+    kwargs = {"own_only": own_only, "limit": 4 if query is None and clean_exclude else 3}
     if speech_scope is not None:
         kwargs["speech_scope"] = speech_scope
     if time_scope == "yesterday":
@@ -203,6 +202,8 @@ async def proactive_memory_recall_receipt(
             core = await read(memory.core_facts, robot_id, limit=24 if query else 6)
         require_current()
         if query is not None:
+            if clean_exclude:
+                kwargs["exclude_event_id"] = clean_exclude
             episodes = await read(memory.search, robot_id, query, **kwargs)
         else:
             episodes = await read(memory.recent, robot_id, **kwargs)
@@ -213,7 +214,7 @@ async def proactive_memory_recall_receipt(
             if getattr(ep, "witnessed", False) is True
             and getattr(ep, "source_robot", None) == robot_id
         ]
-    if clean_exclude:
+    if clean_exclude and query is None:
         episodes = [
             ep for ep in episodes if getattr(ep, "event_id", None) != clean_exclude
         ]
