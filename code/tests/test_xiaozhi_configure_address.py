@@ -183,6 +183,46 @@ def provisioning(configure, configuration_paths):
     return configure, target
 
 
+@pytest.mark.parametrize(("failure", "message"), [
+    ("occupied", "A non-directory entry occupies the installed Xiaozhi data path."),
+    ("permission",
+     "Cannot create the installed Xiaozhi data directory; check build path permissions."),
+])
+def test_unavailable_data_directory_has_actionable_diagnostic(
+    provisioning, monkeypatch, capsys, failure, message,
+):
+    configure, target = provisioning
+    auth_marker = "PRIVATE-AUTH-KEY-CANARY-" + "x" * 32
+    monkeypatch.setattr(configure.secrets, "token_urlsafe", lambda _: auth_marker)
+    if failure == "occupied":
+        target.parent.write_bytes(b"preserve this file")
+    else:
+        mkdir = Path.mkdir
+
+        def denied(path, *args, **kwargs):
+            if path == target.parent:
+                raise PermissionError(f"PRIVATE-DATA-CANARY: {path}")
+            return mkdir(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "mkdir", denied)
+    monkeypatch.setattr(
+        configure, "write_private_config", lambda *_: pytest.fail("unexpected write"),
+    )
+
+    with pytest.raises(SystemExit) as error:
+        configure.main()
+
+    output = capsys.readouterr()
+    assert error.value.code == 2 and not output.out
+    assert output.err.splitlines()[-1] == f"configure.py: error: {message}"
+    for private in (auth_marker, "PRIVATE-DATA-CANARY", str(target.parent), "Traceback"):
+        assert private not in output.err
+    if failure == "occupied":
+        assert target.parent.read_bytes() == b"preserve this file"
+    else:
+        assert not target.parent.exists()
+
+
 @pytest.mark.parametrize("failure", [OSError, KeyboardInterrupt, asyncio.CancelledError])
 def test_interrupted_write_never_publishes_partial_config(provisioning, monkeypatch, failure):
     configure, target = provisioning
