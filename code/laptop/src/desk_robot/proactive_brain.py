@@ -18,9 +18,9 @@ from .json_strict import is_nonnegative_finite_number
 from .memory import (
     FICTIONAL_MEMORY_KINDS,
     match_curated_fact,
+    voice_recall_local_window,
     voice_recall_scope,
     voice_recall_time_scope,
-    yesterday_local_window,
 )
 from .object_targets import ObjectEvidence, valid_object_evidence
 
@@ -194,8 +194,8 @@ async def proactive_memory_recall_receipt(
     kwargs = {"own_only": own_only, "limit": row_fetch_limit}
     if speech_scope is not None:
         kwargs["speech_scope"] = speech_scope
-    if time_scope == "yesterday":
-        kwargs["since"], kwargs["until"] = yesterday_local_window(time.time())
+    if time_scope is not None:
+        kwargs["since"], kwargs["until"] = voice_recall_local_window(time.time(), time_scope)
     async with asyncio.timeout_at(deadline):
         # Curated preferences are not evidence of past speech or a dated event.
         core = []
