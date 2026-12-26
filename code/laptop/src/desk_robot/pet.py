@@ -3636,17 +3636,15 @@ class PetController:
                         self.memory.search,
                         robot_id,
                         change.description,
-                        limit=4 if exclude_id else 3,
+                        limit=3,
                         own_only=own_only,
+                        **({"exclude_event_id": exclude_id} if exclude_id else {}),
                     )
                     recent_memory, relevant_memory, core_memory, sent_history = (
                         await asyncio.gather(recent, topical, core, sent)
                     )
             if exclude_id:
                 recent_memory = [item for item in recent_memory if item.event_id != exclude_id]
-                relevant_memory = [
-                    item for item in relevant_memory if item.event_id != exclude_id
-                ][:3]
         if (private_memory_allowed
                 and (not self.settings.voice_memory_tools_enabled
                      or self.settings.voice_memory_consent_generation
