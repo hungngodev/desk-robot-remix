@@ -615,6 +615,12 @@ This is one cohesive source path in [PR #17](https://github.com/hungngodev/desk-
 
 ### What an actual new event does
 
+To enable proactive ambient observations, set `ambient_temp_change_centi` or
+`ambient_humidity_change_centi` for SHT41, or `bmp280_pressure_change_pa` for
+BMP280, based on repeatable readings. Leave the thresholds unset to disable
+those observations without stopping WROOM sampling. The runtime still checks
+that samples are valid, fresh, and distinct.
+
 1. **Read source:** WROOM local sensor GPIO/I2C and its existing read-only status or optional auxiliary endpoint, or the authenticated XIAO JPEG. A newly sampled MAX30102 paw, CRC checked SHT41 ambient change or new PN532 toy tag must come from its own fresh device acquisition counter. All three now have a matching entry in `multimodal.TRIGGERS`; previously a missing trigger raised an exception before private memory could be stored.
 2. **Context immediately, but bounded:** `PetController._notify_sensor` calls the existing `MultimodalOrchestrator.sensor_event`. The hub records source identity, event kind and monotonic Mac receipt time and marks its next JPEG urgent. A new task starts a genuine `HttpHead.snapshot()` **without blocking the sensor polling path**. Bursts coalesce to **one bounded two-frame confirmation task** per 800 ms for each robot. The second photo is taken 450 ms after the first when no live human or direct visual question has priority. This reuses the existing per-head capture lock, shared two-worker JPEG budget, tiny per-robot RAM frames and source checks. Two frames is an upper bound on requests for a burst, **not** measured reaction time. Another pet's event cannot borrow its camera.
 3. **Human takes priority:** a genuine Xiaozhi speech start cancels the pending low-priority sensor camera task and uses the existing 1 FPS speech-frame sampler. A direct visual question also preempts the sensor camera task. An immediate end/start voice transition replaces a cancelling speech sampler instead of losing the next utterance. No sensor, head or LLM gets a second microphone or motor authority.
@@ -656,7 +662,7 @@ Regression source now covers simultaneous peer camera cancellation, explicit use
 
 ### Integration and build knobs
 
-Copy `code/config/fleet.hardware.example.toml` to a local untracked configuration with actual device addresses and private token environment variables. In production, leave `motion_enabled=false`, `dock_motion_qualified=false`, all new sensor `*_qualified=false` and `fleet_social_autonomy_enabled=false` until the real voice, sensing and source privacy tests pass. Enabling social while local source text sharing is disabled is a configuration error. Turning on social is not motor autonomy, changing head firmware or authorizing charging.
+Copy `code/config/fleet.hardware.example.toml` to a local untracked configuration with actual device addresses and private token environment variables. In production, leave `motion_enabled=false`, `dock_motion_qualified=false`, any other applicable sensor qualification flags off and `fleet_social_autonomy_enabled=false` until the real voice, sensing and source privacy tests pass. Enabling social while local source text sharing is disabled is a configuration error. Turning on social is not motor autonomy, changing head firmware or authorizing charging.
 
 Software acceptance (unexecuted while CI runners fail before any job step):
 
