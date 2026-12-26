@@ -10920,6 +10920,92 @@ async def test_native_terminal_receipts_are_idempotent(native):
     assert session.wire.accept_output is False
 
 
+@pytest.mark.parametrize(("first_fields", "keeps_first"), [
+    ({}, True),
+    ({"response": {"id": "first"}}, True),
+    ({"response": {"id": "first", "status": "completed"}}, True),
+    ({"response": {"id": "first", "status": "incomplete"}}, False),
+    ({"response": {"id": "first", "status": "cancelled"}}, False),
+    ({"response": {"id": "first", "status": "failed"}}, False),
+    ({"response": {"id": "foreign", "status": "completed"}}, False),
+    ({"response": None}, False),
+])
+async def test_native_terminal_outcome_controls_only_spoken_text_credit(
+    native, monkeypatch, first_fields, keeps_first,
+):
+    from aiohttp import WSMsgType
+
+    module, bridge = native
+    conn, _ = connection()
+    bridge.connections["mac-01"] = conn
+    session = module.NativeOmniSession(
+        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+    )
+    session.connected = True
+    session._live_transcript_enabled = True
+    monkeypatch.setitem(sys.modules, "opuslib_next", SimpleNamespace(
+        Encoder=lambda *_: SimpleNamespace(encode=lambda *_: b"opus"),
+        APPLICATION_AUDIO="audio",
+    ))
+    opus_sent, stopped = asyncio.Event(), asyncio.Event()
+    events = []
+
+    async def send_state(state, generation, *, response_id=None):
+        events.append(state)
+        if state == "stop":
+            stopped.set()
+        return True
+
+    async def send_opus(packet, generation, *, response_id=None):
+        opus_sent.set()
+        return True
+
+    session._send_device_state = send_state
+    session._send_device_opus = send_opus
+
+    def frame(kind, response_id, **fields):
+        return SimpleNamespace(type=WSMsgType.TEXT, data=json.dumps({
+            "type": kind, "response_id": response_id, **fields,
+        }))
+
+    first, second = "First model words.", "Second answer."
+
+    class Model:
+        async def __aiter__(self):
+            for rid, words in (("first", first), ("second", second)):
+                yield frame("response.created", rid, epoch=0)
+                yield frame("response.output_audio_transcript.delta", rid, delta=words)
+                yield frame(
+                    "response.output_audio.delta", rid, format="pcm16", sample_rate_hz=24000,
+                    metadata={"epoch": 0}, delta=base64.b64encode(bytes(4800)).decode("ascii"),
+                )
+                await opus_sent.wait()
+                fields = first_fields if rid == "first" else {
+                    "response": {"id": rid, "status": "completed"},
+                }
+                yield frame("response.done", rid, **fields)
+                yield frame("response.done", rid, response={"id": rid, "status": "failed"})
+                await stopped.wait()
+                opus_sent.clear()
+                stopped.clear()
+
+    session._socket = Model()
+    player = asyncio.create_task(session._play())
+    try:
+        await asyncio.wait_for(session._receive_model(), timeout=3)
+        assert events == ["start", "stop", "start", "stop"]
+        assert [row[2] for row in session._tool_dialogue] == [
+            first if keeps_first else "", second,
+        ]
+        assert [
+            session._spoken_queue.get_nowait()[1] for _ in range(session._spoken_queue.qsize())
+        ] == ([first, second] if keeps_first else [second])
+    finally:
+        player.cancel()
+        await asyncio.gather(player, return_exceptions=True)
+
+
 @pytest.mark.asyncio
 async def test_native_counts_only_current_model_listen_after_barge(native):
     from aiohttp import WSMsgType
