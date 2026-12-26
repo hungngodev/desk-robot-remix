@@ -385,7 +385,7 @@ def proactive_precheck_reason(
     state: ProactiveStateView,
     *,
     quiet_hours_active: bool,
-    timed_quiet_active: bool,
+    timed_quiet_active: Callable[[], bool],
     offered_at: float,
     offered_quiet_revision: int | None = None,
     offered_deep_focus_revision: int | None = None,
@@ -399,7 +399,7 @@ def proactive_precheck_reason(
     """Return pre-context suppression reason if quiet, focus, or camera already changed."""
     if quiet_hours_active:
         return "scheduled_quiet_hours"
-    if timed_quiet_active:
+    if timed_quiet_active():
         return "timed_quiet_active"
     if (offered_at < state.quiet_changed_at
             or (offered_quiet_revision is not None
@@ -454,7 +454,7 @@ def validate_proactive_candidate_before_tts(
     camera_context_generation: int | None,
     camera_generation_current: Callable[[str, int | None], bool],
     non_focus_exempt: bool,
-    is_quiet: bool,
+    is_quiet: Callable[[], bool],
     human_active_in_fleet: Callable[[float], bool],
     newer_human_turn: Callable[[], bool],
     spoken_history_entries: Sequence[tuple[str, float]],
@@ -600,7 +600,7 @@ def validate_proactive_candidate_before_tts(
         state.suppressed += 1
         state.last_initiative_suppression = "voice_monitor_unavailable"
         return None
-    if (not state.enabled or is_quiet
+    if (not state.enabled or is_quiet()
             or state.generation != generation
             or (camera_derived and settings.mode == "hardware"
                 and not settings.voice_vision_tools_enabled)
