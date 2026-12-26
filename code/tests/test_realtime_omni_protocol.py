@@ -891,10 +891,19 @@ def test_model_listen_current_dedups_seq_and_rejects_invalid_seq():
     assert not wire.model_listen_current(
         {"type": "response.listen", "epoch": 2, "event_seq": 1},
     )
-    for bad in (-1, "0", True, None):
-        assert not wire.model_listen_current(
-            {"type": "response.listen", "epoch": 2, "seq": bad},
-        )
+    assert not wire.model_listen_current(
+        {"type": "response.listen", "epoch": 3, "server_event_seq": 2, "seq": 9},
+    )
+    assert wire.model_listen_current(
+        {"type": "response.listen", "epoch": 2, "server_event_seq": 2, "seq": 2},
+    )
+    assert not wire.model_listen_current({"type": "response.listen", "epoch": 2,
+                                         "server_event_seq": 2})
+    for field in ("server_event_seq", "seq"):
+        for bad in (-1, "0", True, None):
+            assert not wire.model_listen_current(
+                {"type": "response.listen", "epoch": 2, field: bad},
+            )
     wire.interrupt()
     wire.append_audio(bytes(32000), speech=False)
     assert wire.model_listen_current({"type": "response.listen", "epoch": 4, "seq": 0})
