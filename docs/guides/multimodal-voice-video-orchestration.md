@@ -240,11 +240,12 @@ Xiaozhi microphone, AEC, speaker and expression owner; the Mac retains one
 
 ### Independent consent and turn continuity
 
-There are now **two separate, read-only Xiaozhi tools**. The
-`desk_robot_situation` tool requires *live vision consent*, returns only this
-pet's short-lived timeline and explicitly excludes SQLite; it can answer a
-follow-up about what the robot just said or what a sensor reported without
-granting persistent memory access. The `desk_robot_memories` tool requires
+There are **two separate, read-only Xiaozhi tools**. The
+`desk_robot_situation` tool returns this pet's short-lived timeline and excludes
+SQLite. Recent touch and reported safety status can be available with the camera
+off. Camera evidence and live model-estimated transcripts require current live
+vision consent. A follow-up about what the robot just sent to speech or what a
+sensor reported does not grant persistent memory access. The `desk_robot_memories` tool requires
 *durable memory consent*, uses the same authenticated VAD-fenced Mac HTTP
 request, and retrieves relevant historical observations and operator-curated
 preferences. Both are cancelled on a newer human speech edge; physical STOP
