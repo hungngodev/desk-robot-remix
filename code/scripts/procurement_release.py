@@ -10,31 +10,235 @@ import argparse
 import copy
 import csv
 import hashlib
-import io
 import json
 import sys
 from collections.abc import Iterable
 from datetime import date
-from decimal import Decimal
 from pathlib import Path
-from urllib.parse import urlsplit
 
-from desk_robot.json_strict import (
-    make_finite_float_parser,
-    make_nonfinite_rejector,
-    make_unique_pairs_hook,
+from _procurement_gates import (
+    POWER_CHILDREN,
+    POWER_KIT_MODES,
+    POWER_PARENT_ROLE,
+    _purchase_rows,
+    complete_power_kit_binding_failures,
+    complete_power_kit_contents,
+    invalidate_incomplete_full_scope,
+    invalidate_incomplete_power_quote,
+    invalidate_incomplete_quote,
+    power_cost_requirements,
+    quoted_carrier_matches_signed_role,
 )
-from landed_cost import (
-    MAX_ACCOUNTING_UNITS,
-    PROTOTYPE_CAP_CENTS,
-    account_landed_cost,
-    cents,
-    evidence_https_url,
-    inventory_installation_allocation,
-    sum_line_cost_cents,
+from _procurement_gates import (
+    _evaluation_identity_assessment as _eval_identity_assessment,
 )
+from _procurement_gates import (
+    attach_verified_checkout_evidence as _attach_verified_checkout_evidence,
+)
+from _procurement_gates import (
+    cost_quote as _cost_quote,
+)
+from _procurement_gates import (
+    cost_requirements as _cost_requirements,
+)
+from _procurement_gates import (
+    linked_parent_checkout_failures as _linked_parent_checkout_failures,
+)
+from _procurement_gates import (
+    selected_linked_cost_roles as _selected_linked_cost_roles,
+)
+from _procurement_gates import (
+    stock_carrier_failures as _stock_carrier_failures,
+)
+from _procurement_markdown import (
+    _checkout_money,
+    _power_reference_summary,
+    _render_mux_pilot_summary,
+    _reviewed_pack_surplus_summary,
+    _verified_checkout_quote,
+    _verified_checkout_summary,
+    cost_quote_markdown,
+    render_first_robot_order_review,
+)
+from _procurement_markdown import (
+    render_csv as _render_csv,
+)
+from _procurement_markdown import (
+    render_first_robot_markdown as _render_first_robot_markdown,
+)
+from _procurement_markdown import (
+    render_first_robot_pilot_samples as _render_first_robot_pilot_samples,
+)
+from _procurement_markdown import (
+    render_markdown as _render_markdown,
+)
+from _procurement_markdown import (
+    render_pilot_supplier_cart as _render_pilot_supplier_cart,
+)
+from _procurement_pricing import (
+    _PILOT_CANONICAL_IDENTITIES,
+    _PILOT_STOREFRONT_BY_HOST,
+    DOCK_COST_ROLES,
+    HISTORICAL_EVALUATION_COMPARISON_SKUS,
+    PILOT_BENCH_SCOPE_REQUIREMENTS,
+    PILOT_HISTORICAL_CANDIDATE_COMPARISONS,
+    PILOT_IDENTIFIED_BRANDS,
+    PILOT_PHYSICAL_SELECTION_HOLDS,
+    PILOT_SUPPLIER_QUOTE_HOLDS,
+    _active_actuator_reset_bias,
+    _canonical_listing_url,
+    _count,
+    _evidence_https_url,
+    _finite_json_float,
+    _historical_usd_cents,
+    _optional_cents,
+    _order_listing_package_projection,
+    _order_review_metadata,
+    _order_review_source,
+    _package_quantities,
+    _pilot_budget_summary,
+    _pilot_canonical_identity_matches,
+    _pilot_checkout_seller_candidate,
+    _pilot_package_index,
+    _reject_json_constant,
+    _subcomponent_complete,
+    _summarize_required_subcomponents,
+    _unique_json_object,
+    resolve_encoder_magnet_positions,
+)
+from _procurement_pricing import (
+    _documented_prior_spend_baseline as _documented_prior_spend_baseline_impl,
+)
+from _procurement_pricing import (
+    _historical_pilot_budget as _historical_pilot_budget_impl,
+)
+from _procurement_pricing import (
+    _pilot_package_projection as _pilot_package_projection_impl,
+)
+from _procurement_pricing import (
+    _read_prior_paid_ledger as _read_prior_paid_ledger_impl,
+)
+from _procurement_pricing import (
+    first_robot_order_review as _first_robot_order_review,
+)
+from _procurement_pricing import (
+    first_robot_pilot_samples as _first_robot_pilot_samples,
+)
+from _procurement_pricing import (
+    pilot_landed_cost as _pilot_landed_cost,
+)
+from _procurement_pricing import (
+    pilot_supplier_cart as _pilot_supplier_cart,
+)
+from landed_cost import PROTOTYPE_CAP_CENTS, account_landed_cost, cents
 from procurement_policy import adafruit_new_hardware as _ad_fruit_new_hardware
 from procurement_policy import selected_sensor_identity_matches
+
+__all__ = [
+    "ALL_PET_PER_ROBOT",
+    "CONDITIONAL_ROOM_PER_STATION",
+    "DC_COST_ROLES",
+    "DOCK_COST_ROLES",
+    "DOCK_LINKED_COST_ROLES",
+    "DOCK_POWER_CORD_ACCESSORIES",
+    "FIRST_ROBOT_ROOM_GATE",
+    "FIXED_SOURCE_SKUS",
+    "FLEET_ONLY_SYSTEM_GATES",
+    "FLEET_ROOM_GATE",
+    "HISTORICAL_EVALUATION_COMPARISON_SKUS",
+    "PART_GATES",
+    "PILOT_BENCH_SCOPE_REQUIREMENTS",
+    "PILOT_HISTORICAL_CANDIDATE_COMPARISONS",
+    "PILOT_IDENTIFIED_BRANDS",
+    "PILOT_PHYSICAL_SELECTION_HOLDS",
+    "PILOT_SAMPLE_PRODUCTS",
+    "PILOT_SUPPLIER_QUOTE_HOLDS",
+    "PLAN",
+    "POWER_CHILDREN",
+    "POWER_KIT_MODES",
+    "POWER_PARENT_ROLE",
+    "PRIOR_SPEND_REVIEW_SCOPE",
+    "PROFILE_GATED_PET_PER_ROBOT",
+    "PROTOTYPE_CAP_CENTS",
+    "REQUIRED_PET_PER_ROBOT",
+    "REQUIRED_ROOM_PER_STATION",
+    "RGB_HAPTIC_COMBINED_GATE",
+    "RGB_PAIRED_ROLES",
+    "ROOT",
+    "SOURCE_REFERENCES",
+    "SUPPLEMENTAL_DECISIONS",
+    "SYSTEM_GATES",
+    "account_landed_cost",
+    "_KNOWN_MULTIPACK_LISTING_IDENTITIES",
+    "_KNOWN_MULTIPACK_LISTING_URLS",
+    "_PILOT_CANONICAL_IDENTITIES",
+    "_PILOT_PACKAGE_SOURCE_IDENTITIES",
+    "_PILOT_STOREFRONT_BY_HOST",
+    "_active_actuator_reset_bias",
+    "_canonical_listing_url",
+    "_checkout_money",
+    "_confirmed_first_unit_prior_payment_missing",
+    "_count",
+    "_documented_prior_spend_baseline",
+    "_evaluation_identity_assessment",
+    "_evidence_https_url",
+    "_finite_json_float",
+    "_first_unit_paid_history_review_missing",
+    "_historical_pilot_budget",
+    "_historical_usd_cents",
+    "_load_cli_json",
+    "_optional_cents",
+    "_order_listing_package_projection",
+    "_order_review_metadata",
+    "_order_review_source",
+    "_package_quantities",
+    "_pilot_budget_summary",
+    "_pilot_canonical_identity_matches",
+    "_pilot_checkout_seller_candidate",
+    "_pilot_package_projection",
+    "_power_reference_summary",
+    "_purchase_rows",
+    "_read_prior_paid_ledger",
+    "_reject_json_constant",
+    "_render_mux_pilot_summary",
+    "_reviewed_pack_surplus_summary",
+    "_subcomponent_complete",
+    "_summarize_required_subcomponents",
+    "_unique_json_object",
+    "_verified_checkout_quote",
+    "_verified_checkout_summary",
+    "attach_verified_checkout_evidence",
+    "complete_power_kit_binding_failures",
+    "complete_power_kit_contents",
+    "conditional_station_decision_ids",
+    "cost_quote",
+    "cost_quote_markdown",
+    "cost_requirements",
+    "first_robot_order_review",
+    "first_robot_pilot_samples",
+    "first_robot_projection",
+    "first_robot_room_receipt_gate",
+    "generate",
+    "invalidate_incomplete_full_scope",
+    "invalidate_incomplete_power_quote",
+    "invalidate_incomplete_quote",
+    "linked_parent_checkout_failures",
+    "main",
+    "pilot_landed_cost",
+    "pilot_supplier_cart",
+    "power_cost_requirements",
+    "public_purchase_view",
+    "quoted_carrier_matches_signed_role",
+    "render_csv",
+    "render_first_robot_markdown",
+    "render_first_robot_order_review",
+    "render_first_robot_pilot_samples",
+    "render_markdown",
+    "render_pilot_supplier_cart",
+    "resolve_encoder_magnet_positions",
+    "selected_linked_cost_roles",
+    "stock_carrier_failures",
+]
 
 ROOT = Path(__file__).resolve().parents[2]
 PLAN = ROOT / "docs/hardware/full-feature-plan.json"
@@ -225,16 +429,7 @@ def conditional_station_decision_ids(parent_ids: Iterable[str]) -> frozenset[str
     )
 
 
-def _count(v: object, name: str) -> int:
-    if type(v) is not int or v < 0:
-        raise ValueError(f"{name} must be a nonnegative integer")
-    if v > MAX_ACCOUNTING_UNITS:
-        raise ValueError(f"{name} exceeds {MAX_ACCOUNTING_UNITS} unit bound")
-    return v
 
-
-
-_evidence_https_url = evidence_https_url
 
 def _receipt(obj: object) -> bool:
     # Explicitly reject True, fake booleans, empty strings and unqualified labels.
@@ -947,687 +1142,6 @@ def public_purchase_view(report: dict, *, live_receipts_verified: bool = False) 
     return visible
 
 
-def _historical_usd_cents(value: int | float | Decimal, label: str) -> int:
-    """Convert legacy numeric constants at the boundary, never round money."""
-    if type(value) not in (int, float, Decimal):
-        raise ValueError(f"{label}: expected numeric USD")
-    amount = cents(str(value) if type(value) is float else value, label)
-    if amount > 10_000_000:
-        raise ValueError(f"{label}: exceeds historical USD bound")
-    return amount
-
-
-def _read_prior_paid_ledger() -> dict:
-    """Read the canonical reviewed payment ledger independently of archived bom.json."""
-    data = json.loads(
-        (PLAN.parent / "prior-paid-ledger.json").read_text(encoding="utf-8"),
-        parse_float=Decimal,
-        parse_constant=_reject_json_constant,
-        object_pairs_hook=_unique_json_object,
-    )
-    if not isinstance(data, dict):
-        raise ValueError("Prior paid ledger must be an object")
-    return data
-
-
-def _documented_prior_spend_baseline(reference: dict | None = None) -> dict:
-    """Known paid receipt is a floor, never a completed historical register."""
-    if reference is None:
-        reference = _read_prior_paid_ledger()
-    if not isinstance(reference, dict) or reference.get("currency") != "USD":
-        raise ValueError("Confirmed prior payment reference is missing or invalid")
-    payment = reference.get("paid_reconciliation")
-    if not isinstance(payment, dict):
-        raise ValueError("Confirmed Sense payment reconciliation is missing")
-    sense_cents = cents(payment.get("payment_total_usd"), "Sense payment")
-    baseline_cents = cents(
-        reference.get("reported_already_purchased_usd"), "prior paid floor",
-    )
-    if sense_cents < 1 or baseline_cents < sense_cents:
-        raise ValueError("Documented prior spend cannot omit paid Sense purchase")
-    return {
-        "known_paid_cents": baseline_cents,
-        "sense_paid_cents": sense_cents,
-        "all_prior_spending_reconciled": (
-            payment.get("all_project_prior_spend_reconciled") is True
-        ),
-    }
-
-
-def _order_review_metadata(row: dict) -> dict:
-    metadata = row.get("order_review", {})
-    role = row.get("id", "plan")
-    if not isinstance(metadata, dict):
-        raise ValueError(f"{role}: order_review must be an object")
-    for field in ("selected_linked_decision", "cost_binding"):
-        if field in metadata and not isinstance(metadata[field], str):
-            raise ValueError(f"{role}: {field} must be a string")
-    for field in ("sourcing_blockers", "post_delivery_checks"):
-        items = metadata.get(field, [])
-        if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
-            raise ValueError(f"{role}: {field} must be a list of strings")
-    return metadata
-
-
-def _order_review_source(selection: dict) -> dict:
-    """Normalize published ordering evidence without manufacturing receipts."""
-    source = copy.deepcopy(selection)
-    source.setdefault("sourcing_blockers", [])
-    source.setdefault("post_delivery_checks", [])
-    source["listed_unit_price_usd"] = None
-    exact = all(isinstance(source.get(key), str) and source[key].strip()
-                for key in ("vendor", "sku")) and _evidence_https_url(
-                    source.get("product_url"))
-    sources = source.get("spec_sources")
-    reviewed = (isinstance(sources, list) and bool(sources)
-                and all(_evidence_https_url(url) for url in sources)
-                and isinstance(source.get("published_compatibility"), str)
-                and bool(source["published_compatibility"].strip()))
-    quote = source.get("quote")
-    quoted = False
-    if quote is not None:
-        if not isinstance(quote, dict):
-            raise ValueError("Ordering quote must be an object")
-        if quote:
-            kind = quote.get("evidence_kind")
-            if kind is not None and not isinstance(kind, str):
-                raise ValueError("Ordering quote evidence_kind must be a string")
-            raw_price = quote.get("unit_price_usd")
-            value = (cents(raw_price, "ordering listing quote")
-                     if raw_price is not None and raw_price != "" else None)
-            raw_observed = quote.get("observed_on")
-            observed_valid = False
-            if raw_observed is not None and raw_observed != "":
-                try:
-                    observed = date.fromisoformat(raw_observed)
-                except (TypeError, ValueError) as exc:
-                    raise ValueError(
-                        "Ordering quote requires an ISO observation date"
-                    ) from exc
-                if observed > date.today():
-                    raise ValueError(
-                        "Ordering quote observation cannot be in the future"
-                    )
-                observed_valid = True
-            quoted = (
-                value is not None
-                and observed_valid
-                and isinstance(quote.get("availability"), str)
-                and bool(quote["availability"].strip())
-                and kind in {
-                    "manufacturer_listing",
-                    "indexed_manufacturer_listing",
-                    "seller_listing",
-                }
-            )
-            if quoted:
-                source["listed_unit_price_usd"] = f"{value / 100:.2f}"
-    disposition = source.get("disposition")
-    if disposition == "deferred_optional":
-        status = "DEFERRED_OPTIONAL"
-    elif disposition == "rejected_alternative":
-        status = "REJECTED_ALTERNATIVE"
-    elif disposition == "subassembly":
-        status = "SUBASSEMBLY_COMPONENTS_REQUIRED"
-    elif disposition == "exact_carrier_required" or not exact:
-        status = "EXACT_CARRIER_REQUIRED"
-        source["sourcing_blockers"].append(
-            "Exact purchasable vendor/SKU/carrier and its current quote required.")
-    elif not reviewed:
-        status = "PUBLISHED_COMPATIBILITY_REVIEW_REQUIRED"
-        source["sourcing_blockers"].append(
-            "Published exact-carrier compatibility evidence required.")
-    elif not quoted:
-        status = "CURRENT_QUOTE_REQUIRED"
-        source["sourcing_blockers"].append(
-            "Current seller price, availability and delivered quote required.")
-    elif quote["evidence_kind"] == "indexed_manufacturer_listing":
-        status = "INDEXED_QUOTE_RECONFIRM"
-    else:
-        status = "SOURCE_REVIEWED_CONFIRM_CHECKOUT"
-    source.update(order_review_status=status,
-                  availability_is_listing_claim_only=True,
-                  owned_stock_verified=False, checkout_verified=False)
-    return source
-
-
-def _package_quantities(requested: int, units: int | None) -> dict:
-    """Project orderable pack contents, never received installation stock."""
-    packages = delivered = surplus = None
-    if units is not None:
-        units = _count(units, "units per package")
-        if not units:
-            raise ValueError("Units per package must be positive")
-        packages = (requested + units - 1) // units
-        delivered = packages * units
-        surplus = delivered - requested
-    return {
-        "requested_quantity": requested,
-        "units_per_package": units,
-        "quantity_packages": packages,
-        "delivered_quantity": delivered,
-        "surplus_quantity": surplus,
-    }
-
-
-def _optional_cents(value: object, label: str) -> int | None:
-    if value is None or value == "":
-        return None
-    try:
-        return cents(value, label)
-    except ValueError:
-        return None
-
-
-def _order_listing_package_projection(source: dict, requested: int) -> dict:
-    """Use exact selected listing packs; retain unit quotes for comparison."""
-    quote = source.get("quote")
-    if not isinstance(quote, dict):
-        quote = {}
-    listing_identity = (source.get("vendor"), source.get("sku"), source.get("product_url"))
-    known_multipack = (
-        listing_identity in _KNOWN_MULTIPACK_LISTING_IDENTITIES
-        or source.get("product_url") in _KNOWN_MULTIPACK_LISTING_URLS
-    )
-    has_pack_marker = (
-        quote.get("price_basis", "unit") != "unit"
-        or any(key in quote for key in (
-            "units_per_package", "package_price_usd", "listing_identity"))
-    )
-    unit_price_cents = _optional_cents(quote.get("unit_price_usd"), "order listing")
-    if known_multipack or has_pack_marker or unit_price_cents is None:
-        identity = quote.get("listing_identity")
-        exact_source = all(
-            isinstance(source.get(key), str) and source[key].strip()
-            for key in ("vendor", "sku", "product_url")
-        )
-        matched = (
-            exact_source
-            and quote.get("price_basis") == "package"
-            and isinstance(identity, dict)
-            and all(identity.get(key) == source.get(key)
-                    for key in ("vendor", "sku", "product_url"))
-        )
-        units = quote.get("units_per_package") if matched else None
-        price_cents = (
-            _optional_cents(quote.get("package_price_usd"), "order package listing")
-            if matched else None
-        )
-        try:
-            quantities = _package_quantities(requested, units)
-        except ValueError:
-            quantities = _package_quantities(requested, None)
-    else:
-        quantities = _package_quantities(requested, 1)
-        price_cents = unit_price_cents
-    packages = quantities["quantity_packages"]
-    return {
-        **quantities,
-        "package_price_usd": f"{price_cents / 100:.2f}" if price_cents is not None else None,
-        "package_price_cents": price_cents,
-        "line_price_cents": (packages * price_cents
-                             if packages is not None and price_cents is not None else None),
-    }
-
-
-def _subcomponent_complete(item: dict) -> bool:
-    if item.get("qualification_status") != "QUALIFIED":
-        return False
-    binding = item.get("cost_binding")
-    if binding in {"linked_existing_decision", "linked_existing_role", "parent_included"}:
-        return True
-    return (
-        isinstance(item.get("vendor"), str)
-        and bool(item["vendor"].strip())
-        and isinstance(item.get("sku"), str)
-        and bool(item["sku"].strip())
-        and item.get("unit_price_usd") is not None
-    )
-
-
-def _summarize_required_subcomponents(subcomponents: object) -> dict | None:
-    if subcomponents is None:
-        return None
-    if not isinstance(subcomponents, list) or any(
-        not isinstance(item, dict) or not isinstance(item.get("id"), str)
-        for item in subcomponents
-    ):
-        raise ValueError("required_subcomponents must be a list of objects with id")
-    copied = copy.deepcopy(subcomponents)
-    unresolved = [item["id"] for item in copied if not _subcomponent_complete(item)]
-    return {
-        "required_subcomponents": copied,
-        "subcomponents_complete": bool(copied) and not unresolved,
-        "unresolved_subcomponent_ids": unresolved,
-    }
-
-
-def resolve_encoder_magnet_positions(
-    part: dict,
-    position_fits: dict[str, str] | None = None,
-) -> dict:
-    """Track kit-bundled SEN-23-011 magnet candidates without faking verified stock."""
-    raw = part.get("kit_bundled_candidates")
-    if not isinstance(raw, list) or not raw:
-        return {
-            "positions": [],
-            "unknown_count": part.get("per_robot", 3),
-            "kit_covered_count": 0,
-            "rejected_count": 0,
-            "separate_sku_required_quantity": None,
-            "kit_candidate_verified_stock": False,
-        }
-    allowed = {"unknown", "kit_covered", "rejected"}
-    valid_positions = {item.get("position") for item in raw if isinstance(item, dict)}
-    if position_fits is not None:
-        if not isinstance(position_fits, dict):
-            raise ValueError("magnet_position_fits must be a mapping")
-        unknown_keys = set(position_fits) - valid_positions
-        if unknown_keys:
-            raise ValueError(f"Unknown magnet position: {sorted(unknown_keys)}")
-    positions = []
-    for item in raw:
-        pos = item["position"]
-        fit = (
-            position_fits.get(pos, item.get("fit_status", "unknown"))
-            if position_fits is not None
-            else item.get("fit_status", "unknown")
-        )
-        if fit not in allowed:
-            raise ValueError(f"Invalid magnet fit status for {pos}: {fit}")
-        positions.append({
-            "position": pos,
-            "source_role": item.get("source_role"),
-            "source_sku": item.get("source_sku"),
-            "fit_status": fit,
-            "verified_stock": False,
-        })
-    unknown_count = sum(1 for item in positions if item["fit_status"] == "unknown")
-    kit_covered_count = sum(1 for item in positions if item["fit_status"] == "kit_covered")
-    rejected_count = sum(1 for item in positions if item["fit_status"] == "rejected")
-    separate_qty = None if unknown_count else rejected_count
-    return {
-        "positions": positions,
-        "unknown_count": unknown_count,
-        "kit_covered_count": kit_covered_count,
-        "rejected_count": rejected_count,
-        "separate_sku_required_quantity": separate_qty,
-        "kit_candidate_verified_stock": False,
-    }
-
-
-def _active_actuator_reset_bias(plan: dict, report: dict, contract: dict) -> dict | None:
-    profiles = plan.get("actuator_reset_bias_profiles")
-    if not isinstance(profiles, dict):
-        return None
-    motor = report.get("physical_motor_variant_in_cart")
-    profile_key = motor if motor in profiles else contract.get("selected_motor_variant")
-    profile = profiles.get(profile_key)
-    if not isinstance(profile, dict):
-        return None
-    paths = copy.deepcopy(profile.get("paths", []))
-    return {
-        "active_actuator_profile": profile_key,
-        "gpio23_role": profile.get("gpio23_role"),
-        "bumper_pullup_separate_from_actuator_bias": (
-            profile.get("bumper_pullup_separate_from_actuator_bias") is True
-        ),
-        "bumper_net_note": profile.get("bumper_net_note"),
-        "first_unit_bias_count": sum(item.get("per_robot_qty", 0) for item in paths),
-        "fleet_bias_count": sum(item.get("fleet_qty", 0) for item in paths),
-        "all_carriers_verified": bool(paths) and all(
-            item.get("carrier_verified") is True for item in paths
-        ),
-        "paths": paths,
-    }
-
-
-def first_robot_order_review(
-    plan: dict,
-    report: dict,
-    *,
-    magnet_position_fits: dict[str, str] | None = None,
-) -> dict:
-    """Review orders before delivery, independently of strict physical release.
-
-    The existing plan owns selections. Linked station decisions describe their
-    parent purchase; power/adapter/transistor children add only their component.
-    Listing prices never enter the signed cost ledger.
-    """
-    contract = _order_review_metadata(plan)
-    if (contract.get("scope") != "one_robot_one_dock_one_shared_station"
-            or contract.get("selected_motor_variant") != "stepper"
-            or contract.get("fuel_gauge_count") != 1
-            or type(contract.get("budget_change_approved")) is not bool):
-        raise ValueError("Missing approved first-unit ordering design")
-    if not isinstance(contract.get("reviewed_on"), str):
-        raise ValueError("Ordering plan requires a reviewed_on string")
-    if "post_delivery_checks" not in contract:
-        raise ValueError("Ordering plan requires post_delivery_checks")
-    if report.get("fleet_robots") != 5 or report.get("room_stations") != 1:
-        raise ValueError("Ordering review requires the canonical five-pet plan")
-    linked_plan = {row["id"]: row for row in plan["linked_subassemblies"]}
-    if set(linked_plan) != set(SUPPLEMENTAL_DECISIONS) or len(
-            plan["linked_subassemblies"]) != 14:
-        raise ValueError("Ordering review must retain all 14 linked decisions")
-    reset_bias = _active_actuator_reset_bias(plan, report, contract)
-    roles = []
-    for scope, entries in (("robot", plan["parts"]),
-                           ("station", plan["room_pod"]["modules"])):
-        for part in entries:
-            ident = part["id"]
-            target = _count(part["per_robot"] if scope == "robot"
-                            else part["quantity_per_room"], ident)
-            optional = (scope == "station" and ident in CONDITIONAL_ROOM_PER_STATION
-                        and part.get("purchase_status") == "conditional_optional")
-            rgb_disabled = (
-                scope == "robot"
-                and ident in RGB_PAIRED_ROLES
-                and report.get("rgb_enabled") is False
-            )
-            if optional or rgb_disabled:
-                target = 0
-            metadata = _order_review_metadata(part)
-            binding = metadata.get("selected_linked_decision")
-            if binding is not None:
-                linked = linked_plan.get(binding, {})
-                metadata = _order_review_metadata(linked)
-                if (linked.get("parent_role") != ident
-                        or metadata.get("cost_binding") != "parent"):
-                    if not (optional and metadata.get("cost_binding") == "none"):
-                        raise ValueError("Invalid linked parent order binding: " + ident)
-            source = _order_review_source(metadata)
-            sub_summary = _summarize_required_subcomponents(
-                source.pop("required_subcomponents", None)
-            )
-            if sub_summary is not None:
-                source.update(sub_summary)
-            available = target
-            allocations = {}
-            for field in ("reported_owned_total", "estimated_owned_total",
-                          "ordered_unreceived_total"):
-                allocations[field] = min(available, _count(part.get(field, 0), field))
-                available -= allocations[field]
-            if target and not available:
-                if allocations["estimated_owned_total"]:
-                    source["order_review_status"] = "ESTIMATED_STOCK_RECOUNT_PENDING"
-                elif allocations["ordered_unreceived_total"]:
-                    source["order_review_status"] = "PAID_OR_ORDERED_RECONCILIATION_PENDING"
-                else:
-                    source["order_review_status"] = "REPORTED_STOCK_INSPECTION_PENDING"
-                source["sourcing_blockers"] = []
-            if optional:
-                source["order_review_status"] = "DEFERRED_OPTIONAL"
-            elif rgb_disabled:
-                source["order_review_status"] = "DISABLED_PAIRED_RGB_NOT_ORDERED"
-                source["sourcing_blockers"] = []
-                available = 0
-            if ident == "encoder_magnets":
-                magnet_alloc = resolve_encoder_magnet_positions(
-                    part, position_fits=magnet_position_fits,
-                )
-                source["encoder_magnet_allocation"] = magnet_alloc
-                if magnet_alloc["separate_sku_required_quantity"] is not None:
-                    available = magnet_alloc["separate_sku_required_quantity"]
-                    if available == 0:
-                        source["order_review_status"] = "KIT_CANDIDATE_COVERED_PENDING_RECEIPT"
-            if reset_bias is not None and ident in ("switch_power", "assembly"):
-                source["actuator_reset_bias"] = copy.deepcopy(reset_bias)
-            if not source.get("selection_summary"):
-                source["selection_summary"] = part.get("notes", part.get("location", ""))
-            candidate = PILOT_SAMPLE_PRODUCTS.get(ident)
-            if candidate and not source.get("sku"):
-                source["historical_pilot_reference_only"] = {
-                    "vendor": candidate[1], "sku": candidate[2],
-                    "product_url": candidate[3], "unit_quote_usd": candidate[5],
-                    "current_price_or_selected_carrier_verified": False}
-            roles.append({**source, **allocations,
-                          "role_key": scope + ":" + ident, "id": ident,
-                          "name": part["name"], "required_first_unit_quantity": target,
-                          "new_purchase_quantity_if_reported_stock_works": available,
-                          "cost_role_key": scope + ":" + ident})
-    if len(roles) != 49 or len({row["role_key"] for row in roles}) != 49:
-        raise ValueError("Ordering review must retain all 49 parent roles")
-    by_id = {row["id"]: row for row in roles}
-    decisions = []
-    for ident, (parent, fleet_units) in SUPPLEMENTAL_DECISIONS.items():
-        detail = linked_plan[ident]
-        source = _order_review_source(_order_review_metadata(detail))
-        sub_summary = _summarize_required_subcomponents(
-            source.pop("required_subcomponents", None)
-        )
-        if sub_summary is not None:
-            source.update(sub_summary)
-        binding = source.get("cost_binding")
-        if binding not in {"parent", "additional_component", "none"}:
-            raise ValueError("Unresolved linked ordering cost binding: " + ident)
-        quantity = (fleet_units // (5 if parent in ALL_PET_PER_ROBOT else 1)
-                    if binding == "additional_component" else 0)
-        if binding == "parent":
-            source["order_review_status"] = "INCLUDED_IN_PARENT_NO_EXTRA_PURCHASE"
-        decisions.append({**source, "id": ident, "name": detail["name"],
-                          "parent_role": parent,
-                          "parent_cost_role_key": by_id[parent]["cost_role_key"],
-                          "additional_purchase_quantity": quantity,
-                          "cost_role_key": by_id[parent]["cost_role_key"] + ":" + ident})
-    # Reuse the existing source-ownership projection; never maintain a second
-    # hand-written mapping of purchases to drivers, wiring or mechanical work.
-    projection = first_robot_projection(report)
-    owners = {row["id"]: row for row in
-              [*projection["roles"], *projection["linked_decisions"]]}
-    for row in [*roles, *decisions]:
-        owner = owners.get(row["id"], {})
-        for field in ("implementation_source", "implementation_test"):
-            path = owner.get(field)
-            if (not isinstance(path, str) or not path
-                    or Path(path).is_absolute() or ".." in Path(path).parts
-                    or not (ROOT / path).is_file()
-                    or ROOT.resolve() not in (ROOT / path).resolve().parents):
-                raise ValueError("Missing or unsafe ordering source reference: " + row["id"])
-            row[field] = path
-        state = owner.get("implementation_state")
-        if not isinstance(state, str) or not state.strip():
-            raise ValueError("Missing ordering implementation classification: " + row["id"])
-        row["implementation_state"] = state
-        row["implementation_source_is_code"] = row["implementation_source"].startswith("code/")
-        row["tests_executed_by_order_generator"] = False
-    lines = []
-    incomplete_quote_roles = []
-    for row in [*roles, *decisions]:
-        quantity = row.get("additional_purchase_quantity", row.get(
-            "new_purchase_quantity_if_reported_stock_works", 0))
-        if not quantity:
-            continue
-        if row.get("listed_unit_price_usd") is not None:
-            package = _order_listing_package_projection(row, quantity)
-            row["listed_purchase_projection"] = package
-            if package["line_price_cents"] is None:
-                row["order_review_status"] = "PACKAGE_QUOTE_REQUIRED"
-                row["sourcing_blockers"].append(
-                    "Exact listing identity, units per package and package price required.")
-                incomplete_quote_roles.append(row["cost_role_key"])
-                continue
-            lines.append({
-                "id": row["id"], "cost_role_key": row["cost_role_key"],
-                "vendor": row.get("vendor"), "sku": row.get("sku"),
-                "quantity": quantity, "unit_price_usd": row["listed_unit_price_usd"],
-                **package,
-                "product_url": row.get("product_url"),
-                "evidence_kind": row["quote"]["evidence_kind"],
-                "availability": row["quote"]["availability"],
-                "availability_is_listing_claim_only": row["availability_is_listing_claim_only"],
-                "sourcing_blockers": list(row["sourcing_blockers"]),
-                "observed_on": row["quote"]["observed_on"]})
-        elif row["order_review_status"] == "CURRENT_QUOTE_REQUIRED":
-            row["listed_purchase_projection"] = _order_listing_package_projection(
-                {**row, "quote": {}}, quantity
-            )
-            incomplete_quote_roles.append(row["cost_role_key"])
-    subtotal = sum(line["line_price_cents"] for line in lines)
-    prior = _documented_prior_spend_baseline()
-    checkout_blockers = [
-        "Unpriced required carriers, harnesses, protection and assembly items remain.",
-        "Listing stock is not reserved stock; confirm variants, quantities and ship dates.",
-        "Shipping, tax, duties and discounts require seller/destination checkout quotes.",
-        "Reconcile all prior spending; known Sense payment is not the entire history.",
-        (
-            f"Keep the approved ${PROTOTYPE_CAP_CENTS / 100:.2f} cap until "
-            "a complete exact landed total and overage are verified."
-        ),
-    ]
-    if incomplete_quote_roles:
-        checkout_blockers.append(
-            "Incomplete or unverified listing/package quotes excluded from "
-            "priced subtotal: " + ", ".join(incomplete_quote_roles) + "."
-        )
-    incomplete_subcomponents = {
-        row["cost_role_key"]: row["unresolved_subcomponent_ids"]
-        for row in [*roles, *decisions]
-        if row.get("subcomponents_complete") is False
-    }
-    return {
-        "source": "full-feature-plan.json order_review metadata; existing pilot references only",
-        "reviewed_on": contract["reviewed_on"],
-        "selected_motor_variant_for_order_review": "stepper", "fuel_gauge_count": 1,
-        "rgb_enabled": report.get("rgb_enabled", True),
-        "prototype_cap_usd": f"{PROTOTYPE_CAP_CENTS / 100:.2f}",
-        "budget_change_approved": contract["budget_change_approved"],
-        "complete_robot_purchase_approved": False,
-        "strict_physical_release_approved": False, "landed_total_verified": False,
-        "exact_overage_for_user_approval_usd": None,
-        "listed_priced_partial_subtotal_usd": f"{subtotal / 100:.2f}",
-        "quoted_subset_excess_over_cap_usd":
-            f"{max(0, subtotal - PROTOTYPE_CAP_CENTS) / 100:.2f}",
-        "known_prior_paid_usd": f"{prior['known_paid_cents'] / 100:.2f}",
-        "all_prior_spending_reconciled": prior["all_prior_spending_reconciled"],
-        "incomplete_required_subcomponents": incomplete_subcomponents,
-        "actuator_reset_bias": reset_bias,
-        "checkout_blockers": checkout_blockers,
-        "post_delivery_checks": copy.deepcopy(contract["post_delivery_checks"]),
-        "priced_purchase_lines": lines, "roles": roles, "linked_decisions": decisions}
-
-
-def render_first_robot_order_review(review: dict) -> str:
-    """Render every canonical role, preserving unknown prices and fit gates."""
-    def cell(value: object) -> str:
-        return str(value).replace("|", "\\|").replace("\n", " ")
-
-    lines = [
-        "# First robot, dock and shared station: ordering review", "",
-        "Generated from `full-feature-plan.json` with "
-        "`python code/scripts/procurement_release.py --format order-review-markdown`.", "",
-        f"Source review date: {review['reviewed_on']}. Selected drivetrain: guarded stepper. "
-        "One fuel gauge. Optional thermal, soil probe (D351) and NFC extras stay deferred.", "",
-        "This is the complete role inventory for choosing orders before delivery. "
-        "Listing prices and reported stock do not prove received stock, delivered cost, "
-        "physical qualification, or purchase approval.", "",
-        f"**Priced subset only: ${review['listed_priced_partial_subtotal_usd']}.** "
-        f"Known prior paid floor: ${review['known_prior_paid_usd']}; prior spend remains "
-        "unreconciled. Shipping, tax and the unpriced roles are excluded. "
-        + (f"The approved cap is ${review['prototype_cap_usd']}. "
-           if review["budget_change_approved"]
-           else f"The unchanged cap is ${review['prototype_cap_usd']}. ")
-        + "The exact full-cart total and overage are still unknown.", "",
-        "## Listed order quantities", "",
-        "Demand is separate from whole packages and their projected contents. "
-        "Projected surplus is not received or inspected stock. "
-        "Listed subtotals exclude shipping and tax.", "",
-        "| Role | New demand | Units per pack | Packs | Transacted units | Surplus "
-        "| Listed pack USD | Listed line USD |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
-        *["| " + " | ".join(str(value) for value in (
-            line["cost_role_key"], line["requested_quantity"],
-            line["units_per_package"], line["quantity_packages"],
-            line["delivered_quantity"], line["surplus_quantity"],
-            "$" + line["package_price_usd"], f"${line['line_price_cents'] / 100:.2f}",
-        )) + " |" for line in review["priced_purchase_lines"]], "",
-        "## Required checkout work", "",
-        *["- " + text for text in review["checkout_blockers"]], "",
-        "## All 49 parent roles", "",
-        "| Role | First unit qty | New qty if reported stock works | Selection | State |",
-        "| --- | ---: | ---: | --- | --- |",
-    ]
-    for row in review["roles"]:
-        lines.append("| " + " | ".join(cell(value) for value in (
-            row["role_key"], row["required_first_unit_quantity"],
-            row["new_purchase_quantity_if_reported_stock_works"],
-            row.get("selection_summary", row["name"]), row["order_review_status"],
-        )) + " |")
-    lines += ["", "## Fourteen linked component decisions", ""]
-    for row in review["linked_decisions"]:
-        lines += [f"- **{row['id']}**: {row.get('selection_summary', row['name'])}. "
-                  f"Additional quantity {row['additional_purchase_quantity']}; "
-                  f"{row['order_review_status']}. Parent: `{row['parent_cost_role_key']}`."]
-    lines += ["", "## Source, compatibility and remaining checks by role", ""]
-    for row in [*review["roles"], *review["linked_decisions"]]:
-        lines += [f"### {row.get('role_key', row['id'])}", "",
-                  row.get("selection_summary", row["name"]), "",
-                  f"State: **{row['order_review_status']}**. "
-                  f"Vendor/SKU: {row.get('vendor') or 'unselected'} / "
-                  f"{row.get('sku') or 'unselected'}.", ""]
-        if row.get("product_url"):
-            lines += [f"[Selected product]({row['product_url']})", ""]
-        if row.get("listed_unit_price_usd") is not None:
-            quote = row["quote"]
-            lines += [f"Listed unit price ${row['listed_unit_price_usd']} observed "
-                      f"{quote['observed_on']}: {quote['availability']}. "
-                      "Reconfirm the actual variant, quantity and checkout total.", ""]
-        if row.get("published_compatibility"):
-            lines += [row["published_compatibility"], ""]
-        for field, label in (("implementation_source", "Source owner"),
-                             ("implementation_test", "Verification source")):
-            path = row[field]
-            lines += [f"- {label}: [{path}](../../{path})"]
-        lines += [f"- Source classification: `{row['implementation_state']}`. "
-                  "These are source references; this generator does not run tests "
-                  "or qualify the received part."]
-        lines += [f"- [Compatibility source {index}]({url})"
-                  for index, url in enumerate(row.get("spec_sources", []), 1)]
-        lines += ["- Sourcing: " + text for text in row["sourcing_blockers"]]
-        if row.get("required_subcomponents"):
-            state_label = "complete" if row["subcomponents_complete"] else "INCOMPLETE (HOLD)"
-            lines += [f"- Required subcomponents ({state_label}):"]
-            for sub in row["required_subcomponents"]:
-                price_note = (
-                    f"${sub['unit_price_usd']}" if sub.get("unit_price_usd") is not None
-                    else "price unknown"
-                )
-                extra = ""
-                if sub.get("adc_channel"):
-                    extra = (
-                        f", {sub['rail_v']} V {sub['adc_channel']} "
-                        f"{sub['polarity']}, resistor {sub['measuring_resistor_status']}"
-                    )
-                lines += [
-                    f"  - `{sub['id']}`: {sub['name']} "
-                    f"(first-unit {sub['quantity_per_unit']}, fleet {sub['fleet_quantity']}, "
-                    f"binding `{sub['cost_binding']}`, {price_note}, "
-                    f"{sub['qualification_status']}{extra})"
-                ]
-        if row.get("encoder_magnet_allocation"):
-            alloc = row["encoder_magnet_allocation"]
-            lines += [
-                "- Kit-bundled magnet candidates (not verified stock): "
-                f"unknown={alloc['unknown_count']}, "
-                f"kit_covered={alloc['kit_covered_count']}, "
-                f"rejected={alloc['rejected_count']}, "
-                f"separate_sku_required={alloc['separate_sku_required_quantity']}."
-            ]
-        if row.get("actuator_reset_bias"):
-            bias = row["actuator_reset_bias"]
-            lines += [
-                f"- Active actuator reset-bias profile (`{bias['active_actuator_profile']}`, "
-                f"GPIO23=`{bias['gpio23_role']}`, "
-                f"first-unit={bias['first_unit_bias_count']}, "
-                f"fleet={bias['fleet_bias_count']}, "
-                f"carriers_verified={bias['all_carriers_verified']}): "
-                f"{bias['bumper_net_note']}"
-            ]
-        lines += ["- After delivery: " + text for text in row["post_delivery_checks"]]
-        lines.append("")
-    lines += ["## Assembly qualification after delivery", "",
-              *["- " + text for text in review["post_delivery_checks"]], ""]
-    return "\n".join(lines)
 
 
 def first_robot_projection(report: dict) -> dict:
@@ -1828,6 +1342,7 @@ def first_robot_projection(report: dict) -> dict:
 
 
 
+
 # An exact low-energy sample can be ordered for bench characterization before
 # a complete robot exists. This does NOT lift lithium/motion/charging gates.
 # Original choices derive from the November 16 register. Added inexpensive
@@ -1917,2209 +1432,207 @@ PILOT_SAMPLE_PRODUCTS = {
         {"units_per_package": 1, "package_price_usd": 0.35}),
 }
 
-# Keep historical pilot quote rows visible, but do not present uncertain
-# seller stock or carrier identity as an actionable evaluation order.
-# COM-05-067 is advertised as TCA9548A while its seller photograph shows
-# PCA9548A / PD548A. BOB-13282 product-page stock can change; a
-# checkout-level stock and delivered-cost receipt is still required.
-# A storefront name is not proof of the physical module's maker. Only
-# explicitly identified part brands appear in the pilot's manufacturer column.
-# Generic ElectroPeak carriers and Newark's switch listing have no established
-# manufacturer here; leave that fact unknown until a board/package is verified.
-PILOT_IDENTIFIED_BRANDS = {
-    "cliff_obstacle": "TENSTAR ROBOT",
-    "i2c_mux": "SparkFun",
-    "amp": "TENSTAR ROBOT",
-    "speaker": "Challenge Electronics",
-    "sensor_3v3": "Pololu",
-    "rgb": "SparkFun",
-    "dock_ir_receivers": "Vishay",
-    "dock_ir_emitter_channels": "Vishay",
-}
 
-PILOT_SUPPLIER_QUOTE_HOLDS = {
-    "rgb": (
-        "HOLD: BOB-13282 product-page status is not a verified checkout; "
-        "confirm stock, missing headers, 5V level shifting, fit and landed charges"
-    ),
-}
 
-# Retained solely as historical/experimental comparison outside selected pilot
-# lines and totals. ElectroPeak COM-05-067 stays HOLD because its listing photo
-# indicates PCA9548A/PD548A instead of the selected TCA9548A.
-PILOT_HISTORICAL_CANDIDATE_COMPARISONS = {
-    "i2c_mux": {
-        "id": "i2c_mux",
-        "status": "HISTORICAL_EXPERIMENTAL_COMPARISON_ONLY",
-        "included_in_selected_pilot_lines": False,
-        "included_in_pilot_totals": False,
-        "vendor": "ElectroPeak",
-        "sku": "COM-05-067",
-        "product_url": (
-            "https://electropeak.com/"
-            "tca9548a-1-to-8-i2c-8-way-multi-channel-expansion-board"
-        ),
-        "historical_unit_quote_usd": 0.47,
-        "supplier_quote_only_reason": (
-            "HOLD: COM-05-067 seller image indicates PCA9548A/PD548A; "
-            "historical/experimental comparison only, excluded from selected "
-            "BOB-16784 pilot lines and totals"
-        ),
-    },
-}
-
-PILOT_BENCH_SCOPE_REQUIREMENTS = {
-    "i2c_mux": {
-        "single_lane_evaluation_quantity": 1,
-        "paired_mux_evaluation_quantity": 2,
-        "paired_address_setup": (
-            "Leave optical mux at 0x70 and close ADR0 jumper on second BOB-16784 "
-            "for accessory mux 0x71"
-        ),
-        "required_accessories": [
-            "upstream Qwiic-to-header pigtails",
-            "downstream channel cables/headers",
-        ],
-        "accessory_cost_and_stock_status": [
-            {
-                "item": "upstream Qwiic-to-header pigtails",
-                "owned_stock_status": "unverified",
-                "unit_price_usd": None,
-                "included_in_quote": False,
-            },
-            {
-                "item": "downstream channel cables/headers",
-                "owned_stock_status": "unverified",
-                "unit_price_usd": None,
-                "included_in_quote": False,
-            },
-        ],
-        "jumper_and_pullup_inventory": {
-            "board_revision_verified": False,
-            "address_jumpers": {
-                "ADR0": "open for 0x70, closed for 0x71",
-                "ADR1": "open",
-                "ADR2": "open",
-            },
-            "pullup_jumpers_present_on_board": "unverified_pending_received_pcb_revision",
-            "upstream_pullup_ohms": None,
-            "downstream_pullup_ohms_per_channel": None,
-            "status": "HOLD_VERIFY_RECEIVED_PCB_REVISION",
-        },
-        "related_physical_trial_gate": (
-            "sixteen_mux_channel_400khz_pullups_rise_and_sink_trials"
-        ),
-        "related_physical_trial_measured": False,
-        "pre_purchase_and_bench_checks": [
-            "confirm delivered PCB revision and TCA9548A silicon",
-            "confirm pull-up configuration and live SparkFun stock/delivered price",
-            "verify 0x70/0x71 addressing and single-lane isolation before full assembly",
-        ],
-    },
-}
-
-HISTORICAL_EVALUATION_COMPARISON_SKUS = frozenset({
-    ("robot:cliff_obstacle", "ElectroPeak", "SEN-19-006"),
-    ("robot:i2c_mux", "ElectroPeak", "COM-05-067"),
-})
-
-# Frozen canonical identities binding pilot brand and bench-scope metadata.
-_PILOT_CANONICAL_IDENTITIES = {
-    "cliff_obstacle": (
-        "TENSTAR ROBOT", "CJVL53L0XV2",
-        "https://www.aliexpress.com/item/1005008660297436.html",
-    ),
-    "i2c_mux": (
-        "SparkFun", "BOB-16784",
-        "https://www.sparkfun.com/sparkfun-qwiic-mux-breakout-8-channel-tca9548a.html",
-    ),
-    "amp": (
-        "TENSTAR ROBOT", "MAX98357A-BGA",
-        "https://www.aliexpress.com/item/1005008660121858.html",
-    ),
-    "speaker": (
-        "Challenge Electronics", "CS20-02P110-04-1X",
-        "https://www.digikey.com/en/products/detail/"
-        "challenge-electronics/CS20-02P110-04-1X/30407069",
-    ),
-    "sensor_3v3": ("Pololu", "2873", "https://www.pololu.com/product/2873"),
-    "rgb": (
-        "SparkFun", "BOB-13282",
-        "https://www.sparkfun.com/sparkfun-rgb-led-breakout-ws2812b.html",
-    ),
-    "dock_ir_receivers": (
-        "Vishay", "TSOP38438",
-        "https://www.digikey.com/en/products/detail/"
-        "vishay-semiconductor-opto-division/TSOP38438/4073478",
-    ),
-    "dock_ir_emitter_channels": (
-        "Vishay", "TSAL6200",
-        "https://www.digikey.com/en/products/detail/"
-        "vishay-semiconductor-opto-division/TSAL6200/1681339",
-    ),
-}
-
-
-def _pilot_canonical_identity_matches(ident: str, source: tuple | None) -> bool:
-    expected = _PILOT_CANONICAL_IDENTITIES.get(ident)
-    return expected is not None and source is not None and tuple(source[1:4]) == expected
-
-PILOT_PHYSICAL_SELECTION_HOLDS = frozenset({
-    "stepper", "uln2003", "cap_power", "switch_power", "ina226",
-    "max17048", "dock_contacts", "dock_fixture", "assembly",
-    "as5600", "encoder_magnets", "haptic_driver", "dock_ir_beacon_controller",
-})
-
-# Package metadata is valid only for the exact listing identity it documents.
-_PILOT_PACKAGE_SOURCE_IDENTITIES = {
-    ident: source[1:4] for ident, source in PILOT_SAMPLE_PRODUCTS.items()
-}
-_KNOWN_MULTIPACK_LISTING_IDENTITIES = frozenset(
-    source[1:4]
-    for source in PILOT_SAMPLE_PRODUCTS.values()
-    if len(source) > 6 and isinstance(source[6], dict)
-    and type(source[6].get("units_per_package")) is int
-    and source[6]["units_per_package"] > 1
-)
-_KNOWN_MULTIPACK_LISTING_URLS = frozenset(
-    ident[2] for ident in _KNOWN_MULTIPACK_LISTING_IDENTITIES
-)
-
-
-def _historical_pilot_budget(sample_subtotal_usd: float) -> dict:
-    """Display earlier reported spending without inventing a landed checkout.
-
-    The reviewed prior-paid ledger supplies the historical budget baseline.
-    It is NOT proof of a delivered quote, qualified part, or permission to order.
-    """
-    try:
-        reference = _read_prior_paid_ledger()
-        cap = _historical_usd_cents(reference.get("cap_usd"), "cap")
-        paid = _documented_prior_spend_baseline(reference)["known_paid_cents"]
-        subtotal = _historical_usd_cents(sample_subtotal_usd, "sample subtotal")
-        if cap != PROTOTYPE_CAP_CENTS:
-            raise ValueError("expected the canonical first-unit USD cap")
-        if paid > 10_000_000:
-            raise ValueError("paid: exceeds historical USD bound")
-    except (OSError, ValueError) as exc:
-        raise ValueError("Invalid historical first-unit pilot budget reference") from exc
-    combined = paid + subtotal
-    return {
-        "first_unit_cap_usd": cap / 100,
-        "reported_prior_spend_usd": paid / 100,
-        "historical_combined_before_tax_shipping_usd": combined / 100,
-        "historical_over_cap_before_tax_shipping_usd": max(0, combined - cap) / 100,
-        "current_landed_total_verified": False,
-        "historical_over_cap_is_hypothetical": True,
-        "all_previous_project_spend_reconciled": False,
-        "lowest_complete_compatible_cart_verified": False,
-    }
-
-
-def _pilot_budget_summary(budget: dict) -> str:
-    return (
-        "Historical first-unit cap USD "
-        f"{budget['first_unit_cap_usd']:.2f}; documented Sense payment USD "
-        f"{budget['reported_prior_spend_usd']:.2f}; that payment plus "
-        "historically quoted, NOT PURCHASED sample merchandise USD "
-        f"{budget['historical_combined_before_tax_shipping_usd']:.2f}; "
-        "hypothetical excess for this incomplete sample selection USD "
-        f"{budget['historical_over_cap_before_tax_shipping_usd']:.2f}. "
-        "This is NOT an incurred sample expense or a verified minimum "
-        "shortfall. Other prior spending, shipping, tax and required "
-        "unpriced parts remain unknown. Historical references are "
-        "NOT a current landed quote or purchase approval."
-    )
-
-
-def _pilot_package_projection(ident: str, source: tuple | None, requested: int) -> dict:
-    """Project historical pack contents without recording an order or receipt."""
-    package = source[6] if (
-        source and len(source) > 6
-        and source[1:4] == _PILOT_PACKAGE_SOURCE_IDENTITIES.get(ident)
-        and isinstance(source[6], dict)
-    ) else {}
-    units = package.get("units_per_package")
-    price = package.get("package_price_usd")
-    subtotal = None
-    if price is not None:
-        price_cents = _historical_usd_cents(price, "sample package quote")
-    quantities = _package_quantities(requested, units)
-    if quantities["quantity_packages"] is not None and price is not None:
-        subtotal = quantities["quantity_packages"] * price_cents / 100
-    return {
-        **quantities,
-        "package_price_usd": price,
-        "historical_line_quote_usd": subtotal,
-    }
-
-
-def first_robot_pilot_samples(report: dict) -> dict:
-    """Separate purchasing low-voltage bench samples from production release.
-
-    An exact named module can be a test sample even before final acceptance.
-    It must NOT be called fit, movement or charging qualified. Source-lock
-    both ID and name so a substituted chip cannot inherit permission.
-    """
-    one = first_robot_projection(report)
-    decisions = []
-    for part in one["roles"]:
-        ident, remaining = part["id"], part["conditional_remaining"]
-        source = PILOT_SAMPLE_PRODUCTS.get(ident)
-        source_identity = {
-            "name": source[0], "vendor": source[1], "sku": source[2],
-            "product_url": source[3], "brand": PILOT_IDENTIFIED_BRANDS.get(ident),
-        } if source is not None else {}
-        if not remaining:
-            if part["decision"] == "OPTIONAL NOT SELECTED, DO NOT BUY":
-                action = "OPTIONAL_NOT_SELECTED_DO_NOT_BUY"
-            elif part["decision"] == "HOLD MOTOR CHOICE":
-                action = "HOLD_MOTOR_CHOICE"
-            else:
-                action = ("VERIFY_OWNED_OR_INCOMING_STOCK" if part["prototype_target"]
-                          else "EXCLUDED_MOTOR_ALTERNATIVE")
-        elif ident in PILOT_PHYSICAL_SELECTION_HOLDS:
-            action = "HOLD_POWER_MOTION_OR_FIT_SELECTION"
-        elif "no_new_adafruit_hardware" in part["missing_part_evidence"] or (
-            _ad_fruit_new_hardware(source_identity, remaining)
-        ):
-            action = "HOLD_UNAPPROVED_NEW_HARDWARE"
-        elif "unapproved_selected_sensor_identity" in part["missing_part_evidence"] or (
-            not selected_sensor_identity_matches(ident, part["name"], source_identity)
-        ):
-            action = "HOLD_CHANGED_PART_IDENTITY"
-        elif source is not None:
-            if part["name"] != source[0]:
-                action = "HOLD_CHANGED_PART_IDENTITY"
-            elif ident in PILOT_SUPPLIER_QUOTE_HOLDS:
-                action = "QUOTE_ONLY_SUPPLIER_HOLD"
-            else:
-                action = "SAMPLE_ONLY_FOR_BENCH_VERIFICATION"
-        else:
-            action = "HOLD_EXACT_CARRIER_AND_VENDOR_SELECTION"
-        source = (source if action in (
-            "SAMPLE_ONLY_FOR_BENCH_VERIFICATION",
-            "QUOTE_ONLY_SUPPLIER_HOLD",
-        ) else None)
-        qty = min(remaining, source[4]) if source else 0
-        decisions.append({
-            "id": ident, "name": part["name"], "scope": part["scope"],
-            "first_robot_target": part["prototype_target"],
-            "fleet_reported_owned_not_verified": part[
-                "fleet_reported_owned_not_verified"
-            ],
-            "possible_stock_not_verified": part["prototype_target"] - remaining,
-            "conditional_remaining": remaining, "pilot_action": action,
-            "pilot_sample_quantity": qty,
-            **_pilot_package_projection(ident, source, qty),
-            "source_vendor": source[1] if source else None,
-            "source_sku": source[2] if source else None,
-            "source_url": source[3] if source else None,
-            "historical_unit_quote_usd": source[5] if source else None,
-            "supplier_quote_only_reason": (
-                PILOT_SUPPLIER_QUOTE_HOLDS[ident]
-                if source and action == "QUOTE_ONLY_SUPPLIER_HOLD" else None
-            ),
-            # TSAL6200 is a bare LED, not a driven 38 kHz dock channel.
-            # Preserve this distinction in machine-readable pilot JSON too.
-            "sample_is_complete_functional_channel": (
-                False if ident == "dock_ir_emitter_channels" else None
-            ),
-            "missing_for_functional_channel": (
-                ["rated_transistor_driver", "current_limiting",
-                 "38khz_modulation_and_wiring_validation"]
-                if ident == "dock_ir_emitter_channels" else []
-            ),
-            "pilot_scope_requirements": (
-                copy.deepcopy(PILOT_BENCH_SCOPE_REQUIREMENTS[ident])
-                if ident in PILOT_BENCH_SCOPE_REQUIREMENTS
-                and _pilot_canonical_identity_matches(ident, source)
-                else None
-            ),
-            "manufacturer_or_brand": (
-                PILOT_IDENTIFIED_BRANDS.get(ident)
-                if _pilot_canonical_identity_matches(ident, source)
-                else None
-            ),
-        })
-    subtotal_cents = sum_line_cost_cents(
-        (1, _historical_usd_cents(
-            x["historical_line_quote_usd"], "sample line quote"
-        ))
-        for x in decisions if x["pilot_sample_quantity"]
-        and x["historical_line_quote_usd"] is not None
-    )
-    subtotal = subtotal_cents / 100
-    return {
-        "purpose": "First robot bench samples, not five robot release",
-        "pilot_sample_count": sum(x["pilot_sample_quantity"] for x in decisions),
-        "pilot_historical_quoted_subtotal_usd": subtotal,
-        "historical_first_unit_budget": _historical_pilot_budget(subtotal),
-        "actual_current_landed_cost_verified": False,
-        "whole_first_robot_purchase_approved": one["purchase_approved"],
-        "lithium_charging_or_motor_motion_authorized": False,
-        "unresolved_linked_decisions": [
-            item["id"] for item in one["linked_decisions"] if not item["reviewed"]
-        ],
-        "historical_candidate_comparisons": copy.deepcopy(
-            list(PILOT_HISTORICAL_CANDIDATE_COMPARISONS.values())
-        ),
-        "roles": decisions,
-    }
-
-
-
-# These are storefronts of the source-locked sample URLs, not inferred
-# shipping group discounts. Listing host and manufacturer can differ.
-_PILOT_STOREFRONT_BY_HOST = {
-    "www.aliexpress.com": "AliExpress",
-    "electropeak.com": "ElectroPeak",
-    "www.dfrobot.com": "DFRobot",
-    "www.newark.com": "Newark",
-    "www.digikey.com": "DigiKey",
-    "www.pololu.com": "Pololu",
-    "www.sparkfun.com": "SparkFun",
-}
-
-
-def _pilot_checkout_seller_candidate(url: str) -> str:
-    parts = urlsplit(url)
-    if (parts.scheme != "https" or parts.username is not None
-            or parts.password is not None or parts.port is not None
-            or parts.hostname not in _PILOT_STOREFRONT_BY_HOST):
-        raise ValueError("Unrecognized pilot supplier storefront URL")
-    return _PILOT_STOREFRONT_BY_HOST[parts.hostname]
-
-
-def pilot_supplier_cart(report: dict) -> dict:
-    """Exact-source first-robot evaluation cart; never a whole robot release."""
-    pilot = first_robot_pilot_samples(report)
-    # Expose a real repository owner and test for each proposed sample. This
-    # is traceability, not proof the test ran or the exact PCB works.
-    ownership = json.loads(
-        (ROOT / "docs/hardware/full-63-role-source-ownership.json").read_text(
-            encoding="utf-8",
-        )
-    )
-    pet_owners = ownership.get("pet_roles")
-    if not isinstance(pet_owners, dict):
-        raise ValueError("Missing first-robot implementation ownership")
-    items = []
-    seen = set()
-    for role in pilot["roles"]:
-        qty = role["pilot_sample_quantity"]
-        if not qty:
-            continue
-        if role["pilot_action"] not in (
-            "SAMPLE_ONLY_FOR_BENCH_VERIFICATION",
-            "QUOTE_ONLY_SUPPLIER_HOLD",
-        ):
-            raise ValueError("Unreviewed role in supplier cart")
-        seller, sku, url = role["source_vendor"], role["source_sku"], role["source_url"]
-        if not all(isinstance(x, str) and x.strip()
-                   for x in (seller, sku, url)) or not _evidence_https_url(url):
-            raise ValueError("Missing exact supplier and linked product")
-        if (seller, sku) in seen:
-            raise ValueError("Duplicate source SKU")
-        seen.add((seller, sku))
-        quote = role["historical_unit_quote_usd"]
-        owner = pet_owners.get(role["id"])
-        if not isinstance(owner, dict):
-            raise ValueError("Sample has no implementation owner: " + role["id"])
-        source_path = owner.get("source")
-        test_path = owner.get("host_test")
-        state = owner.get("source_state")
-        if not (isinstance(source_path, str)
-                and isinstance(test_path, str)
-                and isinstance(state, str) and state.strip()):
-            raise ValueError("Incomplete sample code trace: " + role["id"])
-        for relative in (source_path, test_path):
-            full = (ROOT / relative).resolve()
-            if (not full.is_relative_to(ROOT.resolve()) or not full.is_file()):
-                raise ValueError("Missing sample implementation file: " + relative)
-        if not test_path.startswith("code/") or "/tests/" not in test_path:
-            raise ValueError("Invalid sample test owner: " + role["id"])
-        checkout_seller = _pilot_checkout_seller_candidate(url)
-        items.append({
-            "implementation_source": source_path,
-            "implementation_test": test_path,
-            "implementation_state": state,
-            "implementation_source_is_code": source_path.startswith("code/"),
-            "tests_executed_on_this_checkout": False,
-            "id": role["id"], "name": role["name"], "vendor": seller,
-            "manufacturer_or_brand": role["manufacturer_or_brand"],
-            "checkout_seller_candidate": checkout_seller,
-            "sku": sku, "product_url": url, "quantity": qty,
-            "supplier_quote_only_reason": role["supplier_quote_only_reason"],
-            "purchase_actionable_from_pilot_listing": False,
-            "historical_unit_quote_usd": quote,
-            **{key: role[key] for key in (
-                "requested_quantity", "units_per_package", "quantity_packages",
-                "delivered_quantity", "surplus_quantity", "package_price_usd",
-                "historical_line_quote_usd",
-            )},
-            "sample_is_complete_functional_channel":
-                role["sample_is_complete_functional_channel"],
-            "missing_for_functional_channel":
-                role["missing_for_functional_channel"],
-            "pilot_scope_requirements": role["pilot_scope_requirements"],
-        })
-    items.sort(key=lambda x: (
-        x["checkout_seller_candidate"].casefold(), x["sku"]
-    ))
-    qty_sum = sum(x["quantity"] for x in items)
-    known_subtotal_cents = sum_line_cost_cents(
-        (1, _historical_usd_cents(
-            x["historical_line_quote_usd"], "sample line quote"
-        ))
-        for x in items if x["historical_line_quote_usd"] is not None
-    )
-    known_subtotal = known_subtotal_cents / 100
-    if qty_sum != pilot["pilot_sample_count"] or (
-            known_subtotal_cents != _historical_usd_cents(
-                pilot["pilot_historical_quoted_subtotal_usd"], "pilot subtotal"
-            )):
-        raise ValueError("Supplier cart differs from single authoritative plan")
-    return {
-        "source": "first_robot_pilot_samples",
-        "exact_sku_count": len(items),
-        "component_quantity": qty_sum,
-        "delivered_component_quantity": (
-            sum(x["delivered_quantity"] for x in items)
-            if all(x["delivered_quantity"] is not None for x in items) else None
-        ),
-        # Group source listings by seller host, never by manufacturer brand.
-        # Checkout, carrier and combined shipping are still unverified.
-        "checkout_storefront_groups": [
-            {
-                "checkout_seller_candidate": storefront,
-                "skus": sorted(x["sku"] for x in items
-                               if x["checkout_seller_candidate"] == storefront),
-                "shipping_consolidation_verified": False,
-            }
-            for storefront in sorted({
-                x["checkout_seller_candidate"] for x in items
-            })
-        ],
-        "historical_priced_partial_subtotal_usd": known_subtotal,
-        "historical_first_unit_budget": pilot["historical_first_unit_budget"],
-        "unpriced_skus": [x["sku"] for x in items
-                          if x["historical_line_quote_usd"] is None],
-        "supplier_quote_hold_skus": [
-            x["sku"] for x in items if x["supplier_quote_only_reason"]
-        ],
-        "landed_total_verified": False,
-        "complete_robot_purchase_approved": pilot[
-            "whole_first_robot_purchase_approved"],
-        "lithium_charging_or_motor_motion_authorized": False,
-        "unresolved_roles": [
-            x["id"] for x in pilot["roles"]
-            if x["conditional_remaining"] > x["pilot_sample_quantity"]
-        ],
-        "historical_candidate_comparisons": copy.deepcopy(
-            pilot["historical_candidate_comparisons"]
-        ),
-        "items": items,
-    }
-
-
-
-def _canonical_listing_url(raw: object) -> tuple[str, str, int, str] | None:
-    """Normalize a strict http(s) listing URL without userinfo, query, fragment or backslash."""
-    if not isinstance(raw, str) or "\\" in raw:
-        return None
-    try:
-        parts = urlsplit(raw.strip())
-    except ValueError:
-        return None
-    if (parts.scheme not in ("http", "https")
-            or not parts.hostname
-            or parts.username is not None
-            or parts.password is not None
-            or parts.query
-            or parts.fragment):
-        return None
-    default_port = 443 if parts.scheme.lower() == "https" else 80
-    try:
-        port = parts.port
-    except ValueError:
-        return None
-    effective_port = default_port if port is None else port
-    path = parts.path.rstrip("/") or "/"
-    return (parts.scheme.lower(), parts.hostname.lower(), effective_port, path)
-
-
-def pilot_landed_cost(report: dict, evidence: dict) -> dict:
-    """Price ALL exact pilot samples, not the separate ToF evaluation scope.
-
-    This quote worksheet never grants permission to buy, move or charge a
-    complete robot. Its current stock/price evidence and seller charges are
-    required before displaying a payable total. Sample ownership remains
-    controlled by the canonical plan and cannot be inferred from a receipt.
-    """
-    cart = pilot_supplier_cart(report)
-    items = {"pilot:" + item["id"]: item for item in cart["items"]}
-    required = {key: item["quantity"] for key, item in items.items()}
-    categories = {
-        key: ("dock" if item["id"] in DOCK_COST_ROLES else "robot")
-        for key, item in items.items()
-    }
-    claimed = evidence.get("pilot_costs", {}) if isinstance(evidence, dict) else {}
-    claimed = claimed if isinstance(claimed, dict) else {}
-    # Use the accountant's CURRENT first-unit quote freshness and PROTOTYPE_CAP_CENTS ($300)
-    # policy, but report this as a distinct subset of sample roles.
-    inputs = {**claimed, "scope": "first_robot"}
-    cost = account_landed_cost(
-        inputs, required, categories, expected_scope="first_robot",
-    )
-    cost["scope"] = "pilot_samples"
-    cost["exact_sample_skus"] = len(items)
-    cost["sample_component_quantity"] = cart["component_quantity"]
-    cost["unquoted_pilot_bench_requirements"] = [
-        {
-            "sku": item["sku"],
-            "sample_quantity": item["quantity"],
-            **item["pilot_scope_requirements"],
-        }
-        for item in items.values()
-        if item["pilot_scope_requirements"]
-    ]
-    cost["full_first_robot_purchase_approved"] = False
-    cost["motor_or_lithium_charge_authorized"] = False
-    problems = []
-    today = date.today()
-    if claimed.get("scope") != "pilot_samples":
-        problems.append("Missing distinct pilot_samples quote scope")
-    lines = claimed.get("lines")
-    if not isinstance(lines, list) or len(lines) != len(items):
-        problems.append("Every exact pilot sample SKU requires its own quote line")
-    else:
-        seen = set()
-        for item in lines:
-            if not isinstance(item, dict):
-                problems.append("Pilot sample quote must be an object")
-                continue
-            role = item.get("role_key")
-            selected = items.get(role) if isinstance(role, str) else None
-            if selected is None or role in seen:
-                problems.append("Unselected or duplicate pilot sample role")
-                continue
-            seen.add(role)
-            stock_url = item.get("stock_evidence_url")
-            stock_key = _canonical_listing_url(stock_url)
-            expected_key = _canonical_listing_url(selected["product_url"])
-            if (item.get("sku") != selected["sku"]
-                    or item.get("seller") != selected["checkout_seller_candidate"]
-                    or stock_key is None
-                    or stock_key != expected_key):
-                problems.append("Pilot quoted SKU, seller or stock source differs "
-                                "from the selected sample: " + role)
-            claimed_units = item.get("units_per_package")
-            expected_units = selected["units_per_package"]
-            if type(claimed_units) is not int or claimed_units < 1:
-                problems.append(
-                    "Pilot quoted units_per_package must be a positive integer: " + role
-                )
-            elif expected_units is not None and claimed_units != expected_units:
-                variant_review = item.get("pack_variant_review")
-                reviewed_on = (
-                    variant_review.get("reviewed_on")
-                    if isinstance(variant_review, dict) else None
-                )
-                valid_date = False
-                if isinstance(reviewed_on, str):
-                    try:
-                        parsed_date = date.fromisoformat(reviewed_on)
-                        valid_date = (
-                            parsed_date.isoformat() == reviewed_on
-                            and parsed_date <= today
-                        )
-                    except ValueError:
-                        valid_date = False
-                if not (
-                    isinstance(variant_review, dict)
-                    and variant_review.get("reviewed") is True
-                    and isinstance(variant_review.get("reviewer"), str)
-                    and bool(variant_review["reviewer"].strip())
-                    and valid_date
-                    and variant_review.get("units_per_package") == claimed_units
-                    and _evidence_https_url(variant_review.get("evidence_url"))
-                ):
-                    problems.append(
-                        "Pilot quoted units_per_package differs from selected listing "
-                        "without reviewed pack variant evidence: " + role
-                    )
-        if seen != set(items):
-            problems.append("Not every exact pilot sample has a matching quote")
-    # Remaining quantities already account for user-reported stock at the
-    # generator boundary. Do not deduct it again without a signed inspection.
-    if claimed.get("inventory") or claimed.get("paid_in_flight"):
-        problems.append("Pilot quote cannot deduct unverified inventory or incoming units")
-    # Pilot samples belong to the same $300 first-unit budget. Reuse the
-    # known-payment check instead of erasing the confirmed Sense purchase
-    # when a pilot quote falsely declares an empty paid-order register.
-    try:
-        baseline = _documented_prior_spend_baseline()
-        cost["documented_prior_paid_minimum_cents"] = baseline["known_paid_cents"]
-        if _confirmed_first_unit_prior_payment_missing(
-            cost, {"costs": claimed}
-        ):
-            problems.append(
-                "Pilot quote omits the confirmed Sense payment or "
-                "robot:xiao_sense paid allocation"
-            )
-            # An invalid prior-order register cannot override the paid floor.
-            cost["prior_paid_orders_cents"] = None
-    except (OSError, ValueError, TypeError):
-        problems.append("Pilot quote cannot reconcile confirmed Sense payment")
-        cost["prior_paid_orders_cents"] = None
-    if problems:
-        cost["errors"].extend(problems)
-        cost["calculation_complete_not_physical_approval"] = False
-        for field in (
-            "payable_now_cents", "prototype_cumulative_cents",
-            "remaining_under_cap_cents", "allocated_landed_subtotals_cents",
-        ):
-            cost[field] = None
-        cost["seller_payable_cents"] = {}
-        cost["within_prototype_cap"] = False
-    return cost
-
-
-
-def _render_mux_pilot_summary(entries: list[dict], comparisons: list[dict]) -> list[str]:
-    """Render selected mux and historical comparison lines from one structured record."""
-    lines: list[str] = []
-    mux = next((row for row in entries if row.get("id") == "i2c_mux"), None)
-    if mux is not None:
-        scope = mux.get("pilot_scope_requirements")
-        sku = mux.get("sku") or mux.get("source_sku")
-        if scope and sku:
-            accessories = ", ".join(scope["required_accessories"])
-            lines.append(
-                f"Selected mux {sku}: qty {scope['single_lane_evaluation_quantity']} for "
-                f"single-lane evaluation, qty {scope['paired_mux_evaluation_quantity']} "
-                f"only for paired 0x70/0x71 mux evaluation ({scope['paired_address_setup']}); "
-                f"include {accessories} and confirm delivered PCB revision, pull-ups, "
-                "live stock and landed price."
-            )
-        else:
-            lines.append(
-                "Selected mux bench-scope metadata held: exact canonical vendor/SKU/URL "
-                "identity not verified."
-            )
-    for comparison in comparisons:
-        lines.append(
-            "Historical/experimental comparison excluded from selected pilot lines and "
-            f"totals: {comparison['vendor']} {comparison['sku']} "
-            f"({comparison['supplier_quote_only_reason']})."
-        )
-    return lines
-
-
-def render_pilot_supplier_cart(report: dict) -> str:
-    """A single copyable purchase worksheet for bench samples."""
-    cart = pilot_supplier_cart(report)
-    delivered = cart["delivered_component_quantity"]
-    delivered_label = str(delivered) if delivered is not None else "unknown"
-    lines = [
-        "# Source-locked first robot evaluation cart",
-        "",
-        "Not a ready-to-assemble robot or a fleet order. Historical prices are "
-        "not live checkout quotes and exclude tax, shipping, conversion and "
-        "stock checks. Delivered and surplus counts project quoted pack contents, "
-        "not received or inspected stock. Source and test paths are real files, NOT executed tests "
-        "or proof that optional firmware is enabled. No lithium charging or "
-        "motor motion is authorized.",
-        "",
-        (
-            "| Candidate checkout seller | Brand or manufacturer | SKU | Part "
-            "| Requested | Units per pack | Packs | Delivered | Surplus "
-            "| Historical USD per pack | Quoted line USD "
-            "| Link | Engineering source | Supplier status |"
-        ),
-        "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: "
-        "| ---: | ---: | --- | --- | --- |",
-    ]
-    for x in cart["items"]:
-        quote = ("$" + format(x["package_price_usd"], ".2f")
-                 if x["package_price_usd"] is not None
-                 else "not verified")
-        line_quote = ("$" + format(x["historical_line_quote_usd"], ".2f")
-                      if x["historical_line_quote_usd"] is not None
-                      else "not verified")
-        pack_quantities = " | ".join(
-            str(x[key]) if x[key] is not None else "unknown"
-            for key in ("units_per_package", "quantity_packages",
-                        "delivered_quantity", "surplus_quantity")
-        )
-        lines.append(
-            f"| {x['checkout_seller_candidate']} | "
-            f"{x['manufacturer_or_brand'] or 'unverified'} | {x['sku']} | "
-            f"{str(x['name']).replace('|', '/')} | "
-            f"{x['quantity']} | {pack_quantities} | {quote} | {line_quote} | "
-            f"{x['product_url']} | "
-            f"{x['implementation_source']} ({x['implementation_state']}) | "
-            f"{x['supplier_quote_only_reason'] or 'Unqualified bench candidate'} |"
-        )
-    lines += [
-        "",
-        f"{cart['exact_sku_count']} SKUs; {cart['component_quantity']} requested parts; "
-        f"{delivered_label} parts in quoted packs.",
-        f"{len(cart['checkout_storefront_groups'])} listing storefronts; "
-        "shared DigiKey listings do NOT verify a single shipment, "
-        "shipping charge, live stock or combined checkout.",
-        "Priced-only historical subtotal USD "
-        + format(cart["historical_priced_partial_subtotal_usd"], ".2f"),
-        _pilot_budget_summary(cart["historical_first_unit_budget"]),
-        f"{len(cart['unpriced_skus'])} SKUs have unknown comparable USD price. "
-        "There is no verified landed total.",
-        "Supplier quote HOLD on: "
-        + ", ".join(cart["supplier_quote_hold_skus"])
-        + ". These are historical comparison lines, not immediately orderable "
-          "bench samples; confirm real SKU identity and current checkout stock.",
-        *_render_mux_pilot_summary(
-            cart["items"], cart.get("historical_candidate_comparisons", []),
-        ),
-        "Bare TSAL6200 IR emitters are NOT complete driven dock channels. "
-        "They need separate rated transistors and current limiting.",
-        "Unlisted parts remain required in the canonical full-feature plan. "
-        "Do not omit safety, power or fit requirements.",
-        "",
-    ]
-    return "\n".join(lines)
-
-
-def render_first_robot_pilot_samples(report: dict) -> str:
-    """Two visible lists, with source-locked bench samples and all holds."""
-    p = first_robot_pilot_samples(report)
-    lines = [
-        "# First robot: bench component purchase versus final release",
-        "",
-        "These exact samples are for low-energy bench experiments, not a "
-        "physically qualified robot, motor drive, Li-ion battery or live dock. "
-        "Every quote is historical and excludes shipping and tax. "
-        "Bare dock IR emitters are NOT complete transistor drivers or "
-        "current-limited channels.",
-        "",
-        "## 1. Reported owned or incoming, not yet inspected",
-        "",
-        "| Component | Possible first-unit stock |",
-        "| --- | ---: |",
-    ]
-    for x in p["roles"]:
-        if x["possible_stock_not_verified"]:
-            lines.append(
-                f"| {x['name']} | {x['possible_stock_not_verified']} |"
-            )
-    lines.extend([
-        "",
-        "## 2. Remaining: experimental samples versus unresolved physical choices",
-        "",
-        (
-            "| Component | Needed | Pilot sample quantity | Decision "
-            "| Verified historical source candidate |"
-        ),
-        "| --- | ---: | ---: | --- | --- |",
-    ])
-    for x in p["roles"]:
-        deferred = x["pilot_action"] == "OPTIONAL_NOT_SELECTED_DO_NOT_BUY"
-        hold_motor = x["pilot_action"] == "HOLD_MOTOR_CHOICE"
-        if not x["conditional_remaining"] and not deferred and not hold_motor:
-            continue
-        if deferred:
-            source = "Deferred optional station role; no purchase required"
-        elif hold_motor:
-            owned = x.get("fleet_reported_owned_not_verified", 0)
-            source = (
-                f"Unresolved drivetrain selection; {owned} reported owned in "
-                "fleet ledger (not allocated or inspected)"
-            )
-        else:
-            source = "Exact PCB, harness or mechanical selection still required"
-        if x["pilot_sample_quantity"]:
-            quote = (f"USD {x['package_price_usd']:.2f} per pack, old quote"
-                     if x["package_price_usd"] is not None
-                     else "pack price not verified")
-            if x["quantity_packages"] is not None:
-                quote += (
-                    f"; {x['quantity_packages']} packs of {x['units_per_package']}, "
-                    f"{x['delivered_quantity']} delivered, {x['surplus_quantity']} surplus"
-                )
-            else:
-                quote += "; pack quantity unknown"
-            if x["historical_line_quote_usd"] is not None:
-                quote += f"; quoted line USD {x['historical_line_quote_usd']:.2f}"
-            source = (f"{x['source_vendor']} {x['source_sku']}: "
-                      f"{x['source_url']} ({quote})")
-            if x["supplier_quote_only_reason"]:
-                source += " (" + x["supplier_quote_only_reason"] + ")"
-        lines.append(
-            f"| {x['name']} | {x['conditional_remaining']} | "
-            f"{x['pilot_sample_quantity']} | {x['pilot_action']} | {source} |"
-        )
-    lines.extend([
-        "",
-        "Pilot historical sample subtotal USD "
-        + str(p["pilot_historical_quoted_subtotal_usd"])
-        + " before tax and shipping.",
-        _pilot_budget_summary(p["historical_first_unit_budget"]),
-        *_render_mux_pilot_summary(
-            p["roles"], p.get("historical_candidate_comparisons", []),
-        ),
-        "Do not add the 14 linked subassemblies as duplicate line items. "
-        "Full one-robot or five-robot purchasing still requires receipt "
-        "evidence and exact assembled electrical and mechanical decisions.",
-        "",
-    ])
-    return "\n".join(lines)
-
-
-def _checkout_money(value: object) -> str:
-    if type(value) is not int:
-        return "unknown"
-    sign = "-" if value < 0 else ""
-    absolute = abs(value)
-    return f"{sign}$" + str(absolute // 100) + f".{absolute % 100:02d}"
-
-
-def _reviewed_pack_surplus_summary(cost: dict) -> list[str]:
-    """Keep charged minimum-pack leftovers distinct from allocated stock."""
-    return [
-        f"Reviewed minimum-pack surplus (not allocated stock): {role} = {units} unit(s)."
-        for role, units in sorted(cost.get("reviewed_pack_surplus_units", {}).items())
-    ]
-
-
-def _verified_checkout_summary(report: dict) -> list[str]:
-    checkout = report.get("verified_checkout_cost")
-    if not isinstance(checkout, dict):
-        return []
-    lines = [
-        "**VERIFIED CHECKOUT EVIDENCE FOR THIS RELEASE:**",
-        "Payable now: " + _checkout_money(checkout.get("payable_now_cents")),
-        "Previously paid: " + _checkout_money(
-            checkout.get("prior_paid_orders_cents")
-        ),
-        "Cumulative recorded spend: " + _checkout_money(
-            checkout.get("prototype_cumulative_cents")
-        ),
-    ]
-    if checkout.get("scope") == "first_robot":
-        cap_label = (f"${PROTOTYPE_CAP_CENTS // 100}"
-                     if PROTOTYPE_CAP_CENTS % 100 == 0
-                     else f"${PROTOTYPE_CAP_CENTS / 100:.2f}")
-        lines.append(
-            f"Remaining under prototype {cap_label} cap: "
-            + _checkout_money(checkout.get("remaining_under_cap_cents"))
-        )
-    lines.extend(_reviewed_pack_surplus_summary(checkout))
-    for charge in checkout.get("seller_charges", []):
-        if not isinstance(charge, dict):
-            continue
-        seller = str(charge.get("seller", "")).replace("\n", " ").strip()
-        if not seller:
-            continue
-        lines.append(
-            "Supplier charges "
-            + seller
-            + ": shipping "
-            + str(charge.get("shipping_usd", "unknown"))
-            + " USD, tax "
-            + str(charge.get("tax_usd", "unknown"))
-            + " USD, duties "
-            + str(charge.get("duties_usd", "unknown"))
-            + " USD, discount "
-            + str(charge.get("discount_usd", "unknown"))
-            + " USD."
-        )
-    lines.append("")
-    return lines
-
-
-def _power_reference_summary(row: dict) -> str:
-    ref = row.get("power_reference")
-    if not isinstance(ref, dict):
-        return ""
-    items = []
-    rail = ref.get("rail_candidate_v")
-    if isinstance(rail, (int, float)):
-        items.append(f"{rail:g} V candidate rail")
-    if isinstance(ref.get("regulator_3v3_peak_ma"), (int, float)):
-        items.append(f"3.3 V regulator {ref['regulator_3v3_peak_ma']:g} mA peak")
-    for key, label in (
-        ("peak_ma_at_3v3_max", "peak max"),
-        ("periodic_average_ma_at_3v3_max", "periodic average max"),
-        ("custom_mode_current_ma_max", "custom mode max"),
-        ("reference_current_ma_typ", "reference typical"),
-        ("reference_average_current_ma", "reference average"),
-    ):
-        value = ref.get(key)
-        if isinstance(value, (int, float)):
-            items.append(f"{value:g} mA {label}")
-    capacity = ref.get("supply_capacity_ma_must_exceed")
-    if isinstance(capacity, (int, float)):
-        items.append(f"supply capacity > {capacity:g} mA")
-    if any(key.endswith("_qualified") and value is False
-           for key, value in ref.items()):
-        items.append("exact fitted current unqualified")
-    return "; ".join(items)
-
-
-def _verified_checkout_quote(row: dict) -> str:
-    quotes = row.get("verified_checkout_quotes", [])
-    if not isinstance(quotes, list):
-        return ""
-    rendered = []
-    for quote in quotes:
-        if not isinstance(quote, dict):
-            continue
-        rendered.append(
-            f"{quote['role_key']} {quote['seller']} {quote['sku']} "
-            f"rev {quote['pcb_revision']}; "
-            f"{quote['quantity_packages']} package(s) x "
-            f"{quote['units_per_package']} unit(s) at "
-            f"USD {quote['package_price_usd']}/package; quoted "
-            f"{quote['quoted_at']}; stock {quote['stock_evidence_url']}"
-        )
-    return "; ".join(rendered)
-
-
-def render_first_robot_markdown(report: dict) -> str:
-    """Exactly two source-derived lists for the first complete robot."""
-    projection = first_robot_projection(report)
-
-    def cell(value: object) -> str:
-        return str(value).replace("|", r"\|").replace("\n", " ").strip()
-
-    lines = [
-        "# First complete desk robot, one dock and one room station",
-        "",
-        ("**PROTOTYPE BUYING STATUS: APPROVED WITH VERIFIED RECEIPTS.**"
-         if projection["purchase_approved"] else
-         "**PROTOTYPE BUYING STATUS: HOLD.**")
-        + " This is the exact quantity projection from the canonical "
-        "five-pet source. Only actual physical system receipts can approve "
-        "one complete unit. No new Adafruit hardware.",
-        "",
-    ]
-    lines.extend(_verified_checkout_summary(report))
-    if not isinstance(report.get("verified_checkout_cost"), dict):
-        lines.extend([
-            "Documented prior payments, minimum: "
-            + _checkout_money(projection["documented_prior_paid_cents"])
-            + " (one confirmed XIAO ESP32S3 Sense purchase).",
-            "Complete prior spending register: "
-            + ("reconciled" if projection["all_prior_spending_reconciled"]
-               else "NOT RECONCILED")
-            + ". Payable now, cumulative delivered total, exact remaining "
-            "budget and real shortfall: UNKNOWN until all seller checkout "
-            "charges and physical receipts qualify.",
-            "",
-        ])
-    lines += [
-        "## 1. Reported owned or ordered, plus inspected usable stock",
-        "",
-        (
-            "| Role | Inspected usable for first unit | All reported on hand "
-            "| All estimated on hand | All ordered, inspection pending "
-            "| Conditionally allocated to first unit |"
-        ),
-        "| --- | ---: | ---: | ---: | ---: | ---: |",
-    ]
-    for row in projection["roles"]:
-        if any(row[k] for k in (
-                "fleet_reported_owned_not_verified",
-                "fleet_estimated_owned_not_verified",
-                "fleet_ordered_unreceived_not_verified",
-                "verified_inspected_first_unit")):
-            first_allocated = sum(row[k] for k in (
-                "reported_owned_not_verified", "estimated_owned_not_verified",
-                "ordered_unreceived_not_verified"))
-            lines.append(
-                f"| {cell(row['name'])} | "
-                f"{row['verified_inspected_first_unit']} | "
-                f"{row['fleet_reported_owned_not_verified']} | "
-                f"{row['fleet_estimated_owned_not_verified']} | "
-                f"{row['fleet_ordered_unreceived_not_verified']} | "
-                f"{first_allocated} |"
-            )
-    for item in projection["linked_decisions"]:
-        if ((item["selected_drivetrain_substitute"] or item["separately_costed_dock_component"])
-                and item["verified_inspected_first_unit"]):
-            lines.append(
-                f"| {cell(item['name'])} | {item['verified_inspected_first_unit']} | "
-                "0 | 0 | 0 | 0 |"
-            )
-    for item in projection["verified_linked_power_stock"]:
-        lines.append(
-            f"| {cell(item['name'])} | {item['usable_allocated']} | "
-            "0 | 0 | 0 | 0 |"
-        )
-    lines += [
-        "",
-        "## 2. First-unit remaining slots and conditional alternatives",
-        "",
-        (
-            "| Scope | Role | One-unit target | Preinspection gap if unverified stock works "
-            "| Audited net units to order | Decision | Reviewed carrier / reference "
-            "| Role note or selection gap | Source entry point, not proof of physical operation "
-            "| Power reference | Verified checkout quote |"
-        ),
-        "| --- | --- | ---: | ---: | --- | --- | --- | --- | --- | --- | --- |",
-    ]
-    for row in projection["roles"]:
-        selected = row.get("selected_carrier") or {}
-        reviewed = ""
-        if selected:
-            reviewed = (
-                f"{selected['vendor']} {selected['sku']}, "
-                f"rev {selected['pcb_revision']}"
-            )
-            if selected.get("product_url"):
-                reviewed += f": {selected['product_url']}"
-        if not reviewed:
-            ref = row.get("reference_only") or {}
-            if ref:
-                reviewed = (
-                    "UNVERIFIED reference only: "
-                    + str(ref.get("vendor", "unknown vendor")) + " "
-                    + str(ref.get("sku", "unknown SKU")) + "; "
-                    + str(ref.get("url", "source not recorded"))
-                )
-            else:
-                reviewed = "UNRESOLVED: exact seller SKU or owned revision not reviewed"
-        role_note = row.get("notes") or (
-            "Exact physical selection, compatibility and fit evidence pending"
-        )
-        quote = _verified_checkout_quote(row) or (
-            "UNQUOTED: actual delivered seller total unknown"
-        )
-        source_owner = row.get("implementation_source") or "SOURCE OWNER NOT RECORDED"
-        if row.get("implementation_state"):
-            source_owner += " (source state: " + row["implementation_state"] + ")"
-        component_units = row.get("verified_power_component_order_units")
-        net_units = row.get("verified_checkout_order_units")
-        if component_units is not None:
-            audited_order = "Separate power components: " + ", ".join(
-                f"{name}={quantity}" for name, quantity in component_units.items()
-            )
-        elif type(net_units) is int:
-            audited_order = str(net_units)
-        else:
-            audited_order = "NOT AUDITED"
-        lines.append(
-            f"| {cell(row['scope'])} | {cell(row['name'])} | "
-            f"{row['prototype_target']} | {row['conditional_remaining']} | "
-            f"{cell(audited_order)} | {row['decision']} | {cell(reviewed)} | "
-            f"{cell(role_note)} | {cell(source_owner)} | "
-            f"{cell(_power_reference_summary(row))} | {cell(quote)} |"
-        )
-    for item in projection["linked_decisions"]:
-        if item["selected_drivetrain_substitute"] or item["separately_costed_dock_component"]:
-            dc = item["selected_drivetrain_substitute"]
-            label = "linked drivetrain substitution" if dc else "linked dock component"
-            note = "Do not buy excluded STEP hardware" if dc else "Separate from parent kit"
-            units = item["verified_checkout_order_units"]
-            net = str(units) if type(units) is int else "NOT AUDITED"
-            quote = _verified_checkout_quote(item) or "UNQUOTED: delivered total unknown"
-            lines.append(
-                f"| {label} | {cell(item['name'])} | "
-                f"{item['conditional_one_robot_quantity']} | "
-                f"not independently counted | {net} | {item['disposition']} | "
-                f"parent {cell(item['parent_role'])} | {note} | "
-                f"{cell(item.get('implementation_source'))} | | {cell(quote)} |"
-            )
-            continue
-        lines.append(
-            f"| linked detail, never additive | {cell(item['name'])} | "
-            f"{item['conditional_one_robot_quantity']} if selected | "
-            "not independently counted | accounted under parent | "
-            f"{'REVIEWED' if item['reviewed'] else 'HOLD DECISION'} | "
-            f"parent {cell(item['parent_role'])} | "
-            "Included in parent; do not duplicate checkout | "
-            f"{cell(item.get('implementation_source') or 'SOURCE OWNER NOT RECORDED')} | | "
-            "UNQUOTED separately; parent owns delivered cost |"
-        )
-    lines += [
-        "",
-        "One unit is built and qualified before another four are ordered. "
-        "Inspected usable quantities appear only after the strict supplier "
-        "and physical receipt audit, and must not be added to reported stock. "
-        "A reported or estimated owned quantity is not physical stock proof. "
-        "Linked parts are already owned by parent roles and must not be "
-        "summed into a cart; unresolved motors and charger parts are not "
-        "authorized purchases.",
-        "",
-        "First-unit physical and source evidence still required (not extra "
-        "shopping lines): " + (
-            ", ".join(projection["missing_first_robot_system_evidence"])
-            if projection["missing_first_robot_system_evidence"] else "none"
-        ),
-        "",
-    ]
-    return "\n".join(lines)
-
-def _purchase_rows(report: dict):
-    for row in report["robots"]:
-        yield "pet or dock", row
-    for row in report["room_pod"]:
-        yield "shared station", row
-
-
-def render_csv(report: dict) -> str:
-    """Canonical parent roles, plus selected DC replacements and separate dock pieces."""
-    output = io.StringIO(newline="")
-    writer = csv.writer(output, lineterminator="\n")
-    writer.writerow((
-        "scope", "part_id", "component", "per_robot", "fleet_total",
-        "reported_owned_unverified", "estimated_owned_unverified",
-        "ordered_unreceived", "remaining_if_all_reported_stock_works",
-        "purchase_approved", "reference_vendor", "reference_sku",
-        "reference_url", "shopping_decision", "notes",
-    ))
-    for scope, part in _purchase_rows(report):
-        ref = part.get("reference_only") or {}
-        writer.writerow((
-            scope, part["id"], part["name"],
-            0 if part.get("excluded_from_order_as_alternative") else part["per_robot"],
-            part.get("effective_selected_fleet_total",
-                     part.get("fleet_total", part.get("shared_total", 0))),
-            part["reported_owned_not_verified"],
-            part["estimated_owned_not_verified"],
-            part["ordered_unreceived_not_verified"],
-            part["remaining_if_reported_stock_works"],
-            "yes" if part["approved_for_fleet_purchase"] else "NO",
-            ref.get("vendor", ""), ref.get("sku", ""), ref.get("url", ""),
-            part["shopping_decision"], part["notes"],
-        ))
-    linked_roles = selected_linked_cost_roles(report)
-    for detail in report["supplemental_decisions"]:
-        for prefix in ("robot:", "dock:"):
-            role = prefix + detail["id"]
-            if role not in linked_roles:
-                continue
-            dc = prefix == "robot:"
-            count = linked_roles[role]
-            writer.writerow((
-                "linked drivetrain substitution" if dc else "linked dock component",
-                detail["id"], detail["name"], count // 5, count, 0, 0, 0, count,
-                "yes" if report["order_released"] and detail["reviewed"] else "NO",
-                "", "", "",
-                "replaces_excluded_legacy_drivetrain" if dc else "separate_from_parent_kit",
-                "Linked parent " + detail["parent_role"] + "; do not double count",
-            ))
-    return output.getvalue()
-
-
-def render_markdown(report: dict) -> str:
-    """Only two shopping lists, with explicit counts and no implied purchase."""
-    def cell(value: object) -> str:
-        return str(value).replace("|", r"\|").replace("\n", " ").strip()
-
-    output = [
-        (
-            "> **HISTORICAL SUPPLIER RESEARCH (2026-11-16):** "
-            "[Earlier fleet supplier candidates](2026-11-16-five-pet-purchase-register.md) "
-            "are reference research, NOT a second checkout cart. The authoritative "
-            "projection below has 42 pet/dock parent roles, 7 shared-station parent "
-            "roles and 14 linked decisions ALREADY COVERED BY THEIR PARENTS. Do not "
-            "add the 14 to the parent quantities. One paid XIAO with carrier-reported "
-            "delivery pending inspection remains the only confirmed historical payment "
-            "in this register. Historical seller links are not current delivered "
-            "quotes or physical qualification; drivetrain, chargers, wiring, printing "
-            "and loaded operation remain HOLD."
-        ),
-        "",
-        "# Five desk pets, five docks, and the shared room station",
-        "",
-        "Generated from docs/hardware/full-feature-plan.json by "
-        "code/scripts/procurement_release.py. This file is a projection "
-        "of the plan, never a second editable bill of materials.",
-        "",
-        "**FULL FLEET PURCHASE: " +
-        ("APPROVED BY RECORDED EVIDENCE" if report["order_released"]
-         else "HOLD. No complete electrical, mechanical or physical acceptance.") +
-        "** Quantities are design slots, not certified supplier checkouts. "
-        "Estimated owned counts and ordered units have not been inspected.",
-        "",
-        "For the first-unit landed-cost cap and prior payment reconciliation, use "
-        "[the first-robot procurement entry point](one-robot-inventory-and-shopping.md). "
-        "Fleet quantities are not a first-unit checkout.",
-        "",
-    ]
-    output.extend(_verified_checkout_summary(report))
-    output += [
-        "## 1. Owned or ordered, as reported",
-        "",
-        (
-            "| Component | Reported on hand, unverified | Estimated on hand, unverified "
-            "| Ordered, inspection pending |"
-        ),
-        "| --- | ---: | ---: | ---: |",
-    ]
-    for _, part in _purchase_rows(report):
-        owned = part["reported_owned_not_verified"]
-        estimate = part["estimated_owned_not_verified"]
-        ordered = part["ordered_unreceived_not_verified"]
-        if owned or estimate or ordered:
-            output.append(
-                f"| {cell(part['name'])} | {owned} | {estimate} | {ordered} |"
-            )
-    output.extend((
-        "",
-        "Other reported spares are not interchangeable with chosen modules: "
-        "BerryIMU, MAX9814, an extra camera, GY61, PAM8403, spare DRV8833 "
-        "and assorted IR sensors. The selected Seeed XIAO nRF52840 room controller "
-        "requires an external >=500 mA 3.3 V regulator, carrier inspection, firmware, "
-        "power and USB qualification before it becomes the approved station controller.",
-        "",
-        "## 2. Remaining components or unqualified roles",
-        "",
-        (
-            "| Scope | Component | Fleet required | Conditional remaining | Status "
-            "| Vendor reference or design blocker | Power reference | Verified checkout quote |"
-        ),
-        "| --- | --- | ---: | ---: | --- | --- | --- | --- |",
-    ))
-    for scope, part in _purchase_rows(report):
-        total = part.get("effective_selected_fleet_total",
-                         part.get("fleet_total", part.get("shared_total", 0)))
-        remaining = part["remaining_if_reported_stock_works"]
-        status = "APPROVED" if part["approved_for_fleet_purchase"] else "HOLD"
-        if part.get("excluded_from_order_as_optional"):
-            status = "OPTIONAL NOT SELECTED, DO NOT BUY"
-        elif part.get("excluded_from_order_as_alternative"):
-            status = "EXCLUDED MOTOR ALTERNATIVE, DO NOT BUY"
-        elif part["shopping_decision"].startswith("hold_until_drivetrain"):
-            status = "HOLD MOTOR CHOICE"
-        selected = part.get("selected_carrier") or {}
-        reference = part.get("reference_only") or {}
-        if selected:
-            note = (
-                f"{selected['vendor']} {selected['sku']}, "
-                f"rev {selected['pcb_revision']}"
-            )
-            if selected.get("product_url"):
-                note += f": {selected['product_url']}"
-        else:
-            note = (f"{reference['vendor']} {reference['sku']}: {reference['url']}"
-                    if reference else part["notes"])
-        output.append(
-            f"| {cell(scope)} | {cell(part['name'])} | {total} | "
-            f"{remaining} | {status} | {cell(note)} | "
-            f"{cell(_power_reference_summary(part))} | "
-            f"{cell(_verified_checkout_quote(part))} |"
-        )
-    # These fourteen are alternatives or parts already covered by a parent
-    # role. Expose all of them in the SAME remaining-components list without
-    # double counting either physical quantities or automatic purchases.
-    for detail in report["supplemental_decisions"]:
-        name = detail["name"]
-        # A reviewed choice to defer an optional module is not a reviewed
-        # purchase. Keep its row on HOLD even if deferral was correctly recorded.
-        status = (
-            "REVIEWED DECISION, CHECK DISPOSITION"
-            if detail["reviewed"] and detail["disposition"] != "deferred_optional"
-            else "HOLD SUBASSEMBLY DECISION"
-        )
-        linked_roles = selected_linked_cost_roles(report)
-        if ("robot:" + detail["id"] in linked_roles
-                or "dock:" + detail["id"] in linked_roles):
-            dc = "robot:" + detail["id"] in linked_roles
-            label = "linked drivetrain substitution" if dc else "linked dock component"
-            note = "Replaces excluded STEP" if dc else "Separate from parent kit"
-            output.append(
-                f"| {label} | {cell(name)} | "
-                f"{detail['fleet_quantity']} | see audited quote | {status} | "
-                f"{note}; parent {detail['parent_role']} | | "
-                f"{cell(_verified_checkout_quote(detail))} |"
-            )
-            continue
-        output.append(
-            f"| linked detail (not additive) | {cell(name)} | "
-            f"{detail['fleet_quantity']} if selected | not independently counted | "
-            f"{status} | Linked parent {detail['parent_role']}; "
-            f"disposition {detail['disposition'] or 'unresolved'}; "
-            "see the canonical 14-row source register before buying | | |"
-        )
-    output.extend((
-        "",
-        "A zero remaining quantity can mean a component is estimated owned "
-        "or ordered, NOT physically counted, delivered or qualified. "
-        "Recount the estimated ten MG90S and five MAX30102 and verify "
-        "arrival of the one ordered XIAO Sense before buying duplicates.",
-        "",
-        "Existing 28BYJ48 and ULN2003 totals belong to the STEP motor "
-        "variant. The new guarded DC firmware does not mean that N20 "
-        "motors have been selected, fitted or load tested. Do not buy "
-        "the missing steppers or new N20 motors before that decision.",
-        "",
-        "Protected single-cell charging, contact isolation, IR baffles, "
-        "station USB readings, and commercially reusable fitted CAD "
-        "remain unqualified. Do not energize any lithium charging circuit "
-        "based on this design ledger.",
-        "",
-    ))
-    return "\n".join(output)
-
-
-# The dock is included in one-unit parent roles; linked subassemblies are
-# selected pieces of those roles, never additional automatic order quantities.
-DOCK_COST_ROLES = frozenset({
-    "dock_ir_receivers", "dock_ir_beacon_controller",
-    "dock_ir_emitter_channels", "dock_contacts", "dock_fixture",
-})
-
-
-# Each cap_power parent represents one complete installed power path, NOT a
-# charger chip by itself. Keep the canonical 49 parent roles and 14 linked
-# decision identities unchanged. These four cost-only children exist ONLY
-# when an operator explicitly selects individually purchased power pieces.
-POWER_PARENT_ROLE = "robot:cap_power"
-POWER_CHILDREN = (
-    "bq24075_charger_candidate",
-    "boost_5v_candidate",
-    "protected_ntc_pack",
-    "polarized_battery_connector",
-)
-POWER_KIT_MODES = frozenset({"complete_kit", "separate_components"})
-
-
-def power_cost_requirements(
-    required: dict, categories: dict, mode: object,
-) -> tuple[dict, dict]:
-    """Expand the one parent quote ONLY for separately purchased subparts."""
-    required, categories = dict(required), dict(categories)
-    if mode == "separate_components":
-        units = required.pop(POWER_PARENT_ROLE, 0)
-        categories.pop(POWER_PARENT_ROLE, None)
-        if units:
-            for ident in POWER_CHILDREN:
-                key = POWER_PARENT_ROLE + ":" + ident
-                required[key] = units
-                categories[key] = "robot"
-    return required, categories
-
-
-def complete_power_kit_contents(contents: object) -> bool:
-    """Require exact carrier identities for every component in one sealed kit.
-
-    This is a purchasing structure check, not proof of NTC wiring, battery
-    protection, charger polarity or any physical release gate.
-    """
-    if type(contents) is not list or len(contents) != len(POWER_CHILDREN):
-        return False
-    found = set()
-    for part in contents:
-        if (type(part) is not dict
-                or type(part.get("id")) is not str
-                or part["id"] not in POWER_CHILDREN
-                or part["id"] in found
-                or type(part.get("quantity_per_kit")) is not int
-                or part["quantity_per_kit"] != 1
-                or any(type(part.get(k)) is not str or not part[k].strip()
-                       for k in ("vendor", "sku", "pcb_revision"))):
-            return False
-        found.add(part["id"])
-    return found == set(POWER_CHILDREN)
-
-
-def invalidate_incomplete_quote(cost: dict, message: str) -> dict:
-    """No monetary total or apparent headroom from an incomplete checkout."""
-    cost["errors"].append(message)
-    cost["calculation_complete_not_physical_approval"] = False
-    for field in (
-        "payable_now_cents", "prototype_cumulative_cents",
-        "remaining_under_cap_cents", "allocated_landed_subtotals_cents",
-    ):
-        cost[field] = None
-    cost["within_prototype_cap"] = (None if cost["scope"] == "fleet"
-                                      else False)
-    return cost
-
-
-# Retain the existing helper name for callers of the power-specific validation.
-invalidate_incomplete_power_quote = invalidate_incomplete_quote
-
-
-def invalidate_incomplete_full_scope(cost: dict, report: dict) -> dict:
-    """A priced subset must never be labelled a complete robot or fleet."""
-    if report.get("physical_motor_variant_in_cart") not in {"stepper", "dc"}:
-        invalidate_incomplete_quote(cost, "Full checkout has unresolved drivetrain selection")
-    for gate in report.get("missing_system_evidence", []):
-        if gate.startswith((
-            "missing_or_reduced_full_feature_roles:",
-            "missing_or_reduced_conditional_room_roles:",
-            "unexpected_or_excess_full_feature_roles:",
-            "missing_or_reduced_linked_subassembly:",
-        )):
-            invalidate_incomplete_quote(cost, "Incomplete full checkout scope: " + gate)
-    return cost
+(
+    _PILOT_PACKAGE_SOURCE_IDENTITIES,
+    _KNOWN_MULTIPACK_LISTING_IDENTITIES,
+    _KNOWN_MULTIPACK_LISTING_URLS,
+) = _pilot_package_index(PILOT_SAMPLE_PRODUCTS)
 
 
 DC_COST_ROLES = {
     "robot:" + ident: SUPPLEMENTAL_DECISIONS[ident][1]
     for ident in ("n20_motor_candidate", "drv8833_driver_candidate")
 }
-
-
 DOCK_LINKED_COST_ROLES = {
     "dock:" + ident: SUPPLEMENTAL_DECISIONS[ident][1]
     for ident in ("dock_5v_adapter", "dock_ir_transistor_channels")
 }
 
 
+def _read_prior_paid_ledger() -> dict:
+    return _read_prior_paid_ledger_impl(PLAN)
+
+
+def _documented_prior_spend_baseline(reference: dict | None = None) -> dict:
+    return _documented_prior_spend_baseline_impl(reference, plan_path=PLAN)
+
+
+def _historical_pilot_budget(sample_subtotal_usd: float) -> dict:
+    return _historical_pilot_budget_impl(sample_subtotal_usd, plan_path=PLAN)
+
+
+def _pilot_package_projection(ident: str, source: tuple | None, requested: int) -> dict:
+    return _pilot_package_projection_impl(
+        ident,
+        source,
+        requested,
+        package_source_identities=_PILOT_PACKAGE_SOURCE_IDENTITIES,
+    )
+
+
+def first_robot_order_review(
+    plan: dict,
+    report: dict,
+    *,
+    magnet_position_fits: dict[str, str] | None = None,
+) -> dict:
+    return _first_robot_order_review(
+        plan,
+        report,
+        root=ROOT,
+        plan_path=PLAN,
+        pilot_sample_products=PILOT_SAMPLE_PRODUCTS,
+        multipack_ids=_KNOWN_MULTIPACK_LISTING_IDENTITIES,
+        multipack_urls=_KNOWN_MULTIPACK_LISTING_URLS,
+        all_pet_per_robot=ALL_PET_PER_ROBOT,
+        rgb_paired_roles=RGB_PAIRED_ROLES,
+        conditional_room_per_station=CONDITIONAL_ROOM_PER_STATION,
+        supplemental_decisions=SUPPLEMENTAL_DECISIONS,
+        first_robot_projection_fn=first_robot_projection,
+        magnet_position_fits=magnet_position_fits,
+    )
+
+
+def first_robot_pilot_samples(report: dict) -> dict:
+    return _first_robot_pilot_samples(
+        report,
+        plan_path=PLAN,
+        pilot_sample_products=PILOT_SAMPLE_PRODUCTS,
+        package_source_identities=_PILOT_PACKAGE_SOURCE_IDENTITIES,
+        first_robot_projection_fn=first_robot_projection,
+    )
+
+
+def pilot_supplier_cart(report: dict) -> dict:
+    return _pilot_supplier_cart(
+        report,
+        root=ROOT,
+        plan_path=PLAN,
+        pilot_sample_products=PILOT_SAMPLE_PRODUCTS,
+        package_source_identities=_PILOT_PACKAGE_SOURCE_IDENTITIES,
+        first_robot_projection_fn=first_robot_projection,
+    )
+
+
+def pilot_landed_cost(report: dict, evidence: dict) -> dict:
+    return _pilot_landed_cost(
+        report,
+        evidence,
+        root=ROOT,
+        plan_path=PLAN,
+        pilot_sample_products=PILOT_SAMPLE_PRODUCTS,
+        package_source_identities=_PILOT_PACKAGE_SOURCE_IDENTITIES,
+        first_robot_projection_fn=first_robot_projection,
+        prior_payment_missing_fn=_confirmed_first_unit_prior_payment_missing,
+    )
+
+
 def selected_linked_cost_roles(report: dict) -> dict:
-    """Charge replacements or separately sourced dock pieces, not station aliases."""
-    selected = dict(DC_COST_ROLES) if report.get("physical_motor_variant_in_cart") == "dc" else {}
-    for detail in report.get("supplemental_decisions", []):
-        role = "dock:" + detail["id"]
-        if (role in DOCK_LINKED_COST_ROLES and detail.get("reviewed") is True
-                and detail.get("disposition") in ("selected", "reuse_existing")):
-            selected[role] = DOCK_LINKED_COST_ROLES[role]
-    return selected
+    return _selected_linked_cost_roles(
+        report,
+        dc_cost_roles=DC_COST_ROLES,
+        dock_linked_cost_roles=DOCK_LINKED_COST_ROLES,
+    )
 
 
 def cost_requirements(report: dict, scope: str) -> tuple[dict, dict]:
-    """Derive payable part counts from the same canonical quantity owner."""
-    if scope == "evaluation":
-        keys = ("robot:cliff_obstacle", "robot:i2c_mux")
-        return dict.fromkeys(keys, 1), dict.fromkeys(keys, "robot")
-    if scope == "first_robot":
-        entries = (
-            (row["id"], row["prototype_target"], row["scope"])
-            for row in first_robot_projection(report)["roles"]
-        )
-    elif scope == "fleet":
-        entries = (
-            (row["id"], row.get("effective_selected_fleet_total",
-                               row.get("fleet_total", row.get("shared_total", 0))),
-             origin)
-            for origin, row in _purchase_rows(report)
-        )
-    else:
-        raise ValueError("Unsupported quote scope")
-    needed, categories = {}, {}
-    for ident, quantity, origin in entries:
-        category = ("station" if origin == "shared station"
-                    else "dock" if ident in DOCK_COST_ROLES else "robot")
-        key = category + ":" + ident
-        needed[key] = _count(quantity, key)
-        categories[key] = category
-    # DC replaces STEP; separately selected dock components complete their
-    # parent assemblies. Station aliases never create new checkout roles.
-    for role, fleet_quantity in selected_linked_cost_roles(report).items():
-        needed[role] = fleet_quantity // 5 if scope == "first_robot" else fleet_quantity
-        categories[role] = role.split(":", 1)[0]
-    return needed, categories
-
-
-
-def quoted_carrier_matches_signed_role(line: dict, selected: dict) -> bool:
-    """Strict release binds the quoted revision and any signed model.
-
-    Bench sample price projections may have unknown board revisions, but
-    irreversible orders must carry the exact revision from the inspected
-    and signed part record. Distributors may differ from manufacturers.
-    """
-    if not isinstance(line, dict) or not isinstance(selected, dict):
-        return False
-    keys = ("sku", "pcb_revision")
-    if selected.get("model") is not None:
-        keys += ("model",)
-    for key in keys:
-        quoted = line.get(key)
-        if (not isinstance(quoted, str) or not quoted.strip()
-                or quoted != selected.get(key)):
-            return False
-    retailer = selected.get("seller")
-    return retailer is None or line.get("seller") == retailer
-
-
-
-def stock_carrier_failures(evidence: dict) -> list[str]:
-    """Reject counting inventory or paid stock from a different signed carrier.
-
-    This identity check complements landed_cost's inspection receipts and
-    paid-allocation checks. It proves neither arrival nor physical fitness.
-    """
-    if type(evidence) is not dict or type(evidence.get("costs")) is not dict:
-        return ["missing stock carrier evidence"]
-    costs = evidence["costs"]
-    parts = evidence.get("parts", {})
-    station = evidence.get("room_pod", {})
-    supplemental = evidence.get("supplemental_decisions", {})
-    if any(type(group) is not dict for group in (parts, station, supplemental)):
-        return ["invalid signed carrier register"]
-    errors = []
-    for group_name in ("inventory", "paid_in_flight"):
-        entries = costs.get(group_name, [])
-        if type(entries) is not list:
-            errors.append(f"{group_name}: expected an evidence list")
-            continue
-        for index, row in enumerate(entries):
-            label = f"{group_name} {index}"
-            if type(row) is not dict:
-                errors.append(f"{label}: invalid stock record")
-                continue
-            role = row.get("role_key")
-            if type(role) is not str or ":" not in role:
-                errors.append(f"{label}: invalid role identity")
-                continue
-            prefix, ident = role.split(":", 1)
-            if prefix not in ("robot", "dock", "station") or not ident:
-                errors.append(f"{label}: invalid role identity")
-                continue
-            if group_name == "inventory" and (
-                role == "robot:cliff_obstacle" or "installation_disposition" in row
-            ):
-                try:
-                    _, usable, _ = inventory_installation_allocation(row)
-                except ValueError as exc:
-                    errors.append(f"{label}: {exc}")
-                    continue
-                if not usable:
-                    continue
-            if role.startswith("robot:cap_power:"):
-                component = ident.split(":", 1)[1]
-                if (costs.get("power_package_mode") != "separate_components"
-                        or component not in POWER_CHILDREN):
-                    errors.append(f"{label}: unselected power component")
-                    continue
-                if component == "polarized_battery_connector":
-                    parent = parts.get("cap_power", {})
-                    selected = (parent.get("connector_selected_carrier", {})
-                                if type(parent) is dict else {})
-                else:
-                    selected = supplemental.get(component, {})
-                    if (type(selected) is not dict
-                            or selected.get("disposition") != "selected"):
-                        errors.append(f"{label}: unselected power component")
-                        continue
-            elif role in DC_COST_ROLES or role in DOCK_LINKED_COST_ROLES:
-                selected = supplemental.get(ident, {})
-                permitted = ("selected", "reuse_existing") if group_name == "inventory" else (
-                    "selected",
-                )
-                if (not isinstance(selected, dict)
-                        or selected.get("disposition") not in permitted):
-                    errors.append(f"{label}: unselected linked checkout component")
-                    continue
-            else:
-                selected = (station if prefix == "station" else parts).get(ident, {})
-            if type(selected) is not dict:
-                errors.append(f"{label}: no signed physical carrier for {role}")
-                continue
-            # Manufacturer/vendor is not the checkout retailer. Exact SKU
-            # identifies the model; PCB revision prevents substitutions.
-            keys = ("vendor", "sku", "pcb_revision")
-            if selected.get("model") is not None:
-                keys += ("model",)
-            if any(type(selected.get(key)) is not str
-                   or not selected[key].strip()
-                   or type(row.get(key)) is not str
-                   or row[key] != selected[key]
-                   for key in keys):
-                errors.append(
-                    f"{label}: stock vendor, model/SKU or PCB revision "
-                    f"differs from signed carrier: {role}"
-                )
-    return errors
-
-
-
-def complete_power_kit_binding_failures(
-    row: dict, parent: dict, decisions: dict,
-) -> list[str]:
-    """Bind every credited power kit to signed component decisions."""
-    if not complete_power_kit_contents(row.get("kit_components")):
-        return ["complete power kit lacks exact component identities"]
-    errors = []
-    for component in POWER_CHILDREN[:3]:
-        decision = decisions.get(component, {})
-        if (not isinstance(decision, dict)
-                or decision.get("disposition") != "included_in_parent"
-                or decision.get("replacement_sku") != row.get("sku")):
-            errors.append("power kit lacks signed linked inclusion: " + component)
-    connector = parent.get("connector_selected_carrier", {})
-    claimed = next(piece for piece in row["kit_components"]
-                   if piece["id"] == "polarized_battery_connector")
-    if not isinstance(connector, dict) or not all(
-        claimed.get(k) == connector.get(k)
-        and isinstance(claimed.get(k), str) and claimed[k].strip()
-        for k in ("sku", "pcb_revision", "vendor")
-    ):
-        errors.append("power kit connector not independently selected")
-    return errors
+    return _cost_requirements(
+        report,
+        scope,
+        dc_cost_roles=DC_COST_ROLES,
+        dock_linked_cost_roles=DOCK_LINKED_COST_ROLES,
+        first_robot_projection_fn=first_robot_projection,
+    )
 
 
 def linked_parent_checkout_failures(report: dict, evidence: dict) -> list[str]:
-    """Bind station aliases and included/separate dock parts to actual checkout items."""
-    errors = []
-    room = evidence.get("room_pod", {})
-    parts = evidence.get("parts", {})
-    decisions = evidence.get("supplemental_decisions", {})
-    costs = evidence.get("costs", {})
-    if any(not isinstance(group, dict) for group in (room, parts, decisions, costs)):
-        return ["malformed linked parent evidence"]
-    lines = costs.get("lines", [])
-    inventory = costs.get("inventory", [])
-    if not isinstance(lines, list) or not isinstance(inventory, list):
-        return ["malformed linked parent checkout rows"]
-    if costs.get("power_package_mode") == "complete_kit":
-        power_parent = parts.get("cap_power", {})
-        if not isinstance(power_parent, dict):
-            return ["malformed signed power parent"]
-        for row in [*lines, *inventory]:
-            if isinstance(row, dict) and row.get("role_key") == POWER_PARENT_ROLE:
-                errors.extend(complete_power_kit_binding_failures(
-                    row, power_parent, decisions,
-                ))
-    for detail in report.get("supplemental_decisions", []):
-        ident, parent = detail["id"], detail["parent_role"]
-        disposition = detail.get("disposition")
-        if disposition == "deferred_optional":
-            continue
-        decision = decisions.get(ident, {})
-        if not isinstance(decision, dict):
-            errors.append(ident + ": malformed linked decision")
-            continue
-        if parent in REQUIRED_ROOM_PER_STATION or parent in CONDITIONAL_ROOM_PER_STATION:
-            signed = room.get(parent, {})
-            keys = ("vendor", "sku", "pcb_revision")
-            if disposition in ("selected", "reuse_existing"):
-                valid = isinstance(signed, dict) and all(
-                    isinstance(decision.get(key), str) and decision[key].strip()
-                    and signed.get(key) == decision[key] for key in keys
-                )
-            else:
-                valid = (isinstance(signed, dict)
-                         and isinstance(decision.get("replacement_sku"), str)
-                         and bool(decision["replacement_sku"].strip())
-                         and signed.get("sku") == decision["replacement_sku"])
-            if not valid:
-                errors.append(ident + ": station alias differs from signed parent")
-        elif "dock:" + ident in DOCK_LINKED_COST_ROLES:
-            signed = parts.get(parent, {})
-            separate = disposition in ("selected", "reuse_existing")
-            parent_rows = [
-                row for row in [*lines, *inventory]
-                if isinstance(row, dict) and row.get("role_key") == "dock:" + parent
-            ]
-            if not parent_rows or not isinstance(signed, dict):
-                errors.append(ident + ": missing dock parent checkout")
-                continue
-            for row in parent_rows:
-                contents = row.get("kit_components")
-                if not isinstance(contents, list) or any(
-                    not isinstance(piece, dict) for piece in contents
-                ):
-                    errors.append(ident + ": missing explicit dock kit contents")
-                    continue
-                matching = [piece for piece in contents if piece.get("id") == ident]
-                if separate:
-                    if matching:
-                        errors.append(ident + ": duplicate dock kit and separate component")
-                elif (len(matching) != 1
-                      or type(matching[0].get("quantity_per_kit")) is not int
-                      or matching[0]["quantity_per_kit"] != 1
-                      or not all(isinstance(matching[0].get(key), str)
-                                 and matching[0][key].strip()
-                                 for key in ("vendor", "sku", "pcb_revision"))
-                      or not isinstance(decision.get("replacement_sku"), str)
-                      or not decision["replacement_sku"].strip()
-                      or signed.get("sku") != decision["replacement_sku"]):
-                    errors.append(ident + ": unverified included dock component")
-            if ident == "dock_5v_adapter":
-                carrier_rows = (
-                    [
-                        row for row in [*lines, *inventory]
-                        if isinstance(row, dict)
-                        and row.get("role_key") == "dock:dock_5v_adapter"
-                    ]
-                    if separate
-                    else parent_rows
-                )
-                for acc_id in DOCK_POWER_CORD_ACCESSORIES:
-                    separate_rows = [
-                        row for row in [*lines, *inventory]
-                        if isinstance(row, dict)
-                        and row.get("role_key") == "dock:" + acc_id
-                    ]
-                    included_matches = []
-                    for row in carrier_rows:
-                        contents = row.get("kit_components")
-                        if isinstance(contents, list):
-                            included_matches.extend(
-                                piece for piece in contents
-                                if isinstance(piece, dict) and piece.get("id") == acc_id
-                            )
-                    if separate_rows and included_matches:
-                        errors.append(
-                            acc_id + ": duplicate included and separate dock power accessory"
-                        )
-                    elif separate_rows:
-                        for row in separate_rows:
-                            if not all(
-                                isinstance(row.get(key), str) and row[key].strip()
-                                for key in ("vendor", "sku", "pcb_revision")
-                            ):
-                                errors.append(
-                                    acc_id + ": incomplete separate dock power accessory identity"
-                                )
-                    elif not carrier_rows or not included_matches:
-                        errors.append(
-                            acc_id + ": missing required dock power accessory"
-                        )
-                    else:
-                        for row in carrier_rows:
-                            contents = row.get("kit_components")
-                            matches = (
-                                [
-                                    piece for piece in contents
-                                    if isinstance(piece, dict) and piece.get("id") == acc_id
-                                ]
-                                if isinstance(contents, list) else []
-                            )
-                            if (len(matches) != 1
-                                    or type(matches[0].get("quantity_per_kit")) is not int
-                                    or matches[0]["quantity_per_kit"] != 1
-                                    or not all(
-                                        isinstance(matches[0].get(key), str)
-                                        and matches[0][key].strip()
-                                        for key in ("vendor", "sku", "pcb_revision")
-                                    )):
-                                errors.append(
-                                    acc_id + ": unverified included dock power accessory"
-                                )
-    return errors
+    return _linked_parent_checkout_failures(
+        report,
+        evidence,
+        dc_cost_roles=DC_COST_ROLES,
+        dock_linked_cost_roles=DOCK_LINKED_COST_ROLES,
+        required_room_per_station=REQUIRED_ROOM_PER_STATION,
+        conditional_room_per_station=CONDITIONAL_ROOM_PER_STATION,
+        dock_power_cord_accessories=DOCK_POWER_CORD_ACCESSORIES,
+    )
 
 
 def _evaluation_identity_assessment(values: dict, required: dict) -> dict:
-    """Classify single-lane evaluation lines as selected, historical, or mismatched."""
-    lines = values.get("lines")
-    if not isinstance(lines, list) or not lines:
-        return {
-            "evaluation_identity_disposition": "INCOMPLETE_EVALUATION",
-            "selected_for_active_evaluation": False,
-            "evaluation_line_dispositions": [],
-        }
-    dispositions = []
-    seen_roles = set()
-    for line in lines:
-        if not isinstance(line, dict):
-            dispositions.append({
-                "role_key": None, "sku": None, "seller": None,
-                "disposition": "MISMATCHED_OR_UNQUALIFIED_EVALUATION_IDENTITY",
-                "reason": "evaluation line must be an object",
-            })
-            continue
-        role_key = line.get("role_key")
-        seller = line.get("seller")
-        sku = line.get("sku")
-        stock_url = line.get("stock_evidence_url")
-        if isinstance(role_key, str):
-            seen_roles.add(role_key)
-        short = role_key.split(":", 1)[1] if isinstance(role_key, str) and ":" in role_key else ""
-        selected_source = PILOT_SAMPLE_PRODUCTS.get(short) if role_key in required else None
-        expected_storefront = (
-            _pilot_checkout_seller_candidate(selected_source[3])
-            if selected_source is not None else None
-        )
-        stock_ok = False
-        if selected_source is not None:
-            stock_key = _canonical_listing_url(stock_url)
-            expected_key = _canonical_listing_url(selected_source[3])
-            stock_ok = stock_key is not None and stock_key == expected_key
-        if (
-            selected_source is not None
-            and sku == selected_source[2]
-            and seller in (selected_source[1], expected_storefront)
-            and stock_ok
-        ):
-            line_disp = "SELECTED_SINGLE_LANE_EVALUATION"
-            reason = f"matches selected {selected_source[2]} listing"
-        elif (role_key, seller, sku) in HISTORICAL_EVALUATION_COMPARISON_SKUS:
-            line_disp = "HISTORICAL_COMPARISON_FIXTURE_NOT_SELECTED"
-            reason = (
-                f"historical comparison SKU {sku} from {seller}; "
-                "not selected for active evaluation"
-            )
-        else:
-            line_disp = "MISMATCHED_OR_UNQUALIFIED_EVALUATION_IDENTITY"
-            reason = f"SKU/seller/stock source does not match selected {role_key} listing"
-        dispositions.append({
-            "role_key": role_key, "sku": sku, "seller": seller,
-            "disposition": line_disp, "reason": reason,
-        })
-    kinds = {item["disposition"] for item in dispositions}
-    if seen_roles != set(required) or len(lines) != len(required):
-        overall = "INCOMPLETE_EVALUATION"
-    elif "MISMATCHED_OR_UNQUALIFIED_EVALUATION_IDENTITY" in kinds:
-        overall = "MISMATCHED_OR_UNQUALIFIED_EVALUATION_IDENTITY"
-    elif kinds == {"SELECTED_SINGLE_LANE_EVALUATION"}:
-        overall = "SELECTED_SINGLE_LANE_EVALUATION"
-    elif kinds == {"HISTORICAL_COMPARISON_FIXTURE_NOT_SELECTED"}:
-        overall = "HISTORICAL_COMPARISON_FIXTURE_NOT_SELECTED"
-    else:
-        overall = "MIXED_SELECTED_AND_HISTORICAL_COMPARISON"
-    return {
-        "evaluation_identity_disposition": overall,
-        "selected_for_active_evaluation": overall == "SELECTED_SINGLE_LANE_EVALUATION",
-        "evaluation_line_dispositions": dispositions,
-    }
+    return _eval_identity_assessment(
+        values, required, pilot_sample_products=PILOT_SAMPLE_PRODUCTS,
+    )
 
 
 def cost_quote(report: dict, evidence: dict, scope: str) -> dict:
-    required, categories = cost_requirements(report, scope)
-    values = evidence.get("costs", {}) if isinstance(evidence, dict) else {}
-    values = values if isinstance(values, dict) else {}
-    mode = values.get("power_package_mode")
-    if scope != "evaluation":
-        required, categories = power_cost_requirements(
-            required, categories, mode,
-        )
-    cost = account_landed_cost(
-        values, required, categories, expected_scope=scope,
+    return _cost_quote(
+        report,
+        evidence,
+        scope,
+        plan_path=PLAN,
+        pilot_sample_products=PILOT_SAMPLE_PRODUCTS,
+        dc_cost_roles=DC_COST_ROLES,
+        dock_linked_cost_roles=DOCK_LINKED_COST_ROLES,
+        first_robot_projection_fn=first_robot_projection,
+        prior_payment_missing_fn=_confirmed_first_unit_prior_payment_missing,
+        cost_requirements_fn=cost_requirements,
     )
-    # Both the two-sample evaluation and the full first-unit preview spend
-    # from the same prototype budget as the larger pilot cart. An unsigned
-    # preview must not erase the documented Sense payment either.
-    if scope != "fleet":
-        try:
-            baseline = _documented_prior_spend_baseline()
-            cost["documented_prior_paid_minimum_cents"] = baseline["known_paid_cents"]
-            missing_payment = _confirmed_first_unit_prior_payment_missing(
-                cost, {"costs": values},
-            )
-        except (OSError, ValueError, TypeError):
-            missing_payment = True
-        if missing_payment:
-            cost["errors"].append(
-                "Cannot reconcile confirmed Sense payment and paid role allocation"
-            )
-            cost["prior_paid_orders_cents"] = None
-            cost["calculation_complete_not_physical_approval"] = False
-            for field in (
-                "payable_now_cents", "prototype_cumulative_cents",
-                "remaining_under_cap_cents", "allocated_landed_subtotals_cents",
-            ):
-                cost[field] = None
-            cost["seller_payable_cents"] = {}
-            cost["within_prototype_cap"] = False
-    if scope == "evaluation":
-        cost.update(_evaluation_identity_assessment(values, required))
-        return cost
-    invalidate_incomplete_full_scope(cost, report)
-    if type(mode) is not str or mode not in POWER_KIT_MODES:
-        return invalidate_incomplete_quote(
-            cost, "one complete power kit or all separately purchased "
-                  "charger, boost, protected pack and connector must be selected",
-        )
-    if mode == "complete_kit":
-        lines = values.get("lines", [])
-        inventory = values.get("inventory", [])
-        incoming = values.get("paid_in_flight", [])
-        if any(type(group) is not list for group in (lines, inventory, incoming)):
-            return invalidate_incomplete_quote(
-                cost, "invalid complete power kit evidence",
-            )
-        # Paid allocations count toward quote coverage, so validate incoming
-        # kits too. The strict release still requires arrival and inspection.
-        included = [item for item in [*lines, *inventory, *incoming]
-                    if type(item) is dict
-                    and item.get("role_key") == POWER_PARENT_ROLE]
-        if not included or any(
-            not complete_power_kit_contents(item.get("kit_components"))
-            for item in included
-        ):
-            return invalidate_incomplete_quote(
-                cost, "complete power kit lacks exact charger, boost, "
-                      "protected NTC pack and polarized connector identities",
-            )
-    return cost
 
 
 def attach_verified_checkout_evidence(
     report: dict, cost: dict, cost_evidence: dict
 ) -> dict:
-    """Attach already audited checkout facts to the existing two shopping lists."""
-    if (not isinstance(report, dict) or not isinstance(cost, dict)
-            or not isinstance(cost_evidence, dict)
-            or cost.get("calculation_complete_not_physical_approval") is not True):
-        raise ValueError("Verified complete checkout evidence required")
-    quote_lines = cost_evidence.get("lines")
-    charges = cost_evidence.get("seller_charges")
-    if not isinstance(quote_lines, list) or not isinstance(charges, list):
-        raise ValueError("Verified quote lines and seller charges required")
-    output = copy.deepcopy(report)
-    output["verified_checkout_cost"] = {
-        "scope": cost.get("scope"),
-        "payable_now_cents": cost.get("payable_now_cents"),
-        "prior_paid_orders_cents": cost.get("prior_paid_orders_cents"),
-        "prototype_cumulative_cents": cost.get("prototype_cumulative_cents"),
-        "remaining_under_cap_cents": cost.get("remaining_under_cap_cents"),
-        "seller_charges": copy.deepcopy(charges),
-        "reviewed_pack_surplus_units": copy.deepcopy(
-            cost.get("reviewed_pack_surplus_units", {})
-        ),
-    }
-    rows = {}
-    for part in output["robots"]:
-        prefix = "dock" if part["id"] in DOCK_COST_ROLES else "robot"
-        rows[prefix + ":" + part["id"]] = part
-    for part in output["room_pod"]:
-        rows["station:" + part["id"]] = part
-    linked_roles = selected_linked_cost_roles(output)
-    for detail in output["supplemental_decisions"]:
-        for prefix in ("robot:", "dock:"):
-            role = prefix + detail["id"]
-            if role in linked_roles:
-                rows[role] = detail
-    # Only the landed-cost accountant knows how verified inventory, paid
-    # allocations and minimum packs cover each role. Never subtract signed
-    # stock a second time from the old unverified inventory projection.
-    audited_units = cost.get("quoted_units_applied_to_roles")
-    if audited_units is not None:
-        scope = cost.get("scope")
-        if scope not in ("first_robot", "fleet"):
-            raise ValueError("Audited net order units require a release scope")
-        required, categories = cost_requirements(output, scope)
-        required, _ = power_cost_requirements(
-            required, categories, cost_evidence.get("power_package_mode")
-        )
-        if (not isinstance(audited_units, dict)
-                or set(audited_units) != set(required)
-                or any(type(audited_units[key]) is not int
-                       or not 0 <= audited_units[key] <= required[key]
-                       for key in required)):
-            raise ValueError("Audited net order units differ from release scope roles")
-        # Fleet quantities must never masquerade as a first-unit allocation.
-        if scope == "first_robot":
-            for role, part in rows.items():
-                if (role == POWER_PARENT_ROLE
-                        and cost_evidence.get("power_package_mode") == "separate_components"):
-                    part["verified_power_component_order_units"] = {
-                        child: audited_units[POWER_PARENT_ROLE + ":" + child]
-                        for child in POWER_CHILDREN
-                    }
-                else:
-                    part["verified_checkout_order_units"] = audited_units[role]
-    # Show inspected first-unit stock only after this strict audited checkout
-    # attachment. A charger, converter, pack and connector remain separate
-    # linked units; none represents another complete power assembly.
-    linked_power = {}
-    for stock in cost_evidence.get("inventory", []):
-        if not isinstance(stock, dict):
-            raise ValueError("Inspected first-unit stock must be an object")
-        role = stock.get("role_key")
-        try:
-            _, quantity, _ = inventory_installation_allocation(stock)
-        except ValueError as exc:
-            raise ValueError("Inspected first-unit quantity must be positive and accepted") from exc
-        if not quantity:
-            continue
-        if role in rows:
-            rows[role]["verified_inspected_first_unit"] = (
-                rows[role].get("verified_inspected_first_unit", 0) + quantity
-            )
-        elif (isinstance(role, str)
-              and role.startswith(POWER_PARENT_ROLE + ":")
-              and cost_evidence.get("power_package_mode") == "separate_components"):
-            child = role[len(POWER_PARENT_ROLE) + 1:]
-            if child not in POWER_CHILDREN:
-                raise ValueError("Unknown inspected linked power component")
-            linked_power[child] = linked_power.get(child, 0) + quantity
-        else:
-            raise ValueError("Inspected stock references unknown shopping role")
-    linked_names = {
-        item["id"]: item["name"]
-        for item in output.get("supplemental_decisions", [])
-    }
-    output["verified_linked_power_stock"] = [
-        {
-            "role_key": POWER_PARENT_ROLE + ":" + child,
-            "name": linked_names.get(child, child),
-            "usable_allocated": quantity,
-        }
-        for child, quantity in sorted(linked_power.items())
-    ]
-    for line in quote_lines:
-        if not isinstance(line, dict):
-            raise ValueError("Verified quote line must be an object")
-        role = line.get("role_key")
-        # Four separately purchased power parts share one canonical assembly
-        # row, but each keeps its own quoted SKU and charge identity.
-        display_role = role
-        if isinstance(role, str) and role.startswith(POWER_PARENT_ROLE + ":"):
-            child = role[len(POWER_PARENT_ROLE) + 1:]
-            if (cost_evidence.get("power_package_mode") == "separate_components"
-                    and child in POWER_CHILDREN):
-                display_role = POWER_PARENT_ROLE
-        if not isinstance(role, str) or display_role not in rows:
-            raise ValueError("Verified quote references unknown shopping role")
-        normalized = {}
-        for key in (
-            "role_key", "seller", "sku", "pcb_revision", "quantity_packages",
-            "units_per_package", "package_price_usd", "quoted_at",
-            "stock_evidence_url", "quote_reference",
-        ):
-            value = line.get(key)
-            if value is None:
-                raise ValueError("Verified quote line missing " + key)
-            normalized[key] = value
-        rows[display_role].setdefault("verified_checkout_quotes", []).append(normalized)
-    return output
+    return _attach_verified_checkout_evidence(
+        report,
+        cost,
+        cost_evidence,
+        dc_cost_roles=DC_COST_ROLES,
+        dock_linked_cost_roles=DOCK_LINKED_COST_ROLES,
+        first_robot_projection_fn=first_robot_projection,
+    )
 
 
-def cost_quote_markdown(cost: dict) -> str:
-    """Show accurate totals only when all needed quote inputs are present."""
-    complete = cost["calculation_complete_not_physical_approval"]
-    prior_paid = _checkout_money(cost["prior_paid_orders_cents"])
-    if cost["scope"] != "fleet" and cost["prior_paid_orders_cents"] is None:
-        minimum = cost.get("documented_prior_paid_minimum_cents")
-        if type(minimum) is int:
-            prior_paid = "unknown (confirmed minimum " + _checkout_money(minimum) + ")"
-    # Never let a partial or externally constructed report publish a payable
-    # total or apparent remaining budget. The accountant returns None for
-    # incomplete evidence; the presentation must independently fail closed.
-    payable = cost["payable_now_cents"] if complete else None
-    cumulative = cost["prototype_cumulative_cents"] if complete else None
-    fleet_scope = cost["scope"] == "fleet"
-    remaining = cost["remaining_under_cap_cents"] if complete else None
-    cap_label = (f"${PROTOTYPE_CAP_CENTS // 100}"
-                 if PROTOTYPE_CAP_CENTS % 100 == 0
-                 else f"${PROTOTYPE_CAP_CENTS / 100:.2f}")
-    lines = [
-        "# Landed purchasing cost",
-        "",
-        "Scope: " + cost["scope"],
-        "Quote calculation complete: " +
-        ("yes, not purchase approval" if complete else "NO"),
-        "Payable now: " + _checkout_money(payable),
-        "Previously paid: " + prior_paid,
-        ("Cumulative fleet spending: " if fleet_scope
-         else "Cumulative prototype spending: ") + _checkout_money(cumulative),
-        (f"First-unit {cap_label} cap does not apply to a five-robot fleet quote."
-         if fleet_scope else
-         f"Remaining under prototype {cap_label} cap: " + _checkout_money(remaining)),
-        "These amounts are input calculations, not independently checked "
-        "supplier stock, receipt, device fit or permission to buy.",
-    ]
-    if cost["scope"] == "evaluation" and "evaluation_identity_disposition" in cost:
-        lines.append(
-            "Evaluation identity disposition: "
-            + str(cost["evaluation_identity_disposition"])
-            + " (selected_for_active_evaluation="
-            + ("yes" if cost.get("selected_for_active_evaluation") else "NO")
-            + ")"
-        )
-        for item in cost.get("evaluation_line_dispositions", ()):
-            lines.append(
-                f"Evaluation line {item.get('role_key')} ({item.get('seller')} "
-                f"{item.get('sku')}): {item.get('disposition')} — {item.get('reason')}"
-            )
-    if cost["scope"] == "pilot_samples":
-        for requirements in cost.get("unquoted_pilot_bench_requirements", ()):
-            lines.append(
-                f"{requirements['sku']}: {requirements['sample_quantity']} in the sample scope; "
-                f"{requirements['single_lane_evaluation_quantity']} for a single lane, "
-                f"{requirements['paired_mux_evaluation_quantity']} for paired evaluation."
-            )
-            lines.append(
-                "Required bench accessories outside this quote (stock and cost not verified): "
-                + ", ".join(requirements["required_accessories"]) + "."
-            )
-            if requirements.get("jumper_and_pullup_inventory"):
-                inv = requirements["jumper_and_pullup_inventory"]
-                lines.append(
-                    f"Jumper/pull-up inventory ({inv['status']}): "
-                    f"board_revision_verified={inv['board_revision_verified']}, "
-                    f"pullups={inv['pullup_jumpers_present_on_board']}."
-                )
-            if requirements.get("related_physical_trial_gate"):
-                measured = (
-                    "yes" if requirements.get("related_physical_trial_measured")
-                    else "NO (unmeasured)"
-                )
-                lines.append(
-                    f"Linked physical trial: {requirements['related_physical_trial_gate']} "
-                    f"(measured={measured})."
-                )
-            if requirements.get("accessory_cost_and_stock_status"):
-                acc_parts = []
-                for acc in requirements["accessory_cost_and_stock_status"]:
-                    price = "unknown" if acc["unit_price_usd"] is None else acc["unit_price_usd"]
-                    included = "yes" if acc["included_in_quote"] else "NO"
-                    acc_parts.append(
-                        f"{acc['item']} (stock={acc['owned_stock_status']}, "
-                        f"price={price}, included={included})"
-                    )
-                lines.append("Accessory cost/stock status: " + "; ".join(acc_parts) + ".")
-            lines.append(
-                "Bench checks not verified by this quote: "
-                + "; ".join(requirements["pre_purchase_and_bench_checks"]) + "."
-            )
-    tof_role = "robot:cliff_obstacle"
-    demands = cost.get("remaining_installation_demand_by_role", {})
-    if cost["scope"] in ("first_robot", "fleet") and tof_role in demands:
-        counts = cost.get("installation_stock_by_role", {}).get(tof_role, {})
-        lines.append(
-            "ToF installed-lane demand remaining after accepted stock: "
-            + str(demands[tof_role]) + ". Retail pack quantities and surplus are separate."
-        )
-        lines.append(
-            "Recorded ToF stock: "
-            + ", ".join(
-                f"{key}={counts.get(key, 0)}" for key in (
-                    "accepted_for_installation", "reserved_test_only", "rejected", "uninspected",
-                )
-            )
-            + "."
-        )
-    for category, subtotal in cost["material_subtotals_cents"].items():
-        # A missing quote can yield a numeric zero from an empty line list.
-        # Never present that partial accounting as a fully priced category.
-        shown = (_checkout_money(subtotal)
-                 if complete
-                 else "unknown (incomplete quote)")
-        lines.append(category.capitalize() + " materials: " + shown)
-    # A single category view, with exact seller charges included once.
-    # Partial quotations cannot show a plausible complete delivered total.
-    allocated = cost.get("allocated_landed_subtotals_cents")
-    if allocated is None or not complete:
-        lines.append("Allocated landed category costs: unknown (incomplete quote)")
-    else:
-        lines.append(
-            "Allocated landed category costs apportion seller charges by "
-            "material value, or unit count for free goods. They are not "
-            "individual supplier checkout prices."
-        )
-        for category in ("robot", "dock", "station"):
-            lines.append(
-                category.capitalize() + " allocated landed cost: "
-                + _checkout_money(allocated.get(category))
-            )
-    if (not fleet_scope and cumulative is not None
-            and not cost["within_prototype_cap"]):
-        lines.append("HOLD: cumulative prototype spending exceeds the "
-                     + _checkout_money(cost["prototype_cap_cents"]) + " cap")
-    if complete:
-        lines.extend(_reviewed_pack_surplus_summary(cost))
-    for supplier, total in cost["seller_payable_cents"].items():
-        # Seller strings are evidence inputs, not trusted Markdown.
-        safe_name = str(supplier).replace("\n", " ").replace("\r", " ").strip()
-        prefix = "Supplier " if complete else "Partial supplier quote "
-        lines.append(prefix + safe_name + ": " + _checkout_money(total))
-    for problem in cost["errors"]:
-        lines.append("HOLD: " + problem)
-    return "\n".join(lines) + "\n"
+def stock_carrier_failures(evidence: dict) -> list[str]:
+    return _stock_carrier_failures(
+        evidence,
+        dc_cost_roles=DC_COST_ROLES,
+        dock_linked_cost_roles=DOCK_LINKED_COST_ROLES,
+    )
 
 
-_unique_json_object = make_unique_pairs_hook("duplicate object key: ")
-_finite_json_float = make_finite_float_parser("JSON number overflows finite range: ")
-_reject_json_constant = make_nonfinite_rejector("nonstandard JSON numeric constant: ")
+def render_pilot_supplier_cart(report: dict) -> str:
+    return _render_pilot_supplier_cart(
+        report, pilot_supplier_cart_fn=pilot_supplier_cart,
+    )
+
+
+def render_first_robot_pilot_samples(report: dict) -> str:
+    return _render_first_robot_pilot_samples(
+        report, first_robot_pilot_samples_fn=first_robot_pilot_samples,
+    )
+
+
+def render_first_robot_markdown(report: dict) -> str:
+    return _render_first_robot_markdown(
+        report, first_robot_projection_fn=first_robot_projection,
+    )
+
+
+def render_csv(report: dict) -> str:
+    return _render_csv(
+        report,
+        dc_cost_roles=DC_COST_ROLES,
+        dock_linked_cost_roles=DOCK_LINKED_COST_ROLES,
+    )
+
+
+def render_markdown(report: dict) -> str:
+    return _render_markdown(
+        report,
+        dc_cost_roles=DC_COST_ROLES,
+        dock_linked_cost_roles=DOCK_LINKED_COST_ROLES,
+    )
 
 
 def _load_cli_json(path: Path, label: str) -> object:

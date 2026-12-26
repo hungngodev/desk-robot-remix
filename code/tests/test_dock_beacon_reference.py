@@ -43,7 +43,11 @@ def test_dock_ir_purchase_references_match_cad_and_charging_guide():
     shopping = (PLAN.parent / "complete-shopping-checklist.md").read_text()
     charging = (PLAN.parent / "charging-design-and-validation.md").read_text()
     cad = (ROOT / "docs/cad/remixes/dock/README.md").read_text()
-    procurement = (ROOT / "code/scripts/procurement_release.py").read_text()
+    procurement = (
+        (ROOT / "code/scripts/procurement_release.py").read_text()
+        + "\n"
+        + (ROOT / "code/scripts/_procurement_pricing.py").read_text()
+    )
 
     for role, quantity in (
         ("dock_ir_receivers", 2),
