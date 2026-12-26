@@ -990,3 +990,70 @@ async def test_b03_end_to_end_pet_to_bridge_decoder_claim_deadline(
         finally:
             await pet.close()
             await conversation.memory_admission.drain()
+
+
+@pytest.mark.asyncio
+async def test_proactive_vetoes_do_not_expire_timed_quiet(fleet, tmp_path, monkeypatch):
+    import json
+    from unittest.mock import Mock
+
+    payload = fleet.model_dump()
+    payload["pet_quiet_hours"] = ["22:00", "07:00"]
+    fleet = type(fleet).model_validate(payload)
+    ids = [robot.id for robot in fleet.robots]
+    robot_id, peer = ids[:2]
+    memory = MemoryStore(tmp_path, ids)
+    conversation = Conversation(fleet, None, SimulatedSpeaker(), memory=memory)
+    pet = PetController(fleet, {}, conversation, memory, SimulatedScene())
+    pet.set_voice_monitor_ready(True)
+    state = pet.states[robot_id]
+    state.enabled = True
+    quiet_file = fleet.memory_dir / "timed_quiet.json"
+    late = time.strptime("23:30", "%H:%M")
+    daytime = time.strptime("12:00", "%H:%M")
+    try:
+        with monkeypatch.context() as clock:
+            clock.setattr(time, "time", lambda: 1000.0)
+            clock.setattr(time, "monotonic", lambda: 100.0)
+            clock.setattr(time, "localtime", lambda *args: late)
+            conversation.set_timed_quiet(1, robot_id=robot_id)
+            conversation.set_timed_quiet(60, robot_id=peer)
+            before = quiet_file.read_bytes()
+            clock.setattr(time, "time", lambda: 1002.0)
+            active = Mock(wraps=conversation.timed_quiet_active)
+            clock.setattr(conversation, "timed_quiet_active", active)
+
+            def precheck(rid):
+                return pet._proactive_precheck_reason(
+                    rid, pet.states[rid], offered_at=100.0,
+                    camera_derived=False, camera_generation=None, non_focus_exempt=False,
+                )
+
+            assert precheck(robot_id) == "scheduled_quiet_hours"
+            active.assert_not_called()
+            assert quiet_file.read_bytes() == before
+            clock.setattr(time, "localtime", lambda *args: daytime)
+            assert precheck(peer) == "timed_quiet_active"
+            active.assert_called_once_with(peer)
+            active.reset_mock()
+
+            def validate(text):
+                return pet._validate_proactive_candidate_before_tts(
+                    robot_id, state, text, change=SceneChange("touch_tap", "Tap", 1.0),
+                    generation=state.generation, offered_at=100.0, recent_memory=(),
+                    grants=pet._capture_proactive_grants(robot_id, camera_consent_generation=None),
+                    private_memory_allowed=False, live_context_used=False,
+                    room_context_used=False, camera_derived=False, camera_generation=None,
+                    camera_context_generation=None, non_focus_exempt=False,
+                    newer_human_turn=lambda: False,
+                )
+
+            assert validate("") is None
+            assert state.last_initiative_suppression == "model_reply_not_concise"
+            active.assert_not_called()
+            assert quiet_file.read_bytes() == before
+            assert validate("A pleasant surprise.") == "A pleasant surprise."
+            active.assert_called_once_with(robot_id)
+            assert set(json.loads(quiet_file.read_text(encoding="utf-8"))["by_robot"]) == {peer}
+    finally:
+        await pet.close()
