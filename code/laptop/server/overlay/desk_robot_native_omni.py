@@ -3057,6 +3057,10 @@ class NativeOmniSession:
                 raise RuntimeError("Unexpected native omni media frame")
             event = json.loads(message.data)
             kind = event.get("type")
+            if kind == "response.listen":
+                if self.wire.model_listen_current(event):
+                    self.native_listen_decisions += 1
+                continue
             if kind == "session.updated":
                 self._ack_context_update(event)
             if kind == "error" and self._context_update_attempted:
@@ -3107,10 +3111,6 @@ class NativeOmniSession:
                         self._enqueue_outgoing_nowait(previous_response, None)
                     except asyncio.QueueFull as exc:
                         raise RuntimeError("Native replacement could not queue STOP") from exc
-            if kind == "response.listen" and self.wire.model_listen_current(event):
-                # Only current native model silence counts. A reordered old
-                # listen decision must not describe this human/camera turn.
-                self.native_listen_decisions += 1
             # Reuse official vLLM-Omni text / audio-transcript events. They
             # are model estimates, not audible speaker acknowledgement.
             if kind in ("response.output_audio_transcript.delta",
