@@ -399,7 +399,10 @@ class Conversation:
         if float(now) < entry[0]:
             return True
         del by_robot[robot_id]
-        self._persist_timed_quiet()
+        try:
+            self._persist_timed_quiet()
+        except OSError:
+            getLogger(__name__).warning("Could not prune expired timed quiet state")
         return False
 
     def _track_memory_read(self, future: asyncio.Future) -> asyncio.Future:
