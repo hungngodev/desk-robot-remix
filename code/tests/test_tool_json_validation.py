@@ -179,7 +179,7 @@ async def test_registered_handlers_reject_invalid_arguments(tools, monkeypatch, 
     monkeypatch.setattr(module.httpx, "AsyncClient", forbidden_http)
     result = await getattr(module, "desk_robot_" + name)(head, **arguments)
     assert result.action == module.Action.REQLLM
-    assert result.result == {"error": "Invalid robot tool arguments", "retried": False}
+    assert json.loads(result.result) == {"error": "Invalid robot tool arguments", "retried": False}
 
 
 @pytest.mark.asyncio
@@ -205,7 +205,7 @@ async def test_valid_visual_question_is_trimmed_after_schema_validation(tools, m
     monkeypatch.setattr(module.httpx, "AsyncClient", client_factory)
     result = await module.desk_robot_look(head, question="  Where is the key?  ")
     assert result.action == module.Action.REQLLM
-    assert result.result == receipt
+    assert json.loads(result.result) == receipt
 
 
 @pytest.mark.asyncio
