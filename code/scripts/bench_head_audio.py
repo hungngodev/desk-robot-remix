@@ -17,6 +17,7 @@ from pathlib import Path
 import httpx
 from desk_robot.config import ConfigurationError, load_settings
 from desk_robot.private_files import open_private_report_directory
+from desk_robot.sensor_event_contract import is_uint
 from desk_robot.transport import HeadError, HttpHead
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -128,21 +129,19 @@ async def measure(head, robot_id: str, *, seconds: float,
             receipt_ns = time.monotonic_ns()
             if (not isinstance(sample, dict)
                     or sample.get("robot_id") != robot_id
-                    or type(sample.get("boot")) is not int
-                    or not 0 <= sample["boot"] <= 0xffffffff
-                    or any(type(sample.get(key)) is not int
-                           or not 0 <= sample[key] <= (
-                               MAX_EXACT_JSON_INT if key in PROGRESS_COUNTERS else 0xffffffff
-                           )
-                           for key in COUNTERS)
-                    or ("sample_time_us" in sample and (
-                        type(sample["sample_time_us"]) is not int
-                        or not 0 <= sample["sample_time_us"] <= MAX_EXACT_JSON_INT
-                    ))
+                    or not is_uint(sample.get("boot"), 0xffffffff)
+                    or any(
+                        not is_uint(
+                            sample.get(key),
+                            MAX_EXACT_JSON_INT if key in PROGRESS_COUNTERS else 0xffffffff,
+                        )
+                        for key in COUNTERS
+                    )
+                    or ("sample_time_us" in sample
+                        and not is_uint(sample["sample_time_us"], MAX_EXACT_JSON_INT))
                     or type(sample.get("reference_integrity_failed")) is not bool
                     or type(sample.get("microphone_privacy_muted")) is not bool
-                    or type(sample.get("microphone_privacy_epoch")) is not int
-                    or not 0 <= sample["microphone_privacy_epoch"] <= 0xffffffff
+                    or not is_uint(sample.get("microphone_privacy_epoch"), 0xffffffff)
                     or sample.get("speaker_playback_verified") is not False
                     or sample.get("aec_physically_qualified") is not False):
                 raise ValueError("Untrusted robot AEC reference receipt")
