@@ -200,12 +200,16 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
             warnings.append({"code": "simulation_mode"})
         else:
             warnings.append({"code": "hardware_connectivity_not_verified_by_health"})
-        room = getattr(owner, "room_feed", None)
-        if settings.room_station_enabled and room is not None and (
-            getattr(owner, "room_station_degraded", False) is True
-            or getattr(room, "last_error", None)
-        ):
-            warnings.append({"code": "room_usb_unavailable"})
+        if settings.room_station_enabled:
+            room = getattr(owner, "room_feed", None)
+            if room is None:
+                if getattr(owner, "room_station_last_error", None) == "pyserial_unavailable":
+                    warnings.append({"code": "pyserial_unavailable"})
+            elif (
+                getattr(owner, "room_station_degraded", False) is True
+                or getattr(room, "last_error", None)
+            ):
+                warnings.append({"code": "room_usb_unavailable"})
         if not ready:
             warnings.append({"code": "runtime_unavailable"})
         return JSONResponse(
