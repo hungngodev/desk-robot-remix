@@ -228,7 +228,7 @@ def memory_provenance_label(entry: Memory) -> str:
         # Peer conversation is relayed digitally by the Mac. Even an
         # inconsistent witnessed flag cannot convert it into direct hearing,
         # physical playback evidence, or this pet's own camera observation.
-        return f"{entry.source_robot} said (peer report, not my sighting)"
+        return f"{entry.source_robot} sent (peer; playback unverified)"
     if entry.kind in {"person", "hand", "key", "candy", "object", "scene"}:
         # The robot witnessed a camera frame, NOT the truth of a local VLM
         # classification. Keep uncertainty across local and peer memory.

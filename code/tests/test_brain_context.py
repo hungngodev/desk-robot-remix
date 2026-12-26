@@ -52,7 +52,7 @@ def test_context_provenance_and_source_types_are_not_interchangeable():
     result = compose_brain_context(recent, core, timeline)
     assert result.recent.count("A key appeared") == 1
     assert "My camera model suggested: A key appeared" in result.recent
-    assert "robot-02 said (peer report, not my sighting): I saw a dragon" in result.recent
+    assert "robot-02 sent (peer; playback unverified): I saw a dragon" in result.recent
     assert "uncertain transcription" in result.recent
     assert "favorite_game: chess" in result.core
     assert "XIAO frame received (contents not inferred)" in result.interaction
@@ -65,6 +65,23 @@ def test_context_provenance_and_source_types_are_not_interchangeable():
     assert len(result.core) <= 500
     assert len(result.interaction) <= 400
 
+
+
+def test_peer_playback_label_keeps_three_memories_within_prompt_budget(monkeypatch):
+    from desk_robot import brain_context
+
+    wall = 1_800_000_000.0
+    monkeypatch.setattr(brain_context, "time", SimpleNamespace(time=lambda: wall))
+    rows = []
+    for index in range(3):
+        summary = f"Peer line {index}: ".ljust(110, "x")
+        row = episode("robot-01", f"peer-{index}", "peer_utterance", summary,
+                      source="robot-02", witnessed=False)
+        rows.append(replace(row, observed_at=wall - 100 - index))
+    recent = compose_brain_context(rows, [], []).recent
+    assert all(row.summary in recent for row in rows)
+    assert recent.count("robot-02 sent (peer; playback unverified)") == 3
+    assert len(recent) <= 600
 
 
 def test_vision_model_memory_is_a_guess_even_from_the_own_camera():
@@ -97,7 +114,7 @@ def test_peer_utterance_cannot_become_firsthand_visual_evidence():
                    "There is a key on the desk", source="robot-02",
                    witnessed=True)
     context = compose_brain_context([peer], [], [])
-    assert "robot-02 said (peer report, not my sighting)" in context.recent
+    assert "robot-02 sent (peer; playback unverified)" in context.recent
     assert "I heard robot-02 say" not in context.recent
     assert "I observed" not in context.recent
 
@@ -105,7 +122,7 @@ def test_unwitnessed_peer_speech_cannot_claim_firsthand_hearing():
     peer = episode("robot-01", "unwitnessed-peer", "peer_utterance",
                    "The dock is clear", source="robot-02", witnessed=False)
     context = compose_brain_context([peer], [], [])
-    assert "robot-02 said (peer report, not my sighting)" in context.recent
+    assert "robot-02 sent (peer; playback unverified)" in context.recent
     assert "I heard robot-02 say" not in context.recent
 
     edited = Memory(
@@ -2555,7 +2572,7 @@ def test_persisted_spoken_line_does_not_invent_acoustic_playback():
     peer = episode("robot-02", "peer0001", "peer_utterance",
                    "I can help find that key", source="robot-01", witnessed=False)
     peer_text = compose_brain_context([peer], [], []).recent
-    assert "robot-01 said (peer report, not my sighting)" in peer_text
+    assert "robot-01 sent (peer; playback unverified)" in peer_text
     assert "I heard robot-01 say" not in peer_text
 
 
