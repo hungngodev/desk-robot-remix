@@ -1231,6 +1231,7 @@ class MemoryStore:
         confidence: float = 1.0,
         camera_provenance: CameraProvenance | None = None,
         relay_token: str | None = None,
+        relay_operator_edited: bool = False,
         insert_token: str | None = None,
         can_commit: Callable[[], bool] | None = None,
     ) -> bool:
@@ -1256,6 +1257,10 @@ class MemoryStore:
             or _RELAY_TOKEN.fullmatch(relay_token) is None
         ):
             raise ValueError("Only a secondhand copy can carry a relay receipt")
+        if type(relay_operator_edited) is not bool or (
+            relay_operator_edited and relay_token is None
+        ):
+            raise ValueError("Operator edit provenance requires a peer relay")
         if insert_token is not None:
             if relay_token is not None:
                 raise ValueError("An episode cannot have two insert owners")
@@ -1331,11 +1336,12 @@ class MemoryStore:
                 return False
             cursor = db.execute(
                 """INSERT OR IGNORE INTO memories
-                   (event_id,source_robot,witnessed,kind,summary,observed_at,confidence,relay_token)
-                   VALUES (?,?,?,?,?,?,?,?)""",
+                   (event_id,source_robot,witnessed,kind,summary,observed_at,confidence,
+                    relay_token,operator_edited)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
                 (
                     event_id, source_robot, int(witnessed), kind, summary.strip(),
-                    float(when), float(confidence), relay_token,
+                    float(when), float(confidence), relay_token, int(relay_operator_edited),
                 ),
             )
             # Keep a bounded episodic store; rich long term semantic memory can
