@@ -376,3 +376,37 @@ def test_transport_elapsed_expires_ambient_without_consuming_sequence(
         assert "seq=99" in heard[0][3]
         assert client.get(url, headers=headers).status_code == 200
         assert len(heard) == 1
+
+
+@pytest.mark.parametrize("sensor,reader", [("climate", _climate), ("bmp280", _bmp)])
+@pytest.mark.parametrize("failed_read", [1, 2], ids=["start", "finish"])
+def test_unavailable_aux_freshness_clock_preserves_raw_and_sequence(
+    monkeypatch, sensor, reader, failed_read,
+):
+    from desk_robot import api_robot_status
+
+    app, data, heard, _ = _route({sensor: reader(seq=99, age_ms=50)})
+    reads = 0
+
+    def sample():
+        nonlocal reads
+        reads += 1
+        if reads == failed_read:
+            raise OSError("synthetic suspend clock unavailable")
+        return 0.0
+
+    monkeypatch.setattr(api_robot_status, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(api_robot_status.sleep_clock, "continuous_monotonic", sample)
+    headers = {"x-test-turn": "active", "x-desk-robot-tool-receipt": "1"}
+    url = "/v1/robots/robot-01/aux"
+    with TestClient(app) as client:
+        fault = client.get(url, headers=headers)
+        assert fault.status_code == 200 and fault.json() == data
+        assert reads == failed_read
+        assert heard == []
+
+        retry = client.get(url, headers=headers)
+        assert retry.status_code == 200 and retry.json() == data
+        assert len(heard) == 1 and "seq=99" in heard[0][3]
+        assert client.get(url, headers=headers).status_code == 200
+        assert len(heard) == 1
