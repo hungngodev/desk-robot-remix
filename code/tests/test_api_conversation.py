@@ -1018,53 +1018,56 @@ async def test_cancelled_group_peer_write_retracts_revoked_insert(
     settings, tmp_path, monkeypatch,
 ):
     """A cancelled coroutine cannot abandon an in-flight private peer INSERT."""
-    import threading
+    import desk_robot.conversation as conv_mod
 
     settings.mode = "hardware"
     settings.fleet_text_sharing_enabled = True
     ids = ["robot-01", "robot-02"]
     memory = MemoryStore(tmp_path, ids)
     original_remember = memory.remember
-    original_forget = memory.forget_episode
-    inserted = threading.Event()
-    release = threading.Event()
-    retracted = threading.Event()
+    loop = asyncio.get_running_loop()
+    inserted = asyncio.Event()
+    release = Event()
+    workers = set()
+
+    async def wait_for_worker(tasks, **_):
+        # This test exercises explicit cancellation, not the receipt timeout.
+        workers.update(tasks)
+        return await asyncio.wait(tasks)
 
     def pause_after_peer_insert(robot_id, event_id, summary, **kwargs):
         added = original_remember(robot_id, event_id, summary, **kwargs)
         if kwargs["kind"] == "peer_utterance":
             assert added
-            inserted.set()
-            release.wait(3)
+            loop.call_soon_threadsafe(inserted.set)
+            release.wait()
         return added
 
-    def observe_forget(robot_id, event_id):
-        result = original_forget(robot_id, event_id)
-        retracted.set()
-        return result
-
     monkeypatch.setattr(memory, "remember", pause_after_peer_insert)
-    monkeypatch.setattr(memory, "forget_episode", observe_forget)
     agent = Conversation(
         settings, SimulatedChat(), SimulatedSpeaker(), memory=memory,
     )
+    monkeypatch.setattr(conv_mod, "asyncio", SimpleNamespace(
+        **{**vars(asyncio), "wait": wait_for_worker},
+    ))
     task = asyncio.create_task(agent._persist_spoken_turn(
         settings.robot("robot-01"), "Real sent speech",
         [settings.robot(robot_id) for robot_id in ids],
     ))
     try:
-        assert await asyncio.wait_for(
-            asyncio.to_thread(inserted.wait, 2), timeout=2.5,
-        )
+        await asyncio.wait_for(inserted.wait(), timeout=5)
         settings.fleet_text_sharing_enabled = False
-        task.cancel()
+        assert task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(task), timeout=5)
+        assert memory.count("robot-02") == 1
     finally:
         release.set()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert await asyncio.wait_for(
-        asyncio.to_thread(retracted.wait, 2), timeout=2.5,
-    )
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.wait_for(asyncio.gather(*workers), timeout=5)
+        await asyncio.wait_for(agent.memory_admission.drain(), timeout=5)
     assert memory.count("robot-02") == 0
     own = memory.recent("robot-01")
     assert len(own) == 1 and own[0].kind == "own_utterance"
