@@ -331,6 +331,11 @@ async def test_side_arrivals_only_habituate_the_same_direction(
         assert state.last_initiative_gate_reason == "conversation_active"
         await conversation.stop()
         assert turn.cancelled()
+        # With default backoff/cooldown cages removed, a simultaneous multi-lane
+        # arrival queued as deferred speech replays cleanly once the floor clears.
+        while pet._speech_task is not None:
+            await pet._speech_task
+        prompts.clear()
 
         previous = pet._group_last_spoken
         start = now
