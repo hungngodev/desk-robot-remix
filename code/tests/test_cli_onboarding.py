@@ -251,24 +251,35 @@ def test_simulation_fixture_diagnostic_and_pickup(
         )
 
 
-@pytest.mark.parametrize("missing", [True, False])
-def test_demo_fixture_failure_exits_cleanly(settings, tmp_path, monkeypatch, capsys, missing):
-    path = tmp_path / "private-fixture.json"
-    if not missing:
-        path.write_text('{"measured": "private-marker"}')
-    settings.robots[0].calibration = path
+@pytest.mark.parametrize("failure", ["missing_fixture", "malformed_fixture", "motion_disabled"])
+def test_demo_admission_failure_exits_cleanly(settings, tmp_path, monkeypatch, capsys, failure):
+    from desk_robot.conversation import Conversation
+
+    if failure == "motion_disabled":
+        settings.robots[0].motion_enabled = False
+    else:
+        path = tmp_path / "private-fixture.json"
+        if failure == "malformed_fixture":
+            path.write_text('{"measured": "private-marker"}')
+        settings.robots[0].calibration = path
     closed = []
     close = cli.Runtime.close
 
     async def observe_close(runtime):
+        had_jobs = bool(runtime.coordinator.jobs)
         await close(runtime)
-        closed.append(runtime.client.is_closed)
+        closed.append((runtime.client.is_closed, had_jobs))
 
     monkeypatch.setattr(cli.Runtime, "close", observe_close)
+    monkeypatch.setattr(Conversation, "run", lambda *_: pytest.fail("Dialogue must not start"))
     with pytest.raises(SystemExit) as stopped:
         _invoke(monkeypatch, settings, "demo")
-    assert stopped.value.code == 1 and closed == [True]
+    assert stopped.value.code == 1 and closed == [(True, False)]
     output = capsys.readouterr()
-    assert not output.out and "calibration" in output.err.lower()
+    assert not output.out
+    if failure == "motion_disabled":
+        assert output.err == "motion_enabled=false; no arm sent\n"
+    else:
+        assert "calibration" in output.err.lower()
     assert "private-" not in output.err and str(tmp_path) not in output.err
     assert "Traceback" not in output.err
