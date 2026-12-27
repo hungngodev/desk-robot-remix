@@ -262,7 +262,10 @@ def _register_memory_read_routes(app: FastAPI, settings: Settings, operator):
     async def read(reader, robot_id: str, *, limit: int):
         try:
             return await asyncio.to_thread(reader, robot_id, limit=limit)
-        except (sqlite3.OperationalError, OSError) as exc:
+        except (sqlite3.DatabaseError, OSError) as exc:
+            if (not isinstance(exc, (sqlite3.OperationalError, OSError))
+                    and getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_NOTADB):
+                raise
             raise HTTPException(503, "Local memory unavailable") from exc
 
     @app.get("/v1/pet/{robot_id}/memories", dependencies=[Depends(operator)])
