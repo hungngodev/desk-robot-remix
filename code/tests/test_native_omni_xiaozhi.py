@@ -5035,9 +5035,15 @@ async def test_native_completed_head_audio_enqueues_only_source_labeled_sent_tex
     assert session._spoken_queue.empty() and len(session._tool_dialogue) == 2
 
 
-@pytest.mark.parametrize("status", [200, 403])
+@pytest.mark.parametrize(("status", "added", "outcome"), [
+    (200, {"ephemeral_context_added": True}, "delivered"),
+    (200, {"ephemeral_context_added": False}, "ok"),
+    (200, {"ephemeral_context_added": 1}, "drop"),
+    (200, {}, "drop"),
+    (403, {}, "revoked"),
+])
 async def test_native_sent_speech_worker_uses_same_authenticated_mac_context(
-    native, status,
+    native, status, added, outcome,
 ):
     module, bridge = native
     conn, _ = connection()
@@ -5048,12 +5054,14 @@ async def test_native_sent_speech_worker_uses_same_authenticated_mac_context(
     )
     session._live_transcript_enabled = True
     requests = []
+    completed = asyncio.Event()
 
     class Reply:
         async def __aenter__(self):
             return self
 
         async def __aexit__(self, *_):
+            completed.set()
             return False
 
         async def json(self):
@@ -5062,7 +5070,7 @@ async def test_native_sent_speech_worker_uses_same_authenticated_mac_context(
                 "source": "native_model_text_opus_sent_playback_unverified",
                 "retained_on_disk": False,
                 "audio_playback_verified": False,
-                "ephemeral_context_added": True,
+                **added,
             }
 
     class Mac:
@@ -5075,10 +5083,7 @@ async def test_native_sent_speech_worker_uses_same_authenticated_mac_context(
     session._queue_sent_text("response_01", "A friendly greeting")
     worker = asyncio.create_task(session._persist_spoken(Mac()))
     try:
-        async with asyncio.timeout(1):
-            while not requests or (status == 200 and
-                    session.native_spoken_context_delivered == 0):
-                await asyncio.sleep(.01)
+        await asyncio.wait_for(completed.wait(), timeout=1)
         url, headers, body = requests[0]
         assert url.endswith("/v1/pet/robot-01/omni-spoken")
         assert headers == {"Authorization": "Bearer " + "p" * 32}
@@ -5086,8 +5091,21 @@ async def test_native_sent_speech_worker_uses_same_authenticated_mac_context(
         assert body["event_id"].startswith("omni_sent_")
         assert type(body["sent_at_us"]) is int
         if status == 200:
-            assert session.native_spoken_context_delivered == 1
-            assert not session.closed
+            assert session.native_spoken_context_delivered == (outcome == "delivered")
+            assert session.native_spoken_context_dropped == (outcome == "drop")
+            assert session._context_wakeup.is_set() is (outcome == "delivered")
+            assert len(requests) == 1 and not session.closed
+            if outcome == "ok":
+                completed.clear()
+                added = {"ephemeral_context_added": True}
+                session._queue_sent_text("response_02", "A fresh reply")
+                await asyncio.wait_for(completed.wait(), timeout=1)
+                assert [request[2]["model_text"] for request in requests] == [
+                    "A friendly greeting", "A fresh reply",
+                ]
+                assert session.native_spoken_context_delivered == 1
+                assert session.native_spoken_context_dropped == 0
+                assert session._context_wakeup.is_set()
         else:
             await asyncio.wait_for(worker, timeout=1)
             assert session.closed

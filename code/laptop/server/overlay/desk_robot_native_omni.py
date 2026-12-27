@@ -1523,6 +1523,7 @@ class NativeOmniSession:
                         if outcome == "delivered":
                             self.native_spoken_context_delivered += 1
                             self._context_wakeup.set()
+                        if outcome in ("delivered", "ok"):
                             continue
             except asyncio.CancelledError:
                 raise
