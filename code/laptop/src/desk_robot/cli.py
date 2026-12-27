@@ -413,6 +413,72 @@ async def _request_pet(client: httpx.AsyncClient, args: argparse.Namespace) -> o
                 result = await client.get(
                     f"/v1/pet/{robot}/reminders", params=params, timeout=8,
                 )
+        elif cmd == "context":
+            result = await client.get(f"/v1/pet/{robot}/context", timeout=8)
+        elif cmd == "ideas":
+            if args.dismiss is not None:
+                idea_id = _require_path_id(args.dismiss, "idea ID", _PATH_INTENT_ID)
+                result = await client.delete(
+                    f"/v1/pet/{robot}/ideas/{idea_id}", timeout=8,
+                )
+            elif args.add:
+                result = await client.post(
+                    f"/v1/pet/{robot}/ideas",
+                    json={
+                        "summary": args.add,
+                        "context_tags": list(args.tag or ()),
+                        "ttl_s": args.ttl_s,
+                    },
+                    timeout=8,
+                )
+            else:
+                result = await client.get(f"/v1/pet/{robot}/ideas", timeout=8)
+        elif cmd == "habits":
+            if args.key is not None:
+                raw_val = args.value
+                try:
+                    parsed_val: object = json.loads(raw_val) if raw_val is not None else None
+                except ValueError:
+                    parsed_val = raw_val
+                result = await client.post(
+                    f"/v1/pet/{robot}/habits",
+                    json={"key": args.key, "value": parsed_val, "source": args.source},
+                    timeout=8,
+                )
+            else:
+                result = await client.get(f"/v1/pet/{robot}/habits", timeout=8)
+        elif cmd == "forget":
+            result = await client.post(
+                f"/v1/pet/{robot}/forget",
+                json={"event_ids": list(args.event_id)},
+                timeout=8,
+            )
+        elif cmd == "attention":
+            result = await client.post(
+                f"/v1/pet/{robot}/attention",
+                json={
+                    "idle_seconds": args.idle_seconds,
+                    "app_switch_count": args.app_switches,
+                    "focus_active": bool(args.focus_active),
+                },
+                timeout=8,
+            )
+        elif cmd == "constraints":
+            if args.expected_revision is not None:
+                result = await client.post(
+                    f"/v1/pet/{robot}/constraints",
+                    json={
+                        "expected_revision": args.expected_revision,
+                        "backoff_enabled": bool(args.backoff_enabled),
+                        "dedup_window_s": args.dedup_window_s,
+                        "max_utterance_chars": args.max_utterance_chars,
+                        "activity_interval_s": args.activity_interval_s,
+                        "note": args.note,
+                    },
+                    timeout=8,
+                )
+            else:
+                result = await client.get(f"/v1/pet/{robot}/constraints", timeout=8)
         else:
             raise ValueError(f"Unknown pet action: {cmd}")
     result.raise_for_status()
@@ -542,6 +608,53 @@ def _add_pet_subparser(sub: argparse._SubParsersAction) -> None:
         "--role", choices=("human", "observation", "initiative"), default="human",
     )
     turn_cmd.add_argument("--undirected", action="store_true")
+    context_cmd = pet_sub.add_parser(
+        "context", parents=[json_parent],
+        help="Show live bounded working context for a pet",
+    )
+    context_cmd.add_argument("robot")
+    ideas_cmd = pet_sub.add_parser(
+        "ideas", parents=[json_parent],
+        help="List, add, or dismiss short-lived local ideas",
+    )
+    ideas_cmd.add_argument("robot")
+    ideas_cmd.add_argument("--add", default=None)
+    ideas_cmd.add_argument("--tag", action="append", default=[])
+    ideas_cmd.add_argument("--ttl-s", type=float, default=3600.0)
+    ideas_cmd.add_argument("--dismiss", default=None)
+    habits_cmd = pet_sub.add_parser(
+        "habits", parents=[json_parent],
+        help="List or set learned habits for a pet",
+    )
+    habits_cmd.add_argument("robot")
+    habits_cmd.add_argument("--key", default=None)
+    habits_cmd.add_argument("--value", default=None)
+    habits_cmd.add_argument("--source", default="operator")
+    forget_cmd = pet_sub.add_parser(
+        "forget", parents=[json_parent],
+        help="Forget linked ideas, reminders, and cues for given event IDs",
+    )
+    forget_cmd.add_argument("robot")
+    forget_cmd.add_argument("event_id", nargs="+")
+    attn_cmd = pet_sub.add_parser(
+        "attention", parents=[json_parent],
+        help="Post advisory-only Mac attention signal for a pet",
+    )
+    attn_cmd.add_argument("robot")
+    attn_cmd.add_argument("--idle-seconds", type=float, default=None)
+    attn_cmd.add_argument("--app-switches", type=int, default=0)
+    attn_cmd.add_argument("--focus-active", action="store_true")
+    constraints_cmd = pet_sub.add_parser(
+        "constraints", parents=[json_parent],
+        help="Inspect or update optional BehaviorConstraints for a pet",
+    )
+    constraints_cmd.add_argument("robot")
+    constraints_cmd.add_argument("--expected-revision", type=int, default=None)
+    constraints_cmd.add_argument("--backoff-enabled", action="store_true")
+    constraints_cmd.add_argument("--dedup-window-s", type=float, default=0.0)
+    constraints_cmd.add_argument("--max-utterance-chars", type=int, default=None)
+    constraints_cmd.add_argument("--activity-interval-s", type=float, default=None)
+    constraints_cmd.add_argument("--note", default="constraints_update")
 
 
 def _build_parser() -> argparse.ArgumentParser:

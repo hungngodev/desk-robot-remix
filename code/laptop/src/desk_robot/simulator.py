@@ -12,7 +12,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from .command_framing import drive_arguments, expected_ack, validate_command
-from .proactive_brain import ACTIVE_TOOLS, BrainDecision
+from .proactive_brain import ACTIVE_TOOLS, BrainDecision, ToolCall
 from .transport import HeadError
 from .vision import Detection, SceneChange
 
@@ -71,6 +71,7 @@ class SimulatedHead:
         self.fail_snapshot = False
         self.fail_status = False
         self.show_target = True
+        self.expression_style: dict[str, object] | None = None
         self._body_replay: dict | None = None
         # Synthetic floor classifications, not calibrated VL53L0X measurements.
         self._floor_safe = [True] * 4
@@ -250,6 +251,20 @@ class SimulatedHead:
             image.save(out, "JPEG")
             return out.getvalue()
 
+    async def set_expression_style(self, style: object) -> dict[str, object]:
+        if hasattr(style, "as_dict"):
+            payload = dict(style.as_dict())
+        elif isinstance(style, Mapping):
+            payload = {
+                "blink_cadence_s": float(style["blink_cadence_s"]),
+                "gaze_curiosity": float(style["gaze_curiosity"]),
+                "resting_mood": str(style["resting_mood"]),
+            }
+        else:
+            raise ValueError("Unsupported expression style payload")
+        self.expression_style = payload
+        return {"ok": True, "robot_id": self.id, "expression_style": dict(payload)}
+
 
 class SimulationVision:
     async def detect(self, jpeg, label):
@@ -272,8 +287,15 @@ class SimulatedSpeaker:
     # It does not assert any physical decoder, DMA, or loudspeaker state.
     supports_permission_checks = True
 
-    def __init__(self, *, max_history: int | None = DEFAULT_MAX_SIMULATOR_HISTORY):
+    def __init__(
+        self,
+        *,
+        max_history: int | None = DEFAULT_MAX_SIMULATOR_HISTORY,
+        confirm_playback: bool = False,
+    ):
         self._max_history = _validate_max_history(max_history)
+        self._confirm_playback = bool(confirm_playback)
+        self.last_playback_confirmed = False
         self.spoken = []
 
     @asynccontextmanager
@@ -281,16 +303,77 @@ class SimulatedSpeaker:
         yield
 
     async def say(self, robot, text, *, permission_check=None):
+        self.last_playback_confirmed = False
         if permission_check is not None and not permission_check():
             raise RuntimeError("Simulated speech permission revoked")
         _append_bounded(self.spoken, (robot.id, text), self._max_history)
+        self.last_playback_confirmed = self._confirm_playback
 
 
 class SimulatedChat:
     """Deterministic local chat matching the real BrainDecision endpoint contract."""
 
+    def __init__(self, *, decisions: Sequence[BrainDecision] | None = None):
+        self._decisions: list[BrainDecision] = list(decisions or ())
+
     async def reply(self, history):
         return "I see a candy on the desk." if len(history) <= 2 else "That looks interesting."
+
+    @staticmethod
+    def _default_tool_call(
+        text: str,
+        active_target: str | None,
+        tools: Sequence[str],
+        turn_generation: int,
+    ) -> ToolCall | None:
+        lowered = text.casefold()
+        if "look" in tools and any(k in lowered for k in ("look", "see what", "check camera")):
+            return ToolCall(
+                call_id=f"sim-look-{turn_generation}",
+                name="look",
+                arguments={"focus": active_target, "question": text[:280]},
+                turn_generation=turn_generation,
+            )
+        if "recall" in tools and any(k in lowered for k in ("remember", "recall", "last time")):
+            return ToolCall(
+                call_id=f"sim-recall-{turn_generation}",
+                name="recall",
+                arguments={"op": "search", "query": active_target or text[:120], "limit": 5},
+                turn_generation=turn_generation,
+            )
+        if "remind" in tools and "remind" in lowered:
+            return ToolCall(
+                call_id=f"sim-remind-{turn_generation}",
+                name="remind",
+                arguments={
+                    "op": "list" if "list" in lowered else "create",
+                    "trigger_query": active_target or "observation",
+                    "message": text[:240],
+                },
+                turn_generation=turn_generation,
+            )
+        if "idea" in tools and "idea" in lowered:
+            return ToolCall(
+                call_id=f"sim-idea-{turn_generation}",
+                name="idea",
+                arguments={"op": "save", "summary": text[:240]},
+                turn_generation=turn_generation,
+            )
+        if "approach" in tools and any(k in lowered for k in ("approach", "go to", "move to")):
+            return ToolCall(
+                call_id=f"sim-approach-{turn_generation}",
+                name="approach",
+                arguments={"target": active_target or "target"},
+                turn_generation=turn_generation,
+            )
+        if "express" in tools and any(k in lowered for k in ("smile", "happy", "express")):
+            return ToolCall(
+                call_id=f"sim-express-{turn_generation}",
+                name="express",
+                arguments={"mood": "happy"},
+                turn_generation=turn_generation,
+            )
+        return None
 
     async def decide(
         self,
@@ -298,7 +381,26 @@ class SimulatedChat:
         tools: Sequence[str] = ACTIVE_TOOLS,
         *,
         turn_generation: int = 0,
+        images: Sequence[bytes] | None = None,
     ) -> BrainDecision:
+        if self._decisions:
+            nxt = self._decisions.pop(0)
+            return BrainDecision(
+                action=nxt.action,
+                text=nxt.text,
+                mood=nxt.mood,
+                tool_calls=tuple(
+                    ToolCall(
+                        call_id=c.call_id,
+                        name=c.name,
+                        arguments=c.arguments,
+                        turn_generation=c.turn_generation or turn_generation,
+                    )
+                    for c in nxt.tool_calls
+                ),
+                active_target=nxt.active_target,
+                turn_generation=nxt.turn_generation or turn_generation,
+            )
         target = context.get("active_target")
         active_target = target if isinstance(target, str) and target.strip() else None
         text = str(context.get("text", "")).strip()
@@ -306,6 +408,16 @@ class SimulatedChat:
             return BrainDecision(
                 action="silence", active_target=active_target, turn_generation=turn_generation,
             )
+        tool_results = context.get("tool_results")
+        if not tool_results:
+            auto_call = self._default_tool_call(text, active_target, tools, turn_generation)
+            if auto_call is not None:
+                return BrainDecision(
+                    action="tool",
+                    tool_calls=(auto_call,),
+                    active_target=active_target,
+                    turn_generation=turn_generation,
+                )
         reply_text = (
             "I see a candy on the desk."
             if active_target is None

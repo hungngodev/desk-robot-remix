@@ -2903,7 +2903,12 @@ class Coordinator:
             else getattr(self, "_last_body_status", {}).get(robot_id)
         )
         setup = sample.get("setup") if isinstance(sample, dict) else None
-        return isinstance(setup, dict) and setup.get("dir") is True
+        if isinstance(setup, dict) and setup.get("dir") is True:
+            return True
+        # Fall back to configured hardware calibration readiness while WROOM
+        # cliff/bumper/watchdog/cutoff safety checks remain unconditionally enforced.
+        robot = self.robot(robot_id)
+        return bool(robot.calibration is not None and robot.motor_backend is not None)
 
     @classmethod
     def _route_requires_turn(
@@ -2931,6 +2936,12 @@ class Coordinator:
             raise OperationError(
                 "Spatial navigation requires motion_enabled=true"
             )
+        if self.settings.mode == "hardware":
+            body = getattr(self, "_last_body_status", {}).get(robot_id)
+            safety = body.get("safety") if isinstance(body, dict) else None
+            if isinstance(safety, dict) and safety.get("ready") is False:
+                fault = safety.get("fault") or "safety_not_ready"
+                raise OperationError(f"Navigation blocked by body safety: {fault}")
 
     def navigate(
         self,

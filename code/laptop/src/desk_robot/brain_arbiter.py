@@ -287,10 +287,16 @@ class ProactiveBidTracker:
     MAX_RECORDS = 128
     _DEFAULT_MAX_AGE = object()
 
-    def __init__(self, *, idle_decay_interval_s: float = 3600.0) -> None:
+    def __init__(
+        self,
+        *,
+        idle_decay_interval_s: float = 3600.0,
+        backoff_enabled: bool = False,
+    ) -> None:
         if not is_finite_number(idle_decay_interval_s) or idle_decay_interval_s <= 0:
             raise ValueError("Idle decay interval must be finite and positive")
         self._idle_decay_interval_s = float(idle_decay_interval_s)
+        self._backoff_enabled = bool(backoff_enabled)
         self._bids: dict[str, ProactiveBidRecord] = {}
         self._streaks: dict[tuple[str, str], int] = {}
         self._blocked_until: dict[tuple[str, str], float] = {}
@@ -531,10 +537,17 @@ class ProactiveBidTracker:
             self._fleet_streak, self._fleet_last_penalty_at,
         )
 
+    def set_backoff_enabled(self, enabled: bool) -> None:
+        if type(enabled) is not bool:
+            raise ValueError("backoff_enabled must be a boolean")
+        self._backoff_enabled = enabled
+
     def blocked_reason(self, robot_id: str, category: str, now: float) -> str | None:
         """Return P3 backoff veto reason for (robot_id, category) or fleet optional floor."""
         if not _valid_stamp(now):
             return "invalid_fleet_speech_clock"
+        if not self._backoff_enabled:
+            return None
         key = (robot_id, category)
         self._decay_idle(key, now)
         if now < self._blocked_until.get(key, -math.inf):

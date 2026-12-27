@@ -80,14 +80,157 @@ PRIVATE_CONTEXT_KEYS: frozenset[str] = frozenset({
     "standing_intents",
     "reminders",
     "ideas",
+    "preferences",
     "operator_curated_preferences",
     "mac_context",
+    "mac_attention_advisory",
     "interaction_cues",
 })
 PRIVATE_HISTORY_MARKERS: tuple[str, ...] = (
     "opt-in private past memory",
     *sorted(PRIVATE_CONTEXT_KEYS),
 )
+
+TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
+    "look": {
+        "description": (
+            "Capture a fresh frame from the robot camera and optionally ask "
+            "the local VLM a visual question."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "focus": {
+                    "type": ["string", "null"],
+                    "maxLength": 80,
+                    "description": "Optional object or region to focus on.",
+                },
+                "question": {
+                    "type": ["string", "null"],
+                    "maxLength": 280,
+                    "description": "Optional visual question for the local VLM.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    "recall": {
+        "description": (
+            "Two-step local memory lookup: search returns compact snippets, "
+            "standing intents, and sightings; read fetches full episode details."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "op": {"type": "string", "enum": ["search", "read"], "default": "search"},
+                "query": {
+                    "type": ["string", "null"],
+                    "maxLength": 240,
+                    "description": "Search query for op='search'.",
+                },
+                "event_ids": {
+                    "type": "array",
+                    "items": {"type": "string", "maxLength": 96},
+                    "maxItems": 10,
+                    "description": "Episode IDs to expand for op='read'.",
+                },
+                "limit": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5},
+            },
+            "additionalProperties": False,
+        },
+    },
+    "express": {
+        "description": (
+            "Update the robot's OLED face mood and optionally push compact "
+            "idle expression timing."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "mood": {
+                    "type": "string",
+                    "enum": ["neutral", "happy", "thinking", "surprised"],
+                },
+                "style_update": {
+                    "type": ["object", "null"],
+                    "properties": {
+                        "blink_cadence_s": {"type": "number", "minimum": 1.5, "maximum": 12.0},
+                        "gaze_curiosity": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                        "resting_mood": {
+                            "type": "string",
+                            "enum": ["neutral", "happy", "thinking", "surprised"],
+                        },
+                    },
+                    "additionalProperties": False,
+                },
+            },
+            "required": ["mood"],
+            "additionalProperties": False,
+        },
+    },
+    "remind": {
+        "description": (
+            "Manage standing reminders (create, update, cancel, or list). "
+            "Requires a directed user request."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "op": {
+                    "type": "string",
+                    "enum": ["create", "update", "cancel", "list"],
+                    "default": "create",
+                },
+                "intent_id": {"type": ["string", "null"], "maxLength": 96},
+                "trigger_kind": {"type": "string", "maxLength": 64, "default": "observation"},
+                "trigger_query": {"type": ["string", "null"], "maxLength": 240},
+                "message": {"type": ["string", "null"], "maxLength": 240},
+                "deadline_at": {"type": ["number", "null"], "minimum": 0},
+                "scope": {"type": "string", "enum": ["private", "shared"], "default": "private"},
+                "identity_uncertain": {"type": "boolean", "default": False},
+                "bystander_present": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+    },
+    "idea": {
+        "description": "Save, revisit, or retire a short-lived local idea or thought.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "op": {
+                    "type": "string",
+                    "enum": ["save", "revisit", "retire"],
+                    "default": "save",
+                },
+                "idea_id": {"type": ["string", "null"], "maxLength": 96},
+                "summary": {"type": ["string", "null"], "maxLength": 240},
+                "context_tags": {
+                    "type": "array",
+                    "items": {"type": "string", "maxLength": 32},
+                    "maxItems": 8,
+                },
+                "extend_ttl_s": {"type": ["number", "null"], "minimum": 60, "maximum": 86400},
+            },
+            "additionalProperties": False,
+        },
+    },
+    "approach": {
+        "description": (
+            "Plan and, when motion is active with an anchored pose, run a "
+            "bounded navigation approach to a target. Never authorizes pickup."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "maxLength": 80},
+                "max_steps": {"type": ["integer", "null"], "minimum": 1, "maximum": 12},
+            },
+            "required": ["target"],
+            "additionalProperties": False,
+        },
+    },
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,7 +248,7 @@ class InteractionTurn:
 
     robot_id: str
     turn_generation: int
-    role: Literal["human", "pet", "tool", "event"]
+    role: Literal["human", "observation", "initiative", "pet", "tool", "event"]
     text: str
     priority: int = PRIORITY_HUMAN_SPEECH
     active_target: str | None = None
