@@ -14,6 +14,9 @@ from typing import Any
 import httpx
 
 from .json_strict import loads_strict
+from .sensor_event_contract import is_uint
+
+_MAX_VOICE_EVENT_INT = (1 << 63) - 1
 
 
 def _defer_end_for_active_peer(
@@ -211,8 +214,7 @@ class VoiceEventListener:
         )
         response.raise_for_status()
         data = response.json()
-        if (not isinstance(data, dict) or type(data.get("cursor")) is not int
-                or not 0 <= data["cursor"] <= 0x7fffffffffffffff
+        if (not isinstance(data, dict) or not is_uint(data.get("cursor"), _MAX_VOICE_EVENT_INT)
                 or type(data.get("reset")) is not bool
                 or type(data.get("lost")) is not bool
                 or not isinstance(data.get("events"), list)
@@ -248,8 +250,7 @@ class VoiceEventListener:
             or len(generations) > len(self.robot_ids)
             or any(
                 type(robot_id) is not str or robot_id not in self.robot_ids
-                or type(generation) is not int
-                or not 0 <= generation <= 0x7fffffffffffffff
+                or not is_uint(generation, _MAX_VOICE_EVENT_INT)
                 for robot_id, generation in generations.items()
             )
         ):
@@ -275,12 +276,13 @@ class VoiceEventListener:
             if not isinstance(parsed, dict) or len(parsed) > 128:
                 raise ValueError("Invalid voice event timestamp metadata")
             for key, value in parsed.items():
-                if (not key.isascii() or not key.isdecimal() or len(key) > 19
-                        or not 0 <= int(key) <= 0x7fffffffffffffff
-                        or str(int(key)) != key or type(value) is not int
-                        or not 0 <= value <= 0x7fffffffffffffff):
+                if not key.isascii() or not key.isdecimal() or len(key) > 19:
                     raise ValueError("Invalid voice event timestamp metadata")
-                timestamps[int(key)] = value
+                sequence = int(key)
+                if (not is_uint(sequence, _MAX_VOICE_EVENT_INT)
+                        or str(sequence) != key or not is_uint(value, _MAX_VOICE_EVENT_INT)):
+                    raise ValueError("Invalid voice event timestamp metadata")
+                timestamps[sequence] = value
         # Response-local provenance is committed only with successful bootstrap.
         data["_bridge_session_id"] = session
         data["_event_timestamps_us"] = timestamps
@@ -391,17 +393,14 @@ class VoiceEventListener:
                     or event.get("kind") not in (
                         "normal", "group", "speech_start", "speech_end"
                     )
-                    or (self.require_turn_generations and type(
-                        event.get("voice_turn_generation")) is not int)
-                    or ("voice_turn_generation" in event and (
-                        type(event["voice_turn_generation"]) is not int
-                        or not 0 <= event["voice_turn_generation"] <= 0x7fffffffffffffff
-                    ))
+                    or (
+                        (self.require_turn_generations or "voice_turn_generation" in event)
+                        and not is_uint(event.get("voice_turn_generation"), _MAX_VOICE_EVENT_INT)
+                    )
                     or ("bridge_session_id" in event
                         and event["bridge_session_id"] != data["_bridge_session_id"])
                     or ("source_event_at_us" in event and (
-                        type(event["source_event_at_us"]) is not int
-                        or not 0 <= event["source_event_at_us"] <= 0x7fffffffffffffff
+                        not is_uint(event["source_event_at_us"], _MAX_VOICE_EVENT_INT)
                         or (event["seq"] in data["_event_timestamps_us"]
                             and event["source_event_at_us"]
                             != data["_event_timestamps_us"][event["seq"]])
