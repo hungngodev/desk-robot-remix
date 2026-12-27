@@ -71,6 +71,11 @@ def is_uint(value: object, upper: int) -> TypeGuard[int]:
     return is_int_in_range(value, 0, upper)
 
 
+def uint32_is_newer(current: int, previous: int) -> bool:
+    """Order validated uint32 counters, rejecting duplicates and ambiguous half-range jumps."""
+    return 0 < ((current - previous) & 0xffffffff) < 0x80000000
+
+
 def _fresh_floor_ranges(
     ranges: object, imu: object, *, request_elapsed_ms: object = 0,
 ) -> tuple[int, ...]:

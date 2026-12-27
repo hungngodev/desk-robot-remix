@@ -15,6 +15,7 @@ from .sensor_event_contract import (
     is_int_in_range,
     is_uint,
     is_valid_fuel_measurement,
+    uint32_is_newer,
 )
 
 
@@ -63,12 +64,7 @@ def fresh_aux_acquisition(
             or not 0 <= elapsed_ms < max_age_ms
             or age + elapsed_ms >= max_age_ms):
         return False
-    if previous_seq is None:
-        return True
-    # Unsigned half-range ordering accepts genuine uint32 sequence rollover,
-    # but rejects duplicate and reordered old observations.
-    delta = (seq - previous_seq) & 0xffffffff
-    return 0 < delta < 0x80000000
+    return previous_seq is None or uint32_is_newer(seq, previous_seq)
 
 
 def aux_boot_epoch(data: dict[str, Any]) -> int | None:
