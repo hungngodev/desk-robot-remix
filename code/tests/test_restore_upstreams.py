@@ -175,14 +175,32 @@ def test_hidden_index_edits_preserved(tmp_path, monkeypatch, flag):
     assert git(path, "symbolic-ref", "HEAD")
 
 
-def test_cached_pin_restores_without_network(tmp_path, monkeypatch):
-    path = tmp_path / "upstream/source"
+@pytest.mark.parametrize(("folder", "utf8"), [
+    ("Desk project", "0"),
+    ("Đồ án", "0"),
+    ("Đồ án", "1"),
+])
+def test_cached_pin_restores_without_network(tmp_path, monkeypatch, folder, utf8):
+    root = tmp_path / folder
+    path = root / "upstream/source"
     pin = repository(path)
     (path / "tracked").write_text("newer upstream version")
     git(path, "commit", "-qam", "newer")
-    configure(tmp_path, monkeypatch, commit=pin)
-    restore.main()
+    configure(root, monkeypatch, commit=pin)
+    script = root / "scripts/restore_upstreams.py"
+    script.parent.mkdir()
+    script.write_bytes(Path(restore.__file__).read_bytes())
+
+    result = subprocess.run(
+        [sys.executable, "scripts/restore_upstreams.py"], cwd=root,
+        env={**os.environ, "LC_ALL": "C", "PYTHONCOERCECLOCALE": "0", "PYTHONUTF8": utf8},
+        capture_output=True, text=True, timeout=30,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"Verified source at {pin[:12]}" in result.stdout
     assert git(path, "rev-parse", "HEAD") == pin
+    assert git(path, "status", "--porcelain") == ""
     assert (path / "tracked").read_text() == "original"
 
 
