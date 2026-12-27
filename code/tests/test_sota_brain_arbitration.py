@@ -1572,22 +1572,41 @@ async def _run_drx3218_schedule(
     import random
     from contextlib import asynccontextmanager
 
+    from desk_robot import (
+        api_native_omni_routes,
+        attention,
+        config,
+        conversation,
+        memory,
+        multimodal,
+        sleep_clock,
+    )
     from desk_robot import pet as pet_module
     from desk_robot.api import create_app
 
     run_fleet = copy.deepcopy(fleet)
 
-    real_mono = time.monotonic
-    real_cont = pet_module.continuous_monotonic
-    real_wall = pet_module.time.time
-    clocks = {"mono": 0.0, "cont": 0.0, "wall": 0.0}
-    monkeypatch.setattr(pet_module.time, "monotonic", lambda: real_mono() + clocks["mono"])
-    monkeypatch.setattr(pet_module.time, "time", lambda: real_wall() + clocks["wall"])
-    monkeypatch.setattr(pet_module, "continuous_monotonic", lambda: real_cont() + clocks["cont"])
+    # Advance evidence time only at the replay's barriers. The scheduler's
+    # real timeouts still detect a stuck speaker or database worker.
+    clocks = {"mono": time.monotonic(), "cont": sleep_clock.continuous_monotonic(),
+              "wall": time.time()}
+    clock = SimpleNamespace(**{
+        **vars(time),
+        "monotonic": lambda: clocks["mono"],
+        "monotonic_ns": lambda: int(clocks["mono"] * 1_000_000_000),
+        "time": lambda: clocks["wall"],
+    })
+    for module in (api_native_omni_routes, attention, config, conversation,
+                   memory, multimodal, pet_module):
+        monkeypatch.setattr(module, "time", clock)
+    monkeypatch.setattr(
+        sleep_clock, "continuous_monotonic_sample", lambda: (clocks["cont"], True),
+    )
 
     omni, bridge, c1, c2, peer, sent, fail_stop = _build_drx3218_native_harness(monkeypatch)
-    monkeypatch.setattr(omni.time, "monotonic", lambda: real_mono() + clocks["mono"])
-    monkeypatch.setattr(bridge, "lease_until", 1_000_000.0)
+    monkeypatch.setattr(omni, "time", clock)
+    monkeypatch.setattr(omni, "continuous_monotonic", lambda: clocks["cont"])
+    monkeypatch.setattr(bridge, "lease_until", clocks["mono"] + 10_000.0)
 
     if mutant == "omit_evidence_permitted":
         monkeypatch.setattr(pet_module.ProactiveEvidence, "permitted", lambda self: True)
@@ -1643,6 +1662,13 @@ async def _run_drx3218_schedule(
 
         def now_cont() -> float:
             return pet_module.continuous_monotonic()
+
+        def next_asr_stamp_us() -> int:
+            # A human reply follows the exact send/confirmation boundary,
+            # even when both clocks are frozen between scheduled steps.
+            clocks["mono"] += 0.001
+            clocks["cont"] += 0.001
+            return int(now_mono() * 1_000_000)
 
         async def controlled_aux_status():
             fuel_seq[0] += 1
@@ -1798,6 +1824,8 @@ async def _run_drx3218_schedule(
                 assert pet.memory.count("robot-01") == prior_mem, diag
             if expected_neutral and mutant is None:
                 assert pet.proactive_bids.streak("robot-01", "person") <= prior_streak, diag
+            if not expected_neutral and mutant is None:
+                assert len(speaker.spoken) == prior_spoken + 1, diag
 
         for round_idx, (scenario_kind, post_action) in enumerate(schedule):
             clocks["mono"] += 15.0
@@ -1966,7 +1994,7 @@ async def _run_drx3218_schedule(
                             if post_action == "heard_engage"
                             else "Not now, stop asking."
                         )
-                        us = int(now_mono() * 1_000_000)
+                        us = next_asr_stamp_us()
                         resp = await client.post(
                             "/v1/pet/robot-01/omni-heard",
                             headers=tool_headers,
@@ -1987,6 +2015,7 @@ async def _run_drx3218_schedule(
                                 == prior_streak + 1
                             )
                             event_id_seq[0] += 1
+                            late_us = next_asr_stamp_us()
                             late = await client.post(
                                 "/v1/pet/robot-01/omni-heard",
                                 headers=tool_headers,
@@ -1994,8 +2023,8 @@ async def _run_drx3218_schedule(
                                     "native_turn": 0,
                                     "event_id": f"omni_{'a' * 12}_{event_id_seq[0]:020d}",
                                     "transcript": "Not now!",
-                                    "accepted_at_us": us + 10,
-                                    "audio_committed_at_us": us + 10,
+                                    "accepted_at_us": late_us,
+                                    "audio_committed_at_us": late_us,
                                     "voice_turn_generation": state.generation,
                                 },
                             )
@@ -2011,7 +2040,7 @@ async def _run_drx3218_schedule(
                     else:
                         # Bare backchannel keeps bid open; sweep after 60s advances once.
                         event_id_seq[0] += 1
-                        us = int(now_mono() * 1_000_000)
+                        us = next_asr_stamp_us()
                         bc = await client.post(
                             "/v1/pet/robot-01/omni-heard",
                             headers=tool_headers,
@@ -2073,12 +2102,14 @@ async def test_drx3218_seeded_proactive_bid_fuel_peer_admission_replay(
     ]
     schedule.append(("non_fuel_positive", "heard_engage"))
 
-    trace_a = await _run_drx3218_schedule(
-        fleet, tmp_path / "run_a", tokens, monkeypatch, seed=seed, schedule=schedule,
-    )
-    trace_b = await _run_drx3218_schedule(
-        fleet, tmp_path / "run_b", tokens, monkeypatch, seed=seed, schedule=schedule,
-    )
+    with monkeypatch.context() as replay:
+        trace_a = await _run_drx3218_schedule(
+            fleet, tmp_path / "run_a", tokens, replay, seed=seed, schedule=schedule,
+        )
+    with monkeypatch.context() as replay:
+        trace_b = await _run_drx3218_schedule(
+            fleet, tmp_path / "run_b", tokens, replay, seed=seed, schedule=schedule,
+        )
     assert trace_a == trace_b, (
         f"Non-deterministic seeded trace for seed={seed}: {trace_a} != {trace_b}"
     )
@@ -2090,8 +2121,6 @@ async def test_drx3218_explicit_boundaries_and_stop_failure_oracle(
 ):
     """DRX-3218 (#625): exact clock boundaries (0.499/0.500/0.501s), suspend, STOP fail, P2."""
     from contextlib import asynccontextmanager
-
-    from desk_robot import pet as pet_module
 
     # 1. Explicit causal boundary matrix across fresh, exact 0.500s, >0.500s, suspend & P2.
     boundary_schedule = [
@@ -2105,19 +2134,18 @@ async def test_drx3218_explicit_boundaries_and_stop_failure_oracle(
         ("non_fuel_positive", "backchannel_sweep"),
         ("fresh_fuel", "heard_engage"),
     ]
-    trace = await _run_drx3218_schedule(
-        fleet, tmp_path / "boundaries", tokens, monkeypatch,
-        seed=3218, schedule=boundary_schedule,
-    )
+    with monkeypatch.context() as replay:
+        trace = await _run_drx3218_schedule(
+            fleet, tmp_path / "boundaries", tokens, replay,
+            seed=3218, schedule=boundary_schedule,
+        )
     assert trace[-1][0] == "restarted"
 
     # 2. Explicit failed terminal STOP in native admission retains _output_owner_unverified.
-    clocks = {"mono": 2000.0, "cont": 6000.0}
-    monkeypatch.setattr(pet_module.time, "monotonic", lambda: clocks["mono"])
-    monkeypatch.setattr(pet_module, "continuous_monotonic", lambda: clocks["cont"])
     omni, bridge, c1, c2, _peer, _sent, fail_stop = _build_drx3218_native_harness(monkeypatch)
-    monkeypatch.setattr(omni.time, "monotonic", lambda: clocks["mono"])
-    monkeypatch.setattr(bridge, "lease_until", 1_000_000.0)
+    monkeypatch.setattr(omni, "time", SimpleNamespace(monotonic=lambda: 2000.0))
+    monkeypatch.setattr(omni, "continuous_monotonic", lambda: 6000.0)
+    monkeypatch.setattr(bridge, "lease_until", 12_000.0)
 
     class FailStopSpeaker(SimulatedSpeaker):
         supports_permission_checks = True
