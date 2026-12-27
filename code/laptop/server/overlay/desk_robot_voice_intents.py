@@ -1087,6 +1087,9 @@ def _ground_latest_pickup(result: dict) -> dict | None:
     fact = {"source": "mac_pickup_job",
             "state": state if result.get("available") is True else "none",
             "physical_grasp_verified": False}
+    if (fact["state"] in ("failed", "cancelled")
+            and result.get("_desk_robot_pickup_hold_contact_low") is True):
+        fact["hold_unverified_reason"] = "jaw_contact_below_threshold"
     if fact["state"] == "succeeded":
         # Only the completed Job result identifies the target. The latest
         # success says nothing about a pickup of the other object.
