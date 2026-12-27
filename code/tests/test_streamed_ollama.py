@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from desk_robot.config import ModelEndpointConfig
 from desk_robot.conversation import Conversation, KokoroHeadSpeaker, OllamaChat
 from desk_robot.simulator import SimulatedSpeaker
 from desk_robot.streamed_ollama import join_spoken_segments, ollama_speech_segments
@@ -65,15 +66,17 @@ async def test_streamed_speech_never_relabels_tool_or_nonassistant_content(frame
 
 
 async def test_actual_ollama_http_stream_is_sentence_incremental():
-    settings = SimpleNamespace(ollama_url="http://ollama.local:23174", ollama_model="desk-text")
+    settings = SimpleNamespace(
+        model_endpoint=ModelEndpointConfig(url="http://ollama.local:23174", model="desk-text"),
+    )
     history = [{"role": "system", "content": "Reply briefly."}, {"role": "user", "content": "Hi!"}]
     seen = []
 
     def respond(request):
         assert request.method == "POST"
-        assert str(request.url) == f"{settings.ollama_url}/api/chat"
+        assert str(request.url) == f"{settings.model_endpoint.url}/api/chat"
         payload = json.loads(request.content)
-        assert payload["model"] == settings.ollama_model
+        assert payload["model"] == settings.model_endpoint.model
         assert payload["messages"] == history
         assert payload["stream"] is True and payload["think"] is False
         seen.append("request")
@@ -268,7 +271,7 @@ async def test_retired_group_streams_leave_room_for_an_operator(settings, monkey
             assert not await asyncio.wait_for(invite(), 1)
         with pytest.raises(RuntimeError, match="cleanup pending"):
             await asyncio.wait_for(c.run(ids, "another", 1), 1)
-        assert invitations == [True] and c._group_budget.remaining(2) == 4
+        assert invitations == [True]
         assert not c.session_lock.locked() and not closed
     finally:
         release.set()
@@ -489,8 +492,7 @@ async def test_ollama_proactive_uses_real_json_schema_and_one_model_call():
         })
 
     settings = SimpleNamespace(
-        ollama_url="http://ollama.local:11434",
-        ollama_model="local",
+        model_endpoint=ModelEndpointConfig(url="http://ollama.local:11434", model="local"),
     )
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(handle)
@@ -531,8 +533,7 @@ async def test_ollama_proactive_refuses_invalid_actions_and_tool_requests(output
         transport=httpx.MockTransport(handle)
     ) as client:
         chat = OllamaChat(SimpleNamespace(
-            ollama_url="http://ollama.local:11434",
-            ollama_model="local",
+            model_endpoint=ModelEndpointConfig(url="http://ollama.local:11434", model="local"),
         ), client)
         with pytest.raises(RuntimeError, match="Invalid proactive model decision"):
             await chat.proactive_decision([
@@ -553,7 +554,9 @@ async def test_ollama_proactive_refuses_duplicate_keys_and_nonfinite_json(raw_js
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         chat = OllamaChat(
-            SimpleNamespace(ollama_url="http://ollama.local:11434", ollama_model="local"),
+            SimpleNamespace(
+                model_endpoint=ModelEndpointConfig(url="http://ollama.local:11434", model="local"),
+            ),
             client,
         )
         with pytest.raises(RuntimeError, match="Malformed proactive model decision"):
@@ -853,7 +856,7 @@ async def test_failed_ollama_terminal_aborts_head_and_keeps_only_sent_private_te
 
     store = MemoryStore(tmp_path, [robot.id for robot in settings.robots])
     model_settings = SimpleNamespace(
-        ollama_url="http://ollama.local:11434", ollama_model="qwen3",
+        model_endpoint=ModelEndpointConfig(url="http://ollama.local:11434", model="qwen3"),
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         chat = OllamaChat(model_settings, client)

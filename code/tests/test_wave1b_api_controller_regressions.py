@@ -21,7 +21,6 @@ async def test_1259_deferred_motion_receipt_tracks_dispatch_discard_and_failure(
 ):
     fleet.mode = "simulation"
     fleet.robots[0].motion_enabled = True
-    fleet.robots[0].object_detector_qualified = True
     app = create_app(fleet)
     op = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
     tool = {"Authorization": f"Bearer {tokens['DESK_ROBOT_TOOL_TOKEN']}"}

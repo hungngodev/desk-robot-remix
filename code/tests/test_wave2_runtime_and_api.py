@@ -15,7 +15,6 @@ import subprocess
 import sys
 import time
 import types
-from contextlib import ExitStack
 from dataclasses import fields
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,8 +22,7 @@ from types import SimpleNamespace
 import pytest
 from desk_robot import api as api_module
 from desk_robot.api import create_app
-from desk_robot.cli import _doctor_report, _run_uvicorn_server
-from desk_robot.config import load_settings
+from desk_robot.cli import _run_uvicorn_server
 from desk_robot.controller import Coordinator, OperationError
 from desk_robot.memory import MemoryStore
 from desk_robot.multimodal import CameraFrameHub
@@ -418,7 +416,7 @@ def test_pet_typing_annotations_and_nfc_impossible_forward_jump(settings, tmp_pa
     assert PeerBatchResult == (bool | BaseException)
 
     settings.mode = "hardware"
-    settings.robots[0].nfc_interactions_qualified = True
+    settings.robots[0].motion_enabled = True
     rid = settings.robots[0].id
     mem = MemoryStore(tmp_path / "memory", [r.id for r in settings.robots])
     pet = PetController(
@@ -618,36 +616,3 @@ def test_controller_repeated_cancel_during_halt_retains_owner_until_recovery(set
         assert job.id not in ctrl._motion_children
 
     asyncio.run(scenario())
-
-
-def test_trials_file_wired_into_doctor_and_check_trials(tmp_path):
-    """settings.trials_file points to CSV and feeds both doctor and check_trials --config."""
-    loaded = load_settings(CODE / "config/robots.example.toml")
-    assert loaded.trials_file.name == "physical-trials.csv"
-    assert loaded.trials_file.is_file()
-
-    with ExitStack():
-        report = _doctor_report(
-            SimpleNamespace(live=False, look=None, robot=None, url="http://127.0.0.1:8765"),
-            loaded,
-        )
-    assert report["trials_file"] == str(loaded.trials_file)
-    assert report["trials_file_present"] is True
-
-    proc = subprocess.run(
-        [
-            sys.executable,
-            str(CODE / "scripts/check_trials.py"),
-            "--config",
-            str(CODE / "config/robots.example.toml"),
-        ],
-        cwd=str(CODE),
-        env={**os.environ, "PYTHONPATH": str(CODE / "laptop/src")},
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    assert proc.returncode == 0, proc.stderr
-    payload = json.loads(proc.stdout)
-    assert payload["physical_trial_count"] == 0
-    assert payload["evidence_status"] == "HOLD"

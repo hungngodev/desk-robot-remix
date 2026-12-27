@@ -20,9 +20,6 @@ def installer(tmp_path, monkeypatch):
     spec.loader.exec_module(module)
     overlay = tmp_path / "server/overlay"
     overlay.mkdir(parents=True)
-    policy = Path("src/desk_robot/personality_policy.py")
-    (overlay.parent.parent / policy).parent.mkdir(parents=True)
-    (overlay.parent.parent / policy).write_bytes((ROOT / "laptop" / policy).read_bytes())
     for name in (
         "desk_robot_bridge.py",
         "desk_robot_native_omni.py",
@@ -60,7 +57,6 @@ def test_required_overlay_module_cannot_silently_disappear(installer, name):
 @pytest.mark.parametrize(
     "name", [
         "other.py", "nested/desk_robot_helper.py", "desk_robot_omni_wire.py",
-        "desk_robot_personality_policy.py",
     ],
 )
 def test_unsupported_overlay_layout_fails_closed(installer, name):

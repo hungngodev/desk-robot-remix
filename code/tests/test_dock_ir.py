@@ -208,12 +208,11 @@ def test_two_robots_cannot_claim_one_physical_dock():
         Settings(robots=[a, b], mode="hardware")
 
 
-def test_qualified_hardware_docking_cannot_omit_beacon_assignment():
-    with pytest.raises(ValueError, match="requires assigned beacon"):
-        Settings(robots=[RobotConfig(
-            id="robot-01", name="Pip", token_env="T1",
-            dock_motion_qualified=True
-        )], mode="hardware")
+def test_beacon_assignment_accepts_valid_id():
+    s = Settings(robots=[RobotConfig(
+        id="robot-01", name="Pip", token_env="T1", dock_beacon_id=1,
+    )], mode="hardware")
+    assert s.robots[0].dock_beacon_id == 1
 
 
 async def test_http_head_rejects_foreign_dock_using_existing_get_boundary(monkeypatch):

@@ -46,20 +46,7 @@ def test_fleet_examples_keep_identical_core_and_hardware_disarmed(fleet, tmp_pat
     assert all(r.calibration.name == "calibration.simulation.json" for r in fleet.robots)
 
     full = load_settings(ROOT / "config/fleet.hardware.example.toml")
-    profiles = {r.id: r.personality_profile for r in full.robots}
-    selected = ("curious", "calm", "dramatic", "calm", "balanced")
-    assert profiles == dict(zip(IDS, selected, strict=True))
-    for example in (starter, hardware):
-        assert {r.id: r.personality_profile for r in example.robots} == profiles
-    assert all(r.personality_profile == "balanced" for r in fleet.robots)
-
-    custom = tmp_path / "local.toml"
-    custom.write_text(hardware_template.read_text().replace(
-        'personality_profile = "curious"', 'personality_profile = "calm"', 1,
-    ))
-    assert {r.id: r.personality_profile for r in load_settings(custom).robots} == {
-        **profiles, "robot-01": "calm",
-    }
+    assert len(full.robots) == len(IDS)
 
 
 def test_fleet_rejects_case_aliases_before_private_memory_setup(fleet):
@@ -1237,7 +1224,7 @@ async def test_private_delete_during_five_pet_stream_does_not_recreate_deleted_t
         await task
     assert conversation.active is None
     assert not conversation.session_lock.locked()
-    assert not conversation.speaker_lock.locked()
+    assert not any(lk.locked() for lk in conversation._speaker_locks.values())
     assert all(not memory.search(robot, "ultraviolet") for robot in IDS)
     assert all(private_text not in str(h) for h in conversation.histories.values())
     conversation.chat = SimulatedChat()
@@ -1290,7 +1277,7 @@ async def test_five_pet_private_edit_retracts_late_sqlite_speech_write(
     assert await asyncio.to_thread(cleaned.wait, 2)
     assert conversation.active is None
     assert not conversation.session_lock.locked()
-    assert not conversation.speaker_lock.locked()
+    assert not any(lk.locked() for lk in conversation._speaker_locks.values())
     assert all(not memory.search(robot, "ultraviolet") for robot in IDS)
 
 
@@ -1335,7 +1322,7 @@ async def test_five_pet_sharing_revoked_during_peer_write_keeps_one_own_receipt(
     assert all(memory.count(robot) == 0 for robot in IDS[1:])
     assert conversation.active is None
     assert not conversation.session_lock.locked()
-    assert not conversation.speaker_lock.locked()
+    assert not any(lk.locked() for lk in conversation._speaker_locks.values())
     assert len(await conversation.run(IDS, "Try again", 1)) == 1
 
 

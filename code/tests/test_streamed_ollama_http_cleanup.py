@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from desk_robot.config import ModelEndpointConfig
 from desk_robot.conversation import OllamaChat
 
 
@@ -15,7 +16,10 @@ def frame(content, done=False):
 
 
 def chat(client, url="http://ollama.local"):
-    return OllamaChat(SimpleNamespace(ollama_url=url, ollama_model="local"), client)
+    return OllamaChat(
+        SimpleNamespace(model_endpoint=ModelEndpointConfig(url=url, model="local")),
+        client,
+    )
 
 
 class Body(httpx.AsyncByteStream):

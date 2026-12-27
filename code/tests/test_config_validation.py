@@ -28,7 +28,7 @@ def test_robot_required_fields_are_validated(field):
 
 
 @pytest.mark.parametrize("value", [0, 1, "yes", "false"])
-@pytest.mark.parametrize("field", ["motion_enabled", "exploration_qualified"])
+@pytest.mark.parametrize("field", ["motion_enabled"])
 def test_robot_flags_require_explicit_booleans(field, value):
     with pytest.raises(ValueError, match=field):
         RobotConfig.model_validate({**_robot(), field: value})
@@ -206,7 +206,6 @@ def test_hardware_omitted_defaults_remain_disarmed():
     settings = Settings(robots=_hardware_pair())
     assert settings.mode == "hardware"
     assert all(not r.motion_enabled and r.motor_backend is None for r in settings.robots)
-    assert all(not r.dock_motion_qualified for r in settings.robots)
     assert not settings.voice_vision_tools_enabled
     assert not settings.fleet_text_sharing_enabled
 
@@ -270,7 +269,6 @@ def test_secret_rejects_non_bearer_characters_without_leaking_values(monkeypatch
     ("max_job_seconds", True), ("max_job_seconds", 121),
     ("max_job_seconds", float("nan")), ("max_job_seconds", float("inf")),
     ("pet_activity_min_interval_seconds", "30"),
-    ("fleet_social_min_interval_seconds", 29),
 ])
 def test_settings_numeric_limits_do_not_coerce_invalid_values(field, value):
     with pytest.raises(ValueError, match=field):
@@ -365,7 +363,6 @@ def test_nested_configuration_type_error_does_not_echo_rejected_values(tmp_path)
     ("max_job_seconds", 1, 120),
     ("pet_activity_min_interval_seconds", 5, 600),
     ("pet_activity_max_interval_seconds", 5, 600),
-    ("fleet_social_min_interval_seconds", 30, 3600),
 ])
 def test_timeout_bounds_and_invalid_numbers(field, lower, upper):
     # Keep the interval pair valid so its ordering check cannot mask a missing bound.
@@ -413,7 +410,6 @@ def test_dock_station_map_rejects_invalid_identity_before_coercion(mapping):
 def test_dock_station_map_accepts_canonical_identity_boundaries(mapping):
     settings = Settings(robots=[_robot()], dock_station_markers=mapping)
     assert settings.dock_station_markers == {1: 0, 5: 586}
-    assert settings.robots[0].dock_motion_qualified is False
 
 
 def test_dock_station_map_toml_keys_remain_supported(tmp_path):
@@ -427,15 +423,6 @@ def test_dock_station_map_rejected_value_is_not_in_diagnostic(tmp_path):
     with pytest.raises(ValueError, match="dock_station_markers") as error:
         load_settings(_file(tmp_path), overrides={"dock_station_markers": {1: marker}})
     assert marker not in str(error.value)
-
-
-@pytest.mark.parametrize("bad_interval", [-1, 0, 29, 3601, float("nan"), True, "300"])
-def test_fleet_social_min_interval_mutation_preserves_prior_valid_value(tmp_path, bad_interval):
-    settings = load_settings(_file(tmp_path))
-    prior = settings.fleet_social_min_interval_seconds
-    with pytest.raises(ValueError, match="fleet_social_min_interval_seconds"):
-        settings.fleet_social_min_interval_seconds = bad_interval
-    assert settings.fleet_social_min_interval_seconds == prior
 
 
 def test_camera_revocation_listener_runs_outside_consent_lock(tmp_path):

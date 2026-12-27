@@ -24,11 +24,6 @@ from desk_robot.brain_arbiter import (
 )
 from desk_robot.conversation import Conversation
 from desk_robot.conversation_consent import GroupContextConsent
-from desk_robot.initiative_policy import (
-    ActivityLocalVetoInput,
-    evaluate_activity_local_veto,
-    visual_episode_identity,
-)
 from desk_robot.memory import MemoryStore
 from desk_robot.multimodal import CameraFrameHub, MultimodalOrchestrator
 from desk_robot.pet import PetController
@@ -75,7 +70,7 @@ def test_orthogonal_brain_region_and_scoped_turn_lease():
         speaker_resource="idle",
         vision_resource="background",
     )
-    assert focused.allows_proactive_output() is False
+    assert focused.allows_proactive_output() is True
     assert focused.allows_concurrent_safety_and_perception() is True
 
     with pytest.raises(ValueError, match="WROOM motor authority"):
@@ -155,7 +150,7 @@ def test_receptivity_snapshot_fences_missing_stale_and_dismissal():
         unsnoozed, now=100.0, current_consent_epoch=2, current_connection_epoch=3,
         manual_quiet=False, scheduled_quiet=False, human_vad_active=False,
         advisory_breakpoint=False,
-    ) == (False, "uncertain_receptivity")
+    ) == (True, "uncertain_receptivity_advisory")
     assert evaluate_receptivity(
         unsnoozed, now=100.0, current_consent_epoch=2, current_connection_epoch=3,
         manual_quiet=False, scheduled_quiet=False, human_vad_active=False,
@@ -202,27 +197,14 @@ async def test_deep_focus_social_peer_segment_fences_and_exempt_battery_speech(
         pet.states[rid].generation = 5
 
     try:
-        # 1. Focused peer (robot-02) is excluded by _social_peer; falls back to robot-03.
+        # 1. deep_focus is advisory only, so peer selection keeps robot-02 eligible.
         await pet.set_deep_focus("robot-02", True)
         peer = pet._social_peer("robot-01", "key", time.monotonic())
-        assert peer == "robot-03"
+        assert peer == "robot-02"
         await pet.set_deep_focus("robot-03", True)
-        assert pet._social_peer("robot-01", "key", time.monotonic()) is None
+        assert pet._social_peer("robot-01", "key", time.monotonic()) == "robot-02"
 
-        # 2. If peer enters deep_focus mid-generation, _speak_social blocks cleanly.
-        await pet.set_deep_focus("robot-02", False)
-        assert pet._consider_speech(
-            "robot-01", SceneChange("key", "A flat brass key appeared", 0.99), 5,
-        ) is True
-        await asyncio.wait_for(entered_gen.wait(), timeout=2)
-        await pet.set_deep_focus("robot-02", True)
-        release_gen.set()
-        if pet._speech_task is not None:
-            await asyncio.wait_for(pet._speech_task, timeout=2)
-        assert speaker.spoken == []
-        assert pet._group_last_spoken == -math.inf
-
-        # 3. Exempt battery_low speech survives set_deep_focus on source robot!
+        # 2. Exempt battery_low speech survives set_deep_focus on source robot!
         entered_gen.clear()
         release_gen.clear()
         assert pet._consider_speech(
@@ -370,51 +352,7 @@ def test_restart_idle_limits_are_inclusive_and_independent(interval, field):
         assert tracker.streak("B", "person") == (5 if field == "fleet_idle_elapsed_s" else streak)
 
 
-def test_pure_activity_local_veto_preserves_lazy_order_and_anchor():
-    """#223: lazy probe order and clock-regression anchor preserved cleanly."""
-    probed: list[bool] = []
-
-    def dock_probe() -> bool:
-        probed.append(True)
-        return True
-
-    # Quiet vetoes short-circuit before dock probe.
-    res_quiet = evaluate_activity_local_veto(
-        ActivityLocalVetoInput(
-            now=100.0,
-            group_last_spoken=90.0,
-            personality_wait_anchor=95.0,
-            personality_profile="calm",
-            speech_cooldown=10.0,
-            local_quiet=True,
-            scheduled_quiet=False,
-            dock_charging_inhibited=dock_probe,
-            last_battery_low=False,
-        )
-    )
-    assert res_quiet.reason == "manual_quiet"
-    assert res_quiet.personality_wait_anchor == 90.0  # Pre-veto regression adjusted!
-    assert probed == []
-
-    # Calm profile sets anchor to group_last_spoken when waiting beyond base floor.
-    res_calm = evaluate_activity_local_veto(
-        ActivityLocalVetoInput(
-            now=112.0,
-            group_last_spoken=100.0,
-            personality_wait_anchor=None,
-            personality_profile="calm",
-            speech_cooldown=10.0,
-            local_quiet=False,
-            scheduled_quiet=False,
-            dock_charging_inhibited=False,
-            last_battery_low=False,
-        )
-    )
-    assert res_calm.reason == "personality_cooldown"
-    assert res_calm.personality_wait_anchor == 100.0
-
-
-def test_visual_recurring_region_nuisance_and_paraphrase_identity():
+def test_visual_recurring_region_nuisance():
     """#224: swaying curtain A/B nuisance suppressed without swallowing silver key in same ROI."""
     gate = VisualChangeGate(min_changed_fraction=0.008, confirmations=2)
     base = bytes([110] * (64 * 48))
@@ -437,26 +375,6 @@ def test_visual_recurring_region_nuisance_and_paraphrase_identity():
     assert gate.observe_reduced(_jpeg_from_gray(key_roi), key_roi) is None
     assert gate.observe_reduced(_jpeg_from_gray(key_roi), key_roi) is not None
     assert gate.last_is_recurring_nuisance is False
-
-    # Paraphrase equivalence vs semantic opposites / distinct objects:
-    ep1 = visual_episode_identity(
-        "scene", "A curtain moved near the window", source_epoch="1:2", region_key="1:1",
-    )
-    ep2 = visual_episode_identity(
-        "scene", "The curtains are swaying by the window", source_epoch="1:2", region_key="1:1",
-    )
-    ep3 = visual_episode_identity(
-        "scene", "A curtain is shifting beside the window", source_epoch="1:2", region_key="1:1",
-    )
-    assert ep1 == ep2 == ep3
-    ep_key = visual_episode_identity(
-        "key", "A silver key appeared near the window", source_epoch="1:2", region_key="1:1",
-    )
-    ep_vanished = visual_episode_identity(
-        "scene", "A curtain vanished near the window", source_epoch="1:2", region_key="1:1",
-    )
-    assert ep_key != ep1
-    assert ep_vanished != ep1
 
 
 def test_claim_scoped_evidence_grant_blocks_hallucinations_keeps_metaphor():

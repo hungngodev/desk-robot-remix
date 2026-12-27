@@ -167,7 +167,7 @@ _EXTERNAL_MODULES = {
     },
     "laptop/server/overlay/desk_robot_tools.py": {"desk_robot_omni_wire", "plugins_func"},
     "laptop/server/overlay/desk_robot_voice_intents.py": {
-        "desk_robot_omni_wire", "desk_robot_personality_policy",
+        "desk_robot_omni_wire",
     },
 }
 

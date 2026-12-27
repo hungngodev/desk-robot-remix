@@ -1971,7 +1971,6 @@ async def test_voice_blocks_motion_and_dispatches_deferred_fifo_after_speech_end
         trials_file=tmp_path / "trials.jsonl",
     )
     sim_settings.robots[0].motion_enabled = True
-    sim_settings.robots[0].exploration_qualified = True
 
     runtime = Runtime(sim_settings)
     commands: list[str] = []
@@ -2125,7 +2124,7 @@ async def test_background_context_preserves_speaker_floor(settings, tmp_path, fl
             group = asyncio.create_task(conversation.run(ids[:2], "Read the status", 1))
             await asyncio.wait_for(speaker.send_started.wait(), timeout=1)
             assert conversation.session_lock.locked()
-            assert conversation.speaker_lock.locked()
+            assert any(lk.locked() for lk in conversation._speaker_locks.values())
 
         voice_before = dict(hub.voice_until)
         quiet_before = dict(hub.quiet_until)
@@ -2135,7 +2134,7 @@ async def test_background_context_preserves_speaker_floor(settings, tmp_path, fl
         active_before = conversation.active
         generation_before = conversation.stop_generation
         session_before = conversation.session_lock.locked()
-        speaker_before = conversation.speaker_lock.locked()
+        speaker_before = any(lk.locked() for lk in conversation._speaker_locks.values())
         busy_before = hub.spontaneous_floor_busy(now)
 
         payload = {
@@ -2169,7 +2168,7 @@ async def test_background_context_preserves_speaker_floor(settings, tmp_path, fl
         assert conversation.active is active_before
         assert conversation.stop_generation == generation_before
         assert conversation.session_lock.locked() is session_before
-        assert conversation.speaker_lock.locked() is speaker_before
+        assert any(lk.locked() for lk in conversation._speaker_locks.values()) is speaker_before
         assert not speaker.interruptions
         assert not speaker.spoken
         if group is not None:
@@ -2269,7 +2268,10 @@ async def test_p1_barge_in_invalidates_proactive_waiting_for_audio_lock(
 
     runtime = _runtime_for_speaker_failure(settings, conversation, Pet())
     lock = ObservedLock()
-    setattr(conversation, lock_name, lock)
+    if lock_name == "speaker_lock":
+        conversation._speaker_locks[robot.device_id or "default"] = lock
+    else:
+        setattr(conversation, lock_name, lock)
     queued = None
     try:
         async with lock:

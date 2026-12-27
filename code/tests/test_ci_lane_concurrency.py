@@ -136,11 +136,11 @@ def test_tree_guard_rejects_missing_worktree_and_partial_index(tmp_path):
         "LICENSE", "README.md", "THIRD_PARTY_NOTICES.md",
         "code/firmware/body/include/BodyPins.h",
         "code/firmware/head/sense/config.h", "docs/hardware/full-feature-plan.json",
-        "docs/records/verification.md", "code/laptop/src/desk_robot/handling.py",
-        "agents/README.md", "docs/README.md", "docs/product-definition.md",
-        "docs/source-map.md", "docs/ATTRIBUTION.md",
-        "docs/records/requirements-coverage.md", "docs/records/physical-trials.csv",
-        "docs/reviews/100_page_procedure_trace.json",
+        "docs/hardware/wiring.md", "code/laptop/src/desk_robot/handling.py",
+        "agents/README.md",
+        "docs/README.md", "docs/PRODUCT.md", "docs/BRAIN.md",
+        "docs/HARDWARE.md", "docs/DECISIONS.md",
+        "docs/records/physical-trials.csv",
     )
     for name in sentinels:
         path = tmp_path / name
@@ -188,7 +188,7 @@ def test_tree_guard_rejects_missing_worktree_and_partial_index(tmp_path):
         """)
         assert failed.returncode == 128, (output, failed.stdout, failed.stderr)
         assert "::error::" in failed.stdout
-    for name in ("agents/README.md", "docs/records/requirements-coverage.md"):
+    for name in ("docs/PRODUCT.md", "docs/BRAIN.md"):
         document = tmp_path / name
         document.unlink()
         assert verify().returncode != 0
@@ -202,18 +202,18 @@ def test_tree_guard_rejects_missing_worktree_and_partial_index(tmp_path):
         assert partial.returncode != 0
         assert f"{scope} has only 0 tracked files" in partial.stdout
         git("add", scope)
-    for i in range(35):
+    for i in range(90):
         git("rm", "--cached", "-f", f"docs/fixture-{i}")
     docs_partial = verify()
     assert docs_partial.returncode != 0
     assert "docs has only" in docs_partial.stdout
-    for i in range(35):
+    for i in range(90):
         git("add", f"docs/fixture-{i}")
-    for i in range(60):
+    for i in range(320):
         git("rm", "--cached", "-f", f"code/tests/fixture-{i}")
     root_partial = verify()
     assert root_partial.returncode != 0
-    assert ". has only" in root_partial.stdout
+    assert "code/tests has only" in root_partial.stdout
     for i in range(60):
         git("add", f"code/tests/fixture-{i}")
     notice = tmp_path / "THIRD_PARTY_NOTICES.md"

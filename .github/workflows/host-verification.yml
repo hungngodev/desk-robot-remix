@@ -185,6 +185,9 @@ jobs:
             tests/test_voice_memory_reuse.py \
             tests/test_battery_voice_voltage_integrity.py \
             tests/test_pet.py \
+            tests/test_single_pet_brain_e2e.py \
+            tests/test_standing_intents_and_actr.py \
+            tests/test_pet_self_tuning_cli.py \
             tests/test_grasp_feedback.py \
             tests/test_control.py::test_hardware_fleet_allows_only_one_moving_pet_until_acknowledged_stop \
             tests/test_control.py::test_fleet_motion_owner_latches_failed_stop_until_explicit_recovery \

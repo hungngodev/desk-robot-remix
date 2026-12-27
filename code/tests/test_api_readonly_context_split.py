@@ -1756,7 +1756,7 @@ async def test_existing_ollama_planner_distinguishes_outage_from_empty_plan(
                 json={"transcript": "What is your safety status?"},
             )
     [(path, model, messages)] = requests
-    assert (path, model) == ("/api/chat", settings.ollama_model)
+    assert (path, model) == ("/api/chat", settings.model_name)
     assert response.status_code == status
     if status == 409:
         assert response.json() == {"error": "Existing Mac language model unavailable"}

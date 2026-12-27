@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import math
 from copy import deepcopy
 from pathlib import Path
@@ -17,13 +16,6 @@ from desk_robot.api_robot_status import register_robot_status_routes
 from desk_robot.aux import NoseDialGate, fresh_aux_acquisition, validate_aux
 from desk_robot.config import RobotConfig, Settings
 from desk_robot.controller import Coordinator, OperationError, _require_safe_fuel_sample
-from desk_robot.initiative_policy import (
-    battery_warning_pending,
-    cooldown_pending,
-    event_window_has_capacity,
-    quiet_voice_reason,
-    receipt_veto,
-)
 from desk_robot.operations import dispatch_job_command
 from desk_robot.sensor_event_contract import (
     FUEL_SAMPLE_MAX_AGE_MS,
@@ -189,29 +181,6 @@ def test_proximity_clocks_reject_bad_types_and_bounds(frame, field, bad_value):
 
 # --- Merged from test_battery_warning.py ---
 
-@pytest.mark.parametrize(("now", "last", "expected"), [
-    (100.0, -math.inf, False),
-    (100.0, 100.0, True),
-    (219.999, 100.0, True),
-    (220.0, 100.0, False),
-    (99.0, 100.0, False),
-])
-def test_battery_warning_minimum_interval(now, last, expected):
-    assert battery_warning_pending(now=now, last=last) is expected
-
-
-@pytest.mark.parametrize(("elapsed", "expected"), [
-    (math.nextafter(0.0, -math.inf), True),
-    (0.0, True),
-    (math.nextafter(0.0, math.inf), True),
-    (math.nextafter(120.0, -math.inf), True),
-    (120.0, False),
-    (math.nextafter(120.0, math.inf), False),
-])
-def test_battery_warning_adjacent_float_edges(elapsed, expected):
-    assert battery_warning_pending(now=elapsed, last=0.0) is expected
-
-
 @pytest.mark.parametrize(("cell_mv", "soc_centi", "expected"), [
     (2499, 5000, False),
     (2500, 5000, True),
@@ -251,38 +220,6 @@ def test_brownout_noise_is_valid_evidence_but_not_new_motion_admission(cell_mv):
             power, min_cell_mv=3300, min_soc_centi=300,
             context="operation", depleted_message="operation depleted",
         )
-
-
-# --- Merged from test_cooldown_clock_epoch.py ---
-
-@pytest.mark.parametrize("interval", [12.0, 30.0, 90.0, 120.0, 140.0])
-def test_future_speech_receipt_does_not_lock_optional_budget(interval):
-    assert not cooldown_pending(now=10.0, last=10_000.0, interval=interval)
-    assert cooldown_pending(now=10.0, last=10.0, interval=interval)
-    assert cooldown_pending(now=10.0 + interval - 0.01, last=10.0, interval=interval)
-    assert not cooldown_pending(now=10.0 + interval, last=10.0, interval=interval)
-
-
-def test_full_event_window_recovers_without_evicting_current_epoch_fences():
-    entries = {(None, "scene", str(index)): 1000.0 for index in range(63)}
-    recent = (None, "scene", "recent")
-    entries[recent] = 9.0
-    incoming = (None, "scene", "incoming")
-    assert event_window_has_capacity(entries, incoming, now=10.0, window=12.0)
-    assert entries == {recent: 9.0}
-
-
-def test_epoch_recovery_does_not_relax_voice_or_evidence_vetoes():
-    assert quiet_voice_reason(
-        local_quiet=False, scheduled_quiet=False, human_active=lambda: True,
-    ) == "human_floor_busy"
-    assert quiet_voice_reason(
-        local_quiet=True, scheduled_quiet=False, human_active=lambda: False,
-    ) is not None
-    assert receipt_veto(
-        now=10.0, offered_at=1000.0, max_age=12.0,
-        quiet_changed_at=0.0, latest_human_turn=None,
-    ) == "event_expired_before_admission"
 
 
 # --- Merged from test_fuel_sample_freshness.py ---
@@ -721,67 +658,3 @@ def test_sparky_readme_preserves_historical_power_boundary():
         "../../FUSION_MEASUREMENT_SHEET.md",
     ):
         assert f"]({link})" in readme
-
-
-# --- Merged from test_vendor_battery_inspection_gate.py ---
-
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts/screen_vendor_battery_harness.py"
-DEMAND = {"minimum_rated_cell_and_boost_input_a": 1.0,
-          "minimum_continuous_cell_input_a": 0.5}
-MODEL = "NX-MGL00850-1S2P"
-ROLES = {"pin_1": "negative", "pin_2": "ntc", "pin_3": "positive"}
-
-
-@pytest.fixture
-def screen():
-    spec = importlib.util.spec_from_file_location("vendor_screen", SCRIPT)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-@pytest.mark.parametrize("ntc", [None, "optional", "100k", True, "missing"])
-def test_missing_or_unqualified_ntc_stays_on_hold(screen, monkeypatch, ntc):
-    pack = dict(screen.catalog()[MODEL])
-    if ntc == "missing":
-        pack.pop("ntc")
-    else:
-        pack["ntc"] = ntc
-    monkeypatch.setitem(screen._PACKS, MODEL, pack)
-    result = screen.evaluate(MODEL, DEMAND, tray_mm=(100, 60, 30))
-    assert "pack_ntc_10k_not_fitted_in_exact_variant" in result["blocking_reasons"]
-    assert result["complete_power_path_safe_to_buy"] is False
-
-
-@pytest.mark.parametrize("pcm", [False, None, 1, "missing", True])
-def test_paper_fit_and_matching_pinout_never_qualify_pack(screen, monkeypatch, pcm):
-    pack = {**screen.catalog()[MODEL], "connector": "JST-PH-3",
-            "terminal_roles": tuple(ROLES.items()), "connector_continuous_a": 2.0,
-            "lead_continuous_a": 2.0}
-    if pcm == "missing":
-        pack.pop("pcm")
-    else:
-        pack["pcm"] = pcm
-    monkeypatch.setitem(screen._PACKS, MODEL, pack)
-    result = screen.evaluate(
-        MODEL, DEMAND, tray_mm=(100, 60, 30), expected_connector="JST-PH-3",
-        expected_terminal_roles=ROLES,
-    )
-    assert result["pack_fits_current_tray_on_paper"] is True
-    assert result["harness_ampacity_enough_on_paper"] is True
-    assert result["connector_matches_selected_harness_on_paper"] is True
-    assert result["pack_current_enough_on_paper"] is (pcm is True)
-    assert result["physical_harness_wiring_verified"] is False
-    assert result["complete_power_path_safe_to_buy"] is False
-    assert {"physical_pack_protection_not_verified", "physical_pack_ntc_not_verified",
-            "fuel_gauge_not_qualified"} <= set(result["blocking_reasons"])
-
-
-def test_all_catalog_candidates_hold_even_with_large_tray(screen):
-    for model in screen.catalog():
-        result = screen.evaluate(model, DEMAND, tray_mm=(120, 80, 40))
-        assert result["complete_power_path_safe_to_buy"] is False
-        assert result["physical_harness_wiring_verified"] is False
-        assert {"physical_pack_protection_not_verified", "physical_pack_ntc_not_verified",
-                "fuel_gauge_not_qualified"} <= set(result["blocking_reasons"])

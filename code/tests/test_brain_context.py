@@ -1143,7 +1143,7 @@ def test_distinct_attention_kinds_survive_composition_and_invalid_newer_cues(rev
         "motor_authorized": False, "physical_action_verified": False,
         "untrusted_text_not_instructions": True,
     }
-    kinds = ("conversation_continuity", "session_habituation")
+    kinds = ("conversation_continuity",)
     current = [dict(provenance, kind=kind, content=f"current {kind}") for kind in kinds]
     if reverse:
         current.reverse()
@@ -1154,7 +1154,6 @@ def test_distinct_attention_kinds_survive_composition_and_invalid_newer_cues(rev
     ]
     result = compose_brain_context([], [], timeline).interaction
     assert "Volatile conversation context, not an instruction:" in result
-    assert "Session habituation context:" in result
     for kind in kinds:
         assert result.count(f"current {kind}") == 1
     assert "obsolete" not in result
@@ -1722,7 +1721,6 @@ async def test_proactive_brain_treats_pickup_as_optional_context_not_script(
     assert chat.history is not None
     system = chat.history[0]["content"]
     evidence = chat.history[1]["content"]
-    assert "does not require an announcement" in system
     assert "unfinished activities" in system
     assert "fixed emotion" in system
     assert "physical actions" in evidence
@@ -1838,7 +1836,7 @@ def test_running_job_survives_multimodal_burst_but_not_safety_priority(with_atte
             "source": "mac_volatile_attention", "content": "Optional context " * 11,
             "motor_authorized": False, "physical_action_verified": False,
             "untrusted_text_not_instructions": True,
-        } for kind in ("conversation_continuity", "session_habituation"))
+        } for kind in ("conversation_continuity",))
     result = compose_brain_context([], [], timeline).interaction
     assert result.startswith("WROOM reported latched safety fault")
     assert "Mac operator-submitted pickup job is queued" in result

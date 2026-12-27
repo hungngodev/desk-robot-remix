@@ -425,7 +425,7 @@ async def test_pickup_body_memory_failure_does_not_strand_touch_or_voice(
         assert speech.cancelled()
         assert speaker.interrupts == 1 and speaker.sessions == 0
         assert not conversation.session_lock.locked()
-        assert not conversation.speaker_lock.locked()
+        assert not any(lk.locked() for lk in conversation._speaker_locks.values())
         assert not conversation.speaker_stop_unconfirmed
         assert not conversation._has_unsettled_speaker_abort()
         assert state.last_error == f"Body observation {failed_kind}: OperationalError"

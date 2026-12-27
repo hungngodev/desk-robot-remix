@@ -145,23 +145,8 @@ async def test_default_controller_and_pet_state_are_independent(tmp_path):
         assert first._activity_rng is not second._activity_rng
         first_state, sibling = list(first.states.values())[:2]
         peer_state = next(iter(second.states.values()))
-        assert first_state.camera_habituation.record(("key", "key appeared"), 1.0)
-        assert first_state.camera_habituation.record(("key", "key appeared"), 2.0)
-        assert first_state.session_habituation.record("key", 1.0)
-        assert first_state.session_habituation.record("key", 2.0)
         first_state.retired_touch_boot_ids.add(1)
-        assert first_state.camera_habituation.recent_repeats(2.0) == {
-            ("key", "key appeared"): 2
-        }
-        assert first_state.session_habituation.recent_repeats(2.0) == {"key": 2}
         for state in (sibling, peer_state):
-            assert state.camera_habituation is not first_state.camera_habituation
-            assert not state.camera_habituation.recent_repeats(2.0)
-            assert not state.camera_habituation.refresh_if_repeated(
-                ("key", "key appeared"), 2.0
-            )
-            assert state.session_habituation is not first_state.session_habituation
-            assert not state.session_habituation.recent_repeats(2.0)
             assert not state.retired_touch_boot_ids
             assert state.gate is not first_state.gate
             assert state.handling_gate is not first_state.handling_gate
