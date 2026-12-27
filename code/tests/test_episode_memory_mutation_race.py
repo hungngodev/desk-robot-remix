@@ -221,6 +221,7 @@ def test_voice_rollover_preserves_acknowledged_transcript_in_recall(
     def heard(index, text):
         now = time.monotonic_ns() // 1000
         return {
+            "native_turn": 0,
             "event_id": f"omni_aaaaaaaaaaaa_{index:020d}", "transcript": text,
             "audio_committed_at_us": now, "accepted_at_us": now, "voice_turn_generation": 2,
         }

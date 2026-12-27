@@ -517,7 +517,7 @@ def _format_receipt(response, route, robot, readonly):
     return result
 
 
-async def call(conn, route, payload=None):
+async def call(conn, route, payload=None, *, native_recall_turn=None):
     # Only the pinned registered tools may reach the Mac. Never forward
     # arbitrary model-supplied paths, even to a separately protected API.
     if not isinstance(route, str) or route not in _TOOL_HANDLERS:
@@ -569,6 +569,8 @@ async def call(conn, route, payload=None):
                     )
                 parsed = httpx.URL(path)
                 params = send_kwargs.pop("params", None)
+                if route == "voice-context" and native_recall_turn is not None:
+                    params = {**(params or {}), "native_recall_turn": native_recall_turn}
                 if params is not None:
                     parsed = parsed.copy_merge_params(params)
                 raw_query = parsed.query.decode("ascii")

@@ -26,6 +26,7 @@ from .brain_context import (
 from .config import Settings
 from .memory import (
     FICTIONAL_MEMORY_KINDS,
+    NATIVE_HEARD_TURN_PATTERN,
     PEER_MEMORY_KINDS,
     CoreMemoryMutationSuperseded,
     EpisodeMemoryMutationSuperseded,
@@ -442,9 +443,11 @@ def _admit_voice_context(app, settings, request, robot_id, requested_tool_contex
 
 
 async def _read_voice_records(
-    memory, robot_id, query, sharing_at_start, *, read_runner=None,
+    memory, robot_id, query, sharing_at_start, *, read_runner=None, native_recall_turn=None,
 ):
     kwargs = {"own_only": not sharing_at_start, "limit": 6}
+    if native_recall_turn is not None:
+        kwargs["exclude_native_turn"] = native_recall_turn
     runner = read_runner or asyncio.to_thread
     try:
         scope, query = voice_recall_scope(query)
@@ -656,14 +659,19 @@ def register_voice_context_route(
     async def pet_voice_context(
         robot_id: str, request: Request,
         query: str | None = Query(default=None, max_length=240),
+        native_recall_turn: str | None = Query(
+            default=None, pattern=NATIVE_HEARD_TURN_PATTERN, include_in_schema=False,
+        ),
     ):
         owner, conversation, memory_revision, grant = _admit_voice_context(
             app, settings, request, robot_id, requested_tool_context,
         )
+        if native_recall_turn is not None and owner is None:
+            raise HTTPException(409, "Native recall turn requires a current voice tool receipt")
         read_runner = getattr(conversation, "_run_tracked_memory_read", None)
         records, query, scope, time_scope = await _read_voice_records(
             app.state.runtime.memory, robot_id, query, grant.sharing_at_start,
-            read_runner=read_runner,
+            read_runner=read_runner, native_recall_turn=native_recall_turn,
         )
 
         async def read_core(limit):

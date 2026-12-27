@@ -40,7 +40,7 @@ from desk_robot_omni_http_protocol import (
 )
 from desk_robot_omni_mac import (
     LiveContextPolicy,
-    build_heard_payload,
+    NativeHeardChunk,
     build_live_context_instructions,
     build_spoken_payload,
     camera_frame_is_fresh,
@@ -55,7 +55,6 @@ from desk_robot_omni_mac import (
     parse_omni_context_policy,
     parse_ws_output_delta,
     resolve_live_context_policy,
-    unpack_heard_queue_item,
     validate_live_context_response,
     validate_tool_scene_response,
 )
@@ -769,8 +768,7 @@ class NativeOmniSession:
         self.native_tool_audio_sent = 0
         self.native_tool_speech_errors = 0
         self._heard_session = uuid.uuid4().hex[:12]
-        queue_item = tuple[str, str] | tuple[str, str, int] | tuple[str, str, int, int]
-        self._heard_queue: asyncio.Queue[queue_item] = asyncio.Queue(maxsize=12)
+        self._heard_queue: asyncio.Queue[NativeHeardChunk] = asyncio.Queue(maxsize=12)
         # Native replies share Mac's existing live timeline only AFTER Opus
         # and TTS STOP were sent. Never persist model text as heard speech.
         self._spoken_queue: asyncio.Queue[tuple[str, str, int]] = (
@@ -787,7 +785,6 @@ class NativeOmniSession:
         self.native_spoken_context_delivered = 0
         self.native_spoken_context_dropped = 0
         self._heard_seen: deque[str] = deque(maxlen=128)
-        self._heard_turn_generations: dict[str, int] = {}
         self.heard_memories_stored = 0
         self.heard_memories_dropped = 0
         self.heard_live_delivered = 0
@@ -1388,36 +1385,29 @@ class NativeOmniSession:
             self.heard_memories_dropped += len(pending)
             return
         for event_id, part in pending:
-            self._heard_queue.put_nowait((
-                event_id, part, accepted_at_us,
-                self._accepted_audio_committed_at_us or accepted_at_us,
+            self._heard_queue.put_nowait(NativeHeardChunk(
+                event_id=event_id,
+                transcript=part,
+                accepted_at_us=accepted_at_us,
+                audio_committed_at_us=self._accepted_audio_committed_at_us or accepted_at_us,
+                voice_turn_generation=turn_generation,
+                native_turn=self._readonly_turn,
             ))
             self._heard_seen.append(event_id)
-            self._heard_turn_generations[event_id] = turn_generation
 
     async def _persist_heard(self, http: aiohttp.ClientSession) -> None:
         """Deliver uncertain ASR for live RAM context or opt-in disk memory."""
         url = _pet_coordinator_url(self.robot, "omni-heard")
         while not self.closed:
-            event_id, transcript, accepted_at_us, audio_committed_at_us = unpack_heard_queue_item(
-                await self._heard_queue.get(), now_us=time.monotonic_ns() // 1000,
-            )
-            turn_generation = self._heard_turn_generations.pop(event_id, None)
-            current_generation = self._voice_turn_generation()
-            if (
-                current_generation is None
-                or (turn_generation is not None and current_generation != turn_generation)
-            ):
+            chunk = await self._heard_queue.get()
+            if self._voice_turn_generation() != chunk.voice_turn_generation:
                 self.heard_memories_dropped += 1
                 continue
-            payload = build_heard_payload(
-                event_id, transcript, accepted_at_us, audio_committed_at_us, turn_generation,
-            )
             try:
                 async with http.post(
                     url,
                     headers={"Authorization": f"Bearer {self.token}"},
-                    json=payload,
+                    json=chunk.payload(),
                     timeout=aiohttp.ClientTimeout(total=2),
                 ) as response:
                     if response.status in (401, 403):
@@ -2252,6 +2242,11 @@ class NativeOmniSession:
                     return None
                 if elapsed is None or elapsed >= READONLY_BATCH_MAX_AGE_S:
                     return None
+                if route == "voice-context":
+                    return await call(
+                        self.conn, route, payload,
+                        native_recall_turn=f"{self._heard_session}:{request_turn}",
+                    )
                 return await call(self.conn, route, payload)
 
             scheduler = getattr(self, "_tool_scheduler", None)

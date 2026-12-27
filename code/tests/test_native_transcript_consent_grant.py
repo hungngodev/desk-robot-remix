@@ -52,6 +52,7 @@ def test_regrant_during_native_transcript_write_preserves_only_prior_data(
         response = client.post(
             f"/v1/pet/{robot_id}/omni-heard",
             json={
+                "native_turn": 0,
                 "event_id": event_id,
                 "transcript": "A private sentence sent before opt out",
                 "accepted_at_us": source_stamp_us,
@@ -114,6 +115,7 @@ def test_parent_memory_revocation_cleans_native_transcript_write(
         response = client.post(
             f"/v1/pet/{robot_id}/omni-heard",
             json={
+                "native_turn": 0,
                 "event_id": event_id,
                 "transcript": "A sentence before parent memory opt out",
                 "accepted_at_us": source_stamp_us,
@@ -163,6 +165,7 @@ def test_parent_memory_disabled_never_retains_native_transcript(
         response = client.post(
             f"/v1/pet/{robot_id}/omni-heard",
             json={
+                "native_turn": 0,
                 "event_id": "omni_" + "d" * 12 + "_" + "e" * 20,
                 "transcript": "A sentence without durable memory permission",
                 "accepted_at_us": source_stamp_us,
@@ -227,7 +230,7 @@ def test_live_asr_revoke_during_durable_write_retracts_ephemeral_receipt(
     with TestClient(app) as client:
         response = client.post(
             f"/v1/pet/{robot_id}/omni-heard",
-            json={"event_id": event_id, "transcript": "A fleeting live ASR cue",
+            json={"native_turn": 0, "event_id": event_id, "transcript": "A fleeting live ASR cue",
                   "accepted_at_us": source_stamp_us,
                   "audio_committed_at_us": source_stamp_us},
         )
@@ -280,6 +283,7 @@ def test_native_asr_replay_after_four_display_slots_never_reenters_context(setti
             response = client.post(
                 route,
                 json={
+                    "native_turn": 0,
                     "event_id": event_id,
                     "transcript": f"Current turn {index}",
                     "accepted_at_us": source_stamp_us,
@@ -294,6 +298,7 @@ def test_native_asr_replay_after_four_display_slots_never_reenters_context(setti
         source_stamp_us = time.monotonic_ns() // 1000
         replay = client.post(
             route, json={
+                "native_turn": 0,
                 "event_id": ids[0],
                 "transcript": "OLD REQUEST MUST NOT REENTER",
                 "accepted_at_us": source_stamp_us,
@@ -309,6 +314,7 @@ def test_native_asr_replay_after_four_display_slots_never_reenters_context(setti
         source_stamp_us = time.monotonic_ns() // 1000
         again = client.post(
             route, json={
+                "native_turn": 0,
                 "event_id": ids[0],
                 "transcript": "OLD REQUEST AFTER RESET",
                 "accepted_at_us": source_stamp_us,
@@ -429,6 +435,7 @@ def test_only_fresh_joint_admissions_reach_feedback(settings, tmp_path, monkeypa
 
     def receipt(index, age=0):
         return {
+            "native_turn": 0,
             "event_id": f"omni_aaaaaaaaaaaa_{index:020x}",
             "transcript": "Not now, leave me alone.",
             "accepted_at_us": (now - age) * 1_000_000,
@@ -519,6 +526,7 @@ def test_delayed_native_asr_post_cannot_relabel_prior_speech_as_new_vad(settings
     url = f"/v1/pet/{robot_id}/omni-heard"
     with TestClient(app) as client:
         delayed = client.post(url, json={
+            "native_turn": 0,
             "event_id": old_id, "transcript": "Turn left from the old question",
             "accepted_at_us": time.monotonic_ns() // 1000,
             "audio_committed_at_us": old_source_us,
@@ -533,6 +541,7 @@ def test_delayed_native_asr_post_cannot_relabel_prior_speech_as_new_vad(settings
         # An older authenticated client with no source stamp is not
         # promoted to current live evidence just because HTTP arrived now.
         legacy = client.post(url, json={
+            "native_turn": 0,
             "event_id": "omni_" + "c" * 12 + "_" + "c" * 20,
             "transcript": "Undated old words",
         })
@@ -541,6 +550,7 @@ def test_delayed_native_asr_post_cannot_relabel_prior_speech_as_new_vad(settings
 
         source_stamp_us = time.monotonic_ns() // 1000
         current = client.post(url, json={
+            "native_turn": 0,
             "event_id": fresh_id, "transcript": "What is the temperature now?",
             "accepted_at_us": source_stamp_us,
             "audio_committed_at_us": source_stamp_us,
@@ -573,6 +583,7 @@ def test_native_durable_asr_requires_real_audio_commit_timestamp(settings, tmp_p
     with TestClient(app) as client:
         accepted = time.monotonic_ns() // 1000
         unknown_audio = client.post(route, json={
+            "native_turn": 0,
             "event_id": "omni_" + "a" * 12 + "_" + "b" * 20,
             "transcript": "Recorded before consent but decoded after",
             "accepted_at_us": accepted,
@@ -585,6 +596,7 @@ def test_native_durable_asr_requires_real_audio_commit_timestamp(settings, tmp_p
 
         valid_at = time.monotonic_ns() // 1000
         current_audio = client.post(route, json={
+            "native_turn": 0,
             "event_id": "omni_" + "c" * 12 + "_" + "d" * 20,
             "transcript": "Current source-confirmed human words",
             "accepted_at_us": valid_at,
@@ -630,6 +642,7 @@ def test_omni_heard_rejects_stale_and_midwrite_disconnected_generation(
     with TestClient(app) as client:
         for extra in ({}, {"voice_turn_generation": 1}):
             resp = client.post(url, json={
+                "native_turn": 0,
                 "event_id": "omni_" + "d" * 12 + "_" + "a" * 20,
                 "transcript": "Stale or missing session generation",
                 "accepted_at_us": stamp,
@@ -654,6 +667,7 @@ def test_omni_heard_rejects_stale_and_midwrite_disconnected_generation(
 
         store.remember = end_session_while_writing
         raced = client.post(url, json={
+            "native_turn": 0,
             "event_id": midwrite_id,
             "transcript": "Written while socket ended",
             "accepted_at_us": stamp,
@@ -752,6 +766,7 @@ def test_omni_heard_sets_per_robot_timed_quiet_without_bid_or_transcript(
             f"hey {settings.robots[1].name}, shut up for five minutes",
         )):
             resp = client.post(url, json={
+                "native_turn": 0,
                 "event_id": f"omni_{'a' * 12}_{idx:020d}",
                 "transcript": text,
                 "accepted_at_us": stamp,
@@ -764,6 +779,7 @@ def test_omni_heard_sets_per_robot_timed_quiet_without_bid_or_transcript(
 
         eid = "omni_" + "b" * 12 + "_" + "1" * 20
         ok = client.post(url, json={
+            "native_turn": 0,
             "event_id": eid,
             "transcript": f"hey {settings.robots[0].name}, {phrase}",
             "accepted_at_us": stamp,
@@ -784,6 +800,7 @@ def test_omni_heard_sets_per_robot_timed_quiet_without_bid_or_transcript(
         reloaded = Conversation(settings, SimulatedChat(), SimulatedSpeaker())
         app.state.runtime.conversation = reloaded
         replay = client.post(url, json={
+            "native_turn": 0,
             "event_id": eid,
             "transcript": f"hey {settings.robots[0].name}, be quiet for 10 minutes",
             "accepted_at_us": stamp,
@@ -798,6 +815,7 @@ def test_omni_heard_sets_per_robot_timed_quiet_without_bid_or_transcript(
         corrupt = Conversation(settings, SimulatedChat(), SimulatedSpeaker())
         app.state.runtime.conversation = corrupt
         during_corrupt = client.post(url, json={
+            "native_turn": 0,
             "event_id": "omni_" + "c" * 12 + "_" + "2" * 20,
             "transcript": f"hey {settings.robots[0].name}, be quiet for 5 minutes",
             "accepted_at_us": stamp,

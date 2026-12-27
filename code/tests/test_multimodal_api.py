@@ -1750,6 +1750,7 @@ def test_native_asr_memory_requires_independent_consent_and_deduplicates(
     url = f"/v1/pet/{pet.id}/omni-heard"
     source_stamp_us = time.monotonic_ns() // 1000
     request = {
+        "native_turn": 0,
         "event_id": "omni_" + "a" * 12 + "_" + "b" * 20,
         "transcript": "I put a key beside the robot",
         "accepted_at_us": source_stamp_us,
@@ -1779,6 +1780,7 @@ def test_native_asr_memory_requires_independent_consent_and_deduplicates(
         assert altered.json()["retention_consent_enabled"] is True
         assert altered.json()["retained_on_disk"] is False
         assert client.post(url, headers=tool, json={
+            "native_turn": 0,
             "event_id": "../bad", "transcript": "Move the robot"
         }).status_code == 422
         assert len(memory.recent(pet.id)) == 1
@@ -1837,6 +1839,7 @@ def test_delayed_asr_keeps_audio_commit_order_after_reopening_memory(
     )
     event_id = "omni_" + "a" * 12 + "_" + "b" * 20
     request = {
+        "native_turn": 0,
         "event_id": event_id, "transcript": "Put the book on the desk.",
         "accepted_at_us": (now - accepted_age) * 1_000_000,
         "audio_committed_at_us": (now - audio_age) * 1_000_000,
@@ -1888,7 +1891,7 @@ def test_native_asr_tombstone_and_immediate_eviction_do_not_claim_persistence(
     url = f"/v1/pet/{robot}/omni-heard"
     event_id = "omni_" + "a" * 12 + "_" + "c" * 20
     source_stamp_us = time.monotonic_ns() // 1000
-    payload = {"event_id": event_id, "transcript": "The red key is on the desk",
+    payload = {"native_turn": 0, "event_id": event_id, "transcript": "The red key is on the desk",
                "accepted_at_us": source_stamp_us,
                "audio_committed_at_us": source_stamp_us}
     with TestClient(create_app(settings, runtime=runtime)) as client:
@@ -1922,6 +1925,7 @@ def test_native_asr_tombstone_and_immediate_eviction_do_not_claim_persistence(
         memory.remember = immediately_old
         eviction_source_us = time.monotonic_ns() // 1000
         evicted = client.post(url, headers=headers, json={
+            "native_turn": 0,
             "event_id": old_id, "transcript": "An old discarded observation",
             "accepted_at_us": eviction_source_us,
             "audio_committed_at_us": eviction_source_us,
@@ -1975,6 +1979,7 @@ def test_native_queued_asr_cannot_impersonate_a_newer_human_vad(
     now = time.monotonic()
     attention.human_started(robot, now - 0.25)
     stale = {
+        "native_turn": 0,
         "event_id": "omni_" + "a" * 12 + "_" + "b" * 20,
         "transcript": "Old question about the key",
         # A model acceptance after the newer VAD cannot retime older PCM.
@@ -1991,6 +1996,7 @@ def test_native_queued_asr_cannot_impersonate_a_newer_human_vad(
 
         current_stamp_us = time.monotonic_ns() // 1000
         current = {
+            "native_turn": 0,
             "event_id": "omni_" + "a" * 12 + "_" + "c" * 20,
             "transcript": "New question about the robot",
             "accepted_at_us": current_stamp_us,
@@ -2074,6 +2080,7 @@ def test_native_asr_delete_keeps_live_ordering_fence(settings, tokens, tmp_path)
 
     def receipt(event, transcript, audio_us):
         return {
+            "native_turn": 0,
             "event_id": event, "transcript": transcript,
             "audio_committed_at_us": audio_us,
             "accepted_at_us": time.monotonic_ns() // 1000,
@@ -2148,6 +2155,7 @@ def test_completed_native_asr_blends_with_live_camera_context_without_disk_conse
     headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
     stamp_us = time.monotonic_ns() // 1000
     request = {
+        "native_turn": 0,
         "event_id": "omni_" + "a" * 12 + "_" + "b" * 20,
         "transcript": "The red key is beside the mug",
         "accepted_at_us": stamp_us,
@@ -2241,6 +2249,7 @@ def test_native_asr_write_revoked_during_sqlite_commit_rolls_back_only_new_event
             source_stamp_us = time.monotonic_ns() // 1000
             response = client.post(
                 url, headers=auth, json={
+                    "native_turn": 0,
                     "event_id": event_id,
                     "transcript": "I left a key on the shelf",
                     "accepted_at_us": source_stamp_us,
@@ -2303,6 +2312,7 @@ async def test_native_asr_retention_read_offloads_and_rechecks_consent(
     def request_for(suffix):
         stamp_us = time.monotonic_ns() // 1000
         return NativeHeardRequest(
+            native_turn=0,
             event_id="omni_" + "a" * 12 + "_" + suffix * 20,
             transcript="A private transcript",
             accepted_at_us=stamp_us,
@@ -2381,6 +2391,7 @@ async def test_cancelled_native_asr_sqlite_write_retracts_revoked_memory(
     )
     stamp_us = time.monotonic_ns() // 1000
     request = NativeHeardRequest(
+        native_turn=0,
         event_id="omni_" + "a" * 12 + "_" + "c" * 20,
         transcript="This private transcript should not survive opt out",
         accepted_at_us=stamp_us,
@@ -2447,7 +2458,7 @@ def test_native_asr_live_optout_during_disk_write_retracts_only_ephemeral_item(
         source_stamp_us = time.monotonic_ns() // 1000
         response = client.post(
             f"/v1/pet/{robot}/omni-heard", headers=headers,
-            json={"event_id": event_id, "transcript": "My private key is here",
+            json={"native_turn": 0, "event_id": event_id, "transcript": "My private key is here",
                   "accepted_at_us": source_stamp_us,
                   "audio_committed_at_us": source_stamp_us},
         )
@@ -3789,6 +3800,7 @@ def test_native_delayed_asr_never_gains_retroactive_storage_consent(
         settings.voice_transcript_memory_enabled = False
         settings.voice_transcript_memory_enabled = True
         stale = client.post(url, headers=headers, json={
+            "native_turn": 0,
             "event_id": "omni_" + "a" * 12 + "_" + "b" * 20,
             "transcript": "Audio from before transcript permission",
             "accepted_at_us": before,
@@ -3800,6 +3812,7 @@ def test_native_delayed_asr_never_gains_retroactive_storage_consent(
         assert memory.recent(robot) == []
 
         legacy = client.post(url, headers=headers, json={
+            "native_turn": 0,
             "event_id": "omni_" + "a" * 12 + "_" + "c" * 20,
             "transcript": "Unknown source time",
         })
@@ -3808,6 +3821,7 @@ def test_native_delayed_asr_never_gains_retroactive_storage_consent(
 
         fresh_source_us = time.monotonic_ns() // 1000
         fresh = client.post(url, headers=headers, json={
+            "native_turn": 0,
             "event_id": "omni_" + "a" * 12 + "_" + "d" * 20,
             "transcript": "Consented current human speech",
             "accepted_at_us": fresh_source_us,
@@ -3821,6 +3835,7 @@ def test_native_delayed_asr_never_gains_retroactive_storage_consent(
         settings.voice_memory_tools_enabled = False
         settings.voice_memory_tools_enabled = True
         old_parent = client.post(url, headers=headers, json={
+            "native_turn": 0,
             "event_id": "omni_" + "a" * 12 + "_" + "e" * 20,
             "transcript": "Audio from before parent memory regrant",
             "accepted_at_us": before_parent_regrant,
@@ -4182,6 +4197,7 @@ def test_native_asr_storage_error_retracts_new_live_receipt(
         stamp_us = time.monotonic_ns() // 1000
         response = client.post(
             f"/v1/pet/{robot}/omni-heard", headers=auth, json={
+                "native_turn": 0,
                 "event_id": event_id,
                 "transcript": "Unfinished receipt",
                 "accepted_at_us": stamp_us,
