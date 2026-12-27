@@ -102,22 +102,6 @@ _VOICE_RECALL_PREFIX = re.compile(
 )
 
 
-def voice_recall_scope(query: str | None) -> tuple[str | None, str | None]:
-    """Separate who spoke from pet ownership before FTS removes the question."""
-    if query is None:
-        return None, None
-    _validate_memory_text(query, 240, "Bounded memory question and limit required")
-    text = query.casefold().strip()
-    wrapper = _VOICE_RECALL_PREFIX.match(text)
-    if wrapper and wrapper.lastgroup:
-        # Only the bare question means recent. Even an explicit topic with
-        # no searchable terms must go through normal no-match handling.
-        if not text[wrapper.end(wrapper.lastgroup):].strip(" ?!.,"):
-            return wrapper.lastgroup, None
-        return wrapper.lastgroup, query
-    return None, query
-
-
 _TRAILING_TIME_QUALIFIER = re.compile(
     r"\s+(?:(?:earlier(?:\s+today)?|last\s+time|before|previously|just\s+now)"
     r"|a\s+(?:moment|minute|while)\s+ago)\Z",
@@ -163,10 +147,21 @@ def voice_recall_local_window(
     raise ValueError("Invalid voice recall day")
 
 
-def voice_recall_time_scope(query: str | None) -> tuple[str | None, str | None]:
-    """Extract explicit calendar-day scope (e.g. yesterday) without turning it into FTS text."""
+def voice_recall_scope(query: str | None) -> tuple[str | None, str | None, str | None]:
+    """Return speaker scope, explicit calendar day, and the remaining query."""
     if query is None:
-        return None, None
+        return None, None, None
+    _validate_memory_text(query, 240, "Bounded memory question and limit required")
+    text = query.casefold().strip()
+    speaker_wrapper = _VOICE_RECALL_PREFIX.match(text)
+    speech_scope = speaker_wrapper.lastgroup if speaker_wrapper else None
+    # Only the bare question means recent. A topic with no searchable
+    # terms still goes through normal no-match handling.
+    if speaker_wrapper and speech_scope and not text[speaker_wrapper.end(speech_scope):].strip(
+        " ?!.,"
+    ):
+        return speech_scope, None, None
+
     cleaned = unicodedata.normalize("NFC", query.strip()).rstrip(" ?!.,…")
     # Strip trailing courtesy only when looking for an explicit day.
     cleaned = re.sub(r"\s*,\s+please\Z", "", cleaned, flags=re.I)
@@ -174,23 +169,23 @@ def voice_recall_time_scope(query: str | None) -> tuple[str | None, str | None]:
     wrapper = _VOICE_RECALL_PREFIX.match(folded)
     remainder = folded[wrapper.end():].strip() if wrapper else folded
     if _YESTERDAY_BARE.fullmatch(remainder):
-        return "yesterday", None
+        return speech_scope, "yesterday", None
     bare_remainder = remainder.lstrip(" ,") if wrapper else remainder
     if _EARLIER_TODAY_BARE.fullmatch(bare_remainder):
-        return "earlier_today", None
+        return speech_scope, "earlier_today", None
     earlier_today = _EARLIER_TODAY_TRAILING.search(remainder)
     if earlier_today is not None:
         prefix = remainder[:earlier_today.start()].rstrip(" ,?!")
         if prefix.rsplit(maxsplit=1)[-1:] != ["not"]:
             match = _EARLIER_TODAY_TRAILING.search(cleaned)
             if match is not None:
-                return "earlier_today", cleaned[:match.start()].strip(" ,?!")
+                return speech_scope, "earlier_today", cleaned[:match.start()].strip(" ,?!")
     match = _YESTERDAY_TRAILING.search(cleaned)
     if match is not None and _YESTERDAY_TRAILING.search(remainder):
         stripped = cleaned[:match.start()].strip(" ,?!")
         if stripped:
-            return "yesterday", stripped
-    return None, query
+            return speech_scope, "yesterday", stripped
+    return speech_scope, None, query
 
 
 def _fts_query(text: str) -> str:
