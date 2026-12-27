@@ -2224,9 +2224,11 @@ class MemoryStore:
             self._require_episode_mutation(db, event_id, mutation_generation)
             # A forget arriving before a slow writer still fences that ID.
             self._fence_episode_replay(db, event_id)
-            return db.execute(
+            deleted = db.execute(
                 "DELETE FROM memories WHERE event_id=?", (event_id,)
             ).rowcount == 1
+            self._forget_linked_context_tx(db, robot_id, [event_id])
+            return deleted
 
     def count(self, robot_id: str) -> int:
         with self._connect(robot_id) as db:
@@ -3418,6 +3420,32 @@ class MemoryStore:
 
     # --- Linked Forgetting ---
 
+    @staticmethod
+    def _forget_linked_context_tx(
+        db: sqlite3.Connection, robot_id: str, clean_ids: list[str],
+    ) -> dict[str, int]:
+        marks = ",".join("?" for _ in clean_ids)
+        ideas_deleted = db.execute(
+            f"DELETE FROM short_lived_ideas WHERE robot_id=? AND source_event_id IN ({marks})",
+            (robot_id, *clean_ids),
+        ).rowcount
+        intents_removed = db.execute(
+            f"DELETE FROM standing_intents WHERE robot_id=? AND source_event_id IN ({marks})",
+            (robot_id, *clean_ids),
+        ).rowcount
+        outcomes_cleared = db.execute(
+            f"""UPDATE interaction_outcomes
+                   SET cue='', feedback=NULL
+                 WHERE robot_id=? AND event_id IN ({marks})
+                   AND (cue <> '' OR feedback IS NOT NULL)""",
+            (robot_id, *clean_ids),
+        ).rowcount
+        return {
+            "ideas_deleted": ideas_deleted,
+            "intents_removed": intents_removed,
+            "outcomes_cleared": outcomes_cleared,
+        }
+
     def forget_linked_context(
         self, robot_id: str, *, event_ids: tuple[str, ...] = (),
     ) -> dict[str, int]:
@@ -3430,26 +3458,6 @@ class MemoryStore:
             if type(event_id) is not str or not _EVENT_ID.fullmatch(event_id):
                 raise ValueError("Invalid memory event ID")
             clean_ids.append(event_id)
-        marks = ",".join("?" for _ in clean_ids)
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
-            ideas_deleted = db.execute(
-                f"DELETE FROM short_lived_ideas WHERE robot_id=? AND source_event_id IN ({marks})",
-                (robot_id, *clean_ids),
-            ).rowcount
-            intents_removed = db.execute(
-                f"DELETE FROM standing_intents WHERE robot_id=? AND source_event_id IN ({marks})",
-                (robot_id, *clean_ids),
-            ).rowcount
-            outcomes_cleared = db.execute(
-                f"""UPDATE interaction_outcomes
-                       SET cue='', feedback=NULL
-                     WHERE robot_id=? AND event_id IN ({marks})
-                       AND (cue <> '' OR feedback IS NOT NULL)""",
-                (robot_id, *clean_ids),
-            ).rowcount
-        return {
-            "ideas_deleted": ideas_deleted,
-            "intents_removed": intents_removed,
-            "outcomes_cleared": outcomes_cleared,
-        }
+            return self._forget_linked_context_tx(db, robot_id, clean_ids)

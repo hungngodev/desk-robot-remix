@@ -30,6 +30,36 @@ PRIORITY_TIER_RANK: dict[PriorityTier, int] = {
     "P3": PRIORITY_INITIATIVE,
 }
 
+
+@dataclass(frozen=True, slots=True)
+class MacAttentionSignal:
+    """Opt-in advisory Mac signal (never app names, titles, keystrokes, or hard vetoes)."""
+
+    idle_seconds: float | None = None
+    app_switch_count: int = 0
+    focus_active: bool = False
+
+    def __post_init__(self) -> None:
+        if self.idle_seconds is not None and (
+            type(self.idle_seconds) not in (int, float)
+            or not math.isfinite(self.idle_seconds)
+            or self.idle_seconds < 0
+        ):
+            raise ValueError("idle_seconds must be non-negative finite float or None")
+        if type(self.app_switch_count) is not int or self.app_switch_count < 0:
+            raise ValueError("app_switch_count must be a non-negative integer")
+        if type(self.focus_active) is not bool:
+            raise ValueError("focus_active must be a bool")
+
+    def as_advisory_dict(self) -> dict[str, float | int | bool | None]:
+        return {
+            "idle_seconds": (
+                None if self.idle_seconds is None else round(float(self.idle_seconds), 2)
+            ),
+            "app_switch_count": self.app_switch_count,
+            "focus_active": self.focus_active,
+        }
+
 _LIFECYCLE_STATES = frozenset({"paused", "running", "draining", "closed"})
 _FLOOR_STATES = frozenset({"unknown", "idle", "active", "hold"})
 _SPEAKER_STATES = frozenset({

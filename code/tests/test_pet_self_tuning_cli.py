@@ -244,3 +244,91 @@ async def test_pet_cli_edit_preserves_character_path_traversal_and_json():
             bad_args = parser.parse_args(["pet", "reminders", "robot-01", "--cancel", bad_cancel])
             with pytest.raises(ValueError, match="Invalid reminder ID"):
                 await cli._request_pet(client, bad_args)
+
+        # turn subcommand posts to /v1/pet/{robot}/turn.
+        turn_args = parser.parse_args([
+            "pet", "turn", "robot-01", "Where are my keys?", "--target", "keys", "--json",
+        ])
+        with pytest.raises(httpx.HTTPStatusError):
+            # Unmocked endpoint returns 404 from handler; confirm POST path and payload.
+            resp = await cli._request_pet(client, turn_args)
+            assert resp is not None
+        assert seen[-1][0] == "POST"
+        assert seen[-1][1] == "/v1/pet/robot-01/turn"
+        assert seen[-1][2] == {
+            "text": "Where are my keys?",
+            "role": "human",
+            "is_directed": True,
+            "active_target": "keys",
+        }
+
+
+def test_pet_routes_turn_forget_attention_and_expression_style(tmp_path, monkeypatch):
+    """Verify /turn, /forget, advisory /attention (rejects content), and expression_style."""
+    from desk_robot.proactive_brain import BrainDecision
+
+    app, robot_id, headers = _build_pet_app(tmp_path, monkeypatch)
+    seen_turns = []
+
+    with TestClient(app) as client:
+        store = app.state.runtime.memory
+        real_pet = app.state.runtime.pet
+
+        async def _fake_run_turn(rid, turn):
+            seen_turns.append((rid, turn))
+            return BrainDecision(
+                action="speak",
+                text="Checking your red keys.",
+                mood="happy",
+                active_target=turn.active_target,
+                turn_generation=1,
+            )
+
+        monkeypatch.setattr(real_pet, "run_brain_turn", _fake_run_turn)
+
+        # Profile includes compact expression_style (timing/movement only).
+        prof = client.get(f"/v1/pet/{robot_id}/profile", headers=headers)
+        assert prof.status_code == 200
+        style = prof.json()["expression_style"]
+        assert set(style.keys()) == {"blink_cadence_s", "gaze_curiosity", "resting_mood"}
+
+        # POST /turn invokes live run_brain_turn.
+        turn_resp = client.post(
+            f"/v1/pet/{robot_id}/turn",
+            headers=headers,
+            json={"text": "Find my red keys", "active_target": "keys"},
+        )
+        assert turn_resp.status_code == 200
+        assert turn_resp.json()["action"] == "speak"
+        assert turn_resp.json()["motor_authorized"] is False
+        assert seen_turns and seen_turns[0][1].active_target == "keys"
+
+        # POST /attention accepts advisory numbers/focus only; rejects app_name/title/keystrokes.
+        ok_att = client.post(
+            f"/v1/pet/{robot_id}/attention",
+            headers=headers,
+            json={"idle_seconds": 12.5, "app_switch_count": 3, "focus_active": True},
+        )
+        assert ok_att.status_code == 200
+        assert ok_att.json()["advisory_only"] is True
+        assert ok_att.json()["hard_veto"] is False
+        bad_att = client.post(
+            f"/v1/pet/{robot_id}/attention",
+            headers=headers,
+            json={"focus_active": True, "app_name": "VSCode"},
+        )
+        assert bad_att.status_code == 422
+
+        # POST /forget purges linked ideas/reminders/outcome cues immediately.
+        store.save_idea(robot_id, "Temporary idea", source_event_id="ev_drop_9")
+        store.create_standing_intent(
+            robot_id, "observation", "secret", "Don't tell", source_event_id="ev_drop_9",
+        )
+        forget_resp = client.post(
+            f"/v1/pet/{robot_id}/forget",
+            headers=headers,
+            json={"event_ids": ["ev_drop_9"]},
+        )
+        assert forget_resp.status_code == 200
+        assert forget_resp.json()["ideas_deleted"] == 1
+        assert forget_resp.json()["intents_removed"] == 1

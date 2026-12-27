@@ -373,6 +373,19 @@ async def _request_pet(client: httpx.AsyncClient, args: argparse.Namespace) -> o
             )
         elif cmd == "reset-habits":
             result = await client.post(f"/v1/pet/{robot}/habits/reset", timeout=8)
+        elif cmd == "turn":
+            payload: dict[str, object] = {
+                "text": args.text,
+                "role": args.role,
+                "is_directed": not args.undirected,
+            }
+            if args.target is not None:
+                payload["active_target"] = args.target
+            result = await client.post(
+                f"/v1/pet/{robot}/turn",
+                json=payload,
+                timeout=30,
+            )
         elif cmd == "reminders":
             if args.cancel is not None:
                 intent_id = _require_path_id(args.cancel, "reminder ID", _PATH_INTENT_ID)
@@ -518,6 +531,17 @@ def _add_pet_subparser(sub: argparse._SubParsersAction) -> None:
     reminders.add_argument("--deadline-at", type=float, default=None)
     reminders.add_argument("--max-deliveries", type=int, default=1)
     reminders.add_argument("--cancel", default=None)
+    turn_cmd = pet_sub.add_parser(
+        "turn", parents=[json_parent],
+        help="Run a single unified brain turn for a pet",
+    )
+    turn_cmd.add_argument("robot")
+    turn_cmd.add_argument("text")
+    turn_cmd.add_argument("--target", default=None)
+    turn_cmd.add_argument(
+        "--role", choices=("human", "observation", "initiative"), default="human",
+    )
+    turn_cmd.add_argument("--undirected", action="store_true")
 
 
 def _build_parser() -> argparse.ArgumentParser:

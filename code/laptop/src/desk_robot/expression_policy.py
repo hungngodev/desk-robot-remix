@@ -8,6 +8,58 @@ from .sleep_clock import is_valid_clock_sample
 MODEL_MOODS = ("neutral", "happy", "thinking", "surprised")
 
 
+@dataclass(frozen=True, slots=True)
+class ExpressionStyle:
+    """Compact head-local idle timing/movement preferences (no prompts or history)."""
+
+    blink_cadence_s: float = 4.0
+    gaze_curiosity: float = 0.5
+    resting_mood: str = "neutral"
+
+    def __post_init__(self) -> None:
+        if (
+            not is_valid_clock_sample(self.blink_cadence_s)
+            or not 1.5 <= self.blink_cadence_s <= 12.0
+        ):
+            raise ValueError("blink_cadence_s must be in [1.5, 12.0]")
+        if not is_valid_clock_sample(self.gaze_curiosity) or not 0.0 <= self.gaze_curiosity <= 1.0:
+            raise ValueError("gaze_curiosity must be in [0.0, 1.0]")
+        if self.resting_mood not in MODEL_MOODS:
+            raise ValueError(f"Unsupported resting_mood: {self.resting_mood!r}")
+
+    def as_dict(self) -> dict[str, float | str]:
+        return {
+            "blink_cadence_s": round(float(self.blink_cadence_s), 2),
+            "gaze_curiosity": round(float(self.gaze_curiosity), 2),
+            "resting_mood": self.resting_mood,
+        }
+
+
+def derive_expression_style(character: str) -> ExpressionStyle:
+    """Map plain-language character traits to compact head-local idle timing."""
+    text = character.casefold() if isinstance(character, str) else ""
+    curiosity = 0.5
+    cadence = 4.0
+    mood = "neutral"
+    if any(w in text for w in ("curious", "playful", "energetic", "excited", "mischievous")):
+        curiosity = 0.8
+        cadence = 3.0
+        mood = "happy"
+    elif any(w in text for w in ("calm", "sleepy", "quiet", "shy", "chill", "relaxed")):
+        curiosity = 0.25
+        cadence = 5.5
+        mood = "neutral"
+    elif any(w in text for w in ("thoughtful", "analytical", "studious", "focused")):
+        curiosity = 0.45
+        cadence = 4.5
+        mood = "thinking"
+    return ExpressionStyle(
+        blink_cadence_s=cadence,
+        gaze_curiosity=curiosity,
+        resting_mood=mood,
+    )
+
+
 def cooldown_pending(
     *, now: float, last: float, interval: float, prior_elapsed: float = 0.0,
 ) -> bool:

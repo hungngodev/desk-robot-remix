@@ -955,3 +955,68 @@ async def test_remote_endpoint_redacts_private_memory_in_live_run_brain_turn(tmp
         assert "PRIVATE_HABIT_BETA" not in combined
         assert "PRIVATE_INTENT_GAMMA" not in combined
         assert "privacy_fenced" in combined
+
+
+@pytest.mark.asyncio
+async def test_forget_episode_cascades_to_linked_ideas_intents_and_outcomes(tmp_path):
+    """Deleting an episode atomically purges derived ideas, reminders, and outcome cues (Q13)."""
+    store = MemoryStore(tmp_path / "memory", ["robot-01"])
+    store.remember(
+        "robot-01",
+        "ev_private_1",
+        "Secret conversation about exam tomorrow",
+        kind="user_note",
+        source_robot="robot-01",
+        witnessed=True,
+    )
+    idea = store.save_idea("robot-01", "Ask about the exam", source_event_id="ev_private_1")
+    intent = store.create_standing_intent(
+        "robot-01", "observation", "exam", "Good luck!", source_event_id="ev_private_1",
+    )
+    store.record_outcome(
+        "robot-01",
+        revision=0,
+        event_id="ev_private_1",
+        cue="human:exam",
+        chosen_action="speak",
+        outcome="spoken",
+    )
+    assert store.forget_episode("robot-01", "ev_private_1") is True
+    assert store.list_active_ideas("robot-01") == []
+    assert store.get_standing_intent(intent.id) is None
+    outcomes = store.list_outcomes("robot-01")
+    assert all(o.cue == "" and o.feedback is None for o in outcomes if o.event_id == "ev_private_1")
+    assert all(i.id != idea.id for i in store.list_active_ideas("robot-01"))
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_standing_intent_checks_in_at_most_once_across_restart(tmp_path):
+    """Ambiguous reminders perform at most one discreet check-in even after reopen (Q8)."""
+    from desk_robot.pet import PetController
+    from desk_robot.simulator import SimulatedHead, SimulatedScene
+
+    cfg = _make_settings(tmp_path)
+    store1 = MemoryStore(tmp_path / "memory", ["robot-01"])
+    intent = store1.create_standing_intent(
+        "robot-01", "observation", "keys", "Pack your keys!",
+    )
+    assert store1.claim_standing_intent(intent.id, "att-1") is not None
+    assert store1.mark_standing_intent_ambiguous(intent.id, "att-1") is not None
+
+    # Simulate restart by reopening SQLite store.
+    store2 = MemoryStore(tmp_path / "memory", ["robot-01"])
+    speaker = SimulatedSpeaker()
+    convo = Conversation(cfg, SimulatedChat(), speaker, memory=store2)
+    pet = PetController(
+        cfg, {"robot-01": SimulatedHead("robot-01")}, convo, store2, SimulatedScene(),
+    )
+    pet.set_voice_monitor_ready(True)
+
+    first = await pet.check_ambiguous_standing_intents("robot-01")
+    assert first == [intent.id]
+    assert len(speaker.spoken) == 1
+    assert "Pack your keys!" not in speaker.spoken[0][1]
+
+    second = await pet.check_ambiguous_standing_intents("robot-01")
+    assert second == []
+    assert len(speaker.spoken) == 1

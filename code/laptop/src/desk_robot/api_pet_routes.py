@@ -16,7 +16,9 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field
 
 from .api_ingress import require_configured_robot, token_matches
+from .brain_arbiter import PRIORITY_HUMAN_SPEECH, MacAttentionSignal
 from .config import RobotConfig, Settings
+from .expression_policy import derive_expression_style
 from .memory import (
     BehaviorProfile,
     BehaviorRevisionConflict,
@@ -24,6 +26,7 @@ from .memory import (
     StandingIntent,
     StandingIntentState,
 )
+from .proactive_brain import InteractionTurn
 
 _SAFE_KEY_PATTERN = r"^[a-z][a-z0-9_.:-]{0,63}$"
 _EVENT_ID_PATTERN = r"^[A-Za-z0-9_-]{1,96}$"
@@ -59,6 +62,29 @@ class ReminderCreateRequest(BaseModel):
     deadline_at: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     max_deliveries: int = Field(default=1, strict=True, ge=1, le=10)
     source_event_id: str | None = Field(default=None, pattern=_EVENT_ID_PATTERN)
+
+
+class BrainTurnRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    text: str = Field(min_length=1, max_length=800)
+    role: Literal["human", "observation", "initiative"] = "human"
+    active_target: str | None = Field(default=None, max_length=80)
+    is_directed: bool = True
+    priority: int = Field(default=PRIORITY_HUMAN_SPEECH, strict=True, ge=0, le=3)
+
+
+class ForgetContextRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    event_ids: list[str] = Field(min_length=1, max_length=64)
+
+
+class MacAttentionRequest(BaseModel):
+    """Advisory-only Mac signal; rejects app names, titles, keystrokes, and screen text."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    idle_seconds: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    app_switch_count: int = Field(default=0, strict=True, ge=0, le=10000)
+    focus_active: bool = False
 
 
 def _serialize_behavior(profile: BehaviorProfile) -> dict[str, object]:
@@ -222,6 +248,7 @@ def register_pet_routes(
             "learned_habits": [asdict(habit) for habit in habits],
             "active_standing_intents": [_serialize_intent(item) for item in active_intents],
             "active_ideas": [_serialize_idea(item) for item in active_ideas],
+            "expression_style": derive_expression_style(profile.character).as_dict(),
             "capabilities": _capabilities_summary(robot),
         }
 
@@ -367,3 +394,84 @@ def register_pet_routes(
         if canceled is None:
             raise HTTPException(409, "Reminder is already terminal and cannot be canceled")
         return _serialize_intent(canceled)
+
+    @app.post("/v1/pet/{robot_id}/turn", dependencies=[Depends(op_dep)])
+    async def pet_brain_turn(robot_id: str, request: BrainTurnRequest):
+        active_runtime, active_settings, memory = _resolve_runtime_and_settings(
+            app, runtime, settings,
+        )
+        _require_robot(active_settings, memory, robot_id)
+        pet = getattr(active_runtime, "pet", None)
+        run_turn = getattr(pet, "run_brain_turn", None)
+        if pet is None or not callable(run_turn):
+            raise HTTPException(503, "Pet brain controller unavailable")
+        turn_states = getattr(pet, "turn_states", {})
+        current_gen = turn_states[robot_id].generation if robot_id in turn_states else 0
+        turn = InteractionTurn(
+            robot_id=robot_id,
+            turn_generation=current_gen,
+            role=request.role,
+            text=request.text,
+            priority=request.priority,
+            active_target=request.active_target,
+            is_directed=request.is_directed,
+        )
+        try:
+            decision = await run_turn(robot_id, turn)
+        except KeyError as exc:
+            raise HTTPException(404, "Robot not found") from exc
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(503, str(exc)) from exc
+        return {
+            "robot_id": robot_id,
+            "action": decision.action,
+            "text": decision.text,
+            "mood": decision.mood,
+            "active_target": decision.active_target,
+            "turn_generation": decision.turn_generation,
+            "tool_calls": [
+                {"call_id": c.call_id, "name": c.name, "arguments": dict(c.arguments)}
+                for c in decision.tool_calls
+            ],
+            "motor_authorized": False,
+        }
+
+    @app.post("/v1/pet/{robot_id}/forget", dependencies=[Depends(op_dep)])
+    async def pet_forget_context(robot_id: str, request: ForgetContextRequest):
+        _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
+        _require_robot(active_settings, memory, robot_id)
+        try:
+            counts = await _run_memory(
+                memory.forget_linked_context,
+                robot_id,
+                event_ids=tuple(request.event_ids),
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {"robot_id": robot_id, **counts, "local_only": True, "motor_authorized": False}
+
+    @app.post("/v1/pet/{robot_id}/attention", dependencies=[Depends(op_dep)])
+    async def pet_mac_attention(robot_id: str, request: MacAttentionRequest):
+        active_runtime, active_settings, memory = _resolve_runtime_and_settings(
+            app, runtime, settings,
+        )
+        _require_robot(active_settings, memory, robot_id)
+        pet = getattr(active_runtime, "pet", None)
+        if pet is None:
+            raise HTTPException(503, "Pet brain controller unavailable")
+        signal = MacAttentionSignal(
+            idle_seconds=request.idle_seconds,
+            app_switch_count=request.app_switch_count,
+            focus_active=request.focus_active,
+        )
+        store = getattr(pet, "mac_attention", None)
+        if not isinstance(store, dict):
+            store = {}
+            pet.mac_attention = store
+        store[robot_id] = signal
+        return {
+            "robot_id": robot_id,
+            "advisory_only": True,
+            "hard_veto": False,
+            **signal.as_advisory_dict(),
+        }
