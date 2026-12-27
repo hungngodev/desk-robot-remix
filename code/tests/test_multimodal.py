@@ -5620,3 +5620,115 @@ def test_pending_room_cue_respects_sensor_revocation(monkeypatch, transition, re
         now[:] = [103.001, 203.001]
 
     assert pending() is remains_current
+
+@pytest.mark.parametrize(("invalid_reply", "revoke_consent"), [
+    ("The answer is not structured JSON.", False),
+    ('{"answer":"a green cup","confidence":"high","visually_supported":true}', False),
+    ("The answer is not structured JSON.", True),
+])
+async def test_malformed_ollama_look_returns_provider_unavailable_and_can_retry(
+    settings, tokens, monkeypatch, invalid_reply, revoke_consent,
+):
+    """Exercise signed Mac look and the real tool envelope, with recorded JPEG bytes."""
+    import hashlib
+
+    from desk_robot.api import create_app
+    from test_tool_receipt_bridge_signature import _load_tools
+
+    signer, _ = _load_tools(monkeypatch)
+    bridge_token = "s" * 40
+    monkeypatch.setenv(settings.speech_bridge_token_env, bridge_token)
+    settings.voice_vision_tools_enabled = True
+    settings.vision_model = "fixture-vision"
+    robot = settings.robots[0].id
+    settings.robot(robot).device_id = "mac-01"
+    gen = 7
+    questions = []
+    correct_reply = json.dumps({
+        "answer": "A dark square is visible.",
+        "confidence": 0.92,
+        "visually_supported": True,
+    })
+    unsupported_reply = json.dumps({
+        "answer": "The frame doesn't support an answer.",
+        "confidence": 0.92,
+        "visually_supported": False,
+    })
+    model_replies = iter([correct_reply, invalid_reply, correct_reply, unsupported_reply])
+
+    class Camera:
+        async def snapshot(self):
+            return image(square=True)
+
+    def model(request):
+        assert request.url.path == "/api/chat"
+        messages = json.loads(request.content)["messages"]
+        assert len(messages[0]["images"]) == 1
+        questions.append(messages[0]["content"])
+        if revoke_consent and len(questions) == 2:
+            old_grant = settings.camera_consent_generation
+            settings.voice_vision_tools_enabled = False
+            settings.voice_vision_tools_enabled = True
+            assert settings.camera_consent_generation == old_grant + 1
+        return httpx.Response(200, json={"message": {"content": next(model_replies)}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model)) as provider:
+        visual = MultimodalOrchestrator(
+            settings,
+            {robot: Camera()},
+            OllamaScene(provider, url="http://fixture.invalid", model=settings.vision_model),
+            asyncio.Lock(),
+        )
+        runtime = SimpleNamespace(
+            multimodal=visual,
+            coordinator=SimpleNamespace(robot=settings.robot),
+            _voice_turn_generations={robot: gen},
+            voice_events=SimpleNamespace(monitor_ready=True, _event_generation=1),
+            pet=SimpleNamespace(voice_monitor_ready=True),
+        )
+        app = create_app(settings, runtime=runtime)
+        app.state.runtime = runtime
+        app.state.operator_token = tokens["DESK_ROBOT_API_TOKEN"]
+        app.state.tool_token = tokens["DESK_ROBOT_TOOL_TOKEN"]
+        path = f"/v1/pet/{robot}/look"
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://fixture.invalid",
+            ) as mac:
+                async def look(question):
+                    body = json.dumps({"question": question}).encode()
+                    headers = signer._receipt_headers(
+                        bridge_token, robot, "mac-01", gen, "POST", path, "",
+                        hashlib.sha256(body).hexdigest(),
+                    )
+                    return await mac.post(path, content=body, headers={
+                        **headers, "Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"],
+                        "Content-Type": "application/json",
+                    })
+
+                assert (await look(" a ")).status_code == 400
+                assert questions == []
+                success = await look("What is on the table?")
+                assert success.status_code == 200
+                assert success.json()["answer"] == "A dark square is visible."
+                unavailable = await look("What can you see right now?")
+                assert unavailable.status_code == 409, unavailable.text
+                receipt = signer._format_receipt(unavailable, "look", robot, True)
+                assert not receipt["retried"]
+                if revoke_consent:
+                    assert "provider_unavailable" not in receipt
+                    assert not visual.hub.recent_tool_context(robot, time.monotonic())
+                else:
+                    assert receipt["provider_unavailable"] is True
+                    cue, = visual.hub.recent_tool_context(robot, time.monotonic())
+                    assert cue["source"] == "mac_visual_observation_unavailable"
+                recovered = await look("What is visible on the table now?")
+                assert recovered.status_code == 200
+                assert recovered.json()["answer"] == "A dark square is visible."
+                uncertain = await look("What can you make out now?")
+                assert uncertain.status_code == 200
+                assert uncertain.json()["answer"] == "I can't tell from my camera right now."
+                assert len(questions) == 4
+        finally:
+            await visual.close()
