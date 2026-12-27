@@ -1182,6 +1182,79 @@ async def test_existing_ollama_semantic_planner_uses_strict_json_schema(
     assert not {"move", "stop", "pickup", "enable", "charge"} & set(routes)
 
 
+async def test_signed_readonly_plan_distinguishes_provider_failure_from_noop(
+    settings, tokens, monkeypatch,
+):
+    from types import SimpleNamespace
+
+    import httpx
+    from desk_robot.multimodal import CameraFrameHub
+    from desk_robot.speech_adapters import OllamaChat
+
+    settings.mode = "hardware"
+    robot = settings.robots[0].id
+    visual = SimpleNamespace(hub=CameraFrameHub([robot]), _turn_epoch={robot: 1})
+    bad_envelope = httpx.Response(200, json={"error": "private provider detail"})
+    responses = iter([
+        httpx.Response(200, json={"message": {"content": '{"tools":[]}'}}),
+        bad_envelope,
+        httpx.Response(200, json={"message": {"content": None}}),
+        httpx.Response(200, content=b"not a JSON response"),
+        httpx.Response(200, json={"message": {"content": '{"tools":[{"route":"move"}]}'}}),
+        httpx.Response(200, json={"message": {"content": '{"tools":[{"route":"aux-status"}]}'}}),
+        bad_envelope,
+    ])
+    calls = 0
+
+    def reply(request):
+        nonlocal calls
+        assert request.url.path == "/api/chat"
+        calls += 1
+        if calls == 7:
+            visual._turn_epoch[robot] += 1
+        return next(responses)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as provider:
+        runtime = SimpleNamespace(
+            multimodal=visual,
+            conversation=SimpleNamespace(chat=OllamaChat(settings, provider)),
+            voice_events=SimpleNamespace(monitor_ready=True, _event_generation=1),
+            pet=SimpleNamespace(voice_monitor_ready=True),
+            _voice_turn_generations={robot: 7},
+        )
+        app = create_app(settings, runtime=runtime)
+        app.state.runtime = runtime
+        app.state.operator_token = tokens["DESK_ROBOT_API_TOKEN"]
+        app.state.tool_token = tokens["DESK_ROBOT_TOOL_TOKEN"]
+        path = f"/v1/pet/{robot}/plan-readonly"
+        body = b'{"transcript":"Do your temperature readings agree?"}'
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://fixture.invalid",
+        ) as mac:
+            async def plan():
+                headers = _signed_tool_headers(
+                    settings, tokens, robot, path, 7, monkeypatch, method="POST", body=body,
+                )
+                return await mac.post(
+                    path, content=body, headers={**headers, "Content-Type": "application/json"},
+                )
+
+            noop, no_message, no_content, non_json, invalid, recovered, stale = [
+                await plan() for _ in range(7)
+            ]
+    assert calls == 7
+    assert noop.status_code == invalid.status_code == recovered.status_code == 200
+    assert noop.json()["tools"] == invalid.json()["tools"] == []
+    assert invalid.json()["rejected_routes"] == ["move"]
+    assert recovered.json()["tools"] == [{"route": "aux-status", "payload": {}}]
+    assert recovered.json()["motor_authorized"] is recovered.json()["charging_authorized"] is False
+    for failed in no_message, no_content, non_json:
+        assert failed.status_code == 409, failed.text
+        assert failed.json() == {"error": "Existing Mac language model unavailable"}
+    assert stale.status_code == 409
+    assert stale.json() == {"detail": "Voice planner receipt superseded during read"}
+
+
 def test_real_wroom_power_tool_reports_raw_gauge_only_without_charging_claim(
     settings, tokens,
 ):

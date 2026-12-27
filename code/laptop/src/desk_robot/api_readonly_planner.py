@@ -27,6 +27,7 @@ from .config import Settings
 from .controller import OperationError
 from .json_strict import loads_strict
 from .sleep_clock import ClockStamp, continuous_monotonic
+from .speech_adapters import OllamaPlannerResponseError
 
 _PLANNER_UNAVAILABLE = object()
 
@@ -367,7 +368,7 @@ async def _model_choices(reply, transcript: str, context: str) -> object:
         if not isinstance(model_text, str) or not 1 <= len(model_text) <= 1200:
             return None
         parsed = loads_strict(model_text)
-    except (TimeoutError, httpx.TransportError, httpx.HTTPStatusError):
+    except (TimeoutError, httpx.TransportError, httpx.HTTPStatusError, OllamaPlannerResponseError):
         return _PLANNER_UNAVAILABLE
     except Exception:
         # Malformed optional plans never become guessed physical actions.
