@@ -70,6 +70,45 @@ int main() {
         assert(!eyes.Step(start + 1204U, Motion::kNone, false).visible);
         assert(!eyes.Step(start + 1205U, static_cast<Motion>(127), true).visible);
     }
+
+    // ExpressionStyle bounds, clamping, blink cadence, gaze curiosity, and resting mood names.
+    {
+        using desk_robot::ClampExpressionStyle;
+        using desk_robot::ExpressionRestingMoodName;
+        using desk_robot::ExpressionStyle;
+        using desk_robot::TryParseExpressionRestingMood;
+
+        const ExpressionStyle low = ClampExpressionStyle({100U, 0U, 0U});
+        assert(low.blink_cadence_ms == 1500U && low.gaze_curiosity_pct == 0U && low.resting_mood == 0U);
+        const ExpressionStyle high = ClampExpressionStyle({60000U, 250U, 99U});
+        assert(high.blink_cadence_ms == 12000U && high.gaze_curiosity_pct == 100U && high.resting_mood == 3U);
+
+        assert(std::strcmp(ExpressionRestingMoodName(0U), "neutral") == 0);
+        assert(std::strcmp(ExpressionRestingMoodName(1U), "happy") == 0);
+        assert(std::strcmp(ExpressionRestingMoodName(2U), "thinking") == 0);
+        assert(std::strcmp(ExpressionRestingMoodName(3U), "surprised") == 0);
+        assert(std::strcmp(ExpressionRestingMoodName(9U), "neutral") == 0);
+
+        uint8_t parsed = 99U;
+        assert(TryParseExpressionRestingMood("thinking", parsed) && parsed == 2U);
+        assert(!TryParseExpressionRestingMood("angry", parsed));
+        assert(!TryParseExpressionRestingMood(nullptr, parsed));
+
+        FaceEyeAnimator fast_eyes;
+        fast_eyes.Seed(7U);
+        fast_eyes.SetExpressionStyle({1500U, 0U, 1U});
+        assert(fast_eyes.GetExpressionStyle().blink_cadence_ms == 1500U);
+        // gaze_curiosity_pct == 0 suppresses spontaneous gaze shifts.
+        assert(!fast_eyes.Step(0U, Motion::kLookLeft, true).visible);
+        bool saw_fast_blink = false;
+        for (uint32_t t = 100U; t <= 2200U; t += 100U) {
+            if (fast_eyes.Step(t, Motion::kNone, true).closed) {
+                saw_fast_blink = true;
+                break;
+            }
+        }
+        assert(saw_fast_blink);
+    }
 }
 """)
     pie_flags = [] if sys.platform == "darwin" else ["-fno-pie", "-no-pie"]

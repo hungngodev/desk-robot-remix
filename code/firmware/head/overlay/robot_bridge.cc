@@ -17,6 +17,9 @@
 #include "driver/uart.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#ifdef ESP_PLATFORM
+#include "nvs.h"
+#endif
 #include "mcp_server.h"
 #include "sdkconfig.h"
 #if defined(CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3) || \
@@ -454,7 +457,7 @@ void Bridge::Start() {
     config.server_port = 8081;
     config.ctrl_port = 32771;
     config.stack_size = 12288;
-    config.max_uri_handlers = 18;
+    config.max_uri_handlers = 20;
     config.recv_wait_timeout = 2;
     config.send_wait_timeout = 2;
     // ESP-IDF excludes active asynchronous requests from LRU eviction.
@@ -475,6 +478,7 @@ void Bridge::Start() {
              {"/api/camera.identity", HTTP_GET},
 #ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
              {"/api/camera.permission", HTTP_GET}, {"/api/camera.permission", HTTP_POST},
+             {"/api/expression_style", HTTP_GET}, {"/api/expression_style", HTTP_POST},
 #endif
              {"/api/audio.reference", HTTP_GET}
 #if defined(CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3) && defined(CONFIG_DESK_ROBOT_AEC_PCM_CAPTURE_ENABLED)
@@ -497,6 +501,9 @@ void Bridge::Start() {
         }
     }
     AddTools();
+#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
+    LoadExpressionStyleFromNvs();
+#endif
 }
 
 bool Bridge::TakePersonCue() {
@@ -791,6 +798,13 @@ void Bridge::BodyReadTask(void* context) {
             if (!body) {
                 bridge->Json(req, 503, Envelope(false, "invalid body JSON"));
             } else {
+                if (!pose && !aux && !ir && !optics) {
+                    // Strictly head-owned monotonic speaker completion receipt.
+                    cJSON_DeleteItemFromObjectCaseSensitive(body.get(), "playback_completed_seq");
+                    cJSON_AddNumberToObject(
+                        body.get(), "playback_completed_seq",
+                        static_cast<double>(bridge->PlaybackCompletedSeq()));
+                }
                 const auto payload = EncodeBodyRead(body.get(), pose, bridge->boot_nonce_);
                 if (payload.empty()) {
                     bridge->Json(req, 503, Envelope(false, "body identity or encoding unavailable"));
@@ -1104,7 +1118,8 @@ HttpFraming InspectHttpFraming(httpd_req_t* req) {
     }
     if (req->content_len > kMaxBody) return {false, 413, "invalid body length"};
     const bool json_route = req->method == HTTP_POST &&
-        (strcmp(req->uri, "/api/command") == 0 || strcmp(req->uri, "/api/face") == 0);
+        (strcmp(req->uri, "/api/command") == 0 || strcmp(req->uri, "/api/face") == 0 ||
+         strcmp(req->uri, "/api/expression_style") == 0);
     if (!json_route && req->content_len != 0)
         return {false, 400, "request body not permitted"};
     return {json_route, 200, nullptr};
@@ -1124,6 +1139,48 @@ esp_err_t Bridge::Handle(httpd_req_t* req) {
 #ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
     if (strcmp(req->uri, "/api/camera.permission") == 0)
         return HandleCameraPermission(req);
+    if (strcmp(req->uri, "/api/expression_style") == 0 && req->method == HTTP_GET) {
+        const auto style = GetExpressionStyle();
+        JsonPtr data(cJSON_CreateObject(), cJSON_Delete);
+        if (!data) return Json(req, 503, Envelope(false, "expression style unavailable"));
+        cJSON_AddBoolToObject(data.get(), "ok", true);
+        cJSON_AddStringToObject(data.get(), "robot_id", CONFIG_DESK_ROBOT_ID);
+        cJSON_AddNumberToObject(
+            data.get(), "blink_cadence_s",
+            std::round(static_cast<double>(style.blink_cadence_ms) / 10.0) / 100.0);
+        cJSON_AddNumberToObject(
+            data.get(), "gaze_curiosity",
+            std::round(static_cast<double>(style.gaze_curiosity_pct)) / 100.0);
+        cJSON_AddStringToObject(
+            data.get(), "resting_mood",
+            ExpressionRestingMoodName(style.resting_mood));
+        return Json(req, 200, Encode(data.get()));
+    }
+    if (strcmp(req->uri, "/api/expression_style") == 0 && req->method == HTTP_POST) {
+        if (req->content_len == 0) return reject(400, "invalid body length");
+        char content_type[40] = {};
+        const auto type_bytes = httpd_req_get_hdr_value_len(req, "Content-Type");
+        if (type_bytes >= sizeof(content_type) ||
+            httpd_req_get_hdr_value_str(req, "Content-Type", content_type, sizeof(content_type)) != ESP_OK)
+            return reject(415, "application/json required");
+        const std::string_view type(content_type, type_bytes);
+        if (type != "application/json" && type != "application/json; charset=utf-8")
+            return reject(415, "application/json required");
+        if (expression_style_busy_.exchange(true, std::memory_order_acq_rel))
+            return Json(req, 503, Envelope(false, "expression style update busy"));
+        httpd_req_t* async_req = nullptr;
+        if (httpd_req_async_handler_begin(req, &async_req) != ESP_OK) {
+            expression_style_busy_.store(false, std::memory_order_release);
+            return Json(req, 503, Envelope(false, "expression style worker unavailable"));
+        }
+        if (xTaskCreate(ExpressionStyleTask, "robot_expr_style", 6144,
+                        async_req, 2, nullptr) != pdPASS) {
+            Json(async_req, 503, Envelope(false, "expression style task unavailable"));
+            httpd_req_async_handler_complete(async_req);
+            expression_style_busy_.store(false, std::memory_order_release);
+        }
+        return ESP_OK;
+    }
     if ((strcmp(req->uri, "/api/camera.jpg") == 0 ||
          strcmp(req->uri, "/api/camera.mjpg") == 0) &&
         (!camera_ || !camera_->CapturePermission().Read().enabled))
@@ -1440,6 +1497,143 @@ esp_err_t Bridge::Handle(httpd_req_t* req) {
     }
     return ESP_OK;
 }
+
+#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
+ExpressionStyle Bridge::GetExpressionStyle() const {
+    std::lock_guard<std::mutex> lock(expression_style_mutex_);
+    return expression_style_;
+}
+
+bool Bridge::SetExpressionStyle(ExpressionStyle style, bool persist_nvs) {
+    const ExpressionStyle clamped = ClampExpressionStyle(style);
+    {
+        std::lock_guard<std::mutex> lock(expression_style_mutex_);
+        expression_style_ = clamped;
+    }
+    return persist_nvs ? SaveExpressionStyleToNvs(clamped) : true;
+}
+
+void Bridge::LoadExpressionStyleFromNvs() {
+#ifdef ESP_PLATFORM
+    nvs_handle_t handle = 0;
+    if (nvs_open("dr_expr", NVS_READONLY, &handle) != ESP_OK) return;
+    ExpressionStyle loaded = GetExpressionStyle();
+    uint16_t blink_ms = loaded.blink_cadence_ms;
+    uint8_t curio_pct = loaded.gaze_curiosity_pct;
+    uint8_t rest_mood = loaded.resting_mood;
+    if (nvs_get_u16(handle, "blink_ms", &blink_ms) == ESP_OK)
+        loaded.blink_cadence_ms = blink_ms;
+    if (nvs_get_u8(handle, "curio_pct", &curio_pct) == ESP_OK)
+        loaded.gaze_curiosity_pct = curio_pct;
+    if (nvs_get_u8(handle, "rest_mood", &rest_mood) == ESP_OK)
+        loaded.resting_mood = rest_mood;
+    nvs_close(handle);
+    (void)SetExpressionStyle(loaded, false);
+#endif
+}
+
+bool Bridge::SaveExpressionStyleToNvs(ExpressionStyle style) {
+#ifdef ESP_PLATFORM
+    const ExpressionStyle clamped = ClampExpressionStyle(style);
+    nvs_handle_t handle = 0;
+    if (nvs_open("dr_expr", NVS_READWRITE, &handle) != ESP_OK) {
+        ESP_LOGW(kTag, "ExpressionStyle NVS open failed");
+        return false;
+    }
+    const bool ok =
+        nvs_set_u16(handle, "blink_ms", clamped.blink_cadence_ms) == ESP_OK &&
+        nvs_set_u8(handle, "curio_pct", clamped.gaze_curiosity_pct) == ESP_OK &&
+        nvs_set_u8(handle, "rest_mood", clamped.resting_mood) == ESP_OK &&
+        nvs_commit(handle) == ESP_OK;
+    nvs_close(handle);
+    if (!ok) ESP_LOGW(kTag, "ExpressionStyle NVS save failed");
+    return ok;
+#else
+    (void)style;
+    return false;
+#endif
+}
+
+void Bridge::ExpressionStyleTask(void* context) {
+    auto* req = static_cast<httpd_req_t*>(context);
+    auto* bridge = static_cast<Bridge*>(req->user_ctx);
+    httpd_handle_t hd = req->handle;
+    const int sockfd = httpd_req_to_sockfd(req);
+    const esp_err_t rc = bridge->HandleExpressionStyleBody(req);
+    httpd_req_async_handler_complete(req);
+    if (rc != ESP_OK && hd != nullptr && sockfd >= 0) {
+        httpd_sess_trigger_close(hd, sockfd);
+    }
+    bridge->expression_style_busy_.store(false, std::memory_order_release);
+    vTaskDelete(nullptr);
+}
+
+esp_err_t Bridge::HandleExpressionStyleBody(httpd_req_t* req) {
+    const auto reject = [this, req](int status, const char* message) {
+        httpd_resp_set_hdr(req, "Connection", "close");
+        Json(req, status, Envelope(false, message));
+        return ESP_FAIL;
+    };
+    std::string body(req->content_len, '\0');
+    size_t got = 0;
+    const auto deadline = esp_timer_get_time() + 2'000'000;
+    while (got < body.size()) {
+        if (esp_timer_get_time() >= deadline)
+            return reject(400, "request body deadline exceeded");
+        const int n = httpd_req_recv(req, body.data() + got, body.size() - got);
+        if (n <= 0 || static_cast<size_t>(n) > body.size() - got)
+            return reject(400, "incomplete request body");
+        if (esp_timer_get_time() >= deadline)
+            return reject(400, "request body deadline exceeded");
+        got += static_cast<size_t>(n);
+    }
+    if (body.find('\0') != std::string::npos || body.find("\\u0000") != std::string::npos)
+        return reject(400, "embedded null");
+    auto json = Parse(body);
+    if (!json || !cJSON_IsObject(json.get()) || cJSON_GetArraySize(json.get()) == 0)
+        return reject(400, "invalid expression style JSON");
+    ExpressionStyle next = GetExpressionStyle();
+    for (const cJSON* item = json.get()->child; item != nullptr; item = item->next) {
+        if (!item->string) return reject(400, "invalid expression style key");
+        if (strcmp(item->string, "blink_cadence_s") == 0) {
+            if (!cJSON_IsNumber(item) || !std::isfinite(item->valuedouble) ||
+                item->valuedouble < 1.5 || item->valuedouble > 12.0)
+                return reject(400, "blink_cadence_s must be in [1.5, 12.0]");
+            next.blink_cadence_ms = static_cast<uint16_t>(std::lround(item->valuedouble * 1000.0));
+        } else if (strcmp(item->string, "gaze_curiosity") == 0) {
+            if (!cJSON_IsNumber(item) || !std::isfinite(item->valuedouble) ||
+                item->valuedouble < 0.0 || item->valuedouble > 1.0)
+                return reject(400, "gaze_curiosity must be in [0.0, 1.0]");
+            next.gaze_curiosity_pct = static_cast<uint8_t>(std::lround(item->valuedouble * 100.0));
+        } else if (strcmp(item->string, "resting_mood") == 0) {
+            uint8_t mood = 0U;
+            if (!cJSON_IsString(item) || !item->valuestring ||
+                !TryParseExpressionRestingMood(item->valuestring, mood))
+                return reject(400, "unsupported resting_mood");
+            next.resting_mood = mood;
+        } else {
+            return reject(400, "unknown expression style field");
+        }
+    }
+    const bool persisted = SetExpressionStyle(next, true);
+    const ExpressionStyle applied = GetExpressionStyle();
+    JsonPtr data(cJSON_CreateObject(), cJSON_Delete);
+    if (!data) return Json(req, 503, Envelope(false, "expression style reply unavailable"));
+    cJSON_AddBoolToObject(data.get(), "ok", true);
+    cJSON_AddStringToObject(data.get(), "robot_id", CONFIG_DESK_ROBOT_ID);
+    cJSON_AddNumberToObject(
+        data.get(), "blink_cadence_s",
+        std::round(static_cast<double>(applied.blink_cadence_ms) / 10.0) / 100.0);
+    cJSON_AddNumberToObject(
+        data.get(), "gaze_curiosity",
+        std::round(static_cast<double>(applied.gaze_curiosity_pct)) / 100.0);
+    cJSON_AddStringToObject(
+        data.get(), "resting_mood",
+        ExpressionRestingMoodName(applied.resting_mood));
+    cJSON_AddBoolToObject(data.get(), "persisted", persisted);
+    return Json(req, 200, Encode(data.get()));
+}
+#endif
 
 esp_err_t Bridge::HandleCommandBody(httpd_req_t* req) {
     const auto reject = [this, req](int status, const char* message) {

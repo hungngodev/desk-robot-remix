@@ -34,6 +34,7 @@
 #include <freertos/task.h>
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <atomic>
 #include <mutex>
 #include <string_view>
@@ -241,10 +242,14 @@ private:
         bool last_face_available = false;
         bool last_priority_active = false;
         bool model_mood_active = false;
+        bool speech_barge_in_active = false;
         const char* local_mood = "neutral";
         desk_robot::FaceMoodMorph mood_morph;
         desk_robot::FaceMouthAnimator mouth_animator;
         uint32_t model_mood_started_ms = 0;
+#ifdef CONFIG_DESK_ROBOT_RGB_HEART_ENABLED
+        uint8_t last_led_r = 255U, last_led_g = 255U, last_led_b = 255U;
+#endif
         while (true) {
             const uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
             // Copy under a short independent lock, never held across UART or OLED I/O.
@@ -310,23 +315,42 @@ private:
                 app.FlushSenseInputDiscontinuity();
             }
             const uint8_t audio_wake_bits = sense_codec->TakeCosmeticAudioWake();
-            if (audio_wake_bits != 0 && device_state != kDeviceStateSpeaking) {
+            if (audio_wake_bits != 0) {
                 if (audio_wake_bits & static_cast<uint8_t>(desk_robot::FaceWakeKind::kVadOnset)) {
                     board->face_wake_latch_.Post(
                         desk_robot::FaceWakeKind::kVadOnset, uptime_ms);
                 }
-                if (audio_wake_bits & static_cast<uint8_t>(desk_robot::FaceWakeKind::kLoudImpulse)) {
+                // Keep loud non-speech impulses gated while speaking so echo or
+                // transient bangs cannot trigger a false wake during TTS.
+                if (device_state != kDeviceStateSpeaking &&
+                    (audio_wake_bits & static_cast<uint8_t>(desk_robot::FaceWakeKind::kLoudImpulse))) {
                     board->face_wake_latch_.Post(
                         desk_robot::FaceWakeKind::kLoudImpulse, uptime_ms);
                 }
             }
             const bool speaking = device_state == kDeviceStateSpeaking;
             if (speaking && !board->face_was_speaking_) {
+                speech_barge_in_active = false;
                 board->face_behavior_.pushEvent(Event(EventType::kSpeakRequest, ""));
             } else if (!speaking && board->face_was_speaking_) {
                 board->face_behavior_.pushEvent(Event(EventType::kSpeechFinished));
+                // Increment monotonic playback_completed_seq only on an actual
+                // completed TTS transition (not mic privacy mute or barge-in cut).
+#ifdef CONFIG_DESK_ROBOT_CONTINUOUS_AUDIO_ENABLED
+                const bool muted_now = board->audio_operator_muted_.load(std::memory_order_acquire);
+#else
+                const bool muted_now = false;
+#endif
+                if (board->body_bridge_ && !muted_now && !speech_barge_in_active) {
+                    board->body_bridge_->NotePlaybackCompleted();
+                }
+                speech_barge_in_active = false;
             }
             board->face_was_speaking_ = speaking;
+            if (board->body_bridge_) {
+                board->eye_animator_.SetExpressionStyle(
+                    board->body_bridge_->GetExpressionStyle());
+            }
             const Observation obs{now_ms, speaking};
             const Action action = board->face_behavior_.update(obs);
             // The upstream OLED keeps status text and emotion in separate
@@ -370,23 +394,38 @@ private:
                 if (priority_active || !face_available) model_mood_active = false;
                 // Drain coalesced cosmetic wakes even when suppressed so stale
                 // wakes cannot replay after fault, privacy, or link recovery.
+                // Allow ordinary speech onset (kVadOnset) during TTS to show
+                // attentive listening eyes immediately without a Mac round-trip.
+                const bool vad_barge_in_allowed = !priority_active && !mic_privacy_on &&
+                    !voice_link_lost && speaking && render_lock;
                 const bool wake_allowed = !priority_active && !mic_privacy_on &&
                     !voice_link_lost && !speaking && face_available && render_lock;
                 const uint8_t wake_mask = board->face_wake_latch_.Consume(
-                    render_uptime_ms, wake_allowed);
+                    render_uptime_ms, wake_allowed || vad_barge_in_allowed);
                 if (wake_mask != 0) {
                     const auto wake_state = board->face_behavior_.state();
-                    if (wake_mask & static_cast<uint8_t>(desk_robot::FaceWakeKind::kLoudImpulse)) {
-                        if (wake_state == State::kSleeping ||
-                            wake_state == State::kIdle ||
-                            wake_state == State::kAttentive) {
-                            board->face_behavior_.pushEvent(Event(EventType::kLoudSound));
+                    if (speaking) {
+                        if (wake_mask & static_cast<uint8_t>(desk_robot::FaceWakeKind::kVadOnset)) {
+                            speech_barge_in_active = true;
+                            board->face_behavior_.pushEvent(Event(EventType::kSpeechFinished));
+                            board->face_behavior_.pushEvent(Event(EventType::kPersonDetected));
+                            if (board->local_eye_display_ != nullptr) {
+                                board->local_eye_display_->NoteWake(render_uptime_ms);
+                            }
                         }
-                    } else if (wake_state == State::kSleeping) {
-                        board->face_behavior_.pushEvent(Event(EventType::kPersonDetected));
-                    }
-                    if (board->local_eye_display_ != nullptr) {
-                        board->local_eye_display_->NoteWake(render_uptime_ms);
+                    } else {
+                        if (wake_mask & static_cast<uint8_t>(desk_robot::FaceWakeKind::kLoudImpulse)) {
+                            if (wake_state == State::kSleeping ||
+                                wake_state == State::kIdle ||
+                                wake_state == State::kAttentive) {
+                                board->face_behavior_.pushEvent(Event(EventType::kLoudSound));
+                            }
+                        } else if (wake_state == State::kSleeping) {
+                            board->face_behavior_.pushEvent(Event(EventType::kPersonDetected));
+                        }
+                        if (board->local_eye_display_ != nullptr) {
+                            board->local_eye_display_->NoteWake(render_uptime_ms);
+                        }
                     }
                 }
                 // Retain the newest unexpired cue during transient OLED lock
@@ -432,13 +471,45 @@ private:
                         } else if (voice_link_lost || !model_mood_active || mood_expired) {
                             if (last_priority_active || model_mood_active ||
                                 !last_face_available || action.set_mood) {
-                                local_mood = MoodName(board->face_behavior_.mood());
-                                board->display_->SetEmotion(
-                                    MoodName(board->face_behavior_.mood()));
+                                const auto hsm_mood = board->face_behavior_.mood();
+                                const auto expr_style = board->eye_animator_.GetExpressionStyle();
+                                const char* hsm_name = MoodName(hsm_mood);
+                                local_mood = (std::strcmp(hsm_name, "neutral") == 0 && expr_style.resting_mood != 0U)
+                                    ? desk_robot::ExpressionRestingMoodName(expr_style.resting_mood)
+                                    : hsm_name;
+                                board->display_->SetEmotion(local_mood);
                             }
                             model_mood_active = false;
                         }
                     }
+#ifdef CONFIG_DESK_ROBOT_RGB_HEART_ENABLED
+                    {
+                        // Fault > mic privacy > voice link lost > cosmetic mood.
+                        uint8_t led_r = 3U, led_g = 4U, led_b = 6U;
+                        if (local_status == desk_robot::FaceStatus::kBodyFault ||
+                            local_status == desk_robot::FaceStatus::kDockLock ||
+                            local_status == desk_robot::FaceStatus::kFaceUnavailable) {
+                            led_r = 16U; led_g = 0U; led_b = 0U;
+                        } else if (local_status == desk_robot::FaceStatus::kMicPrivacy) {
+                            led_r = 12U; led_g = 0U; led_b = 12U;
+                        } else if (local_status == desk_robot::FaceStatus::kVoiceLinkLost) {
+                            led_r = 10U; led_g = 6U; led_b = 0U;
+                        } else if (face_available) {
+                            const std::string_view mood_sv(local_mood);
+                            if (mood_sv == "happy") { led_r = 0U; led_g = 12U; led_b = 4U; }
+                            else if (mood_sv == "thinking") { led_r = 0U; led_g = 4U; led_b = 12U; }
+                            else if (mood_sv == "surprised") { led_r = 10U; led_g = 8U; led_b = 0U; }
+                            else if (mood_sv == "sleepy") { led_r = 2U; led_g = 2U; led_b = 6U; }
+                        }
+                        if (led_r != last_led_r || led_g != last_led_g || led_b != last_led_b) {
+                            static_cast<SingleLed*>(board->GetLed())->SetDeskRobotRgb(
+                                led_r, led_g, led_b);
+                            last_led_r = led_r;
+                            last_led_g = led_g;
+                            last_led_b = led_b;
+                        }
+                    }
+#endif
                     // Idle gaze yields to Mac cues; the bounded cosmetic mood
                     // bridge can ease either local or Mac expressions. Safety and
                     // voice suppress idle gestures immediately. Only fresh digital
@@ -453,7 +524,8 @@ private:
                             eyes.visible);
                         eyes = desk_robot::BlendMoodAperture(eyes, height);
                         const bool mouth_allowed = speaking && !priority_active &&
-                            !voice_link_lost && app.GetDeviceState() == kDeviceStateSpeaking;
+                            !voice_link_lost && !speech_barge_in_active &&
+                            app.GetDeviceState() == kDeviceStateSpeaking;
                         const auto speech_level = mouth_allowed ?
                             static_cast<SenseReferenceCodec*>(board->GetAudioCodec())
                                 ->ReadSpeechLevel(esp_timer_get_time()) : desk_robot::SpeechLevel{};

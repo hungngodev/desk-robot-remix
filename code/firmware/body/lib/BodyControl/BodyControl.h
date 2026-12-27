@@ -98,6 +98,7 @@ struct State {
   bool cap_valid = false; // read-only CAP1188 zones, never a motor permit
   std::uint8_t cap_mask = 0;
   std::uint32_t cap_events = 0;
+  std::uint16_t accessory_discovery_mask = 0; // runtime boot probe bitmask (read-only)
   RangeOpticalRaw optical[8]{};
   std::uint16_t side_mm[3]{};
   std::uint32_t side_at_ms[3]{};
@@ -192,6 +193,9 @@ class BodyControl {
   void sample_touch_input(bool active, std::uint32_t now_ms, bool baseline_ready);
   // Optional multi-zone petting. No movement authority and no fabricated reads.
   void set_cap(bool valid, std::uint8_t zones);
+  void set_accessory_discovery_mask(std::uint16_t mask) {
+    state_.accessory_discovery_mask = mask;
+  }
   // Raw optical paw telemetry; never infer BPM or heartbeat from one FIFO read.
   void set_paw_pulse(const OpticalRaw& sample) {
     if (!paw_raw_consent_) {
