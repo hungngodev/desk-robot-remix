@@ -1303,6 +1303,19 @@ def test_api_deep_focus_and_sound_event_endpoints(tmp_path, tokens):
         )
         assert bad_desc.status_code == 400
 
+        async def _settle_speech():
+            while True:
+                pending = [
+                    task for task in (
+                        pet._speech_tasks.get(r0),
+                        pet.states[r0].deferred_speech_task,
+                    )
+                    if task is not None and not task.done()
+                ]
+                if not pending:
+                    break
+                await asyncio.gather(*pending, return_exceptions=True)
+
         s1 = client.post(
             f"/v1/pet/{r0}/sound-event", headers=tool,
             json={"kind": "sound_clap", "description": "Sharp clap nearby"},
@@ -1310,13 +1323,16 @@ def test_api_deep_focus_and_sound_event_endpoints(tmp_path, tokens):
         assert s1.status_code == 200
         assert s1.json()["safety_latch_cleared"] is False
         assert pet.states[r0].last_safety_fault == "cliff_detected"
+        client.portal.call(_settle_speech)
 
         # Repeated sounds are admitted (habituation cages removed in Wave 2)
         # without ever clearing the local safety fault latch.
-        client.post(
+        s2 = client.post(
             f"/v1/pet/{r0}/sound-event", headers=tool,
             json={"kind": "sound_clap", "description": "Clap 2"},
         )
+        assert s2.status_code == 200
+        client.portal.call(_settle_speech)
         s3 = client.post(
             f"/v1/pet/{r0}/sound-event", headers=tool,
             json={"kind": "sound_clap", "description": "Clap 3"},
@@ -1325,6 +1341,7 @@ def test_api_deep_focus_and_sound_event_endpoints(tmp_path, tokens):
         assert s3.json()["admitted"] is True
         assert s3.json()["safety_latch_cleared"] is False
         assert pet.states[r0].last_safety_fault == "cliff_detected"
+        client.portal.call(_settle_speech)
 
 
 @pytest.mark.parametrize("value", [
