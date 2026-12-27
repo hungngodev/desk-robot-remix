@@ -269,38 +269,90 @@ def test_readonly_handling_context_survives_speech_frames(
         assert not {"handling_tilt", "stable_putdown"} & {row["kind"] for row in rows}
 
 
-def test_readonly_planner_expires_room_evidence_across_suspend(monkeypatch):
-    """#414: _revalidate_context enforces dual-clock room TTL across host sleep."""
-    import desk_robot.api_readonly_planner as planner
-    from fastapi import HTTPException
+@pytest.mark.parametrize("transition,expected", [
+    ("at_deadline", 200), ("awake_expiry", 409), ("continuous_expiry", 409),
+    ("same_value_replacement", 409), ("disconnect", 409), ("clipped", 200),
+])
+def test_readonly_plan_belongs_to_captured_room_conversion(settings, tokens, monkeypatch,
+                                                          transition, expected):
+    from desk_robot import api_readonly_planner, multimodal
+    from desk_robot.multimodal import CameraFrameHub
+    from desk_robot.room_station import SENSORS, STATION, RoomStationDecoder
 
-    settings = SimpleNamespace(
-        room_station_context_enabled=True,
-        room_station_consent_generation=3,
+    settings.mode = "hardware"
+    settings.room_station_context_enabled = True
+    robot = settings.robots[0].id
+    hub = CameraFrameHub([robot], room_settings=settings)
+    clock = [100., 200.]
+    for owner in (api_readonly_planner, multimodal):
+        monkeypatch.setattr(owner, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+        monkeypatch.setattr(owner, "continuous_monotonic", lambda: clock[1])
+    decoder = RoomStationDecoder()
+
+    def admit(seq, at_ms, scd_ms):
+        sensors = {name: {"valid": False} for name in SENSORS}
+        sensors["scd40"] = {"valid": True, "sample_ms": scd_ms, "co2_ppm": 801,
+                            "temp_c": 22, "humidity_pct": 43}
+        sensors["bme688"] = {"valid": True, "sample_ms": at_ms, "temp_c": 19,
+                             "humidity_pct": 40, "pressure_pa": 100000, "gas_ohms": 32000}
+        observation = decoder.accept(json.dumps({
+            "v": 1, "station": STATION, "seq": seq, "at_ms": at_ms, "readings": sensors,
+        }), now=clock[0], continuous_now=clock[1])
+        hub.remember_room(observation, grant_generation=settings.room_station_consent_generation)
+
+    admit(1, 10000, 1625)  # 125 ms until SCD40 expires, not the packet or BME688.
+    if transition == "clipped":
+        hub.notify(robot, "touch_tap", clock[0])
+        hub.remember_tool(robot, "robot_status", "Ready for a new request.", clock[0])
+        hub.remember_tool(robot, "sensor_telemetry", "Climate and pressure. " * 5, clock[0])
+    prompts = []
+
+    async def reply(history):
+        prompt = history[-1]["content"]
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            if transition != "continuous_expiry":
+                clock[0] += .125 if transition == "at_deadline" else .25
+            clock[1] += .125 if transition in ("awake_expiry", "at_deadline") else .25
+            if transition == "same_value_replacement":
+                admit(2, 10250, 10250)
+            elif transition in ("clipped", "disconnect"):
+                hub.invalidate_room()
+        # Make the selected tool actually depend on the supplied station cue.
+        selected = "801 ppm" in prompt or "raw WROOM accessory read" in prompt
+        return json.dumps({"tools": [{"route": "aux-status"}] if selected else []})
+
+    async def noop():
+        pass
+
+    runtime = SimpleNamespace(
+        multimodal=SimpleNamespace(hub=hub, _turn_epoch={robot: 0}),
+        conversation=SimpleNamespace(chat=SimpleNamespace(readonly_tool_plan=reply)),
+        start=noop, close=noop,
     )
-    snapshot = planner._PlanContext(
-        visual=None,
-        turn_at_request=None,
-        camera_context_used=False,
-        camera_consent_generation=0,
-        camera_granted_at_request=False,
-        room_context_used=True,
-        room_consent_generation=3,
-        memory_granted_at_request=False,
-        memory_consent_generation=0,
-        context="",
-        room_received_at=100.0,
-        room_received_continuous_at=200.0,
-        room_connection_epoch=None,
-    )
-    app = SimpleNamespace(state=SimpleNamespace(runtime=SimpleNamespace(multimodal=None)))
-    monkeypatch.setattr(planner.time, "monotonic", lambda: 101.0)
-    monkeypatch.setattr(planner, "continuous_monotonic", lambda: 212.0)
-    planner._revalidate_context(app, settings, "robot-01", snapshot)
-    monkeypatch.setattr(planner, "continuous_monotonic", lambda: 212.1)
-    with pytest.raises(HTTPException) as exc:
-        planner._revalidate_context(app, settings, "robot-01", snapshot)
-    assert exc.value.status_code == 409
+    headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    with TestClient(create_app(settings, runtime=runtime), headers=headers) as client:
+        def plan():
+            return client.post(f"/v1/pet/{robot}/plan-readonly",
+                               json={"transcript": "Do your temperature readings agree?"})
+
+        first, retry = plan(), plan()
+    if transition == "clipped":
+        assert "room USB station" not in prompts[0] and "raw WROOM accessory read" in prompts[0]
+    else:
+        assert "801 ppm, 22.0 C" in prompts[0] and "BME688 19.0 C" in prompts[0]
+    assert first.status_code == expected
+    selected = [{"route": "aux-status", "payload": {}}]
+    if expected == 409:
+        assert "tools" not in first.json()
+    else:
+        assert first.json()["tools"] == selected
+    assert retry.status_code == 200
+    assert ("BME688 19.0 C" in prompts[1]) is (transition not in ("disconnect", "clipped"))
+    assert ("801 ppm" in prompts[1]) is (transition in ("at_deadline", "same_value_replacement"))
+    should_select = "801 ppm" in prompts[1] or transition == "clipped"
+    assert retry.json()["tools"] == (selected if should_select else [])
+    assert retry.json()["motor_authorized"] is retry.json()["charging_authorized"] is False
 
 
 @pytest.mark.parametrize("first_gap", [3.0, 4.0, -0.25])

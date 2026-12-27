@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import httpx
@@ -466,14 +467,11 @@ class _PlanContext:
     camera_context_used: bool
     camera_consent_generation: int
     camera_granted_at_request: bool
-    room_context_used: bool
+    room_current: Callable[[], bool] | None
     room_consent_generation: int
     memory_granted_at_request: bool
     memory_consent_generation: int
     context: str
-    room_received_at: float | None = None
-    room_received_continuous_at: float | None = None
-    room_connection_epoch: int | None = None
 
 
 def _capture_context(app: FastAPI, settings: Settings, robot_id: str) -> _PlanContext:
@@ -488,9 +486,15 @@ def _capture_context(app: FastAPI, settings: Settings, robot_id: str) -> _PlanCo
         else None
     )
     timeline = []
+    room_stamp = None
     if visual is not None:
         now = time.monotonic()
-        timeline = visual.hub.interaction_timeline(robot_id, now, limit=10)
+        if settings.room_station_context_enabled:
+            timeline, room_stamp = visual.hub.interaction_timeline_with_room_stamp(
+                robot_id, now, limit=10,
+            )
+        else:
+            timeline = visual.hub.interaction_timeline(robot_id, now, limit=10)
         timeline = _filter_timeline(
             timeline, now=now, camera_enabled=settings.voice_vision_tools_enabled,
             consent_started_at=settings.camera_consent_started_at,
@@ -505,48 +509,35 @@ def _capture_context(app: FastAPI, settings: Settings, robot_id: str) -> _PlanCo
     )
     camera_consent_generation = settings.camera_consent_generation
     camera_granted_at_request = settings.voice_vision_tools_enabled
-    room_context_used = any(
-        item.get("channel") == "room_station" for item in timeline
-    )
     room_consent_generation = settings.room_station_consent_generation
-    room_received_at = None
-    room_received_continuous_at = None
-    room_connection_epoch = None
-    if room_context_used and visual is not None:
-        hub = getattr(visual, "hub", None)
-        room_obj = getattr(hub, "_shared_room", None)
-        stamp = getattr(hub, "admitted_room_stamp", None)
-        if callable(stamp) and (info := stamp()) is not None:
-            room_received_at, room_connection_epoch = info
-        else:
-            if room_obj is not None:
-                room_received_at = getattr(room_obj, "received_at", None)
-            room_connection_epoch = getattr(hub, "_room_connection_epoch", None)
-        if (
-            room_obj is not None
-            and room_received_at is not None
-            and getattr(room_obj, "received_at", None) == room_received_at
-        ):
-            room_received_continuous_at = getattr(
-                room_obj, "received_continuous_at", None,
-            )
     memory_granted_at_request = settings.voice_memory_tools_enabled
     memory_consent_generation = settings.voice_memory_consent_generation
-    context = compose_brain_context([], [], timeline, interaction_limit=280).interaction
+
+    def render(items: list[dict]) -> str:
+        return compose_brain_context([], [], items, interaction_limit=280).interaction
+
+    context = render(timeline)
+    room_current = None
+    room = next((row for row in timeline if row.get("channel") == "room_station"), None)
+    if room is not None:
+        # Only fence a model choice if the station affected its bounded prompt.
+        without_room = render([row for row in timeline if row is not room])
+        if without_room != context:
+            if room_stamp is not None:
+                room_current = visual.hub.room_cue(room_stamp, room["content"])
+            if room_current is None:
+                context = without_room
     return _PlanContext(
         visual=visual,
         turn_at_request=turn_at_request,
         camera_context_used=camera_context_used,
         camera_consent_generation=camera_consent_generation,
         camera_granted_at_request=camera_granted_at_request,
-        room_context_used=room_context_used,
+        room_current=room_current,
         room_consent_generation=room_consent_generation,
         memory_granted_at_request=memory_granted_at_request,
         memory_consent_generation=memory_consent_generation,
         context=context,
-        room_received_at=room_received_at,
-        room_received_continuous_at=room_received_continuous_at,
-        room_connection_epoch=room_connection_epoch,
     )
 
 
@@ -565,30 +556,13 @@ def _revalidate_context(
     if (snapshot.camera_context_used
             and settings.camera_consent_generation != snapshot.camera_consent_generation):
         raise HTTPException(409, "Live observation grant changed during planning")
-    if snapshot.room_context_used and not settings.room_station_context_enabled:
+    if snapshot.room_current is not None and not settings.room_station_context_enabled:
         raise HTTPException(403, "Room station consent revoked during planning")
-    if (snapshot.room_context_used
+    if (snapshot.room_current is not None
             and settings.room_station_consent_generation != snapshot.room_consent_generation):
         raise HTTPException(409, "Room station grant changed during planning")
-    if snapshot.room_context_used and snapshot.room_received_at is not None:
-        room_start = ClockStamp(
-            snapshot.room_received_at, snapshot.room_received_continuous_at,
-        )
-        now_stamp = ClockStamp(
-            time.monotonic(),
-            continuous_monotonic()
-            if room_start.continuous_s is not None
-            else None,
-        )
-        elapsed, reason = now_stamp.elapsed_since(room_start)
-        if reason is not None or elapsed is None or elapsed > 12:
-            raise HTTPException(409, "Room station evidence expired during planning")
-    if snapshot.room_context_used and snapshot.room_connection_epoch is not None:
-        hub = getattr(getattr(app.state.runtime, "multimodal", None), "hub", None)
-        if (hub is None
-                or getattr(hub, "_room_connection_epoch", None)
-                != snapshot.room_connection_epoch):
-            raise HTTPException(409, "Room station connection changed during planning")
+    if snapshot.room_current is not None and not snapshot.room_current():
+        raise HTTPException(409, "Room station evidence expired or changed during planning")
 
 
 def _revalidate_selected_grants(

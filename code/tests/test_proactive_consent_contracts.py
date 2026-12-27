@@ -336,7 +336,7 @@ def test_priority_consent_matrix(
         camera_context_used=not camera_muted,
         camera_consent_generation=settings.camera_consent_generation,
         camera_granted_at_request=not camera_muted,
-        room_context_used=False,
+        room_current=None,
         room_consent_generation=settings.room_station_consent_generation,
         memory_granted_at_request=True,
         memory_consent_generation=settings.voice_memory_consent_generation,

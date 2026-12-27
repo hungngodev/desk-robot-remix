@@ -10,7 +10,6 @@ from unittest.mock import AsyncMock, Mock, create_autospec
 
 import pytest
 from desk_robot.api import create_app
-from desk_robot.api_readonly_planner import _PlanContext, _revalidate_context
 from desk_robot.aux import validate_aux
 from desk_robot.config import RobotConfig, Settings
 from desk_robot.controller import Coordinator, Job
@@ -455,7 +454,7 @@ def test_dock_marker_mismatch_rejected_before_any_drive(tmp_path):
     assert cal.marker_id == 99 and dist == 150.0
 
 
-def test_room_freshness_and_epoch_fence_in_conversation_and_planner():
+def test_room_freshness_and_epoch_fence_in_conversation():
     settings = Settings(
         mode="hardware", robots=_robots(1),
         room_station_enabled=True, room_station_port="/dev/cu.usbserial-1",
@@ -466,19 +465,6 @@ def test_room_freshness_and_epoch_fence_in_conversation_and_planner():
     assert not fence.revoked(private_memory_current=True, now=110.0, current_room_epoch=1)
     assert fence.revoked(private_memory_current=True, now=113.0, current_room_epoch=1)
     assert fence.revoked(private_memory_current=True, now=110.0, current_room_epoch=2)
-
-    snap = _PlanContext(
-        visual=None, turn_at_request=None,
-        camera_context_used=False, camera_consent_generation=0, camera_granted_at_request=False,
-        room_context_used=True, room_consent_generation=0,
-        memory_granted_at_request=False, memory_consent_generation=0,
-        context="", room_received_at=time.monotonic() - 20.0, room_connection_epoch=1,
-    )
-    app = SimpleNamespace(state=SimpleNamespace(runtime=SimpleNamespace(
-        multimodal=SimpleNamespace(hub=SimpleNamespace(_room_connection_epoch=1)),
-    )))
-    with pytest.raises(Exception, match="expired"):
-        _revalidate_context(app, settings, "robot-01", snap)
 
 
 @pytest.mark.asyncio
