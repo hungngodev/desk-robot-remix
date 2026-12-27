@@ -589,6 +589,34 @@ async def test_voice_interrupt_starts_camera_even_if_optional_attention_raises(m
     assert started == [("pet", 7)]
 
 
+@pytest.mark.parametrize(
+    ("until_wall", "corrupt"),
+    [
+        pytest.param(1060, False, id="finite"),
+        pytest.param(-1, True, id="negative"),
+        pytest.param(10**309, True, id="unrepresentable"),
+    ],
+)
+def test_timed_quiet_restore_validates_expiry_before_conversion(monkeypatch, until_wall, corrupt):
+    import json
+
+    settings = SimpleNamespace(
+        memory_dir="unused",
+        robots=(SimpleNamespace(id="robot-01"), SimpleNamespace(id="robot-02")),
+    )
+    data = {"by_robot": {"robot-01": {"until_wall": until_wall, "event_ids": []}}}
+    monkeypatch.setattr(
+        "desk_robot.conversation.read_private_text", lambda *a, **k: json.dumps(data),
+    )
+
+    conversation = Conversation(settings, SimulatedChat(), SimulatedSpeaker())
+    assert conversation.timed_quiet_active("robot-01", now_wall=1000)
+    assert conversation.timed_quiet_active("robot-02", now_wall=1000) is corrupt
+    if corrupt:
+        with pytest.raises(RuntimeError, match="corrupt"):
+            conversation.set_timed_quiet(60, robot_id="robot-01")
+
+
 def test_group_media_timeline_status_and_timed_quiet_persistence(settings, tmp_path):
     """#308 status diagnostics + #1245 persistent timed quiet (fail closed on corrupt)."""
     from desk_robot.conversation_consent import GroupContextConsent

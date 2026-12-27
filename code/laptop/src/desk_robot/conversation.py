@@ -25,6 +25,7 @@ from .brain_context import (
 from .config import RobotConfig, Settings, quiet_hours_active
 from .conversation_consent import GroupContextConsent
 from .fleet_dialogue_budget import RollingGroupBudget, group_utterance_limit
+from .json_strict import is_finite_number
 from .memory import Memory, MemoryStore, MemoryWriteSealed
 from .memory_worker import MemoryAdmissionController, MemoryWriteBackpressure
 from .private_files import read_private_text, replace_private_text
@@ -337,9 +338,8 @@ class Conversation:
             until = entry["until_wall"]
             event_ids = entry["event_ids"]
             if (
-                type(until) not in (int, float)
-                or not math.isfinite(float(until))
-                or float(until) <= 0.0
+                not is_finite_number(until)
+                or until <= 0.0
                 or not isinstance(event_ids, list)
                 or len(event_ids) > 32
                 or any(not isinstance(eid, str) or not eid.strip() for eid in event_ids)
