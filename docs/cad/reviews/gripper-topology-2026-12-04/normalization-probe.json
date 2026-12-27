@@ -1,0 +1,63 @@
+{
+  "blender_version": "5.2.3 LTS",
+  "weld_limit_mm": 0.0001,
+  "status": "rejected_not_manufacturing_derivatives",
+  "meshes": {
+    "arm_rack": {
+      "source_sha256": "aca898edb877ccff70208c1365b9489ab678bc0b21739d73bfcbb2405569a0fb",
+      "probe_sha256": "d3020e3fd664ad9609bc84ff898e148f2a406b7bb962144ab3f69e19ba485238",
+      "scratch_probe": "/tmp/gripper-normalization-probes/arm_rack-rejected-probe.stl",
+      "boundary_edges": 56,
+      "nonmanifold_edges": 5,
+      "bounds_if_coordinates_are_mm": {
+        "minimum_mm": [
+          -5.099445343017578,
+          -9.460001945495605,
+          -238.78147888183594
+        ],
+        "maximum_mm": [
+          31.23356819152832,
+          -0.8600001931190491,
+          -211.2844696044922
+        ],
+        "dimensions_mm": [
+          36.3330135345459,
+          8.600001752376556,
+          27.49700927734375
+        ]
+      },
+      "strict_existing_checker": {
+        "status": "rejected",
+        "reason": "Open or inconsistent STL mesh: arm_rack-rejected-probe.stl"
+      }
+    },
+    "servo_case_arm": {
+      "source_sha256": "967180304dc4a7de40526a07d593237bb6fd750bd714deb512c3466072335163",
+      "probe_sha256": "195ff81d8db0f1339ace85b24bef449b1af63bbcafd1b0ae3264874a6dbee822",
+      "scratch_probe": "/tmp/gripper-normalization-probes/servo_case_arm-rejected-probe.stl",
+      "boundary_edges": 73,
+      "nonmanifold_edges": 18,
+      "bounds_if_coordinates_are_mm": {
+        "minimum_mm": [
+          1.4437050819396973,
+          -9.860003471374512,
+          -239.05740356445312
+        ],
+        "maximum_mm": [
+          37.44370651245117,
+          19.639999389648438,
+          -174.2930450439453
+        ],
+        "dimensions_mm": [
+          36.000001430511475,
+          29.50000286102295,
+          64.76435852050781
+        ]
+      },
+      "strict_existing_checker": {
+        "status": "rejected",
+        "reason": "Open or inconsistent STL mesh: servo_case_arm-rejected-probe.stl"
+      }
+    }
+  }
+}
