@@ -320,6 +320,12 @@ def files(root):
         '                raise RuntimeError("Fleet native TTS cannot fall back to DefaultTTS")\n'
         "            tts = DefaultTTS(self.config, delete_audio_file=True)",
     )
+    # Ollama supplies (text, tool_calls) tuples, including the literal word "content".
+    source = once(
+        source,
+        '                    if "content" in response:\n',
+        '                    if isinstance(response, dict) and "content" in response:\n',
+    )
     for method in ("response", "response_with_functions"):
         call = f"                llm_responses = self.llm.{method}(\n                    self.session_id,\n"
         source = once(
