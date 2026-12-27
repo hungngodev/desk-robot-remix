@@ -1079,6 +1079,63 @@ async def test_failed_tool_history_does_not_retain_worker_temporaries():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("revoke_at", ["running", "worker_exited", "retired"])
+async def test_revoked_tool_history_releases_payload_after_actual_exit(revoke_at):
+    scheduler = AsyncToolScheduler(clock=lambda: 100.0)
+    lease = AsyncToolLease(
+        "private", "voice-context", "robot-01", "connection", 1, 1, "WHEN_IDLE", 100.0, 110.0,
+    )
+    entered, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    refs = []
+    race_cancelled = []
+
+    def revoke():
+        return scheduler.cancel_turn("robot-01", older_than_or_equal_turn=1)
+
+    class PrivatePayload:
+        pass
+
+    async def reader():
+        entered.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cleaning.set()
+            await release.wait()
+        payload = PrivatePayload()
+        refs.append(weakref.ref(payload))
+        if revoke_at == "worker_exited":
+            # This callback runs after the execution task is done but before
+            # its shield/wait_for completion can resume the scheduler runner.
+            asyncio.get_running_loop().call_soon(lambda: race_cancelled.append(revoke()))
+        return payload
+
+    scheduler.admit(lease, reader)
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        if revoke_at == "running":
+            assert revoke() == ["private"]
+            await asyncio.wait_for(cleaning.wait(), timeout=2)
+            assert scheduler.state("private") == "running"
+            assert scheduler.result("private") is None
+        else:
+            release.set()
+            assert await scheduler.await_retired("private")
+            if revoke_at == "retired":
+                assert scheduler.result("private") is not None
+                assert revoke() == []
+            else:
+                assert race_cancelled == [[]]
+    finally:
+        release.set()
+        assert await scheduler.await_retired("private")
+    assert scheduler.state("private") == ("succeeded" if revoke_at == "retired" else "cancelled")
+    assert scheduler.result("private") is None
+    gc.collect()
+    assert len(refs) == 1 and refs[0]() is None
+
+
+@pytest.mark.asyncio
 async def test_terminal_task_releases_capacity_before_done_callback_runs():
     scheduler = AsyncToolScheduler(max_per_robot=1, max_fleet=1, clock=lambda: 100.0)
     lease = AsyncToolLease(
