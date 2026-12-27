@@ -1,5 +1,6 @@
 """Compile and run every portable room station C++ test with sanitizers."""
 
+import argparse
 import platform
 import shutil
 import subprocess
@@ -111,4 +112,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    argparse.ArgumentParser(description=__doc__, allow_abbrev=False).parse_args()
     main()
