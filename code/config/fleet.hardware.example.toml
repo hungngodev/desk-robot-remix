@@ -2,8 +2,9 @@
 # Replace LAN addresses, private env tokens and real Xiaozhi device_id for each.
 # Hardware motors and dock must remain disabled until real physical calibration.
 mode = "hardware"
-ollama_url = "http://127.0.0.1:11434"
-ollama_model = "qwen3:8b"
+model_endpoint_url = "http://127.0.0.1:11434"
+model_name = "qwen3:8b"
+model_api_format = "ollama"
 kokoro_url = "http://127.0.0.1:8880"
 speech_bridge_url = "http://127.0.0.1:8766"
 vision_model = ""
@@ -42,7 +43,6 @@ fleet_text_auto_fanout_enabled = true
 # Only two enabled, unmuted pets talk for two short turns about a witnessed
 # camera/gesture/toy event using the existing exclusive Xiaozhi speech owner.
 fleet_social_autonomy_enabled = false
-fleet_social_min_interval_seconds = 300
 memory_dir = "../data/private/memory"
 trials_file = "../../docs/records/physical-trials.csv"
 
@@ -52,19 +52,13 @@ id = "robot-01"
 # This is ONLY identity filtering; physical charging remains disabled.
 dock_beacon_id = 1
 name = "Pip"
-personality_profile = "curious"
 head_url = "http://192.168.1.101:8081" # REPLACE with verified actual head address
 token_env = "DESK_ROBOT_HEAD_01_TOKEN"
 device_id = "" # REPLACE with real unique Xiaozhi device identity
 voice = "af_heart"
 persona = "I am Pip, a curious and playful full desk pet. Observe my own real camera and sensors, remember real interactions and speak naturally without interrupting a human."
 motion_enabled = false
-exploration_qualified = false
-dock_motion_qualified = false
 autonomous_low_battery_dock_enabled = false
-spatial_navigation_qualified = false
-object_detector_qualified = false
-gesture_interactions_qualified = false
 battery_low_percent = 20
 # Leave paw_contact_ir_raw_threshold unset to disable derived Mac paw reactions.
 # Use only a measured threshold for consented optical contact, not pulse measurement.
@@ -79,19 +73,13 @@ id = "robot-02"
 # This is ONLY identity filtering; physical charging remains disabled.
 dock_beacon_id = 2
 name = "Dot"
-personality_profile = "calm"
 head_url = "http://192.168.1.102:8081" # REPLACE with verified actual head address
 token_env = "DESK_ROBOT_HEAD_02_TOKEN"
 device_id = "" # REPLACE with real unique Xiaozhi device identity
 voice = "am_adam"
 persona = "I am Dot, a thoughtful and patient full desk pet. Observe my own real camera and sensors, remember real interactions and speak naturally without interrupting a human."
 motion_enabled = false
-exploration_qualified = false
-dock_motion_qualified = false
 autonomous_low_battery_dock_enabled = false
-spatial_navigation_qualified = false
-object_detector_qualified = false
-gesture_interactions_qualified = false
 battery_low_percent = 20
 # Leave paw_contact_ir_raw_threshold unset to disable derived Mac paw reactions.
 # Use only a measured threshold for consented optical contact, not pulse measurement.
@@ -106,19 +94,13 @@ id = "robot-03"
 # This is ONLY identity filtering; physical charging remains disabled.
 dock_beacon_id = 3
 name = "Chip"
-personality_profile = "dramatic"
 head_url = "http://192.168.1.103:8081" # REPLACE with verified actual head address
 token_env = "DESK_ROBOT_HEAD_03_TOKEN"
 device_id = "" # REPLACE with real unique Xiaozhi device identity
 voice = "af_bella"
 persona = "I am Chip, a inventive and mischievous full desk pet. Observe my own real camera and sensors, remember real interactions and speak naturally without interrupting a human."
 motion_enabled = false
-exploration_qualified = false
-dock_motion_qualified = false
 autonomous_low_battery_dock_enabled = false
-spatial_navigation_qualified = false
-object_detector_qualified = false
-gesture_interactions_qualified = false
 battery_low_percent = 20
 # Leave paw_contact_ir_raw_threshold unset to disable derived Mac paw reactions.
 # Use only a measured threshold for consented optical contact, not pulse measurement.
@@ -133,19 +115,13 @@ id = "robot-04"
 # This is ONLY identity filtering; physical charging remains disabled.
 dock_beacon_id = 4
 name = "Byte"
-personality_profile = "calm"
 head_url = "http://192.168.1.104:8081" # REPLACE with verified actual head address
 token_env = "DESK_ROBOT_HEAD_04_TOKEN"
 device_id = "" # REPLACE with real unique Xiaozhi device identity
 voice = "am_michael"
 persona = "I am Byte, a calm and analytical full desk pet. Observe my own real camera and sensors, remember real interactions and speak naturally without interrupting a human."
 motion_enabled = false
-exploration_qualified = false
-dock_motion_qualified = false
 autonomous_low_battery_dock_enabled = false
-spatial_navigation_qualified = false
-object_detector_qualified = false
-gesture_interactions_qualified = false
 battery_low_percent = 20
 # Leave paw_contact_ir_raw_threshold unset to disable derived Mac paw reactions.
 # Use only a measured threshold for consented optical contact, not pulse measurement.
@@ -160,19 +136,13 @@ id = "robot-05"
 # This is ONLY identity filtering; physical charging remains disabled.
 dock_beacon_id = 5
 name = "Bob"
-personality_profile = "balanced"
 head_url = "http://192.168.1.105:8081" # REPLACE with verified actual head address
 token_env = "DESK_ROBOT_HEAD_05_TOKEN"
 device_id = "" # REPLACE with real unique Xiaozhi device identity
 voice = "af_nicole"
 persona = "I am Bob, a warm and adventurous full desk pet. Observe my own real camera and sensors, remember real interactions and speak naturally without interrupting a human."
 motion_enabled = false
-exploration_qualified = false
-dock_motion_qualified = false
 autonomous_low_battery_dock_enabled = false
-spatial_navigation_qualified = false
-object_detector_qualified = false
-gesture_interactions_qualified = false
 battery_low_percent = 20
 # Leave paw_contact_ir_raw_threshold unset to disable derived Mac paw reactions.
 # Use only a measured threshold for consented optical contact, not pulse measurement.

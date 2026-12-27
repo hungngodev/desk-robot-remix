@@ -37,6 +37,7 @@ from .api_native_omni_routes import (
 from .api_native_omni_routes import (
     register_native_omni_routes,
 )
+from .api_pet_routes import register_pet_routes
 from .api_readonly_context import register_readonly_context_routes
 from .api_readonly_planner import (
     ReadonlyPlanRequest as ReadonlyPlanRequest,
@@ -1062,6 +1063,11 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
             return {"stopped": True, "speaker_release_unconfirmed": True}
         return {"stopped": True}
 
-    # Phase 2 integration hook: call register_pet_routes(app, app.state.runtime, ingress) here
-    # once memory-cli's api_pet_routes.py lands on the integration branch.
+    register_pet_routes(
+        app,
+        runtime,
+        None,
+        settings=settings,
+        operator=operator,
+    )
     return app

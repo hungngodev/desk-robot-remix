@@ -346,7 +346,7 @@ int main() {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--framework", type=Path, default=Path.home() / ".platformio/packages/framework-arduinoadafruitnrf52")
-    parser.add_argument("--environment", default="feather_nrf52840_room_bench")
+    parser.add_argument("--environment", default="xiao_nrf52840_room_bench")
     args = parser.parse_args()
     station = Path(__file__).resolve().parent
     wire = adapt_wire((args.framework / "libraries/Wire/Wire_nRF52.cpp").read_text())

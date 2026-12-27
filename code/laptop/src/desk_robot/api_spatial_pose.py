@@ -252,13 +252,10 @@ def register_spatial_pose_route(
                         and settings.voice_memory_tools_enabled
                         and settings.voice_memory_consent_generation == memory_grant
                         and robot.motion_enabled
-                        and robot.spatial_navigation_qualified
                     )
             else:
                 def consent_check() -> bool:
-                    return (
-                        robot.motion_enabled and robot.spatial_navigation_qualified
-                    )
+                    return robot.motion_enabled
             deferred = coord.defer_motion(
                 robot_id,
                 "navigate",

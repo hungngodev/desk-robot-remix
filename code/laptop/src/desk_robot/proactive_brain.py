@@ -84,7 +84,6 @@ PRIVATE_CONTEXT_KEYS: frozenset[str] = frozenset({
     "mac_context",
     "interaction_cues",
 })
-_PRIVATE_CONTEXT_KEYS = PRIVATE_CONTEXT_KEYS
 PRIVATE_HISTORY_MARKERS: tuple[str, ...] = (
     "opt-in private past memory",
     *sorted(PRIVATE_CONTEXT_KEYS),
@@ -166,7 +165,7 @@ def redact_context_for_endpoint(
     cleaned = {
         key: value
         for key, value in context.items()
-        if key not in _PRIVATE_CONTEXT_KEYS
+        if key not in PRIVATE_CONTEXT_KEYS
     }
     cleaned["privacy_fenced"] = True
     return cleaned

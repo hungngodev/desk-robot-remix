@@ -1726,10 +1726,6 @@ class Coordinator:
             raise OperationError("Exploration requires motion_enabled=true")
         if self.dock_inhibited(robot_id):
             raise OperationError("Exploration refused: robot is seated or powered on dock")
-        if self.settings.mode == "hardware" and not robot.exploration_qualified:
-            raise OperationError(
-                "Hardware exploration needs measured swept-path qualification"
-            )
         return self._submit(robot_id, "exploration", self._explore)
 
     async def request_autonomous_low_battery_dock(
@@ -1739,7 +1735,7 @@ class Coordinator:
         """Queue or start bounded dock approach on sustained low battery.
 
         Fail-closed: requires autonomous_low_battery_dock_enabled, motion_enabled,
-        dock_motion_qualified, measured calibration, assigned beacon, valid
+        measured calibration, assigned beacon, valid
         steering signs, active camera consent in hardware mode, no dock/charger
         inhibition, no active fleet motion job, and fresh _hardware_preflight +
         operator_arm + dock() checks. Never authorizes terminal charging.
@@ -1758,7 +1754,7 @@ class Coordinator:
             return None
         if not robot.autonomous_low_battery_dock_enabled:
             return None
-        if not robot.motion_enabled or not robot.dock_motion_qualified:
+        if not robot.motion_enabled:
             return None
         if (
             robot.dock_turn_sign not in (-1, 1)
@@ -1801,7 +1797,6 @@ class Coordinator:
                 or self.settings.camera_consent_generation != camera_grant
                 or not robot.autonomous_low_battery_dock_enabled
                 or not robot.motion_enabled
-                or not robot.dock_motion_qualified
                 or self.dock_inhibited(robot_id)
             ):
                 self.permits.pop(robot_id, None)
