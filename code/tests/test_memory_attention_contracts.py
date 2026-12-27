@@ -324,7 +324,7 @@ def test_budget_preserves_safety_and_current_receipt_before_prior_turn():
     prior = "prior " + "p" * 180
     cues = [(1, prior, "visual_look", False), (-1, safety, None, False),
             (1, current, "robot_status", True)]
-    result = _budget_interaction(cues, {"visual_look", "robot_status"}, set())
+    result = _budget_interaction(cues, {"visual_look", "robot_status"}, set(), limit=400)
     assert result == f"{safety}; {current}"
     assert len(result) <= 400
 
@@ -335,7 +335,7 @@ def test_budget_discloses_current_requested_omission():
     omitted = "omitted " + "o" * 180
     cues = [(-1, safety, None, False), (1, current, "robot_status", True),
             (1, omitted, "visual_look", True)]
-    result = _budget_interaction(cues, {"visual_look", "robot_status"}, set())
+    result = _budget_interaction(cues, {"visual_look", "robot_status"}, set(), limit=400)
     assert result.startswith(f"{safety}; {current}; ")
     assert "Some requested tool results did not fit" in result
     assert len(result) <= 400
