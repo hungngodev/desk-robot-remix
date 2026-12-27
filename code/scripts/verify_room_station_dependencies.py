@@ -169,19 +169,19 @@ def main():
                 )
             parser.exit(1, f'Room station dependency inventory is missing. {guidance}\n')
         print(f'Room station library inventory verified: {environment}')
-    xiao_core = None
-    if any(environment.startswith('xiao_nrf52840_room_') for environment in args.environment):
-        xiao_core = verify_xiao_toolchain(core_dir, lock['xiao_nrf52840'])
-        print('XIAO source pins, compiler/CMSIS and board/peripheral definitions verified')
+    non_xiao = [env for env in args.environment if not env.startswith('xiao_nrf52840_room_')]
+    if non_xiao:
+        names = ', '.join(non_xiao)
+        parser.exit(1, f'Unsupported room station environment(s) (XIAO-only): {names}\n')
+    xiao_core = verify_xiao_toolchain(core_dir, lock['xiao_nrf52840'])
+    print('XIAO source pins, compiler/CMSIS and board/peripheral definitions verified')
     if args.verify_adapted_drivers:
         for environment in args.environment:
-            core = (xiao_core if environment.startswith('xiao_nrf52840_room_') else
-                    core_dir / 'packages/framework-arduinoadafruitnrf52')
             subprocess.run([
                 sys.executable, str(CODE / 'firmware/room_station/verify_adapted_drivers.py'),
-                '--framework', str(core), '--environment', environment,
+                '--framework', str(xiao_core), '--environment', environment,
             ], check=True)
-            print(f'Room station adapted drivers verified: {environment} ({core})')
+            print(f'Room station adapted drivers verified: {environment} ({xiao_core})')
 
 
 if __name__ == '__main__':
