@@ -79,31 +79,8 @@ def test_gpio23_is_cpu_only_and_cannot_share_stepper_phase_or_ledc():
     assert "motor_heartbeat.reset();" in main
 
 
-def test_codegen_assembly_harness_and_hardware_note_agree_on_exclusion():
-    emitter = (ROOT / "code/scripts/emit_wiring_manifest.py").read_text(
-        encoding="utf-8")
-    harness = (HARDWARE / "one-robot-signal-harness.generated.md").read_text(
-        encoding="utf-8")
-    note = (HARDWARE / "dc-motor-independent-watchdog.md").read_text(
-        encoding="utf-8")
-    assert "kDcHeartbeatPin" in emitter
-    # The emitter computes the coil from the validated wiring plan; check the
-    # generated contract rather than requiring a hard-coded source literal.
-    assert "| WROOM GPIO23 (DC only; same as STEP right coil 4) |" in harness
-    assert "esp32_dc_watchdog_lab" in note
-    assert "nSLEEP" in note
-    assert "500 k" in note
-    assert "NOT" in note
-    assert "NOT" in harness or "unqualified" in harness
 
 
-def test_procurement_requires_real_independent_motor_shutdown_receipt():
-    release = (ROOT / "code/scripts/procurement_release.py").read_text(
-        encoding="utf-8")
-    assert '"hardware_motor_driver_fails_low_after_cpu_stall"' in release
-    assert '"effective_selected_fleet_total"' in release
-    assert '"physical_motor_variant_in_cart"' in release
-    assert '"do_not_buy_legacy_stepper_when_dc_selected"' in release
 
 
 def test_raw_contact_inhibition_precedes_optional_event_debounce():

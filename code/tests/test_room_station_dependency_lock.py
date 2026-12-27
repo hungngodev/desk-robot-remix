@@ -28,7 +28,7 @@ def test_room_station_source_pins():
     ini = configparser.ConfigParser(interpolation=None)
     ini.read(CODE / 'firmware/room_station/platformio.ini')
     assert ini['env']['platform'] == f"nordicnrf52@{LOCK['nordicnrf52']}"
-    assert ini['env']['board'] == 'adafruit_feather_nrf52840'
+    assert ini['env']['board'] == 'seeed-xiao-afruitnrf52-nrf52840'
     assert ini['env']['framework'] == 'arduino'
     direct = LOCK['direct_libraries']
     assert all(re.fullmatch(r'[0-9a-f]{40}', item['commit']) for item in direct.values())
@@ -315,10 +315,7 @@ def test_room_station_preinstall_uses_selected_core_directory(
 def test_room_station_preinstalls_exact_transitives(monkeypatch):
     run = Mock()
     monkeypatch.setattr(subprocess, 'run', run)
-    environments = [
-        'feather_nrf52840_room_bench', 'feather_nrf52840_room_full',
-        'feather_nrf52840_room_bench_thermal', 'feather_nrf52840_room_full_thermal',
-    ]
+    environments = ['xiao_nrf52840_room_bench', 'xiao_nrf52840_room_full']
     install_transitives(environments, LOCK)
     run.assert_called_once()
     (command,), kwargs = run.call_args

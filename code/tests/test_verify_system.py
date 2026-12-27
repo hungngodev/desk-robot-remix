@@ -19,35 +19,24 @@ def test_every_real_host_and_firmware_stage_is_in_canonical_runner(tmp_path):
     names = [name for name, *_ in jobs]
     assert names == [
         "python-tests", "python-lint", "body-cmake", "body-compile",
-        "body-ctest", "wroom-esp32_full", "wroom-esp32_full_pulse_reversed_lab",
-        "wroom-esp32_full_interaction_lab", "wroom-esp32_full_haptic_lab",
-        "wroom-esp32_full_shunt_lab",
-        "wroom-esp32_dc_full", "wroom-esp32_dc_watchdog_lab",
-        "wroom-esp32_dc_integrated_lab",
-        "wroom-esp32_servo_center_bench",
-        "wroom-esp32_stepper", "wroom-esp32dev",
-        "wroom-esp32_vl53l0x_bench", "sense-build", "room-host-tests",
-        "room-feather_nrf52840_room_bench",
-        "room-feather_nrf52840_room_full",
-        "room-feather_nrf52840_room_bench_thermal",
-        "room-feather_nrf52840_room_full_thermal",
+        "body-ctest", "wroom-esp32_stepper", "wroom-esp32_full",
+        "wroom-esp32_dc_full", "wroom-esp32_vl53l0x_bench",
+        "wroom-esp32_servo_center_bench", "wroom-esp32dev",
+        "sense-build", "room-host-tests",
         "room-xiao_nrf52840_room_bench",
         "room-xiao_nrf52840_room_full",
         "dock-01", "dock-02", "dock-03", "dock-04", "dock-05",
     ]
     assert verify.steps("body", tmp_path)[-1][0] == "body-ctest"
     assert [job[0] for job in verify.steps("room", tmp_path)] == [
-        "room-host-tests", "room-feather_nrf52840_room_bench",
-        "room-feather_nrf52840_room_full",
-        "room-feather_nrf52840_room_bench_thermal",
-        "room-feather_nrf52840_room_full_thermal",
+        "room-host-tests",
         "room-xiao_nrf52840_room_bench",
         "room-xiao_nrf52840_room_full",
     ]
     assert [job[0] for job in verify.steps("dock", tmp_path)] == [
         "dock-01", "dock-02", "dock-03", "dock-04", "dock-05"
     ]
-    assert len(names) == len(set(names)) == 30
+    assert len(names) == len(set(names)) == 20
     with pytest.raises(ValueError):
         verify.steps("physical-accepted-by-a-badge", tmp_path)
 
@@ -352,7 +341,7 @@ def test_firmware_receipt_uses_installed_locked_platformio(
         name: [executable, *argv[1:]]
         for name, argv, _, _ in jobs if argv[0] == "pio"
     }
-    assert len(pio_profiles) == 23
+    assert len(pio_profiles) == 13
     assert [argv for argv in calls if argv[0] in (executable, "pio") and argv[1] == "run"] == (
         list(pio_profiles.values()) if good else []
     )

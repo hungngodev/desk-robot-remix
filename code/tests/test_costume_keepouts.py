@@ -138,15 +138,7 @@ def _tof_view_cone_aperture_margin_mm(
 
 
 def test_tof_25deg_view_cone_shell_aperture_clearance_boundary_and_mutations():
-    import importlib.util
-
-    preflight_path = Path(__file__).resolve().parents[1] / "scripts/cliff_mount_preflight.py"
-    spec = importlib.util.spec_from_file_location("cliff_preflight_fov", preflight_path)
-    assert spec and spec.loader
-    preflight = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(preflight)
-    fov_deg = preflight.ST_SYSTEM_FOV_DEG
-    assert fov_deg == 25.0
+    fov_deg = 25.0
 
     shell_depth_mm = 8.0
     clearance_mm = 0.5

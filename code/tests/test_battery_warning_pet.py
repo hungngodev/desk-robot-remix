@@ -296,7 +296,6 @@ async def test_deferred_low_battery_dock_rechecks_voltage_after_voice(monkeypatc
     robot = SimpleNamespace(
         autonomous_low_battery_dock_enabled=True,
         motion_enabled=True,
-        dock_motion_qualified=True,
         dock_turn_sign=1,
         dock_forward_sign=1,
         dock_beacon_id=1,
@@ -378,7 +377,6 @@ async def test_schedule_deferred_dispatch_wakes_autonomous_dock_without_manual_q
     robot = SimpleNamespace(
         autonomous_low_battery_dock_enabled=True,
         motion_enabled=True,
-        dock_motion_qualified=True,
         dock_turn_sign=1,
         dock_forward_sign=1,
         dock_beacon_id=1,

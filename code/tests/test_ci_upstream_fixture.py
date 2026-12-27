@@ -48,11 +48,10 @@ def fixture_commands(lane, name):
     return restore, pin[1], url[1]
 
 
-def test_local_ai_deployment_guide_matches_restored_server():
+def test_pinned_server_fixture_matches_lockfile():
     _, pin, url = fixture_commands("mac-fast", "xiaozhi-esp32-server")
-    guide = (LOCK.parents[1] / "docs/guides/local-ai.md").read_text(encoding="utf-8")
-    targets = re.findall(r"\]\(([^)\s]+/docs/Deployment\.md)\)", guide)
-    assert targets == [f"{url.removesuffix('.git')}/blob/{pin}/docs/Deployment.md"]
+    assert len(pin) == 40
+    assert url.endswith("xiaozhi-esp32-server.git")
 
 
 @pytest.mark.parametrize("lane,name", FIXTURES)

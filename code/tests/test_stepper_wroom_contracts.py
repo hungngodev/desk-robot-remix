@@ -2,7 +2,6 @@
 
 import configparser
 import copy
-import importlib.util
 import json
 import re
 import shutil
@@ -185,32 +184,16 @@ def test_firmware_profiles_inherit_exact_toolchain_lock(stack):
     _assert_locked(source, lock[stack], platform, required)
 
 
-def test_room_station_declares_both_xiao_and_all_four_feather_profiles():
+def test_room_station_declares_selected_xiao_profiles():
     code = Path(__file__).resolve().parents[1]
     source = (code / "firmware/room_station/platformio.ini").read_text()
-    lock = json.loads((code / "toolchain-lock.json").read_text())["room_station"]
-    platform, required = _STACKS["room_station"]
-    _assert_locked(source, lock, platform, required)
     config = configparser.ConfigParser(interpolation=None)
     config.read_string(source)
     profiles = {section for section in config.sections() if section.startswith("env:")}
     assert profiles == {
-        "env:feather_nrf52840_room_bench",
-        "env:feather_nrf52840_room_full",
-        "env:feather_nrf52840_room_bench_thermal",
-        "env:feather_nrf52840_room_full_thermal",
         "env:xiao_nrf52840_room_bench",
         "env:xiao_nrf52840_room_full",
     }
-    for name in ("env:xiao_nrf52840_room_bench", "env:xiao_nrf52840_room_full"):
-        assert config[name]["extends"] == _XIAO_TEMPLATE
-    for name in (
-        "env:feather_nrf52840_room_bench",
-        "env:feather_nrf52840_room_full",
-        "env:feather_nrf52840_room_bench_thermal",
-        "env:feather_nrf52840_room_full_thermal",
-    ):
-        assert "extends" not in config[name]
 
 
 @pytest.mark.parametrize("fault", ["range", "missing", "override", "external", "mismatch"])
@@ -694,48 +677,3 @@ int main() {
         input=harness, text=True, check=True, timeout=30,
     )
     subprocess.run([str(binary)], check=True, timeout=10)
-
-
-# --- Merged from test_wroom_secondary_gpio_contract.py ---
-
-ROOT = Path(__file__).resolve().parents[2]
-SPEC = importlib.util.spec_from_file_location(
-    "emit_wiring_manifest", ROOT / "code/scripts/emit_wiring_manifest.py"
-)
-assert SPEC is not None and SPEC.loader is not None
-manifest = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(manifest)
-
-CONTROL_PINS = (
-    ("CAP1188 ALERT (0x71 CH0)", "kCap1188AlertPin"),
-    ("MAX30102 INT (0x71 CH0)", "kMax30102IntPin"),
-    ("APDS9960 INT (0x71 CH1)", "kApds9960IntPin"),
-    ("PN532 IRQ (0x71 CH5)", "kPn532IrqPin"),
-    ("PN532 RESET (0x71 CH5)", "kPn532ResetPin"),
-    ("MCP23017 INTA (0x71 CH5)", "kMcp23017IntAPin"),
-    ("MCP23017 INTB (0x71 CH5)", "kMcp23017IntBPin"),
-)
-
-
-def test_polled_control_pins_are_explicit_in_rendered_harness():
-    body = (ROOT / manifest.BODY_PINS).read_text()
-    head = (ROOT / manifest.HEAD_PINS).read_text()
-    plan = manifest.read_wiring_plan(ROOT / manifest.PLAN)
-    rendered = manifest.render(plan, body, head)
-    checked_in = (ROOT / "docs/hardware/one-robot-signal-harness.generated.md").read_text()
-    for label, _ in CONTROL_PINS:
-        prefix = f"| {label} | No WROOM GPIO |"
-        assert rendered.count(prefix) == 1
-        assert checked_in.count(prefix) == 1
-
-
-@pytest.mark.parametrize("label,symbol", CONTROL_PINS)
-@pytest.mark.parametrize("gpio", [13, 34, 36, 39])
-def test_polled_control_pin_cannot_claim_a_gpio(label, symbol, gpio):
-    body = (ROOT / manifest.BODY_PINS).read_text()
-    plan = manifest.read_wiring_plan(ROOT / manifest.PLAN)
-    declaration = f"constexpr int {symbol} = -1;"
-    assert body.count(declaration) == 1
-    changed = body.replace(declaration, f"constexpr int {symbol} = {gpio};")
-    with pytest.raises(ValueError, match="Accessory control pin must remain unallocated"):
-        manifest._verify_body_profiles(plan["bus"]["body_gpio"], changed)

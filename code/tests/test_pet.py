@@ -2792,7 +2792,7 @@ async def test_wroom_fault_halt_bypasses_cognition_and_motion_locks(
         async with (
             pet._vision_lock,
             conversation.session_lock,
-            conversation.speaker_lock,
+            conversation.speaker_lock_for(robot_id),
             coordinator.locks[robot_id],
             coordinator._deferred_dispatch_lock,
         ):
@@ -4477,7 +4477,6 @@ async def test_optical_paw_requires_fresh_fifo_edges_and_measured_threshold(flee
     fleet.mode = "hardware"
     robot = fleet.robots[0]
     robot.paw_contact_ir_raw_threshold = 10000
-    robot.paw_contact_interactions_qualified = True
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
     chat = Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory)
     pet = PetController(fleet, {}, chat, memory, KeyScene())
@@ -4888,7 +4887,6 @@ async def test_sensor_interactions_disabled_until_measured_thresholds(fleet, tmp
 
 async def test_apds9960_gestures_are_real_counter_edges_after_qualification(fleet, tmp_path):
     fleet.mode = "hardware"
-    fleet.robots[0].gesture_interactions_qualified = True
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
     chat = Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory)
     pet = PetController(fleet, {}, chat, memory, KeyScene())
@@ -4936,8 +4934,6 @@ async def test_wroom_aux_boot_epoch_resets_optional_sources_without_old_replay(
     """WROOM restart recovers gestures and independent sample counters."""
     fleet.mode = "hardware"
     robot = fleet.robots[0]
-    robot.gesture_interactions_qualified = True
-    robot.paw_contact_interactions_qualified = True
     robot.paw_contact_ir_raw_threshold = 20000
     robot.ambient_temp_change_centi = 100
     robot.bmp280_pressure_change_pa = 200
@@ -5024,7 +5020,6 @@ async def test_wroom_aux_boot_epoch_resets_optional_sources_without_old_replay(
 
 async def test_apds9960_gestures_recover_across_wroom_reboot_and_reject_stale_boot_replays(fleet, tmp_path):
     fleet.mode = "hardware"
-    fleet.robots[0].gesture_interactions_qualified = True
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
     chat = Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory)
     pet = PetController(fleet, {}, chat, memory, KeyScene())
@@ -5102,7 +5097,6 @@ async def test_apds9960_gestures_recover_across_wroom_reboot_and_reject_stale_bo
 async def test_apds9960_proximity_and_gesture_independent_lifetimes(fleet, tmp_path):
     fleet.mode = "hardware"
     fleet.robots[0].proximity_near_raw_threshold = 100
-    fleet.robots[0].gesture_interactions_qualified = True
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
     chat = Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory)
     pet = PetController(fleet, {}, chat, memory, KeyScene())
@@ -8096,7 +8090,7 @@ async def test_social_group_inherits_the_event_time_left(fleet, tmp_path, monkey
         ), timeout=2)
         assert entered.is_set()
         assert group.active is None and not group.session_lock.locked()
-        assert not group.speaker_lock.locked()
+        assert not any(lk.locked() for lk in group._speaker_locks.values())
         sent = int(stall == "between")
         assert len(speaker.spoken) == pet.states[rid].spoken == sent
         assert group._group_budget.remaining(2) == budget - sent

@@ -490,7 +490,6 @@ async def test_deferred_navigation_keeps_original_object_grants(settings, tokens
     settings.voice_memory_tools_enabled = change != "memory_off"
     settings.voice_vision_tools_enabled = change != "camera_off"
     robot = settings.robots[0]
-    robot.spatial_navigation_qualified = True
     coord = Coordinator(settings, {}, None)
     entered, release = asyncio.Event(), asyncio.Event()
     release.set()

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from desk_robot.config import ModelEndpointConfig
 from desk_robot.streamed_ollama import ollama_speech_segments
 
 FAULTS = [
@@ -90,7 +91,9 @@ async def test_model_transport_fault_releases_floor_for_next_turn(settings, faul
         async def interrupt(self, robot):
             events.append(("abort", robot.id))
 
-    model = SimpleNamespace(ollama_url="http://local", ollama_model="local")
+    model = SimpleNamespace(
+        model_endpoint=ModelEndpointConfig(url="http://local", model="local"),
+    )
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         conversation = Conversation(settings, OllamaChat(model, client), Speaker())
         ids = ["robot-01", "robot-02"]
@@ -100,7 +103,7 @@ async def test_model_transport_fault_releases_floor_for_next_turn(settings, faul
         assert len(requests) == 1
         assert conversation.active is None
         assert not conversation.session_lock.locked()
-        assert not conversation.speaker_lock.locked()
+        assert not conversation.speaker_lock_for(ids[0]).locked()
         assert events == ["grant", (ids[0], "First sentence."), ("abort", ids[0]), "release"]
         assert not any(
             message["role"] == "assistant"

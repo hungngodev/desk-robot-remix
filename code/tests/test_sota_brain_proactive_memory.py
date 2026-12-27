@@ -88,7 +88,10 @@ async def test_ollama_proactive_decision_scopes_tools_and_blocks_final_inspect()
             reply = {"action": "silence", "text": "", "tool": "none"}
         return httpx.Response(200, json={"message": {"content": json.dumps(reply)}})
 
-    cfg = SimpleNamespace(ollama_url="http://ollama.local:11434", ollama_model="local")
+    from desk_robot.config import ModelEndpointConfig
+    cfg = SimpleNamespace(
+        model_endpoint=ModelEndpointConfig(url="http://ollama.local:11434", model="local"),
+    )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         chat = OllamaChat(cfg, client)
         mode = "silence"

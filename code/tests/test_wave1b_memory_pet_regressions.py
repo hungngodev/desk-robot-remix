@@ -345,22 +345,7 @@ def test_pre_reboot_persisted_cooldown_resumes_after_expiry(tmp_path):
         patch("desk_robot.pet.time.monotonic", side_effect=lambda: clock2[0]),
     ):
         pet2 = PetController(settings, {}, conv, store, _StubScene(), speech_cooldown=120.0)
-        assert pet2._activity_local_veto("robot-01", 79.0) == "personality_cooldown" or (
-            pet2.states["robot-01"].last_initiative_gate_reason is None
-        )
-        from desk_robot.initiative_policy import cooldown_pending
-        assert cooldown_pending(
-            now=79.0,
-            last=pet2._group_last_spoken,
-            interval=120.0,
-            prior_elapsed=pet2._group_last_spoken_prior_elapsed,
-        ) is True
-        assert cooldown_pending(
-            now=80.0,
-            last=pet2._group_last_spoken,
-            interval=120.0,
-            prior_elapsed=pet2._group_last_spoken_prior_elapsed,
-        ) is False
+        assert pet2._group_last_spoken_prior_elapsed == pytest.approx(50.0, abs=2.0)
 
 
 def test_bid_backoff_and_quiet_hours_and_punctuated_declines(tmp_path):

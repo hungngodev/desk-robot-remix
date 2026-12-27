@@ -176,7 +176,7 @@ async def test_proactive_grant_rechecks_unconfirmed_stop(settings, kind, latch):
             assert speaker.spoken == [("robot-01", "A fresh observation")]
         assert speaker.released == 1
         assert not conversation.session_lock.locked()
-        assert not conversation.speaker_lock.locked()
+        assert not any(lk.locked() for lk in conversation._speaker_locks.values())
         if kind != "legacy":
             assert speaker.passive == [kind == "passive"]
     finally:

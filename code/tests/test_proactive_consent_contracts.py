@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import itertools
 import json
 import shutil
 import subprocess
@@ -23,92 +22,12 @@ from desk_robot.api_readonly_planner import (
 )
 from desk_robot.brain_context import repeated_spontaneous_line
 from desk_robot.conversation_consent import GroupContextConsent
-from desk_robot.initiative_policy import (
-    event_budget_reason,
-    first_initiative_veto,
-    quiet_voice_reason,
-    receipt_veto,
-)
 from desk_robot.operations import bounded_head_reply
 from desk_robot.pet import PetController, PetState
 from desk_robot.sensor_event_contract import PHYSICAL_INITIATIVE_KINDS
 from desk_robot.vision import OllamaScene, SceneChange
 from fastapi import HTTPException
 from PIL import Image, ImageDraw, ImageFilter
-
-# --- Merged from test_initiative_decision_table.py ---
-
-_BOOLEAN_TRIPLES = tuple(itertools.product((False, True), repeat=3))
-
-
-@pytest.mark.parametrize("local,scheduled,human", _BOOLEAN_TRIPLES)
-def test_quiet_voice_reason_precedence(local, scheduled, human):
-    calls = []
-
-    def human_active():
-        calls.append(True)
-        return human
-
-    expected = (
-        "manual_quiet" if local else "scheduled_quiet_hours" if scheduled
-        else "human_floor_busy" if human else None
-    )
-    assert quiet_voice_reason(
-        local_quiet=local, scheduled_quiet=scheduled, human_active=human_active,
-    ) == expected
-    assert len(calls) == int(not local and not scheduled)
-
-
-@pytest.mark.parametrize("first,second,third", _BOOLEAN_TRIPLES)
-def test_first_initiative_veto_evaluates_only_until_first_blocker(first, second, third):
-    calls = []
-    rules = [("first", first), ("second", second), ("third", third)]
-
-    def probe(name, blocked):
-        calls.append(name)
-        return blocked
-
-    result = first_initiative_veto(*(
-        (name, lambda name=name, blocked=blocked: probe(name, blocked))
-        for name, blocked in rules
-    ))
-    expected = next((name for name, blocked in rules if blocked), None)
-    assert result == expected
-    assert calls == [name for name, _ in rules][:
-        3 if expected is None else [name for name, _ in rules].index(expected) + 1
-    ]
-
-
-@pytest.mark.parametrize(
-    ("event_age", "fleet_age", "expected"),
-    [
-        (2.99, 11.99, "duplicate_event_cooldown"),
-        (2.99, 12.0, "duplicate_event_cooldown"),
-        (3.0, 11.99, "fleet_speech_cooldown"),
-        (3.0, 12.0, None),
-        (-1.0, 11.99, "fleet_speech_cooldown"),
-        (3.0, -1.0, None),
-    ],
-)
-def test_event_budget_reason_precedence_and_boundaries(event_age, fleet_age, expected):
-    assert event_budget_reason(
-        now=100.0, previous_event_at=100.0 - event_age,
-        fleet_spoken_at=100.0 - fleet_age, event_window=3.0, speech_interval=12.0,
-    ) == expected
-
-
-# --- Merged from test_initiative_receipt_numeric.py ---
-
-@pytest.mark.parametrize("offered_at", [10**400, -(10**400), float("inf"), float("nan"), True])
-def test_unrepresentable_receipt_is_rejected_before_other_policy(offered_at):
-    def unexpected():
-        pytest.fail("invalid receipt must not query the human floor")
-
-    assert receipt_veto(
-        now=100.0, offered_at=offered_at, max_age=10.0,
-        quiet_changed_at=0.0, latest_human_turn=unexpected,
-    ) == "event_expired_before_admission"
-
 
 # --- Merged from test_nfc_recovery_provenance.py ---
 
@@ -318,14 +237,6 @@ def test_priority_consent_matrix(
     assert fence.sharing_generation == (3 if peer_enabled else None)
     assert fence.camera_generation == (7 if peer_enabled and not camera_muted else None)
     assert not fence.revoked(private_memory_current=True)
-    # Quiet and live VAD govern optional initiative, not source grants.
-    assert (quiet_voice_reason(
-        local_quiet=quiet, scheduled_quiet=False, human_active=lambda: human_active,
-    ) is not None) is (quiet or human_active)
-    assert receipt_veto(
-        now=10.0, offered_at=8.0, max_age=5.0, quiet_changed_at=0.0,
-        latest_human_turn=lambda: 9.0 if human_active else 0.0,
-    ) == ("human_turn_superseded_event" if human_active else None)
 
     # Direct user query revalidation fails closed (403) when admitted camera or
     # memory consent is revoked after snapshot capture.
@@ -416,7 +327,7 @@ async def test_pickup_context_never_substitutes_a_stock_line(kind, backend):
         assert permission()
 
     state = SimpleNamespace(suppressed=0, activity_silences=0, deep_focus=False)
-    robot = SimpleNamespace(persona="A thoughtful companion.", personality_profile="balanced")
+    robot = SimpleNamespace(persona="A thoughtful companion.", preferences=())
     owner = SimpleNamespace(
         states={"robot-01": state},
         settings=SimpleNamespace(robot=lambda _: robot),

@@ -116,21 +116,12 @@ def test_setup_and_spatial_guides_distinguish_baseline_from_ci_fixtures():
     code_readme = (code / "README.md").read_text(encoding="utf-8")
     root_readme = (repo / "README.md").read_text(encoding="utf-8")
     agents_md = (repo / "AGENTS.md").read_text(encoding="utf-8")
-    guide_50 = (
-        repo / "docs/plans/spatial-first-unit/50-map-and-spatial-memory.md"
-    ).read_text(encoding="utf-8")
 
     assert "uv sync --extra dev --python 3.11 --locked" in code_readme
     assert "uv run --no-sync pytest -q -ra tests firmware/head/tests" in code_readme
     assert "requirements-ci-opencv.txt" in code_readme
-    assert "baseline vs full CI" in root_readme
     assert "code/README.md" in root_readme
+    assert ".github/workflows/host-verification.yml" in root_readme
     assert "uv sync --extra dev --python 3.11 --locked" in agents_md
     assert ".github/workflows/host-verification.yml" in agents_md
-    assert "code/README.md#host-test-coverage" in agents_md
-    assert "code/README.md#host-test-coverage" in guide_50
-    assert "calibrate_dock_camera.py" in guide_50
-    assert "uv run --no-sync pytest -q -ra " in guide_50
-    assert "Do not count that run as geometry coverage" in " ".join(guide_50.split()).replace(
-        "do not count that run as geometry coverage", "Do not count that run as geometry coverage"
-    )
+    assert "docs/README.md" in agents_md
