@@ -136,7 +136,11 @@ class Runtime:
             )
             chat = OllamaChat(settings, self.client)
             speaker = KokoroHeadSpeaker(
-                settings, self.client, require_head_drain_receipt=True,
+                settings,
+                self.client,
+                require_head_drain_receipt=True,
+                heads=heads,
+                playback_confirm_timeout_s=0.25,
             )
             scene = OllamaScene(
                 self.client, url=settings.model_endpoint_url, model=settings.vision_model,

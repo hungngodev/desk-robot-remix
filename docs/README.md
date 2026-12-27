@@ -7,8 +7,8 @@ One complete expressive desk pet first (camera, speech, OLED eyes, tracks, lifti
 | Doc | Scope |
 | --- | --- |
 | [PRODUCT.md](PRODUCT.md) | Unit 1 requirements, startup defaults (`motion_enabled=False`), A1–A12 + spatial retrieval acceptance, safety, privacy |
-| [BRAIN.md](BRAIN.md) | 100%-local brain architecture, open-source patterns, privacy fence, 6 tools, `BehaviorConstraints`, CAS state machine, CLI |
-| [brain-map.html](brain-map.html) | Offline interactive SVG brain map (Live Loop, 6 Tools, Privacy & Priority Ladder, Standing-Intent CAS & Forgetting) |
+| [BRAIN.md](BRAIN.md) | 100%-local brain architecture, open-source patterns, privacy fence, 7 tools, `BehaviorConstraints`, CAS state machine, CLI |
+| [brain-map.html](brain-map.html) | Offline interactive SVG brain map (Live Loop, 7 Tools, Privacy & Priority Ladder, Standing-Intent CAS & Forgetting) |
 | [HARDWARE.md](HARDWARE.md) | Unit 1 BOM/MCU roles, head `ExpressionStyle`/NVS `dr_expr`/`playback_completed_seq`, WROOM auto-discovery, calibration |
 | [DECISIONS.md](DECISIONS.md) | Settled ADRs (ADR-01..08, Q1–Q43, 100%-local policy, zero shims, Great Cut, pinned history at `7323a2e47`) |
 

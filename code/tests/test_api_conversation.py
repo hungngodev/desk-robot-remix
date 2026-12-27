@@ -17,6 +17,7 @@ from desk_robot.config import load_settings
 from desk_robot.conversation import Conversation, KokoroHeadSpeaker, conversation_turns
 from desk_robot.memory import MemoryStore
 from desk_robot.multimodal import CameraFrameHub
+from desk_robot.proactive_brain import BrainDecision
 from desk_robot.simulator import SimulatedChat, SimulatedSpeaker
 from desk_robot.vision import SceneChange
 from fastapi.testclient import TestClient
@@ -2019,6 +2020,13 @@ async def test_group_admission_and_unrelated_pet_reply(fleet, tokens, changes, s
             await release.wait()
         return "Hello!"
 
+    async def decide(context, available_tools, *, turn_generation=0):
+        return BrainDecision(
+            action="speak",
+            text=await reply(context),
+            turn_generation=turn_generation,
+        )
+
     async with (
         app.router.lifespan_context(app),
         httpx.AsyncClient(
@@ -2028,7 +2036,7 @@ async def test_group_admission_and_unrelated_pet_reply(fleet, tokens, changes, s
     ):
         runtime = app.state.runtime
         owner = runtime.conversation
-        owner.chat = SimpleNamespace(reply=reply)
+        owner.chat = SimpleNamespace(reply=reply, decide=decide)
         owner.run = create_autospec(owner.run, side_effect=owner.run)
         runtime.pet.interrupt = create_autospec(runtime.pet.interrupt, side_effect=runtime.pet.interrupt)
         assert (await client.post("/v1/pet/robot-03/start")).status_code == 200
@@ -3015,9 +3023,13 @@ async def test_operator_group_reports_backend_unavailable_and_releases_speaker(
     submitted_first = failure == "ollama_error_after_speech"
     provider_detail = "private provider detail"
 
+    playback_seq = 0
+
     async def backend(request):
-        nonlocal lease
+        nonlocal lease, playback_seq
         path = request.url.path
+        if path == "/api/status":
+            return httpx.Response(200, json={"playback_completed_seq": playback_seq})
         routes.append(path)
         payload = json.loads(request.content)
         if path == "/api/chat":
@@ -3068,6 +3080,7 @@ async def test_operator_group_reports_backend_unavailable_and_releases_speaker(
             })
         if path == "/speak":
             assert payload["lease_id"] == lease
+            playback_seq += 1
             return httpx.Response(200, json={
                 "device_id": payload["device_id"], "transmitted": True,
                 "physical_playback_verified": False,
@@ -3190,8 +3203,10 @@ async def test_operator_takes_only_pending_social_floor(fleet, tokens, monkeypat
     sessions = []
 
     class Chat:
-        async def proactive_decision(self, history, *, tools=None):
-            return {"action": "speak", "text": "Look at that key!", "tool": "none"}
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            return BrainDecision(
+                action="speak", text="Look at that key!", turn_generation=turn_generation,
+            )
 
         async def stream_reply(self, history):
             if body["topic"] in history[1]["content"]:

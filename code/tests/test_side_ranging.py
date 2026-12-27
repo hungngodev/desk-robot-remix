@@ -282,8 +282,12 @@ async def test_side_arrivals_only_habituate_the_same_direction(
     from desk_robot.attention import AttentionLedger
 
     now = 1000.0
+    import json
+
+    from desk_robot.proactive_brain import BrainDecision
+
     clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
-    for module in ("pet", "conversation", "attention"):
+    for module in ("pet", "pet_brain", "conversation", "attention"):
         monkeypatch.setattr(f"desk_robot.{module}.time", clock)
         monkeypatch.setattr(f"desk_robot.{module}.continuous_monotonic", clock.monotonic)
 
@@ -295,9 +299,9 @@ async def test_side_arrivals_only_habituate_the_same_direction(
             started.set()
             await asyncio.Event().wait()
 
-        async def proactive_decision(self, history, *, tools=None):
-            prompts.append((now, history[1]["content"]))
-            return {"action": "silence", "text": "", "tool": "none"}
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            prompts.append((now, json.dumps(context, ensure_ascii=True)))
+            return BrainDecision(action="silence", turn_generation=turn_generation)
 
     ids = [r.id for r in side_settings.robots]
     memory = MemoryStore(tmp_path, ids)

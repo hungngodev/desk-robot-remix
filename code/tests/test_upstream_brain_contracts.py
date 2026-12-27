@@ -829,3 +829,715 @@ def test_zero_paid_cloud_infra_in_laptop_server():
             if pattern.search(line):
                 hits.append(f"{path.relative_to(CODE)}:{lineno}: {line.strip()}")
     assert hits == []
+
+
+# --- 8. Q30 live OllamaChat parity on PetController._speak() ---
+
+
+async def test_q30_live_ollama_proactive_turn_inspect_and_truthfulness_vetoes(
+    tmp_path, monkeypatch,
+):
+    """Live OllamaChat on PetController._speak() runs unified PetBrain, inspect, and vetoes."""
+    import time as _time
+
+    import pytest
+    from desk_robot.transport import HeadError
+    from desk_robot.vision import SceneChange
+
+    settings = _make_settings(tmp_path)
+    memory = MemoryStore(settings.memory_dir, [r.id for r in settings.robots])
+    memory.save_idea("robot-01", "Check the desk succulent later")
+    memory.create_standing_intent(
+        "robot-01", "observation", "tea", "Remember your green tea.",
+    )
+
+    aux_mode = {"state": "fresh"}
+
+    class FakeHead:
+        async def aux_status(self):
+            if aux_mode["state"] == "unreachable":
+                raise HeadError("head offline")
+            return {
+                "robot_id": "robot-01",
+                "force": {"boot_id": 7},
+                "proximity": {"boot_id": 7, "valid": False},
+                "power": {
+                    "fuel_valid": True,
+                    "fuel_seq": 3,
+                    "fuel_age_ms": 15,
+                    "soc_centi": 6400,
+                    "cell_mv": 3880,
+                },
+            }
+
+    seen_requests: list[dict] = []
+    phase = {"mode": "inspect_and_speak"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_requests.append(body)
+        if phase["mode"] == "inspect_and_speak":
+            if len(seen_requests) == 1:
+                return httpx.Response(200, json={
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "call_aux_1",
+                            "function": {
+                                "name": "inspect",
+                                "arguments": {"target": "aux_status"},
+                            },
+                        }],
+                    },
+                })
+            return httpx.Response(200, json={
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps({
+                        "action": "speak",
+                        "text": "My battery reads 64 percent right now.",
+                        "mood": "neutral",
+                        "active_target": None,
+                        "tool_calls": [],
+                    }),
+                },
+            })
+        if phase["mode"] == "unverified_battery":
+            return httpx.Response(200, json={
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps({
+                        "action": "speak",
+                        "text": "My battery is at 99 percent right now.",
+                        "mood": "none",
+                        "active_target": None,
+                        "tool_calls": [],
+                    }),
+                },
+            })
+        if phase["mode"] == "unverified_action":
+            return httpx.Response(200, json={
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps({
+                        "action": "speak",
+                        "text": "I walked over and picked up the mug for you.",
+                        "mood": "none",
+                        "active_target": None,
+                        "tool_calls": [],
+                    }),
+                },
+            })
+        # head_unreachable mode
+        return httpx.Response(200, json={
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_aux_unreach",
+                    "function": {
+                        "name": "inspect",
+                        "arguments": {"target": "aux_status"},
+                    },
+                }],
+            },
+        })
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        speaker = SimulatedSpeaker(confirm_playback=True)
+        chat = OllamaChat(settings, client)
+        conv = Conversation(settings, chat=chat, speaker=speaker, memory=memory)
+        pet = PetController(
+            settings,
+            heads={"robot-01": FakeHead()},
+            conversation=conv,
+            memory=memory,
+            scene=SimulatedScene(),
+            speech_cooldown=0.0,
+        )
+        pet.voice_monitor_ready = True
+        pet.mac_attention["robot-01"] = MacAttentionSignal(
+            idle_seconds=25.0, app_switch_count=2, focus_active=False,
+        )
+        state = pet.states["robot-01"]
+        state.enabled = True
+        state.generation = 11
+        try:
+            # 1. Fresh inspect(aux_status) -> grounded battery speech + rich local context.
+            await pet._speak(
+                "robot-01",
+                SceneChange("touch_tap", "Gentle desk tap", 1.0),
+                11,
+                offered_at=_time.monotonic(),
+            )
+            assert len(seen_requests) == 2
+            first_ctx = json.loads(seen_requests[0]["messages"][-1]["content"])
+            assert any(
+                "succulent" in str(i.get("summary", "")) for i in first_ctx.get("ideas", [])
+            )
+            assert any(
+                "tea" in str(it.get("trigger_query", ""))
+                for it in first_ctx.get("standing_intents", [])
+            )
+            assert first_ctx["mac_attention_advisory"]["idle_seconds"] == pytest.approx(25.0)
+            second_ctx = json.loads(seen_requests[1]["messages"][-1]["content"])
+            assert second_ctx["tool_results"][-1]["name"] == "inspect"
+            assert second_ctx["tool_results"][-1]["data"]["data"]["fuel_gauge"]["soc_centi"] == 6400
+            assert speaker.spoken == [("robot-01", "My battery reads 64 percent right now.")]
+
+            # 2. Hard veto on unverified battery percentage without fresh receipt.
+            speaker.spoken.clear()
+            phase["mode"] = "unverified_battery"
+            await pet._speak(
+                "robot-01",
+                SceneChange("hand_wave", "Wave near desk", 1.0),
+                11,
+                offered_at=_time.monotonic(),
+            )
+            assert speaker.spoken == []
+            assert state.last_initiative_suppression == "unverified_or_contradictory_battery_claim"
+
+            # 3. Hard veto on unverified physical action claim.
+            phase["mode"] = "unverified_action"
+            await pet._speak(
+                "robot-01",
+                SceneChange("hand_wave", "Second wave", 1.0),
+                11,
+                offered_at=_time.monotonic(),
+            )
+            assert speaker.spoken == []
+            assert state.last_initiative_suppression == "unverified_physical_action_claim"
+
+            # 4. Head unreachable on aux_status without prior recall suppresses cleanly.
+            aux_mode["state"] = "unreachable"
+            phase["mode"] = "head_unreachable"
+            await pet._speak(
+                "robot-01",
+                SceneChange("touch_tap", "Tap while head offline", 1.0),
+                11,
+                offered_at=_time.monotonic(),
+            )
+            assert speaker.spoken == []
+            assert state.last_initiative_suppression == "read_only_tool_unavailable"
+        finally:
+            state.enabled = False
+            await pet.close()
+
+
+# --- 9. speech_adapters.py fail-closed hardening (Ollama + OpenAI) ---
+
+
+async def test_speech_adapters_fail_closed_hardening(tmp_path):
+    """OllamaChat fails closed on malformed envelopes, tool_calls, and OpenAI stream faults."""
+    import pytest
+    from desk_robot.speech_adapters import OllamaPlannerResponseError
+    from desk_robot.streamed_ollama import OllamaStreamProviderError
+
+    for api_format in ("ollama", "openai"):
+        settings = _make_settings(tmp_path)
+        settings.model_api_format = api_format
+        responses: list[httpx.Response] = []
+
+        def handler(
+            _request: httpx.Request, _responses: list[httpx.Response] = responses,
+        ) -> httpx.Response:
+            return _responses.pop(0)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            chat = OllamaChat(settings, client)
+
+            # 1. Malformed JSON from endpoint.
+            responses.append(httpx.Response(200, content=b"{not-json"))
+            with pytest.raises(RuntimeError):
+                await chat.decide({"robot_id": "robot-01", "text": "hi"}, ())
+
+            # 2. Provider error object in HTTP 200 payload.
+            responses.append(httpx.Response(200, json={"error": "model crashed"}))
+            with pytest.raises(RuntimeError):
+                await chat.decide({"robot_id": "robot-01", "text": "hi"}, ())
+
+            # 3. Missing message / choices envelope.
+            responses.append(httpx.Response(200, json={"unexpected": True}))
+            with pytest.raises(RuntimeError):
+                await chat.decide({"robot_id": "robot-01", "text": "hi"}, ())
+
+            def _wrap_msg(msg: dict, _fmt: str = api_format) -> httpx.Response:
+                if _fmt == "openai":
+                    return httpx.Response(200, json={"choices": [{"message": msg}]})
+                return httpx.Response(200, json={"message": msg})
+
+            # 4. content: None without tool_calls fails closed.
+            responses.append(_wrap_msg({"role": "assistant", "content": None}))
+            with pytest.raises(RuntimeError, match="Invalid model decision message content"):
+                await chat.decide({"robot_id": "robot-01", "text": "hi"}, ())
+
+            # 5. Non-string content fails closed.
+            responses.append(_wrap_msg({"role": "assistant", "content": 12345}))
+            with pytest.raises(RuntimeError, match="Invalid model decision message content"):
+                await chat.decide({"robot_id": "robot-01", "text": "hi"}, ())
+
+            # 6. Disallowed tool_call fails closed.
+            responses.append(_wrap_msg({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"function": {"name": "rm_rf", "arguments": {}}}],
+            }))
+            with pytest.raises(RuntimeError, match="Invalid model decision tool_calls"):
+                await chat.decide({"robot_id": "robot-01", "text": "hi"}, ("inspect",))
+
+            # 7. Non-allowlisted mood fails closed.
+            responses.append(_wrap_msg({
+                "role": "assistant",
+                "content": json.dumps({
+                    "action": "silence",
+                    "text": "",
+                    "mood": "mood:drive",
+                    "active_target": None,
+                    "tool_calls": [],
+                }),
+            }))
+            with pytest.raises(RuntimeError, match="Invalid model decision mood"):
+                await chat.decide({"robot_id": "robot-01", "text": "hi"}, ())
+
+            # 8. readonly_tool_plan raises OllamaPlannerResponseError on malformed envelope.
+            responses.append(httpx.Response(200, json={"error": "planner error"}))
+            with pytest.raises(OllamaPlannerResponseError):
+                await chat.readonly_tool_plan([{"role": "user", "content": "plan"}])
+
+    # 9. OpenAI stream_reply suppresses punctuation-only text & maps errors to ProviderError.
+    oa_settings = _make_settings(tmp_path)
+    oa_settings.model_api_format = "openai"
+    oa_responses: list[httpx.Response] = [
+        httpx.Response(200, json={"choices": [{"message": {"content": "...   "}}]}),
+        httpx.Response(200, json={"choices": [{"message": {"content": "Hello friend!"}}]}),
+        httpx.Response(200, json={"error": {"message": "backend failure"}}),
+    ]
+
+    def oa_stream_handler(_request: httpx.Request) -> httpx.Response:
+        return oa_responses.pop(0)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(oa_stream_handler)) as client:
+        oa_chat = OllamaChat(oa_settings, client)
+        assert [c async for c in oa_chat.stream_reply([{"role": "user", "content": "hi"}])] == []
+        chunks = [c async for c in oa_chat.stream_reply([{"role": "user", "content": "hi"}])]
+        assert chunks == ["Hello friend!"]
+        with pytest.raises(OllamaStreamProviderError):
+            _ = [c async for c in oa_chat.stream_reply([{"role": "user", "content": "hi"}])]
+
+
+# --- 10. Q8 KokoroHeadSpeaker playback_completed_seq + uint32 wrap ---
+
+
+async def test_q8_kokoro_head_speaker_playback_completed_seq_and_wrap(tmp_path, monkeypatch):
+    """KokoroHeadSpeaker confirms playback only on monotonic or wrapped seq advance."""
+    from desk_robot.conversation import KokoroHeadSpeaker
+
+    monkeypatch.setenv("DESK_ROBOT_SPEECH_TOKEN", "s" * 40)
+    settings = _make_settings(tmp_path)
+    robot = settings.robot("robot-01")
+    seq_queue: list[int] = []
+
+    class SeqHead:
+        async def status(self):
+            return {"robot_id": "robot-01", "playback_completed_seq": seq_queue.pop(0)}
+
+    def bridge_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/v1/audio/speech"):
+            return httpx.Response(200, content=b"RIFF\x24\x00\x00\x00WAVEfmt ")
+        body = json.loads(request.content.decode("utf-8"))
+        if request.url.path.endswith("/session"):
+            enabled = body["enabled"]
+            return httpx.Response(200, json={
+                "device_ids": sorted(body["device_ids"]),
+                "enabled": enabled,
+                "expires_in_seconds": 30 if enabled else 0,
+                "lease_id": body["lease_id"],
+                "passive": body.get("passive", False),
+            })
+        assert request.url.path.endswith("/speak")
+        return httpx.Response(200, json={
+            "device_id": body["device_id"],
+            "transmitted": True,
+            "physical_playback_verified": False,
+        })
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(bridge_handler)) as client:
+        speaker = KokoroHeadSpeaker(
+            settings,
+            client,
+            heads={"robot-01": SeqHead()},
+            playback_confirm_timeout_s=0.0,
+            playback_poll_interval_s=0.01,
+        )
+        memory = MemoryStore(settings.memory_dir, [r.id for r in settings.robots])
+        conv = Conversation(settings, SimulatedChat(), speaker, memory=memory)
+        pet = PetController(
+            settings,
+            heads={"robot-01": SeqHead()},
+            conversation=conv,
+            memory=memory,
+            scene=SimulatedScene(),
+        )
+        pet.voice_monitor_ready = True
+        try:
+            # Case A: monotonic advance (10 -> 11) -> confirmed -> standing intent delivered.
+            seq_queue.extend([10, 11])
+            intent_ok = memory.create_standing_intent(
+                "robot-01", "observation", "blue keys", "Grab your blue keys.",
+            )
+            delivered = await match_and_deliver_standing_intents(
+                pet, "robot-01", "spotted blue keys",
+            )
+            assert delivered == [intent_ok.id]
+            assert speaker.last_playback_confirmed is True
+            assert memory.get_standing_intent(intent_ok.id).state == "delivered"
+
+            # Case B: uint32 wraparound (0xFFFFFFFF -> 0) -> confirmed.
+            seq_queue.extend([0xFFFFFFFF, 0])
+            async with speaker.session([robot]):
+                await speaker.say(robot, "Wrap check.")
+            assert speaker.last_playback_confirmed is True
+
+            # Case C: unchanged seq (11 -> 11) -> NOT confirmed -> standing intent ambiguous.
+            seq_queue.extend([11, 11])
+            intent_amb = memory.create_standing_intent(
+                "robot-01", "observation", "red mug", "Don't forget your red mug.",
+            )
+            delivered_amb = await match_and_deliver_standing_intents(
+                pet, "robot-01", "spotted red mug",
+            )
+            assert delivered_amb == []
+            assert speaker.last_playback_confirmed is False
+            assert memory.get_standing_intent(intent_amb.id).state == "ambiguous"
+        finally:
+            await pet.close()
+
+
+# --- 11. Opt-in mac_attention.py live refresh, manual override, and remote fence ---
+
+
+async def test_opt_in_mac_attention_refresh_override_and_remote_fence(tmp_path, monkeypatch):
+    """mac_attention_enabled=False skips collection; opt-in honors manual override and fence."""
+    import desk_robot.pet as pet_module
+
+    collect_calls: list[bool] = []
+
+    def fake_collect(*, enabled: bool = False, timeout_s: float = 1.5) -> MacAttentionSignal:
+        collect_calls.append(enabled)
+        return MacAttentionSignal(idle_seconds=77.5, app_switch_count=0, focus_active=True)
+
+    monkeypatch.setattr(pet_module, "collect_mac_attention", fake_collect)
+
+    # 1. Default mac_attention_enabled=False -> zero calls.
+    settings, _, _, _, _, pet = _make_pet(tmp_path / "off")
+    assert settings.mac_attention_enabled is False
+    await pet.run_brain_turn(
+        "robot-01",
+        InteractionTurn("robot-01", 0, "human", "Hello", is_directed=True),
+    )
+    assert collect_calls == []
+    assert "robot-01" not in pet.mac_attention
+    await pet.close()
+
+    # 2. Opted-in True on local endpoint populates pet.mac_attention without clobbering override.
+    captured_contexts: list[dict] = []
+
+    class CaptureChat:
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            captured_contexts.append(dict(context))
+            return BrainDecision(action="silence", turn_generation=turn_generation)
+
+    s_on, _, _, _, _, pet_on = _make_pet(tmp_path / "on", chat=CaptureChat())
+    s_on.mac_attention_enabled = True
+    try:
+        await pet_on.run_brain_turn(
+            "robot-01",
+            InteractionTurn("robot-01", 0, "human", "Check attention", is_directed=True),
+        )
+        assert collect_calls == [True]
+        assert pet_on.mac_attention["robot-01"].idle_seconds == 77.5
+        assert captured_contexts[-1]["mac_attention_advisory"]["focus_active"] is True
+
+        # Fresh manual operator override via set_manual_mac_attention is NOT clobbered.
+        pet_on.set_manual_mac_attention(
+            "robot-01",
+            MacAttentionSignal(idle_seconds=5.0, app_switch_count=4, focus_active=False),
+        )
+        await pet_on.refresh_mac_attention(force=True)
+        assert pet_on.mac_attention["robot-01"].idle_seconds == 5.0
+        assert pet_on.mac_attention["robot-01"].app_switch_count == 4
+        assert pet_on.mac_attention["robot-01"].focus_active is False
+    finally:
+        await pet_on.close()
+
+    # 3. Remote endpoint neither collects nor leaks mac_attention_advisory.
+    collect_calls.clear()
+    captured_contexts.clear()
+    s_rem, _, _, _, _, pet_rem = _make_pet(
+        tmp_path / "remote",
+        endpoint_url="https://remote.example.invalid",
+        chat=CaptureChat(),
+    )
+    s_rem.mac_attention_enabled = True
+    pet_rem.set_manual_mac_attention(
+        "robot-01",
+        MacAttentionSignal(idle_seconds=12.0, app_switch_count=1, focus_active=True),
+    )
+    try:
+        await pet_rem.run_brain_turn(
+            "robot-01",
+            InteractionTurn("robot-01", 0, "human", "Tell a joke", is_directed=True),
+        )
+        assert collect_calls == []
+        assert "mac_attention_advisory" not in captured_contexts[-1]
+    finally:
+        await pet_rem.close()
+
+
+# --- 12. Live BehaviorConstraints sync on startup, POST /constraints, and /behavior/undo ---
+
+
+def test_live_behavior_constraints_sync_on_startup_post_and_undo(tmp_path, monkeypatch):
+    """BehaviorConstraints sync immediately into pet.proactive_bids on boot, POST, and undo."""
+    op_token = "o" * 40
+    monkeypatch.setenv("DESK_ROBOT_API_TOKEN", op_token)
+    monkeypatch.setenv("DESK_ROBOT_TOOL_TOKEN", "t" * 40)
+    monkeypatch.setenv("DESK_ROBOT_SPEECH_TOKEN", "s" * 40)
+
+    settings = _make_settings(tmp_path)
+    # Seed persisted backoff_enabled=True before app startup.
+    seed_store = MemoryStore(settings.memory_dir, [r.id for r in settings.robots])
+    seed_store.save_behavior_revision(
+        "robot-01",
+        0,
+        character="Calm Mochi",
+        preferences=("Concise",),
+        constraints=BehaviorConstraints(backoff_enabled=True),
+    )
+    headers = {"Authorization": f"Bearer {op_token}"}
+    app = create_app(settings)
+    with TestClient(app) as client:
+        pet = app.state.runtime.pet
+        pet.proactive_bids.record_decline("robot-01", "scene", 100.0)
+        pet.proactive_bids.record_decline("robot-02", "scene", 100.0)
+        # Startup sync picks up persisted backoff_enabled=True for robot-01 only.
+        assert pet.proactive_bids.blocked_reason("robot-01", "scene", 110.0) == (
+            "proactive_bid_backoff"
+        )
+        assert pet.proactive_bids.blocked_reason("robot-02", "scene", 110.0) is None
+
+        # POST /v1/pet/robot-01/constraints immediately disables backoff live.
+        r_off = client.post(
+            "/v1/pet/robot-01/constraints",
+            headers=headers,
+            json={"expected_revision": 1, "backoff_enabled": False},
+        )
+        assert r_off.status_code == 200
+        assert pet.proactive_bids.blocked_reason("robot-01", "scene", 110.0) is None
+
+        # POST /v1/pet/robot-01/behavior/undo immediately restores backoff_enabled=True live.
+        r_undo = client.post(
+            "/v1/pet/robot-01/behavior/undo",
+            headers=headers,
+            json={"target_revision": 1},
+        )
+        assert r_undo.status_code == 200
+        assert pet.proactive_bids.blocked_reason("robot-01", "scene", 110.0) == (
+            "proactive_bid_backoff"
+        )
+
+
+# --- 13. Tool-authenticated voice-turn route & overlay bridge routing ---
+
+
+async def test_voice_turn_route_auth_scope_and_bridge_forwarding(tmp_path, monkeypatch):
+    """Voice-turn route enforces tool+HMAC auth; startToChat routes via forward_unified_turn."""
+    import hashlib
+    import hmac as _hmac
+    import sys
+    import time as _time
+
+    import pytest
+
+    op_token = "o" * 40
+    tool_token = "t" * 40
+    speech_token = "s" * 40
+    monkeypatch.setenv("DESK_ROBOT_API_TOKEN", op_token)
+    monkeypatch.setenv("DESK_ROBOT_TOOL_TOKEN", tool_token)
+    monkeypatch.setenv("DESK_ROBOT_SPEECH_TOKEN", speech_token)
+
+    def _signed_headers(
+        robot_id: str,
+        device_id: str,
+        generation: int,
+        raw_body: bytes,
+        *,
+        receipt_id: str = "aa00112233445566778899aabbccdd01",
+    ) -> dict[str, str]:
+        path = f"/v1/pet/{robot_id}/voice-turn"
+        issued_us = _time.monotonic_ns() // 1000
+        body_sha = hashlib.sha256(raw_body).hexdigest()
+        msg = json.dumps(
+            [2, robot_id, device_id, generation, "POST", path, "", body_sha, issued_us, receipt_id],
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("ascii")
+        sig = _hmac.new(speech_token.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+        return {
+            "Authorization": f"Bearer {tool_token}",
+            "Content-Type": "application/json",
+            "X-Desk-Robot-Tool-Receipt": "1",
+            "X-Desk-Robot-Tool-Receipt-Id": receipt_id,
+            "X-Desk-Robot-Tool-Receipt-At-Us": str(issued_us),
+            "X-Desk-Robot-Tool-Receipt-Device": device_id,
+            "X-Desk-Robot-Tool-Receipt-Generation": str(generation),
+            "X-Desk-Robot-Tool-Receipt-Signature": sig,
+        }
+
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        rt = app.state.runtime
+        rt.pet.voice_monitor_ready = True
+        async def _noop_close() -> None:
+            return None
+
+        rt.multimodal = SimpleNamespace(
+            _turn_epoch={"robot-01": 7, "robot-02": 0},
+            hub=CameraFrameHub(["robot-01", "robot-02"]),
+            close=_noop_close,
+        )
+        rt._voice_turn_generations = {"robot-01": 7, "robot-02": 0}
+        rt.voice_events = SimpleNamespace(monitor_ready=True, _event_generation=1)
+        body_bytes = json.dumps(
+            {"text": "Hello Mochi", "active_target": "mug"},
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("utf-8")
+
+        # 1. Operator token without signed tool receipt -> 403.
+        r_op = client.post(
+            "/v1/pet/robot-01/voice-turn",
+            headers={"Authorization": f"Bearer {op_token}", "Content-Type": "application/json"},
+            content=body_bytes,
+        )
+        assert r_op.status_code == 403
+
+        # 2. Tool token without signed receipt -> 403.
+        r_unsigned = client.post(
+            "/v1/pet/robot-01/voice-turn",
+            headers={"Authorization": f"Bearer {tool_token}", "Content-Type": "application/json"},
+            content=body_bytes,
+        )
+        assert r_unsigned.status_code == 403
+
+        # 3. Valid signed tool request -> 200, hard-locks motor_authorized/pickup_authorized=False.
+        hdrs = _signed_headers("robot-01", "dev-01", 7, body_bytes)
+        r_ok = client.post("/v1/pet/robot-01/voice-turn", headers=hdrs, content=body_bytes)
+        assert r_ok.status_code == 200
+        payload = r_ok.json()
+        assert payload["robot_id"] == "robot-01"
+        assert payload["motor_authorized"] is False
+        assert payload["pickup_authorized"] is False
+        assert payload["turn_generation"] >= 1
+
+        # 4. Replayed receipt ID -> 403.
+        r_replay = client.post("/v1/pet/robot-01/voice-turn", headers=hdrs, content=body_bytes)
+        assert r_replay.status_code == 403
+
+        # 5. Stale voice_turn_generation at entry -> 403.
+        stale_hdrs = _signed_headers(
+            "robot-01", "dev-01", 6, body_bytes, receipt_id="bb99887766554433221100ffeeddcc02",
+        )
+        r_stale = client.post(
+            "/v1/pet/robot-01/voice-turn", headers=stale_hdrs, content=body_bytes,
+        )
+        assert r_stale.status_code == 403
+
+        # 6. Generation supersession mid-execution -> 409.
+        orig_run = rt.pet.run_brain_turn
+
+        async def _bumping_turn(rid, turn, **kwargs):
+            rt._voice_turn_generations[rid] = 8
+            return await orig_run(rid, turn, **kwargs)
+
+        monkeypatch.setattr(rt.pet, "run_brain_turn", _bumping_turn)
+        bump_hdrs = _signed_headers(
+            "robot-01", "dev-01", 7, body_bytes, receipt_id="cc11223344556677889900aabbccdd03",
+        )
+        r_conflict = client.post(
+            "/v1/pet/robot-01/voice-turn", headers=bump_hdrs, content=body_bytes,
+        )
+        assert r_conflict.status_code == 409
+
+    # 6. Overlay bridge unit checks: unified_turn_configured() and forward_unified_turn().
+    overlay_dir = str(CODE / "laptop/server/overlay")
+    monkeypatch.syspath_prepend(overlay_dir)
+    spec = importlib.util.spec_from_file_location(
+        "desk_bridge_voice_turn_contract", CODE / "laptop/server/overlay/desk_robot_bridge.py",
+    )
+    bridge = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, bridge)
+    spec.loader.exec_module(bridge)
+
+    bridge_src = (CODE / "laptop/server/overlay/desk_robot_bridge.py").read_text(encoding="utf-8")
+    assert "DESK_ROBOT_UNIFIED_BRAIN_ENABLED" not in bridge_src
+    assert '"DESK_ROBOT_OPERATOR_TOKEN"' not in bridge_src
+    assert "'DESK_ROBOT_OPERATOR_TOKEN'" not in bridge_src
+    assert '"DESK_ROBOT_API_TOKEN"' not in bridge_src
+
+    monkeypatch.setenv("DESK_ROBOT_COORDINATOR_URL", "http://127.0.0.1:8765")
+    assert bridge.unified_turn_configured() is True
+
+    # Operator token alone cannot enable unified turn routing without tool+speech tokens.
+    monkeypatch.delenv("DESK_ROBOT_TOOL_TOKEN", raising=False)
+    monkeypatch.setenv("DESK_ROBOT_OPERATOR_TOKEN", op_token)
+    assert bridge.unified_turn_configured() is False
+    monkeypatch.setenv("DESK_ROBOT_TOOL_TOKEN", tool_token)
+
+    # Non-loopback URL rejected.
+    monkeypatch.setenv("DESK_ROBOT_COORDINATOR_URL", "https://remote.example.invalid")
+    assert bridge.unified_turn_configured() is False
+    with pytest.raises(ValueError, match="loopback"):
+        await bridge.forward_unified_turn(
+            "robot-01", "Hello", device_id="dev-01", voice_turn_generation=1,
+        )
+
+    # Identical tool & speech tokens rejected.
+    monkeypatch.setenv("DESK_ROBOT_COORDINATOR_URL", "http://127.0.0.1:8765")
+    monkeypatch.setenv("DESK_ROBOT_SPEECH_TOKEN", tool_token)
+    assert bridge.unified_turn_configured() is False
+    with pytest.raises(ValueError, match="distinct"):
+        await bridge.forward_unified_turn(
+            "robot-01", "Hello", device_id="dev-01", voice_turn_generation=1,
+        )
+
+    # Superseded current_check retires cleanly without HTTP call.
+    monkeypatch.setenv("DESK_ROBOT_SPEECH_TOKEN", speech_token)
+    assert (
+        await bridge.forward_unified_turn(
+            "robot-01",
+            "Hello",
+            device_id="dev-01",
+            voice_turn_generation=1,
+            current_check=lambda: False,
+        )
+        is None
+    )
+
+    # 7. Pinned install_overlay startToChat routes registered robots to forward_unified_turn().
+    upstream_server = CODE / "upstream/xiaozhi-esp32-server/main/xiaozhi-server"
+    if upstream_server.is_dir():
+        overlay_spec = importlib.util.spec_from_file_location(
+            "desk_install_overlay_contract", CODE / "laptop/server/install_overlay.py",
+        )
+        install_overlay = importlib.util.module_from_spec(overlay_spec)
+        overlay_spec.loader.exec_module(install_overlay)
+        patched_files = install_overlay.files(upstream_server)
+        receive_src = patched_files["core/handle/receiveAudioHandle.py"]
+        assert "DESK_ROBOT_UNIFIED_BRAIN_ENABLED" not in receive_src
+        assert '"unified_turn_configured"' in receive_src
+        assert "desk_robot_bridge.forward_unified_turn" in receive_src
+        assert receive_src.index("handle_user_intent") < receive_src.index("forward_unified_turn")
+

@@ -19,6 +19,7 @@ from desk_robot.conversation import Conversation
 from desk_robot.memory import CoreFact, MemoryStore, match_curated_fact
 from desk_robot.multimodal import CameraFrameHub
 from desk_robot.pet import PetController
+from desk_robot.proactive_brain import BrainDecision
 from desk_robot.simulator import SimulatedSpeaker
 from desk_robot.vision import SceneChange
 
@@ -31,6 +32,14 @@ class _StubChat:
     async def reply(self, history):
         self.prompts.append(history)
         return self.reply_text
+
+    async def decide(self, context, available_tools, *, turn_generation=0):
+        self.prompts.append(context)
+        return BrainDecision(
+            action="speak",
+            text=self.reply_text,
+            turn_generation=turn_generation,
+        )
 
 
 class _StubScene:
@@ -307,7 +316,7 @@ def test_invalid_cooldown_timestamp_keeps_other_cooldowns(
     assert pet._group_last_spoken == expected_group
     assert pet._social_last_started == expected_social
     bids = pet.proactive_bids
-    bids._backoff_enabled = True
+    bids.set_backoff_enabled(True, robot_id="robot-01")
     assert bids.blocked_reason("robot-01", "scene", 144.0) == "proactive_fleet_backoff"
     assert bids.blocked_reason("robot-01", "scene", 145.0) is None
 

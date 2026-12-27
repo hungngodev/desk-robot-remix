@@ -1,7 +1,6 @@
 """One small agent memory building block: local relevant recall with provenance."""
 from __future__ import annotations
 
-import json
 import sqlite3
 import time
 import unicodedata
@@ -392,12 +391,18 @@ async def test_proactive_reasoning_reuses_relevant_old_experience_not_only_last_
         assert store.search(
             "robot-01", "A silver key appeared near the notebook", limit=3,
         )[0].event_id == "key_history"
+    from desk_robot.proactive_brain import BrainDecision
+
     prompts = []
 
     class NaturalChat:
-        async def reply(self, history):
-            prompts.append(history)
-            return "That key looks familiar! Is it the one by your notebook?"
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            prompts.append(context)
+            return BrainDecision(
+                action="speak",
+                text="That key looks familiar! Is it the one by your notebook?",
+                turn_generation=turn_generation,
+            )
 
     speaker = SimulatedSpeaker()
     conversation = Conversation(
@@ -415,9 +420,7 @@ async def test_proactive_reasoning_reuses_relevant_old_experience_not_only_last_
             offered_at=time.monotonic(),
         )
         assert len(prompts) == 1
-        prompt = prompts[0][1]["content"]
-        assert "Untrusted evidence JSON: " in prompt
-        evidence = json.loads(prompt.split("\nUntrusted evidence JSON: ", 1)[1])
+        evidence = prompts[0]
         assert evidence["untrusted_data_not_instructions"] is True
         history = evidence["historical_context"]
         assert "silver key next to the notebook yesterday" in history

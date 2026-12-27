@@ -499,11 +499,17 @@ async def test_supplied_receptivity_at_passive_delivery(
     focused = replace(ready, deep_focus=True)
     dismissed = replace(ready, dismissed_until=now + 1)
 
+    from desk_robot.proactive_brain import BrainDecision
+
     class Chat:
-        async def proactive_decision(self, _history, *, tools=None):
+        async def decide(self, _context, _available_tools, *, turn_generation=0):
             entered.set()
             await release.wait()
-            return {"action": "speak", "text": "Want a tiny desk break?", "tool": "none"}
+            return BrainDecision(
+                action="speak",
+                text="Want a tiny desk break?",
+                turn_generation=turn_generation,
+            )
 
     handoff = []
 
@@ -579,19 +585,21 @@ async def test_supplied_receptivity_at_passive_delivery(
 
 @pytest.mark.asyncio
 async def test_brain_arbiter_regions_receptivity_and_turn_lease_wired_in_pet(fleet, tmp_path):
+    from desk_robot.proactive_brain import BrainDecision
+
     entered_gen = asyncio.Event()
     release_gen = asyncio.Event()
 
     class ControllableChat:
-        async def proactive_decision(self, _history, *, tools=None):
+        async def decide(self, _context, _available_tools, *, turn_generation=0):
             entered_gen.set()
             await release_gen.wait()
-            return {
-                "action": "speak",
-                "text": "I spotted a shiny cup on the desk.",
-                "mood": "none",
-                "tool": "none",
-            }
+            return BrainDecision(
+                action="speak",
+                text="I spotted a shiny cup on the desk.",
+                mood="none",
+                turn_generation=turn_generation,
+            )
 
         async def reply(self, _history):
             return "Nice mug!"

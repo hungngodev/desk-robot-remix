@@ -16,7 +16,7 @@ flowchart TD
   M[("Per-pet SQLite\nFTS5 + BM25 + ACT-R Petrov O(1)")] -->|2-step search-then-read| PB
   TS --> PB
   PB --> D["OllamaChat / SimulatedChat\n(model_endpoint_url: ollama | openai)"]
-  D -->|typed tool call| T["6 Active Tools\nlook • recall • express • remind • idea • approach"]
+  D -->|typed tool call| T["7 Active Tools\nlook • inspect • recall • express • remind • idea • approach"]
   T -->|fresh generation-tagged result| PB
   D -->|reply + mood| H["Head (XIAO Sense)\nOLED + ExpressionStyle (NVS dr_expr) • MAX98357A • optional RGB mood LED"]
   H -->|sent • playback_completed_seq • interrupted| PB
@@ -33,10 +33,10 @@ flowchart TD
 | Source pattern | How we apply it |
 | --- | --- |
 | **OpenClaw** | **2-step search-then-read** recall (compact index hits before full record reads), **standing intents** with atomic SQLite CAS lifecycle, and **heartbeat** reconsideration over unfinished work and expiring ideas — all inside the existing Mac runtime and SQLite, no extra daemon. |
-| **Hermes Agent** | Typed JSON tool schemas (`TOOL_SCHEMAS` for all 6 active tools) and a **unified endpoint transport** (`model_endpoint_url`, `ollama` or OpenAI-compatible `/v1/chat/completions`) shared across live and simulated turns. |
+| **Hermes Agent** | Typed JSON tool schemas (`TOOL_SCHEMAS` for all 7 active tools) and a **unified endpoint transport** (`model_endpoint_url`, `ollama` or OpenAI-compatible `/v1/chat/completions`) shared across live and simulated turns. |
 | **ACT-R Petrov O(1)** | `petrov_base_level_activation(created_at, last_access_at, access_count, now, decay=0.5)` in `code/laptop/src/desk_robot/memory.py` (`lag_1 ** -d` plus integral tail approximation `(n - 1) * (lag_n ** (1 - d) - lag_1 ** (1 - d)) / ((1 - d) * span)` under `log`) scores recurring and recent SQLite records in O(1) without unbounded timestamp arrays. |
 | **Pipecat** | Strict numeric priority isolation (`PRIORITY_STOP=0`, `PRIORITY_HUMAN_SPEECH=1`, `PRIORITY_TOOL_REPLY=2`, `PRIORITY_INITIATIVE=3`) ensures background initiative never starves human speech, tool replies, or stop signals. |
-| **Qwen-Live-Harness / Gemini Live** | Speech onset (`kVadOnset`) immediately advances `turn_generation` and cancels queued model/tool work; stale results are dropped. Separate **playback receipts** distinguish transmitted bytes from confirmed playback (`playback_completed_seq` in `/api/status` and `last_playback_confirmed` on speakers) so unconfirmed reminders become `ambiguous`, never blindly repeated. |
+| **Qwen-Live-Harness / Gemini Live** | Speech onset (`kVadOnset`) immediately advances `turn_generation` and cancels queued model/tool work; stale results are dropped. Separate **playback receipts** distinguish transmitted bytes (`physical_playback_verified=False` on bridge `/speak`) from head-confirmed playback (`playback_completed_seq` in `/api/status` probed by `KokoroHeadSpeaker` with uint32 wrap handling -> `last_playback_confirmed`) so unconfirmed reminders become `ambiguous`, never blindly repeated. |
 | **Reachy Mini / Microduck** | Head-local `ExpressionStyle` (`blink_cadence_s`, `gaze_curiosity`, `resting_mood`) persisted in ESP-IDF NVS (`dr_expr`) drives autonomous blink/gaze offline, and mid-speech `kVadOnset` immediately shifts eyes into attentive listening without waiting for a Mac round-trip. |
 
 ## Default runtime invariants
@@ -46,13 +46,13 @@ flowchart TD
 | `motion_enabled` | `False` | **Fresh-tap startup invariant (Q7 `L190553` — user-confirmed safety rule):** motors always boot disarmed after restart/reboot/reconnect. Rearm never auto-resumes motion. |
 | `pet_autostart_enabled` | `True` | Head/Mac pet brain loop starts automatically when runtime prerequisites and consents are present (never arms motion). |
 | `fleet_text_auto_fanout_enabled` | `False` | **Q41 private by default:** memories stay private to the owning pet unless explicit attributed sharing is opted in (`witnessed=False` for secondhand reports). |
-| `mac_attention_enabled` | `False` | **Q15 opt-in only:** Mac idle time, app-switch count, and Focus status only; zero app names, titles, keystrokes, or screen text. Clean no-op on Linux. |
+| `mac_attention_enabled` | `False` | **Q15 opt-in only:** when opted in on loopback endpoints, `PetController.refresh_mac_attention()` collects Mac HID idle time and Focus status only via `mac_attention.py` (preserving fresh `/v1/pet/{id}/attention` manual overrides for 300 s; zero app names, titles, keystrokes, or screen text; clean no-op on Linux). |
 | `deep_focus` & `mac_attention_advisory` | Advisory only | Never hard vetoes in `api.py`, `brain_arbiter.py`, or `pet_proactive.py`; inform discretion only. |
 | Zero `"prefer silence"` bias | Enforced | `pet_proactive.py` prompts do not bias routine events or motion toward mandatory silence. |
 
 ### Inactive-by-default per-pet constraints (`BehaviorConstraints`)
 
-Optional per-pet guardrails live in frozen `BehaviorConstraints` (persisted alongside `pet_behavior_revisions`, editable via `desk-robot pet constraints <robot>` or `POST /v1/pet/{id}/constraints`). Every field ships **inactive/lenient by default**:
+Optional per-pet guardrails live in frozen `BehaviorConstraints` (persisted alongside `pet_behavior_revisions`, editable via `desk-robot pet constraints <robot>` or `POST /v1/pet/{id}/constraints`, and synced live into `pet.proactive_bids` on startup, `POST /constraints`, and `POST /behavior/undo`). Every field ships **inactive/lenient by default**:
 
 | Field | Default | Effect when explicitly configured |
 | --- | --- | --- |
@@ -118,20 +118,21 @@ armed (deadline_at <= now)  ──expire_due_intents──────▶ expire
 
 Deleting an older shared memory that backs a reminder excludes disputed evidence immediately and pauses the reminder pending Mac confirmation (Q24).
 
-## Unified Decision Loop & 6 Active Tools
+## Unified Decision Loop & 7 Active Tools
 
-`PetBrain` (`code/laptop/src/desk_robot/pet_brain.py`) routes live voice/camera/touch/body/room/activity turns and simulated turns through `TurnState` → `OllamaChat.decide()` / `SimulatedChat.decide()` → `ActiveToolRegistry`:
+`PetBrain` (`code/laptop/src/desk_robot/pet_brain.py`) is the single canonical decision loop across directed voice/CLI turns, live proactive camera/touch/body/room/activity turns (`PetController._speak()`), and simulation (`SimulatedChat`). All turns share `TurnState` → `OllamaChat.decide()` / `SimulatedChat.decide()` → `ActiveToolRegistry` (zero legacy `proactive_decision()` path):
 
 | Tool | Read/Write | Purpose & boundary |
 | --- | --- | --- |
 | `look` | Read (concurrent) | Capture/inspect a fresh camera frame from the enabled sensor (checked for age & consent; `verified_motion=False`). |
-| `recall` | Read (concurrent) | **2-step search-then-read** query against local per-pet SQLite (FTS5 + ACT-R Petrov O(1)); respects privacy fence and Q21 local answer on remote endpoints. |
+| `inspect` | Read (concurrent) | Fetch bounded read-only hardware/job receipts (`target`: `status`, `aux_status`, `pickup_status`) with `FUEL_SAMPLE_MAX_AGE_MS` freshness enforcement, `head_unreachable` handling, and truthfulness vetoes (`verified_motion=False`, `verified_charging=False`). |
+| `recall` | Read (concurrent) | **2-step search-then-read** query against local per-pet SQLite (FTS5 + ACT-R Petrov O(1)) and spatial sightings (`scope`: `all\|memory\|spatial` for independent consent isolation); respects privacy fence and Q21 local answer on remote endpoints. |
 | `express` | Write (serial) | Send `/api/face` mood cue and optionally push compact `ExpressionStyle` via `POST /api/expression_style` (NVS `dr_expr`; head owns offline blink/listening/gaze). |
 | `remind` | Write (serial) | Full CRUD (`create`/`update`/`cancel`/`list`) for standing intents (`scope: private|shared`, directed requests only; Q10 Mac confirmation for unverified later edits/cancels; Q11 neutral cue for bystander). |
 | `idea` | Write (serial) | `save`/`revisit`/`retire` short-lived privacy-scoped ideas (zero obligation or motion authority). |
 | `approach` | Write (serial) | Calls `spatial.plan_navigation()` and bounded `Coordinator.navigate()` only when `motion_enabled=True`, pose anchored, and route clear. Always enforces `pickup_authorized=False` and `verified_motion=False`; STOP/fault/moved object preempts immediately. |
 
-Every await preserves `robot_id`, `turn_generation`, `consent_revision`, and `call_id`. Read-only tools (`look`, `recall`) run concurrently; write tools execute serially and stop immediately if `turn_generation` advances.
+Every await preserves `robot_id`, `turn_generation`, `consent_revision`, and `call_id`. Read-only tools (`look`, `inspect`, `recall`) run concurrently; write tools execute serially and stop immediately if `turn_generation` advances.
 
 ## Barge-in, Priority Ladder & Playback Receipts
 
@@ -143,9 +144,10 @@ P3  Initiative / heartbeat    -> ambient ideas, observations, activity reconside
 ```
 
 - **Head mid-speech listening eyes:** `FaceWakeKind::kVadOnset` is accepted during `kDeviceStateSpeaking` so eyes react immediately before a Mac round-trip.
-- **Head playback receipt:** `/api/status` exposes monotonic `playback_completed_seq` (incremented on actual `kDeviceStateSpeaking -> !kDeviceStateSpeaking` completion). Mac speakers track `last_playback_confirmed` to separate transmitted bytes from confirmed playback.
+- **Head playback receipt:** `/api/status` exposes monotonic `playback_completed_seq` (incremented on actual `kDeviceStateSpeaking -> !kDeviceStateSpeaking` completion). `KokoroHeadSpeaker` probes `playback_completed_seq` (with uint32 wrap handling) to set `last_playback_confirmed` separately from bridge `/speak` transmission (`physical_playback_verified=False`).
 - **Optional RGB LED mood link:** when `CONFIG_DESK_ROBOT_RGB_HEART_ENABLED` is fitted, mood color tracks idle/listening state separately from highest-priority mic-mute/privacy and fault LEDs.
 - **Per-device audio ownership:** `speaker_lock_for(device_id)` and `pet._speech_tasks[robot_id]` isolate speakers across pets while strictly serializing each single head.
+- **Tool-authenticated voice-turn routing:** Xiaozhi overlay `startToChat` runs `handle_user_intent()` first and then routes registered robot utterances directly via `desk_robot_bridge.forward_unified_turn()` to `POST /v1/pet/{robot_id}/voice-turn` whenever `unified_turn_configured()` is true (loopback Mac URL + distinct `DESK_ROBOT_TOOL_TOKEN` and HMAC `DESK_ROBOT_SPEECH_TOKEN`; never reads operator tokens; zero feature flag).
 
 ## CLI / API Self-Tuning
 
@@ -179,10 +181,10 @@ desk-robot pet attention <robot> [--idle-seconds <s>] [--app-switch-count <n>] [
 desk-robot pet constraints <robot> [--backoff-enabled true|false] [--dedup-window-s <s>] [--max-utterance-chars <n>] [--activity-interval-s <s>]
 ```
 
-### Mac Operator API routes (`api_pet_routes.py`)
+### Mac Operator & Tool API routes (`api_pet_routes.py`)
 
-- Core: `GET /v1/pets`, `GET /v1/pet/{id}/profile`, `GET /v1/pet/{id}/outcomes`, `POST /v1/pet/{id}/feedback`, `POST /v1/pet/{id}/behavior`, `POST /v1/pet/{id}/behavior/undo`, `POST /v1/pet/{id}/habits/reset`, `GET/POST /v1/pet/{id}/reminders`, `DELETE /v1/pet/{id}/reminders/{intent_id}`, `POST /v1/pet/{id}/turn`, `POST /v1/pet/{id}/forget`, `POST /v1/pet/{id}/attention`
-- Wave 2 (`reno/w2-brain-unify`): `GET /v1/pet/{id}/context`, `GET/POST/DELETE /v1/pet/{id}/ideas`, `GET/POST /v1/pet/{id}/habits`, `GET/POST /v1/pet/{id}/constraints`
+- Operator (`DESK_ROBOT_API_TOKEN`): `GET /v1/pets`, `GET /v1/pet/{id}/profile`, `GET /v1/pet/{id}/outcomes`, `POST /v1/pet/{id}/feedback`, `POST /v1/pet/{id}/behavior`, `POST /v1/pet/{id}/behavior/undo`, `POST /v1/pet/{id}/habits/reset`, `GET/POST /v1/pet/{id}/reminders`, `DELETE /v1/pet/{id}/reminders/{intent_id}`, `POST /v1/pet/{id}/turn`, `POST /v1/pet/{id}/forget`, `POST /v1/pet/{id}/attention`, `GET /v1/pet/{id}/context`, `GET/POST/DELETE /v1/pet/{id}/ideas`, `GET/POST /v1/pet/{id}/habits`, `GET/POST /v1/pet/{id}/constraints`
+- Signed voice-turn bridge (`DESK_ROBOT_TOOL_TOKEN` + HMAC `DESK_ROBOT_SPEECH_TOKEN` receipt, rejects operator token): `POST /v1/pet/{robot_id}/voice-turn` (`motor_authorized=False`, `pickup_authorized=False`)
 - Head firmware routes: `GET /api/status` (includes `playback_completed_seq`), `GET/POST /api/expression_style` (NVS `dr_expr`)
 
 ## Deferred Multi-Pet Seam

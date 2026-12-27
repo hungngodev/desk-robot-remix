@@ -424,7 +424,6 @@ def _cap_aux_packet(robot_id: str, boot_id: int) -> dict:
 
 
 async def test_proactive_aux_epoch_cap_applies_before_peripheral_selection(tmp_path):
-    import json
     from types import SimpleNamespace
 
     from desk_robot.aux import validate_aux
@@ -459,19 +458,35 @@ async def test_proactive_aux_epoch_cap_applies_before_peripheral_selection(tmp_p
         assert pet._proactive_aux_active_boot[robot] == 128
         assert pet._proactive_aux_retired_boots[robot] == set(range(1, 128))
 
-        history = []
+        from desk_robot.proactive_brain import InteractionTurn, ToolCall
+
+        results_log = []
+        turn = InteractionTurn(
+            robot_id=robot,
+            turn_generation=0,
+            role="observation",
+            text="aux check",
+            is_directed=False,
+        )
 
         async def inspect():
-            return await pet._execute_proactive_inspect(
-                robot, pet.states[robot], "aux_status", history,
-                model_context_permitted=lambda: True,
-            )
+            registry = pet._build_active_tool_registry(robot)
+            res = (await registry.execute_batch(
+                (ToolCall(call_id="a1", name="inspect", arguments={"target": "aux_status"}),),
+                turn,
+                pet.turn_states[robot],
+                endpoint_url=pet.settings.model_endpoint_url,
+                motion_ready=False,
+            ))[0]
+            assert res.ok is True
+            results_log.append(dict(res.data))
+            return res.data
 
         supply(129, climate=True)
         assert "sht41" in (await inspect())["data"]
         prior = list(hub.tool_history[robot])
         assert prior
-        history.clear()
+        results_log.clear()
         for boot in (1, 128, 130):
             for labels in (
                 {"gesture": True}, {"nfc": True},
@@ -479,9 +494,8 @@ async def test_proactive_aux_epoch_cap_applies_before_peripheral_selection(tmp_p
             ):
                 supply(boot, **labels)
                 await inspect()
-        for message in history:
-            if message["role"] == "tool":
-                assert json.loads(message["content"]).get("available") is False
+        for entry in results_log:
+            assert entry.get("available") is False
         assert list(hub.tool_history[robot]) == prior
         assert pet._proactive_aux_cursors == {(robot, "climate"): (129, 1)}
         assert pet._proactive_aux_retired_boots[robot] == set(range(1, 129))

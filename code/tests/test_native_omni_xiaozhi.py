@@ -14482,7 +14482,8 @@ async def test_native_recall_excludes_two_late_same_turn_chunks(
     bridge.lease_stopping = native_bridge.lease_stopping
     bridge.lease_ids = native_bridge.lease_ids
     bridge.lease_until = native_bridge.lease_until
-    bridge.speaker_lock = native_bridge.speaker_lock
+    bridge.speaker_locks = native_bridge.speaker_locks
+    bridge.speaker_lock_for = native_bridge.speaker_lock_for
     monkeypatch.setitem(sys.modules, "plugins_func.functions.desk_robot_tools", tools)
     whisper = tokens["DESK_ROBOT_TOOL_TOKEN"]
     monkeypatch.setenv("DESK_ROBOT_SPEECH_TOKEN", "s" * 40)

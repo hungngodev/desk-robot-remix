@@ -340,13 +340,14 @@ async def test_external_sound_provenance_reaches_passive_context(
     from desk_robot.conversation_consent import GroupContextConsent
     from desk_robot.multimodal import MultimodalOrchestrator
     from desk_robot.pet import SceneChange
+    from desk_robot.proactive_brain import BrainDecision
     from desk_robot.simulator import SimulatedScene
 
     prompts = []
 
-    async def decide(history, *, tools=None):
-        prompts.append(history[1]["content"])
-        return {"action": "silence", "text": "", "tool": "none"}
+    async def decide(context, available_tools, *, turn_generation=0):
+        prompts.append(context)
+        return BrainDecision(action="silence", turn_generation=turn_generation)
 
     app = create_app(fleet)
     async with (
@@ -369,7 +370,7 @@ async def test_external_sound_provenance_reaches_passive_context(
         state = pet.states[robot]
         state.enabled, state.last_safety_fault = True, "cliff_detected"
         pet.attention.begin_topic(robot, "Violin", time.monotonic())
-        runtime.conversation.chat.proactive_decision = decide
+        runtime.conversation.chat.decide = decide
         status_path = f"/v1/pet/{robot}"
         operator = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
         before = await client.get(status_path, headers=operator)
@@ -408,8 +409,7 @@ async def test_external_sound_provenance_reaches_passive_context(
         assert "WROOM" not in context.interaction and "Physical sensor edge" not in context.interaction
         assert len(prompts) == int(ready)
         if ready:
-            assert prompts[0].startswith("External sound report")
-            evidence = json.loads(prompts[0].split("Untrusted evidence JSON: ", 1)[1])
+            evidence = prompts[0]
             assert evidence["event"]["source_category"] == "external_sound_report"
             assert "External sound report: Desk report" in evidence["historical_context"]
         else:

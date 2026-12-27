@@ -1067,5 +1067,8 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
         None,
         settings=settings,
         operator=operator,
+        authorize=authorize,
+        requested_tool_context=requested_tool_context,
+        current_tool_context=current_tool_context,
     )
     return app

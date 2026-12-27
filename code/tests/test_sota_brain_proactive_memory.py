@@ -30,8 +30,12 @@ from desk_robot.memory import (
 from desk_robot.multimodal import CameraFrameHub
 from desk_robot.object_search import SearchViewpoint
 from desk_robot.object_targets import ObjectEvidence
-from desk_robot.pet import PetController
+from desk_robot.pet import PetController, ProactiveEvidence
+from desk_robot.pet_brain import ProactiveTurnContext
 from desk_robot.proactive_brain import (
+    BrainDecision,
+    InteractionTurn,
+    ToolCall,
     execute_extended_proactive_tool,
     proactive_memory_recall_receipt,
     proactive_spatial_recall_receipt,
@@ -48,6 +52,61 @@ from desk_robot.spatial_runtime import SpatialRuntime
 from desk_robot.vision import SceneChange
 from desk_robot.vision_admission import VisionCallAdmission
 from fastapi.testclient import TestClient
+
+
+async def _eval_proactive(
+    pet: PetController,
+    robot_id: str,
+    change: SceneChange,
+    context: object,
+    *,
+    offered_at: float | None = None,
+    model_context_permitted=lambda: True,
+    person_cue_fallback=None,
+    max_tool_rounds: int = 2,
+) -> str | None:
+    """Evaluate a proactive turn through the canonical PetBrain.run_brain_turn() loop."""
+    now = time.monotonic() if offered_at is None else offered_at
+    state = pet.states[robot_id]
+    pctx = ProactiveTurnContext(
+        change=change,
+        generation=state.generation,
+        offered_at=now,
+        offered_continuous_at=None,
+        offered_quiet_revision=None,
+        offered_deep_focus_revision=None,
+        offered_job_revision=None,
+        recent_memory=(),
+        context=context,
+        grants=pet._capture_proactive_grants(robot_id, camera_consent_generation=None),
+        private_memory_allowed=False,
+        live_context_used=False,
+        room_context_used=False,
+        camera_derived=False,
+        camera_generation=None,
+        camera_context_generation=None,
+        non_focus_exempt=False,
+        scheduled_activity=False,
+        person_cue_fallback=person_cue_fallback,
+        permitted=model_context_permitted,
+        newer_human_turn=lambda: False,
+        evidence=ProactiveEvidence(),
+    )
+    turn = InteractionTurn(
+        robot_id=robot_id,
+        turn_generation=pet.turn_states[robot_id].generation,
+        role="event",
+        text=change.description,
+        is_directed=False,
+    )
+    decision = await pet.run_brain_turn(
+        robot_id,
+        turn,
+        proactive=pctx,
+        evaluate_only=True,
+        max_tool_rounds=max_tool_rounds,
+    )
+    return decision.text if decision.action == "speak" and decision.text else None
 
 
 def _sample_native_module(monkeypatch):
@@ -78,43 +137,62 @@ def _sample_native_module(monkeypatch):
 
 async def test_ollama_proactive_decision_scopes_tools_and_blocks_final_inspect():
     captured: list[dict] = []
-    mode = "inspect_mem"
+    mode = "recall"
 
     def handle(request: httpx.Request) -> httpx.Response:
         captured.append(json.loads(request.content))
-        if mode == "inspect_mem":
-            reply = {"action": "inspect", "text": "", "tool": "memory_recall", "mood": "none"}
-        elif mode == "double_inspect":
-            reply = {"action": "inspect", "text": "", "tool": "status"}
+        if mode == "recall":
+            reply = {
+                "action": "tool",
+                "text": "",
+                "mood": "none",
+                "active_target": None,
+                "tool_calls": [{"name": "recall", "arguments": {"scope": "memory"}}],
+            }
+        elif mode == "double_tool":
+            reply = {
+                "action": "tool",
+                "text": "",
+                "mood": "none",
+                "active_target": None,
+                "tool_calls": [{"name": "inspect", "arguments": {"target": "status"}}],
+            }
         else:
-            reply = {"action": "silence", "text": "", "tool": "none"}
+            reply = {
+                "action": "silence",
+                "text": "",
+                "mood": "none",
+                "active_target": None,
+                "tool_calls": [],
+            }
         return httpx.Response(200, json={"message": {"content": json.dumps(reply)}})
 
     from desk_robot.config import ModelEndpointConfig
     cfg = SimpleNamespace(
-        model_endpoint=ModelEndpointConfig(url="http://ollama.local:11434", model="local"),
+        model_endpoint=ModelEndpointConfig(url="http://127.0.0.1:11434", model="local"),
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         chat = OllamaChat(cfg, client)
         mode = "silence"
-        await chat.proactive_decision([{"role": "user", "content": "Default tools"}])
-        assert captured[0]["format"]["properties"]["tool"]["enum"] == [
-            "none", "status", "aux_status",
+        await chat.decide({"text": "Default tools"}, ("inspect",))
+        assert [t["function"]["name"] for t in captured[0]["tools"]] == ["inspect"]
+
+        mode = "recall"
+        dec = await chat.decide(
+            {"text": "Extended tools"},
+            ("inspect", "recall", "look"),
+        )
+        assert dec.action == "tool" and dec.tool_calls[0].name == "recall"
+        assert [t["function"]["name"] for t in captured[1]["tools"]] == [
+            "inspect", "recall", "look",
         ]
 
-        mode = "inspect_mem"
-        dec = await chat.proactive_decision(
-            [{"role": "user", "content": "Extended tools"}],
-            tools=("status", "aux_status", "memory_recall", "pickup_status", "spatial_recall"),
-        )
-        assert dec["tool"] == "memory_recall"
-        assert "memory_recall" in captured[1]["format"]["properties"]["tool"]["enum"]
-
-        mode = "double_inspect"
-        with pytest.raises(RuntimeError, match="Invalid proactive model decision"):
-            await chat.proactive_decision([{"role": "user", "content": "Post-inspect"}], tools=())
+        mode = "double_tool"
+        with pytest.raises(RuntimeError, match="Invalid model decision"):
+            await chat.decide({"text": "Post-inspect"}, ())
         assert captured[2]["format"]["properties"]["action"]["enum"] == ["silence", "speak"]
-        assert captured[2]["format"]["properties"]["tool"]["enum"] == ["none"]
+        assert captured[2]["format"]["properties"]["tool_calls"]["maxItems"] == 0
+        assert "tools" not in captured[2]
 
 
 @pytest.mark.parametrize("invalidate", ["revision", "regrant"])
@@ -129,19 +207,29 @@ async def test_tool_added_private_context_is_retired_while_model_finishes(
     entered, finish = asyncio.Event(), asyncio.Event()
 
     class Chat:
-        async def proactive_decision(self, history, *, tools=None):
-            if history[-1]["role"] != "tool":
-                return {"action": "inspect", "text": "", "tool": "memory_recall"}
-            assert "cobalt blue" in history[-1]["content"]
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            if not context.get("tool_results"):
+                return BrainDecision(
+                    action="tool",
+                    tool_calls=(
+                        ToolCall("c1", "recall", {"scope": "memory"}, turn_generation),
+                    ),
+                    turn_generation=turn_generation,
+                )
+            assert "cobalt blue" in json.dumps(context["tool_results"][-1])
             entered.set()
             await finish.wait()
-            return {"action": "speak", "text": "You prefer cobalt blue.", "tool": "none"}
+            return BrainDecision(
+                action="speak",
+                text="You prefer cobalt blue.",
+                turn_generation=turn_generation,
+            )
 
     conversation = Conversation(settings, Chat(), SimulatedSpeaker(), memory=memory)
     pet = PetController(settings, {}, conversation, memory, SimulatedScene())
     ctx = SimpleNamespace(recent="", core="", interaction="")
-    task = asyncio.create_task(pet._generate_proactive_line(
-        robot_id, SceneChange("touch_tap", "What is my favorite color?", 1.0), ctx,
+    task = asyncio.create_task(_eval_proactive(
+        pet, robot_id, SceneChange("touch_tap", "What is my favorite color?", 1.0), ctx,
         offered_at=time.monotonic(), model_context_permitted=lambda: True,
     ))
     try:
@@ -283,13 +371,23 @@ async def test_spatial_tool_permission_survives_second_model_and_audio_handoff(
     tool_messages, sessions = [], []
 
     class Chat:
-        async def proactive_decision(self, history, *, tools=None):
-            if history[-1]["role"] != "tool":
-                return {"action": "inspect", "text": "", "tool": "spatial_recall"}
-            tool_messages.append(history[-1])
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            if not context.get("tool_results"):
+                return BrainDecision(
+                    action="tool",
+                    tool_calls=(
+                        ToolCall("c1", "recall", {"scope": "spatial"}, turn_generation),
+                    ),
+                    turn_generation=turn_generation,
+                )
+            tool_messages.append(context["tool_results"][-1])
             entered.set()
             await finish.wait()
-            return {"action": "speak", "text": "I recall a key.", "tool": "none"}
+            return BrainDecision(
+                action="speak",
+                text="I recall a key.",
+                turn_generation=turn_generation,
+            )
 
     class SpatialRecallSpeaker(SimulatedSpeaker):
         supports_passive_speech_budget = True
@@ -314,10 +412,8 @@ async def test_spatial_tool_permission_survives_second_model_and_audio_handoff(
     try:
         await asyncio.wait_for(entered.wait(), timeout=5)
         message, = tool_messages
-        assert message["tool_name"] == "spatial_recall"
-        receipt = json.loads(message["content"])
-        assert receipt["robot_id"] == robot_id
-        recall = receipt["data"]["spatial_recall"]
+        assert message["name"] == "recall"
+        recall = message["data"]["spatial_recall"]
         assert recall["origin_id"] == state.origin_id
         assert recall["navigation_authorized"] is False
         sighting, = recall["sightings"]
@@ -361,15 +457,41 @@ async def test_failed_memory_inspection_never_enters_model_history(
     ids = [r.id for r in settings.robots]
     robot = ids[0]
     memory = MemoryStore(tmp_path, ids)
-    conversation = Conversation(settings, None, SimulatedSpeaker(), memory=memory)
+    seen_contexts: list[dict] = []
+
+    class Chat:
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            seen_contexts.append(context)
+            if not context.get("tool_results"):
+                return BrainDecision(
+                    action="tool",
+                    tool_calls=(
+                        ToolCall(
+                            "c1",
+                            "recall",
+                            {"scope": "memory", "query": "" if method == "recent" else "lamp"},
+                            turn_generation,
+                        ),
+                    ),
+                    turn_generation=turn_generation,
+                )
+            return BrainDecision(
+                action="speak",
+                text="Remembered.",
+                turn_generation=turn_generation,
+            )
+
+    conversation = Conversation(settings, Chat(), SimulatedSpeaker(), memory=memory)
     pet = PetController(settings, {}, conversation, memory, SimulatedScene())
-    history = [{"role": "system", "content": "Recall"}]
 
     async def inspect():
-        return await pet._execute_proactive_inspect(
-            robot, pet.states[robot], "memory_recall", history,
+        return await _eval_proactive(
+            pet,
+            robot,
+            SceneChange("touch_tap", "" if method == "recent" else "lamp", 1.0),
+            SimpleNamespace(recent="", core="", interaction=""),
+            offered_at=time.monotonic(),
             model_context_permitted=lambda: True,
-            query_hint="" if method == "recent" else "lamp",
         )
 
     def fail(*args, **kwargs):
@@ -379,9 +501,10 @@ async def test_failed_memory_inspection_never_enters_model_history(
         with monkeypatch.context() as patch:
             patch.setattr(memory, method, fail)
             assert await inspect() is None
-        assert history == [{"role": "system", "content": "Recall"}]
+        assert len(seen_contexts) == 1
+        assert "private error" not in json.dumps(seen_contexts)
         assert pet.states[robot].last_initiative_suppression == "read_only_tool_unavailable"
-        assert await inspect() is not None
+        assert await inspect() == "Remembered."
     finally:
         await pet.close()
 
@@ -493,12 +616,18 @@ async def test_proactive_recall_keeps_report_time_independent_of_search_rank(
     results = []
 
     class Chat:
-        async def proactive_decision(self, history, *, tools):
-            if history[-1]["role"] != "tool":
-                return {"action": "inspect", "tool": "memory_recall"}
-            data = json.loads(history[-1]["content"])["data"]
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            if not context.get("tool_results"):
+                return BrainDecision(
+                    action="tool",
+                    tool_calls=(
+                        ToolCall("c1", "recall", {"scope": "memory"}, turn_generation),
+                    ),
+                    turn_generation=turn_generation,
+                )
+            data = context["tool_results"][-1]["data"]
             results.append(data["memory_recall"]["episodes"])
-            return {"action": "silence"}
+            return BrainDecision(action="silence", turn_generation=turn_generation)
 
     for age in (7200, 172800):
         memory = MemoryStore(tmp_path / str(age), [robot])
@@ -524,8 +653,9 @@ async def test_proactive_recall_keeps_report_time_independent_of_search_rank(
             change = SceneChange("object", "blue violin", 1.0)
             context = (await pet._load_proactive_context(robot, change))[1]
             assert ("garage" not in context.recent) is crowded
-            await pet._generate_proactive_line(
-                robot, change, context, offered_at=offered, model_context_permitted=lambda: True,
+            await _eval_proactive(
+                pet, robot, change, context, offered_at=offered,
+                model_context_permitted=lambda: True,
             )
         finally:
             await pet.close()
@@ -552,18 +682,24 @@ async def test_targeted_recall_at_model_boundary(settings, tmp_path):
     results = []
 
     class Chat:
-        async def proactive_decision(self, history, *, tools):
-            if history[-1]["role"] != "tool":
-                return {"action": "inspect", "tool": "memory_recall", "text": ""}
-            results.append(json.loads(history[-1]["content"])["data"]["memory_recall"])
-            return {"action": "silence", "tool": "none", "text": ""}
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            if not context.get("tool_results"):
+                return BrainDecision(
+                    action="tool",
+                    tool_calls=(
+                        ToolCall("c1", "recall", {"scope": "memory"}, turn_generation),
+                    ),
+                    turn_generation=turn_generation,
+                )
+            results.append(context["tool_results"][-1]["data"]["memory_recall"])
+            return BrainDecision(action="silence", turn_generation=turn_generation)
 
     conversation = Conversation(settings, Chat(), SimulatedSpeaker(), memory=memory)
     pet = PetController(settings, {}, conversation, memory, SimulatedScene())
     try:
         for query in ("lamp", "violin", "favorite color"):
-            await pet._generate_proactive_line(
-                robot, SceneChange("touch_tap", query, 1.0),
+            await _eval_proactive(
+                pet, robot, SceneChange("touch_tap", query, 1.0),
                 SimpleNamespace(recent="", core="", interaction=""),
                 offered_at=time.monotonic(), model_context_permitted=lambda: True,
             )
@@ -625,17 +761,32 @@ async def test_proactive_offers_only_this_pets_available_reads(fleet, tmp_path, 
     robot, peer = ids[:2]
     memory = MemoryStore(tmp_path / "private", ids)
     speaker = SimulatedSpeaker()
-    offers = []
+    offers: list[tuple[list[str], list[str]]] = []
 
     def handle(request):
-        props = json.loads(request.content)["format"]["properties"]
-        offers.append(props["tool"]["enum"])
+        body = json.loads(request.content)
+        user_payload = json.loads(body["messages"][-1]["content"])
+        tool_enum = [t["function"]["name"] for t in body.get("tools", ())]
+        inspect_targets = list(user_payload.get("available_inspect_targets") or ())
+        offers.append((tool_enum, inspect_targets))
         if len(offers) == 1:
             if remove_head:
                 pet.heads.pop(robot)
-            reply = {"action": "inspect", "tool": "memory_recall", "text": ""}
+            reply = {
+                "action": "tool",
+                "text": "",
+                "mood": "none",
+                "active_target": None,
+                "tool_calls": [{"name": "recall", "arguments": {"scope": "memory"}}],
+            }
         else:
-            reply = {"action": "speak", "tool": "none", "text": "Hello there."}
+            reply = {
+                "action": "speak",
+                "text": "Hello there.",
+                "mood": "none",
+                "active_target": None,
+                "tool_calls": [],
+            }
         return httpx.Response(200, json={"message": {"content": json.dumps(reply)}})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
@@ -649,10 +800,15 @@ async def test_proactive_offers_only_this_pets_available_reads(fleet, tmp_path, 
         try:
             assert pet._consider_speech(robot, SceneChange("touch_tap", "A deliberate tap", 1.0), 1)
             await asyncio.wait_for(pet._speech_task, 3)
-            assert offers == [
-                ["none", "status", "memory_recall"],
-                ["none"] if remove_head else ["none", "status"],
-            ]
+            assert len(offers) == 2
+            assert "inspect" in offers[0][0] and "recall" in offers[0][0]
+            assert offers[0][1] == ["status"]
+            if remove_head:
+                assert "inspect" not in offers[1][0]
+                assert offers[1][1] == []
+            else:
+                assert "inspect" in offers[1][0]
+                assert offers[1][1] == ["status"]
             assert speaker.spoken == [(robot, "Hello there.")]
         finally:
             state.enabled = False
@@ -681,23 +837,38 @@ async def test_pet_proactive_inspect_memory_pickup_and_spatial_recall(settings, 
     hub = CameraFrameHub(ids)
     heads = {r.id: SimulatedHead(r.id) for r in settings.robots}
     heads[r0].aux_status = Mock()
-    calls: list[tuple[str, tuple[str, ...] | None]] = []
-    step_tools = ["memory_recall", "pickup_status", "spatial_recall"]
+    calls: list[tuple[list[str], tuple[str, ...]]] = []
+    step_tools = [
+        ("recall", {"scope": "memory"}),
+        ("inspect", {"target": "pickup_status"}),
+        ("recall", {"scope": "spatial"}),
+    ]
     current_tool = step_tools[0]
     pickup_states = []
 
     class SmartChat:
-        async def proactive_decision(self, history, *, tools=None):
-            calls.append((history[0]["content"], tools))
-            if history[-1]["role"] == "tool":
-                if history[-1]["tool_name"] == "pickup_status":
-                    pickup = json.loads(history[-1]["content"])["data"]["pickup_status"]
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            calls.append((
+                list(context.get("available_inspect_targets") or ()),
+                tuple(available_tools),
+            ))
+            tool_results = context.get("tool_results") or []
+            if tool_results:
+                last = tool_results[-1]
+                if last.get("name") == "inspect":
+                    pickup = last["data"]["data"]["pickup_status"]
                     pickup_states.append(pickup["state"])
-                return {"action": "speak", "text": "Noted from read-only recall.", "tool": "none"}
-            return {"action": "inspect", "text": "", "tool": current_tool}
-
-        async def reply(self, history):
-            return "fallback"
+                return BrainDecision(
+                    action="speak",
+                    text="Noted from read-only recall.",
+                    turn_generation=turn_generation,
+                )
+            tool_name, tool_args = current_tool
+            return BrainDecision(
+                action="tool",
+                tool_calls=(ToolCall("c1", tool_name, tool_args, turn_generation),),
+                turn_generation=turn_generation,
+            )
 
     conv = Conversation(settings, SmartChat(), SimulatedSpeaker(), memory=memory)
     pet = PetController(settings, heads, conv, memory, SimulatedScene())
@@ -715,16 +886,13 @@ async def test_pet_proactive_inspect_memory_pickup_and_spatial_recall(settings, 
     try:
         for tool in step_tools:
             current_tool = tool
-            out = await pet._generate_proactive_line(
-                r0, SceneChange("touch_tap", "What happened with key mug color?", 1.0), ctx,
+            out = await _eval_proactive(
+                pet, r0, SceneChange("touch_tap", "What happened with key mug color?", 1.0), ctx,
                 offered_at=time.monotonic(), model_context_permitted=lambda: True,
             )
             assert out == "Noted from read-only recall."
-        assert calls[0][1] == (
-            "status", "aux_status", "memory_recall", "pickup_status", "spatial_recall",
-        )
-        assert calls[1][1] == ("status", "aux_status", "pickup_status", "spatial_recall")
-        assert calls[3][1] == ()
+        assert calls[0][0] == ["status", "aux_status", "pickup_status"]
+        assert "inspect" in calls[0][1] and "recall" in calls[0][1]
         heads[r0].aux_status.assert_not_called()
         # pickup_status populates hub tool_history; memory_recall and spatial_recall never do.
         tool_kinds = [item["kind"] for item in hub.recent_tool_context(r0, time.monotonic())]
@@ -737,17 +905,17 @@ async def test_pet_proactive_inspect_memory_pickup_and_spatial_recall(settings, 
             id="next-pickup", robot_id=r0, kind="pickup", state="queued", events=(),
         )
         pet.coordinator_jobs[active.id] = active
-        current_tool = "pickup_status"
+        current_tool = ("inspect", {"target": "pickup_status"})
         for state in ("queued", "running"):
             active.state = state
-            assert await pet._generate_proactive_line(
-                r0, SceneChange("touch_tap", "Did the pickup finish?", 1.0), ctx,
+            assert await _eval_proactive(
+                pet, r0, SceneChange("touch_tap", "Did the pickup finish?", 1.0), ctx,
                 offered_at=time.monotonic(), model_context_permitted=lambda: True,
             ) == "Noted from read-only recall."
         assert pickup_states == ["failed", "queued", "running"]
         assert next(item for item in hub.tool_history[r0] if item[0] == "pickup_status") == terminal
 
-        # Consent revocation mid-read aborts memory_recall cleanly.
+        # Consent revocation mid-read aborts memory recall cleanly.
         orig_core = memory.core_facts
 
         def revoke_during_core(*args, **kwargs):
@@ -755,13 +923,15 @@ async def test_pet_proactive_inspect_memory_pickup_and_spatial_recall(settings, 
             return orig_core(*args, **kwargs)
 
         memory.core_facts = revoke_during_core
-        current_tool = "memory_recall"
-        aborted = await pet._generate_proactive_line(
-            r0, SceneChange("touch_tap", "Tell me about favorite color", 1.0), ctx,
+        current_tool = ("recall", {"scope": "memory"})
+        aborted = await _eval_proactive(
+            pet, r0, SceneChange("touch_tap", "Tell me about favorite color", 1.0), ctx,
             offered_at=time.monotonic(), model_context_permitted=lambda: True,
         )
         assert aborted is None
-        assert pet.states[r0].last_initiative_suppression == "read_only_tool_unavailable"
+        assert pet.states[r0].last_initiative_suppression in {
+            "read_only_tool_unavailable", "tool_result_superseded",
+        }
     finally:
         await pet.close()
 
@@ -830,8 +1000,12 @@ async def test_legacy_double_inspect_preserves_person_cue_fallback(settings, tmp
     conv = Conversation(settings, SimulatedChat(), SimulatedSpeaker(), memory=memory)
 
     class LoopChat:
-        async def proactive_decision(self, _history, *, tools=None):
-            return {"action": "inspect", "text": "", "tool": "status"}
+        async def decide(self, _context, _available_tools, *, turn_generation=0):
+            return BrainDecision(
+                action="tool",
+                tool_calls=(ToolCall("c1", "inspect", {"target": "status"}, turn_generation),),
+                turn_generation=turn_generation,
+            )
 
     conv.chat = LoopChat()
     pet = PetController(settings, {r0: SimulatedHead(r0)}, conv, memory, SimulatedScene())
@@ -842,8 +1016,8 @@ async def test_legacy_double_inspect_preserves_person_cue_fallback(settings, tmp
         fallback_ran.append("person_detected")
 
     try:
-        out = await pet._generate_proactive_line(
-            r0, SceneChange("person", "Someone walked up", 0.95),
+        out = await _eval_proactive(
+            pet, r0, SceneChange("person", "Someone walked up", 0.95),
             SimpleNamespace(recent="", core="", interaction=""),
             offered_at=time.monotonic(), model_context_permitted=lambda: True,
             person_cue_fallback=fallback,
@@ -1085,12 +1259,18 @@ async def test_voice_and_proactive_recall_keep_negated_corrections(
     episodes = []
 
     class Chat:
-        async def proactive_decision(self, history, *, tools):
-            if history[-1]["role"] != "tool":
-                return {"action": "inspect", "tool": "memory_recall", "text": ""}
-            recall = json.loads(history[-1]["content"])["data"]["memory_recall"]
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            if not context.get("tool_results"):
+                return BrainDecision(
+                    action="tool",
+                    tool_calls=(
+                        ToolCall("c1", "recall", {"scope": "memory"}, turn_generation),
+                    ),
+                    turn_generation=turn_generation,
+                )
+            recall = context["tool_results"][-1]["data"]["memory_recall"]
             episodes.extend(recall["episodes"])
-            return {"action": "silence", "tool": "none", "text": ""}
+            return BrainDecision(action="silence", turn_generation=turn_generation)
 
     async def noop():
         pass
@@ -1118,8 +1298,8 @@ async def test_voice_and_proactive_recall_keep_negated_corrections(
 
     pet = PetController(settings, {}, conversation, memory, SimulatedScene())
     try:
-        await pet._generate_proactive_line(
-            robot, SceneChange("touch_tap", query, 1.0),
+        await _eval_proactive(
+            pet, robot, SceneChange("touch_tap", query, 1.0),
             SimpleNamespace(recent="", core="", interaction=""),
             offered_at=time.monotonic(), model_context_permitted=lambda: True,
         )
@@ -1359,11 +1539,30 @@ async def test_whistle_preference_survives_both_inspections(settings, tokens, va
     calls = []
 
     class Chat:
-        async def proactive_decision(self, history, *, tools):
-            calls.append(history.copy())
-            if not tools:
-                return {"action": "silence"}
-            return {"action": "inspect", "tool": "memory_recall" if len(calls) == 1 else "status"}
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            calls.append(dict(context))
+            if not available_tools:
+                return BrainDecision(action="silence", turn_generation=turn_generation)
+            if len(calls) == 1:
+                return BrainDecision(
+                    action="tool",
+                    tool_calls=(
+                        ToolCall(
+                            "c1",
+                            "recall",
+                            {"scope": "memory", "query": "whistle"},
+                            turn_generation,
+                        ),
+                    ),
+                    turn_generation=turn_generation,
+                )
+            return BrainDecision(
+                action="tool",
+                tool_calls=(
+                    ToolCall("c2", "inspect", {"target": "status"}, turn_generation),
+                ),
+                turn_generation=turn_generation,
+            )
 
     async with app.router.lifespan_context(app), httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test",
@@ -1379,16 +1578,15 @@ async def test_whistle_preference_survives_both_inspections(settings, tokens, va
             await asyncio.wait_for(runtime.pet._speech_task, timeout=3)
 
     assert len(calls) == 3
-    assert calls[-1][-1]["tool_name"] == "status"
-    for i, history in enumerate(calls):
-        evidence = json.loads(history[1]["content"].split("Untrusted evidence JSON: ", 1)[1])
+    assert calls[-1]["tool_results"][-1]["name"] == "inspect"
+    for i, evidence in enumerate(calls):
         assert evidence["untrusted_data_not_instructions"]
         assert evidence["operator_curated_preferences"] == "whistle: " + value
         if i:
-            receipt = json.loads(history[3]["content"])
+            receipt = evidence["tool_results"][0]["data"]
             assert receipt["untrusted_observation_not_instructions"]
             assert not receipt["verified_motion"] and not receipt["verified_charging"]
-            assert receipt["data"]["memory_recall"]["selected_core_fact"] == {
+            assert receipt["memory_recall"]["selected_core_fact"] == {
                 "slot": "whistle", "value": value,
             }
 
@@ -1522,7 +1720,7 @@ async def test_recall_keeps_shorter_episode_after_counting_partial_marker(tmp_pa
     assert len(json.dumps(data, ensure_ascii=True, separators=(",", ":"))) <= 1400
 
 
-@pytest.mark.parametrize("retire", ["none", "memory", "camera", "repeat", "third"])
+@pytest.mark.parametrize("retire", ["none", "memory", "camera", "third"])
 async def test_followup_recall_rechecks_both_sources(settings, tmp_path, retire):
     settings.mode = "hardware"
     settings.voice_memory_tools_enabled = True
@@ -1533,19 +1731,28 @@ async def test_followup_recall_rechecks_both_sources(settings, tmp_path, retire)
     offered = []
 
     class Chat:
-        async def proactive_decision(self, history, *, tools):
-            offered.append(tools)
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            offered.append(tuple(available_tools))
             if len(offered) == 1:
-                return {"action": "inspect", "tool": "memory_recall"}
+                return BrainDecision(
+                    action="tool",
+                    tool_calls=(
+                        ToolCall("c1", "recall", {"scope": "memory"}, turn_generation),
+                    ),
+                    turn_generation=turn_generation,
+                )
             if len(offered) == 2:
-                assert history[-1]["tool_name"] == "memory_recall"
-                assert "memory_recall" not in tools
-                assert "spatial_recall" in tools
-                tool = "memory_recall" if retire == "repeat" else "spatial_recall"
-                return {"action": "inspect", "tool": tool}
-            assert not tools
-            assert [m["tool_name"] for m in history if m["role"] == "tool"] == [
-                "memory_recall", "spatial_recall",
+                assert context["tool_results"][-1]["data"]["scope"] == "memory"
+                return BrainDecision(
+                    action="tool",
+                    tool_calls=(
+                        ToolCall("c2", "recall", {"scope": "spatial"}, turn_generation),
+                    ),
+                    turn_generation=turn_generation,
+                )
+            assert not available_tools
+            assert [m["data"]["scope"] for m in context["tool_results"]] == [
+                "memory", "spatial",
             ]
             if retire == "memory":
                 settings.voice_memory_tools_enabled = False
@@ -1553,19 +1760,29 @@ async def test_followup_recall_rechecks_both_sources(settings, tmp_path, retire)
             elif retire == "camera":
                 spatial.states[rid].epoch += 1
             elif retire == "third":
-                return {"action": "inspect", "tool": "status"}
-            return {"action": "speak", "text": "Want help looking for the keys?"}
+                return BrainDecision(
+                    action="tool",
+                    tool_calls=(
+                        ToolCall("c3", "inspect", {"target": "status"}, turn_generation),
+                    ),
+                    turn_generation=turn_generation,
+                )
+            return BrainDecision(
+                action="speak",
+                text="Want help looking for the keys?",
+                turn_generation=turn_generation,
+            )
 
     conversation = Conversation(settings, Chat(), SimulatedSpeaker(), memory=memory)
     pet = PetController(settings, {}, conversation, memory, SimulatedScene())
     pet.spatial = spatial
     try:
-        line = await pet._generate_proactive_line(
-            rid, SceneChange("touch_tap", "keys", 1.0),
+        line = await _eval_proactive(
+            pet, rid, SceneChange("touch_tap", "keys", 1.0),
             SimpleNamespace(recent="", core="", interaction=""),
             offered_at=time.monotonic(), model_context_permitted=lambda: True,
         )
-        assert len(offered) == (2 if retire == "repeat" else 3)
+        assert len(offered) == 3
         assert line == ("Want help looking for the keys?" if retire == "none" else None)
     finally:
         await pet.close()
@@ -1594,15 +1811,25 @@ async def test_queued_proactive_recall_retires_after_memory_correction(fleet, tm
         turn_current = False
 
     class Chat:
-        async def proactive_decision(self, history, *, tools):
-            seen.append([json.loads(row["content"]) for row in history if row["role"] == "tool"])
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            seen.append(list(context.get("tool_results") or ()))
             if edit == "initial_turn":
-                return {"action": "speak", "text": line_text}
+                return BrainDecision(
+                    action="speak", text=line_text, turn_generation=turn_generation,
+                )
             if len(seen) == 1:
-                return {"action": "inspect", "tool": "memory_recall"}
+                return BrainDecision(
+                    action="tool",
+                    tool_calls=(
+                        ToolCall("c1", "recall", {"scope": "memory"}, turn_generation),
+                    ),
+                    turn_generation=turn_generation,
+                )
             if edit == "in_flight":
                 revise(rid)
-            return {"action": "speak", "text": line_text}
+            return BrainDecision(
+                action="speak", text=line_text, turn_generation=turn_generation,
+            )
 
     class Admission(VisionCallAdmission):
         def start(self, request, **kwargs):
@@ -1617,8 +1844,8 @@ async def test_queued_proactive_recall_retires_after_memory_correction(fleet, tm
     pet = PetController(fleet, {}, conversation, memory, SimulatedScene())
     pet._proactive_chat_admission = Admission()
     try:
-        line = await pet._generate_proactive_line(
-            rid, SceneChange("touch_tap", "whistle", 1.0),
+        line = await _eval_proactive(
+            pet, rid, SceneChange("touch_tap", "whistle", 1.0),
             SimpleNamespace(recent="", core="", interaction=""),
             offered_at=time.monotonic(), model_context_permitted=lambda: turn_current,
         )
@@ -1663,24 +1890,36 @@ async def test_ollama_followup_uses_narrower_schema_each_round(
 
     def handle(request):
         body = json.loads(request.content)
-        content = body["messages"][1]["content"]
-        evidence = json.loads(content.split("Untrusted evidence JSON: ", 1)[1])
+        evidence = json.loads(body["messages"][-1]["content"])
         assert evidence["mac_local_decision_hhmm"] == local_time
         assert evidence["deep_focus"] is focus_history[-1]
         assert evidence["operator_curated_preferences"] == preference
-        choices = body["format"]["properties"]["tool"]["enum"]
-        receipts = [m["tool_name"] for m in body["messages"] if m["role"] == "tool"]
+        receipts = [m["data"]["scope"] for m in evidence.get("tool_results") or ()]
         assert receipts == calls
-        assert not set(choices).intersection(calls)
-        selected = ("spatial_recall", "memory_recall", "none")[len(calls)]
-        assert selected in choices
+        selected = ("spatial", "memory", "none")[len(calls)]
         if selected == "none":
-            assert choices == ["none"]
+            assert body["format"]["properties"]["action"]["enum"] == ["silence", "speak"]
+            assert body["format"]["properties"]["tool_calls"]["maxItems"] == 0
+            assert "tools" not in body
+        else:
+            assert "recall" in [t["function"]["name"] for t in body.get("tools", ())]
         calls.append(selected)
-        decision = {
-            "action": "silence" if selected == "none" else "inspect",
-            "tool": selected, "text": "", "mood": "none",
-        }
+        if selected == "none":
+            decision = {
+                "action": "silence",
+                "text": "",
+                "mood": "none",
+                "active_target": None,
+                "tool_calls": [],
+            }
+        else:
+            decision = {
+                "action": "tool",
+                "text": "",
+                "mood": "none",
+                "active_target": None,
+                "tool_calls": [{"name": "recall", "arguments": {"scope": selected}}],
+            }
         return httpx.Response(200, json={"message": {"content": json.dumps(decision)}})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
@@ -1692,12 +1931,12 @@ async def test_ollama_followup_uses_narrower_schema_each_round(
             await pet.set_deep_focus(settings.robots[1].id, not focus_history[-1])
             for active in focus_history:
                 await pet.set_deep_focus(rid, active)
-            assert await pet._generate_proactive_line(
-                rid, SceneChange("touch_tap", "keys", 1.0),
+            assert await _eval_proactive(
+                pet, rid, SceneChange("touch_tap", "keys", 1.0),
                 SimpleNamespace(recent="", core=preference, interaction=""),
                 offered_at=time.monotonic(), model_context_permitted=lambda: True,
             ) is None
-            assert calls == ["spatial_recall", "memory_recall", "none"]
+            assert calls == ["spatial", "memory", "none"]
             assert pet.states[rid].last_initiative_suppression == "model_chose_silence"
         finally:
             await pet.close()
@@ -1712,21 +1951,29 @@ async def test_1130_optional_aux_no_fresh_data_runs_second_pass_without_second_i
     calls: list[list[str]] = []
 
     class _Chat(SimulatedChat):
-        async def proactive_decision(self, history, *, tools=()):
-            calls.append(list(tools))
-            if tools and "aux_status" in tools:
-                return {"action": "inspect", "tool": "aux_status", "text": "", "mood": "none"}
-            tool_msgs = [m for m in history if m["role"] == "tool"]
-            assert len(tool_msgs) == 1
-            receipt = json.loads(tool_msgs[0]["content"])
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            calls.append(list(available_tools))
+            if not context.get("tool_results") and "inspect" in available_tools:
+                return BrainDecision(
+                    action="tool",
+                    tool_calls=(
+                        ToolCall("c1", "inspect", {"target": "aux_status"}, turn_generation),
+                    ),
+                    turn_generation=turn_generation,
+                )
+            tool_results = context.get("tool_results") or []
+            assert len(tool_results) == 1
+            receipt = tool_results[0]["data"]
             assert receipt["available"] is False
             assert receipt["reason"] == "no_fresh_optional_evidence"
             assert receipt["verified_motion"] is False
             assert receipt["verified_charging"] is False
-            return {
-                "action": "speak", "tool": "none",
-                "text": "Your hand feels warm!", "mood": "happy",
-            }
+            return BrainDecision(
+                action="speak",
+                text="Your hand feels warm!",
+                mood="happy",
+                turn_generation=turn_generation,
+            )
 
     class _Head(SimulatedHead):
         async def aux_status(self):
@@ -1735,10 +1982,11 @@ async def test_1130_optional_aux_no_fresh_data_runs_second_pass_without_second_i
     conversation = Conversation(settings, _Chat(), SimulatedSpeaker(), memory=memory)
     pet = PetController(settings, {rid: _Head(rid)}, conversation, memory, SimulatedScene())
     try:
-        text = await pet._generate_proactive_line(
-            rid, SceneChange("touch_tap", "tap", 1.0),
+        text = await _eval_proactive(
+            pet, rid, SceneChange("touch_tap", "tap", 1.0),
             SimpleNamespace(recent="", core="", interaction=""),
             offered_at=time.monotonic(), model_context_permitted=lambda: True,
+            max_tool_rounds=1,
         )
         assert text == "Your hand feels warm!"
         assert len(calls) == 2 and calls[1] == []

@@ -17,11 +17,72 @@ from desk_robot.api import create_app
 from desk_robot.conversation import Conversation, KokoroHeadSpeaker
 from desk_robot.memory import CameraProvenance, MemoryStore
 from desk_robot.multimodal import CameraFrameHub
-from desk_robot.pet import PetController, _initiative_evidence
+from desk_robot.pet import PetController, ProactiveEvidence, _initiative_evidence
+from desk_robot.pet_brain import ProactiveTurnContext
+from desk_robot.proactive_brain import BrainDecision, InteractionTurn, ToolCall
 from desk_robot.simulator import SimulatedSpeaker
 from desk_robot.vision import OllamaScene, SceneChange, VisualChangeGate
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
+
+
+async def _eval_proactive(
+    pet: PetController,
+    robot_id: str,
+    change: SceneChange,
+    context: object,
+    *,
+    offered_at: float | None = None,
+    offered_continuous_at: float | None = None,
+    model_context_permitted=lambda: True,
+    person_cue_fallback=None,
+    camera_derived: bool = False,
+    scheduled_activity: bool = False,
+    evidence: ProactiveEvidence | None = None,
+    max_tool_rounds: int = 2,
+) -> str | None:
+    """Evaluate a proactive turn through the canonical PetBrain.run_brain_turn() loop."""
+    now = time.monotonic() if offered_at is None else offered_at
+    state = pet.states[robot_id]
+    pctx = ProactiveTurnContext(
+        change=change,
+        generation=state.generation,
+        offered_at=now,
+        offered_continuous_at=offered_continuous_at,
+        offered_quiet_revision=None,
+        offered_deep_focus_revision=None,
+        offered_job_revision=None,
+        recent_memory=(),
+        context=context,
+        grants=pet._capture_proactive_grants(robot_id, camera_consent_generation=None),
+        private_memory_allowed=False,
+        live_context_used=False,
+        room_context_used=False,
+        camera_derived=camera_derived,
+        camera_generation=None,
+        camera_context_generation=None,
+        non_focus_exempt=False,
+        scheduled_activity=scheduled_activity,
+        person_cue_fallback=person_cue_fallback,
+        permitted=model_context_permitted,
+        newer_human_turn=lambda: False,
+        evidence=ProactiveEvidence() if evidence is None else evidence,
+    )
+    turn = InteractionTurn(
+        robot_id=robot_id,
+        turn_generation=pet.turn_states[robot_id].generation,
+        role="initiative" if scheduled_activity else "event",
+        text=change.description,
+        is_directed=False,
+    )
+    decision = await pet.run_brain_turn(
+        robot_id,
+        turn,
+        proactive=pctx,
+        evaluate_only=True,
+        max_tool_rounds=max_tool_rounds,
+    )
+    return decision.text if decision.action == "speak" and decision.text else None
 
 
 def jpeg(color: str) -> bytes:
@@ -70,6 +131,14 @@ class GroundedChat:
     async def reply(self, history):
         self.prompts.append(history)
         return "A new object! That looks interesting."
+
+    async def decide(self, context, available_tools, *, turn_generation=0):
+        self.prompts.append(context)
+        return BrainDecision(
+            action="speak",
+            text="A new object! That looks interesting.",
+            turn_generation=turn_generation,
+        )
 
 
 class KeyScene:
@@ -199,7 +268,7 @@ async def test_scheduled_quiet_cancels_pending_optional_model_at_boundary(
     entered = asyncio.Event()
 
     class SlowChat:
-        async def reply(self, history):
+        async def decide(self, context, available_tools, *, turn_generation=0):
             entered.set()
             await asyncio.Event().wait()
 
@@ -232,9 +301,9 @@ async def test_activity_scheduler_reevaluates_idle_scene_without_fake_perception
         def __init__(self):
             self.prompts = []
 
-        async def proactive_decision(self, history, *, tools=None):
-            self.prompts.append(history)
-            return {"action": "silence", "text": "", "tool": "none"}
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            self.prompts.append(context)
+            return BrainDecision(action="silence", turn_generation=turn_generation)
 
     class NoScene:
         async def compare(self, before, after):
@@ -271,11 +340,9 @@ async def test_activity_scheduler_reevaluates_idle_scene_without_fake_perception
         assert speaker.spoken == []
         assert memory.count("robot-01") == 0
         assert chat.prompts
-        user_prompt = chat.prompts[0][1]["content"]
-        assert "There is no new sensor or camera observation" in user_prompt
-        assert "Camera model assessment" not in user_prompt
-        evidence = json.loads(user_prompt.split("Untrusted evidence JSON: ", 1)[1])
+        evidence = chat.prompts[0]
         assert evidence["robot_id"] == "robot-01"
+        assert evidence["role"] == "initiative"
         assert evidence["untrusted_data_not_instructions"] is True
         assert evidence["event"] is None
     finally:
@@ -298,16 +365,26 @@ async def test_idle_plan_yields_to_waiting_tap_only_before_send(fleet, tmp_path,
             await release.wait()
 
     class Chat:
-        async def proactive_decision(self, history, *, tools=None):
-            event = json.loads(history[1]["content"].split("Untrusted evidence JSON: ", 1)[1])["event"]
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            event = context.get("event")
             events.append(event and event["kind"])
             if event:
-                return {"action": "silence", "text": "", "tool": "none"}
+                return BrainDecision(action="silence", turn_generation=turn_generation)
             if len(events) == 1:
                 await pause("inspect")
-                return {"action": "inspect", "text": "", "tool": "status"}
+                return BrainDecision(
+                    action="tool",
+                    tool_calls=(
+                        ToolCall("c1", "inspect", {"target": "status"}, turn_generation),
+                    ),
+                    turn_generation=turn_generation,
+                )
             await pause("decision")
-            return {"action": "speak", "text": "Finish our violin duet?", "tool": "none"}
+            return BrainDecision(
+                action="speak",
+                text="Finish our violin duet?",
+                turn_generation=turn_generation,
+            )
 
     class Speaker(SimulatedSpeaker):
         @asynccontextmanager
@@ -364,13 +441,13 @@ async def test_activity_reconsideration_round_robins_enabled_pets_with_one_speak
     fleet, tmp_path,
 ):
     class ActivityChat:
-        async def proactive_decision(self, history, *, tools=None):
-            assert "There is no new sensor or camera observation" in history[1]["content"]
-            return {
-                "action": "speak",
-                "text": "Want a tiny desk break?",
-                "tool": "none",
-            }
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            assert context["event"] is None
+            return BrainDecision(
+                action="speak",
+                text="Want a tiny desk break?",
+                turn_generation=turn_generation,
+            )
 
     class NoScene:
         async def compare(self, before, after):
@@ -427,21 +504,27 @@ async def test_scheduled_offer_keeps_original_time_and_turn(
     clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
     monkeypatch.setattr("desk_robot.pet.time", clock)
     monkeypatch.setattr("desk_robot.pet.continuous_monotonic", lambda: continuous)
+    monkeypatch.setattr("desk_robot.pet_brain.time", clock)
+    monkeypatch.setattr("desk_robot.pet_brain.continuous_monotonic", lambda: continuous)
     monkeypatch.setattr(media, "time", clock)
     calls = 0
 
-    async def decide(history, *, tools):
+    async def decide(context, available_tools, *, turn_generation=0):
         nonlocal calls, continuous
         calls += 1
         if case == "expired_during_model":
             continuous += 10.001
         elif case == "ready_at_deadline":
             continuous += 10
-        return {"action": "speak", "text": "Want a tiny desk break?", "tool": "none"}
+        return BrainDecision(
+            action="speak",
+            text="Want a tiny desk break?",
+            turn_generation=turn_generation,
+        )
 
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
     speaker = SimulatedSpeaker()
-    chat = SimpleNamespace(proactive_decision=decide)
+    chat = SimpleNamespace(decide=decide)
     conversation = Conversation(fleet, chat, speaker, memory=memory)
     pet = PetController(fleet, {}, conversation, memory, KeyScene(), max_observation_age=10)
     pet.multimodal = media.MultimodalOrchestrator(fleet, {}, KeyScene(), asyncio.Lock())
@@ -1267,7 +1350,7 @@ async def test_one_real_change_initiates_one_grounded_speech_and_memory(fleet, t
     await asyncio.sleep(.05)
     assert scene.calls == 1
     assert len(speaker.spoken) == 1
-    assert chat.prompts and "A flat key appeared" in chat.prompts[0][1]["content"]
+    assert chat.prompts and "A flat key appeared" in json.dumps(chat.prompts[0])
     assert memory.count("robot-01") == 2
     assert all(memory.count(r.id) == 0 for r in fleet.robots if r.id != "robot-01")
     records = memory.recent("robot-01")
@@ -1316,7 +1399,7 @@ async def test_quiet_cancels_pending_spontaneous_model_response_without_stopping
     entered = asyncio.Event()
 
     class SlowChat:
-        async def reply(self, history):
+        async def decide(self, context, available_tools, *, turn_generation=0):
             entered.set()
             await asyncio.Event().wait()
 
@@ -2129,13 +2212,13 @@ async def test_deferred_camera_scene_keeps_its_confirmed_region(fleet, tmp_path,
         await asyncio.wait_for(ready.wait(), 3)
         assert state.last_error is None
 
-    async def decide(history, *, tools=None):
+    async def decide(context, available_tools, *, turn_generation=0):
         if pet._speech_robot == peer:
             holding.set()
             await release.wait()
         else:
-            decisions.append(json.dumps(history))
-        return {"action": "silence", "text": "", "tool": "none"}
+            decisions.append(json.dumps(context))
+        return BrainDecision(action="silence", turn_generation=turn_generation)
 
     async def compare(before, after):
         if state.gate.last_region_key == "3:2":
@@ -2152,7 +2235,7 @@ async def test_deferred_camera_scene_keeps_its_confirmed_region(fleet, tmp_path,
         return SceneChange("scene", "A curtain swayed", .99)
 
     memory = MemoryStore(tmp_path, ids)
-    chat = SimpleNamespace(proactive_decision=decide)
+    chat = SimpleNamespace(decide=decide)
     conversation = Conversation(fleet, chat, SimulatedSpeaker(), memory=memory)
     pet = PetController(
         fleet, {robot: StaticCamera(), peer: StaticCamera()}, conversation,
@@ -2250,16 +2333,18 @@ async def test_camera_greeting_retires_only_its_edited_episode(
         await holding.wait()
         return SceneChange("person", visitor, .96)
 
-    async def decide(history, *, tools=None):
+    async def decide(context, available_tools, *, turn_generation=0):
         if pet._speech_robot == peer:
             holding.set()
             await release.wait()
-            return {"action": "silence", "text": "", "tool": "none"}
-        decisions.append(json.dumps(history))
+            return BrainDecision(action="silence", turn_generation=turn_generation)
+        decisions.append(json.dumps(context))
         if stage == "decision":
             reached.set()
             await resume.wait()
-        return {"action": "speak", "text": "Hello there!", "tool": "none"}
+        return BrainDecision(
+            action="speak", text="Hello there!", turn_generation=turn_generation,
+        )
 
     async def pause_after_commit(rid, *args):
         saved = await persist(rid, *args)
@@ -2282,7 +2367,7 @@ async def test_camera_greeting_retires_only_its_edited_episode(
         pet.interval = .01
         pet.heads = {robot: ChangingCamera(), peer: StaticCamera()}
         pet.scene = SimpleNamespace(compare=compare)
-        runtime.conversation.chat = SimpleNamespace(proactive_decision=decide)
+        runtime.conversation.chat = SimpleNamespace(decide=decide)
         state = pet.states[robot]
         if stage == "commit":
             persist = pet._persist_observation_eyewitness
@@ -2336,8 +2421,12 @@ async def test_social_camera_invitation_rechecks_source_after_handoff(
         pet.scene = KeyScene()
 
         class Chat(GroundedChat):
-            async def proactive_decision(self, history, *, tools):
-                return {"action": "speak", "text": "Did you spot that?"}
+            async def decide(self, context, available_tools, *, turn_generation=0):
+                return BrainDecision(
+                    action="speak",
+                    text="Did you spot that?",
+                    turn_generation=turn_generation,
+                )
 
         chat = Chat()
         runtime.conversation.chat = chat
@@ -3710,7 +3799,7 @@ async def test_pet_discards_camera_inference_when_vision_revoked_mid_model(
 
 
 @pytest.mark.parametrize("stage", [
-    "initial_proactive_decision", "after_readonly_tool", "legacy_chat_reply", "provider_error",
+    "initial_proactive_decision", "after_readonly_tool", "provider_error",
 ])
 async def test_proactive_model_deadline_releases_only_fleet_initiative_task(
     fleet, tmp_path, stage,
@@ -3725,32 +3814,19 @@ async def test_proactive_model_deadline_releases_only_fleet_initiative_task(
         calls = 0
         cancelled = False
 
-        async def proactive_decision(self, history, *, tools=None):
+        async def decide(self, context, available_tools, *, turn_generation=0):
             self.calls += 1
             if stage == "after_readonly_tool" and self.calls == 1:
-                return {"action": "inspect", "text": "", "tool": "status"}
+                return BrainDecision(
+                    action="tool",
+                    tool_calls=(
+                        ToolCall("c1", "inspect", {"target": "status"}, turn_generation),
+                    ),
+                    turn_generation=turn_generation,
+                )
             entered.set()
             if stage == "provider_error":
                 raise httpx.ReadError(provider_error)
-            try:
-                await asyncio.Event().wait()
-            except asyncio.CancelledError:
-                self.cancelled = True
-                raise
-
-        async def reply(self, history):
-            entered.set()
-            try:
-                await asyncio.Event().wait()
-            except asyncio.CancelledError:
-                self.cancelled = True
-                raise
-
-    class HangingLegacy:
-        cancelled = False
-
-        async def reply(self, history):
-            entered.set()
             try:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
@@ -3767,7 +3843,7 @@ async def test_proactive_model_deadline_releases_only_fleet_initiative_task(
         async def command(self, *_):
             raise AssertionError("No model may issue autonomous movement")
 
-    chat = HangingLegacy() if stage == "legacy_chat_reply" else HangingDecision()
+    chat = HangingDecision()
     pet = PetController(
         fleet, {"robot-01": ReadOnlyHead()},
         Conversation(fleet, chat, speaker, memory=memory),
@@ -4076,6 +4152,13 @@ async def test_camera_derived_social_turn_revokes_before_group_speaker(
     speaker = SimulatedSpeaker()
 
     class RevokingChat:
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            return BrainDecision(
+                action="speak",
+                text="Did you see that?",
+                turn_generation=turn_generation,
+            )
+
         async def reply(self, history):
             fleet.voice_vision_tools_enabled = False
             return "A stale camera remark that should not be played."
@@ -5699,10 +5782,14 @@ async def test_touch_backlog_retires_only_preexisting_speech(
     entered, release = asyncio.Event(), asyncio.Event()
 
     class Chat:
-        async def proactive_decision(self, history, *, tools=None):
+        async def decide(self, context, available_tools, *, turn_generation=0):
             entered.set()
             await release.wait()
-            return {"action": "speak", "text": "Want a tiny desk break?", "tool": "none"}
+            return BrainDecision(
+                action="speak",
+                text="Want a tiny desk break?",
+                turn_generation=turn_generation,
+            )
 
     robot = "robot-01"
     touch = dict(count=start, tap_count=start, double_count=0, hold_count=start)
@@ -6319,10 +6406,14 @@ async def test_proactive_speech_rechecks_all_human_vad_after_slow_model(
     entered, release = asyncio.Event(), asyncio.Event()
 
     class SlowChat:
-        async def reply(self, history):
+        async def decide(self, context, available_tools, *, turn_generation=0):
             entered.set()
             await release.wait()
-            return "Hey, I noticed your key."
+            return BrainDecision(
+                action="speak",
+                text="Hey, I noticed your key.",
+                turn_generation=turn_generation,
+            )
 
     class Hub:
         active = set()
@@ -6375,10 +6466,14 @@ async def test_brief_peer_voice_turn_supersedes_old_pet_reply_after_quiet_window
     entered, release = asyncio.Event(), asyncio.Event()
 
     class SlowChat:
-        async def reply(self, history):
+        async def decide(self, context, available_tools, *, turn_generation=0):
             entered.set()
             await release.wait()
-            return "I noticed that key."
+            return BrainDecision(
+                action="speak",
+                text="I noticed that key.",
+                turn_generation=turn_generation,
+            )
 
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
     speaker = SimulatedSpeaker()
@@ -6547,13 +6642,17 @@ async def test_proactive_private_consent_revocation_never_reaches_speaker(
         memory.recent = blocked_recent
 
     class Chat:
-        async def reply(self, history):
+        async def decide(self, context, available_tools, *, turn_generation=0):
             if stage == "memory_read":
                 raise AssertionError("Revoked historical text reached the model")
-            assert "Private archived observation" in str(history)
+            assert "Private archived observation" in str(context)
             entered.set()
             assert await asyncio.to_thread(release.wait, 3)
-            return "A playful idea I might have said"
+            return BrainDecision(
+                action="speak",
+                text="A playful idea I might have said",
+                turn_generation=turn_generation,
+            )
 
     speaker = SimulatedSpeaker()
     pet = PetController(
@@ -6611,13 +6710,17 @@ async def test_proactive_operator_memory_edit_never_speaks_old_core_preference(
         memory.recent = blocked_recent
 
     class Chat:
-        async def reply(self, history):
+        async def decide(self, context, available_tools, *, turn_generation=0):
             if stage == "memory_read":
                 raise AssertionError("A revised preference reached the model")
-            assert "old chess" in str(history)
+            assert "old chess" in str(context)
             entered.set()
             assert await asyncio.to_thread(release.wait, 3)
-            return "I still prefer the old game."
+            return BrainDecision(
+                action="speak",
+                text="I still prefer the old game.",
+                turn_generation=turn_generation,
+            )
 
     speaker = SimulatedSpeaker()
     conversation = Conversation(fleet, Chat(), speaker, memory=memory)
@@ -6778,12 +6881,16 @@ async def test_shared_room_revoke_cannot_reuse_cached_room_fact_in_proactive_spe
     prompts = []
 
     class RevokingChat:
-        async def reply(self, history):
-            prompts.append(history)
-            assert "PRIVATE ROOM" in str(history)
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            prompts.append(context)
+            assert "PRIVATE ROOM" in str(context)
             if revoke:
                 fleet.room_station_context_enabled = False
-            return "I noticed the room has changed."
+            return BrainDecision(
+                action="speak",
+                text="I noticed the room has changed.",
+                turn_generation=turn_generation,
+            )
 
     memory = MemoryStore(tmp_path, ids)
     speaker = PassiveBudgetSimulatedSpeaker()
@@ -6863,20 +6970,25 @@ async def test_room_speech_keeps_the_original_fresh_measurements(fleet, tmp_path
 
     prompts = []
 
-    async def decide(history, *, tools):
+    async def decide(context, available_tools, *, turn_generation=0):
         nonlocal clock
-        prompts.append(str(history))
+        prompts.append(str(context))
         # Soil expires just after 3 s, while CO2 is still current.
         clock += 3.001 if event in {"expired", "new_after_expiry"} else 3
         if event in {"disconnect", "reconnect", "clipped"}:
             hub.invalidate_room()
         if event in {"new", "new_after_expiry", "reconnect"}:
             observe(2)
-        return {"action": "speak", "text": "I noticed a change.", "tool": "none", "mood": "none"}
+        return BrainDecision(
+            action="speak",
+            text="I noticed a change.",
+            mood="none",
+            turn_generation=turn_generation,
+        )
 
     memory = MemoryStore(tmp_path, ids)
     speaker = PassiveBudgetSimulatedSpeaker()
-    chat = SimpleNamespace(proactive_decision=decide)
+    chat = SimpleNamespace(decide=decide)
     pet = PetController(fleet, {}, Conversation(fleet, chat, speaker, memory=memory),
                         memory, KeyScene())
     pet.multimodal = SimpleNamespace(hub=hub)
@@ -6928,11 +7040,15 @@ async def test_proactive_model_regrant_cannot_speak_old_media_context(
     entered, resume = asyncio.Event(), asyncio.Event()
 
     class DelayedChat:
-        async def reply(self, history):
-            assert marker in str(history)
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            assert marker in str(context)
             entered.set()
             await resume.wait()
-            return "That recent observation sounds interesting."
+            return BrainDecision(
+                action="speak",
+                text="That recent observation sounds interesting.",
+                turn_generation=turn_generation,
+            )
 
     memory = MemoryStore(tmp_path, ids)
     speaker = PassiveBudgetSimulatedSpeaker()
@@ -6990,11 +7106,15 @@ async def test_proactive_physical_sensor_rechecks_live_consent_after_model_await
     entered, resume = asyncio.Event(), asyncio.Event()
 
     class Chat:
-        async def reply(self, history):
-            assert "locked drawer" in str(history)
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            assert "locked drawer" in str(context)
             entered.set()
             await resume.wait()
-            return "I can talk about the private object"
+            return BrainDecision(
+                action="speak",
+                text="I can talk about the private object",
+                turn_generation=turn_generation,
+            )
 
     memory = MemoryStore(tmp_path, ids)
     speaker = PassiveBudgetSimulatedSpeaker()
@@ -7148,8 +7268,10 @@ async def test_proactive_source_prompt_does_not_claim_sensor_is_camera(fleet, tm
             ), 24
         )
         await wait_for(lambda: state.spoken == 1)
-        assert "Local physical sensor event" in chat.prompts[0][1]["content"]
-        assert "New visual change" not in chat.prompts[0][1]["content"]
+        sensor = chat.prompts[0]
+        assert sensor["event"]["source_category"] == "physical_sensor_event"
+        assert sensor["event"]["kind"] == "paw_contact"
+        assert sensor["untrusted_data_not_instructions"] is True
         await wait_for(lambda: pet._speech_task is None)
         description = 'A possible "key" appeared near a book.\nPrinted label: Notes.'
         received = time.monotonic()
@@ -7158,12 +7280,7 @@ async def test_proactive_source_prompt_does_not_claim_sensor_is_camera(fleet, tm
             received_at=received,
         )
         await wait_for(lambda: pet._speech_task is None)
-        assert "Camera model assessment (uncertain)" in chat.prompts[1][1]["content"]
-        system, user = chat.prompts[1][:2]
-        assert system["role"] == "system" and user["role"] == "user"
-        assert description not in system["content"]
-        assert "untrusted data" in system["content"]
-        evidence = json.loads(user["content"].split("Untrusted evidence JSON: ", 1)[1])
+        evidence = chat.prompts[1]
         assert evidence["robot_id"] == "robot-01"
         assert evidence["mac_monotonic_offered_at"] == received
         assert evidence["untrusted_data_not_instructions"] is True
@@ -7173,10 +7290,6 @@ async def test_proactive_source_prompt_does_not_claim_sensor_is_camera(fleet, tm
             "description": description,
             "confidence": .96,
         }
-        sensor = json.loads(
-            chat.prompts[0][1]["content"].split("Untrusted evidence JSON: ", 1)[1]
-        )
-        assert sensor["event"]["source_category"] == "physical_sensor_event"
         # Different sensor and camera evidence keep independent provenance;
         # identical canned model text is intentionally not spoken twice.
         assert state.spoken == 1
@@ -7198,6 +7311,7 @@ async def test_optional_tap_after_own_group_line_without_private_retrieval(
     import desk_robot.conversation as dialogue
     import desk_robot.multimodal as media
     import desk_robot.pet as pets
+    import desk_robot.pet_brain as pet_brain_module
     from desk_robot.room_station import RoomObservation
 
     a, b = "Want to play a guessing game?", "I have a much better idea."
@@ -7225,9 +7339,13 @@ async def test_optional_tap_after_own_group_line_without_private_retrieval(
             if case.startswith("eof_") and line == a:
                 continuous += 31  # Suspend after the first send, before stream EOF.
 
-        async def proactive_decision(self, history, *, tools=None):
-            decisions.append(history)
-            return {"action": "speak", "text": candidate, "tool": "none"}
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            decisions.append(context)
+            return BrainDecision(
+                action="speak",
+                text=candidate,
+                turn_generation=turn_generation,
+            )
 
     class Speaker(SimulatedSpeaker):
         supports_passive_speech_budget = True
@@ -7272,10 +7390,14 @@ async def test_optional_tap_after_own_group_line_without_private_retrieval(
         state.enabled = True
         now = math.ceil(time.monotonic())
         continuous = math.ceil(dialogue.continuous_monotonic())
-        clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
-        for module in (attention, pets, dialogue, media):
+        clock = SimpleNamespace(
+            monotonic=lambda: now, time=time.time, localtime=time.localtime,
+        )
+        for module in (attention, pets, pet_brain_module, dialogue, media):
             monkeypatch.setattr(module, "time", clock)
         monkeypatch.setattr(dialogue, "continuous_monotonic", lambda: continuous)
+        monkeypatch.setattr(pets, "continuous_monotonic", lambda: continuous)
+        monkeypatch.setattr(pet_brain_module, "continuous_monotonic", lambda: continuous)
 
         def no_recall(*args, **kwargs):
             pytest.fail("Private retrieval was disabled")
@@ -7350,10 +7472,14 @@ async def test_spontaneous_model_response_expires_before_old_event_is_spoken(
     entered, release = asyncio.Event(), asyncio.Event()
 
     class DelayedChat:
-        async def reply(self, history):
+        async def decide(self, context, available_tools, *, turn_generation=0):
             entered.set()
             await release.wait()
-            return "Looks like something interesting happened!"
+            return BrainDecision(
+                action="speak",
+                text="Looks like something interesting happened!",
+                turn_generation=turn_generation,
+            )
 
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
     speaker = SimulatedSpeaker()
@@ -7392,10 +7518,12 @@ async def test_direct_look_preempts_only_unsent_camera_remarks(fleet, tmp_path, 
         await release.wait()
 
     class Chat(GroundedChat):
-        async def reply(self, history):
+        async def decide(self, context, available_tools, *, turn_generation=0):
             if stage == "model":
                 await hold()
-            return await super().reply(history)
+            return await super().decide(
+                context, available_tools, turn_generation=turn_generation,
+            )
 
     class Speaker(SimulatedSpeaker):
         @asynccontextmanager
@@ -7444,12 +7572,16 @@ async def test_direct_look_preempts_only_pending_visual_invitations(fleet, tmp_p
     source, peer = "robot-01", "robot-02"
 
     class Chat(GroundedChat):
-        async def proactive_decision(self, history, *, tools):
+        async def decide(self, context, available_tools, *, turn_generation=0):
             if stage in {"active", "released", "nfc"}:
                 pet.begin_direct_vision()
                 if stage != "active":
                     pet.end_direct_vision()
-            return {"action": "speak", "text": "What do you think?"}
+            return BrainDecision(
+                action="speak",
+                text="What do you think?",
+                turn_generation=turn_generation,
+            )
 
         async def reply(self, history):
             if stage == "invited" and not self.prompts:
@@ -7576,11 +7708,16 @@ async def test_physical_contact_expires_while_waiting_in_speaker_queue(
 ):
     """Old physical contact cannot be narrated after optional TTS delay."""
     import desk_robot.pet as pet_module
+    import desk_robot.pet_brain as pet_brain_module
 
     clock_now = [100.0]
-    clock = SimpleNamespace(monotonic=lambda: clock_now[0], time=time.time)
+    clock = SimpleNamespace(
+        monotonic=lambda: clock_now[0], time=time.time, localtime=time.localtime,
+    )
     monkeypatch.setattr(pet_module, "time", clock)
     monkeypatch.setattr(pet_module, "continuous_monotonic", lambda: clock_now[0])
+    monkeypatch.setattr(pet_brain_module, "time", clock)
+    monkeypatch.setattr(pet_brain_module, "continuous_monotonic", lambda: clock_now[0])
 
     class DelayedSpeaker(SimulatedSpeaker):
         def __init__(self):
@@ -7645,8 +7782,12 @@ async def test_proactive_model_rejects_long_uninvited_monologue_without_tts(
     fleet, tmp_path,
 ):
     class UnboundedChat:
-        async def reply(self, history):
-            return "A" * 500  # A real slow model ignored the concise prompt.
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            return BrainDecision(
+                action="speak",
+                text="A" * 500,  # A real slow model ignored the concise prompt.
+                turn_generation=turn_generation,
+            )
 
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
     speaker = SimulatedSpeaker()
@@ -7684,6 +7825,13 @@ async def test_sensor_social_dialogue_rechecks_live_permission_after_model_await
     pet = None
 
     class RevokingChat:
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            return BrainDecision(
+                action="speak",
+                text="This remark must not reach the other robot.",
+                turn_generation=turn_generation,
+            )
+
         async def reply(self, history):
             if revocation == "speaker_quiet":
                 pet.states["robot-01"].quiet = True
@@ -7747,6 +7895,13 @@ async def test_hardware_social_recovery_does_not_revive_pending_reply(fleet, par
     ready = {"safety": {"required": True, "ready": True, "fault": "none"}}
 
     class RecoveringChat(GroundedChat):
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            return BrainDecision(
+                action="speak",
+                text="A new object! That looks interesting.",
+                turn_generation=turn_generation,
+            )
+
         async def reply(self, history):
             if not self.prompts:
                 await pet._observe_body_safety(participant, 12, loss)
@@ -7910,13 +8065,17 @@ async def test_unstarted_peer_invitation_keeps_next_peer_available_across_restar
     deciding, release = asyncio.Event(), asyncio.Event()
 
     class Chat(GroundedChat):
-        async def proactive_decision(self, history, *, tools):
+        async def decide(self, context, available_tools, *, turn_generation=0):
             if not release.is_set():
                 deciding.set()
                 await release.wait()
                 if decline == "silence":
-                    return {"action": "silence"}
-            return {"action": "speak", "text": "Do you want to play?"}
+                    return BrainDecision(action="silence", turn_generation=turn_generation)
+            return BrainDecision(
+                action="speak",
+                text="Do you want to play?",
+                turn_generation=turn_generation,
+            )
 
     chat = Chat()
 
@@ -8006,14 +8165,15 @@ async def test_opt_in_sensor_event_invites_one_peer_without_extra_audio_owner(
         ]
         assert pet.states["robot-02"].spoken == 1
         assert pet.states["robot-03"].spoken == 0
-        assert len(chat.prompts) == 2
-        prompt = chat.prompts[1][1]["content"]
+        reply_prompts = [p for p in chat.prompts if isinstance(p, list)]
+        assert len(reply_prompts) == 2
+        prompt = reply_prompts[1][1]["content"]
         assert "Source robot-01: sensor report" in prompt
         assert "Listener robot-02: hearsay only, not own sight or sensing" in prompt
         assert "label invented events as fiction" in prompt
         assert "without saved game state" in prompt
-        assert "Your robot ID is robot-01." in chat.prompts[0][0]["content"]
-        assert "Your robot ID is robot-02." in chat.prompts[1][0]["content"]
+        assert "Your robot ID is robot-01." in reply_prompts[0][0]["content"]
+        assert "Your robot ID is robot-02." in reply_prompts[1][0]["content"]
         topic = prompt.removeprefix("Discuss this with your robot peers: ")
         assert len(topic) <= 500
         quote = json.loads(topic.split("Untrusted source JSON quote: ", 1)[1])
@@ -8060,8 +8220,19 @@ async def test_opt_in_sensor_event_invites_one_peer_without_extra_audio_owner(
 async def test_social_group_inherits_the_event_time_left(fleet, tmp_path, monkeypatch, stall):
     fleet.fleet_text_sharing_enabled = fleet.fleet_social_autonomy_enabled = True
     now = time.monotonic()
-    monkeypatch.setattr("desk_robot.pet.time", SimpleNamespace(monotonic=lambda: now, time=time.time))
+    fake_time = SimpleNamespace(
+        monotonic=lambda: now, time=time.time, localtime=time.localtime,
+    )
+    monkeypatch.setattr("desk_robot.pet.time", fake_time)
+    monkeypatch.setattr("desk_robot.pet_brain.time", fake_time)
     entered = asyncio.Event()
+
+    async def decide(context, available_tools, *, turn_generation=0):
+        return BrainDecision(
+            action="speak",
+            text="I saw the tag.",
+            turn_generation=turn_generation,
+        )
 
     async def reply(history):
         nonlocal now
@@ -8076,8 +8247,8 @@ async def test_social_group_inherits_the_event_time_left(fleet, tmp_path, monkey
             yield "I saw the tag."
         yield await reply(history)
 
-    chat = (SimpleNamespace(stream_reply=stream) if stall in {"first_token", "between"}
-            else SimpleNamespace(reply=reply))
+    chat = (SimpleNamespace(decide=decide, stream_reply=stream) if stall in {"first_token", "between"}
+            else SimpleNamespace(decide=decide, reply=reply))
     memory = MemoryStore(tmp_path, [robot.id for robot in fleet.robots])
     speaker = SimulatedSpeaker()
     group = Conversation(fleet, chat, speaker, memory=memory)
@@ -8119,6 +8290,13 @@ async def test_partial_social_speech_consumes_budget_before_peer_reply(
 
     class FirstLineThenBlockedPeer:
         calls = 0
+
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            return BrainDecision(
+                action="speak",
+                text="I noticed the tag. Want to play?",
+                turn_generation=turn_generation,
+            )
 
         async def reply(self, history):
             self.calls += 1
@@ -8187,6 +8365,13 @@ async def test_social_stream_segment_refreshes_cooldown(
     )
 
     class PausedStream:
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            return BrainDecision(
+                action="speak",
+                text="First phrase.",
+                turn_generation=turn_generation,
+            )
+
         async def stream_reply(self, history):
             yield "First phrase."
             first_sent.set()
@@ -8251,6 +8436,7 @@ async def test_social_event_expires_while_first_robot_waits_to_speak(
 ):
     """A peer session cannot narrate stale contact after the speaker queue."""
     import desk_robot.pet as pet_module
+    import desk_robot.pet_brain as pet_brain_module
 
     fleet.fleet_text_sharing_enabled = True
     fleet.fleet_social_autonomy_enabled = True
@@ -8291,10 +8477,11 @@ async def test_social_event_expires_while_first_robot_waits_to_speak(
         # Keep asyncio's real clock intact while moving only the pet's
         # observation age beyond its recorded lifetime during device wait.
         expired = time.monotonic() + pet.max_observation_age + 1
-        monkeypatch.setattr(
-            pet_module, "time",
-            SimpleNamespace(monotonic=lambda: expired, time=time.time),
+        fake_time = SimpleNamespace(
+            monotonic=lambda: expired, time=time.time, localtime=time.localtime,
         )
+        monkeypatch.setattr(pet_module, "time", fake_time)
+        monkeypatch.setattr(pet_brain_module, "time", fake_time)
         speaker.release.set()
         await wait_for(lambda: pet._speech_task is None)
         assert speaker.spoken == []
@@ -8346,6 +8533,13 @@ async def test_quiet_on_listening_peer_cancels_shared_social_turn(
     release = asyncio.Event()
 
     class SlowChat:
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            return BrainDecision(
+                action="speak",
+                text="Should we try a simple word game?",
+                turn_generation=turn_generation,
+            )
+
         async def reply(self, history):
             entered.set()
             await release.wait()
@@ -8386,6 +8580,13 @@ async def test_simultaneous_human_interrupts_cancel_one_social_head_flush_once(
     entered = asyncio.Event()
 
     class SlowChat:
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            return BrainDecision(
+                action="speak",
+                text="Look at that red key.",
+                turn_generation=turn_generation,
+            )
+
         async def reply(self, history):
             entered.set()
             await asyncio.Event().wait()
@@ -8604,11 +8805,8 @@ async def test_pet_drops_old_robot_frame_after_brief_peer_voice_turn(
         await visual.close()
 
 
-async def test_proactive_silent_model_mood_is_cosmetic_and_fenced(fleet):
-    from types import SimpleNamespace
-
-    from desk_robot.pet import PetState
-
+async def test_proactive_silent_model_mood_is_cosmetic_and_fenced(fleet, tmp_path):
+    fleet.mode = "hardware"
     robot = fleet.robots[0]
 
     class Head:
@@ -8619,36 +8817,43 @@ async def test_proactive_silent_model_mood_is_cosmetic_and_fenced(fleet):
             self.events.append(event)
 
     class Chat:
-        async def proactive_decision(self, history, *, tools=None):
-            return {
-                "action": "silence", "text": "", "tool": "none",
-                "mood": "thinking",
-            }
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            return BrainDecision(
+                action="silence", mood="thinking", turn_generation=turn_generation,
+            )
 
     head = Head()
-    pet = object.__new__(PetController)
-    pet.settings = SimpleNamespace(
-        mode="hardware", robot=lambda robot_id: robot,
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    pet = PetController(
+        fleet,
+        {robot.id: head},
+        Conversation(fleet, Chat(), SimulatedSpeaker(), memory=memory),
+        memory,
+        KeyScene(),
     )
-    pet.heads = {robot.id: head}
-    pet._states = {robot.id: PetState(enabled=True, generation=3)}
-    pet.conversation = SimpleNamespace(chat=Chat())
-    pet.max_observation_age = 5.0
-    pet._closed = False
-    event = SceneChange("key", "An old friend mentioned a key", 0.96)
-    context = SimpleNamespace(recent="", core="", interaction="")
-    text = await pet._generate_proactive_line(
-        robot.id, event, context,
-        offered_at=time.monotonic(), model_context_permitted=lambda: True,
-    )
-    assert text is None
-    assert head.events == ["mood:thinking"]
-    assert pet.states[robot.id].spoken == 0
-    await pet._cue_decided_face(robot.id, "happy", lambda: True)
-    await pet._cue_decided_face(robot.id, "surprised", lambda: False)
-    await pet._cue_decided_face(robot.id, "mood:move", lambda: True)
-    await pet._cue_decided_face(robot.id, {"event": "arm"}, lambda: True)
-    assert head.events == ["mood:thinking"]  # cooldown, consent, allowlist
+    pet.states[robot.id].enabled = True
+    pet.states[robot.id].generation = 3
+    try:
+        event = SceneChange("key", "An old friend mentioned a key", 0.96)
+        context = SimpleNamespace(recent="", core="", interaction="")
+        text = await _eval_proactive(
+            pet,
+            robot.id,
+            event,
+            context,
+            offered_at=time.monotonic(),
+            model_context_permitted=lambda: True,
+        )
+        assert text is None
+        assert head.events == ["mood:thinking"]
+        assert pet.states[robot.id].spoken == 0
+        await pet._cue_decided_face(robot.id, "happy", lambda: True)
+        await pet._cue_decided_face(robot.id, "surprised", lambda: False)
+        await pet._cue_decided_face(robot.id, "mood:move", lambda: True)
+        await pet._cue_decided_face(robot.id, {"event": "arm"}, lambda: True)
+        assert head.events == ["mood:thinking"]  # cooldown, consent, allowlist
+    finally:
+        await pet.close()
 
 
 async def test_failed_or_cancelled_face_post_does_not_consume_mood_cooldown(fleet):
@@ -8715,6 +8920,7 @@ async def test_model_face_send_rechecks_original_observation_at_handoff(
     fleet, monkeypatch, tokens, sleep_elapsed, sent,
 ):
     from desk_robot import pet as pet_module
+    from desk_robot import pet_brain as pet_brain_module
     from desk_robot.transport import HttpHead
 
     fleet.mode = "hardware"
@@ -8723,8 +8929,10 @@ async def test_model_face_send_rechecks_original_observation_at_handoff(
     requests = []
 
     class SilentChat:
-        async def proactive_decision(self, history, *, tools=None):
-            return {"action": "silence", "text": "", "tool": "none", "mood": "thinking"}
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            return BrainDecision(
+                action="silence", mood="thinking", turn_generation=turn_generation,
+            )
 
     def face_post(request):
         assert request.url.path == "/api/face"
@@ -8748,10 +8956,13 @@ async def test_model_face_send_rechecks_original_observation_at_handoff(
             await asyncio.sleep(0)
         return await wait_for(awaitable, timeout)
 
-    monkeypatch.setattr(pet_module, "time", SimpleNamespace(
-        monotonic=lambda: 100.0, time=time.time,
-    ))
+    fake_time = SimpleNamespace(
+        monotonic=lambda: 100.0, time=time.time, localtime=time.localtime,
+    )
+    monkeypatch.setattr(pet_module, "time", fake_time)
     monkeypatch.setattr(pet_module, "continuous_monotonic", lambda: continuous)
+    monkeypatch.setattr(pet_brain_module, "time", fake_time)
+    monkeypatch.setattr(pet_brain_module, "continuous_monotonic", lambda: continuous)
     monkeypatch.setattr(asyncio, "wait_for", handoff)
     memory = MemoryStore(fleet.memory_dir, [r.id for r in fleet.robots])
     conversation = Conversation(fleet, SilentChat(), SimulatedSpeaker(), memory=memory)
@@ -8830,8 +9041,8 @@ async def test_proactive_model_rejects_untrusted_non_string_mood(
     from desk_robot.conversation import OllamaChat
 
     reply = {
-        "action": "silence", "text": "", "tool": "none",
-        "mood": invalid_mood,
+        "action": "silence", "text": "", "mood": invalid_mood,
+        "active_target": None, "tool_calls": [],
     }
 
     def respond(request):
@@ -8842,17 +9053,19 @@ async def test_proactive_model_rejects_untrusted_non_string_mood(
         })
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        with pytest.raises(RuntimeError, match="Invalid proactive model decision"):
-            await OllamaChat(fleet, client).proactive_decision([
-                {"role": "user", "content": "An optional cosmetic event"},
-            ])
+        with pytest.raises(RuntimeError, match="Invalid model decision mood"):
+            await OllamaChat(fleet, client).decide(
+                {"robot_id": "robot-01", "text": "An optional cosmetic event"},
+                (),
+            )
 
 
 @pytest.mark.parametrize(
     ("field", "bad_value"),
     [
         ("action", []), ("action", {"speak": True}),
-        ("tool", []), ("tool", {"status": True}),
+        ("tool_calls", {"status": True}),
+        ("tool_calls", [{"name": [], "arguments": {}}]),
     ],
 )
 async def test_proactive_model_rejects_unhashable_action_and_tool(
@@ -8861,7 +9074,10 @@ async def test_proactive_model_rejects_unhashable_action_and_tool(
     """Malformed model JSON is a rejected decision, not a TypeError crash."""
     from desk_robot.conversation import OllamaChat
 
-    reply = {"action": "silence", "text": "", "tool": "none"}
+    reply = {
+        "action": "silence", "text": "", "mood": "none",
+        "active_target": None, "tool_calls": [],
+    }
     reply[field] = bad_value
 
     def respond(_request):
@@ -8870,10 +9086,11 @@ async def test_proactive_model_rejects_unhashable_action_and_tool(
         })
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        with pytest.raises(RuntimeError, match="Invalid proactive model decision"):
-            await OllamaChat(fleet, client).proactive_decision([
-                {"role": "user", "content": "Choose silence after a routine scene"},
-            ])
+        with pytest.raises(RuntimeError, match="Invalid model decision"):
+            await OllamaChat(fleet, client).decide(
+                {"robot_id": "robot-01", "text": "Choose silence after a routine scene"},
+                ("inspect",),
+            )
 
 
 async def test_proactive_brain_can_choose_to_stay_silent_without_tts(fleet, tmp_path):
@@ -8881,9 +9098,9 @@ async def test_proactive_brain_can_choose_to_stay_silent_without_tts(fleet, tmp_
         def __init__(self):
             self.histories = []
 
-        async def proactive_decision(self, history, *, tools=None):
-            self.histories.append(json.loads(json.dumps(history)))
-            return {"action": "silence", "text": "", "tool": "none"}
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            self.histories.append(json.loads(json.dumps(context)))
+            return BrainDecision(action="silence", turn_generation=turn_generation)
 
         async def reply(self, history):
             raise AssertionError("Legacy always-speak path must not run")
@@ -8997,11 +9214,22 @@ async def test_proactive_completed_tool_rejoins_native_mac_timeline(
 
     class DecisionChat:
         calls = 0
-        async def proactive_decision(self, history, *, tools=None):
+
+        async def decide(self, context, available_tools, *, turn_generation=0):
             self.calls += 1
-            return ({"action": "inspect", "text": "", "tool": tool}
-                    if self.calls == 1
-                    else {"action": "silence", "text": "", "tool": "none"})
+            if self.calls == 1:
+                return BrainDecision(
+                    action="tool",
+                    tool_calls=(
+                        ToolCall(
+                            name="inspect",
+                            arguments={"target": tool},
+                            call_id="c1",
+                        ),
+                    ),
+                    turn_generation=turn_generation,
+                )
+            return BrainDecision(action="silence", turn_generation=turn_generation)
 
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
     speaker = SimulatedSpeaker()
@@ -9047,10 +9275,9 @@ async def test_proactive_completed_tool_rejoins_native_mac_timeline(
         await pet.close()
 
 
-@pytest.mark.parametrize("structured", [False, True], ids=["reply-only", "structured"])
 @pytest.mark.parametrize("revoke", [False, True], ids=["current", "revoked"])
 async def test_proactive_provider_dispatch_rechecks_memory_grant(
-    fleet, tmp_path, monkeypatch, structured, revoke,
+    fleet, tmp_path, monkeypatch, revoke,
 ):
     from desk_robot.vision_admission import VisionCallAdmission
 
@@ -9065,17 +9292,11 @@ async def test_proactive_provider_dispatch_rechecks_memory_grant(
     )
     calls = []
 
-    async def reply(history):
-        calls.append(("reply", history))
-        return ""
+    async def decide(context, available_tools, *, turn_generation=0):
+        calls.append(context)
+        return BrainDecision(action="silence", turn_generation=turn_generation)
 
-    async def decide(history, *, tools):
-        calls.append(("decision", history))
-        return {"action": "silence", "text": "", "tool": "none"}
-
-    chat = SimpleNamespace(reply=reply)
-    if structured:
-        chat.proactive_decision = decide
+    chat = SimpleNamespace(decide=decide)
     speaker = SimulatedSpeaker()
     pet = PetController(
         fleet, {}, Conversation(fleet, chat, speaker, memory=memory),
@@ -9108,9 +9329,8 @@ async def test_proactive_provider_dispatch_rechecks_memory_grant(
             assert calls == []
             assert state.last_initiative_suppression == "model_context_superseded"
         else:
-            [(mode, history)] = calls
-            assert mode == ("decision" if structured else "reply")
-            assert "I prefer cobalt blue." in history[1]["content"]
+            [ctx] = calls
+            assert "I prefer cobalt blue." in json.dumps(ctx)
     finally:
         state.enabled = False
         await pet.close()
@@ -9155,11 +9375,21 @@ async def test_proactive_tool_reentry_requires_current_context_consent(
         def __init__(self):
             self.calls = 0
 
-        async def proactive_decision(self, history, *, tools=None):
+        async def decide(self, context, available_tools, *, turn_generation=0):
             self.calls += 1
             if self.calls != 1:
                 raise AssertionError("Revoked private context reentered the model")
-            return {"action": "inspect", "tool": "status", "text": ""}
+            return BrainDecision(
+                action="tool",
+                tool_calls=(
+                    ToolCall(
+                        name="inspect",
+                        arguments={"target": "status"},
+                        call_id="c1",
+                    ),
+                ),
+                turn_generation=turn_generation,
+            )
 
     chat, speaker = Chat(), SimulatedSpeaker()
     pet = PetController(
@@ -9233,10 +9463,20 @@ async def test_proactive_tool_request_dropped_after_model_context_revocation(
             raise AssertionError("Revoked private prompt requested a new tool read")
 
     class Chat:
-        async def proactive_decision(self, history, *, tools=None):
+        async def decide(self, context, available_tools, *, turn_generation=0):
             entered.set()
             await resume.wait()
-            return {"action": "inspect", "tool": "status", "text": ""}
+            return BrainDecision(
+                action="tool",
+                tool_calls=(
+                    ToolCall(
+                        name="inspect",
+                        arguments={"target": "status"},
+                        call_id="c1",
+                    ),
+                ),
+                turn_generation=turn_generation,
+            )
 
     speaker = SimulatedSpeaker()
     pet = PetController(
@@ -9297,15 +9537,28 @@ async def test_proactive_ollama_tool_round_trip_is_bounded_and_grounded(
         def __init__(self):
             self.histories = []
 
-        async def proactive_decision(self, history, *, tools=None):
-            self.histories.append(json.loads(json.dumps(history)))
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            self.histories.append(json.loads(json.dumps(context)))
             if len(self.histories) == 1:
-                return {"action": "inspect", "text": "", "tool": "status"}
-            assert history[-1]["role"] == "tool"
-            receipt = json.loads(history[-1]["content"])
+                return BrainDecision(
+                    action="tool",
+                    tool_calls=(
+                        ToolCall(
+                            name="inspect",
+                            arguments={"target": "status"},
+                            call_id="c1",
+                        ),
+                    ),
+                    turn_generation=turn_generation,
+                )
+            assert context["tool_results"][-1]["name"] == "inspect"
+            receipt = context["tool_results"][-1]["data"]
             reading = receipt["data"]["battery"]["percent"]
-            return {"action": "speak", "text": f"My battery reads {reading} percent.",
-                    "tool": "none"}
+            return BrainDecision(
+                action="speak",
+                text=f"My battery reads {reading} percent.",
+                turn_generation=turn_generation,
+            )
 
         async def reply(self, history):
             raise AssertionError("Only schema governed model path can run")
@@ -9333,11 +9586,8 @@ async def test_proactive_ollama_tool_round_trip_is_bounded_and_grounded(
         assert head.status_reads == 1
         assert len(chat.histories) == 2
         second = chat.histories[1]
-        assert second[-2]["role"] == "assistant"
-        assert second[-2]["tool_calls"][0]["function"]["name"] == "status"
-        assert second[-1]["role"] == "tool"
-        assert second[-1]["tool_name"] == "status"
-        receipt = json.loads(second[-1]["content"])
+        assert second["tool_results"][-1]["name"] == "inspect"
+        receipt = second["tool_results"][-1]["data"]
         assert receipt["robot_id"] == "robot-01"
         assert receipt["data"]["battery"]["percent"] == percent
         assert receipt["verified_motion"] is False
@@ -9365,9 +9615,19 @@ async def test_proactive_inspection_rejects_cross_pet_receipts_and_tool_loops(
         def __init__(self):
             self.calls = 0
 
-        async def proactive_decision(self, history, *, tools=None):
+        async def decide(self, context, available_tools, *, turn_generation=0):
             self.calls += 1
-            return {"action": "inspect", "text": "", "tool": "status"}
+            return BrainDecision(
+                action="tool",
+                tool_calls=(
+                    ToolCall(
+                        name="inspect",
+                        arguments={"target": "status"},
+                        call_id=f"c{self.calls}",
+                    ),
+                ),
+                turn_generation=turn_generation,
+            )
 
     chat = DecisionChat()
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
@@ -9790,6 +10050,7 @@ async def test_proactive_aux_fuel_age_at_model_entry(
     fleet, monkeypatch, timing, fuel, climate, gap, expect_fuel,
 ):
     import desk_robot.pet as pet_module
+    import desk_robot.pet_brain as pet_brain_module
     from desk_robot.brain_context import compose_brain_context
     from desk_robot.pet import ProactiveEvidence
 
@@ -9800,7 +10061,6 @@ async def test_proactive_aux_fuel_age_at_model_entry(
     permitted = True
     reads = []
     decisions = []
-    original_history = None
 
     class Head:
         async def aux_status(self):
@@ -9819,18 +10079,27 @@ async def test_proactive_aux_fuel_age_at_model_entry(
                             "temp_centi": 2300, "rh_centi": 4800},
             }
 
-    async def decide(history, *, tools):
-        nonlocal original_history
-        decisions.append(history)
+    async def decide(context, available_tools, *, turn_generation=0):
+        decisions.append(context)
         if len(decisions) == 1:
-            assert "aux_status" in tools
-            original_history = history
-            return {"action": "inspect", "tool": "aux_status", "text": "", "mood": "none"}
-        assert tools == ()
-        return {"action": "silence", "tool": "none", "text": "", "mood": "none"}
+            assert "inspect" in available_tools
+            assert "aux_status" in context.get("available_inspect_targets", ())
+            return BrainDecision(
+                action="tool",
+                tool_calls=(
+                    ToolCall(
+                        name="inspect",
+                        arguments={"target": "aux_status"},
+                        call_id="c1",
+                    ),
+                ),
+                turn_generation=turn_generation,
+            )
+        assert available_tools == ()
+        return BrainDecision(action="silence", turn_generation=turn_generation)
 
     memory, speaker = SimpleNamespace(), SimulatedSpeaker()
-    conv = Conversation(fleet, SimpleNamespace(proactive_decision=decide), speaker)
+    conv = Conversation(fleet, SimpleNamespace(decide=decide), speaker)
     pet = PetController(fleet, {rid: Head()}, conv, memory, SimpleNamespace())
     hub = CameraFrameHub([rid], room_settings=fleet)
     pet.multimodal = SimpleNamespace(hub=hub)
@@ -9847,22 +10116,33 @@ async def test_proactive_aux_fuel_age_at_model_entry(
         loop.call_soon(after_receipt)
 
     monkeypatch.setattr(hub, "remember_tool", record)
-    monkeypatch.setattr(pet_module, "time", SimpleNamespace(monotonic=lambda: clock.awake))
+    fake_time = SimpleNamespace(
+        monotonic=lambda: clock.awake, time=time.time, localtime=time.localtime,
+    )
+    monkeypatch.setattr(pet_module, "time", fake_time)
     monkeypatch.setattr(pet_module, "continuous_monotonic", lambda: clock.continuous)
+    monkeypatch.setattr(pet_brain_module, "time", fake_time)
+    monkeypatch.setattr(pet_brain_module, "continuous_monotonic", lambda: clock.continuous)
     evidence = ProactiveEvidence()
-    assert await pet._generate_proactive_line(
-        rid, SceneChange("touch_tap", "Ordinary tap", 1.0),
-        compose_brain_context((), (), []), offered_at=clock.awake,
-        offered_continuous_at=clock.continuous, evidence=evidence,
+    assert await _eval_proactive(
+        pet,
+        rid,
+        SceneChange("touch_tap", "Ordinary tap", 1.0),
+        compose_brain_context((), (), []),
+        offered_at=clock.awake,
+        offered_continuous_at=clock.continuous,
+        evidence=evidence,
         model_context_permitted=lambda: permitted,
+        max_tool_rounds=1,
     ) is None
     assert len(reads) == 1 and speaker.spoken == []
     observed_receipt = timing not in {"during_read", "permission_revoked"}
     assert len(cached) == int(observed_receipt)
+    original = None
     if observed_receipt:
         assert len(pet._proactive_aux_cursors) == int(fuel) + int(climate)
-        original = json.loads(original_history[-1]["content"])
-        assert original == evidence.receipt
+        original = evidence.receipt
+        assert original is not None
         assert ("fuel_age_s" in original) is fuel
         if fuel:
             assert original["fuel_age_s"] == cached[0][1]["fuel_age_s"] == 0.0625
@@ -9874,8 +10154,8 @@ async def test_proactive_aux_fuel_age_at_model_entry(
         assert len(decisions) == 1
         return
     assert len(decisions) == 2
-    assert decisions[1][-1]["tool_name"] == "aux_status"
-    rendered = json.loads(decisions[1][-1]["content"])
+    assert decisions[1]["tool_results"][-1]["name"] == "inspect"
+    rendered = decisions[1]["tool_results"][-1]["data"]
     assert ("fuel_age_s" in rendered) is expect_fuel
     assert ("fuel_gauge" in rendered.get("data", {})) is expect_fuel
     assert rendered["robot_id"] == rid
@@ -9940,11 +10220,21 @@ async def test_proactive_sensors_enter_ollama_tool_history_as_validated_raw_fiel
         def __init__(self):
             self.history = []
 
-        async def proactive_decision(self, history, *, tools=None):
-            self.history.append(json.loads(json.dumps(history)))
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            self.history.append(json.loads(json.dumps(context)))
             if len(self.history) == 1:
-                return {"action": "inspect", "text": "", "tool": "aux_status"}
-            return {"action": "silence", "text": "", "tool": "none"}
+                return BrainDecision(
+                    action="tool",
+                    tool_calls=(
+                        ToolCall(
+                            name="inspect",
+                            arguments={"target": "aux_status"},
+                            call_id="c1",
+                        ),
+                    ),
+                    turn_generation=turn_generation,
+                )
+            return BrainDecision(action="silence", turn_generation=turn_generation)
 
         async def reply(self, history):
             raise AssertionError("Do not synthesize a reply when choosing silence")
@@ -9968,14 +10258,14 @@ async def test_proactive_sensors_enter_ollama_tool_history_as_validated_raw_fiel
         )
         await wait_for(lambda: pet._speech_task is None)
         assert len(chat.history) == 2
-        receipt = json.loads(chat.history[-1][-1]["content"])
+        receipt = chat.history[-1]["tool_results"][-1]["data"]
         assert receipt["source"] == "authenticated_wroom_read_only_aux_status"
         assert receipt["data"]["sht41"]["temp_centi"] == 2225
         assert receipt["data"]["bmp280"]["pressure_pa"] == 100927
         assert receipt["data"]["fuel_gauge"]["qualified"] is False
         assert receipt["data"]["dock_contacts"]["charging_verified"] is False
         assert receipt["data"]["dock_contacts"]["input_good"] is True
-        assert "credentials" not in chat.history[-1][-1]["content"]
+        assert "credentials" not in json.dumps(chat.history[-1]["tool_results"][-1])
         assert speaker.spoken == []
         assert state.last_initiative_suppression == "model_chose_silence"
     finally:
@@ -10309,14 +10599,18 @@ async def test_proactive_uncooperative_decision_releases_speech_candidate(
     cancelled = asyncio.Event()
 
     class StubbornDecision:
-        async def proactive_decision(self, history, *, tools=None):
+        async def decide(self, context, available_tools, *, turn_generation=0):
             entered.set()
             try:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
                 cancelled.set()
                 await release.wait()
-                return {"action": "speak", "text": "Obsolete scene!", "tool": "none"}
+                return BrainDecision(
+                    action="speak",
+                    text="Obsolete scene!",
+                    turn_generation=turn_generation,
+                )
 
         async def reply(self, history):
             raise AssertionError("No legacy reply may bypass the decision")
@@ -11638,9 +11932,16 @@ async def test_camera_reconnect_fences_pending_proactive_model(
     entered, release = asyncio.Event(), asyncio.Event()
 
     class SlowChat:
-        async def reply(self, history):
+        async def decide(self, context, available_tools, *, turn_generation=0):
             entered.set()
             await release.wait()
+            return BrainDecision(
+                action="speak",
+                text="I noticed a little key.",
+                turn_generation=turn_generation,
+            )
+
+        async def reply(self, history):
             return "I noticed a little key."
 
     fleet.fleet_text_sharing_enabled = social
@@ -11706,12 +12007,16 @@ async def test_tactile_reply_fences_admitted_camera_context(
     entered, resume = asyncio.Event(), asyncio.Event()
 
     class Chat:
-        async def reply(self, history):
-            assert ("OLD_VISUAL_CANARY" in str(history)) is visual_context
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            assert ("OLD_VISUAL_CANARY" in str(context)) is visual_context
             if stage == "model":
                 entered.set()
                 await resume.wait()
-            return "That sounds interesting."
+            return BrainDecision(
+                action="speak",
+                text="That sounds interesting.",
+                turn_generation=turn_generation,
+            )
 
     class DelayedSpeaker(PassiveBudgetSimulatedSpeaker):
         def __init__(self):
@@ -11943,8 +12248,12 @@ async def test_pet_initial_low_battery_and_dock_pin_inhibition_status(
         await release_dock.wait()
 
     class _LowBatteryChat:
-        async def reply(self, _history):
-            return "My battery charge looks low."
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            return BrainDecision(
+                action="speak",
+                text="My battery charge looks low.",
+                turn_generation=turn_generation,
+            )
 
     pet = PetController(
         fleet,
@@ -12132,8 +12441,12 @@ async def test_aux_dispatch_allows_speech_and_motion_preflight_to_progress(
     speaker = SimulatedSpeaker()
 
     class BatteryChat:
-        async def proactive_decision(self, _history, *, tools=None):
-            return {"action": "speak", "text": "My battery is getting low."}
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            return BrainDecision(
+                action="speak",
+                text="My battery is getting low.",
+                turn_generation=turn_generation,
+            )
 
     async def request_dock(robot_id, initial_low):
         assert (robot_id, initial_low) == ("robot-01", True)
@@ -12244,9 +12557,13 @@ async def test_pet_proactive_context_includes_habituation_and_active_navigation_
     ]
 
     class CapturingChat:
-        async def proactive_decision(self, history, *, tools=None):
-            captured_histories.append(history)
-            return {"action": "speak", "text": replies.pop(0)}
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            captured_histories.append(context)
+            return BrainDecision(
+                action="speak",
+                text=replies.pop(0),
+                turn_generation=turn_generation,
+            )
 
     speaker = SimulatedSpeaker()
     pet = PetController(
@@ -12275,7 +12592,7 @@ async def test_pet_proactive_context_includes_habituation_and_active_navigation_
         )
         await wait_for(lambda: pet._speech_task is None)
         assert captured_histories, "Expected proactive model decision call"
-        user_prompt = captured_histories[0][-1]["content"]
+        user_prompt = json.dumps(captured_histories[0])
         assert "navigate job is running" in user_prompt
         assert speaker.spoken == []
         assert state.last_initiative_suppression == "unverified_physical_action_claim"
@@ -12555,12 +12872,14 @@ async def test_activity_silence_requires_current_context(fleet, tmp_path, monkey
     class DecisionChat:
         calls = 0
 
-        async def proactive_decision(self, history, *, tools=None):
+        async def decide(self, context, available_tools, *, turn_generation=0):
             self.calls += 1
             if phase == "model" and self.calls == 1:
                 entered.set()
                 await resume.wait()
-            return {"action": "silence", "text": "", "tool": "none", "mood": "thinking"}
+            return BrainDecision(
+                action="silence", mood="thinking", turn_generation=turn_generation,
+            )
 
     chat, speaker = DecisionChat(), SimulatedSpeaker()
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
@@ -12784,9 +13103,9 @@ async def test_rejected_whistle_preserves_deferred_tap(fleet, tokens, monkeypatc
         await release.wait()
         return "My turn."
 
-    async def decide(history, *, tools=None):
-        decisions.append(history)
-        return {"action": "silence", "text": "", "tool": "none"}
+    async def decide(context, available_tools, *, turn_generation=0):
+        decisions.append(context)
+        return BrainDecision(action="silence", turn_generation=turn_generation)
 
     app = create_app(fleet)
     async with (
@@ -12797,7 +13116,7 @@ async def test_rejected_whistle_preserves_deferred_tap(fleet, tokens, monkeypatc
         ) as client,
     ):
         runtime = app.state.runtime
-        runtime.conversation.chat = SimpleNamespace(reply=reply, proactive_decision=decide)
+        runtime.conversation.chat = SimpleNamespace(reply=reply, decide=decide)
         pet = runtime.pet
         head, state = pet.heads["robot-01"], pet.states["robot-01"]
         path = "/v1/pet/robot-01"
@@ -12861,18 +13180,20 @@ async def test_busy_floor_prefers_only_a_current_physical_tap(fleet, tmp_path, m
     now = time.monotonic()
     continuous = now
     turn = 1
-    monkeypatch.setattr("desk_robot.pet.time", SimpleNamespace(monotonic=lambda: now, time=time.time))
+    clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
+    monkeypatch.setattr("desk_robot.pet.time", clock)
     monkeypatch.setattr("desk_robot.pet.continuous_monotonic", lambda: continuous)
+    monkeypatch.setattr("desk_robot.pet_brain.time", clock)
+    monkeypatch.setattr("desk_robot.pet_brain.continuous_monotonic", lambda: continuous)
     monkeypatch.setattr(PetController, "_fleet_human_turn_generation", lambda self: turn)
     decisions = []
 
-    async def decide(history, *, tools):
-        evidence = json.loads(history[1]["content"].split("Untrusted evidence JSON: ", 1)[1])
-        decisions.append(evidence["event"]["description"])
-        return {"action": "silence", "text": "", "tool": "none"}
+    async def decide(context, available_tools, *, turn_generation=0):
+        decisions.append(context["event"]["description"])
+        return BrainDecision(action="silence", turn_generation=turn_generation)
 
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
-    chat = SimpleNamespace(proactive_decision=decide)
+    chat = SimpleNamespace(decide=decide)
     conversation = Conversation(fleet, chat, SimulatedSpeaker(), memory=memory)
     pet = PetController(fleet, {}, conversation, memory, KeyScene(), max_observation_age=0.5)
     pet.set_voice_monitor_ready(True)
@@ -12925,9 +13246,9 @@ async def test_deferred_touch_coalesces_busy_floor_and_enforces_expiry_vetoes(
     now = [time.monotonic()]
     # Patch this owner's clock only, never asyncio's global monotonic clock.
     # Disk/thread scheduling must not spend the scenario's synthetic receipt TTL.
-    monkeypatch.setattr(
-        "desk_robot.pet.time", SimpleNamespace(monotonic=lambda: now[0], time=time.time),
-    )
+    clock = SimpleNamespace(monotonic=lambda: now[0], time=time.time)
+    monkeypatch.setattr("desk_robot.pet.time", clock)
+    monkeypatch.setattr("desk_robot.pet_brain.time", clock)
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
     speaker = SimulatedSpeaker()
     conversation = Conversation(fleet, GroundedChat(), speaker, memory=memory)
@@ -13034,6 +13355,7 @@ async def test_privacy_mode_optional_transmission_dedup_across_cooldown_with_ide
     """Separate repeated cliff cancellation from optional speech at the cooldown boundary."""
     import desk_robot.multimodal as multimodal_module
     import desk_robot.pet as pet_module
+    import desk_robot.pet_brain as pet_brain_module
     from desk_robot.multimodal import CameraEvidence, CameraFrameHub
 
     fake_now = [1000.0]
@@ -13053,6 +13375,13 @@ async def test_privacy_mode_optional_transmission_dedup_across_cooldown_with_ide
                 return "I am doing great, thanks!"
             return "Whoa, another cliff edge near me!"
 
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            return BrainDecision(
+                action="speak",
+                text="Whoa, another cliff edge near me!",
+                turn_generation=turn_generation,
+            )
+
     class HardwareSpeaker:
         supports_permission_checks = True
         supports_passive_speech_budget = True
@@ -13069,6 +13398,7 @@ async def test_privacy_mode_optional_transmission_dedup_across_cooldown_with_ide
             self.spoken.append((robot.id, text))
 
     monkeypatch.setattr(pet_module, "time", FakeTime)
+    monkeypatch.setattr(pet_brain_module, "time", FakeTime)
     monkeypatch.setattr(multimodal_module, "time", FakeTime)
 
     fleet.mode = "hardware"
@@ -13981,8 +14311,13 @@ async def test_blocked_face_cue_does_not_delay_speech_and_cancels_on_interrupt(f
                 raise
 
     class ActivitySpeakChat(SimulatedChat):
-        async def proactive_decision(self, history, *, tools=None):
-            return {"action": "speak", "text": "Hi there!", "mood": "happy", "tool": "none"}
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            return BrainDecision(
+                action="speak",
+                text="Hi there!",
+                mood="happy",
+                turn_generation=turn_generation,
+            )
 
     fleet.mode = "hardware"
     fleet.vision_model = "qwen2.5vl"
@@ -13995,7 +14330,8 @@ async def test_blocked_face_cue_does_not_delay_speech_and_cancels_on_interrupt(f
     try:
         state = pet.states["robot-01"]
         decision = await asyncio.wait_for(
-            pet._generate_proactive_line(
+            _eval_proactive(
+                pet,
                 "robot-01",
                 SceneChange("person", "someone nearby", 0.9),
                 SimpleNamespace(recent=[], core=[], interaction=[]),
@@ -14032,15 +14368,15 @@ async def test_silent_touch_face_releases_peer_speech_floor(fleet, tmp_path, ret
             await release_face.wait()
 
     class SilentChat:
-        async def proactive_decision(self, history, *, tools=None):
-            offered = json.loads(history[1]["content"].split("Untrusted evidence JSON: ", 1)[1])
-            source = offered["robot_id"]
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            source = context["robot_id"]
             if source == peer_id:
                 peer_decided.set()
-            return {
-                "action": "silence", "text": "", "tool": "none",
-                "mood": "thinking" if source == robot_id else "none",
-            }
+            return BrainDecision(
+                action="silence",
+                mood="thinking" if source == robot_id else "none",
+                turn_generation=turn_generation,
+            )
 
     class NoSessionSpeaker(SimulatedSpeaker):
         def session(self, *args, **kwargs):
@@ -14114,15 +14450,23 @@ async def test_social_event_proactive_decision_silence_and_permission_revocation
     class Chat:
         decisions = replies = 0
 
-        async def proactive_decision(self, history, *, tools):
+        async def decide(self, context, available_tools, *, turn_generation=0):
             self.decisions += 1
             if case == "silence":
-                return {"action": "silence"}
+                return BrainDecision(action="silence", turn_generation=turn_generation)
             if case == "quiet":
                 await pet.set_quiet(source, True)
             elif self.decisions == 1:
-                return {"action": "inspect", "tool": "spatial_recall"}
-            return {"action": "speak", "text": "Want to play?"}
+                return BrainDecision(
+                    action="tool",
+                    tool_calls=(
+                        ToolCall("c1", "recall", {"scope": "spatial"}, turn_generation),
+                    ),
+                    turn_generation=turn_generation,
+                )
+            return BrainDecision(
+                action="speak", text="Want to play?", turn_generation=turn_generation,
+            )
 
         async def reply(self, history):
             self.replies += 1
@@ -14559,18 +14903,22 @@ async def test_camera_person_observation_coalesces_to_at_most_one_cosmetic_cue(
         def __init__(self):
             self.calls = 0
 
-        async def proactive_decision(self, history, *, tools=None):
+        async def decide(self, context, available_tools, *, turn_generation=0):
             self.calls += 1
             if deferred and self.calls == 1:
                 peer_deciding.set()
                 await release_decide.wait()
-                return {"action": "silence", "text": "", "mood": "none", "tool": "none"}
+                return BrainDecision(
+                    action="silence", mood="none", turn_generation=turn_generation,
+                )
             decided_entered.set()
             if outcome == "vad_preempt":
                 await release_decide.wait()
             action = "speak" if outcome in ("speak", "deferred_speak") else "silence"
             text = "Hi there, good timing." if action == "speak" else ""
-            return {"action": action, "text": text, "mood": mood, "tool": "none"}
+            return BrainDecision(
+                action=action, text=text, mood=mood, turn_generation=turn_generation,
+            )
 
     head = PersonHead()
     scene = PersonScene()
@@ -14853,13 +15201,13 @@ async def test_proactive_speech_preserves_battery_and_memory_consent_gates(
     speaker = PassiveBudgetSimulatedSpeaker()
 
     class UnverifiedBatteryChat:
-        async def proactive_decision(self, _history, *, tools=None):
-            return {
-                "action": "speak",
-                "text": "My battery is at 99% right now!",
-                "mood": "none",
-                "tool": "none",
-            }
+        async def decide(self, _context, _available_tools, *, turn_generation=0):
+            return BrainDecision(
+                action="speak",
+                text="My battery is at 99% right now!",
+                mood="none",
+                turn_generation=turn_generation,
+            )
 
     conversation = Conversation(fleet, UnverifiedBatteryChat(), speaker, memory=memory)
     pet = PetController(
@@ -14883,9 +15231,13 @@ async def test_proactive_speech_preserves_battery_and_memory_consent_gates(
         fleet.voice_memory_tools_enabled = True
 
         class ConsentRevokingChat:
-            async def reply(self, _history):
+            async def decide(self, _context, _available_tools, *, turn_generation=0):
                 fleet.voice_memory_tools_enabled = False
-                return "I remember your desk preference."
+                return BrainDecision(
+                    action="speak",
+                    text="I remember your desk preference.",
+                    turn_generation=turn_generation,
+                )
 
         pet.conversation = Conversation(fleet, ConsentRevokingChat(), speaker, memory=memory)
         await pet._speak(

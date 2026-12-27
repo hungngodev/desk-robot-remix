@@ -366,6 +366,21 @@ class SimulatedChat:
                 arguments={"target": active_target or "target"},
                 turn_generation=turn_generation,
             )
+        if "inspect" in tools and any(
+            k in lowered for k in ("battery", "voltage", "aux", "sensor", "pickup status", "status")
+        ):
+            aux_hit = any(k in lowered for k in ("battery", "voltage", "aux", "sensor"))
+            target = (
+                "pickup_status" if "pickup" in lowered
+                else "aux_status" if aux_hit
+                else "status"
+            )
+            return ToolCall(
+                call_id=f"sim-inspect-{turn_generation}",
+                name="inspect",
+                arguments={"target": target},
+                turn_generation=turn_generation,
+            )
         if "express" in tools and any(k in lowered for k in ("smile", "happy", "express")):
             return ToolCall(
                 call_id=f"sim-express-{turn_generation}",

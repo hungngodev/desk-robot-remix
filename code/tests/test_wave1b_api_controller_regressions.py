@@ -390,15 +390,19 @@ async def test_idle_group_stop_preserves_individual_remark_and_feedback(group_cl
             reached.set()
             await release.wait()
 
-    async def decide(history, *, tools=None):
+    from desk_robot.proactive_brain import BrainDecision
+
+    async def decide(context, available_tools, *, turn_generation=0):
         await pause("decision")
-        return {"action": "speak", "text": "Was that a clap?", "tool": "none"}
+        return BrainDecision(
+            action="speak", text="Was that a clap?", turn_generation=turn_generation,
+        )
 
     async def gated_say(*args, **kwargs):
         await pause("send")
         await say(*args, **kwargs)
 
-    owner.chat.proactive_decision = decide
+    owner.chat.decide = decide
     owner.speaker.say = gated_say
     event = await client.post(f"/v1/pet/{robot}/sound-event", json={"kind": "sound_clap"})
     assert event.json()["admitted"]

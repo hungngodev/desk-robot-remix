@@ -486,10 +486,16 @@ async def test_ollama_proactive_uses_real_json_schema_and_one_model_call():
         payload = json.loads(request.content)
         captured.append(payload)
         return httpx.Response(200, json={
-            "message": {"role": "assistant", "content": json.dumps({
-                "action": "inspect", "text": "", "tool": "status"
-            })}
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "function": {"name": "inspect", "arguments": {"target": "status"}},
+                }],
+            },
         })
+
+    from desk_robot.proactive_brain import ACTIVE_TOOLS
 
     settings = SimpleNamespace(
         model_endpoint=ModelEndpointConfig(url="http://ollama.local:11434", model="local"),
@@ -497,37 +503,42 @@ async def test_ollama_proactive_uses_real_json_schema_and_one_model_call():
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(handle)
     ) as client:
-        result = await OllamaChat(settings, client).proactive_decision([
-            {"role": "system", "content": "Private pet initiative policy"},
-            {"role": "user", "content": "Fresh authenticated sensor change"},
-        ])
-    assert result == {"action": "inspect", "text": "", "tool": "status"}
+        result = await OllamaChat(settings, client).decide(
+            {"robot_id": "robot-01", "role": "observation", "text": "Fresh sensor change"},
+            ACTIVE_TOOLS,
+            turn_generation=3,
+        )
+    assert result.action == "tool"
+    assert len(result.tool_calls) == 1
+    assert result.tool_calls[0].name == "inspect"
+    assert result.tool_calls[0].arguments == {"target": "status"}
+    assert result.turn_generation == 3
     assert len(captured) == 1
     query = captured[0]
-    assert query["format"]["properties"]["tool"]["enum"] == [
-        "none", "status", "aux_status"
-    ]
-    assert "drive" not in str(query["format"])
+    sent_tools = {t["function"]["name"] for t in query["tools"]}
+    assert sent_tools == set(ACTIVE_TOOLS)
+    assert "drive" not in sent_tools
     assert query["stream"] is False
     assert query["think"] is False
     assert query["messages"][0]["role"] == "system"
     assert query["messages"][1]["role"] == "user"
 
 
-@pytest.mark.parametrize("output", [
-    {"action": "inspect", "text": "Run motor!", "tool": "status"},
-    {"action": "inspect", "text": "", "tool": "drive"},
-    {"action": "speak", "text": "", "tool": "none"},
-    {"action": "silence", "text": "Something!", "tool": "none"},
-    {"action": "speak", "text": "Okay", "tool": "aux_status"},
-    {"action": "silence", "text": "", "tool": "drive"},
-    {"action": "speak", "text": "X" * 201, "tool": "none"},
+@pytest.mark.parametrize("message_payload", [
+    {"content": None},
+    {"content": 42},
+    {"content": json.dumps({"action": "drive", "text": "go"})},
+    {"content": json.dumps({"action": "speak", "text": 123})},
+    {"content": json.dumps([1, 2, 3])},
+    {"content": "", "tool_calls": "not-a-list"},
+    {"content": "", "tool_calls": [{"function": {"name": "drive", "arguments": {}}}]},
+    {"content": "", "tool_calls": [{"function": {"name": "inspect", "arguments": "bad-json"}}]},
 ])
-async def test_ollama_proactive_refuses_invalid_actions_and_tool_requests(output):
+async def test_ollama_proactive_refuses_invalid_actions_and_tool_requests(message_payload):
+    from desk_robot.proactive_brain import ACTIVE_TOOLS
+
     def handle(request):
-        return httpx.Response(200, json={
-            "message": {"content": json.dumps(output)}
-        })
+        return httpx.Response(200, json={"message": message_payload})
 
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(handle)
@@ -535,20 +546,23 @@ async def test_ollama_proactive_refuses_invalid_actions_and_tool_requests(output
         chat = OllamaChat(SimpleNamespace(
             model_endpoint=ModelEndpointConfig(url="http://ollama.local:11434", model="local"),
         ), client)
-        with pytest.raises(RuntimeError, match="Invalid proactive model decision"):
-            await chat.proactive_decision([
-                {"role": "user", "content": "A genuine visual change"}
-            ])
+        with pytest.raises(RuntimeError):
+            await chat.decide(
+                {"robot_id": "robot-01", "role": "observation", "text": "A genuine visual change"},
+                ACTIVE_TOOLS,
+            )
 
 
 @pytest.mark.parametrize(
     "raw_json",
     [
-        '{"action":"silence","action":"speak","text":"hi","tool":"none"}',
-        '{"action":"silence","text":"NaN","tool":"none","extra":NaN}',
+        '{"action":"silence","action":"speak","text":"hi"}',
+        '{"action":"silence","text":"NaN","extra":NaN}',
     ],
 )
 async def test_ollama_proactive_refuses_duplicate_keys_and_nonfinite_json(raw_json):
+    from desk_robot.proactive_brain import ACTIVE_TOOLS
+
     def handle(request):
         return httpx.Response(200, json={"message": {"content": raw_json}})
 
@@ -559,8 +573,11 @@ async def test_ollama_proactive_refuses_duplicate_keys_and_nonfinite_json(raw_js
             ),
             client,
         )
-        with pytest.raises(RuntimeError, match="Malformed proactive model decision"):
-            await chat.proactive_decision([{"role": "user", "content": "A genuine visual change"}])
+        with pytest.raises(RuntimeError, match="Malformed model decision"):
+            await chat.decide(
+                {"robot_id": "robot-01", "role": "observation", "text": "A genuine visual change"},
+                ACTIVE_TOOLS,
+            )
 
 
 async def test_existing_xiaozhi_speaker_keeps_human_barge_distinct_from_operator_quiet(

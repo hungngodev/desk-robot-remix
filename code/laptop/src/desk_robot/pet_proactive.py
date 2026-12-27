@@ -64,6 +64,14 @@ class ProactiveGrants:
     memory_revision: int | None
 
 
+class NoFreshProactiveEvidence(RuntimeError):
+    """Raised when no bounded fresh hardware/AUX telemetry is available."""
+
+
+class UnreachableProactiveAux(NoFreshProactiveEvidence):
+    """Raised when the optional AUX head endpoint cannot be reached."""
+
+
 def unavailable_proactive_aux(
     robot_id: str, *, reason: Literal["head_unreachable", "no_fresh_optional_evidence"],
 ) -> dict[str, Any]:

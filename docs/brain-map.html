@@ -360,7 +360,7 @@
 
   <div class="tabs" role="tablist" aria-label="Brain architecture views">
     <button class="tab" role="tab" id="tab-loop" aria-selected="true" aria-controls="panel-loop" data-tab="loop">1. Live Loop &amp; Turn Flow</button>
-    <button class="tab" role="tab" id="tab-tools" aria-selected="false" aria-controls="panel-tools" data-tab="tools" tabindex="-1">2. 6 Active Tools</button>
+    <button class="tab" role="tab" id="tab-tools" aria-selected="false" aria-controls="panel-tools" data-tab="tools" tabindex="-1">2. 7 Active Tools</button>
     <button class="tab" role="tab" id="tab-privacy" aria-selected="false" aria-controls="panel-privacy" data-tab="privacy" tabindex="-1">3. Privacy Fence &amp; Priority Ladder</button>
     <button class="tab" role="tab" id="tab-cas" aria-selected="false" aria-controls="panel-cas" data-tab="cas" tabindex="-1">4. Standing-Intent CAS &amp; Forgetting</button>
   </div>
@@ -368,7 +368,7 @@
   <div class="workspace">
     <main class="canvas-card">
       <div class="canvas-hint">
-        <span id="viewCaption">Unified decision loop: all triggers converge on TurnState → PetBrain → 6 tools → outputs.</span>
+        <span id="viewCaption">Unified decision loop: all triggers converge on TurnState → PetBrain → 7 tools → outputs.</span>
         <span style="font-family:var(--mono)">Single-pet first · file:// offline</span>
       </div>
 
@@ -429,9 +429,9 @@
             <g class="node active" data-node="loop-inputs" tabindex="0" role="button" aria-label="Inputs node">
               <rect class="box" x="28" y="56" width="152" height="84"/>
               <text class="title" x="40" y="80">Inputs &amp; Triggers</text>
-              <text class="sub" x="40" y="99">voice · camera · touch</text>
-              <text class="sub" x="40" y="114">body · room · activity</text>
-              <text class="sub" x="40" y="129">intents · ideas</text>
+              <text class="sub" x="40" y="99">voice-turn · camera</text>
+              <text class="sub" x="40" y="114">touch · body · room</text>
+              <text class="sub" x="40" y="129">activity · mac_attn</text>
             </g>
 
             <g class="node tone-danger" data-node="loop-bargein" tabindex="0" role="button" aria-label="Human barge-in and STOP node">
@@ -461,7 +461,7 @@
               <text class="title" x="406" y="80">PetBrain</text>
               <text class="sub" x="406" y="99">run_brain_turn()</text>
               <text class="sub" x="406" y="114">privacy fence check</text>
-              <text class="sub" x="406" y="129">BehaviorConstraints</text>
+              <text class="sub" x="406" y="129">live constraints sync</text>
             </g>
 
             <g class="node tone-purple" data-node="loop-model" tabindex="0" role="button" aria-label="Model adapter node">
@@ -472,10 +472,10 @@
               <text class="sub" x="606" y="129">shared BrainDecision contract</text>
             </g>
 
-            <g class="node tone-purple" data-node="loop-tools" tabindex="0" role="button" aria-label="6 Active Tools node">
+            <g class="node tone-purple" data-node="loop-tools" tabindex="0" role="button" aria-label="7 Active Tools node">
               <rect class="box" x="594" y="190" width="248" height="84"/>
-              <text class="title" x="606" y="214">ActiveToolRegistry (6 Tools)</text>
-              <text class="sub" x="606" y="233">READ ||  look · recall</text>
+              <text class="title" x="606" y="214">ActiveToolRegistry (7 Tools)</text>
+              <text class="sub" x="606" y="233">READ ||  look · inspect · recall</text>
               <text class="sub" x="606" y="248">WRITE →  express · remind</text>
               <text class="sub" x="606" y="263">         idea · approach</text>
             </g>
@@ -504,10 +504,10 @@
         </div>
       </section>
 
-      <!-- TAB 2: 6 ACTIVE TOOLS -->
+      <!-- TAB 2: 7 ACTIVE TOOLS -->
       <section class="panel" id="panel-tools" role="tabpanel" aria-labelledby="tab-tools" hidden>
         <div class="svg-wrap">
-          <svg class="diagram" viewBox="0 0 880 430" aria-label="Six active brain tools diagram">
+          <svg class="diagram" viewBox="0 0 880 430" aria-label="Seven active brain tools diagram">
             <rect class="zone" x="18" y="18" width="406" height="392"/>
             <text class="zone-label ok" x="32" y="38">CONCURRENT READ TOOLS (CANCELLED ON BARGE-IN)</text>
 
@@ -515,52 +515,60 @@
             <text class="zone-label" x="468" y="38">SERIAL WRITE TOOLS (ABORT IF turn_generation MOVES)</text>
 
             <g class="node tone-ok active" data-node="tool-look" tabindex="0" role="button" aria-label="look tool">
-              <rect class="box" x="38" y="64" width="366" height="128"/>
-              <text class="title" x="56" y="92">1. look(focus?, question?)</text>
-              <text class="sub" x="56" y="114">freshness-checked XIAO JPEG / multimodal hub</text>
-              <text class="sub" x="56" y="132">requires active camera consent in hardware mode</text>
-              <text class="sub" x="56" y="150">returns: source, captured, received_at</text>
-              <text class="sub" x="56" y="168">invariants: verified_motion=False</text>
+              <rect class="box" x="38" y="56" width="366" height="96"/>
+              <text class="title" x="56" y="80">1. look(focus?, question?)</text>
+              <text class="sub" x="56" y="98">freshness-checked XIAO JPEG / multimodal hub</text>
+              <text class="sub" x="56" y="114">requires active camera consent in hardware mode</text>
+              <text class="sub" x="56" y="130">returns: source, captured, received_at</text>
+              <text class="sub" x="56" y="144">invariants: verified_motion=False</text>
+            </g>
+
+            <g class="node tone-ok" data-node="tool-inspect" tabindex="0" role="button" aria-label="inspect tool">
+              <rect class="box" x="38" y="164" width="366" height="102"/>
+              <text class="title" x="56" y="188">2. inspect(target)</text>
+              <text class="sub" x="56" y="206">target: body | battery | room | aux_status</text>
+              <text class="sub" x="56" y="222">read-only live WROOM / battery / room telemetry</text>
+              <text class="sub" x="56" y="238">live_context &amp; room_context consent enforced</text>
+              <text class="sub" x="56" y="254">grounds proactive speech in fresh sensor truth</text>
             </g>
 
             <g class="node tone-ok" data-node="tool-recall" tabindex="0" role="button" aria-label="recall tool">
-              <rect class="box" x="38" y="218" width="366" height="162"/>
-              <text class="title" x="56" y="246">2. recall(mode=search|read, query?, event_ids?)</text>
-              <text class="sub" x="56" y="268">OpenClaw 2-step search-then-read on local SQLite</text>
-              <text class="sub" x="56" y="286">FTS5 + BM25 + ACT-R Petrov O(1) decay</text>
-              <text class="sub" x="56" y="304">search → compact snippets + standing intents</text>
-              <text class="sub" x="56" y="322">read   → full record detail for selected IDs</text>
-              <text class="sub" x="56" y="340">Q21: on remote endpoints, answer stays LOCAL</text>
-              <text class="sub" x="56" y="358">never leaks recalled text to remote prompts</text>
+              <rect class="box" x="38" y="278" width="366" height="120"/>
+              <text class="title" x="56" y="302">3. recall(mode=search|read, scope?)</text>
+              <text class="sub" x="56" y="320">scope: all | memory | spatial (OpenClaw 2-step)</text>
+              <text class="sub" x="56" y="336">FTS5 + BM25 + ACT-R Petrov O(1) + spatial map</text>
+              <text class="sub" x="56" y="352">search → snippets + intents · read → full records</text>
+              <text class="sub" x="56" y="368">Q21: remote endpoints keep recall answer LOCAL</text>
+              <text class="sub" x="56" y="384">never leaks recalled text to remote prompts</text>
             </g>
 
             <g class="node tone-purple" data-node="tool-express" tabindex="0" role="button" aria-label="express tool">
-              <rect class="box" x="474" y="64" width="368" height="74"/>
-              <text class="title" x="492" y="90">3. express(mood, style_update?)</text>
-              <text class="sub" x="492" y="109">/api/face + POST /api/expression_style</text>
-              <text class="sub" x="492" y="125">persists compact timing in NVS dr_expr (Q32)</text>
+              <rect class="box" x="474" y="56" width="368" height="76"/>
+              <text class="title" x="492" y="82">4. express(mood, style_update?)</text>
+              <text class="sub" x="492" y="101">/api/face + POST /api/expression_style</text>
+              <text class="sub" x="492" y="117">persists compact timing in NVS dr_expr (Q32)</text>
             </g>
 
             <g class="node" data-node="tool-remind" tabindex="0" role="button" aria-label="remind tool">
-              <rect class="box" x="474" y="152" width="368" height="82"/>
-              <text class="title" x="492" y="178">4. remind(op=create|update|cancel|list)</text>
-              <text class="sub" x="492" y="197">directed request only · scope: private|shared</text>
-              <text class="sub" x="492" y="213">Q10: unverified edits/cancels need Mac confirm</text>
-              <text class="sub" x="492" y="227">Q11: neutral cue on bystander presence</text>
+              <rect class="box" x="474" y="146" width="368" height="84"/>
+              <text class="title" x="492" y="172">5. remind(op=create|update|cancel|list)</text>
+              <text class="sub" x="492" y="191">directed request only · scope: private|shared</text>
+              <text class="sub" x="492" y="207">Q10: unverified edits/cancels need Mac confirm</text>
+              <text class="sub" x="492" y="221">Q11: neutral cue on bystander presence</text>
             </g>
 
             <g class="node" data-node="tool-idea" tabindex="0" role="button" aria-label="idea tool">
-              <rect class="box" x="474" y="248" width="368" height="68"/>
-              <text class="title" x="492" y="274">5. idea(op=save|revisit|retire)</text>
-              <text class="sub" x="492" y="293">expiring TTL thoughts · heartbeat revisit</text>
-              <text class="sub" x="492" y="308">zero obligation or motion authority (Q2/Q33)</text>
+              <rect class="box" x="474" y="244" width="368" height="70"/>
+              <text class="title" x="492" y="270">6. idea(op=save|revisit|retire)</text>
+              <text class="sub" x="492" y="289">expiring TTL thoughts · heartbeat revisit</text>
+              <text class="sub" x="492" y="304">zero obligation or motion authority (Q2/Q33)</text>
             </g>
 
             <g class="node tone-warn" data-node="tool-approach" tabindex="0" role="button" aria-label="approach tool">
-              <rect class="box" x="474" y="330" width="368" height="68"/>
-              <text class="title" x="492" y="356">6. approach(target, max_steps?)</text>
-              <text class="sub" x="492" y="375">spatial.plan_navigation → Coordinator.navigate</text>
-              <text class="sub" x="492" y="390">motion_enabled=True required · pickup_authorized=False</text>
+              <rect class="box" x="474" y="328" width="368" height="70"/>
+              <text class="title" x="492" y="354">7. approach(target, max_steps?)</text>
+              <text class="sub" x="492" y="373">spatial.plan_navigation → Coordinator.navigate</text>
+              <text class="sub" x="492" y="388">motion_enabled=True required · pickup_authorized=False</text>
             </g>
           </svg>
         </div>
@@ -805,13 +813,13 @@
     "loop-inputs": {
       kicker: "Live Loop · Triggers",
       title: "Inputs & Triggers",
-      body: "Voice utterances, camera changes, touch, body telemetry, room station readings, and activity reconsideration converge into one turn model.",
-      source: "pet.py · api_pet_routes.py · api_native_omni_routes.py",
+      body: "Signed voice turns (startToChat → forward_unified_turn() → POST /v1/pet/{id}/voice-turn), camera changes, touch, body telemetry, room station readings, opt-in Mac attention, and activity reconsideration converge into one turn model.",
+      source: "pet.py · api_pet_routes.py · desk_robot_bridge.py · install_overlay.py",
       contract: "InteractionTurn(role, text, priority, active_target, is_directed)",
-      safety: "motion_enabled=False on startup (Q7 L190553)",
+      safety: "motion_enabled=False on startup (Q7 L190553) · HMAC tool-token auth on voice-turn",
       bullets: [
         "pet_autostart_enabled=True never arms motors.",
-        "deep_focus and Mac attention are advisory only.",
+        "mac_attention_enabled=False by default (Q15); manual override expires after 300 s.",
         "Zero 'prefer silence' bias in proactive prompts."
       ]
     },
@@ -857,13 +865,13 @@
     "loop-petbrain": {
       kicker: "Live Loop · Orchestrator",
       title: "PetBrain (run_brain_turn)",
-      body: "Assembles character, preferences, local-only habits/ideas/mac_attention_advisory, executes up to max_tool_rounds, checks privacy fence, and verifies permission before speaking.",
-      source: "pet_brain.py::run_brain_turn",
+      body: "Single canonical loop for directed voice/CLI, live proactive (PetController._speak()), and simulation turns. Syncs live BehaviorConstraints, refreshes opt-in mac_attention, executes up to max_tool_rounds, checks privacy fence, and verifies permission before speaking.",
+      source: "pet_brain.py::run_brain_turn · pet.py",
       contract: "BrainDecision(action, text, mood, tool_calls, turn_generation)",
-      safety: "Rechecks quiet hours, timed silence, stop state before speech",
+      safety: "Rechecks quiet hours, consent, timed silence, and stop state before speech",
       bullets: [
-        "BehaviorConstraints are all inactive/lenient by default.",
-        "Remote endpoints strip PRIVATE_CONTEXT_KEYS.",
+        "BehaviorConstraints sync live on startup, POST /constraints, and undo (all inactive by default).",
+        "Remote endpoints strip PRIVATE_CONTEXT_KEYS; zero legacy proactive_decision() path.",
         "Outcome recorder stores cue/action/outcome metadata only."
       ]
     },
@@ -882,14 +890,14 @@
     },
     "loop-tools": {
       kicker: "Live Loop · Dispatch",
-      title: "ActiveToolRegistry (6 Tools)",
-      body: "Runs read-only tools (look, recall) concurrently and write tools (express, remind, idea, approach) serially, aborting if turn_generation advances.",
+      title: "ActiveToolRegistry (7 Tools)",
+      body: "Runs read-only tools (look, inspect, recall) concurrently and write tools (express, remind, idea, approach) serially, aborting if turn_generation advances.",
       source: "proactive_brain.py::ActiveToolRegistry · pet_brain.py",
       contract: "TOOL_SCHEMAS (Hermes-style typed JSON schemas)",
       safety: "approach never authorizes pickup (pickup_authorized=False)",
       bullets: [
-        "remind requires turn.is_directed=True.",
-        "approach requires motion_enabled=True and anchored pose.",
+        "inspect grounds proactive turns in fresh body/battery/room/aux telemetry.",
+        "remind requires turn.is_directed=True; approach requires motion_enabled=True.",
         "Q21: recall answers stay local on remote endpoints."
       ]
     },
@@ -909,10 +917,10 @@
     "loop-speaker": {
       kicker: "Live Loop · Audio & Log",
       title: "MAX98357A + Outcome Log",
-      body: "Per-device speaker_lock_for(device_id) isolates audio across pets while strictly serializing one head. Tracks playback_completed_seq to confirm playback separately from transmission.",
-      source: "desk_robot_bridge.py · desk_robot_sense.cc · memory.py",
+      body: "Per-device speaker_lock_for(device_id) isolates audio across pets while strictly serializing one head. KokoroHeadSpeaker snapshots and polls playback_completed_seq (handling uint32 wrap) to confirm physical playback separately from transmission.",
+      source: "speech_adapters.py::KokoroHeadSpeaker · desk_robot_bridge.py · desk_robot_sense.cc",
       contract: "playback_completed_seq in /api/status · 7-day outcome TTL",
-      safety: "Unconfirmed delivery becomes ambiguous (never blind repeat)",
+      safety: "Unconfirmed delivery becomes ambiguous (never blind repeat); bridge /speak stays physical_playback_verified=False",
       bullets: [
         "pet._speech_tasks[robot_id] replaces single global speech task.",
         "Kokoro local TTS at 32 kHz MAX98357A output.",
@@ -933,32 +941,45 @@
       ]
     },
     "tool-look": {
-      kicker: "Active Tool 1 / 6 · Read",
+      kicker: "Active Tool 1 / 7 · Read",
       title: "look(focus?, question?)",
       body: "Inspects the freshest frame from the multimodal hub or head snapshot endpoint, enforcing hardware camera consent and freshness checks.",
       source: "pet_brain.py::handle_look",
-      contract: "Read-only · runs concurrently with recall",
+      contract: "Read-only · runs concurrently with inspect and recall",
       safety: "verified_motion=False · requires active camera consent",
       bullets: [
         "Yields immediately to P1 human speech onset.",
         "No passive background media streaming to remote hosts."
       ]
     },
+    "tool-inspect": {
+      kicker: "Active Tool 2 / 7 · Read",
+      title: "inspect(target)",
+      body: "Reads live freshness-checked body, battery, room-station, or optional aux_status telemetry during proactive and directed turns without mutating robot state.",
+      source: "pet_brain.py::handle_inspect · proactive_brain.py",
+      contract: "target: body | battery | room | aux_status (concurrent read-only)",
+      safety: "Enforces live_context and room_context consent; rejects stale cache",
+      bullets: [
+        "Replaces legacy proactive inspect branch inside one canonical loop.",
+        "Grounds truthfulness vetoes so claims match observed telemetry.",
+        "Cancels immediately if turn_generation advances on barge-in."
+      ]
+    },
     "tool-recall": {
-      kicker: "Active Tool 2 / 6 · Read",
-      title: "recall(mode=search|read)",
+      kicker: "Active Tool 3 / 7 · Read",
+      title: "recall(mode=search|read, scope?)",
       body: "OpenClaw 2-step search-then-read retrieval against per-pet SQLite (FTS5 + BM25 + ACT-R Petrov O(1) decay) plus active standing intents and spatial sightings.",
       source: "pet_brain.py::handle_recall · memory.py",
-      contract: "mode='search' (compact hits) → mode='read' (full records)",
+      contract: "mode='search'|'read' · scope='all'|'memory'|'spatial'",
       safety: "Q21: stays strictly local even on remote endpoints",
       bullets: [
         "Prevents prompt bloat by fetching snippets before full records.",
-        "Excludes recalled memory text from subsequent remote prompts.",
-        "Whole-label locator match preserves numbered locations."
+        "scope='spatial' queries anchored sightings and historical scene context.",
+        "Excludes recalled memory text from subsequent remote prompts."
       ]
     },
     "tool-express": {
-      kicker: "Active Tool 3 / 6 · Write",
+      kicker: "Active Tool 4 / 7 · Write",
       title: "express(mood, style_update?)",
       body: "Triggers immediate head face mood via /api/face and optionally persists compact ExpressionStyle timing preferences via POST /api/expression_style (NVS dr_expr).",
       source: "pet_brain.py::handle_express · expression_policy.py",
@@ -970,7 +991,7 @@
       ]
     },
     "tool-remind": {
-      kicker: "Active Tool 4 / 6 · Write",
+      kicker: "Active Tool 5 / 7 · Write",
       title: "remind(op=create|update|cancel|list)",
       body: "Full CRUD for durable standing intents persisted in SQLite. Scoped to owning robot_id; survives restart and executes via atomic CAS delivery.",
       source: "pet_brain.py::handle_remind · memory.py",
@@ -983,7 +1004,7 @@
       ]
     },
     "tool-idea": {
-      kicker: "Active Tool 5 / 6 · Write",
+      kicker: "Active Tool 6 / 7 · Write",
       title: "idea(op=save|revisit|retire)",
       body: "Stores, revisits on heartbeat, or retires short-lived expiring ideas without turning curiosity into obligations or permissions.",
       source: "pet_brain.py::handle_idea · memory.py",
@@ -995,7 +1016,7 @@
       ]
     },
     "tool-approach": {
-      kicker: "Active Tool 6 / 6 · Write",
+      kicker: "Active Tool 7 / 7 · Write",
       title: "approach(target, max_steps?)",
       body: "Plans a safe desk route via spatial.plan_navigation() and calls bounded Coordinator.navigate() when motion is active, pose anchored, and route clear.",
       source: "pet_brain.py::handle_approach · controller.py",
@@ -1178,8 +1199,8 @@
   };
 
   var CAPTIONS = {
-    loop: "Unified decision loop: all triggers converge on TurnState → PetBrain → 6 tools → outputs.",
-    tools: "6 canonical active tools: 2 concurrent reads (look, recall) + 4 serial writes (express, remind, idea, approach).",
+    loop: "Unified decision loop: all triggers converge on TurnState → PetBrain → 7 tools → outputs.",
+    tools: "7 canonical active tools: 3 concurrent reads (look, inspect, recall) + 4 serial writes (express, remind, idea, approach).",
     privacy: "Pipecat numeric priority ladder (0 > 1 > 2 > 3) and hard remote-URL privacy fence with Q21 local recall.",
     cas: "Atomic SQLite CAS state machine for standing intents and single-transaction linked forgetting cascade."
   };

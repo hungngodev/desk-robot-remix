@@ -29,6 +29,9 @@ class NoneChat:
     async def reply(self, history):
         raise AssertionError("Quiet handling test must never call LLM")
 
+    async def decide(self, context, available_tools, *, turn_generation=0):
+        raise AssertionError("Quiet handling test must never call LLM")
+
 
 class NoneVision:
     async def compare(self, before, after):

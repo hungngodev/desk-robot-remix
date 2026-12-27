@@ -11,6 +11,7 @@ import asyncio
 import base64
 import copy
 import hashlib
+import hmac
 import inspect
 import ipaddress
 import json
@@ -23,6 +24,7 @@ import threading
 import time
 import wave
 from collections import deque
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
@@ -2080,48 +2082,28 @@ def _voice_selector_wired(device: str) -> bool:
     )
 
 
-def unified_brain_routing_enabled() -> bool:
-    """True only when unified Mac /v1/pet/{robot_id}/turn routing is opted in."""
-    return os.environ.get("DESK_ROBOT_UNIFIED_BRAIN_ENABLED", "").strip().lower() in {
-        "1", "true", "yes",
-    }
+def _is_valid_bridge_token(value: str) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) >= 24
+        and re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", value) is not None
+    )
 
 
-async def forward_unified_turn(
-    robot_id: str,
-    text: str,
-    *,
-    role: str = "human",
-    active_target: str | None = None,
-    is_directed: bool = True,
-    priority: int = 1,
-    base_url: str | None = None,
-    token: str | None = None,
-    timeout_s: float = 15.0,
-) -> dict[str, object] | None:
-    """Forward a turn to the Mac's POST /v1/pet/{robot_id}/turn when configured.
-
-    Returns None when unified brain routing is disabled. Raises ValueError for
-    invalid input or unsafe target URLs and aiohttp.ClientError on transport faults.
-    """
-    if not unified_brain_routing_enabled():
-        return None
-    if not isinstance(robot_id, str) or re.fullmatch(r"[A-Za-z0-9_-]{1,64}", robot_id) is None:
-        raise ValueError("Invalid robot_id for unified brain turn")
-    if not isinstance(text, str) or not 1 <= len(text.strip()) <= 800:
-        raise ValueError("Unified turn text must be 1..800 characters")
-    if role not in ("human", "observation", "initiative"):
-        raise ValueError("Invalid unified turn role")
-    if type(priority) is not int or not 0 <= priority <= 3:
-        raise ValueError("Unified turn priority must be an int in 0..3")
-    if type(is_directed) is not bool:
-        raise ValueError("is_directed must be a bool")
+def _validated_loopback_coordinator_url(base_url: str | None = None) -> str:
     raw_url = (
         base_url if base_url is not None else os.environ.get("DESK_ROBOT_COORDINATOR_URL", "")
     ).strip().rstrip("/")
     parsed = urlsplit(raw_url)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise ValueError("DESK_ROBOT_COORDINATOR_URL must be an explicit http(s) URL")
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("DESK_ROBOT_COORDINATOR_URL must be an explicit loopback http(s) URL")
     host = parsed.hostname.strip("[]").lower()
     is_loopback = host == "localhost"
     if not is_loopback:
@@ -2131,28 +2113,158 @@ async def forward_unified_turn(
             is_loopback = False
     if not is_loopback:
         raise ValueError("Unified brain turn routing requires a loopback Mac coordinator URL")
+    return raw_url
+
+
+def _voice_turn_receipt_headers(
+    signing_token: str,
+    robot_id: str,
+    device_id: str,
+    generation: int,
+    path: str,
+    body_sha256: str,
+) -> dict[str, str]:
+    if type(generation) is not int or not 0 <= generation <= 0x7FFFFFFFFFFFFFFF:
+        raise ValueError("Invalid Xiaozhi voice turn generation")
+    issued_us = time.monotonic_ns() // 1000
+    receipt_id = secrets.token_hex(16)
+    message = json.dumps(
+        [
+            2,
+            robot_id,
+            device_id,
+            generation,
+            "POST",
+            path,
+            "",
+            body_sha256,
+            issued_us,
+            receipt_id,
+        ],
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("ascii")
+    signature = hmac.new(
+        signing_token.encode("utf-8"),
+        message,
+        hashlib.sha256,
+    ).hexdigest()
+    return {
+        "X-Desk-Robot-Tool-Receipt": "1",
+        "X-Desk-Robot-Tool-Receipt-Id": receipt_id,
+        "X-Desk-Robot-Tool-Receipt-At-Us": str(issued_us),
+        "X-Desk-Robot-Tool-Receipt-Device": device_id,
+        "X-Desk-Robot-Tool-Receipt-Generation": str(generation),
+        "X-Desk-Robot-Tool-Receipt-Signature": signature,
+    }
+
+
+def unified_turn_configured() -> bool:
+    """True when loopback Mac coordinator URL and distinct tool/speech tokens are set."""
+    try:
+        _validated_loopback_coordinator_url()
+    except ValueError:
+        return False
+    tool_token = os.environ.get("DESK_ROBOT_TOOL_TOKEN", "").strip()
+    speech_token = os.environ.get("DESK_ROBOT_SPEECH_TOKEN", "").strip()
+    return (
+        _is_valid_bridge_token(tool_token)
+        and _is_valid_bridge_token(speech_token)
+        and not secrets.compare_digest(tool_token, speech_token)
+    )
+
+
+async def forward_unified_turn(
+    robot_id: str,
+    text: str,
+    *,
+    device_id: str,
+    voice_turn_generation: int,
+    active_target: str | None = None,
+    base_url: str | None = None,
+    tool_token: str | None = None,
+    signing_token: str | None = None,
+    timeout_s: float = 15.0,
+    current_check: Callable[[], bool] | None = None,
+) -> dict[str, object] | None:
+    """Forward a registered voice turn to Mac POST /v1/pet/{robot_id}/voice-turn.
+
+    Authenticates strictly with DESK_ROBOT_TOOL_TOKEN + HMAC receipt signed by
+    DESK_ROBOT_SPEECH_TOKEN (never DESK_ROBOT_OPERATOR_TOKEN). Returns None if
+    superseded by a newer turn or reconnect.
+    """
+    if not isinstance(robot_id, str) or re.fullmatch(r"[A-Za-z0-9_-]{1,64}", robot_id) is None:
+        raise ValueError("Invalid robot_id for unified brain turn")
+    if (
+        not isinstance(text, str)
+        or "\x00" in text
+        or not 1 <= len(text.strip()) <= 800
+    ):
+        raise ValueError("Unified turn text must be 1..800 characters")
+    if (
+        not isinstance(device_id, str)
+        or not 1 <= len(device_id.strip()) <= 64
+        or "\x00" in device_id
+    ):
+        raise ValueError("Invalid device_id for unified brain turn")
+    if (
+        type(voice_turn_generation) is not int
+        or not 0 <= voice_turn_generation <= 0x7FFFFFFFFFFFFFFF
+    ):
+        raise ValueError("Invalid voice_turn_generation for unified brain turn")
+    raw_url = _validated_loopback_coordinator_url(base_url)
     auth_token = (
-        token if token is not None else os.environ.get("DESK_ROBOT_OPERATOR_TOKEN", "")
+        tool_token if tool_token is not None else os.environ.get("DESK_ROBOT_TOOL_TOKEN", "")
     ).strip()
-    if not auth_token:
-        raise ValueError("DESK_ROBOT_OPERATOR_TOKEN is required for unified brain turn routing")
+    receipt_key = (
+        signing_token
+        if signing_token is not None
+        else os.environ.get("DESK_ROBOT_SPEECH_TOKEN", "")
+    ).strip()
+    if (
+        not _is_valid_bridge_token(auth_token)
+        or not _is_valid_bridge_token(receipt_key)
+        or secrets.compare_digest(auth_token, receipt_key)
+    ):
+        raise ValueError(
+            "Valid distinct DESK_ROBOT_TOOL_TOKEN and DESK_ROBOT_SPEECH_TOKEN are required"
+        )
+    if callable(current_check) and not current_check():
+        return None
+    clean_target = (
+        active_target.strip()[:80]
+        if isinstance(active_target, str) and active_target.strip()
+        else None
+    )
     payload: dict[str, object] = {
         "text": text.strip(),
-        "role": role,
-        "active_target": active_target[:80] if isinstance(active_target, str) else None,
-        "is_directed": is_directed,
-        "priority": priority,
+        "active_target": clean_target,
     }
-    url = f"{raw_url}/v1/pet/{robot_id}/turn"
+    raw_body = json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    body_sha256 = hashlib.sha256(raw_body).hexdigest()
+    path = f"/v1/pet/{robot_id}/voice-turn"
+    url = f"{raw_url}{path}"
     headers = {
         "Authorization": f"Bearer {auth_token}",
         "Content-Type": "application/json",
+        **_voice_turn_receipt_headers(
+            receipt_key,
+            robot_id,
+            device_id.strip(),
+            voice_turn_generation,
+            path,
+            body_sha256,
+        ),
     }
     timeout = aiohttp.ClientTimeout(total=timeout_s)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.post(url, json=payload, headers=headers) as resp:
+    async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
+        async with session.post(url, data=raw_body, headers=headers) as resp:
+            if callable(current_check) and not current_check():
+                return None
             resp.raise_for_status()
             body = await resp.json(loads=loads_strict)
+            if callable(current_check) and not current_check():
+                return None
             if not isinstance(body, dict):
                 raise RuntimeError("Unified brain turn returned non-object JSON")
             return body

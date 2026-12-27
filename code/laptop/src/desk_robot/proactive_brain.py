@@ -61,16 +61,19 @@ PROACTIVE_EXTENDED_TOOLS: tuple[str, ...] = (
 
 # --- Unified Single-Pet Brain Core Contracts ---
 
-ActiveToolName = Literal["look", "recall", "express", "remind", "idea", "approach"]
+ActiveToolName = Literal[
+    "look", "inspect", "recall", "express", "remind", "idea", "approach",
+]
 ACTIVE_TOOLS: tuple[ActiveToolName, ...] = (
     "look",
+    "inspect",
     "recall",
     "express",
     "remind",
     "idea",
     "approach",
 )
-_READ_ONLY_ACTIVE_TOOLS: frozenset[str] = frozenset({"look", "recall"})
+_READ_ONLY_ACTIVE_TOOLS: frozenset[str] = frozenset({"look", "inspect", "recall"})
 PRIVATE_CONTEXT_KEYS: frozenset[str] = frozenset({
     "memories",
     "memory_recall",
@@ -114,6 +117,25 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
             "additionalProperties": False,
         },
     },
+    "inspect": {
+        "description": (
+            "Read-only check of live robot hardware or job telemetry "
+            "(status, aux_status, or pickup_status) before stating any "
+            "battery, voltage, sensor, dock, or pickup fact."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "enum": ["status", "aux_status", "pickup_status"],
+                    "description": "Bounded read-only telemetry target to inspect.",
+                },
+            },
+            "required": ["target"],
+            "additionalProperties": False,
+        },
+    },
     "recall": {
         "description": (
             "Two-step local memory lookup: search returns compact snippets, "
@@ -123,6 +145,14 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
             "type": "object",
             "properties": {
                 "op": {"type": "string", "enum": ["search", "read"], "default": "search"},
+                "scope": {
+                    "type": "string",
+                    "enum": ["all", "memory", "spatial"],
+                    "default": "all",
+                    "description": (
+                        "Recall scope: all (memory + spatial), memory only, or spatial only."
+                    ),
+                },
                 "query": {
                     "type": ["string", "null"],
                     "maxLength": 240,
@@ -257,7 +287,7 @@ class InteractionTurn:
 
 @dataclass(frozen=True, slots=True)
 class ToolCall:
-    """Structured call targeting one of the 6 active brain tools."""
+    """Structured call targeting one of the 7 active brain tools."""
 
     call_id: str
     name: ActiveToolName
@@ -402,7 +432,7 @@ ActiveToolHandler = Callable[[ToolCall, InteractionTurn], Awaitable[Mapping[str,
 
 
 class ActiveToolRegistry:
-    """Unified registry and concurrent read executor for the 6 active brain tools."""
+    """Unified registry and concurrent read executor for the 7 active brain tools."""
 
     def __init__(self, handlers: Mapping[ActiveToolName, ActiveToolHandler] | None = None) -> None:
         self._handlers: dict[ActiveToolName, ActiveToolHandler] = dict(handlers or {})

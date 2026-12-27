@@ -11,7 +11,7 @@ from collections.abc import Callable
 from dataclasses import asdict
 from typing import Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -73,6 +73,14 @@ class BrainTurnRequest(BaseModel):
     active_target: str | None = Field(default=None, max_length=80)
     is_directed: bool = True
     priority: int = Field(default=PRIORITY_HUMAN_SPEECH, strict=True, ge=0, le=3)
+
+
+class VoiceBrainTurnRequest(BaseModel):
+    """Tool-authenticated voice turn request; role, priority, and permissions are server-locked."""
+
+    model_config = ConfigDict(extra="forbid")
+    text: str = Field(min_length=1, max_length=800)
+    active_target: str | None = Field(default=None, max_length=80)
 
 
 class ForgetContextRequest(BaseModel):
@@ -216,9 +224,13 @@ def register_pet_routes(
     *,
     settings: Settings | None = None,
     operator: Callable[..., object] | None = None,
+    authorize: Callable[..., object] | None = None,
+    requested_tool_context: Callable[..., object] | None = None,
+    current_tool_context: Callable[..., None] | None = None,
 ) -> None:
-    """Register authenticated operator routes for pet profiles, outcomes, and reminders."""
+    """Register authenticated operator and tool-scoped pet routes."""
     op_dep = operator if operator is not None else _default_operator_dependency(app, ingress)
+    auth_dep = authorize if authorize is not None else op_dep
 
     def _require_robot(active_settings: Settings | None, memory: object, robot_id: str):
         if active_settings is not None:
@@ -353,9 +365,17 @@ def register_pet_routes(
             raise HTTPException(422, str(exc)) from exc
         return _serialize_behavior(profile)
 
+    def _sync_pet_constraints(active_runtime: object, robot_id: str) -> None:
+        pet = getattr(active_runtime, "pet", None)
+        sync_fn = getattr(pet, "sync_behavior_constraints", None) if pet is not None else None
+        if callable(sync_fn):
+            sync_fn(robot_id)
+
     @app.post("/v1/pet/{robot_id}/behavior/undo", dependencies=[Depends(op_dep)])
     async def undo_pet_behavior(robot_id: str, request: BehaviorUndoRequest):
-        _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
+        active_runtime, active_settings, memory = _resolve_runtime_and_settings(
+            app, runtime, settings,
+        )
         _require_robot(active_settings, memory, robot_id)
         try:
             profile = await _run_memory(
@@ -365,6 +385,7 @@ def register_pet_routes(
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
+        _sync_pet_constraints(active_runtime, robot_id)
         return _serialize_behavior(profile)
 
     @app.post("/v1/pet/{robot_id}/habits/reset", dependencies=[Depends(op_dep)])
@@ -476,6 +497,65 @@ def register_pet_routes(
             "motor_authorized": False,
         }
 
+    @app.post("/v1/pet/{robot_id}/voice-turn", dependencies=[Depends(auth_dep)])
+    async def pet_voice_brain_turn(
+        robot_id: str,
+        request: VoiceBrainTurnRequest,
+        http_request: Request,
+    ):
+        if not callable(requested_tool_context) or not callable(current_tool_context):
+            raise HTTPException(503, "Voice tool authentication unavailable")
+        owner = requested_tool_context(http_request, robot_id)
+        if owner is None:
+            raise HTTPException(403, "Signed voice tool receipt required")
+        current_tool_context(owner, robot_id, "Voice brain turn receipt missing or superseded")
+        active_runtime, active_settings, memory = _resolve_runtime_and_settings(
+            app, runtime, settings,
+        )
+        _require_robot(active_settings, memory, robot_id)
+        pet = getattr(active_runtime, "pet", None)
+        run_turn = getattr(pet, "run_brain_turn", None)
+        if pet is None or not callable(run_turn):
+            raise HTTPException(503, "Pet brain controller unavailable")
+        turn_states = getattr(pet, "turn_states", {})
+        if robot_id in turn_states:
+            snap = turn_states[robot_id].on_human_speech_onset()
+            turn_gen = snap.value
+            active_target = request.active_target or snap.active_target
+        else:
+            turn_gen = 0
+            active_target = request.active_target
+        turn = InteractionTurn(
+            robot_id=robot_id,
+            turn_generation=turn_gen,
+            role="human",
+            text=request.text,
+            priority=PRIORITY_HUMAN_SPEECH,
+            active_target=active_target,
+            is_directed=True,
+        )
+        try:
+            decision = await run_turn(robot_id, turn)
+        except KeyError as exc:
+            raise HTTPException(404, "Robot not found") from exc
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(503, str(exc)) from exc
+        current_tool_context(owner, robot_id, "Voice brain turn superseded during execution")
+        return {
+            "robot_id": robot_id,
+            "action": decision.action,
+            "text": decision.text,
+            "mood": decision.mood,
+            "active_target": decision.active_target,
+            "turn_generation": decision.turn_generation,
+            "tool_calls": [
+                {"call_id": c.call_id, "name": c.name, "arguments": dict(c.arguments)}
+                for c in decision.tool_calls
+            ],
+            "motor_authorized": False,
+            "pickup_authorized": False,
+        }
+
     @app.post("/v1/pet/{robot_id}/forget", dependencies=[Depends(op_dep)])
     async def pet_forget_context(robot_id: str, request: ForgetContextRequest):
         _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
@@ -504,11 +584,15 @@ def register_pet_routes(
             app_switch_count=request.app_switch_count,
             focus_active=request.focus_active,
         )
-        store = getattr(pet, "mac_attention", None)
-        if not isinstance(store, dict):
-            store = {}
-            pet.mac_attention = store
-        store[robot_id] = signal
+        setter = getattr(pet, "set_manual_mac_attention", None)
+        if callable(setter):
+            setter(robot_id, signal)
+        else:
+            store = getattr(pet, "mac_attention", None)
+            if not isinstance(store, dict):
+                store = {}
+                pet.mac_attention = store
+            store[robot_id] = signal
         return {
             "robot_id": robot_id,
             "advisory_only": True,
@@ -624,7 +708,9 @@ def register_pet_routes(
 
     @app.post("/v1/pet/{robot_id}/constraints", dependencies=[Depends(op_dep)])
     async def update_pet_constraints(robot_id: str, request: ConstraintsUpdateRequest):
-        _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
+        active_runtime, active_settings, memory = _resolve_runtime_and_settings(
+            app, runtime, settings,
+        )
         robot = _require_robot(active_settings, memory, robot_id)
         current = await _run_memory(
             memory.get_effective_behavior, robot_id, _default_character(robot),
@@ -649,6 +735,7 @@ def register_pet_routes(
             raise HTTPException(409, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
+        _sync_pet_constraints(active_runtime, robot_id)
         return {
             "robot_id": robot_id,
             "revision": saved.revision,

@@ -172,14 +172,21 @@ async def test_deep_focus_social_peer_segment_fences_and_exempt_battery_speech(
     entered_gen = asyncio.Event()
     release_gen = asyncio.Event()
 
+    from desk_robot.proactive_brain import BrainDecision
+
     class GatedChat:
         def __init__(self):
             self.replies = 0
 
-        async def proactive_decision(self, _history, *, tools=None):
+        async def decide(self, _context, _available_tools, *, turn_generation=0):
             entered_gen.set()
             await release_gen.wait()
-            return {"action": "speak", "text": "Look at that key!", "mood": "none", "tool": "none"}
+            return BrainDecision(
+                action="speak",
+                text="Look at that key!",
+                mood="none",
+                turn_generation=turn_generation,
+            )
 
         async def reply(self, _history):
             self.replies += 1
@@ -754,9 +761,11 @@ async def test_b02_pet_controller_live_proactive_bid_lifecycle_and_restart(
     from contextlib import asynccontextmanager
 
     from desk_robot import pet as pet_module
+    from desk_robot import pet_brain as pet_brain_module
     from desk_robot.conversation import Conversation
     from desk_robot.memory import MemoryStore
     from desk_robot.pet import PetController, SceneChange
+    from desk_robot.proactive_brain import BrainDecision
     from desk_robot.simulator import SimulatedScene, SimulatedSpeaker
 
     clock = [1000.0]
@@ -764,15 +773,20 @@ async def test_b02_pet_controller_live_proactive_bid_lifecycle_and_restart(
     monkeypatch.setattr(pet_module.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(pet_module.time, "time", lambda: wall[0])
     monkeypatch.setattr(pet_module, "continuous_monotonic", lambda: clock[0])
+    monkeypatch.setattr(pet_brain_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(pet_brain_module.time, "time", lambda: wall[0])
+    monkeypatch.setattr(pet_brain_module, "continuous_monotonic", lambda: clock[0])
 
     reply_text = [""]
     block_floor = [False]
 
     class Chat:
-        async def proactive_decision(self, history, *, tools=None):
+        async def decide(self, context, available_tools, *, turn_generation=0):
             if not reply_text[0]:
-                return {"action": "silent", "text": "", "tool": "none"}
-            return {"action": "speak", "text": reply_text[0], "tool": "none"}
+                return BrainDecision(action="silence", turn_generation=turn_generation)
+            return BrainDecision(
+                action="speak", text=reply_text[0], turn_generation=turn_generation,
+            )
 
     class TrackedSpeaker(SimulatedSpeaker):
         last_playback_confirmed = False
@@ -953,6 +967,7 @@ async def test_b02_pet_controller_live_proactive_bid_lifecycle_and_restart(
 @pytest.mark.asyncio
 async def test_feedback_waits_for_bid_transmission(fleet, tmp_path, monkeypatch, pending_stage):
     from desk_robot.pet import continuous_monotonic
+    from desk_robot.proactive_brain import BrainDecision
     from desk_robot.simulator import SimulatedScene
 
     rid = "robot-01"
@@ -963,12 +978,16 @@ async def test_feedback_waits_for_bid_transmission(fleet, tmp_path, monkeypatch,
     model_silent = pending_stage == "model"
 
     class Chat:
-        async def proactive_decision(self, history, *, tools=None):
+        async def decide(self, context, available_tools, *, turn_generation=0):
             if model_silent:
                 pending.set()
                 await release_pending.wait()
-                return {"action": "silent", "text": "", "tool": "none"}
-            return {"action": "speak", "text": "Want me to check the desk?", "tool": "none"}
+                return BrainDecision(action="silence", turn_generation=turn_generation)
+            return BrainDecision(
+                action="speak",
+                text="Want me to check the desk?",
+                turn_generation=turn_generation,
+            )
 
     class Speaker(SimulatedSpeaker):
         async def say(self, robot, text, *, permission_check=None):
@@ -1048,7 +1067,9 @@ async def test_bid_feedback_uses_bridge_send_before_lease_release(
     from unittest.mock import patch
 
     from desk_robot import pet as pet_module
+    from desk_robot import pet_brain as pet_brain_module
     from desk_robot.pet import continuous_monotonic
+    from desk_robot.proactive_brain import BrainDecision
     from desk_robot.simulator import SimulatedScene
     from desk_robot.speech_adapters import KokoroHeadSpeaker
     from fastapi import FastAPI
@@ -1098,8 +1119,10 @@ async def test_bid_feedback_uses_bridge_send_before_lease_release(
         }
 
     class Chat:
-        async def proactive_decision(self, history, *, tools=None):
-            return {"action": "speak", "text": "Want a desk update?", "tool": "none"}
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            return BrainDecision(
+                action="speak", text="Want a desk update?", turn_generation=turn_generation,
+            )
 
     memory = MemoryStore(tmp_path / "memory", [r.id for r in fleet.robots])
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client:
@@ -1118,7 +1141,12 @@ async def test_bid_feedback_uses_bridge_send_before_lease_release(
                 def with_bad_sample():
                     # The authoritative permission and transport clocks still
                     # run normally. Fail only Pet's optional handoff sample.
-                    with patch.object(pet_module, "time", SimpleNamespace(monotonic=bad_sample)):
+                    with (
+                        patch.object(pet_module, "time", SimpleNamespace(monotonic=bad_sample)),
+                        patch.object(
+                            pet_brain_module, "time", SimpleNamespace(monotonic=bad_sample),
+                        ),
+                    ):
                         on_transmitted()
 
                 return await original_say(*args, on_transmitted=with_bad_sample, **kwargs)
@@ -1268,9 +1296,13 @@ async def test_b02_native_omni_heard_route_and_hardware_consent_revoke(
             "Want me to look for your keys?",
         ])
 
+        from desk_robot.proactive_brain import BrainDecision
+
         class AskChat:
-            async def proactive_decision(self, history, *, tools=None):
-                return {"action": "speak", "text": next(lines), "tool": "none"}
+            async def decide(self, context, available_tools, *, turn_generation=0):
+                return BrainDecision(
+                    action="speak", text=next(lines), turn_generation=turn_generation,
+                )
 
         pet.conversation.speaker = ConfirmSpeaker()
         pet.conversation.chat = AskChat()
@@ -1508,10 +1540,12 @@ async def _run_drx3218_schedule(
         conversation,
         memory,
         multimodal,
+        pet_brain,
         sleep_clock,
     )
     from desk_robot import pet as pet_module
     from desk_robot.api import create_app
+    from desk_robot.proactive_brain import BrainDecision, ToolCall
 
     run_fleet = copy.deepcopy(fleet)
 
@@ -1526,7 +1560,7 @@ async def _run_drx3218_schedule(
         "time": lambda: clocks["wall"],
     })
     for module in (api_native_omni_routes, attention, config, conversation,
-                   memory, multimodal, pet_module):
+                   memory, multimodal, pet_module, pet_brain):
         monkeypatch.setattr(module, "time", clock)
     monkeypatch.setattr(
         sleep_clock, "continuous_monotonic_sample", lambda: (clocks["cont"], True),
@@ -1617,13 +1651,29 @@ async def _run_drx3218_schedule(
         )
 
         class GatedChat:
-            async def proactive_decision(self, history, *, tools=None):
-                _ = history
-                if tools and mode["tool"] == "aux_status":
-                    return {"action": "inspect", "text": "", "tool": "aux_status"}
+            async def decide(self, context, available_tools, *, turn_generation=0):
+                if (
+                    not context.get("tool_results")
+                    and "inspect" in available_tools
+                    and mode["tool"] == "aux_status"
+                ):
+                    return BrainDecision(
+                        action="tool",
+                        tool_calls=(
+                            ToolCall(
+                                call_id="aux1",
+                                name="inspect",
+                                arguments={"target": "aux_status"},
+                                turn_generation=turn_generation,
+                            ),
+                        ),
+                        turn_generation=turn_generation,
+                    )
                 barriers["chat_entered"].set()
                 await barriers["chat_release"].wait()
-                return {"action": "speak", "text": mode["phrase"], "tool": "none"}
+                return BrainDecision(
+                    action="speak", text=mode["phrase"], turn_generation=turn_generation,
+                )
 
         class NativeReplaySpeaker(SimulatedSpeaker):
             supports_permission_checks = True
