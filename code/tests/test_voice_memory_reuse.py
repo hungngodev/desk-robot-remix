@@ -873,6 +873,124 @@ def test_native_recall_labels_an_operator_correction_to_peer_speech(
         assert unavailable["available"] is False and unavailable["recollections"] == []
 
 
+@pytest.mark.parametrize("edit_at", ["source", "recipient", None])
+def test_signed_native_recall_preserves_edits_to_relayed_human_speech(
+    fleet, tokens, tmp_path, monkeypatch, edit_at,
+):
+    import hashlib
+    import json
+    from functools import partial
+    from types import SimpleNamespace
+
+    import httpx
+    from desk_robot.api import create_app
+    from desk_robot.memory import MemoryStore
+    from desk_robot.pet import PetController
+    from fastapi.testclient import TestClient
+    from test_tool_receipt_bridge_signature import _load_tools
+
+    monkeypatch.syspath_prepend(str(
+        Path(__file__).resolve().parents[1] / "laptop/server/overlay"
+    ))
+    import desk_robot_voice_intents as intents
+
+    signer, _ = _load_tools(monkeypatch)
+    speech_token = "s" * 40
+    monkeypatch.setenv("DESK_ROBOT_SPEECH_TOKEN", speech_token)
+    fleet.voice_memory_tools_enabled = True
+    fleet.fleet_text_sharing_enabled = True
+    source, recipient = [robot.id for robot in fleet.robots[:2]]
+    device, generation = "mac-01", 7
+    fleet.robot(recipient).device_id = device
+    memory = MemoryStore(tmp_path / "private", [source, recipient])
+    event_id = "original-asr"
+    original = "The green violin is on the table."
+    corrected = "The green violin is inside the case."
+    assert memory.remember(
+        source, event_id, original, kind="heard_human", source_robot=source,
+        witnessed=True, confidence=0.6,
+    )
+    receipts = []
+
+    async def noop():
+        pass
+
+    host = SimpleNamespace(settings=fleet, memory=memory)
+    runtime = SimpleNamespace(
+        coordinator=SimpleNamespace(robot=fleet.robot), memory=memory,
+        multimodal=SimpleNamespace(
+            _turn_epoch={recipient: 3},
+            hub=SimpleNamespace(
+                recent_events=lambda *args: [], remember_tool=lambda *args: receipts.append(args),
+            ),
+        ),
+        conversation=SimpleNamespace(_private_memory_generation={source: 0, recipient: 0}),
+        pet=SimpleNamespace(
+            share_with_peer=partial(PetController.share_with_peer, host), voice_monitor_ready=True,
+        ),
+        _voice_turn_generations={recipient: generation},
+        voice_events=SimpleNamespace(monitor_ready=True, _event_generation=1),
+        start=noop, close=noop,
+    )
+    operator = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    tool = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    path = f"/v1/pet/{recipient}/voice-context"
+    params = {"query": "What did I say about the green violin?"}
+    query = str(httpx.QueryParams(params))
+    empty_body = hashlib.sha256(b"").hexdigest()
+
+    with TestClient(create_app(fleet, runtime=runtime)) as client:
+        def edit(robot_id):
+            response = client.patch(
+                f"/v1/pet/{robot_id}/memories/{event_id}", headers=operator,
+                json={"summary": corrected},
+            )
+            assert response.status_code == 200 and response.json()["corrected"] is True
+
+        def recall():
+            headers = signer._receipt_headers(
+                speech_token, recipient, device, generation, "GET", path, query, empty_body,
+            )
+            response = client.get(path, params=params, headers={**tool, **headers})
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        if edit_at == "source":
+            edit(source)
+        shared = client.post(
+            f"/v1/pet/{source}/share", headers=operator,
+            json={"to_robot": recipient, "event_id": event_id},
+        )
+        assert shared.status_code == 200 and shared.json()["stored"] is True
+        if edit_at == "recipient":
+            edit(recipient)
+        assert memory.get_episode(source, event_id).summary == (
+            corrected if edit_at == "source" else original
+        )
+        raw = recall()
+        assert len(receipts) == 1 and receipts[0][:2] == (recipient, "memory_recall")
+        record, = raw["memories"]
+        packed, = json.loads(intents.pack_grounded_facts([
+            intents.native_grounded_fact("voice-context", raw),
+        ]))
+        recalled, = packed["recollections"]
+        for row in record, recalled:
+            assert row["summary"] == (corrected if edit_at is not None else original)
+            assert row["source_robot"] == source and row["witnessed"] is False
+            assert row["kind"] == "heard_human"
+        assert "playback_verified" not in recalled
+        if edit_at is not None:
+            assert record["operator_edited"] is True
+            assert recalled["summary_source"] == "Operator edit, not verbatim speech"
+        else:
+            assert "operator_edited" not in record and "summary_source" not in recalled
+
+        assert client.get(path, params=params).status_code == 401
+        fleet.fleet_text_sharing_enabled = False
+        blocked = recall()
+        assert blocked["memories"] == [] and blocked["matched"] is False
+
+
 def test_trimmed_memory_is_unavailable_in_mac_and_native_facts(
     settings, tokens, tmp_path, monkeypatch,
 ):
