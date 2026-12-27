@@ -1679,7 +1679,7 @@ def _grant_session_lease(selected: frozenset[str], passive: bool, token: str) ->
     # until that section has settled, even for a different device.
     if (
         lease_stopping
-        or any(speaker_locks[d].locked() for d in selected if d in speaker_locks)
+        or any(lock.locked() for lock in speaker_locks.values())
         or _lease_active()
     ):
         raise RuntimeError("A coordinated session is already active")
@@ -1961,7 +1961,8 @@ async def _handle_voice_readiness(request):
         else {
             "native_backend_connected": False,
             "head_audio_playback_acknowledged": False,
-            "native_voice_identity_qualified": bool(connected and selector_wired),
+            # Acoustic voice identity is not qualified until physical rendering is verified.
+            "native_voice_identity_qualified": False,
             "per_pet_voice_selector_wired": selector_wired,
         }
     )

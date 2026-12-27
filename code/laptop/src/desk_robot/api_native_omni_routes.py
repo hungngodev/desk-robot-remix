@@ -104,7 +104,9 @@ def _strip_addressed_prefix(
     return body
 
 
-def is_privacy_revocation_utterance(text: str) -> bool:
+def is_privacy_revocation_utterance(
+    text: str, *, robot_name: str = "", fleet_names: tuple[str, ...] = (),
+) -> bool:
     """Detect explicit, unquoted human requests not to retain or to forget this turn."""
     if not isinstance(text, str) or not text.strip() or "?" in text:
         return False
@@ -115,6 +117,13 @@ def is_privacy_revocation_utterance(text: str) -> bool:
         return False
     if collapsed[0] in ("'", "\u2018") and collapsed[-1] in ("'", "\u2019"):
         return False
+    if robot_name:
+        stripped = _strip_addressed_prefix(
+            collapsed, robot_name=robot_name, fleet_names=fleet_names,
+        )
+        if stripped is None:
+            return False
+        collapsed = stripped
     return _PRIVACY_REVOCATION_RE.search(collapsed) is not None
 
 
@@ -528,27 +537,53 @@ def register_native_omni_routes(
             last_heard_map = {}
             app.state._last_heard_event_ids = last_heard_map
 
+        hub = getattr(visual, "hub", None)
         memory_opt_in = (
             settings.voice_transcript_memory_enabled
             and settings.voice_memory_tools_enabled
         )
-        if is_privacy_revocation_utterance(spoken):
+        robot_cfg = settings.robot(robot_id)
+        fleet_names = tuple(r.name for r in settings.robots if r.id != robot_id)
+        if is_privacy_revocation_utterance(
+            spoken, robot_name=robot_cfg.name, fleet_names=fleet_names,
+        ):
             forget_ids = [request.event_id]
-            previous_event_id = last_heard_map.pop(robot_id, None)
-            if previous_event_id and previous_event_id != request.event_id:
-                forget_ids.append(previous_event_id)
+            # Only a live, current revocation may forget the previous live turn;
+            # stale delayed transcripts must never clobber a newer utterance.
+            if live_source_current:
+                previous_event_id = last_heard_map.pop(robot_id, None)
+                if previous_event_id and previous_event_id != request.event_id:
+                    forget_ids.append(previous_event_id)
+            for eid in forget_ids:
+                discard_hub = getattr(hub, "discard_heard", None)
+                if callable(discard_hub):
+                    discard_hub(robot_id, eid)
+                discard_attn = getattr(attention, "discard_heard", None)
+                if callable(discard_attn):
+                    discard_attn(robot_id, eid)
             memory = getattr(app.state.runtime, "memory", None)
-            forget_fn = getattr(memory, "forget_linked_context", None)
+            forget_episode_fn = getattr(memory, "forget_episode", None)
+            forget_linked_fn = getattr(memory, "forget_linked_context", None)
+            episodes_deleted = 0
             forget_counts: dict[str, int] = {}
-            if callable(forget_fn):
-                try:
+            try:
+                if callable(forget_episode_fn):
+                    def _forget_all() -> int:
+                        removed = 0
+                        for eid in forget_ids:
+                            if forget_episode_fn(robot_id, eid):
+                                removed += 1
+                        return removed
+
+                    episodes_deleted = await asyncio.to_thread(_forget_all)
+                elif callable(forget_linked_fn):
                     forget_counts = await asyncio.to_thread(
-                        forget_fn, robot_id, event_ids=tuple(forget_ids),
+                        forget_linked_fn, robot_id, event_ids=tuple(forget_ids),
                     )
-                except sqlite3.Error as exc:
-                    raise HTTPException(
-                        503, "Native privacy revocation storage unavailable",
-                    ) from exc
+            except sqlite3.Error as exc:
+                raise HTTPException(
+                    503, "Native privacy revocation storage unavailable",
+                ) from exc
             return {
                 "robot_id": robot_id,
                 "stored": False,
@@ -558,6 +593,8 @@ def register_native_omni_routes(
                 "retained_on_disk": False,
                 "no_retention": True,
                 "privacy_revoked": True,
+                "episodes_deleted": episodes_deleted,
+                "forgotten_event_ids": forget_ids,
                 "forget_counts": forget_counts,
                 "source": "model_estimated_xiaozhi_audio_transcription",
                 "speaker_identity_verified": False,
@@ -565,7 +602,6 @@ def register_native_omni_routes(
                 "motor_authorized": False,
             }
 
-        hub = getattr(visual, "hub", None)
         accepted_by_attention = False
 
         def admit_attention(source_cont: float) -> bool:
