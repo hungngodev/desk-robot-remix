@@ -105,6 +105,10 @@ def validate_head_drain_receipt(
     return receipt
 
 
+class OllamaPlannerResponseError(RuntimeError):
+    """Ollama did not return a bounded read-only planner message."""
+
+
 class OllamaChat:
     def __init__(self, settings: Settings, client: httpx.AsyncClient):
         self.settings, self.client = settings, client
@@ -268,9 +272,14 @@ class OllamaChat:
             timeout=4,
         )
         response.raise_for_status()
-        reply = response.json()["message"]["content"]
+        try:
+            body = response.json()
+        except (ValueError, RecursionError) as exc:
+            raise OllamaPlannerResponseError("Invalid Ollama planner response") from exc
+        message = body.get("message") if isinstance(body, dict) else None
+        reply = message.get("content") if isinstance(message, dict) else None
         if not isinstance(reply, str) or not 1 <= len(reply) <= 1200:
-            raise RuntimeError("Invalid bounded Ollama read-only plan")
+            raise OllamaPlannerResponseError("Invalid Ollama planner response")
         return reply
 
     async def stream_reply(self, history: list[dict]):
