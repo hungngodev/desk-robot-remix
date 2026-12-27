@@ -6467,17 +6467,22 @@ def test_previous_exchanges_fit_as_complete_fields(native_sensor_speech):
     assert "playback unverified" in answer_only and answer_only.endswith(history[-1][2])
 
 
-@pytest.mark.parametrize(("spoken", "delta_width"), [
-    ("", 1),
-    ("Hello from the robot.", 5),
-    ("A" * 278 + "12", 279),  # 280 characters is a complete bounded quote.
-    ("A" * 279 + "12", 280),
-    ("A" * 279 + "12", 281),
-    ("B" * 800 + "34", 280),
-    ("B" * 800 + "34", 802),
+@pytest.mark.parametrize(("spoken", "delta_width", "uses_text_estimate"), [
+    ("", 1, False),
+    ("", 1, True),
+    (" \t\u00a0", 1, True),
+    (" " * 280, 140, True),
+    (" " * 281, 140, False),  # A capped transcript is not known to be blank.
+    ("Hello from the robot.", 5, False),
+    ("   Hello from the robot.", 1, False),
+    ("A" * 278 + "12", 279, False),  # 280 characters is a complete bounded quote.
+    ("A" * 279 + "12", 280, False),
+    ("A" * 279 + "12", 281, False),
+    ("B" * 800 + "34", 280, False),
+    ("B" * 800 + "34", 802, False),
 ])
 async def test_native_duplex_speech_text_enters_dialogue_only_after_opus_stop(
-    native, monkeypatch, spoken, delta_width,
+    native, monkeypatch, spoken, delta_width, uses_text_estimate,
 ):
     """Real upstream text events + audio delivery give next turn continuity."""
     module, bridge = native
@@ -6511,26 +6516,23 @@ async def test_native_duplex_speech_text_enters_dialogue_only_after_opus_stop(
     session._send_device_opus = send_opus
 
     pcm = base64.b64encode(bytes(4800)).decode()
+    written = "Chào bạn." if spoken or uses_text_estimate else ""
+    estimated = written if uses_text_estimate else " ".join(spoken[:280].split())
     events = [
         {"type": "response.created", "response_id": "native_1",
          "response": {"id": "native_1",
                       "metadata": {"duplex_event": {"epoch": 0}}}},
-        {"type": "response.output_text.delta", "response_id": "native_1",
-         "delta": "Model text guess"},
         *[
             {"type": "response.output_audio_transcript.delta",
              "response_id": "native_1", "delta": spoken[start:start + delta_width]}
             for start in range(0, len(spoken), delta_width)
         ],
+        {"type": "response.output_text.delta", "response_id": "native_1", "delta": written},
         {"type": "response.output_audio.delta", "response_id": "native_1",
          "format": "pcm16", "sample_rate_hz": 24000,
          "delta": pcm, "metadata": {"epoch": 0}},
         {"type": "response.done", "response_id": "native_1"},
     ]
-    if not spoken:
-        events = [event for event in events if event["type"] not in {
-            "response.output_text.delta", "response.output_audio_transcript.delta",
-        }]
     class ModelSocket:
         def __aiter__(self):
             async def incoming():
@@ -6554,15 +6556,16 @@ async def test_native_duplex_speech_text_enters_dialogue_only_after_opus_stop(
         assert states == ["start", "stop"]
         assert packets
         message = session._tool_dialogue_context(module.time.monotonic())
-        assert ("Tell me something interesting" in message) is bool(spoken)
-        if 0 < len(spoken) <= 280:
-            assert message.endswith(spoken)
+        assert ("Tell me something interesting" in message) is bool(estimated)
+        if estimated and (uses_text_estimate or len(spoken) <= 280):
+            assert "playback unverified" in message and message.endswith(estimated)
         else:
             assert "no matching spoken transcript" in message
             assert session._tool_dialogue[-1][2] == ""
-        assert "Model text guess" not in message
-        if spoken:
-            assert session._spoken_queue.get_nowait()[1] == spoken[:200]
+        if not uses_text_estimate and written:
+            assert written not in message
+        if estimated:
+            assert session._spoken_queue.get_nowait()[1] == estimated[:200]
         assert session._spoken_queue.empty()
     finally:
         session.closed = True
