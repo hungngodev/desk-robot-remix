@@ -220,7 +220,7 @@ def _advice_only_request(text: str, *, robot_name: str | None = None,
         r"(?:way|method|reason|chance|plan)\b|"
         r"how (?:(?:do|can|should) (?:i|we|you)|to)\b|"
         r"how (?:does|do) [^?!.]{1,160} (?:work|operate|function)\b|"
-        r"what(?:'s| is) (?:the |a )?(?:best )?way to\b)",
+        r"what(?:['’]s| is) (?:the |a )?(?:best )?way to\b)",
         normalized,
     ))
 
