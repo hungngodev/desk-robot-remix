@@ -128,6 +128,10 @@ def test_operator_vision_status_and_look_outcomes(fleet, tokens, monkeypatch):
         assert unavailable.status_code == 409 and unavailable.json()["error"]
 
         runtime.multimodal = visual
+        unconfigured = client.get(status, headers=auth).json()
+        assert unconfigured["multimodal_model_configured"] is False
+        fleet.vision_model = " \t"
+        assert client.get(status, headers=auth).json() == unconfigured
         fleet.vision_model = "local-test"
         assert look().status_code == 400  # no consent
         fleet.voice_vision_tools_enabled = True

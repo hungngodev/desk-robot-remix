@@ -1711,7 +1711,7 @@ class MultimodalOrchestrator:
                 self.hub.frames[robot_id][-1].received_at
                 if self.hub.frames[robot_id] else None
             ),
-            "multimodal_model_configured": bool(self.settings.vision_model),
+            "multimodal_model_configured": bool(self.settings.vision_model.strip()),
             "source_exposure_time_verified": False,
             "physical_vad_video_sync_verified": False,
             "motor_authorized": False,
