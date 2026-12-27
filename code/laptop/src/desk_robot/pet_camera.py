@@ -52,7 +52,6 @@ class CameraRobotState(Protocol):
     last_event: str | None
     last_error: str | None
     gate: VisualChangeGate
-    camera_habituation: Any
     last_person_face_cue_at: float | None
     last_person_face_attempt_at: float | None
     last_model_face_cue_at: float | None
@@ -193,7 +192,6 @@ async def observe_camera_loop(
             if (scheduled_quiet or (host.settings.mode == "hardware"
                     and not host.settings.voice_vision_tools_enabled)):
                 state.gate.reset()
-                state.camera_habituation.reset()
                 state.last_scene_frame_at = None
                 await asyncio.sleep(host.interval)
                 continue

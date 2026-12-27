@@ -1419,17 +1419,13 @@ def native_tool_speech_violates_facts(
     if not cleaned:
         return False
     receipt = _synthetic_fuel_receipt(facts)
-    try:
-        from desk_robot.personality_policy import proactive_battery_claim_violates_receipt
-    except ModuleNotFoundError:
-        from desk_robot_personality_policy import speech_claim_violates_receipt
+    from desk_robot.brain_arbiter import speech_claim_violates_receipt
 
-        if re.search(
-            r"\b(?:fully\s+charged|full\s+(?:charge|battery)|charge\s+complete|"
-            r"charged\s+(?:to\s+)?100%|charging\s+(?:verified|confirmed|active))\b",
-            cleaned,
-            re.IGNORECASE,
-        ):
-            return True
-        return speech_claim_violates_receipt(cleaned, receipt, require_all_percentages=True)
-    return proactive_battery_claim_violates_receipt(cleaned, receipt)
+    if re.search(
+        r"\b(?:fully\s+charged|full\s+(?:charge|battery)|charge\s+complete|"
+        r"charged\s+(?:to\s+)?100%|charging\s+(?:verified|confirmed|active))\b",
+        cleaned,
+        re.IGNORECASE,
+    ):
+        return True
+    return speech_claim_violates_receipt(cleaned, receipt, require_all_percentages=True)

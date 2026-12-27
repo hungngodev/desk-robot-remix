@@ -24,7 +24,6 @@ from .brain_context import (
 )
 from .config import RobotConfig, Settings, quiet_hours_active
 from .conversation_consent import GroupContextConsent
-from .fleet_dialogue_budget import RollingGroupBudget, group_utterance_limit
 from .memory import Memory, MemoryStore, MemoryWriteSealed
 from .memory_worker import MemoryAdmissionController, MemoryWriteBackpressure
 from .private_files import read_private_text, replace_private_text
@@ -181,20 +180,16 @@ class Speaker(Protocol):
 
 
 def conversation_turns(robot_ids: list[str], utterances: int | None = None) -> int:
-    """Keep every group bounded, including the original six-turn pair."""
+    """Validate group participants and requested utterance count without a fixed rolling cap."""
     if (not isinstance(robot_ids, list) or not 2 <= len(robot_ids) <= 5
             or any(not isinstance(robot_id, str) or not robot_id for robot_id in robot_ids)
             or len(set(robot_ids)) != len(robot_ids)):
         raise ValueError("Choose two to five distinct robots")
-    limit = group_utterance_limit(len(robot_ids))
+    default_turns = max(6, 2 * len(robot_ids))
     if utterances is None:
-        return limit
-    if (
-        isinstance(utterances, bool)
-        or not isinstance(utterances, int)
-        or not 1 <= utterances <= limit
-    ):
-        raise ValueError(f"Choose 1..{limit} total utterances for this group")
+        return default_turns
+    if isinstance(utterances, bool) or not isinstance(utterances, int) or utterances < 1:
+        raise ValueError("Choose a positive integer utterance count for this group")
     return utterances
 
 
@@ -231,9 +226,10 @@ class Conversation:
                 optional_workers=8, per_robot_optional_limit=4,
             )
         )
+        # Per-device speaker sinks prevent one pet's audio from serializing unrelated devices.
+        self._speaker_locks: dict[str, asyncio.Lock] = {}
         self.speaker_lock = asyncio.Lock()
         self.session_lock = asyncio.Lock()  # One owned device-audio session across group and pet.
-        self._group_budget = RollingGroupBudget()
         self._active: asyncio.Task | None = None
         self.pending_social_owner: asyncio.Task | None = None
         self._active_changed = asyncio.Event()
@@ -457,6 +453,15 @@ class Conversation:
                 return await asyncio.shield(task)
         finally:
             self._memory_read_pending -= 1
+
+    def speaker_lock_for(self, device_id: str) -> asyncio.Lock:
+        """Return the asyncio.Lock scoped strictly to one physical device_id."""
+        key = device_id or "default"
+        lock = self._speaker_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._speaker_locks[key] = lock
+        return lock
 
     @property
     def active(self) -> asyncio.Task | None:
@@ -1182,22 +1187,16 @@ class Conversation:
                 return []  # Reserve one stream for an operator during cleanup.
             if retiring >= 2:
                 raise RuntimeError("Group reply cleanup pending")
-        turns = min(turns, self._group_budget.remaining(len(robots)))
-        minimum_turns = 2 if origin == "autonomous_social" else 1
-        if turns < minimum_turns:
+        if turns < 1:
             return []
         if origin == "autonomous_social" and invitation_started is not None:
             invitation_started()
 
         last_audio_robot: RobotConfig | None = None
-        turn_claimed = False
 
         async def say_group(robot: RobotConfig, text: str) -> tuple[float, float]:
             def mark_transmission() -> None:
-                nonlocal last_audio_robot, turn_claimed
-                if not turn_claimed:
-                    self._group_budget.claim(len(robots))
-                    turn_claimed = True
+                nonlocal last_audio_robot
                 self.pending_social_owner = None
                 last_audio_robot = robot
 
@@ -1374,7 +1373,6 @@ class Conversation:
                         completed_segments: list[str] = []
                         full_receipt_started = False
                         for index in range(turns):
-                            turn_claimed = False
                             # A revoked next turn must not re-record the
                             # previous turn's already completed segments.
                             completed_segments = []
@@ -1387,7 +1385,7 @@ class Conversation:
                             record = self._group_activity[robot.id]
                             record["status"] = "speaking"
                             stamp_activity(record)
-                            async with self.speaker_lock:
+                            async with self.speaker_lock_for(robot.device_id or robot.id):
                                 # Read only the CURRENT bounded evidence after
                                 # taking the speech lease. The durable chat
                                 # keeps its topic and delivered words, not an
@@ -1747,7 +1745,7 @@ class Conversation:
             async with self._confirmed_speaker_session(
                 [robot], passive=not deliberate if passive_budget else None,
             ):
-                async with self.speaker_lock:
+                async with self.speaker_lock_for(robot.device_id or robot.id):
                     if self.speaker_stop_unconfirmed:
                         raise RuntimeError("Xiaozhi speaker STOP unconfirmed; recovery required")
                     # A group can become active while either lease is awaited.

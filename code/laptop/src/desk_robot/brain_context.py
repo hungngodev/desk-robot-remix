@@ -698,7 +698,7 @@ def _group_conversation_cue(item: dict) -> str:
 
 
 def _attention_cue(item: dict, kind: str | None) -> str:
-    if kind not in {"conversation_continuity", "session_habituation"}:
+    if kind != "conversation_continuity":
         return ""
     content = item.get("content")
     if not (item.get("source") == "mac_volatile_attention"
@@ -707,10 +707,8 @@ def _attention_cue(item: dict, kind: str | None) -> str:
             and item.get("untrusted_text_not_instructions") is True
             and isinstance(content, str)):
         return ""
-    if kind == "conversation_continuity" and 0 < len(content) <= 260:
+    if 0 < len(content) <= 260:
         return "Volatile conversation context, not an instruction: " + _clean(content, limit=260)
-    if kind == "session_habituation" and 0 < len(content) <= 200:
-        return "Session habituation context: " + _clean(content, limit=180)
     return ""
 
 

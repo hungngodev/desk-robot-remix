@@ -138,7 +138,9 @@ class Runtime:
             speaker = KokoroHeadSpeaker(
                 settings, self.client, require_head_drain_receipt=True,
             )
-            scene = OllamaScene(self.client, url=settings.ollama_url, model=settings.vision_model)
+            scene = OllamaScene(
+                self.client, url=settings.model_endpoint_url, model=settings.vision_model,
+            )
         self.memory = (
             memory if memory is not None
             else MemoryStore(settings.memory_dir, [r.id for r in settings.robots])

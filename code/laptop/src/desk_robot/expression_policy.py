@@ -3,9 +3,20 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .initiative_policy import cooldown_pending
+from .sleep_clock import is_valid_clock_sample
 
 MODEL_MOODS = ("neutral", "happy", "thinking", "surprised")
+
+
+def _cooldown_pending(*, now: float, last: float, interval: float) -> bool:
+    if not is_valid_clock_sample(now) or not is_valid_clock_sample(interval):
+        return True
+    if last == float("-inf"):
+        return False
+    if not is_valid_clock_sample(last):
+        return True
+    elapsed = now - last
+    return 0 <= elapsed < interval
 
 
 def model_mood_event(mood: object) -> str | None:
@@ -33,8 +44,8 @@ def reserve_face_cue(
 ) -> FaceCueReservation | None:
     """Reserve both budgets; failed sends still consume the attempt budget."""
     if (
-        cooldown_pending(now=now, last=last_cue_at, interval=cooldown_s)
-        or cooldown_pending(now=now, last=last_attempt_at, interval=retry_s)
+        _cooldown_pending(now=now, last=last_cue_at, interval=cooldown_s)
+        or _cooldown_pending(now=now, last=last_attempt_at, interval=retry_s)
         or cooldown_s <= 0
         or retry_s <= 0
     ):

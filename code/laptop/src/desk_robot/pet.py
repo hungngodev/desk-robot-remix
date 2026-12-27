@@ -50,6 +50,7 @@ from .brain_arbiter import (
     ReceptivitySnapshot,
     ScopedTurnLease,
     evaluate_receptivity,
+    proactive_battery_claim_violates_receipt,
 )
 from .brain_context import (
     UNTRACKED_VOICE_GENERATIONS,
@@ -62,32 +63,13 @@ from .config import Settings, quiet_hours_active
 from .conversation import Conversation
 from .dock_evidence import DockContactInhibit
 from .expression_policy import model_mood_event
-from .habituation import HabituationWindow
 from .handling import HandlingGate
-from .initiative_policy import (
-    ActivityLocalVetoInput,
-    battery_warning_pending,
-    cooldown_pending,
-    evaluate_activity_local_veto,
-    event_budget_reason,
-    event_cooldown,
-    event_identity,
-    event_window_has_capacity,
-    first_initiative_veto,
-    quiet_voice_reason,
-    receipt_veto,
-    visual_episode_identity,
-)
 from .memory import MemoryStore, MemoryWriteSealed
 from .memory_worker import MemoryWriteBackpressure
 from .motion_authority import HostStopState
+from .observation_policy import receipt_age_is_current
 from .operations import OperationError
 from .operations import bounded_head_reply as _bounded_head_reply
-from .personality_policy import (
-    fleet_speech_elapsed,
-    passive_interval,
-    proactive_battery_claim_violates_receipt,
-)
 from .pet_aux import (
     admit_boot_epoch as _admit_boot_epoch,
 )
@@ -184,6 +166,7 @@ from .pet_proactive import (
 from .proactive_brain import (
     PROACTIVE_DEFAULT_TOOLS,
     ProactiveContextReceipt,
+    TurnState,
     available_proactive_tools,
     execute_extended_proactive_tool,
 )
@@ -201,7 +184,7 @@ from .sensor_event_contract import (
     is_finite_number,
     touch_burst_summary,
 )
-from .side_ranging import SIDE_NAMES, SideRangeCalibration, SideRangeEvents
+from .side_ranging import SideRangeCalibration, SideRangeEvents
 from .sleep_clock import (
     continuous_monotonic,
     is_valid_clock_sample,
@@ -244,9 +227,133 @@ _VISUAL_INITIATIVE_MIN_CONFIDENCE = MappingProxyType({
     "scene": 0.95,
 })
 
-_SOCIAL_EVENT_KINDS = frozenset({
-    "key", "candy", "object", "hand_wave", "petting_zone", "nfc_tag",
-})
+# Minimal pure clock/fence helpers (behavioral cages removed).
+def _fleet_speech_elapsed(
+    now: float, last: float, *, prior_elapsed: float = 0.0,
+) -> float | None:
+    if not is_finite_number(now) or not is_finite_number(prior_elapsed) or prior_elapsed < 0:
+        return None
+    if type(last) is float and last == -math.inf:
+        return math.inf if prior_elapsed == 0.0 else float(prior_elapsed)
+    if not is_finite_number(last):
+        return None
+    elapsed = now - last
+    if not is_finite_number(elapsed) or elapsed < 0:
+        return None
+    return elapsed + float(prior_elapsed)
+
+
+def _cooldown_pending(
+    *, now: float, last: float, interval: float, prior_elapsed: float = 0.0,
+) -> bool:
+    if (
+        not is_valid_clock_sample(now)
+        or not is_valid_clock_sample(interval)
+        or not is_valid_clock_sample(prior_elapsed)
+    ):
+        return True
+    if interval <= 0:
+        return False
+    if type(last) is float and last == -math.inf:
+        return False if prior_elapsed == 0.0 else prior_elapsed < interval
+    if not is_valid_clock_sample(last):
+        return True
+    elapsed = now - last
+    return elapsed >= 0 and 0 <= elapsed + prior_elapsed < interval
+
+
+def _first_veto(*rules: tuple[str, Callable[[], bool]]) -> str | None:
+    for reason, blocked in rules:
+        if blocked():
+            return reason
+    return None
+
+
+def _receipt_fence_veto(
+    *,
+    now: float,
+    offered_at: float,
+    max_age: float,
+    quiet_changed_at: float,
+    latest_human_turn: Callable[[], float] | None,
+    received_continuous_at: float | None = None,
+    now_continuous: float | None = None,
+    offered_turn_epoch: int | None = None,
+    current_turn_epoch: Callable[[], int] | None = None,
+    offered_quiet_revision: int | None = None,
+    current_quiet_revision: Callable[[], int] | None = None,
+) -> str | None:
+    if not receipt_age_is_current(
+        received_at=offered_at,
+        now=now,
+        max_age=max_age,
+        received_continuous_at=received_continuous_at,
+        now_continuous=now_continuous,
+    ):
+        return "event_expired_before_admission"
+    if not (
+        (type(quiet_changed_at) is float and quiet_changed_at == -math.inf)
+        or (is_valid_clock_sample(quiet_changed_at) and quiet_changed_at <= offered_at)
+    ):
+        return "quiet_transition_superseded_event"
+    if offered_turn_epoch is not None or current_turn_epoch is not None:
+        if current_turn_epoch is None:
+            return "human_turn_superseded_event"
+        try:
+            active_epoch = current_turn_epoch()
+        except Exception:
+            return "human_turn_superseded_event"
+        if offered_turn_epoch is None:
+            if active_epoch is not None:
+                return "human_turn_superseded_event"
+        elif active_epoch != offered_turn_epoch:
+            return "human_turn_superseded_event"
+    if latest_human_turn is not None:
+        try:
+            human_at = latest_human_turn()
+        except Exception:
+            return "human_turn_superseded_event"
+        if not (
+            (type(human_at) is float and human_at == -math.inf)
+            or (is_valid_clock_sample(human_at) and human_at <= offered_at)
+        ):
+            return "human_turn_superseded_event"
+    if offered_quiet_revision is not None:
+        if type(offered_quiet_revision) is not int or current_quiet_revision is None:
+            return "quiet_transition_superseded_event"
+        try:
+            if current_quiet_revision() != offered_quiet_revision:
+                return "quiet_transition_superseded_event"
+        except Exception:
+            return "quiet_transition_superseded_event"
+    return None
+
+
+def _event_identity(
+    *, robot_id: str, kind: str, description: str, camera_derived: bool, physical_event: bool,
+) -> tuple[tuple[str | None, str, str], str]:
+    owner = robot_id if not camera_derived and physical_event else None
+    signature = " ".join(description.casefold().split())
+    return (owner, kind, ("camera:" if camera_derived else "other:") + signature), signature
+
+
+def _event_window_has_capacity(
+    entries: dict[tuple[str | None, str, str], float],
+    key: tuple[str | None, str, str],
+    *,
+    now: float,
+    window: float,
+) -> bool:
+    if not is_valid_clock_sample(now) or not is_valid_clock_sample(window):
+        return False
+    if len(entries) >= 64:
+        for expired in [
+            k for k, stamp in entries.items()
+            if not _cooldown_pending(now=now, last=stamp, interval=window)
+        ]:
+            del entries[expired]
+    return key in entries or len(entries) < 64
+
 
 # Preserve existing internal aliases while sharing exact event names with
 # the camera hub. No independent duplicate registry can silently drift.
@@ -403,9 +510,6 @@ class PetState:
     last_scene_frame_at: float | None = None  # latest processed Mac receipt, this robot only
     camera_writes: dict[str, bool] = field(default_factory=dict, repr=False)
     active_camera_id: str | None = field(default=None, repr=False)
-    camera_habituation: HabituationWindow[tuple[str, str]] = field(
-        default_factory=HabituationWindow, repr=False,
-    )
     last_person_face_cue_at: float = -math.inf  # successful visual ACK cooldown
     last_person_face_attempt_at: float = -math.inf  # bounded offline retries
     last_model_face_cue_at: float = -math.inf  # successful model mood ACK cooldown
@@ -487,9 +591,6 @@ class PetState:
     dock_contact_present: bool | None = None
     dock_input_good: bool | None = None
     dock_charge_indicated: bool | None = None
-    session_habituation: HabituationWindow[str] = field(
-        default_factory=HabituationWindow, repr=False,
-    )
     task: asyncio.Task[None] | None = field(default=None, repr=False)
     deferred_speech_continuous_at: float | None = field(default=None, repr=False)
     deferred_speech_turn_gen: int | None = field(default=None, repr=False)
@@ -566,8 +667,8 @@ class PetController:
         scene: SceneComparator,
         *,
         interval: float = 1.2,
-        speech_cooldown: float = 120.0,
-        interaction_cooldown: float = 12.0,
+        speech_cooldown: float = 0.0,
+        interaction_cooldown: float = 0.0,
         group_window: float = 3.0,
         max_observation_age: float = 10.0,
         touch_interval: float = 0.15,
@@ -632,6 +733,9 @@ class PetController:
         self._states: Mapping[str, PetState] = MappingProxyType({
             robot.id: PetState(quiet=robot.id in initial_quiet) for robot in settings.robots
         })
+        self.turn_states: dict[str, TurnState] = {
+            robot.id: TurnState() for robot in settings.robots
+        }
         self._scheduled_quiet = quiet_hours_active(getattr(settings, "pet_quiet_hours", None))
         self._vision_lock = asyncio.Lock()
         self._vision_admission: VisionCallAdmission | None = None
@@ -1520,8 +1624,6 @@ class PetController:
         state.dock_contact_present = None
         state.dock_input_good = None
         state.dock_charge_indicated = None
-        state.session_habituation.reset()
-        state.camera_habituation.reset()
         state.nose_dial.reset()
         state.last_force_squeeze = None
         state.last_belly_seq = None
@@ -1580,7 +1682,6 @@ class PetController:
         state.enabled = False
         self._cancel_pending_bids(robot_id, reason="paused")
         state.gate.reset()  # Pause must forget the previous private JPEG.
-        state.camera_habituation.reset()
         state.last_scene_frame_at = None
         state.last_hub_generation = None
         state.personality_wait_anchor = None
@@ -1730,7 +1831,7 @@ class PetController:
         description: str = "",
         received_at: float | None = None,
     ) -> bool:
-        """Consume an external sound event (`sound_clap`/`whistle`) with habituation.
+        """Consume an external sound event (`sound_clap`/`whistle`) without habituation cages.
 
         Habituation suppresses repeated optional remarks without ever clearing
         an active local safety fault latch.
@@ -1758,23 +1859,13 @@ class PetController:
             if is_valid_clock_sample(stamp) and stamp <= now
             else None
         )
-        if (
-            age_s is None
-            or age_s > self.max_observation_age
-            or state.session_habituation._count(kind, stamp, stamp_cont) is None
-        ):
+        if age_s is None or age_s > self.max_observation_age:
             state.suppress_initiative("event_expired_before_admission")
             return False
         generation = state.generation
         desc = " ".join(description.split())[:160] or f"External {kind} sound detected"
-        recorded = self._notify_sensor(
+        self._notify_sensor(
             robot_id, kind, received_at=stamp, received_continuous_at=stamp_cont,
-        )
-        if not recorded:
-            state.suppress_initiative("event_expired_before_admission")
-            return False
-        repeated = kind in state.session_habituation.recent_repeats(
-            stamp, continuous_at=stamp_cont,
         )
         state.events += 1
         state.last_event = desc
@@ -1784,9 +1875,6 @@ class PetController:
             return False
         if not stored:
             state.suppress_initiative("observation_not_stored")
-            return False
-        if repeated:
-            state.suppress_initiative("repetitive_sound_event")
             return False
         return self._consider_speech(
             robot_id, change, generation, received_at=stamp,
@@ -2002,20 +2090,13 @@ class PetController:
         received_continuous_at: float | None = None,
         detail: str | None = None, side: str | None = None,
     ) -> bool:
-        """Notify every owner and return whether habituation accepted the timestamp.
+        """Notify every owner and return whether the event timestamp was accepted.
 
         Sensor polling never awaits a JPEG or VLM. A test shim that exposes
         only the old hub continues to receive the pure priority hint.
         """
         received_at = time.monotonic() if received_at is None else received_at
-        states = getattr(self, "states", None)
-        state = states.get(robot_id) if isinstance(states, Mapping) else None
-        recorded = False
-        habituation = getattr(state, "session_habituation", None)
-        if isinstance(habituation, HabituationWindow):
-            # Context only: rejection or decay never blocks sensor delivery.
-            key = f"{kind}:{side}" if kind == "side_object" and side in SIDE_NAMES else kind
-            recorded = habituation.record(key, received_at, continuous_at=received_continuous_at)
+        recorded = is_valid_clock_sample(received_at)
         if kind in {"handling_tilt", "handling_shake", "safety_fault"}:
             spatial = getattr(self, "spatial", None)
             if spatial is not None:
@@ -2621,7 +2702,6 @@ class PetController:
         hub_generation = self.multimodal.hub._generation[robot_id]
         state = self.states[robot_id]
         if state.last_hub_generation != hub_generation:
-            state.camera_habituation.reset()
             state.gate.reset()
             state.last_scene_frame_at = None
             state.last_hub_generation = hub_generation
@@ -2740,52 +2820,25 @@ class PetController:
         return age is not None and age <= self.touch_interval + _BODY_STATUS_TIMEOUT_SECONDS
 
     def _social_peer(self, robot_id: str, kind: str, now: float) -> str | None:
-        """Offer a short, shared witnessed event to a different consenting pet.
-
-        No second TTS broker, planner, camera owner or physical actuator.
-        Pair rotation prevents one peer monopolizing the conversation.
-        """
-        social_elapsed = fleet_speech_elapsed(
-            now, self._social_last_started,
-            prior_elapsed=getattr(self, "_social_last_started_prior_elapsed", 0.0),
-        )
-        group_elapsed = fleet_speech_elapsed(
-            now, self._group_last_spoken,
-            prior_elapsed=getattr(self, "_group_last_spoken_prior_elapsed", 0.0),
-        )
-        if (self._quiet_hours_active()
-                or self.is_quiet(robot_id)
-                or getattr(self.states[robot_id], "deep_focus", False)
-                or not self._social_safety_clear(robot_id)
-                or not self.settings.fleet_social_autonomy_enabled
-                or not self.settings.fleet_text_sharing_enabled
-                or kind not in _SOCIAL_EVENT_KINDS
-                or social_elapsed is None
-                or social_elapsed < self.settings.fleet_social_min_interval_seconds
-                # Keep the invitation margin after the most recent actual send,
-                # even if a long exchange exhausted the start-based cooldown.
-                or group_elapsed is None
-                or group_elapsed < self.speech_cooldown + 20):
+        """Select a consenting peer robot without 300s cage or 6-kind allowlist."""
+        if (
+            self._quiet_hours_active()
+            or self.is_quiet(robot_id)
+            or not self._social_safety_clear(robot_id)
+            or not self.settings.fleet_social_autonomy_enabled
+            or not self.settings.fleet_text_sharing_enabled
+        ):
             return None
-        proactive_bids = getattr(self, "proactive_bids", None)
-        if proactive_bids is not None:
-            self.sweep_proactive_bids(now)
-            if proactive_bids.blocked_reason(robot_id, kind, now) is not None:
-                return None
         candidates = [
             robot.id for robot in self.settings.robots
-            if robot.id != robot_id and self.states[robot.id].enabled
+            if robot.id != robot_id
+            and self.states[robot.id].enabled
             and not self.is_quiet(robot.id)
-            and not getattr(self.states[robot.id], "deep_focus", False)
-            and (
-                proactive_bids is None
-                or proactive_bids.blocked_reason(robot.id, kind, now) is None
-            )
             and self._social_safety_clear(robot.id)
         ]
         if not candidates:
             return None
-        return candidates[self._social_round % len(candidates)]
+        return candidates[0]
 
     async def _activity_loop(self) -> None:
         """One fleet policy clock; every wake is allowed to choose silence."""
@@ -2821,26 +2874,15 @@ class PetController:
 
     def _activity_local_veto(self, robot_id: str, now: float) -> str | None:
         state = self.states[robot_id]
-        result = evaluate_activity_local_veto(
-            ActivityLocalVetoInput(
-                now=now,
-                group_last_spoken=self._group_last_spoken,
-                personality_wait_anchor=getattr(state, "personality_wait_anchor", None),
-                personality_profile=self.settings.robot(robot_id).personality_profile,
-                speech_cooldown=self.speech_cooldown,
-                local_quiet=getattr(state, "quiet", False),
-                scheduled_quiet=self._quiet_hours_active(),
-                dock_charging_inhibited=lambda: self.is_dock_charging_inhibited(robot_id),
-                last_battery_low=state.last_battery_low,
-                group_last_spoken_prior_elapsed=getattr(
-                    self, "_group_last_spoken_prior_elapsed", 0.0,
-                ),
-            )
+        reason = _first_veto(
+            ("manual_quiet", lambda: bool(getattr(state, "quiet", False))),
+            ("scheduled_quiet_hours", self._quiet_hours_active),
+            ("dock_charging_inhibited", lambda: self.is_dock_charging_inhibited(robot_id)),
+            ("battery_low", lambda: bool(state.last_battery_low)),
         )
-        state.personality_wait_anchor = result.personality_wait_anchor
-        if result.reason is None and self._timed_quiet_active(robot_id):
+        if reason is None and self._timed_quiet_active(robot_id):
             return "timed_quiet_active"
-        return result.reason
+        return reason
 
     def _reconsider_activity(self) -> None:
         """Offer one enabled pet a bounded context decision without fake evidence."""
@@ -2877,13 +2919,9 @@ class PetController:
                 return
         else:
             return
-        state.last_initiative_gate_reason = first_initiative_veto(
+        state.last_initiative_gate_reason = _first_veto(
             ("voice_monitor_unavailable", lambda: not self.voice_monitor_ready),
             ("human_floor_busy", lambda: self._human_active_in_fleet(now)),
-            ("fleet_speech_cooldown", lambda: cooldown_pending(
-                now=now, last=self._group_last_spoken, interval=self.speech_cooldown,
-                prior_elapsed=getattr(self, "_group_last_spoken_prior_elapsed", 0.0),
-            )),
             ("conversation_active", lambda: self.conversation.active is not None),
             ("proactive_speech_active", lambda: (
                 self._speech_task is not None and not self._speech_task.done()
@@ -2892,29 +2930,8 @@ class PetController:
         if state.last_initiative_gate_reason is not None:
             state.last_activity_decision = "defer"
             return
-        try:
-            cont_now = None if state.deep_focus else continuous_monotonic()
-        except OSError:
-            state.last_initiative_gate_reason = "invalid_fleet_speech_clock"
-            state.last_activity_decision = "defer"
-            return
-        # Advance on an admitted consideration, including deliberate silence.
-        # A busy floor must not consume rotation; a quiet choice should.
         state.personality_wait_anchor = now
         self._activity_round = (index + 1) % len(robots)
-        if state.deep_focus:
-            state.activity_silences += 1
-            state.last_activity_decision = "silence"
-            state.last_initiative_suppression = "deep_focus_active"
-            state.last_initiative_gate_reason = "deep_focus_active"
-            return
-        if (state.session_habituation.recent_repeats(now, continuous_at=cont_now)
-                or state.camera_habituation.recent_repeats(now, continuous_at=cont_now)):
-            state.activity_silences += 1
-            state.last_activity_decision = "silence"
-            state.last_initiative_suppression = "repetitive_background"
-            state.last_initiative_gate_reason = "repetitive_background"
-            return
         state.last_activity_decision = "consider"
         offered_quiet_revision = state.quiet_revision
         offered_deep_focus_revision = state.deep_focus_revision
@@ -3027,7 +3044,7 @@ class PetController:
             if camera_derived else None
         )
         check_receipt = partial(
-            receipt_veto, now=now, now_continuous=cont_now, max_age=self.max_observation_age,
+            _receipt_fence_veto, now=now, now_continuous=cont_now, max_age=self.max_observation_age,
             quiet_changed_at=state.quiet_changed_at,
             latest_human_turn=getattr(self.multimodal, "latest_fleet_human_turn_at", None),
             current_turn_epoch=self._fleet_human_turn_generation,
@@ -3042,7 +3059,7 @@ class PetController:
             state.suppress_initiative(veto)
             return False
         if (
-            fleet_speech_elapsed(
+            _fleet_speech_elapsed(
                 now,
                 self._group_last_spoken,
                 prior_elapsed=getattr(self, "_group_last_spoken_prior_elapsed", 0.0),
@@ -3058,12 +3075,12 @@ class PetController:
         if not self.voice_monitor_ready:
             state.suppress_initiative("voice_monitor_unavailable")
             return False
-        event_key, description_key = event_identity(
+        event_key, description_key = _event_identity(
             robot_id=robot_id, kind=change.kind, description=change.description,
             camera_derived=camera_derived,
             physical_event=change.kind in _PHYSICAL_INITIATIVE_KINDS,
         )
-        admission_capacity = event_window_has_capacity(
+        admission_capacity = _event_window_has_capacity(
             self._admitted_event_kinds, event_key, now=now, window=self.group_window,
         )
         previous = self._admitted_event_kinds.get(event_key, -math.inf)
@@ -3071,106 +3088,35 @@ class PetController:
             if offered_at <= state.last_battery_recovery_at:
                 state.suppress_initiative("battery_recovered")
                 return False
-            # The same words can describe a new episode. Actual sends still
-            # consume the warning and fleet budgets below.
             if previous <= state.last_battery_recovery_at:
                 previous = -math.inf
-        if event_window_has_capacity(
+        if _event_window_has_capacity(
             self._event_kinds, event_key, now=now, window=self.group_window,
         ):
             self._event_kinds[event_key] = now
-        # A repeated VLM arrival guess after unrelated pixel movement must not
-        # become novel merely because the short fleet budget has expired.
-        # Keep this longer window local to a camera grant and pet. Person/hand
-        # arrivals and physical interactions retain the existing short policy.
-        habituation_key = None
-        if camera_derived and change.kind in {"key", "candy", "object", "scene"}:
-            epoch = (admitted_camera_grant, camera_generation)
-            state.camera_habituation.begin_epoch(epoch)
-            if _CAMERA_REMOVAL_RE.search(change.description):
-                removal_tokens = {
-                    token for token in re.findall(r"[a-z0-9]+", change.description.casefold())
-                    if token not in _CAMERA_STOPWORDS
-                }
-                for entry_key in state.camera_habituation.keys():
-                    entry_kind, entry_desc = entry_key
-                    if entry_kind not in {"key", "candy", "object"}:
-                        continue
-                    if _CAMERA_REMOVAL_RE.search(entry_desc):
-                        continue
-                    entry_tokens = {
-                        token for token in re.findall(r"[a-z0-9]+", entry_desc.casefold())
-                        if token not in _CAMERA_STOPWORDS
-                    }
-                    if (
-                        (change.kind != "scene" and entry_kind == change.kind and (
-                            not removal_tokens
-                            or entry_kind in removal_tokens
-                            or bool(removal_tokens & entry_tokens)
-                        ))
-                        or (change.kind == "scene" and entry_kind in removal_tokens)
-                    ):
-                        state.camera_habituation.close(entry_key)
-            episode_key = (
-                visual_episode_identity(
-                    change.kind, change.description,
-                    source_epoch=f"{admitted_camera_grant}:{camera_generation}",
-                    region_key=camera_region_key,
-                )
-                if change.kind == "scene" else description_key
-            )
-            habituation_key = (change.kind, episode_key)
-            if state.camera_habituation.refresh_if_repeated(
-                habituation_key, now, continuous_at=cont_now,
-            ):
-                state.suppress_initiative("repeated_camera_scene")
-                return False
         direct_interaction = change.kind in _DIRECT_INTERACTION_KINDS
-        if (
-            (state.deep_focus or baseline_focus_rev != state.deep_focus_revision)
-            and not (direct_interaction and not camera_derived)
-            and change.kind != "battery_low"
-        ):
-            state.suppress_initiative("deep_focus_active")
-            return False
-        if not (direct_interaction and not camera_derived) and change.kind != "battery_low":
-            if (reason := self._receptivity_veto(state, now)) is not None:
-                self._clear_deferred_speech(state)
-                state.suppress_initiative(reason)
-                return False
-            self.sweep_proactive_bids(now)
-            bid_backoff = self.proactive_bids.blocked_reason(robot_id, change.kind, now)
-            if bid_backoff is not None:
-                state.suppress_initiative(bid_backoff)
-                return False
-        passive_floor = (
-            self.speech_cooldown if direct_interaction and not camera_derived
-            else passive_interval(
-                self.settings.robot(robot_id).personality_profile, self.speech_cooldown,
-            )
-        )
-        relevant_cooldown = event_cooldown(
-            camera_derived=camera_derived,
-            direct_interaction=direct_interaction,
-            speech_interval=passive_floor,
-            interaction_interval=self.interaction_cooldown,
-        )
-        quiet_reason = quiet_voice_reason(
-            local_quiet=getattr(state, "quiet", False), scheduled_quiet=scheduled_quiet,
-            human_active=lambda: self._human_active_in_fleet(now),
+        # Mac deep_focus is advisory context only; explicit TimedQuiet stays binding.
+        quiet_reason = _first_veto(
+            ("manual_quiet", lambda: bool(getattr(state, "quiet", False))),
+            ("scheduled_quiet_hours", lambda: scheduled_quiet),
+            ("human_floor_busy", lambda: self._human_active_in_fleet(now)),
         )
         if quiet_reason is None and self._timed_quiet_active(robot_id):
             quiet_reason = "timed_quiet_active"
         battery_reason = (
             "battery_warning_cooldown"
             if change.kind == "battery_low"
-            and battery_warning_pending(now=now, last=state.last_battery_warning_at)
+            and _cooldown_pending(now=now, last=state.last_battery_warning_at, interval=120.0)
             else None
         )
-        budget_reason = quiet_reason or battery_reason or event_budget_reason(
-            now=now, previous_event_at=previous, fleet_spoken_at=self._group_last_spoken,
-            event_window=self.group_window, speech_interval=relevant_cooldown,
-            fleet_prior_elapsed=getattr(self, "_group_last_spoken_prior_elapsed", 0.0),
+        budget_reason = quiet_reason or battery_reason or _first_veto(
+            ("duplicate_event_cooldown", lambda: _cooldown_pending(
+                now=now, last=previous, interval=self.group_window,
+            )),
+            ("fleet_speech_cooldown", lambda: _cooldown_pending(
+                now=now, last=self._group_last_spoken, interval=self.speech_cooldown,
+                prior_elapsed=getattr(self, "_group_last_spoken_prior_elapsed", 0.0),
+            )),
         )
         if budget_reason is not None:
             if quiet_reason is not None:
@@ -3241,8 +3187,6 @@ class PetController:
             state.suppress_initiative("brain_region_proactive_blocked")
             return False
         self._admitted_event_kinds[event_key] = now
-        if habituation_key is not None:
-            state.camera_habituation.record(habituation_key, now, continuous_at=cont_now)
         state.last_initiative_suppression = None
         social_grant_current = (
             social_grant_snapshot[0]
@@ -3727,27 +3671,15 @@ class PetController:
                 ),
             ) if attention is not None else []
         )
-        repeated = sorted(state.session_habituation.recent_repeats(
-            now, continuous_at=continuous_monotonic(),
-        ).items())
-        if repeated or job_kind:
-            parts = []
-            if repeated:
-                counts_text = ", ".join(f"{k}={v}" for k, v in repeated[:4])
-                parts.append(
-                    f"Repeated recent events this session ({counts_text}); "
-                    "adapt naturally and avoid canned repetition"
-                )
-            if job_kind:
-                parts.append(
-                    f"Active {job_kind} job context; maintain conversational continuity "
-                    "even if local safety pauses motion"
-                )
+        if job_kind:
             continuity.append({
                 "channel": "mac_attention",
-                "kind": "session_habituation",
+                "kind": "conversation_continuity",
                 "source": "mac_volatile_attention",
-                "content": "; ".join(parts)[:200],
+                "content": (
+                    f"Active {job_kind} job context; maintain conversational continuity "
+                    "even if local safety pauses motion"
+                )[:200],
                 "motor_authorized": False,
                 "physical_action_verified": False,
                 "untrusted_text_not_instructions": True,
