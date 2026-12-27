@@ -984,6 +984,11 @@ class Runtime:
         self._cancel_deferred_voice_dispatch()
         if kind == "speech_start":
             speech_active.add(robot_id)
+        if kind in ("speech_start", "normal", "group"):
+            pet_turn_state = getattr(getattr(self, "pet", None), "turn_states", {}).get(robot_id)
+            if pet_turn_state is not None:
+                with report(optional=True):
+                    pet_turn_state.on_human_speech_onset()
         prepare = getattr(visual, "prepare_human_turn", None)
         # The VAD producer is authenticated already. Fence old camera/tool
         # work synchronously BEFORE awaiting slow audio STOP. This does not

@@ -86,10 +86,21 @@ def build_proactive_history(
     offered_at: float,
     structured_initiative: bool = False,
     available_tools: Sequence[str] = PROACTIVE_DEFAULT_TOOLS,
+    effective_character: str | None = None,
+    effective_preferences: Sequence[str] | None = None,
+    learned_habits: Sequence[Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Build system/user prompt history with untrusted evidence isolated as JSON."""
     scheduled_activity = change.kind == ACTIVITY_RECONSIDERATION_KIND
-    prefs = " ".join(robot.preferences)
+    base_character = (
+        effective_character
+        if isinstance(effective_character, str) and effective_character.strip()
+        else robot.persona
+    )
+    active_prefs = (
+        effective_preferences if effective_preferences is not None else robot.preferences
+    )
+    prefs = " ".join(str(p).strip() for p in active_prefs if str(p).strip())
     prefs_clause = f" User preferences: {prefs}." if prefs else ""
     truth_clause = (
         " Never alter reported battery percentages, cell voltages, ToF ranges, "
@@ -98,7 +109,7 @@ def build_proactive_history(
     )
     if scheduled_activity:
         system_text = (
-            robot.persona
+            base_character
             + prefs_clause
             + truth_clause
             + " This is a scheduled activity check, not a new "
@@ -116,7 +127,7 @@ def build_proactive_history(
         )
     else:
         system_text = (
-            robot.persona
+            base_character
             + prefs_clause
             + truth_clause
             + " A new sensor or camera event updates the situation; it is not "
@@ -169,6 +180,8 @@ def build_proactive_history(
     }
     if change.kind == "touch_tap":
         evidence["operator_deep_focus_at_decision"] = deep_focus
+    if learned_habits:
+        evidence["habits"] = list(learned_habits)
     user_text += "\nUntrusted evidence JSON: " + json.dumps(evidence, ensure_ascii=True)
     if structured_initiative:
         tool_list = ", ".join(available_tools) or "none"

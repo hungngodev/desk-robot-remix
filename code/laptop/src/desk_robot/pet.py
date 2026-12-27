@@ -44,6 +44,7 @@ from typing import (
 
 from .aux import NoseDialGate, aux_boot_epoch, fresh_aux_acquisition, validate_aux
 from .brain_arbiter import (
+    PRIORITY_STOP,
     BrainRegionSnapshot,
     EvidenceClaimGrant,
     ProactiveBidTracker,
@@ -59,7 +60,7 @@ from .brain_context import (
     host_stop_timeline,
     live_asr_in_current_grant,
 )
-from .config import Settings, quiet_hours_active
+from .config import Settings, is_local_endpoint, quiet_hours_active
 from .conversation import Conversation
 from .dock_evidence import DockContactInhibit
 from .expression_policy import cooldown_pending as _cooldown_pending
@@ -99,9 +100,6 @@ from .pet_body import (
 )
 from .pet_body import (
     observe_touch as _body_observe_touch,
-)
-from .pet_body import (
-    verified_side_threshold as _body_verified_side_threshold,
 )
 from .pet_camera import (
     CameraMultimodalAdapter as _CameraMultimodalAdapter,
@@ -166,10 +164,15 @@ from .pet_proactive import (
 )
 from .proactive_brain import (
     PROACTIVE_DEFAULT_TOOLS,
+    ActiveToolRegistry,
+    BrainDecision,
+    InteractionTurn,
     ProactiveContextReceipt,
+    ToolCall,
     TurnState,
     available_proactive_tools,
     execute_extended_proactive_tool,
+    redact_context_for_endpoint,
 )
 from .sensor_event_contract import (
     DIRECT_INTERACTION_KINDS,
@@ -199,16 +202,14 @@ _FLEET_COOLDOWN_WRITE_LOCK = Lock()
 _PET_SPEECH_ABORT_TIMEOUT_S = 2.5
 _PET_OBSERVER_CANCEL_TIMEOUT_S = 2.0
 _PROACTIVE_TOOL_TIMEOUT_S = 1.5
-_CAMERA_REMOVAL_RE = re.compile(
-    r"\b(?:vanished|disappeared|removed|gone|missing|no\s+longer)\b",
-    re.IGNORECASE,
-)
-_CAMERA_STOPWORDS = frozenset({
-    "a", "an", "the", "is", "are", "was", "were", "has", "have", "from", "on", "in",
-    "at", "to", "of", "by", "near", "desk", "table", "scene", "object", "still",
-    "now", "just", "again", "vanished", "disappeared", "removed", "gone", "missing",
-    "no", "longer", "there", "it", "here", "back",
-})
+_INTENT_TOKEN_RE = re.compile(r"[^\W_]+")
+
+
+def _intent_tokens(text: str) -> frozenset[str]:
+    if not isinstance(text, str):
+        return frozenset()
+    normalized = unicodedata.normalize("NFC", text).casefold()
+    return frozenset(_INTENT_TOKEN_RE.findall(normalized))
 
 
 class SceneComparator(Protocol):
@@ -1342,6 +1343,9 @@ class PetController:
         cleaned = " ".join(transcript.split())
         if not cleaned or "\x00" in cleaned:
             return None
+        turn_state = self.turn_states.get(robot_id)
+        if turn_state is not None:
+            turn_state.on_human_speech_onset()
         ts = time.monotonic() if now is None else now
         self.sweep_proactive_bids(ts)
         target = (
@@ -1867,6 +1871,9 @@ class PetController:
         rather than starting a fresh observation line while a person is talking.
         """
         state = self.states[robot_id]  # Unknown identity fails explicitly.
+        turn_state = self.turn_states.get(robot_id)
+        if turn_state is not None:
+            turn_state.on_human_speech_onset()
         self._clear_deferred_speech(state)
         self._cancel_face_cue(state)
         self._group_last_spoken = time.monotonic()
@@ -2534,9 +2541,6 @@ class PetController:
             cap_callback=partial(PetController._observe_cap, self),
         )
 
-    def _verified_side_threshold(self, robot: Any) -> int | None:
-        return _body_verified_side_threshold(self, self.states[robot.id], robot)
-
     async def _observe_side_ranges(
         self, robot_id: str, generation: int, body: dict, *,
         request_elapsed_ms: float = 0.0,
@@ -2879,6 +2883,12 @@ class PetController:
             state = self.states[robot_id]
             if not state.enabled:
                 continue
+            expire_fn = getattr(self.memory, "expire_due_intents", None)
+            if callable(expire_fn):
+                try:
+                    expire_fn(robot_id, now=time.time())
+                except Exception:
+                    pass
             state.activity_reevaluations += 1
             state.last_initiative_gate_reason = self._activity_local_veto(robot_id, now)
             if state.last_initiative_gate_reason is not None:
@@ -3047,6 +3057,10 @@ class PetController:
             state.low_value_speech_candidates += 1
             state.suppress_initiative("insufficient_grounded_context")
             return False
+        if change.kind != _ACTIVITY_RECONSIDERATION_KIND:
+            self._maybe_schedule_standing_intent_match(
+                robot_id, change.description, event_id=camera_episode_id,
+            )
         if not self.voice_monitor_ready:
             state.suppress_initiative("voice_monitor_unavailable")
             return False
@@ -3838,7 +3852,6 @@ class PetController:
         social_now = time.monotonic()
         proactive_bids = getattr(self, "proactive_bids", None)
         if (not state.enabled or self.is_quiet(robot_id)
-                or getattr(state, "deep_focus", False)
                 or (enforced_admission_grant and (
                     not self.settings.fleet_social_autonomy_enabled
                     or not self.settings.fleet_text_sharing_enabled
@@ -3850,7 +3863,6 @@ class PetController:
                 or not safety_current()
                 or state.generation != generation or self._closed
                 or not peer.enabled or self.is_quiet(social_peer_id)
-                or getattr(peer, "deep_focus", False)
                 or peer.generation != social_peer_generation
                 or (proactive_bids is not None and (
                     proactive_bids.blocked_reason(robot_id, change.kind, social_now) is not None
@@ -3863,14 +3875,6 @@ class PetController:
                     and state.quiet_revision != offered_quiet_revision)
                 or (social_peer_quiet_revision is not None
                     and peer.quiet_revision != social_peer_quiet_revision)
-                or offered_at < max(
-                    getattr(state, "deep_focus_changed_at", -math.inf),
-                    getattr(peer, "deep_focus_changed_at", -math.inf),
-                )
-                or (offered_deep_focus_revision is not None
-                    and state.deep_focus_revision != offered_deep_focus_revision)
-                or (social_peer_deep_focus_revision is not None
-                    and peer.deep_focus_revision != social_peer_deep_focus_revision)
                 or (camera_derived and not self._camera_generation_current(
                     robot_id, camera_generation))
                 or (camera_derived and self.settings.mode == "hardware"
@@ -3928,11 +3932,9 @@ class PetController:
                 and safety_current()
                 and (decision_permitted is None or decision_permitted())
                 and state.enabled and not self.is_quiet(robot_id)
-                and not getattr(state, "deep_focus", False)
                 and (camera_episode_id is None or state.active_camera_id == camera_episode_id)
                 and state.generation == generation
                 and peer.enabled and not self.is_quiet(social_peer_id)
-                and not getattr(peer, "deep_focus", False)
                 and peer.generation == social_peer_generation
                 and (proactive_bids is None or (
                     proactive_bids.blocked_reason(
@@ -3947,14 +3949,6 @@ class PetController:
                      or state.quiet_revision == offered_quiet_revision)
                 and (social_peer_quiet_revision is None
                      or peer.quiet_revision == social_peer_quiet_revision)
-                and offered_at >= max(
-                    getattr(state, "deep_focus_changed_at", -math.inf),
-                    getattr(peer, "deep_focus_changed_at", -math.inf),
-                )
-                and (offered_deep_focus_revision is None
-                     or state.deep_focus_revision == offered_deep_focus_revision)
-                and (social_peer_deep_focus_revision is None
-                     or peer.deep_focus_revision == social_peer_deep_focus_revision)
                 and (not camera_derived or self._camera_generation_current(
                     robot_id, camera_generation))
                 and (not camera_derived
@@ -4010,6 +4004,78 @@ class PetController:
                 raise
             state.last_initiative_suppression = "social_event_expired"
 
+    def _host_stopped(self, robot_id: str) -> bool:
+        reader = self.host_stop_state
+        if not callable(reader):
+            return False
+        try:
+            stop_state = reader(robot_id)
+        except Exception:
+            return True
+        if not isinstance(stop_state, Mapping):
+            return False
+        return bool(
+            stop_state.get("blocked")
+            or stop_state.get("robot_blocked")
+            or stop_state.get("stop_unconfirmed")
+            or stop_state.get("local_fault_latched")
+        )
+
+    def _approach_pose_ready(self, robot_id: str) -> bool:
+        spatial = getattr(self, "spatial", None)
+        states = getattr(spatial, "states", None)
+        rstate = states.get(robot_id) if isinstance(states, Mapping) else None
+        if rstate is None:
+            return False
+        return (
+            getattr(rstate, "grid", None) is not None
+            and getattr(rstate, "envelope", None) is not None
+        )
+
+    def _approach_motion_ready(self, robot_id: str) -> bool:
+        robot = self.settings.robot(robot_id)
+        state = self.states[robot_id]
+        return (
+            not self._closed
+            and bool(getattr(robot, "motion_enabled", False))
+            and state.last_safety_fault is None
+            and not self.is_dock_charging_inhibited(robot_id)
+            and not self._host_stopped(robot_id)
+            and self._approach_pose_ready(robot_id)
+        )
+
+    def _load_effective_behavior(
+        self, robot_id: str,
+    ) -> tuple[str, tuple[str, ...], tuple[dict[str, object], ...], int]:
+        """Load effective character, preferences, and local-only learned habits."""
+        robot = self.settings.robot(robot_id)
+        memory = getattr(self, "memory", None)
+        if memory is None or (
+            getattr(self.settings, "mode", None) == "hardware"
+            and not getattr(self.settings, "voice_memory_tools_enabled", False)
+        ):
+            return robot.persona, tuple(robot.preferences), (), 0
+        character = robot.persona
+        prefs = tuple(robot.preferences)
+        revision = 0
+        get_behavior = getattr(memory, "get_effective_behavior", None)
+        if callable(get_behavior):
+            profile = get_behavior(robot_id, default_character=robot.persona)
+            character = profile.character or robot.persona
+            revision = profile.revision
+            if profile.revision > 0:
+                prefs = tuple(profile.preferences)
+        habits: list[dict[str, object]] = []
+        list_habits = getattr(memory, "list_habits", None)
+        if callable(list_habits) and is_local_endpoint(
+            getattr(self.settings, "model_endpoint_url", "")
+        ):
+            habits = [
+                {"key": h.key, "value": h.value, "source": h.source}
+                for h in list_habits(robot_id)
+            ]
+        return character, prefs, tuple(habits), revision
+
     def _build_proactive_history(
         self,
         robot_id: str,
@@ -4020,13 +4086,532 @@ class PetController:
         structured_initiative: bool = False,
         available_tools: Sequence[str] = PROACTIVE_DEFAULT_TOOLS,
     ) -> list[dict[str, Any]]:
+        character, prefs, habits, _rev = self._load_effective_behavior(robot_id)
         return _proactive_build_history(
             self.settings.robot(robot_id), robot_id, change, context,
             deep_focus=self.states[robot_id].deep_focus,
             offered_at=offered_at,
             structured_initiative=structured_initiative,
             available_tools=available_tools,
+            effective_character=character,
+            effective_preferences=prefs,
+            learned_habits=habits,
         )
+
+    def _build_active_tool_registry(self, robot_id: str) -> ActiveToolRegistry:
+        """Build the 6-tool ActiveToolRegistry wired to live runtime owners."""
+        endpoint_url = self.settings.model_endpoint_url
+        state = self.states[robot_id]
+
+        async def handle_look(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
+            if (
+                self.settings.mode == "hardware"
+                and not self.settings.voice_vision_tools_enabled
+            ):
+                raise RuntimeError("camera_consent_disabled")
+            focus = str(call.arguments.get("focus") or turn.active_target or "").strip()[:80]
+            mm = self.multimodal
+            if mm is not None:
+                hub = getattr(mm, "hub", None)
+                frames = getattr(hub, "frames", {}).get(robot_id, ()) if hub is not None else ()
+                if frames:
+                    latest = frames[-1]
+                    return {
+                        "source": "multimodal_hub",
+                        "target": focus or None,
+                        "captured": True,
+                        "received_at": float(getattr(latest, "received_at", 0.0)),
+                        "verified_motion": False,
+                    }
+            head = self.heads.get(robot_id)
+            snapshot_fn = getattr(head, "snapshot", None) if head is not None else None
+            if not callable(snapshot_fn):
+                raise RuntimeError("camera_unavailable")
+            jpeg = await snapshot_fn()
+            return {
+                "source": "head_snapshot",
+                "target": focus or None,
+                "captured": bool(jpeg),
+                "bytes": len(jpeg) if isinstance(jpeg, (bytes, bytearray)) else 0,
+                "verified_motion": False,
+            }
+
+        async def handle_recall(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
+            if not is_local_endpoint(endpoint_url):
+                return {
+                    "local_only": True,
+                    "privacy_fenced": True,
+                    "memories": [],
+                    "standing_intents": [],
+                    "sightings": [],
+                }
+            if (
+                self.settings.mode == "hardware"
+                and not self.settings.voice_memory_tools_enabled
+            ):
+                raise RuntimeError("memory_consent_disabled")
+            query = str(
+                call.arguments.get("query") or turn.active_target or turn.text
+            ).strip()[:240]
+            own_only = not bool(getattr(self.settings, "fleet_text_sharing_enabled", False))
+            memories: list[dict[str, object]] = []
+            if query and hasattr(self.memory, "search"):
+                rows = self.memory.search(robot_id, query, own_only=own_only, limit=5)
+                memories = [
+                    {
+                        "event_id": r.event_id,
+                        "kind": r.kind,
+                        "summary": r.summary[:200],
+                    }
+                    for r in rows
+                ]
+            intents: list[dict[str, object]] = []
+            if hasattr(self.memory, "list_standing_intents"):
+                intents = [
+                    {
+                        "id": it.id,
+                        "trigger_query": it.trigger_query,
+                        "message": it.message,
+                        "state": it.state,
+                    }
+                    for it in self.memory.list_standing_intents(
+                        robot_id, states=("armed", "claimed", "ambiguous"),
+                    )
+                ]
+            sightings: list[dict[str, object]] = []
+            spatial = getattr(self, "spatial", None)
+            rstate = (
+                getattr(spatial, "states", {}).get(robot_id)
+                if spatial is not None else None
+            )
+            if rstate is not None:
+                for ev in tuple(getattr(rstate, "observations", ()))[-5:]:
+                    label = getattr(ev, "label", None)
+                    if label:
+                        sightings.append({
+                            "label": str(label)[:64],
+                            "source": str(getattr(ev, "source", "unknown"))[:32],
+                        })
+            return {
+                "memories": memories,
+                "standing_intents": intents,
+                "sightings": sightings,
+            }
+
+        async def handle_express(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
+            mood = str(call.arguments.get("mood") or "neutral").strip().casefold()
+            event = model_mood_event(mood) or "mood:neutral"
+            cue = self._head_face_event(robot_id)
+            if cue is None:
+                return {"mood": mood, "sent": False, "reason": "face_unavailable"}
+            try:
+                await cue(event)
+            except (HeadError, OSError, TimeoutError, asyncio.TimeoutError):
+                return {"mood": mood, "sent": False, "reason": "face_error"}
+            return {"mood": mood, "sent": True, "event": event}
+
+        async def handle_remind(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
+            if not turn.is_directed:
+                raise RuntimeError("remind_requires_directed_user_request")
+            op = str(call.arguments.get("op") or "create").strip().casefold()
+            if op == "cancel":
+                intent_id = str(call.arguments.get("intent_id") or "").strip()
+                canceled = self.memory.cancel_standing_intent(intent_id)
+                return {
+                    "canceled": canceled is not None,
+                    "intent_id": intent_id,
+                    "state": canceled.state if canceled is not None else None,
+                }
+            trigger_query = str(
+                call.arguments.get("trigger_query") or turn.active_target or ""
+            ).strip()
+            message = str(call.arguments.get("message") or "").strip()
+            trigger_kind = str(call.arguments.get("trigger_kind") or "observation").strip()
+            deadline_raw = call.arguments.get("deadline_at")
+            deadline_at = float(deadline_raw) if isinstance(deadline_raw, (int, float)) else None
+            created = self.memory.create_standing_intent(
+                robot_id, trigger_kind, trigger_query, message, deadline_at=deadline_at,
+            )
+            return {
+                "created": True,
+                "intent_id": created.id,
+                "trigger_query": created.trigger_query,
+                "state": created.state,
+            }
+
+        async def handle_idea(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
+            summary = str(call.arguments.get("summary") or turn.text).strip()[:240]
+            raw_tags = call.arguments.get("context_tags") or ()
+            tags = (
+                tuple(str(t)[:40] for t in raw_tags if isinstance(t, str) and t.strip())
+                if isinstance(raw_tags, (list, tuple)) else ()
+            )
+            saved = self.memory.save_idea(robot_id, summary, context_tags=tags)
+            return {"saved": True, "idea_id": saved.id, "state": saved.state}
+
+        async def handle_approach(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
+            if not self._approach_motion_ready(robot_id):
+                raise RuntimeError("approach_requires_active_motion_and_pose")
+            if self._host_stopped(robot_id) or state.last_safety_fault is not None:
+                raise RuntimeError("approach_preempted_by_stop_or_fault")
+            target = str(call.arguments.get("target") or turn.active_target or "").strip()[:80]
+            spatial = getattr(self, "spatial", None)
+            plan_fn = getattr(spatial, "plan_navigation", None) if spatial is not None else None
+            if callable(plan_fn):
+                route_res, _obj_target, _search_res = plan_fn(
+                    robot_id,
+                    label=target or None,
+                    session_id=f"brain-{robot_id}",
+                    turn_id=f"turn-{turn.turn_generation}",
+                )
+                return {
+                    "target": target or None,
+                    "proposal": True,
+                    "route_status": getattr(route_res, "status", "unknown"),
+                    "route_reason": getattr(route_res, "reason", None),
+                    "pickup_authorized": False,
+                    "verified_motion": False,
+                }
+            return {
+                "target": target or None,
+                "proposal": False,
+                "reason": "spatial_planner_unavailable",
+                "pickup_authorized": False,
+                "verified_motion": False,
+            }
+
+        return ActiveToolRegistry({
+            "look": handle_look,
+            "recall": handle_recall,
+            "express": handle_express,
+            "remind": handle_remind,
+            "idea": handle_idea,
+            "approach": handle_approach,
+        })
+
+    async def run_brain_turn(
+        self,
+        robot_id: str,
+        turn: InteractionTurn,
+        *,
+        chat: Any = None,
+        max_tool_rounds: int = 2,
+    ) -> BrainDecision:
+        """Execute one unified TurnState + ActiveToolRegistry + chat.decide() turn."""
+        if robot_id not in self.states:
+            raise KeyError(f"Unknown robot_id: {robot_id}")
+        if type(max_tool_rounds) is not int or max_tool_rounds < 0:
+            raise ValueError("max_tool_rounds must be a non-negative integer")
+        robot = self.settings.robot(robot_id)
+        state = self.states[robot_id]
+        turn_state = self.turn_states[robot_id]
+        if turn.priority == PRIORITY_STOP or self._host_stopped(robot_id):
+            snap = turn_state.on_stop()
+            return BrainDecision(
+                action="silence", active_target=snap.active_target, turn_generation=snap.value,
+            )
+        if not turn.is_directed and (
+            self.is_quiet(robot_id)
+            or self._quiet_hours_active()
+            or self._timed_quiet_active(robot_id)
+        ):
+            self._record_brief_outcome(
+                robot_id, turn=turn, action="silence", outcome="blocked_quiet", revision=0,
+            )
+            return BrainDecision(
+                action="silence",
+                active_target=turn_state.active_target,
+                turn_generation=turn_state.generation,
+            )
+        if turn.turn_generation > 0 and turn.turn_generation == turn_state.generation:
+            start_gen = turn_state.generation
+            active_target = turn.active_target or turn_state.active_target
+        else:
+            snap = turn_state.advance(
+                priority=turn.priority,
+                active_target=turn.active_target,
+                preserve_target=True,
+            )
+            start_gen = snap.value
+            active_target = snap.active_target
+        active_turn = InteractionTurn(
+            robot_id=robot_id,
+            turn_generation=start_gen,
+            role=turn.role,
+            text=turn.text,
+            priority=turn.priority,
+            active_target=active_target,
+            is_directed=turn.is_directed,
+        )
+        character, prefs, habits, behavior_rev = self._load_effective_behavior(robot_id)
+        endpoint_url = self.settings.model_endpoint_url
+        active_chat = chat if chat is not None else self.conversation.chat
+        decide_fn = getattr(active_chat, "decide", None)
+        if not callable(decide_fn):
+            raise RuntimeError("Active chat adapter does not implement decide()")
+        registry = self._build_active_tool_registry(robot_id)
+        tool_summaries: list[dict[str, object]] = []
+
+        def _build_context() -> dict[str, object]:
+            raw: dict[str, object] = {
+                "robot_id": robot_id,
+                "role": active_turn.role,
+                "text": active_turn.text,
+                "active_target": active_turn.active_target,
+                "is_directed": active_turn.is_directed,
+                "deep_focus": state.deep_focus,
+                "character": character,
+                "preferences": list(prefs),
+                "turn_generation": start_gen,
+            }
+            if habits and is_local_endpoint(endpoint_url):
+                raw["habits"] = list(habits)
+            if tool_summaries:
+                raw["tool_results"] = list(tool_summaries)
+            return redact_context_for_endpoint(raw, endpoint_url=endpoint_url)
+
+        decision = await decide_fn(
+            _build_context(), registry.available, turn_generation=start_gen,
+        )
+        if turn_state.generation != start_gen:
+            self._record_brief_outcome(
+                robot_id, turn=active_turn, action="silence",
+                outcome="cancelled_barge_in", revision=behavior_rev,
+            )
+            return BrainDecision(
+                action="silence",
+                active_target=turn_state.active_target,
+                turn_generation=turn_state.generation,
+            )
+        executed_tools = False
+        for _round in range(max_tool_rounds):
+            if decision.action != "tool" or not decision.tool_calls:
+                break
+            executed_tools = True
+            motion_ready = self._approach_motion_ready(robot_id)
+            results = await registry.execute_batch(
+                decision.tool_calls,
+                active_turn,
+                turn_state,
+                endpoint_url=endpoint_url,
+                motion_ready=motion_ready,
+            )
+            if turn_state.generation != start_gen:
+                self._record_brief_outcome(
+                    robot_id, turn=active_turn, action="tool",
+                    outcome="cancelled_barge_in", revision=behavior_rev,
+                )
+                return BrainDecision(
+                    action="silence",
+                    active_target=turn_state.active_target,
+                    turn_generation=turn_state.generation,
+                )
+            for res in results:
+                entry: dict[str, object] = {
+                    "call_id": res.call_id,
+                    "name": res.name,
+                    "ok": res.ok,
+                    "pickup_authorized": False,
+                    "verified_motion": False,
+                }
+                if res.error:
+                    entry["error"] = res.error
+                if not res.local_only:
+                    entry["data"] = dict(res.data)
+                tool_summaries.append(entry)
+            decision = await decide_fn(
+                _build_context(), registry.available, turn_generation=start_gen,
+            )
+            if turn_state.generation != start_gen:
+                self._record_brief_outcome(
+                    robot_id, turn=active_turn, action="silence",
+                    outcome="cancelled_barge_in", revision=behavior_rev,
+                )
+                return BrainDecision(
+                    action="silence",
+                    active_target=turn_state.active_target,
+                    turn_generation=turn_state.generation,
+                )
+        if decision.mood and decision.mood != "none":
+            cue = self._head_face_event(robot_id)
+            event = model_mood_event(decision.mood)
+            if cue is not None and event is not None:
+                try:
+                    await cue(event)
+                except (HeadError, OSError, TimeoutError, asyncio.TimeoutError):
+                    pass
+        outcome_label = "silence"
+        if decision.action == "speak" and decision.text.strip():
+            stop_gen = self.conversation.stop_generation
+
+            def still_valid() -> bool:
+                return (
+                    not self._closed
+                    and turn_state.generation == start_gen
+                    and self.conversation.stop_generation == stop_gen
+                    and not self._host_stopped(robot_id)
+                    and not self._quiet_hours_active()
+                    and not self._timed_quiet_active(robot_id)
+                    and (active_turn.is_directed or not self.is_quiet(robot_id))
+                )
+
+            if still_valid():
+                sent = await self.conversation.say_proactive(
+                    robot,
+                    decision.text.strip(),
+                    permission_check=still_valid,
+                    deliberate=active_turn.is_directed,
+                )
+                outcome_label = "spoken" if sent else "suppressed"
+            else:
+                outcome_label = "suppressed"
+        elif executed_tools:
+            outcome_label = "tool_only"
+        resolved = BrainDecision(
+            action=decision.action,
+            text=decision.text,
+            mood=decision.mood,
+            tool_calls=decision.tool_calls,
+            active_target=decision.active_target or active_turn.active_target,
+            turn_generation=start_gen,
+        )
+        self._record_brief_outcome(
+            robot_id, turn=active_turn, action=resolved.action,
+            outcome=outcome_label, revision=behavior_rev,
+        )
+        return resolved
+
+    def _record_brief_outcome(
+        self,
+        robot_id: str,
+        *,
+        turn: InteractionTurn,
+        action: str,
+        outcome: str,
+        revision: int,
+    ) -> None:
+        recorder = getattr(self.memory, "record_outcome", None)
+        if not callable(recorder):
+            return
+        # Strictly metadata only: never persist raw transcripts, audio, or images.
+        label = turn.active_target or ("directed" if turn.is_directed else "event")
+        cue = f"{turn.role}:{label}".strip()[:64]
+        try:
+            recorder(
+                robot_id,
+                revision=max(0, int(revision)),
+                cue=cue,
+                chosen_action=action[:40],
+                outcome=outcome[:40],
+            )
+        except Exception:
+            pass
+
+    def _maybe_schedule_standing_intent_match(
+        self, robot_id: str, cue_text: str, *, event_id: str | None = None,
+    ) -> None:
+        if self._closed or self.memory is None:
+            return
+        list_fn = getattr(self.memory, "list_standing_intents", None)
+        if not callable(list_fn):
+            return
+        cue_tokens = _intent_tokens(cue_text)
+        if not cue_tokens:
+            return
+        try:
+            armed = list_fn(robot_id, states=("armed",))
+        except Exception:
+            return
+        matched = any(
+            (q := _intent_tokens(it.trigger_query)) and q.issubset(cue_tokens)
+            for it in armed
+        )
+        if not matched:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(
+            self._match_and_deliver_standing_intents(
+                robot_id, cue_text, event_id=event_id,
+            )
+        )
+        self._register_owned_task(
+            task,
+            robot_id=robot_id,
+            kind="standing_intent",
+            generation=self.states[robot_id].generation,
+            record_errors=False,
+        )
+
+    async def _match_and_deliver_standing_intents(
+        self,
+        robot_id: str,
+        cue_text: str,
+        *,
+        event_id: str | None = None,
+        now: float | None = None,
+    ) -> list[str]:
+        """Match armed standing intents against a fresh cue and deliver via atomic CAS."""
+        if self._closed or robot_id not in self.states or self.memory is None:
+            return []
+        expire_fn = getattr(self.memory, "expire_due_intents", None)
+        list_fn = getattr(self.memory, "list_standing_intents", None)
+        if not (callable(expire_fn) and callable(list_fn)):
+            return []
+        ts = time.time() if now is None else float(now)
+        expire_fn(robot_id, now=ts)
+        cue_tokens = _intent_tokens(cue_text)
+        if not cue_tokens:
+            return []
+        armed = list_fn(robot_id, states=("armed",))
+        robot = self.settings.robot(robot_id)
+        state = self.states[robot_id]
+        delivered_ids: list[str] = []
+
+        def _blocked(deadline_at: float | None) -> bool:
+            return (
+                self._closed
+                or not self.voice_monitor_ready
+                or self.is_quiet(robot_id)
+                or self._quiet_hours_active()
+                or self._timed_quiet_active(robot_id)
+                or state.last_safety_fault is not None
+                or self._host_stopped(robot_id)
+                or (deadline_at is not None and deadline_at <= ts)
+            )
+
+        for intent in armed:
+            query_tokens = _intent_tokens(intent.trigger_query)
+            if not query_tokens or not query_tokens.issubset(cue_tokens):
+                continue
+            attempt_id = f"att_{uuid.uuid4().hex[:12]}"
+            claimed = self.memory.claim_standing_intent(intent.id, attempt_id, now=ts)
+            if claimed is None:
+                continue
+            if _blocked(claimed.deadline_at):
+                self.memory.release_standing_intent_claim(intent.id, attempt_id, now=ts)
+                continue
+            try:
+                sent = await self.conversation.say_proactive(
+                    robot,
+                    claimed.message,
+                    permission_check=lambda d=claimed.deadline_at: not _blocked(d),
+                    deliberate=False,
+                )
+            except asyncio.CancelledError:
+                self.memory.mark_standing_intent_ambiguous(intent.id, attempt_id, now=ts)
+                raise
+            except Exception:
+                self.memory.mark_standing_intent_ambiguous(intent.id, attempt_id, now=ts)
+                continue
+            if sent:
+                self.memory.mark_standing_intent_delivered(intent.id, attempt_id, now=ts)
+                delivered_ids.append(intent.id)
+            else:
+                self.memory.release_standing_intent_claim(intent.id, attempt_id, now=ts)
+        return delivered_ids
 
     async def _timely_proactive_model(
         self, call: Callable[[], Awaitable[_T]], *, offered_at: float,
