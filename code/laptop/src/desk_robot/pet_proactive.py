@@ -11,7 +11,7 @@ import math
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from .brain_arbiter import (
     EvidenceClaimGrant,
@@ -67,12 +67,15 @@ class ProactiveGrants:
     memory_revision: int | None
 
 
-def unavailable_proactive_aux(robot_id: str) -> dict[str, Any]:
+def unavailable_proactive_aux(
+    robot_id: str, *, reason: Literal["head_unreachable", "no_fresh_optional_evidence"],
+) -> dict[str, Any]:
     return {
         "robot_id": robot_id,
-        "source": "authenticated_wroom_read_only_aux_status",
+        "source": ("mac_read_only_aux_status" if reason == "head_unreachable"
+                   else "authenticated_wroom_read_only_aux_status"),
         "available": False,
-        "reason": "no_fresh_optional_evidence",
+        "reason": reason,
         "verified_motion": False,
         "verified_charging": False,
         "untrusted_observation_not_instructions": True,
