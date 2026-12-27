@@ -538,15 +538,15 @@ async def test_server_vad_snapshot_preempts_missing_start_and_releases_missing_e
 
     visual = Visual()
     runtime.multimodal = visual
-    await runtime._on_voice_snapshot(frozenset({"robot-02"}))
+    await runtime._on_voice_snapshot(frozenset({"robot-02"}), "test", False)
     assert visual.edges == [("start", "robot-02")]
     assert hub.user_active("robot-02", time.monotonic())
     assert calls == [
         ("pet", "robot-01"), ("pet", "robot-02"), ("speaker", "stop"),
     ]
-    await runtime._on_voice_snapshot(frozenset({"robot-02"}))
+    await runtime._on_voice_snapshot(frozenset({"robot-02"}), "test", False)
     assert len(calls) == 3  # Identical snapshot is not another interruption.
-    await runtime._on_voice_snapshot(frozenset())
+    await runtime._on_voice_snapshot(frozenset(), "test", False)
     assert visual.edges == [("start", "robot-02"), ("end", "robot-02")]
     assert not hub.user_active("robot-02", time.monotonic())
 
@@ -597,14 +597,14 @@ async def test_missing_vad_start_reuses_real_multimodal_camera_preemption():
         await asyncio.wait_for(slow.started.wait(), timeout=1)
         # An authenticated reconnect discovers speech on the OTHER pet.
         # It must cancel the old optional HTTP request before new work starts.
-        await runtime._on_voice_snapshot(frozenset({"robot-01"}))
+        await runtime._on_voice_snapshot(frozenset({"robot-01"}), "test", False)
         result = await asyncio.gather(optional, return_exceptions=True)
         assert isinstance(result[0], asyncio.CancelledError)
         assert slow.cancelled
         assert visual.hub.user_active("robot-01", time.monotonic())
         assert not visual.hub.frames["robot-02"]
         assert visual._turn_epoch["robot-02"] == 1
-        await runtime._on_voice_snapshot(frozenset())
+        await runtime._on_voice_snapshot(frozenset(), "test", False)
         assert not visual.hub.user_active("robot-01", time.monotonic())
     finally:
         await visual.close()
@@ -723,11 +723,11 @@ async def test_authenticated_vad_recovery_restarts_existing_live_camera_only_whe
     runtime = Runtime.__new__(Runtime)
     runtime.multimodal = visual
     runtime.pet = pet
-    await runtime._on_voice_snapshot(frozenset({"robot-01"}))
+    await runtime._on_voice_snapshot(frozenset({"robot-01"}), "test", False)
     assert starts == []
     assert visual._reconnect_needs_sampler == {"robot-01"}
     pet.voice_monitor_ready = True
-    await runtime._on_voice_snapshot(frozenset({"robot-01"}))
+    await runtime._on_voice_snapshot(frozenset({"robot-01"}), "test", False)
     assert starts == ["robot-01"]
     assert not visual._reconnect_needs_sampler
     assert hub.user_active("robot-01", time.monotonic())
@@ -806,15 +806,15 @@ async def test_authenticated_vad_snapshot_upgrades_finite_aec_barge_hold():
     runtime.conversation = Conversation()
     runtime.multimodal = Visual()
 
-    await runtime._on_voice_snapshot(frozenset({"robot-01"}))
+    await runtime._on_voice_snapshot(frozenset({"robot-01"}), "test", False)
     assert events == [
         ("pet", "robot-01"), ("speaker", "stop"),
         ("camera", "start"),
     ]
     assert hub.voice_until["robot-01"] == float("inf")
-    await runtime._on_voice_snapshot(frozenset({"robot-01"}))
+    await runtime._on_voice_snapshot(frozenset({"robot-01"}), "test", False)
     assert len(events) == 3
-    await runtime._on_voice_snapshot(frozenset())
+    await runtime._on_voice_snapshot(frozenset(), "test", False)
     assert events[-1] == ("camera", "end")
     assert not hub.user_active("robot-01", time.monotonic())
 
@@ -956,7 +956,7 @@ async def test_recovered_vad_snapshot_reconciles_camera_despite_failed_audio_sto
     runtime.conversation = Conversation()
     runtime.multimodal = Visual()
     with pytest.raises(RuntimeError, match="Unable to preempt"):
-        await runtime._on_voice_snapshot(frozenset({"robot-01"}))
+        await runtime._on_voice_snapshot(frozenset({"robot-01"}), "test", False)
     assert events == ["vad-prepared", "pet-stop", "group-stop", "camera-start"]
     assert hub.user_active("robot-01", time.monotonic())
     assert hub.voice_until["robot-01"] == float("inf")
@@ -1094,7 +1094,7 @@ async def test_shutdown_fences_late_human_callbacks_after_blocked_stop():
         await asyncio.wait_for(interrupt, timeout=0.5)
         await runtime._on_voice_monitor_ready(True)
         await runtime._on_voice_interrupt("robot-01", "speech_start")
-        await runtime._on_voice_snapshot(frozenset({"robot-01"}))
+        await runtime._on_voice_snapshot(frozenset({"robot-01"}), "test", False)
         await runtime._on_voice_global("stream_unavailable")
         assert calls == [("prepare", "robot-01"), ("speaker", "stop")]
     finally:
@@ -1396,7 +1396,7 @@ async def test_late_recovered_vad_stop_cannot_sample_newer_turn():
     runtime = Runtime.__new__(Runtime)
     runtime.settings, runtime.pet = settings, Pet()
     runtime.conversation, runtime.multimodal = Conversation(), visual
-    earlier = asyncio.create_task(runtime._on_voice_snapshot(frozenset({"robot-01"})))
+    earlier = asyncio.create_task(runtime._on_voice_snapshot(frozenset({"robot-01"}), "test", False))
     newer = None
     try:
         await asyncio.wait_for(entered[0].wait(), timeout=1)
@@ -1451,7 +1451,7 @@ async def test_recovered_two_pet_vad_snapshot_starts_both_current_cameras():
     runtime.settings, runtime.pet = settings, Pet()
     runtime.conversation, runtime.multimodal = Conversation(), visual
     try:
-        await runtime._on_voice_snapshot(frozenset(ids))
+        await runtime._on_voice_snapshot(frozenset(ids), "test", False)
         assert set(visual._capture_tasks) == set(ids)
         assert all(
             visual._capture_tasks[robot_id] is not None for robot_id in ids
@@ -1504,7 +1504,7 @@ async def test_recovered_snapshot_does_not_release_newer_human_voice():
     # A prior real start owns robot-01, but the delayed snapshot says only
     # robot-02 is speaking and will try to release robot-01.
     visual.hub.notify("robot-01", "human_voice", time.monotonic())
-    older = asyncio.create_task(runtime._on_voice_snapshot(frozenset({"robot-02"})))
+    older = asyncio.create_task(runtime._on_voice_snapshot(frozenset({"robot-02"}), "test", False))
     newer = None
     try:
         await asyncio.wait_for(entered[0].wait(), timeout=1)
@@ -1562,7 +1562,7 @@ async def test_recovered_snapshot_does_not_revive_newer_speech_end():
     )
     runtime.pet = Pet()
     runtime.conversation, runtime.multimodal = Conversation(), Visual()
-    older = asyncio.create_task(runtime._on_voice_snapshot(frozenset({"robot-01"})))
+    older = asyncio.create_task(runtime._on_voice_snapshot(frozenset({"robot-01"}), "test", False))
     try:
         await asyncio.wait_for(ready.wait(), timeout=1)
         await runtime._on_voice_interrupt("robot-01", "speech_end")
@@ -1758,18 +1758,18 @@ async def test_failed_recovered_vad_snapshot_retries_stop_without_restarting_cam
     runtime.multimodal.hub = hub
     for attempt in range(2):
         with pytest.raises(RuntimeError, match="Unable to preempt"):
-            await runtime._on_voice_snapshot(frozenset({"robot-01"}))
+            await runtime._on_voice_snapshot(frozenset({"robot-01"}), "test", False)
         assert runtime._voice_stop_unconfirmed is True
         assert hub.voice_until["robot-01"] == float("inf")
         assert len([x for x in attempts if x[0] == "pet"]) == attempt + 1
     assert camera == [("prepare", "robot-01"), ("camera", "robot-01")]
-    await runtime._on_voice_snapshot(frozenset({"robot-01"}))
+    await runtime._on_voice_snapshot(frozenset({"robot-01"}), "test", False)
     assert runtime._voice_stop_unconfirmed is False
     assert len([x for x in attempts if x[0] == "pet"]) == 3
-    await runtime._on_voice_snapshot(frozenset({"robot-01"}))
+    await runtime._on_voice_snapshot(frozenset({"robot-01"}), "test", False)
     assert len([x for x in attempts if x[0] == "pet"]) == 3
     assert camera == [("prepare", "robot-01"), ("camera", "robot-01")]
-    await runtime._on_voice_snapshot(frozenset())
+    await runtime._on_voice_snapshot(frozenset(), "test", False)
     assert not hub.user_active("robot-01", time.monotonic())
 
 
@@ -1817,7 +1817,7 @@ async def test_failed_monitor_outage_stop_requires_retry_before_monitor_recovery
     with pytest.raises(RuntimeError, match="physical speaker stop unconfirmed"):
         await runtime._on_voice_global("stream_unavailable")
     assert runtime._voice_stop_unconfirmed is True
-    await runtime._on_voice_snapshot(frozenset({"robot-01"}))
+    await runtime._on_voice_snapshot(frozenset({"robot-01"}), "test", False)
     assert runtime._voice_stop_unconfirmed is False
     assert len([x for x in calls if x[0] == "pet"]) == 2
 
@@ -2233,14 +2233,170 @@ async def test_reconnect_preserves_same_turn_but_fences_missed_turn(
     )[0]["content"]
 
     runtime._on_voice_generations({"p": generation})
-    await runtime._on_voice_snapshot(frozenset({"p"}))
-    await runtime._on_voice_snapshot(frozenset({"p"}))
+    await runtime._on_voice_snapshot(frozenset({"p"}), "test", False)
+    await runtime._on_voice_snapshot(frozenset({"p"}), "test", False)
     context = runtime.attention.timeline("p", time.monotonic())
     assert any("keep discussing the key" in item["content"] for item in context) is (
         not new_turn
     )
     assert starts == (["p"] if new_turn else [])
     assert calls.count("group_stop") == (2 if new_turn else 1)
+
+
+@pytest.mark.parametrize("failed_bootstrap", [None, "stop", "ready"])
+async def test_recovered_native_turn_keeps_current_bridge_spoken_receipts(
+    settings, tokens, failed_bootstrap,
+):
+    import httpx
+    from desk_robot.api import create_app
+    from desk_robot.attention import AttentionLedger
+    from desk_robot.live_voice_events import VoiceEventListener
+    from desk_robot.multimodal import CameraFrameHub
+
+    settings.mode = "hardware"
+    settings.voice_vision_tools_enabled = True
+    robot = settings.robots[0].id
+    hub = CameraFrameHub([robot])
+    runtime = Runtime.__new__(Runtime)
+    runtime.settings = settings
+    runtime.coordinator = SimpleNamespace(robot=settings.robot)
+    runtime.attention = AttentionLedger([robot])
+    runtime.multimodal = SimpleNamespace(
+        hub=hub,
+        prepare_human_turn=lambda rid, end_expected: hub.notify(
+            rid, "human_voice", time.monotonic(),
+        ),
+        start_speech_frames=lambda rid: None,
+        voice_ended=lambda rid: hub.speech_ended(rid, time.monotonic()),
+    )
+    stops = []
+    fail = None
+
+    async def interrupt(rid):
+        stops.append(rid)
+        if fail == "stop":
+            raise OSError("unconfirmed STOP")
+
+    async def stop():
+        pass
+
+    async def set_ready(ready):
+        if ready and fail == "ready":
+            raise OSError("unconfirmed readiness")
+        await runtime._on_voice_monitor_ready(ready)
+
+    runtime.pet = SimpleNamespace(interrupt=interrupt, set_voice_monitor_ready=lambda ready: None)
+    runtime.conversation = SimpleNamespace(stop=stop)
+    app = create_app(settings, runtime=runtime)
+    app.state.runtime = runtime
+    app.state.operator_token = tokens["DESK_ROBOT_API_TOKEN"]
+    app.state.tool_token = tokens["DESK_ROBOT_TOOL_TOKEN"]
+    responses = []
+
+    def respond(request):
+        assert request.url.path == "/events"
+        assert request.headers["Authorization"] == "Bearer " + "s" * 32
+        return responses.pop(0)
+
+    def queue_snapshot(
+        session, cursor, active, *, event=None, generation=7, omit_generation=False, lost=False,
+    ):
+        body = {
+            "cursor": cursor, "events": [], "reset": False, "lost": lost,
+            "active_human_robots": [robot] if active else [],
+        }
+        if not omit_generation:
+            body["voice_turn_generations"] = {robot: generation}
+        if event is not None:
+            body["events"].append({
+                "seq": cursor, "robot_id": robot, "kind": event,
+                "source": "xiaozhi_server_vad", "voice_turn_generation": generation,
+            })
+        headers = {} if session is None else {"X-Desk-Robot-Bridge-Session": session}
+        responses.append(httpx.Response(200, headers=headers, json=body))
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(respond)) as bridge,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://mac.invalid",
+            headers={"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]},
+        ) as mac,
+    ):
+        listener = runtime.voice_events = VoiceEventListener(
+            bridge, url="http://bridge.invalid", token="s" * 32, robot_ids={robot},
+            on_interrupt=runtime._on_voice_interrupt, on_global_interrupt=runtime._on_voice_global,
+            on_monitor_ready=set_ready, on_speech_snapshot=runtime._on_voice_snapshot,
+            on_voice_generations=runtime._on_voice_generations, require_snapshot=True,
+            require_turn_generations=True,
+        )
+
+        async def sent(session, serial):
+            response = await mac.post(f"/v1/pet/{robot}/omni-spoken", json={
+                "event_id": f"omni_sent_{serial:012x}_{serial:020x}",
+                "model_text": f"Native reply {serial}", "response_id": f"reply-{serial}",
+                "sent_at_us": time.monotonic_ns() // 1000,
+                "source_turn_generation": 7, "bridge_session_id": session,
+            })
+            assert response.status_code == 200
+            body = response.json()
+            assert not body["audio_playback_verified"]
+            assert not body["retained_on_disk"]
+            assert not body["motor_authorized"] and not body["charging_authorized"]
+            return body["ephemeral_context_added"]
+
+        queue_snapshot("bridge_a", 10, False, generation=6)
+        queue_snapshot("bridge_a", 11, True, event="speech_start")
+        queue_snapshot("bridge_a", 12, True, lost=True)
+        queue_snapshot("bridge_b", 2, True)
+        assert await listener.poll() == 0
+        assert await listener.poll() == 1
+        before_gap = runtime.attention._state(robot).voice_at
+        assert await listener.poll() == 0
+        assert runtime.attention._state(robot).voice_at == before_gap
+        assert await listener.poll() == 0
+        assert listener.cursor is None and listener._bridge_session_id == "bridge_a"
+
+        for session, generation, omitted in (
+            (None, 7, False), ("bad session", 7, False), ("bridge_b", True, False),
+            ("bridge_b", 7, True),
+        ):
+            prior_stops = len(stops)
+            queue_snapshot(session, 2, True, generation=generation, omit_generation=omitted)
+            with pytest.raises(ValueError):
+                await listener.poll()
+            assert listener.cursor is None and not listener.monitor_ready
+            assert runtime.attention._state(robot).voice_at == before_gap
+            assert len(stops) == prior_stops
+        assert not await sent("bridge_b", 1)
+
+        current = "bridge_b"
+        if failed_bootstrap:
+            fail = failed_bootstrap
+            queue_snapshot(current, 2, True)
+            with pytest.raises((RuntimeError, OSError)):
+                await listener.poll()
+            assert listener.cursor is None and listener._bridge_session_id == "bridge_a"
+            assert not listener.monitor_ready
+            assert not await sent(current, 2)
+            fail = None
+            current = "bridge_c"
+
+        prior_stops = len(stops)
+        queue_snapshot(current, 2, True)
+        assert await listener.poll() == 0
+        assert listener.monitor_ready and listener._bridge_session_id == current
+        expected_stops = 0 if failed_bootstrap == "ready" else len(settings.robots)
+        assert len(stops) == prior_stops + expected_stops
+        assert runtime.attention._state(robot).voice_at != before_gap
+        queue_snapshot(current, 3, False, event="speech_end")
+        assert await listener.poll() == 1
+
+        assert not await sent("bridge_a", 3)
+        if current == "bridge_c":
+            assert not await sent("bridge_b", 4)
+        assert await sent(current, 5)
+        assert not runtime.attention._state(robot).voice_active
+        assert not responses
 
 
 @pytest.mark.parametrize("lock_name", ["session_lock", "speaker_lock"])
@@ -2475,7 +2631,7 @@ async def test_deferred_dispatch_off_listener_lets_vad_preempt_open_preflight(
             ),
         )
         if trigger == "snapshot":
-            await asyncio.wait_for(runtime._on_voice_snapshot(frozenset()), timeout=0.5)
+            await asyncio.wait_for(runtime._on_voice_snapshot(frozenset(), "test", False), timeout=0.5)
         else:
             await asyncio.wait_for(
                 runtime._on_voice_interrupt(robot.id, "speech_end"), timeout=0.5,

@@ -445,7 +445,7 @@ async def test_current_vad_snapshot_survives_missed_start_at_bootstrap():
         async def on_event(robot_id, kind):
             raise AssertionError("No synthetic speech event allowed")
 
-        async def snapshot(active):
+        async def snapshot(active, _session, _replacing_bridge):
             snapshots.append(active)
 
         listener = VoiceEventListener(
@@ -837,7 +837,7 @@ async def test_failed_bootstrap_snapshot_does_not_consume_cursor():
             })
         raise AssertionError("Cannot poll events before bootstrap is accepted")
 
-    async def snapshot(active):
+    async def snapshot(active, _session, _replacing_bridge):
         nonlocal reject_first
         snapshots.append(active)
         if reject_first:
@@ -1657,7 +1657,7 @@ async def test_failed_speech_snapshot_retries_without_replaying_acked_interrupt(
     async def interrupt(robot, kind):
         calls.append((robot, kind))
 
-    async def snapshot(active):
+    async def snapshot(active, _session, _replacing_bridge):
         nonlocal snapshots
         snapshots += 1
         if snapshots == 2:
@@ -1951,7 +1951,7 @@ async def test_cross_peer_vad_handoff_never_opens_fleet_floor():
     active = set()
     events = []
 
-    async def snapshot(robots):
+    async def snapshot(robots, _session, _replacing_bridge):
         active.clear()
         active.update(robots)
 
