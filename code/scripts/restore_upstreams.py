@@ -38,6 +38,12 @@ def run(args, cwd):
     return git(args, cwd, check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
 
 
+def _git_directory(option, cwd):
+    # Git returns paths in the filesystem encoding, not Python's text locale.
+    output = git(["rev-parse", option], cwd, check=True, stdout=subprocess.PIPE).stdout
+    return Path(os.fsdecode(output).strip())
+
+
 def transfer(args, cwd, source):
     try:
         git(args, cwd, check=True, timeout=TRANSFER_GIT_TIMEOUT_S)
@@ -70,9 +76,9 @@ def require_checkout(path):
     metadata = path / ".git"
     if metadata.is_symlink() or not metadata.is_dir():
         raise RuntimeError(f"Expected a standalone upstream checkout in {path}")
-    if Path(run(["rev-parse", "--show-toplevel"], path)).resolve() != path.resolve():
+    if _git_directory("--show-toplevel", path).resolve() != path.resolve():
         raise RuntimeError(f"Git worktree mismatch in {path}")
-    common = run(["rev-parse", "--git-common-dir"], path)
+    common = _git_directory("--git-common-dir", path)
     if (path / common).resolve() != metadata.resolve():
         raise RuntimeError(f"Git metadata mismatch in {path}")
     # A replacement ref can make HEAD name the pin while checking out other content.
