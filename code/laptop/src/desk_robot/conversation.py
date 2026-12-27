@@ -1708,9 +1708,11 @@ class Conversation:
         admission_check: Callable[[], bool] | None = None,
         deliberate: bool = False,
         claim_deadline: dict[str, object] | None = None,
+        on_transmitted: Callable[[], None] | None = None,
     ) -> bool:
         """Reuse exactly one speaker/session owner for optional autonomous remarks.
 
+        Report successful transmission before lease release, not physical playback.
         The caller owns cancellation on quiet/user speech. This method deliberately
         cannot make the model's audio bypass the same exclusive bridge lease used
         for robot-to-robot group conversation.
@@ -1793,6 +1795,8 @@ class Conversation:
                             raise RuntimeError(
                                 "Proactive speech permission revoked during transmission"
                             )
+                        if on_transmitted is not None:
+                            on_transmitted()
                     except BaseException:
                         # A failed WAV/Opus transfer, not just cancellation,
                         # can leave already queued audio in the XIAO decoder.

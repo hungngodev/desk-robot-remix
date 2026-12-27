@@ -1229,12 +1229,8 @@ class PetController:
         """Record verified playback evidence (never inferred from a queued packet)."""
         if robot_id not in self._states:
             return False
-        target = (
-            self.proactive_bids._bids.get(bid_id)
-            if bid_id is not None
-            else self.proactive_bids.active_bid_for_robot(robot_id)
-        )
-        if target is None or target.finalized or target.robot_id != robot_id:
+        target = self.proactive_bids.active_bid_for_robot(robot_id, bid_id=bid_id)
+        if target is None:
             return False
         if not self._bid_fence_valid(robot_id, target.bid_id):
             self.proactive_bids.cancel_neutral(target.bid_id, reason="fence_revoked")
@@ -1258,12 +1254,10 @@ class PetController:
             return None
         ts = time.monotonic() if now is None else now
         self.sweep_proactive_bids(ts)
-        target = (
-            self.proactive_bids._bids.get(bid_id)
-            if bid_id is not None
-            else self.proactive_bids.active_bid_for_robot(robot_id)
+        target = self.proactive_bids.active_bid_for_robot(
+            robot_id, bid_id=bid_id, feedback_at=ts,
         )
-        if target is None or target.finalized or target.robot_id != robot_id:
+        if target is None:
             return None
         state = self._states[robot_id]
         if (target.generation != state.generation
@@ -5204,6 +5198,24 @@ class PetController:
             def still_current() -> bool:
                 return current_context() and evidence.permitted()
 
+            def mark_bid_transmitted() -> None:
+                bid = self.proactive_bids._bids.get(bid_id) if bid_id is not None else None
+                if bid is None or bid.finalized or clean is None:
+                    return
+                # An unavailable learning timestamp must not abort audio
+                # that already has a successful transport receipt.
+                try:
+                    tx_now = time.monotonic()
+                except OSError:
+                    return
+                if not is_valid_clock_sample(tx_now):
+                    return
+                bid.transmitted_at = tx_now
+                bid.issued_at = tx_now
+                bid.response_window_end = tx_now + 60.0
+                bid.response_seeking = self._is_response_seeking_text(clean)
+                bid.voice_monitored = bool(self.voice_monitor_ready)
+
             claim_deadline = evidence.speech_claim_deadline(turn_id=generation)
             if clean is not None and await self.conversation.say_proactive(
                 robot, clean, permission_check=still_current,
@@ -5213,6 +5225,7 @@ class PetController:
                     else None
                 ),
                 deliberate=(not camera_derived and change.kind in _DIRECT_INTERACTION_KINDS),
+                on_transmitted=mark_bid_transmitted if bid_id is not None else None,
                 **(
                     {"claim_deadline": claim_deadline}
                     if claim_deadline is not None
@@ -5220,16 +5233,8 @@ class PetController:
                 ),
             ):
                 transmitted = True
-                if bid_id is not None:
-                    bid_rec = self.proactive_bids._bids.get(bid_id)
-                    if bid_rec is not None and not bid_rec.finalized:
-                        bid_rec.response_seeking = self._is_response_seeking_text(clean)
-                        tx_now = time.monotonic()
-                        bid_rec.issued_at = tx_now
-                        bid_rec.response_window_end = tx_now + 60.0
-                        bid_rec.voice_monitored = bool(self.voice_monitor_ready)
-                        if self._speaker_confirmed_playback():
-                            self.proactive_bids.confirm_delivery(bid_id, confirmed_at=tx_now)
+                if bid_id is not None and self._speaker_confirmed_playback():
+                    self.proactive_bids.confirm_delivery(bid_id)
                 await PetController._record_transmitted_proactive_speech(
                     self, robot_id, state, clean, change=change, generation=generation,
                     scheduled_activity=scheduled_activity, room_context_used=room_context_used,

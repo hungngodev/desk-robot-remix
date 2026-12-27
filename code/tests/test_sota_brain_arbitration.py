@@ -1024,6 +1024,251 @@ async def test_b02_pet_controller_live_proactive_bid_lifecycle_and_restart(
         _ = time_mod
 
 
+@pytest.mark.parametrize("pending_stage", ["model", "speaker"])
+@pytest.mark.asyncio
+async def test_feedback_waits_for_bid_transmission(fleet, tmp_path, monkeypatch, pending_stage):
+    from desk_robot.pet import continuous_monotonic
+    from desk_robot.simulator import SimulatedScene
+
+    rid = "robot-01"
+    pending = asyncio.Event()
+    release_pending = asyncio.Event()
+    accounting = asyncio.Event()
+    release_accounting = asyncio.Event()
+    model_silent = pending_stage == "model"
+
+    class Chat:
+        async def proactive_decision(self, history, *, tools=None):
+            if model_silent:
+                pending.set()
+                await release_pending.wait()
+                return {"action": "silent", "text": "", "tool": "none"}
+            return {"action": "speak", "text": "Want me to check the desk?", "tool": "none"}
+
+    class Speaker(SimulatedSpeaker):
+        async def say(self, robot, text, *, permission_check=None):
+            if pending_stage == "speaker":
+                pending.set()
+                await release_pending.wait()
+            await super().say(robot, text, permission_check=permission_check)
+
+    async def hold_accounting(*args, **kwargs):
+        accounting.set()
+        await release_accounting.wait()
+
+    memory = MemoryStore(tmp_path / "memory", [r.id for r in fleet.robots])
+    speaker = Speaker()
+    conversation = Conversation(fleet, Chat(), speaker, memory=memory)
+    pet = PetController(fleet, {}, conversation, memory, SimulatedScene())
+    pet.voice_monitor_ready = True
+    pet.states[rid].enabled, pet.states[rid].generation = True, 1
+    monkeypatch.setattr(pet, "_persist_transmitted_proactive_speech", hold_accounting)
+
+    def offer():
+        return asyncio.create_task(pet._speak(
+            rid, SceneChange("person", "Someone came to the desk", 1.0), 1,
+            offered_at=time.monotonic(), offered_continuous_at=continuous_monotonic(),
+        ))
+
+    speech = offer()
+    try:
+        await asyncio.wait_for(pending.wait(), 2)
+        candidate = pet.proactive_bids.active_bid_for_robot(rid)
+        assert candidate is not None and candidate.transmitted_at is None
+        capture_at = time.monotonic()
+        assert pet.observe_human_response(rid, "Not now", now=capture_at) is None
+        assert pet.observe_human_response(rid, "Would you check?", bid_id=candidate.bid_id) is None
+        assert not pet.confirm_proactive_delivery(rid, bid_id=candidate.bid_id, now=capture_at)
+        assert not speaker.spoken
+        assert not pet.proactive_bids.has_persisted_state()
+        release_pending.set()
+        if model_silent:
+            await asyncio.wait_for(speech, 2)
+            assert candidate.outcome_reason == "not_transmitted"
+            assert not pet.proactive_bids.has_persisted_state()
+            model_silent = False
+            speech = offer()
+
+        await asyncio.wait_for(accounting.wait(), 2)
+        transmitted = pet.proactive_bids.active_bid_for_robot(rid)
+        assert transmitted is not None and transmitted.transmitted_at > capture_at
+        assert not transmitted.delivery_confirmed and len(speaker.spoken) == 1
+        # The source timestamp, not receipt arrival or the recording await,
+        # controls attribution. Verified playback remains a separate signal.
+        assert pet.observe_human_response(rid, "Not now", now=capture_at) is None
+        assert pet.observe_human_response(rid, "Not now") == "decline"
+        assert pet.proactive_bids.streak(rid, "person") == 1
+        assert pet.observe_human_response(rid, "Not now", bid_id=transmitted.bid_id) is None
+    finally:
+        release_pending.set()
+        release_accounting.set()
+        await asyncio.wait_for(speech, 2)
+        await pet.close()
+
+
+@pytest.mark.parametrize(
+    "retirement",
+    [
+        "release_held",
+        "late_feedback",
+        "stop_then_bad_release",
+        "optional_clock_error",
+        "optional_clock_nan",
+    ],
+)
+@pytest.mark.asyncio
+async def test_bid_feedback_uses_bridge_send_before_lease_release(
+    fleet, tmp_path, monkeypatch, retirement,
+):
+    from unittest.mock import patch
+
+    from desk_robot import pet as pet_module
+    from desk_robot.pet import continuous_monotonic
+    from desk_robot.simulator import SimulatedScene
+    from desk_robot.speech_adapters import KokoroHeadSpeaker
+    from fastapi import FastAPI
+    from fastapi.responses import Response
+
+    rid = "robot-01"
+    fleet.robot(rid).device_id = "test-head"
+    monkeypatch.setenv(fleet.speech_bridge_token_env, "b" * 40)
+    lease_closing = asyncio.Event()
+    release_lease = asyncio.Event()
+    bridge_submissions = []
+    interrupts = []
+    release_responses = []
+    clock_faults = []
+    clock_unavailable = retirement in {"optional_clock_error", "optional_clock_nan"}
+    app = FastAPI()
+
+    @app.post("/v1/audio/speech")
+    async def synthesize():
+        return Response(content=b"RIFF-inert-test", media_type="audio/wav")
+
+    @app.post("/speak")
+    async def submit(payload: dict):
+        bridge_submissions.append(payload["device_id"])
+        return {"device_id": payload["device_id"], "transmitted": True,
+                "physical_playback_verified": False}
+
+    @app.post("/session")
+    async def speaker_session(payload: dict):
+        if payload["enabled"]:
+            return {**payload, "expires_in_seconds": 10}
+        lease_closing.set()
+        await release_lease.wait()
+        receipt = {**payload, "expires_in_seconds": 0}
+        if retirement == "stop_then_bad_release":
+            receipt["lease_id"] = "different-lease"
+        release_responses.append(receipt["lease_id"])
+        return receipt
+
+    @app.post("/interrupt")
+    async def interrupt(payload: dict):
+        interrupts.append(payload["device_id"])
+        return {
+            "device_id": payload["device_id"],
+            "interrupted": True,
+            "head_flush_requested": True,
+        }
+
+    class Chat:
+        async def proactive_decision(self, history, *, tools=None):
+            return {"action": "speak", "text": "Want a desk update?", "tool": "none"}
+
+    memory = MemoryStore(tmp_path / "memory", [r.id for r in fleet.robots])
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client:
+        speaker = KokoroHeadSpeaker(fleet, client)
+        conversation = Conversation(fleet, Chat(), speaker, memory=memory)
+        if clock_unavailable:
+            original_say = conversation.say_proactive
+
+            def bad_sample():
+                clock_faults.append(retirement)
+                if retirement == "optional_clock_error":
+                    raise OSError("optional bid clock unavailable")
+                return float("nan")
+
+            async def fail_optional_clock(*args, on_transmitted, **kwargs):
+                def with_bad_sample():
+                    # The authoritative permission and transport clocks still
+                    # run normally. Fail only Pet's optional handoff sample.
+                    with patch.object(pet_module, "time", SimpleNamespace(monotonic=bad_sample)):
+                        on_transmitted()
+
+                return await original_say(*args, on_transmitted=with_bad_sample, **kwargs)
+
+            monkeypatch.setattr(conversation, "say_proactive", fail_optional_clock)
+        pet = PetController(fleet, {}, conversation, memory, SimulatedScene())
+        pet.voice_monitor_ready = True
+        state = pet.states[rid]
+        state.enabled, state.generation = True, 1
+        speech = asyncio.create_task(pet._speak(
+            rid, SceneChange("person", "Someone came to the desk", 1.0), 1,
+            offered_at=time.monotonic(), offered_continuous_at=continuous_monotonic(),
+        ))
+        try:
+            await asyncio.wait_for(lease_closing.wait(), 2)
+            assert bridge_submissions == ["test-head"] and not speech.done()
+            captured_at = time.monotonic()
+            bid = pet.proactive_bids.active_bid_for_robot(rid)
+            assert bid is not None and not bid.delivery_confirmed
+            if clock_unavailable:
+                assert bid.transmitted_at is None and clock_faults == [retirement]
+                assert pet.observe_human_response(rid, "Not now", now=captured_at) is None
+            else:
+                assert bid.transmitted_at is not None and bid.transmitted_at <= captured_at
+
+            if retirement == "release_held":
+                assert pet.observe_human_response(rid, "Not now", now=captured_at) == "decline"
+            elif retirement == "stop_then_bad_release":
+                await conversation.stop()
+                assert pet.observe_human_response(rid, "Not now") is None
+                assert bid.finalized and not pet.proactive_bids.has_persisted_state()
+
+            release_lease.set()
+            await asyncio.wait_for(speech, 2)
+            assert len(release_responses) == 1 and not interrupts
+            if retirement == "late_feedback":
+                assert pet.observe_human_response(rid, "Not now", now=captured_at) == "decline"
+            if retirement == "stop_then_bad_release":
+                assert speaker.lease_retirement_uncertain
+                assert "release unconfirmed" in state.last_error
+                assert not pet.proactive_bids.has_persisted_state()
+            else:
+                assert not speaker.lease_retirement_uncertain and state.last_error is None
+                if clock_unavailable:
+                    assert state.spoken == 1
+                    assert not conversation.speaker_stop_unconfirmed
+                    assert pet.observe_human_response(rid, "Not now") is None
+                    assert not pet.proactive_bids.has_persisted_state()
+                else:
+                    assert pet.proactive_bids.streak(rid, "person") == 1
+            assert not bid.delivery_confirmed
+        finally:
+            release_lease.set()
+            await asyncio.wait_for(speech, 2)
+            await pet.close()
+
+
+def test_bid_feedback_ignores_pending_candidate_but_not_newer_sent_bid():
+    tracker = ProactiveBidTracker()
+    common = {
+        "robot_id": "robot-01", "category": "person", "generation": 1,
+        "response_seeking": True, "voice_monitored": True, "user_present": True,
+    }
+    prior = tracker.record_bid(bid_id="prior", issued_at=10.0, delivery_confirmed=True, **common)
+    pending = tracker.record_bid(
+        bid_id="pending", issued_at=20.0, delivery_confirmed=False, **common,
+    )
+    assert tracker.active_bid_for_robot("robot-01") is pending
+    assert tracker.active_bid_for_robot("robot-01", feedback_at=21.0) is prior
+    assert tracker.active_bid_for_robot("robot-01", bid_id="pending", feedback_at=21.0) is None
+    pending.transmitted_at = 22.0
+    assert tracker.active_bid_for_robot("robot-01", feedback_at=21.0) is None
+    assert tracker.active_bid_for_robot("robot-01", feedback_at=22.0) is pending
+
+
 @pytest.mark.asyncio
 async def test_b02_native_omni_heard_route_and_hardware_consent_revoke(
     fleet, tmp_path, tokens,
