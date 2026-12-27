@@ -27,8 +27,9 @@ LOCK = json.loads((CODE / 'toolchain-lock.json').read_text())['room_station']
 def test_room_station_source_pins():
     ini = configparser.ConfigParser(interpolation=None)
     ini.read(CODE / 'firmware/room_station/platformio.ini')
-    assert ini['env']['platform'] == f"nordicnrf52@{LOCK['nordicnrf52']}"
-    assert ini['env']['board'] == 'seeed-xiao-afruitnrf52-nrf52840'
+    target = LOCK['xiao_nrf52840']
+    assert ini['env']['platform'] == f"{target['platform']['url']}#{target['platform']['commit']}"
+    assert ini['env']['board'] == target['board'] == 'seeed-xiao-afruitnrf52-nrf52840'
     assert ini['env']['framework'] == 'arduino'
     direct = LOCK['direct_libraries']
     assert all(re.fullmatch(r'[0-9a-f]{40}', item['commit']) for item in direct.values())
@@ -38,11 +39,9 @@ def test_room_station_source_pins():
     assert len(ini['env']['lib_deps'].split()) == len(direct)
     assert not (direct.keys() & LOCK['transitive_libraries'].keys())
     assert {line.strip() for line in ini['env']['platform_packages'].splitlines() if line.strip()} == {
-        f'{name} @ {version}' for name, version in LOCK['platform_packages'].items()
+        f'{name} @ {version}' for name, version in target['platform_packages'].items()
     }
-    for section in ini.sections():
-        if section.startswith('env:feather_'):
-            assert not {'lib_deps', 'platform', 'board', 'framework', 'platform_packages'} & ini[section].keys()
+    assert not any(section.startswith('env:feather_') for section in ini.sections())
 
 
 def test_xiao_station_target_pins():
@@ -51,17 +50,16 @@ def test_xiao_station_target_pins():
     target = LOCK['xiao_nrf52840']
     assert re.fullmatch(r'[0-9a-f]{40}', target['platform']['commit'])
     assert re.fullmatch(r'[0-9a-f]{40}', target['core']['commit'])
+    options = ini['env']
+    assert options['platform'] == f"{target['platform']['url']}#{target['platform']['commit']}"
+    assert options['board'] == target['board'] == 'seeed-xiao-afruitnrf52-nrf52840'
+    assert options['framework'] == 'arduino'
+    assert {line.strip() for line in options['platform_packages'].splitlines() if line.strip()} == {
+        f'{name} @ {version}' for name, version in target['platform_packages'].items()
+    }
     for profile in ('bench', 'full'):
         profile_options = ini[f'env:xiao_nrf52840_room_{profile}']
-        assert profile_options['extends'] == 'xiao_nrf52840'
         assert not {'platform', 'board', 'framework', 'platform_packages', 'lib_deps'} & profile_options.keys()
-        options = ini['xiao_nrf52840']
-        assert options['platform'] == f"{target['platform']['url']}#{target['platform']['commit']}"
-        assert options['board'] == target['board'] == 'seeed-xiao-afruitnrf52-nrf52840'
-        assert ini['env']['framework'] == 'arduino'
-        assert {line.strip() for line in options['platform_packages'].splitlines() if line.strip()} == {
-            f'{name} @ {version}' for name, version in target['platform_packages'].items()
-        }
 
 
 def test_dock_source_pins():

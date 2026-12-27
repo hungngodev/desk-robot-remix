@@ -2269,7 +2269,7 @@ async def test_p1_barge_in_invalidates_proactive_waiting_for_audio_lock(
     runtime = _runtime_for_speaker_failure(settings, conversation, Pet())
     lock = ObservedLock()
     if lock_name == "speaker_lock":
-        conversation._speaker_locks[robot.device_id or "default"] = lock
+        conversation._speaker_locks[robot.device_id or robot.id] = lock
     else:
         setattr(conversation, lock_name, lock)
     queued = None

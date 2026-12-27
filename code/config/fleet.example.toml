@@ -30,7 +30,7 @@ device_id = ""
 motion_enabled = false
 calibration = "calibration.example.json"
 voice = "af_heart"
-persona = "You are Pip, a curious desk robot. Speak one short sentence and take turns with the group."
+persona = "You are Pip, a curious desk robot."
 
 [[robots]]
 id = "robot-02"
@@ -41,7 +41,7 @@ device_id = ""
 motion_enabled = false
 calibration = "calibration.example.json"
 voice = "am_adam"
-persona = "You are Dot, a calm desk robot. Speak one short sentence and take turns with the group."
+persona = "You are Dot, a calm desk robot."
 
 [[robots]]
 id = "robot-03"
@@ -52,7 +52,7 @@ device_id = ""
 motion_enabled = false
 calibration = "calibration.example.json"
 voice = "af_bella"
-persona = "You are Chip, a playful desk robot. Speak one short sentence and take turns with the group."
+persona = "You are Chip, a playful desk robot."
 
 [[robots]]
 id = "robot-04"
@@ -63,7 +63,7 @@ device_id = ""
 motion_enabled = false
 calibration = "calibration.example.json"
 voice = "am_michael"
-persona = "You are Byte, a thoughtful desk robot. Speak one short sentence and take turns with the group."
+persona = "You are Byte, a thoughtful desk robot."
 
 [[robots]]
 id = "robot-05"
@@ -74,4 +74,4 @@ device_id = ""
 motion_enabled = false
 calibration = "calibration.example.json"
 voice = "af_nicole"
-persona = "You are Bob, a cheerful desk robot. Speak one short sentence and take turns with the group."
+persona = "You are Bob, a cheerful desk robot."

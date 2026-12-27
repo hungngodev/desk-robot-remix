@@ -339,10 +339,10 @@ async def test_side_arrivals_only_habituate_the_same_direction(
             pet._reconsider_activity()
             if pet._speech_task:
                 await pet._speech_task
-        expected = [900] if between else list(range(45, 901, 45))
+        expected = list(range(45, 901, 45))
         assert [at - start for at, _ in prompts] == pytest.approx(expected)
         topics = [at - start for at, text in prompts if "violin" in text]
-        assert topics == pytest.approx([] if between else [45, 90])
+        assert topics == pytest.approx([45, 90])
         assert pet._group_last_spoken == previous
         assert not speaker.spoken
     finally:

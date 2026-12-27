@@ -5898,6 +5898,9 @@ async def test_native_response_replacement_retires_dequeued_pcm(
                         reached.set()
                         await release.wait()
                 holders.append(asyncio.create_task(hold()))
+                # Let hold() enqueue on _device_send_lock before START releases it;
+                # Python 3.12's inline wait_for() otherwise re-acquires for frame 1.
+                await asyncio.sleep(0)
         conn.websocket.send = hold_after_start
 
     chunk = bytes(1200) if boundary in ("tail", "tail_send") else bytes(96000)

@@ -315,7 +315,7 @@ def _event_identity(
     *, robot_id: str, kind: str, description: str, camera_derived: bool, physical_event: bool,
 ) -> tuple[tuple[str | None, str, str], str]:
     owner = robot_id if not camera_derived and physical_event else None
-    signature = " ".join(description.casefold().split())
+    signature = " ".join(unicodedata.normalize("NFC", description).casefold().split())
     return (owner, kind, ("camera:" if camera_derived else "other:") + signature), signature
 
 
@@ -1784,7 +1784,10 @@ class PetController:
         self, robot_id: str, active: bool, *,
         interrupt: Callable[[], Awaitable[None]] | None = None,
     ) -> PetStatus:
-        """Apply focus before cleanup. An unconfirmed STOP must not undo it."""
+        """Record advisory deep-focus context without forcing deterministic silence.
+
+        Explicit quiet / timed quiet / quiet hours remain strictly binding.
+        """
         if type(active) is not bool:
             raise ValueError("deep_focus must be a boolean")
         state = self.states[robot_id]
@@ -1792,17 +1795,7 @@ class PetController:
             state.deep_focus_changed_at = time.monotonic()
             state.deep_focus_revision += 1
             state.deep_focus = active
-        if active:
-            revision = state.deep_focus_revision
-            self._cancel_pending_bids(robot_id, reason="deep_focus")
-            self._clear_deferred_speech(state)
-            self._cancel_face_cue(state)
-            if interrupt is not None:
-                await interrupt()
-            if state.deep_focus_revision == revision and self._speech_non_focus_exempt:
-                await self._cancel_speech(robot_id)
-            if state.deep_focus_revision != revision:
-                raise OperationError("Deep focus request superseded")
+        _ = interrupt
         return self.status(robot_id)
 
     async def observe_sound_event(
@@ -3076,7 +3069,7 @@ class PetController:
             self._event_kinds, event_key, now=now, window=self.group_window,
         ):
             self._event_kinds[event_key] = now
-        direct_interaction = change.kind in _DIRECT_INTERACTION_KINDS
+        direct_interaction = not camera_derived and change.kind in _DIRECT_INTERACTION_KINDS
         # Mac deep_focus is advisory context only; explicit TimedQuiet stays binding.
         quiet_reason = _first_veto(
             ("manual_quiet", lambda: bool(getattr(state, "quiet", False))),
@@ -3096,7 +3089,9 @@ class PetController:
                 now=now, last=previous, interval=self.group_window,
             )),
             ("fleet_speech_cooldown", lambda: _cooldown_pending(
-                now=now, last=self._group_last_spoken, interval=self.speech_cooldown,
+                now=now,
+                last=self._group_last_spoken,
+                interval=self.interaction_cooldown if direct_interaction else self.speech_cooldown,
                 prior_elapsed=getattr(self, "_group_last_spoken_prior_elapsed", 0.0),
             )),
         )
