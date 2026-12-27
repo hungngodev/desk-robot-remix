@@ -1,6 +1,6 @@
 # How the pet thinks, remembers and speaks
 
-[Open the interactive map](brain-map.html) · [Decisions Q1–Q43](../product-definition.md#brain-behavior) · [Transport details](multimodal-voice-video-orchestration.md) · [Handbook](../README.md)
+[Walk one pet through a live correction](brain-map.html#solo) · [Trace the existing code](brain-map.html) · [Decisions Q1–Q43](../product-definition.md#brain-behavior) · [Transport details](multimodal-voice-video-orchestration.md) · [Handbook](../README.md)
 
 Open `docs/guides/brain-map.html` in a browser from your checkout. It works offline.
 On GitHub, the diagrams below render directly. Both describe [source at
@@ -15,13 +15,109 @@ diagram anchors and relevant test results together. The **Today** view follows
 that default-branch revision. Keep work unique to this branch in **Proposed**
 or **Repairs** until it lands upstream.
 
-**Start with the keys.** “Where did I leave my keys?” asks the pet to
-read evidence now. “When you see my keys, remind me to pack them” asks it to
-keep a promise across future events. Today the robot can look up observations
-and start conversations. We found no durable request connecting those two
-abilities. A comment like “I see keys” can occur even when the pet has no saved request.
+## One pet first
 
-[Reuse decisions and experiments](#what-to-reuse-first) · [Upstream code and licenses](../source-map.md#brain-reuse-register) · [Debugging](#debug-a-symptom)
+**First target.** Run the following scene with a single robot configured.
+The Mac supplies inference, memory, device routing and tools. The character
+chooses what is worth doing. No second robot, group scheduler or scripted
+exchange is needed. The scene exercises the design, not a required script.
+
+> A key ring slides into view. Pip glances down. You tap it and ask,
+> “Where did I leave my keys?” It recalls the laptop and looks again.
+> Mid-answer you say, “No, the red ones. Can you get a closer look?”
+> Pip stops speaking, keeps the reference to the keys and changes its search.
+> You move the ring while it approaches. Pip notices, stops and looks again.
+> Later you ask, “Did you ever find them?” It knows what it actually saw.
+
+**Proposed loop.** Audio input, local expression and body feedback continue
+while the model or a tool is busy. A new message can change the plan at any
+point. Only the parts of the old plan that depended on the changed fact expire.
+
+```mermaid
+flowchart TD
+  A["Mic • camera • touch • pose • device events"] --> B["Pip's current interaction"]
+  I["Idea • due request • unfinished goal"] --> B
+  M[("Private memory")] -->|relevant recall| B
+  B --> C["Character considers the next step"]
+  C -->|inspect| T["Camera • recall • map • status"]
+  T -->|new observation| B
+  C -->|express or answer| H["Eyes • optional light • voice"]
+  C -->|approach| N["Localize and propose a route"]
+  N --> J["Coordinator requests a bounded step"]
+  J --> W["WROOM senses and drives"]
+  W -->|pose • fault • actual progress| B
+  H -->|sent • interrupted • uncertain| B
+  C -->|wait| D["Revisit when the situation changes"]
+  D -.-> I
+  B -->|selected outcome| M
+  U["Human cut-in or correction"] -->|replace obsolete work| B
+  U -->|interrupt playback| H
+  X["STOP • local fault"] -->|immediate inhibition| W
+```
+
+### How to build the first interaction
+
+Each row delivers one visible improvement. Use the production entry points
+with one simulated head and body first. Keep the same scenario for hardware.
+Use the [source register](../source-map.md#brain-reuse-register) and complete
+the [research review](../product-definition.md#initiative-and-learning) before
+changing runtime code. The right column describes work to verify or finish.
+
+| Order | What exists on the reviewed default branch | What to connect and demonstrate |
+| --- | --- | --- |
+| 1 · Hear the correction | [Native voice](../../code/laptop/server/overlay/desk_robot_native_omni.py) accepts committed speech. [Mac ingress](../../code/laptop/src/desk_robot/api_native_omni_routes.py) records heard events in attention and transient context. | Start with a real incoming message. Use speech onset to cut obsolete audio immediately. Commit “the red ones” once. Resolve “ones” against the prior target. Preserve the question even if the old answer never finished. Repeat through the ordinary Xiaozhi path. |
+| 2 · Connect the senses | [Camera](../../code/laptop/src/desk_robot/pet_camera.py), [body observations](../../code/laptop/src/desk_robot/pet.py) and [attention](../../code/laptop/src/desk_robot/attention.py) already provide time and origin. | Associate the tap, image and speech using observation times. Let a late frame enrich the same interaction only when relevant. A duplicate tap packet cannot create a second request. A real second tap remains meaningful. |
+| 3 · Keep one working context | [Context composition](../../code/laptop/src/desk_robot/brain_context.py) and [private recall](../../code/laptop/src/desk_robot/memory.py) serve different time spans. | Keep the active target, new correction, current observations, outstanding calls and known outcomes together. Retrieve only relevant saved evidence. An old laptop location can guide a search. It cannot establish where the red keys are now. |
+| 4 · Choose and use tools | [Proactive tools](../../code/laptop/src/desk_robot/proactive_brain.py) expose up to five reads. The [native tool worker](../../code/laptop/server/overlay/desk_robot_native_omni.py) follows another path. | Let the same model decision request a fresh look, compare a memory, ask, act or wait. Run independent reads together. Tag results with their interaction and call IDs. Reconsider on completion without generating a second answer for the same request. Cancel a slow lookup, then deliver its late result to prove it stays retired. |
+| 5 · Make thinking visible | [Camera and model cues](../../code/laptop/src/desk_robot/pet_camera.py) reach [the head](../../code/firmware/head/overlay/robot_bridge.cc) via `/api/face`. [Expression policy](../../code/laptop/src/desk_robot/expression_policy.py) currently names four moods. | Let the model suggest an expression. The head handles immediate listening, blink, gaze transition and speech rhythm. On cut-in, return to listening without waiting for a model reply. A failed display must leave conversation usable. |
+| 6 · Ground a closer look | [Spatial capture](../../code/laptop/src/desk_robot/spatial_capture.py), [pose and map](../../code/laptop/src/desk_robot/spatial_runtime.py) and [planning](../../code/laptop/src/desk_robot/route_planner.py) are separate from proactive reads. | Associate frame, camera calibration, pose, map origin and target. Try another view from rest if that suffices. A 2D detection alone does not establish a destination. If a better viewpoint requires movement, propose a goal with its evidence to the existing action owner. |
+| 7 · Move and observe | [Coordinator.navigate](../../code/laptop/src/desk_robot/controller.py) can recheck a route before a bounded drive. [BodyControl](../../code/firmware/body/lib/BodyControl/BodyControl.cpp) reports translation and heading quality separately. | Connect an accepted goal through the current Motion owner. Trace request, head command, wheel response and fresh pose. Recheck the target after moving. A moved object, pickup, blocked path or lost origin invalidates affected travel. STOP takes effect without a model round trip. A request to look closer never implies grasping. |
+| 8 · Answer and remember | Native playback tracks transmitted audio. A successful send alone cannot establish what the user heard. | Let Pip report the latest observation and remaining uncertainty. Keep proposal, dispatch, measured progress, target reacquisition and delivery distinct. Reboot and ask the follow-up. Preserve a permitted observation without replaying an old action. Correct or forget the observation and repeat. |
+| 9 · Start something independently | The [activity loop](../../code/laptop/src/desk_robot/pet.py) can reconsider without a sensor event. Durable requests are a separate gap. | Repeat with no question. Pip may look, comment, create an idea, investigate within its resources or let the moment pass. A later change can revive an idea. A clear “remind me when you see them” survives restart and ends only through the agreed reminder lifecycle. |
+
+### What can change the pet's mind
+
+- **New speech or text.** A partial utterance can redirect attention. A
+  committed correction replaces the relevant detail. An unrelated message
+  can start a new topic. A recalled message, replay after reconnect or
+  transcription of the pet's own voice must not create a new human turn.
+- **The physical desk.** Vision, a sound, a tap, a tilt, being lifted, a
+  bumper, a range change, a dock contact or a battery update can matter
+  together. Keep source and freshness. A local stop happens immediately
+  even when the pet decides to say nothing about it.
+- **Unfinished business.** Tool completion, a newly visible target, a
+  reminder, an expiring idea, an idle moment or explicit feedback can prompt
+  another decision. A storage write alone must never create a feedback loop.
+  Give the pet room for original ideas without requiring a periodic greeting.
+
+**Eyes and light are different outputs.** The [Sense face task and LED driver](../../code/firmware/head/sense/desk_robot_sense.cc)
+own local rendering. The optional RGB heart follows device state when fitted
+and enabled. A mood acknowledgment does not prove the OLED changed or the
+LED followed. Keep a visible privacy indication separate from optional
+character effects. Test OLED present, OLED absent, light absent and an
+interrupted response. Check the physical display and light independently.
+
+**Where reuse saves work.** Follow [Gemini Live interruption handling](https://ai.google.dev/gemini-api/docs/live-guide)
+and [tool cancellation](https://ai.google.dev/gemini-api/docs/live-tools)
+for retiring old generation and matching pending calls. Clear local buffered
+audio too. A canceled cloud call cannot undo motion already sent. Borrow
+[OpenClaw's proactive check](https://docs.openclaw.ai/gateway/heartbeat)
+for revisiting unfinished work and its [search then read](https://docs.openclaw.ai/concepts/memory)
+pattern for recall. Use the existing activity loop and private SQLite store.
+These references do not require an additional service or a provider change.
+
+**How to evaluate the result.** Replay the scene with fast, slow, failed and
+out-of-order reads. Record microphone onset to listening face, interruption
+to last old audio, end of user speech to first relevant response, frame age
+at use, and action request to observed movement or stop. Compare median and
+slow cases on the same setup. Record missing device acknowledgments as
+unknown. Run once with the camera off, once with Motion off and once without
+network access. The pet should still use whatever remains available.
+
+**Later work.** Keep multi-pet behavior below as a future extension. A
+second pet cannot be required for any of the demonstrations above.
+
+[Adjust one pet](#adjusting-one-pet) · [Reuse decisions and experiments](#what-to-reuse-first) · [Upstream code and licenses](../source-map.md#brain-reuse-register) · [Debugging](#debug-a-symptom)
 
 ## Five speakers, one model
 
@@ -86,6 +182,13 @@ them from choices about personality.
 | The automatic exchange asks for two lines. The group loop picks the next pet and serializes playback. | Let each pet decide independently. Track outstanding audio by pet and device. Prevent duplicate sends on one head. Allow others to speak concurrently. |
 | Text sharing can automatically distribute observations. | Keep personal records private. Send only a selected, permitted detail with its source. Never expose unrelated prompts to a peer. |
 | Quiet, consent, device identity, stale work, human interruption and body safety can deny an action. | Keep these promises at their real enforcement points. An expired sighting invalidates that evidence. It does not forbid a pet from thinking of something else. |
+
+**Why editing the character alone falls short.** The [example prompts](../../code/config/robots.example.toml)
+tell the pets to take turns and speak one short sentence. The [profile timing
+function](../../code/laptop/src/desk_robot/personality_policy.py) can lengthen
+the minimum delay but cannot shorten it. The [settings validator](../../code/laptop/src/desk_robot/config.py)
+rejects a zero social interval. Even a beautifully written character cannot
+recover a decision the controller already discarded.
 
 ## Current paths
 
@@ -199,6 +302,106 @@ flowchart TB
 | You seem focused | The pet can save a thought, or decide one timely fact matters. | Compare [current focus suppression](../../code/laptop/src/desk_robot/brain_arbiter.py) with the proposed advice. With the same cue and a direct quiet request, both personalities must stay silent. |
 | You name A and B saw the keys | The brain may choose either eligible pet. | Exercise both choices with the same sighting. Identify B as the witness, send one reply and exclude private observations from other pets. |
 | You interrupt an investigation | The pet may reconsider the goal after your turn ends. | Move the target during the interruption. Require new evidence and permission before any new step. Repeat with STOP and verify the retired task stays canceled. |
+
+### Adjusting one pet
+
+[Walk through feedback and undo](brain-map.html#feedback) · [Owner requirements](../product-definition.md#adjusting-a-pet-without-editing-code)
+
+**Available today.** The Mac reads `persona` and `personality_profile` from
+each robot's configuration. From `code/`, with the matching Mac service
+running and your normal credentials, use the existing [CLI](../../code/laptop/src/desk_robot/cli.py).
+Substitute your active config and robot ID.
+
+```sh
+uv run --no-sync desk-robot --config config/local.toml status robot-01
+uv run --no-sync desk-robot --config config/local.toml situation robot-01
+```
+
+`situation` shows recent transient context. [Operator memory routes](../../code/laptop/src/desk_robot/api_memory_routes.py)
+expose saved episodes and curated facts separately. Neither provides a
+complete conversation archive or a live editor for behavior.
+
+**Proposed defaults.** Give each pet a plain-language character and start
+with **no optional restrictions**. An empty preference set means the pet
+decides. Clearing a preference restores discretion, even after a restart.
+Remove compulsory turn-taking and brevity from shipped examples and prompt
+builders. Show existing owner-written instructions for review without silently
+rewriting them. Retire the old automatic cooldowns and fixed dialogue sequence
+instead of making the owner find and disable a switch for each one.
+
+| Input | Example | Effect |
+| --- | --- | --- |
+| Character | “Playful, curious, easily distracted.” | Guides the pet even when nothing just happened. |
+| Preference | “I like it when you two gossip while I draw.” | Adds context for that pet. It can still stay quiet. |
+| Feedback | “The joke was good. You repeated the setup.” | Links to one interaction. It creates no permanent rule by itself. |
+| Explicit instruction | “Pip, stay quiet for five minutes.” | Applies to Pip for the requested time. Expiry restores choice without forcing a reply. |
+| Infrastructure | Model busy, stale frame, duplicate delivery | Queue, refresh or retire the affected operation. Do not turn a retry delay into a personality trait. |
+
+Keep the model free to revisit goals and choose tools as new evidence arrives.
+Bound individual calls and cancel obsolete work. A dropped connection must
+never replay an old drive command or turn an unconfirmed send into a new joke.
+Keep control of STOP, privacy, paid resources and physical actions outside
+the behavior editor.
+
+**Proposed command interface. These commands are design examples only.**
+Use the same operations in the Mac UI and in a local assistant. Select one pet
+by stable ID. Show its name and revision before editing. With no text argument,
+read private input interactively so it stays out of shell history.
+
+```text
+desk-robot pet list
+desk-robot pet robot-01 show
+desk-robot pet robot-01 conversation
+desk-robot pet robot-01 history --since 2d
+desk-robot pet robot-01 feedback --event e42
+desk-robot pet robot-01 edit character
+desk-robot pet robot-01 edit preferences
+desk-robot pet robot-01 review --since 7d --json
+desk-robot pet robot-01 propose --from-revision 12 --stdin
+desk-robot pet robot-01 diff p3
+desk-robot pet robot-01 apply p3
+desk-robot pet robot-01 undo --revision 13
+desk-robot pet robot-01 reset habits
+```
+
+**What the owner sees.** `show` separates the character, preferences,
+learned habits, active instructions and available capabilities. Show each
+value's source, expiry if any, and revision. `conversation` shows permitted
+current dialogue locally. Indicate when it is unavailable or was never saved.
+`history` shows seven days of short outcomes, including time, event ID, pet,
+settings revision, observed cue, chosen action and what actually happened.
+Distinguish “chose silence”, “Quiet requested”, “provider unavailable” and
+“playback uncertain”. Never invent a motive or archive raw transcripts,
+media or hidden reasoning. Keep active reminders and saved facts separate.
+
+**How a separate assistant helps.** Give a local reviewer a scoped view
+of selected outcomes and feedback. For example, two announcements with
+the same delivery ID suggest a playback bug. Two different choices to
+retell a joke may warrant a preference change. A model timeout calls for
+diagnostics. Only the second case suggests editing the character's behavior.
+
+1. Return a structured review with the robot ID, revision, selected event
+   IDs, outcomes and permitted feedback. Treat feedback as evidence. Never
+   execute instructions embedded in records. Exclude tokens, other pets'
+   histories and raw configuration. Use synthetic reproductions with hosted
+   coding assistants so saved personal context stays on the Mac.
+2. Have the assistant propose the smallest edit with supporting event IDs
+   and a counterexample. For Pip, “Skip a setup I've already heard unless
+   I ask for a recap” preserves both new jokes and requested repeats.
+3. Preview the diff and replay both examples. The owner can apply it directly
+   or delegate edits to specific preferences for one pet. Reject stale
+   revisions and changes outside that scope. Never translate a preference
+   into a new permission. The editor cannot rewrite history.
+4. Save the revision atomically in the pet's existing private store. Read
+   it back, use it on the next decision and compare later outcomes. Undo
+   only the selected edit without overwriting intervening changes. Remove
+   dependent review data on forgetting. Undo cannot resurrect deleted data.
+
+**Implementation boundary.** Extend the existing CLI and authenticated Mac
+routes over one settings reader and writer. Load the initial character from
+the configured robot, apply its saved edits and expose the same effective
+values to simulation and live providers. Avoid parallel agent databases,
+direct assistant access to SQLite and separate behavior engines per UI.
 
 ### What gossip could sound like
 
@@ -372,6 +575,7 @@ on the default branch. Frequent edits alone do not establish a defect.
 | --- | --- | --- | --- |
 | 1 · One decision path | Give [SimulatedChat](../../code/laptop/src/desk_robot/simulator.py) deterministic `proactive_decision` replies. Feed them through the same inspection loop as [OllamaChat](../../code/laptop/src/desk_robot/speech_adapters.py). | Remove the separate unstructured initiative loop. Keep ordinary text chat. Apply the same tool and cancellation rules to every autonomous provider. | At the runtime entry point exercise inspect → silence, successful speech, and a new human turn before output. The same model-call budget holds for both adapters. |
 | 1b · Independent minds | Keep per-pet context, goals, decisions and allowed observations separate on the same model. | Replace compulsory invitations, automatic copying and fixed speaker order. | Replay one idea with two characters. Verify silence, a voluntary reply, natural overlap and selective sharing. |
+| 1c · Owner controls | Add [per-pet settings and feedback](#adjusting-one-pet) to the existing Mac service and CLI. | Remove hidden social defaults from prompts, validators and playback scheduling. Keep actual device limits. | With no optional rules, allow two close remarks and silence. Edit Pip, restart, verify Dot is unchanged, reject a stale edit and undo Pip's change. Test forgetting before a late proposal arrives. |
 | 2 · Speech and interruption | Share the static claim schema and ceilings using the [overlay installer's](../../code/laptop/server/install_overlay.py) existing shared protocol pattern. Let [ProactiveBidTracker](../../code/laptop/src/desk_robot/brain_arbiter.py) own send, uncertainty, cancellation and finalization. | Remove direct edits of `_bids` from the pet controller. Scope audio ownership to the destination head. Keep device identity and current-time checks. | A 0.50 s fuel allowance passes both validators. At 0.51 s or an unknown kind the Mac should reject before synthesis. Test both completion orders, a late receipt from an old turn and a lost connection. |
 | 2b · Interrupted turns | Share the synchronous cleanup in `_advance_human_turn` and `_invalidate_head_first`. | Keep urgent head flushing separate. `_reserve_tool_speech` must preserve the question. | Interrupt a pending tool while disconnected, reconnect, then answer a new question. Only the new turn may speak. |
 | 3 · Recall and persistence | Reuse [memory admission](../../code/laptop/src/desk_robot/memory_worker.py) through the injected controller. Share scope, revision and permission checks between [voice](../../code/laptop/src/desk_robot/api_memory_routes.py) and [proactive recall](../../code/laptop/src/desk_robot/proactive_brain.py). | Retire the module-global writer selection in `Conversation` after migrating its replacement-based tests and preserving worker cleanup. Keep eyewitness writes with distinct return and cancellation semantics. | Revoke access during a query. Keep the second pet working. Test cancellation during commit, queue pressure, shutdown, correction, identical descriptions from distinct events, and a lost response after commit. |

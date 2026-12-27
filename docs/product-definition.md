@@ -61,7 +61,15 @@ calibration before purchase. Software checks never fabricate physical results.
 
 ## Brain behavior
 
-**Five individuals share a Mac.** Each pet chooses what to do from its own
+**Build one complete pet first.** With one head, one body and one session,
+the pet should notice, listen, recall, think ahead, use tools, move when
+appropriate and react to the result. Its face and voice should track the
+same interaction. A correction while the pet is looking or traveling must
+change what it does next. No part of this experience requires another pet.
+Start with the [one-pet walkthrough](guides/brain-architecture.md#one-pet-first).
+Develop group interaction after the single-pet path works end to end.
+
+**Eventually five individuals share a Mac.** Each pet chooses what to do from its own
 character, priorities, relationship with you, memory, curiosity, mood,
 surroundings and your instructions. A pet can do something nobody scripted.
 Examples below illustrate possibilities. They are never a menu of permitted
@@ -165,6 +173,30 @@ silently. The Mac always manages permissions, recall and the physical controls.
 | Q41 · Selective sharing | Memory is private to its owner by default. A pet can choose a specific shareable detail and recipient. Preserve who learned it and how. Never give peers general access to another pet’s memory. Respect explicit privacy, no-save requests and deletions. |
 | Q42 · Natural speech | Your directions, context and personalities shape when pets speak, overlap, listen, interrupt, yield or fall silent. No fixed rotation, line count or universal overlap duration. Human speech still takes priority. |
 | Q43 · Hearing | With permission, a pet may remember what it actually heard through its enabled microphone. Being nearby or connected to the Mac proves nothing about what it heard. Exclude private exchanges. Distinguish hearing a report from seeing the event. |
+
+### Adjusting a pet without editing code
+
+**Default to discretion.** Start with an empty set of optional social rules.
+There is no minimum silence, required trigger, fixed partner, turn order,
+sentence quota or compulsory fallback. Personality, relationships, feedback
+and circumstances can lead to a fresh idea, a longer investigation, overlapping
+speech or doing nothing. A quiet personality is free to get excited.
+The Mac supplies models, context, audio, tools and resource scheduling.
+It has no household-wide opinion about how sociable a pet should be.
+
+**Give the owner one place to look.** Choose a pet and inspect its character,
+effective preferences, learned habits, active requests, permitted conversation
+context and recent outcomes. Show where each influence came from and how
+to change or remove it. Let the owner give feedback in plain language, try
+a change, compare results and undo it. Preserve character when resetting
+habits. A preference such as “let me finish the joke” need not become a timer.
+
+**Keep control local.** A separate assistant can review selected feedback,
+identify a recurring problem and propose a reversible edit for that pet.
+Use the same [operator commands](guides/brain-architecture.md#adjusting-one-pet)
+as the owner. Preserve Q14 retention and Q18 local memory. A behavioral edit
+cannot grant permissions, bypass a direct instruction, spend outside the
+approved budget or override device protections.
 
 ## Appearance and shape
 
@@ -352,8 +384,8 @@ unmatched binaries, sensor wiring or the new case.
 | A5 Manipulation | At least 8/10 actual flat-key trials and 8/10 wrapped-candy trials: lift visibly10mm, hold3seconds, then place under control. Record object dimensions/mass, slips and human assistance. Assisted trials fail. Blocks are supplementary, not a substitute for keys. |
 | A6 Power/mechanics | Loaded drive/turns and lift/grip with Wi-Fi/audio do not reset the robot, loosen mounts or exceed component ratings. Record peak current/voltage and temperatures. Verify camera/sensor views throughout mechanism travel. Before the first robot is complete, qualify its own dock with safe approach and seated alignment, normally unpowered contacts, protected charging with measured net pack charge and temperature, bounded retries and safe departure. |
 | A7 Five peers | Test five stationary pets with distinct voices. Exercise listening, voluntary silence, user-directed turn taking and natural overlap. Interrupt two active outputs. Verify no duplicate reminder, echo loop, lost human speech, unintended motion or stale playback after reconnect. Repeat power, calibration and stopping checks per unit before movement. |
-| A8 Initiative | In a five-minute stationary, non-quiet pet-mode trial, at least one attention, curiosity, rest or social activity starts without a new user prompt. Verify the 120-second group cooldown between spontaneous spoken initiations. No movement is needed for this test. |
-| A9 Proactive camera | Introduce a visible person/object or scene change without speaking or pressing a button. Require a fresh observation and suitable reaction. Repeated/stationary events must not trigger repeated announcements; quiet mode suppresses unsolicited speech; stale/disconnected frames cannot trigger claims/actions. Run simultaneous audio/camera and record latency. Test five observation feeds for deduplication and one-speaker ownership. |
+| A8 Initiative | In a five-minute stationary trial, demonstrate a self-started activity without a user prompt. Also replay a pet choosing silence, and two meaningful remarks less than 120 seconds apart. Confirm each choice can take effect with no optional rules. The trial duration is not a deadline for the pet to speak. |
+| A9 Proactive camera | Introduce a visible change without speaking or pressing a button. Verify a fresh observation can prompt a spontaneous reaction. Replaying the same event must not duplicate a delivery. Allow distinct responses from different pets. Repeat with Quiet and with stale or disconnected frames. Record simultaneous audio and camera latency across five feeds and confirm playback on the intended heads. |
 | A10 Touch | Detect pat/tap/hold through the real shell; reject bounce and repeated events. Touch during exploration pauses locally before expression/voice; no touch gesture rearms motors. |
 | A11 Handling | Verify intended tilt/shake/suspected pickup with fused motion/floor/context, rejecting normal motor/servo vibration. Unsafe/held state inhibits tracks; putdown/reconnect/reboot cannot resume canceled motion. |
 | A12 Sound/lighting, if enabled | External sound reactions remain responsive while self-speech/motors do not cause repeated startle; optional LED pin/voltage/current/quiet-mode behavior is qualified. |
