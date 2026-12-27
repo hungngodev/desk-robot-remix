@@ -350,7 +350,6 @@ async def test_power_tool_requires_same_live_human_turn_after_wroom_read(
     runtime = SimpleNamespace(
         multimodal=None if scenario == "missing_owner" else original,
     )
-    receipts = []
     reads = []
     clocks = SimpleNamespace(
         monotonic=lambda: awake if reads else 0.0,
@@ -385,13 +384,6 @@ async def test_power_tool_requires_same_live_human_turn_after_wroom_read(
         visual = runtime.multimodal
         return (visual, visual._turn_epoch[robot_id]) if visual is not None else None
 
-    def remember(owner, robot_id, kind, summary):
-        if owner is None:
-            return False
-        current(owner, robot_id, "Voice power tool turn superseded during read")
-        receipts.append((robot_id, kind, summary))
-        return True
-
     def current(owner, robot_id, detail):
         visual, generation = owner
         if (runtime.multimodal is not visual
@@ -409,7 +401,6 @@ async def test_power_tool_requires_same_live_human_turn_after_wroom_read(
             app, settings, authorize=lambda: None,
             coordinator=lambda: fleet,
             requested_tool_context=requested,
-            remember_tool_context=remember,
             current_tool_context=current,
             native_pet_speech_policy=lambda robot_id: {},
         )
@@ -424,7 +415,6 @@ async def test_power_tool_requires_same_live_human_turn_after_wroom_read(
     if expected_status == 409:
         assert "3900" not in response.text
         assert "7500" not in response.text
-        assert receipts == []
     else:
         data = response.json()
         assert data["gauge_available"] is (age_ms is not None)
@@ -437,15 +427,6 @@ async def test_power_tool_requires_same_live_human_turn_after_wroom_read(
             "motor_authorized", "charging_authorized",
         ):
             assert data[field] is False
-        if scenario == "dashboard":
-            assert receipts == []
-        else:
-            (robot_id, kind, summary), = receipts
-            assert (robot_id, kind) == ("robot-01", "robot_status")
-            if age_ms is None:
-                assert "unavailable" in summary and "75.0%" not in summary and "3900" not in summary
-            else:
-                assert f"75.0% estimate and 3900mV (age {age_ms}ms)" in summary
 
 
 # --- Merged from test_robot_status_turn_fence.py ---

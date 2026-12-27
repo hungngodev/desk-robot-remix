@@ -545,7 +545,6 @@ def test_xiaozhi_live_context_drops_cached_room_on_station_consent_revoke(settin
         app, settings, authorize=lambda: None,
         coordinator=lambda: app.state.runtime.coordinator,
         requested_tool_context=lambda *args: None,
-        remember_tool_context=lambda *args: None,
         native_pet_speech_policy=lambda robot_id: {},
         current_tool_context=_check_fake_current_tool_owner,
     )
@@ -593,7 +592,6 @@ def test_live_context_private_revision_is_scoped_and_consent_gated(settings):
         app, settings, authorize=lambda: None,
         coordinator=lambda: app.state.runtime.coordinator,
         requested_tool_context=lambda *args: None,
-        remember_tool_context=lambda *args: None,
         native_pet_speech_policy=lambda robot_id: {},
         current_tool_context=_check_fake_current_tool_owner,
     )
@@ -785,7 +783,6 @@ def test_interaction_context_serves_wroom_touch_and_fault_when_camera_disabled(s
         app, settings, authorize=lambda: None,
         coordinator=lambda: app.state.runtime.coordinator,
         requested_tool_context=lambda *args: None,
-        remember_tool_context=lambda *args: None,
         native_pet_speech_policy=lambda robot_id: {},
         current_tool_context=_check_fake_current_tool_owner,
     )
