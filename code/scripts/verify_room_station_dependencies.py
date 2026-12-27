@@ -89,6 +89,10 @@ def install_transitives(environments, lock, *, core_dir=None):
     subprocess.run(command, check=True, env=env)
 
 
+class MissingPinnedLibrariesError(ValueError):
+    """A resolved inventory does not yet contain every locked library."""
+
+
 def verify_inventory(directory, lock):
     """Fail on missing, duplicate, unexpected or differently resolved libraries."""
     expected = lock['direct_libraries'] | lock['transitive_libraries']
@@ -120,7 +124,7 @@ def verify_inventory(directory, lock):
                     f"{actual_owner}/{item['version']} != {expected_owner}/{pinned}"
                 )
     if seen != expected.keys():
-        raise ValueError(f'Missing libraries: {sorted(expected.keys() - seen)}')
+        raise MissingPinnedLibrariesError(f'Missing libraries: {sorted(expected.keys() - seen)}')
 
 
 def main():
@@ -143,31 +147,35 @@ def main():
     core_dir = args.core_dir or Path(
         os.environ.get('PLATFORMIO_CORE_DIR', Path.home() / '.platformio'),
     )
+    guidance = (
+        'Follow the locked preinstall and build steps in '
+        'code/firmware/room_station/README.md.'
+    )
     for environment in args.environment:
         directory = CODE / 'firmware/room_station/.pio/libdeps' / environment
+        named_profile = environment.isascii() and environment.isidentifier()
         try:
             verify_inventory(directory, lock)
         except FileNotFoundError as exc:
             if exc.filename != str(directory):
                 raise
-            guidance = (
-                'Follow the locked preinstall and build steps in '
-                'code/firmware/room_station/README.md.'
-            )
             profiles = configparser.ConfigParser(interpolation=None)
             try:
                 ini = CODE / 'firmware/room_station/platformio.ini'
                 profiles.read_string(ini.read_text(encoding='utf-8'))
             except (OSError, configparser.Error, UnicodeError):
                 profiles.clear()
-            if (environment.isascii() and environment.isidentifier()
-                    and f'env:{environment}' in profiles):
+            if named_profile and f'env:{environment}' in profiles:
                 guidance += (
                     " After preinstall, build from the repository root: "
                     f"uvx --from platformio=={lock['platformio']} "
                     f"pio run -d code/firmware/room_station -e {environment}"
                 )
             parser.exit(1, f'Room station dependency inventory is missing. {guidance}\n')
+        except MissingPinnedLibrariesError as exc:
+            profile = f' for {environment}' if named_profile else ''
+            parser.exit(1, f'Room station dependency inventory is incomplete{profile}. '
+                           f'{exc}. {guidance}\n')
         print(f'Room station library inventory verified: {environment}')
     xiao_core = None
     if any(environment.startswith('xiao_nrf52840_room_') for environment in args.environment):
