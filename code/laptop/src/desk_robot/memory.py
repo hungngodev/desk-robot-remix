@@ -415,6 +415,67 @@ class LearnedHabit:
 
 
 @dataclass(frozen=True, slots=True)
+class BehaviorConstraints:
+    """Optional pacing and utterance constraints; all inactive/lenient by default."""
+
+    backoff_enabled: bool = False
+    dedup_window_s: float = 0.0
+    max_utterance_chars: int | None = None
+    activity_interval_s: float | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.backoff_enabled) is not bool:
+            raise ValueError("backoff_enabled must be a boolean")
+        if (
+            type(self.dedup_window_s) not in (int, float)
+            or not math.isfinite(self.dedup_window_s)
+            or self.dedup_window_s < 0.0
+        ):
+            raise ValueError("dedup_window_s must be a finite non-negative number")
+        if self.max_utterance_chars is not None and (
+            type(self.max_utterance_chars) is not int or self.max_utterance_chars < 1
+        ):
+            raise ValueError("max_utterance_chars must be a positive integer or None")
+        if self.activity_interval_s is not None and (
+            type(self.activity_interval_s) not in (int, float)
+            or not math.isfinite(self.activity_interval_s)
+            or self.activity_interval_s <= 0.0
+        ):
+            raise ValueError("activity_interval_s must be a positive finite number or None")
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "backoff_enabled": self.backoff_enabled,
+            "dedup_window_s": float(self.dedup_window_s),
+            "max_utterance_chars": self.max_utterance_chars,
+            "activity_interval_s": (
+                float(self.activity_interval_s)
+                if self.activity_interval_s is not None
+                else None
+            ),
+        }
+
+    @classmethod
+    def from_mapping(cls, raw: object) -> BehaviorConstraints:
+        if not isinstance(raw, dict):
+            return cls()
+        return cls(
+            backoff_enabled=bool(raw.get("backoff_enabled", False)),
+            dedup_window_s=float(raw.get("dedup_window_s", 0.0) or 0.0),
+            max_utterance_chars=(
+                int(raw["max_utterance_chars"])
+                if raw.get("max_utterance_chars") is not None
+                else None
+            ),
+            activity_interval_s=(
+                float(raw["activity_interval_s"])
+                if raw.get("activity_interval_s") is not None
+                else None
+            ),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class BehaviorProfile:
     """Versioned, reversible per-pet character and preference settings."""
 
@@ -424,6 +485,7 @@ class BehaviorProfile:
     preferences: tuple[str, ...]
     note: str
     created_at: float
+    constraints: BehaviorConstraints = field(default_factory=BehaviorConstraints)
 
 
 _INVALID_MEMORY_CHARACTER = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]")
@@ -1146,10 +1208,19 @@ class MemoryStore:
                          robot_id TEXT NOT NULL,
                          character TEXT NOT NULL,
                          preferences_json TEXT NOT NULL,
+                         constraints_json TEXT NOT NULL DEFAULT '{}',
                          note TEXT NOT NULL DEFAULT '',
                          created_at REAL NOT NULL
                        )"""
         )
+        rev_cols = {
+            row[1] for row in db.execute("PRAGMA table_info(pet_behavior_revisions)")
+        }
+        if "constraints_json" not in rev_cols:
+            db.execute(
+                "ALTER TABLE pet_behavior_revisions "
+                "ADD COLUMN constraints_json TEXT NOT NULL DEFAULT '{}'"
+            )
         db.execute(
             """CREATE INDEX IF NOT EXISTS pet_behavior_revisions_robot_rev
                        ON pet_behavior_revisions(robot_id, revision DESC)"""
@@ -2836,6 +2907,61 @@ class MemoryStore:
             )
             return cursor.rowcount == 1
 
+    def update_standing_intent(
+        self,
+        intent_id: str,
+        *,
+        trigger_kind: str | None = None,
+        trigger_query: str | None = None,
+        message: str | None = None,
+        deadline_at: float | None = ...,  # type: ignore[assignment]
+        now: float | None = None,
+    ) -> StandingIntent | None:
+        self._validate_entity_id(intent_id, "standing intent ID")
+        updates: list[str] = []
+        params: list[object] = []
+        if trigger_kind is not None:
+            if type(trigger_kind) is not str or not _SAFE_KEY.fullmatch(trigger_kind):
+                raise ValueError("Invalid standing intent trigger_kind")
+            updates.append("trigger_kind=?")
+            params.append(trigger_kind)
+        if trigger_query is not None:
+            updates.append("trigger_query=?")
+            params.append(
+                self._validate_brief_text(
+                    trigger_query, _MAX_INTENT_TEXT_LEN, "standing intent trigger_query",
+                )
+            )
+        if message is not None:
+            updates.append("message=?")
+            params.append(
+                self._validate_brief_text(
+                    message, _MAX_INTENT_TEXT_LEN, "standing intent message",
+                )
+            )
+        if deadline_at is not ...:
+            if deadline_at is not None and (
+                type(deadline_at) not in (int, float)
+                or not math.isfinite(deadline_at)
+                or deadline_at < 0
+            ):
+                raise ValueError("Invalid standing intent deadline_at")
+            updates.append("deadline_at=?")
+            params.append(float(deadline_at) if deadline_at is not None else None)
+        if not updates:
+            return self.get_standing_intent(intent_id)
+        ts = self._coerce_now(now)
+        updates.append("updated_at=?")
+        params.append(ts)
+        params.append(intent_id)
+        return self._cas_standing_intent(
+            intent_id,
+            f"""UPDATE standing_intents
+                   SET {", ".join(updates)}
+                 WHERE id=? AND state IN ('armed', 'ambiguous')""",
+            tuple(params),
+        )
+
     def cancel_standing_intent(
         self, intent_id: str, *, now: float | None = None,
     ) -> StandingIntent | None:
@@ -2973,6 +3099,66 @@ class MemoryStore:
                 (robot_id, ts),
             ).fetchall()
         return [self._idea_from_row(row) for row in rows]
+
+    def revisit_idea(
+        self,
+        idea_id: str,
+        *,
+        summary: str | None = None,
+        context_tags: Iterable[str] | None = None,
+        extend_ttl_s: float | None = None,
+        now: float | None = None,
+    ) -> PetIdea | None:
+        self._validate_entity_id(idea_id, "idea ID")
+        ts = self._coerce_now(now)
+        robot_id = self._find_robot_for_row("short_lived_ideas", idea_id)
+        if robot_id is None:
+            return None
+        updates = ["state='active'", "updated_at=?"]
+        params: list[object] = [ts]
+        if summary is not None:
+            updates.append("summary=?")
+            params.append(
+                self._validate_brief_text(summary, _MAX_IDEA_SUMMARY_LEN, "idea summary")
+            )
+        if context_tags is not None:
+            if isinstance(context_tags, (str, bytes)):
+                raise ValueError("context_tags must be a sequence of strings")
+            tags: list[str] = []
+            for tag in context_tags:
+                tags.append(
+                    self._validate_brief_text(tag, _MAX_IDEA_TAG_LEN, "idea context tag")
+                )
+                if len(tags) > _MAX_IDEA_TAGS:
+                    raise ValueError(f"At most {_MAX_IDEA_TAGS} context tags allowed")
+            updates.append("context_tags_json=?")
+            params.append(json.dumps(tags, ensure_ascii=True, separators=(",", ":")))
+        if extend_ttl_s is not None:
+            if (
+                type(extend_ttl_s) not in (int, float)
+                or not math.isfinite(extend_ttl_s)
+                or extend_ttl_s <= 0
+            ):
+                raise ValueError("Invalid extend_ttl_s")
+            updates.append("expires_at=?")
+            params.append(ts + float(extend_ttl_s))
+        params.append(idea_id)
+        with self._connect(robot_id) as db:
+            db.execute("BEGIN IMMEDIATE")
+            cursor = db.execute(
+                f"UPDATE short_lived_ideas SET {', '.join(updates)} "
+                "WHERE id=? AND state IN ('active', 'expired')",
+                tuple(params),
+            )
+            if cursor.rowcount != 1:
+                return None
+            row = db.execute(
+                """SELECT id, robot_id, summary, context_tags_json,
+                          expires_at, state, source_event_id, created_at, updated_at
+                     FROM short_lived_ideas WHERE id=?""",
+                (idea_id,),
+            ).fetchone()
+        return self._idea_from_row(row) if row is not None else None
 
     def dismiss_idea(
         self, idea_id: str, *, now: float | None = None,
@@ -3267,6 +3453,13 @@ class MemoryStore:
             prefs = tuple(str(p) for p in raw_prefs) if isinstance(raw_prefs, list) else ()
         except json.JSONDecodeError:
             prefs = ()
+        constraints = BehaviorConstraints()
+        if len(row) > 6 and row[6] is not None:
+            try:
+                parsed = json.loads(str(row[6]))
+                constraints = BehaviorConstraints.from_mapping(parsed)
+            except (json.JSONDecodeError, ValueError):
+                constraints = BehaviorConstraints()
         return BehaviorProfile(
             revision=int(row[0]),
             robot_id=str(row[1]),
@@ -3274,6 +3467,7 @@ class MemoryStore:
             preferences=prefs,
             note=str(row[4]),
             created_at=float(row[5]),
+            constraints=constraints,
         )
 
     def get_effective_behavior(
@@ -3282,7 +3476,8 @@ class MemoryStore:
         self._require_robot(robot_id)
         with self._connect(robot_id) as db:
             row = db.execute(
-                """SELECT revision, robot_id, character, preferences_json, note, created_at
+                """SELECT revision, robot_id, character, preferences_json, note,
+                          created_at, constraints_json
                      FROM pet_behavior_revisions
                     WHERE robot_id=?
                     ORDER BY revision DESC
@@ -3297,6 +3492,7 @@ class MemoryStore:
                 preferences=(),
                 note="",
                 created_at=0.0,
+                constraints=BehaviorConstraints(),
             )
         return self._behavior_from_row(row)
 
@@ -3307,6 +3503,7 @@ class MemoryStore:
         *,
         character: str,
         preferences: Iterable[str],
+        constraints: BehaviorConstraints | None = None,
         note: str = "",
         now: float | None = None,
     ) -> BehaviorProfile:
@@ -3319,6 +3516,8 @@ class MemoryStore:
             raise ValueError("Invalid character description")
         clean_character = character.strip()
         clean_prefs = self._reject_permission_escalation(preferences)
+        if constraints is not None and not isinstance(constraints, BehaviorConstraints):
+            raise ValueError("constraints must be a BehaviorConstraints instance")
         if type(note) is not str or len(note) > _MAX_NOTE_LEN:
             raise ValueError("Invalid behavior revision note")
         if _INVALID_MEMORY_CHARACTER.search(note):
@@ -3328,22 +3527,42 @@ class MemoryStore:
         prefs_json = json.dumps(list(clean_prefs), ensure_ascii=True, separators=(",", ":"))
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
-            current_rev = int(
-                db.execute(
-                    "SELECT COALESCE(MAX(revision), 0) "
-                    "FROM pet_behavior_revisions WHERE robot_id=?",
-                    (robot_id,),
-                ).fetchone()[0]
-            )
+            current_row = db.execute(
+                """SELECT revision, constraints_json
+                     FROM pet_behavior_revisions
+                    WHERE robot_id=?
+                    ORDER BY revision DESC
+                    LIMIT 1""",
+                (robot_id,),
+            ).fetchone()
+            current_rev = int(current_row[0]) if current_row is not None else 0
             if current_rev != expected_revision:
                 raise BehaviorRevisionConflict(
                     f"Expected behavior revision {expected_revision}, got {current_rev}"
                 )
+            if constraints is None:
+                effective_constraints = BehaviorConstraints()
+                if current_row is not None and current_row[1] is not None:
+                    try:
+                        effective_constraints = BehaviorConstraints.from_mapping(
+                            json.loads(str(current_row[1]))
+                        )
+                    except (json.JSONDecodeError, ValueError):
+                        effective_constraints = BehaviorConstraints()
+            else:
+                effective_constraints = constraints
+            constraints_json = json.dumps(
+                effective_constraints.as_dict(),
+                ensure_ascii=True,
+                allow_nan=False,
+                separators=(",", ":"),
+            )
             cursor = db.execute(
                 """INSERT INTO pet_behavior_revisions (
-                       robot_id, character, preferences_json, note, created_at
-                   ) VALUES (?, ?, ?, ?, ?)""",
-                (robot_id, clean_character, prefs_json, clean_note, ts),
+                       robot_id, character, preferences_json, constraints_json,
+                       note, created_at
+                   ) VALUES (?, ?, ?, ?, ?, ?)""",
+                (robot_id, clean_character, prefs_json, constraints_json, clean_note, ts),
             )
             new_rev = int(cursor.lastrowid)
         return BehaviorProfile(
@@ -3353,6 +3572,7 @@ class MemoryStore:
             preferences=clean_prefs,
             note=clean_note,
             created_at=ts,
+            constraints=effective_constraints,
         )
 
     def list_behavior_revisions(
@@ -3363,7 +3583,8 @@ class MemoryStore:
             raise ValueError("Behavior revision limit must be 1..100")
         with self._connect(robot_id) as db:
             rows = db.execute(
-                """SELECT revision, robot_id, character, preferences_json, note, created_at
+                """SELECT revision, robot_id, character, preferences_json, note,
+                          created_at, constraints_json
                      FROM pet_behavior_revisions
                     WHERE robot_id=?
                     ORDER BY revision DESC
@@ -3388,9 +3609,11 @@ class MemoryStore:
             if target_revision == 0:
                 character = ""
                 prefs: tuple[str, ...] = ()
+                constraints = BehaviorConstraints()
             else:
                 target = db.execute(
-                    """SELECT revision, robot_id, character, preferences_json, note, created_at
+                    """SELECT revision, robot_id, character, preferences_json, note,
+                              created_at, constraints_json
                          FROM pet_behavior_revisions
                         WHERE robot_id=? AND revision=?""",
                     (robot_id, target_revision),
@@ -3400,13 +3623,18 @@ class MemoryStore:
                 restored = self._behavior_from_row(target)
                 character = restored.character
                 prefs = self._reject_permission_escalation(restored.preferences)
+                constraints = restored.constraints
             prefs_json = json.dumps(list(prefs), ensure_ascii=True, separators=(",", ":"))
+            constraints_json = json.dumps(
+                constraints.as_dict(), ensure_ascii=True, allow_nan=False, separators=(",", ":"),
+            )
             note = f"undo:{target_revision}"
             cursor = db.execute(
                 """INSERT INTO pet_behavior_revisions (
-                       robot_id, character, preferences_json, note, created_at
-                   ) VALUES (?, ?, ?, ?, ?)""",
-                (robot_id, character, prefs_json, note, ts),
+                       robot_id, character, preferences_json, constraints_json,
+                       note, created_at
+                   ) VALUES (?, ?, ?, ?, ?, ?)""",
+                (robot_id, character, prefs_json, constraints_json, note, ts),
             )
             new_rev = int(cursor.lastrowid)
         return BehaviorProfile(
@@ -3416,6 +3644,7 @@ class MemoryStore:
             preferences=prefs,
             note=note,
             created_at=ts,
+            constraints=constraints,
         )
 
     # --- Linked Forgetting ---

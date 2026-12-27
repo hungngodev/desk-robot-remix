@@ -2931,6 +2931,16 @@ class Coordinator:
             raise OperationError(
                 "Spatial navigation requires motion_enabled=true"
             )
+        if self.settings.mode == "hardware":
+            body = getattr(self, "_last_body_status", {}).get(robot_id)
+            safety = body.get("safety") if isinstance(body, dict) else None
+            if not isinstance(safety, dict) or safety.get("ready") is not True:
+                fault = (
+                    safety.get("fault")
+                    if isinstance(safety, dict) and safety.get("fault")
+                    else "safety_not_ready"
+                )
+                raise OperationError(f"Navigation blocked by body safety: {fault}")
 
     def navigate(
         self,

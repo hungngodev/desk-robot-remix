@@ -228,7 +228,6 @@ class Conversation:
         )
         # Per-device speaker sinks prevent one pet's audio from serializing unrelated devices.
         self._speaker_locks: dict[str, asyncio.Lock] = {}
-        self.speaker_lock = asyncio.Lock()
         self.session_lock = asyncio.Lock()  # One owned device-audio session across group and pet.
         self._active: asyncio.Task | None = None
         self.pending_social_owner: asyncio.Task | None = None

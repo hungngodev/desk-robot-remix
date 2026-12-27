@@ -20,12 +20,14 @@ from .brain_arbiter import PRIORITY_HUMAN_SPEECH, MacAttentionSignal
 from .config import RobotConfig, Settings
 from .expression_policy import derive_expression_style
 from .memory import (
+    BehaviorConstraints,
     BehaviorProfile,
     BehaviorRevisionConflict,
     PetIdea,
     StandingIntent,
     StandingIntentState,
 )
+from .pet_brain import record_feedback_learning
 from .proactive_brain import InteractionTurn
 
 _SAFE_KEY_PATTERN = r"^[a-z][a-z0-9_.:-]{0,63}$"
@@ -87,12 +89,40 @@ class MacAttentionRequest(BaseModel):
     focus_active: bool = False
 
 
+class IdeaCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    summary: str = Field(min_length=1, max_length=240)
+    context_tags: list[str] = Field(default_factory=list, max_length=8)
+    ttl_s: float = Field(default=3600.0, gt=0, le=86400, allow_inf_nan=False)
+    source_event_id: str | None = Field(default=None, pattern=_EVENT_ID_PATTERN)
+
+
+class HabitSetRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    key: str = Field(pattern=_SAFE_KEY_PATTERN)
+    value: object
+    source: str = Field(default="operator", min_length=1, max_length=40)
+
+
+class ConstraintsUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    expected_revision: int = Field(strict=True, ge=0)
+    backoff_enabled: bool = False
+    dedup_window_s: float = Field(default=0.0, ge=0.0, le=86400.0, allow_inf_nan=False)
+    max_utterance_chars: int | None = Field(default=None, strict=True, ge=1, le=2000)
+    activity_interval_s: float | None = Field(
+        default=None, gt=0.0, le=3600.0, allow_inf_nan=False,
+    )
+    note: str = Field(default="constraints_update", max_length=200)
+
+
 def _serialize_behavior(profile: BehaviorProfile) -> dict[str, object]:
     return {
         "robot_id": profile.robot_id,
         "revision": profile.revision,
         "character": profile.character,
         "preferences": list(profile.preferences),
+        "constraints": profile.constraints.as_dict(),
         "note": profile.note,
         "created_at": profile.created_at,
         "motor_authorized": False,
@@ -275,7 +305,9 @@ def register_pet_routes(
 
     @app.post("/v1/pet/{robot_id}/feedback", dependencies=[Depends(op_dep)])
     async def pet_feedback(robot_id: str, request: FeedbackRequest):
-        _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
+        active_runtime, active_settings, memory = _resolve_runtime_and_settings(
+            app, runtime, settings,
+        )
         _require_robot(active_settings, memory, robot_id)
         try:
             updated = await _run_memory(
@@ -286,6 +318,14 @@ def register_pet_routes(
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
+        if updated:
+            record_feedback_learning(
+                active_runtime.pet if getattr(active_runtime, "pet", None) is not None
+                else active_runtime,
+                robot_id,
+                event_id=request.event_id,
+                feedback=request.feedback,
+            )
         return {
             "robot_id": robot_id,
             "event_id": request.event_id,
@@ -474,4 +514,145 @@ def register_pet_routes(
             "advisory_only": True,
             "hard_veto": False,
             **signal.as_advisory_dict(),
+        }
+
+    @app.get("/v1/pet/{robot_id}/context", dependencies=[Depends(op_dep)])
+    async def pet_context(robot_id: str):
+        active_runtime, active_settings, memory = _resolve_runtime_and_settings(
+            app, runtime, settings,
+        )
+        _require_robot(active_settings, memory, robot_id)
+        pet = getattr(active_runtime, "pet", None)
+        builder = getattr(pet, "build_working_context", None) if pet is not None else None
+        if not callable(builder):
+            raise HTTPException(503, "Pet brain controller unavailable")
+        try:
+            ctx = builder(robot_id, include_private=True)
+        except KeyError as exc:
+            raise HTTPException(404, "Robot not found") from exc
+        return {
+            "robot_id": robot_id,
+            "context": ctx,
+            "local_only": True,
+            "motor_authorized": False,
+        }
+
+    @app.get("/v1/pet/{robot_id}/ideas", dependencies=[Depends(op_dep)])
+    async def list_pet_ideas(robot_id: str):
+        _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
+        _require_robot(active_settings, memory, robot_id)
+        await _run_memory(memory.expire_ideas, robot_id)
+        ideas = await _run_memory(memory.list_active_ideas, robot_id)
+        return {
+            "robot_id": robot_id,
+            "ideas": [_serialize_idea(item) for item in ideas],
+            "local_only": True,
+            "motor_authorized": False,
+        }
+
+    @app.post("/v1/pet/{robot_id}/ideas", dependencies=[Depends(op_dep)])
+    async def create_pet_idea(robot_id: str, request: IdeaCreateRequest):
+        _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
+        _require_robot(active_settings, memory, robot_id)
+        try:
+            idea = await _run_memory(
+                memory.save_idea,
+                robot_id,
+                request.summary,
+                context_tags=tuple(request.context_tags),
+                ttl_s=request.ttl_s,
+                source_event_id=request.source_event_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return _serialize_idea(idea)
+
+    @app.delete("/v1/pet/{robot_id}/ideas/{idea_id}", dependencies=[Depends(op_dep)])
+    async def delete_pet_idea(robot_id: str, idea_id: str):
+        _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
+        _require_robot(active_settings, memory, robot_id)
+        try:
+            dismissed = await _run_memory(memory.dismiss_idea, idea_id)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if dismissed is None or dismissed.robot_id != robot_id:
+            raise HTTPException(404, "Active idea not found")
+        return _serialize_idea(dismissed)
+
+    @app.get("/v1/pet/{robot_id}/habits", dependencies=[Depends(op_dep)])
+    async def list_pet_habits(robot_id: str):
+        _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
+        _require_robot(active_settings, memory, robot_id)
+        habits = await _run_memory(memory.list_habits, robot_id)
+        return {
+            "robot_id": robot_id,
+            "habits": [asdict(item) for item in habits],
+            "local_only": True,
+            "motor_authorized": False,
+        }
+
+    @app.post("/v1/pet/{robot_id}/habits", dependencies=[Depends(op_dep)])
+    async def set_pet_habit(robot_id: str, request: HabitSetRequest):
+        _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
+        _require_robot(active_settings, memory, robot_id)
+        try:
+            habit = await _run_memory(
+                memory.set_habit,
+                robot_id,
+                request.key,
+                request.value,
+                source=request.source,
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {**asdict(habit), "local_only": True, "motor_authorized": False}
+
+    @app.get("/v1/pet/{robot_id}/constraints", dependencies=[Depends(op_dep)])
+    async def get_pet_constraints(robot_id: str):
+        _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
+        robot = _require_robot(active_settings, memory, robot_id)
+        profile = await _run_memory(
+            memory.get_effective_behavior, robot_id, _default_character(robot),
+        )
+        return {
+            "robot_id": robot_id,
+            "revision": profile.revision,
+            "constraints": profile.constraints.as_dict(),
+            "local_only": True,
+            "motor_authorized": False,
+        }
+
+    @app.post("/v1/pet/{robot_id}/constraints", dependencies=[Depends(op_dep)])
+    async def update_pet_constraints(robot_id: str, request: ConstraintsUpdateRequest):
+        _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
+        robot = _require_robot(active_settings, memory, robot_id)
+        current = await _run_memory(
+            memory.get_effective_behavior, robot_id, _default_character(robot),
+        )
+        constraints = BehaviorConstraints(
+            backoff_enabled=request.backoff_enabled,
+            dedup_window_s=request.dedup_window_s,
+            max_utterance_chars=request.max_utterance_chars,
+            activity_interval_s=request.activity_interval_s,
+        )
+        try:
+            saved = await _run_memory(
+                memory.save_behavior_revision,
+                robot_id,
+                request.expected_revision,
+                character=current.character,
+                preferences=current.preferences,
+                constraints=constraints,
+                note=request.note,
+            )
+        except BehaviorRevisionConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {
+            "robot_id": robot_id,
+            "revision": saved.revision,
+            "constraints": saved.constraints.as_dict(),
+            "local_only": True,
+            "motor_authorized": False,
         }

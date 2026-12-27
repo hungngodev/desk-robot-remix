@@ -316,7 +316,13 @@ class Settings(BaseModel):
     voice_memory_tools_enabled: StrictBool = False
     voice_transcript_memory_enabled: StrictBool = False
     voice_vision_tools_enabled: StrictBool = False
-    pet_autostart_enabled: StrictBool = False
+    pet_autostart_enabled: StrictBool = True
+    mac_attention_enabled: StrictBool = False  # Q15 opt-in local HID/Focus collector.
+    # Persisted local setup preferences restored across restarts (Q10).
+    # motion_enabled ALWAYS boots False independently of these flags.
+    camera_enabled: StrictBool = True
+    mic_enabled: StrictBool = True
+    memory_enabled: StrictBool = True
     pet_activity_min_interval_seconds: float = Field(default=30.0, strict=True, ge=5.0, le=600.0)
     pet_activity_max_interval_seconds: float = Field(default=90.0, strict=True, ge=5.0, le=600.0)
     # Optional daily local-time window; fixed for the lifetime of this config.
@@ -331,7 +337,7 @@ class Settings(BaseModel):
     # Optional actual ADC endpoints for one physical probe, never fake defaults.
     room_station_soil_dry_adc: int | None = Field(default=None, strict=True, ge=1, le=4094)
     room_station_soil_wet_adc: int | None = Field(default=None, strict=True, ge=1, le=4094)
-    fleet_text_auto_fanout_enabled: StrictBool = True  # Keep broadcast unless selective-only.
+    fleet_text_auto_fanout_enabled: StrictBool = False  # Q41 private by default.
     dock_station_markers: dict[int, int] = Field(default_factory=dict)
     vision_weights_sha256: str | None = None
     max_job_seconds: float = Field(default=45, strict=True, ge=1, le=120)
@@ -390,16 +396,8 @@ class Settings(BaseModel):
             raise ValueError(
                 "Spoken transcript retention needs hardware and separate voice memory consent"
             )
-        if self.pet_autostart_enabled and (
-            self.mode != "hardware"
-            or not self.voice_vision_tools_enabled
-            or not self.vision_model.strip()
-            or not any(robot.device_id.strip() for robot in self.robots)
-        ):
-            raise ValueError(
-                "Proactive camera autostart requires hardware, explicit camera consent, "
-                "a local VLM and at least one mapped Xiaozhi device_id"
-            )
+        # pet_autostart_enabled defaults True; runtime gates hardware camera
+        # observation on voice_vision_tools_enabled, vision_model, and device_id.
         if self.fleet_social_autonomy_enabled and not self.fleet_text_sharing_enabled:
             raise ValueError("Automatic peer dialogue requires explicit local text sharing consent")
         if self.room_station_enabled and (

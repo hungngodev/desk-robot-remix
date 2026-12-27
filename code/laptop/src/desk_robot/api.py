@@ -505,9 +505,7 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
             "body_safety_ready": body_safety_ready,
             "body_safety_generation": body_safety_generation,
             "pet_autonomy_enabled": state.enabled is True and ready and body_safety_ready,
-            "pet_quiet": (
-                is_quiet(robot_id) is not False or getattr(state, "deep_focus", False) is True
-            ),
+            "pet_quiet": is_quiet(robot_id) is not False,
         }
 
     register_robot_status_routes(

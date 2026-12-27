@@ -23,6 +23,7 @@ from .proactive_brain import (
     PRIVATE_HISTORY_MARKERS,
     PROACTIVE_DEFAULT_TOOLS,
     PROACTIVE_EXTENDED_TOOLS,
+    TOOL_SCHEMAS,
     BrainDecision,
     ToolCall,
     redact_context_for_endpoint,
@@ -145,15 +146,16 @@ class OllamaChat:
             fenced.append(msg)
         return fenced or [{"role": "user", "content": "Respond briefly without private context."}]
 
-    async def _chat_json(
+    async def _chat_raw(
         self,
         messages: list[dict],
         *,
         schema: dict | None = None,
+        tools: list[dict] | None = None,
         max_tokens: int = 100,
         temperature: float | None = None,
         timeout: float = 60,
-    ) -> str:
+    ) -> dict:
         ep = self._endpoint()
         safe_messages = self._fence_history(messages)
         if ep.api_format == "openai":
@@ -165,7 +167,9 @@ class OllamaChat:
             }
             if temperature is not None:
                 body["temperature"] = temperature
-            if schema is not None:
+            if tools:
+                body["tools"] = tools
+            elif schema is not None:
                 body["response_format"] = {
                     "type": "json_schema",
                     "json_schema": {"name": "brain_decision", "schema": schema, "strict": True},
@@ -177,7 +181,7 @@ class OllamaChat:
                 timeout=timeout,
             )
             response.raise_for_status()
-            return str(response.json()["choices"][0]["message"]["content"])
+            return dict(response.json()["choices"][0]["message"])
         body = {
             "model": ep.model,
             "messages": safe_messages,
@@ -188,7 +192,9 @@ class OllamaChat:
                 **({"temperature": temperature} if temperature is not None else {}),
             },
         }
-        if schema is not None:
+        if tools:
+            body["tools"] = tools
+        elif schema is not None:
             body["format"] = schema
         response = await self.client.post(
             ep.url.rstrip("/") + "/api/chat",
@@ -197,7 +203,25 @@ class OllamaChat:
             timeout=timeout,
         )
         response.raise_for_status()
-        return str(response.json()["message"]["content"])
+        return dict(response.json()["message"])
+
+    async def _chat_json(
+        self,
+        messages: list[dict],
+        *,
+        schema: dict | None = None,
+        max_tokens: int = 100,
+        temperature: float | None = None,
+        timeout: float = 60,
+    ) -> str:
+        message = await self._chat_raw(
+            messages,
+            schema=schema,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            timeout=timeout,
+        )
+        return str(message.get("content", ""))
 
     async def reply(self, history: list[dict]) -> str:
         text = (await self._chat_json(history, max_tokens=100, timeout=60)).strip()
@@ -205,17 +229,132 @@ class OllamaChat:
             raise RuntimeError("Model endpoint returned empty or oversized speech")
         return text
 
+    @staticmethod
+    def _build_tool_defs(allowed: Sequence[str]) -> list[dict]:
+        defs: list[dict] = []
+        for name in allowed:
+            spec = TOOL_SCHEMAS.get(name)  # type: ignore[arg-type]
+            if spec is not None:
+                defs.append({
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "description": spec["description"],
+                        "parameters": spec["parameters"],
+                    },
+                })
+        return defs
+
+    @staticmethod
+    def _parse_native_tool_calls(
+        raw_calls: object, allowed: Sequence[str], turn_generation: int,
+    ) -> tuple[ToolCall, ...]:
+        if not isinstance(raw_calls, list):
+            return ()
+        calls: list[ToolCall] = []
+        for item in raw_calls:
+            if not isinstance(item, Mapping):
+                continue
+            fn = item.get("function")
+            if isinstance(fn, Mapping):
+                name = fn.get("name")
+                raw_args = fn.get("arguments", {})
+            else:
+                name = item.get("name")
+                raw_args = item.get("arguments", {})
+            if name not in allowed:
+                continue
+            if isinstance(raw_args, str):
+                try:
+                    raw_args = json.loads(
+                        raw_args,
+                        parse_constant=reject_nonfinite_json,
+                        object_pairs_hook=unique_json_pairs,
+                    )
+                except ValueError:
+                    raw_args = {}
+            args = dict(raw_args) if isinstance(raw_args, Mapping) else {}
+            call_id = str(item.get("id") or f"call-{uuid.uuid4().hex[:8]}")[:64]
+            calls.append(ToolCall(
+                call_id=call_id,
+                name=name,  # type: ignore[arg-type]
+                arguments=args,
+                turn_generation=turn_generation,
+            ))
+        return tuple(calls)
+
     async def decide(
         self,
         context: Mapping[str, object],
         tools: Sequence[str] = ACTIVE_TOOLS,
         *,
         turn_generation: int = 0,
+        images: Sequence[bytes] | None = None,
     ) -> BrainDecision:
         """Structured decision/tool contract enforcing the remote-endpoint privacy fence."""
         ep = self._endpoint()
+        local = is_local_endpoint(ep.url)
         allowed = [t for t in dict.fromkeys(tools) if t in ACTIVE_TOOLS]
         payload = redact_context_for_endpoint(context, endpoint_url=ep.url)
+        character = str(payload.pop("character", "") or "").strip()
+        prefs = payload.pop("preferences", None)
+        conv_history = payload.pop("conversation_history", None)
+        observations = payload.pop("observations", None)
+        system_parts: list[str] = []
+        if character:
+            system_parts.append(character)
+        if local and isinstance(prefs, list) and prefs:
+            pref_text = "; ".join(str(p).strip() for p in prefs if str(p).strip())
+            if pref_text:
+                system_parts.append(f"Local preferences: {pref_text}.")
+        schema_summary = {
+            name: TOOL_SCHEMAS[name]  # type: ignore[index]
+            for name in allowed
+            if name in TOOL_SCHEMAS
+        }
+        system_parts.append(
+            "Respond naturally with JSON matching the schema. "
+            "Use silence, speak, or tool calls from the allowed tools. "
+            "Never fabricate sensor facts or assume pickup authority. "
+            f"Available tool schemas: {json.dumps(schema_summary, ensure_ascii=True)}"
+        )
+        messages: list[dict] = [{"role": "system", "content": " ".join(system_parts)}]
+        if local and isinstance(conv_history, list):
+            for entry in conv_history[-12:]:
+                if not isinstance(entry, Mapping):
+                    continue
+                role = str(entry.get("role", "user"))
+                if role not in ("user", "assistant", "system"):
+                    role = "user"
+                content = str(entry.get("content", "")).strip()
+                if content:
+                    messages.append({"role": role, "content": content[:400]})
+        user_payload: dict[str, object] = dict(payload)
+        if observations is not None:
+            user_payload["observations"] = observations
+        encoded_images = [
+            base64.b64encode(img).decode("ascii")
+            for img in (images or ())
+            if isinstance(img, (bytes, bytearray)) and img
+        ]
+        user_text = json.dumps(user_payload, ensure_ascii=True)
+        if encoded_images and ep.api_format == "openai":
+            user_content: object = [
+                {"type": "text", "text": user_text},
+                *[
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
+                    }
+                    for b64 in encoded_images
+                ],
+            ]
+            messages.append({"role": "user", "content": user_content})
+        elif encoded_images:
+            messages.append({"role": "user", "content": user_text, "images": encoded_images})
+        else:
+            messages.append({"role": "user", "content": user_text})
+
         action_enum = ["silence", "speak", "tool"] if allowed else ["silence", "speak"]
         tool_calls_schema: dict[str, object] = (
             {
@@ -246,36 +385,63 @@ class OllamaChat:
             "required": ["action", "text", "mood", "active_target", "tool_calls"],
             "additionalProperties": False,
         }
-        messages = [
-            {
-                "role": "system",
-                "content": (
-                    "Return JSON matching the schema. "
-                    "Use silence when nothing needs to be said, speak to reply, or tool "
-                    f"to invoke from {allowed}. Never fabricate sensor facts or assume pickup."
-                ),
-            },
-            {"role": "user", "content": json.dumps(payload, ensure_ascii=True)},
-        ]
-        raw = await self._chat_json(
-            messages, schema=schema, max_tokens=220, temperature=0, timeout=15,
+        tool_defs = self._build_tool_defs(allowed) if allowed else None
+        raw_msg = await self._chat_raw(
+            messages,
+            schema=schema,
+            tools=tool_defs,
+            max_tokens=512,
+            temperature=0.4,
+            timeout=30,
         )
-        parsed = json.loads(
-            raw, parse_constant=reject_nonfinite_json, object_pairs_hook=unique_json_pairs,
+        native_calls = self._parse_native_tool_calls(
+            raw_msg.get("tool_calls"), allowed, turn_generation,
         )
+        raw_content = str(raw_msg.get("content", "") or "").strip()
+        if native_calls:
+            return BrainDecision(
+                action="tool",
+                text=raw_content,
+                mood="none",
+                tool_calls=native_calls,
+                active_target=None,
+                turn_generation=turn_generation,
+            )
+        if not raw_content:
+            return BrainDecision(
+                action="silence",
+                active_target=None,
+                turn_generation=turn_generation,
+            )
+        try:
+            parsed = json.loads(
+                raw_content,
+                parse_constant=reject_nonfinite_json,
+                object_pairs_hook=unique_json_pairs,
+            )
+        except ValueError:
+            if tool_defs:
+                return BrainDecision(
+                    action="speak",
+                    text=raw_content[:400],
+                    mood="none",
+                    active_target=None,
+                    turn_generation=turn_generation,
+                )
+            raise
+        if not isinstance(parsed, Mapping):
+            return BrainDecision(
+                action="speak",
+                text=raw_content[:400],
+                mood="none",
+                active_target=None,
+                turn_generation=turn_generation,
+            )
         action = parsed.get("action", "silence")
         if action not in ("silence", "speak", "tool"):
             action = "silence"
-        raw_calls = parsed.get("tool_calls") or []
-        calls = tuple(
-            ToolCall(
-                call_id=f"call-{uuid.uuid4().hex[:8]}",
-                name=item["name"],
-                arguments=item["arguments"] if isinstance(item.get("arguments"), Mapping) else {},
-                turn_generation=turn_generation,
-            )
-            for item in raw_calls
-            if isinstance(item, Mapping) and item.get("name") in allowed
+        calls = self._parse_native_tool_calls(
+            parsed.get("tool_calls") or [], allowed, turn_generation,
         )
         raw_target = parsed.get("active_target")
         target = (
@@ -468,6 +634,7 @@ class KokoroHeadSpeaker:
             raise ValueError("Head drain receipt policy must be a boolean")
         self.settings, self.client = settings, client
         self.supports_head_drain_receipt = require_head_drain_receipt
+        self.last_playback_confirmed = False
         self._uncertain_lease_retirement: str | None = None
         self._lease_context: ContextVar[str | None] = ContextVar(
             f"xiaozhi_lease_{id(self)}",
@@ -689,6 +856,7 @@ class KokoroHeadSpeaker:
         # A superseded plan can yield before submission, not after it.
         if admission_check is not None and not admission_check():
             return False
+        self.last_playback_confirmed = False
         result = await self._bridge("/speak", speak_body)
         # Permission can change while the bridge is sending queued Opus.
         # The conversation owner catches this failure and requests physical
@@ -705,3 +873,8 @@ class KokoroHeadSpeaker:
             # fabricated acoustic ACK cannot certify this robot received
             # its queued Opus. The session owner will request STOP.
             raise RuntimeError("Speech transmission receipt missing matching head identity")
+        # Confirmed only when the head returns an explicit completion receipt.
+        self.last_playback_confirmed = bool(
+            result.get("playback_confirmed") is True
+            or result.get("playback_completed") is True
+        )

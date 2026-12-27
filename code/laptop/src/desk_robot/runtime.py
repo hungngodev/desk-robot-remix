@@ -178,6 +178,7 @@ class Runtime:
         self.coordinator.spatial = self.spatial
         self.coordinator.is_quiet = self.pet.is_quiet
         self.pet.spatial = self.spatial
+        self.pet.coordinator = self.coordinator
         # Shared read-only activity context for the pet; the Coordinator
         # still exclusively owns the job, permits and physical commands.
         self.pet.coordinator_jobs = self.coordinator.jobs
@@ -551,13 +552,16 @@ class Runtime:
         if self.settings.pet_autostart_enabled:
             self.pet.on_low_battery_dock = self._on_low_battery_dock
             self.pet.on_dock_inhibit_changed = self._on_dock_inhibit_changed
-            # Boot into autonomous observation only after explicit local
-            # operator consent. Current voice monitor is NOT ready yet, so
-            # any camera/sensor events remain silent until Xiaozhi's live
-            # authenticated VAD snapshot has been established.
-            for robot in self.settings.robots:
-                if robot.device_id:
-                    self.pet.start(robot.id)
+            # Boot into autonomous observation when camera consent, local VLM,
+            # and a mapped Xiaozhi device_id are configured. Current voice monitor
+            # is NOT ready yet, so events stay silent until VAD is live.
+            if (
+                self.settings.voice_vision_tools_enabled
+                and self.settings.vision_model.strip()
+            ):
+                for robot in self.settings.robots:
+                    if robot.device_id:
+                        self.pet.start(robot.id)
 
 
     def _clear_ephemeral_heard(self, robot_id: str | None = None) -> None:

@@ -478,6 +478,7 @@ class PetState:
     personality_wait_anchor: float | None = None
     stale_camera_events: int = 0
     last_event: str | None = None
+    last_change: SceneChange | None = field(default=None, repr=False)
     last_scene_frame_at: float | None = None  # latest processed Mac receipt, this robot only
     camera_writes: dict[str, bool] = field(default_factory=dict, repr=False)
     active_camera_id: str | None = field(default=None, repr=False)
@@ -721,16 +722,17 @@ class PetController:
         # Read the EXISTING operator Coordinator job table, never a second
         # planner or motion controller. Runtime sets the shared dict.
         self.coordinator_jobs: Mapping[str, Any] | None = None
+        self.coordinator: Any = None
         self.host_stop_state: Callable[[str], HostStopState] | None = None
         self._voice_turn_generations_fn: Callable[[], Mapping[str, int] | None] | None = None
         # No unsolicited physical speaker output before Xiaozhi VAD has
         # authenticated a healthy live event stream. Simulation stays usable.
         self.voice_monitor_ready = settings.mode != "hardware"
-        self._speech_task: asyncio.Task[None] | None = None
+        self._speech_tasks: dict[str, asyncio.Task[None]] = {}
         self._speech_robot: str | None = None
         self._speech_participants: frozenset[str] = frozenset()
         self._speech_non_focus_exempt: bool = True
-        self.proactive_bids = ProactiveBidTracker()
+        self.proactive_bids = ProactiveBidTracker(backoff_enabled=False)
         self._bid_seq = 0
         self._bid_fences: dict[str, tuple[bool, int, int]] = {}
         self._group_last_spoken = -math.inf
@@ -1217,6 +1219,19 @@ class PetController:
             for robot_id in self._states
         })
 
+    @property
+    def _speech_task(self) -> asyncio.Task[None] | None:
+        for task in list(self._speech_tasks.values()):
+            if not task.done():
+                return task
+        return None
+
+    def _active_speech_task_for(self, robot_id: str) -> asyncio.Task[None] | None:
+        task = self._speech_tasks.get(robot_id)
+        if task is not None and not task.done():
+            return task
+        return None
+
     def set_voice_monitor_ready(self, ready: bool) -> None:
         if type(ready) is not bool:
             raise ValueError("Voice monitor readiness must be boolean")
@@ -1225,12 +1240,11 @@ class PetController:
             for robot_id in getattr(self, "_states", {}):
                 self._cancel_pending_bids(robot_id, reason="voice_monitor_unavailable")
         if not ready and self.settings.mode == "hardware":
-            # This task also owns an optional two-pet conversation. Cancel
-            # synthesis immediately rather than letting a delayed WAV start
-            # after the authenticated speech monitor went away.
-            task = self._speech_task
-            if task is not None and not task.done() and not task.cancelling():
-                task.cancel()
+            # Cancel active synthesis across all robots immediately after
+            # the authenticated speech monitor went away.
+            for task in list(self._speech_tasks.values()):
+                if not task.done() and not task.cancelling():
+                    task.cancel()
 
     def _next_bid_id(self, robot_id: str, generation: int, category: str) -> str:
         self._bid_seq += 1
@@ -1897,9 +1911,16 @@ class PetController:
         self._direct_vision_requests -= 1
 
     async def _cancel_speech(self, robot_id: str) -> None:
-        task = self._speech_task
-        if (task is not None and not task.done()
-                and robot_id in self._speech_participants):
+        task = self._active_speech_task_for(robot_id)
+        if task is None:
+            candidate = self._speech_task
+            if (
+                candidate is not None
+                and not candidate.done()
+                and robot_id in self._speech_participants
+            ):
+                task = candidate
+        if task is not None and not task.done():
             # Human VAD preempts the whole fleet. Do not double-cancel its
             # physical STOP cleanup, but do not wait forever if a speaker
             # adapter refuses cancellation.
@@ -2813,8 +2834,22 @@ class PetController:
     async def _activity_loop(self) -> None:
         """One fleet policy clock; every wake is allowed to choose silence."""
         while not self._closed:
-            delay = self._activity_rng.uniform(
-                self.activity_min_interval, self.activity_max_interval
+            override_interval = None
+            for rid in self.states:
+                constraints = _pet_brain.load_behavior_constraints(self, rid)
+                val = getattr(constraints, "activity_interval_s", None)
+                if type(val) in (int, float) and val > 0:
+                    override_interval = (
+                        float(val)
+                        if override_interval is None
+                        else min(override_interval, float(val))
+                    )
+            delay = (
+                override_interval
+                if override_interval is not None
+                else self._activity_rng.uniform(
+                    self.activity_min_interval, self.activity_max_interval
+                )
             )
             if getattr(self.settings, "pet_quiet_hours", None) is None:
                 await asyncio.sleep(delay)
@@ -2887,6 +2922,12 @@ class PetController:
                 except Exception:
                     pass
             state.activity_reevaluations += 1
+            constraints = _pet_brain.load_behavior_constraints(self, robot_id)
+            if constraints is not None:
+                self.proactive_bids.set_backoff_enabled(
+                    bool(getattr(constraints, "backoff_enabled", False)),
+                    robot_id=robot_id,
+                )
             state.last_initiative_gate_reason = self._activity_local_veto(robot_id, now)
             if state.last_initiative_gate_reason is not None:
                 state.last_activity_decision = "defer"
@@ -2947,7 +2988,7 @@ class PetController:
         self._speech_robot = robot_id
         self._speech_participants = frozenset({robot_id})
         self._speech_non_focus_exempt = True
-        self._speech_task = asyncio.create_task(
+        self._speech_tasks[robot_id] = asyncio.create_task(
             self._speak(
                 robot_id, change, state.generation,
                 offered_at=now, offered_continuous_at=offered_continuous_at,
@@ -2999,6 +3040,7 @@ class PetController:
             if admitted_social_grant is None else admitted_social_grant
         )
         state = self.states[robot_id]
+        state.last_change = change
         state.last_initiative_gate_reason = None
         scheduled_quiet = self._quiet_hours_active()
         now = time.monotonic()
@@ -3231,7 +3273,7 @@ class PetController:
                 and change.kind != "battery_low"
             )
         )
-        self._speech_task = asyncio.create_task(
+        self._speech_tasks[robot_id] = asyncio.create_task(
             self._speak(robot_id, change, generation,
                         # Keep the original receipt through all model
                         # and speaker admission, regardless of source.
@@ -4059,6 +4101,13 @@ class PetController:
     def _build_active_tool_registry(self, robot_id: str):
         return _pet_brain.build_active_tool_registry(self, robot_id)
 
+    def build_working_context(
+        self, robot_id: str, *, include_private: bool | None = None,
+    ) -> dict[str, object]:
+        return _pet_brain.build_working_context(
+            self, robot_id, include_private=include_private,
+        )
+
     async def run_brain_turn(
         self,
         robot_id: str,
@@ -4671,6 +4720,8 @@ class PetController:
             getattr(self.multimodal.hub, "spoken_history", {}).get(robot_id, ())
             if self.multimodal is not None else ()
         )
+        constraints = _pet_brain.load_behavior_constraints(self, robot_id)
+        dedup_window_s = float(getattr(constraints, "dedup_window_s", 0.0) or 0.0)
         return _proactive_validate_candidate(
             settings=self.settings,
             max_observation_age=self.max_observation_age,
@@ -4708,6 +4759,7 @@ class PetController:
             now_mono=time.monotonic(),
             now_wall=time.time(),
             evidence=evidence,
+            dedup_window_s=dedup_window_s,
         )
 
     async def _record_transmitted_proactive_speech(
@@ -5333,6 +5385,34 @@ class PetController:
                     require_current_social_grant=(social_grant is not None),
                 )
                 return
+            state.last_change = change
+            constraints = _pet_brain.load_behavior_constraints(self, robot_id)
+            if constraints is not None:
+                self.proactive_bids.set_backoff_enabled(
+                    bool(getattr(constraints, "backoff_enabled", False)),
+                    robot_id=robot_id,
+                )
+            if (
+                social_peer_id is None
+                and callable(getattr(self.conversation.chat, "decide", None))
+                and not callable(getattr(self.conversation.chat, "proactive_decision", None))
+            ):
+                turn_role = "initiative" if scheduled_activity else "observation"
+                turn_text = (
+                    "Scheduled activity check."
+                    if scheduled_activity
+                    else f"{change.kind}: {change.description}"
+                )
+                turn = InteractionTurn(
+                    robot_id=robot_id,
+                    turn_generation=self.turn_states[robot_id].generation,
+                    role=turn_role,
+                    text=turn_text,
+                    active_target=None,
+                    is_directed=False,
+                )
+                await self.run_brain_turn(robot_id, turn)
+                return
             await PetController._dispatch_single_proactive_turn(
                 self, robot_id, state, robot, change, context, generation, evidence=evidence,
                 offered_at=offered_at,
@@ -5356,11 +5436,13 @@ class PetController:
             if (scheduled_activity
                     and state.last_activity_decision in {"consider", "speak_candidate"}):
                 state.last_activity_decision = "defer"
-            if asyncio.current_task() is self._speech_task:
+            if self._speech_tasks.get(robot_id) is asyncio.current_task():
+                self._speech_tasks.pop(robot_id, None)
                 state.active_camera_id = None
-                self._speech_task = self._speech_robot = None
-                self._speech_participants = frozenset()
-                self._speech_non_focus_exempt = True
+                if self._speech_robot == robot_id:
+                    self._speech_robot = None
+                    self._speech_participants = frozenset()
+                    self._speech_non_focus_exempt = True
 
     async def close(self) -> None:
         self._closed = True
