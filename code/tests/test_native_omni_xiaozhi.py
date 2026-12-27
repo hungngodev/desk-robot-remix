@@ -6288,6 +6288,89 @@ async def _play_queued_tool(session, monkeypatch, *, sent):
     assert session.native_tool_audio_sent == int(sent)
 
 
+@pytest.mark.parametrize(("drawer", "sent"), [("1", True), ("12", True), ("12", False)])
+async def test_grounded_tool_reply_only_quotes_complete_question(
+    native, native_sensor_speech, monkeypatch, drawer, sent,
+):
+    from contextlib import asynccontextmanager
+    from unittest.mock import MagicMock, Mock
+
+    module, _ = native
+    make_session, make_http, clock, _ = native_sensor_speech
+    session = make_session()
+    session._tool_speech_turn = None
+    session._live_transcript_enabled = True
+    session._schedule_remote_cancel = lambda _: None
+    question = (
+        "Check your battery. For the experiment, label the reading in my notebook on the page "
+        "about the long afternoon when we sorted paper clips, blue pens, and pencils into "
+        f"small drawer {drawer}"
+    )
+    assert len(question) == (180 if drawer == "1" else 181)
+    prior = (clock[0] - 1, "Is it quiet?", "It is quiet.", "")
+    session._tool_dialogue.append(prior)
+    session._pending_audio_commits.append((0, 0))
+    session._socket = MagicMock()
+    session._socket.__aiter__.return_value = [
+        SimpleNamespace(type=module.aiohttp.WSMsgType.TEXT, data=json.dumps(event))
+        for event in (
+            {"type": "input_audio_buffer.committed", "item_id": "q", "event": {"turn_id": 0}},
+            {"type": "conversation.item.input_audio_transcription.completed",
+             "item_id": "q", "transcript": "  " + question + "\n"},
+        )
+    ]
+    calls = []
+
+    async def read(_conn, route, _payload):
+        calls.append(route)
+        return {
+            "robot_id": "robot-01", "source": "wroom_aux_fuel_gauge_raw_unqualified",
+            "gauge_available": True, "raw_fuel_acquisition_seq": 7, "raw_fuel_age_ms": 25,
+            "reported_soc_centi": 7850, "reported_cell_mv": 3980,
+        }
+
+    await _patch_plugins_tools(monkeypatch, read)
+    finished = asyncio.Event()
+    reply = "About 78.5 percent."
+    request = make_http(reply)
+    request.post = Mock(wraps=request.post)
+
+    @asynccontextmanager
+    async def client():
+        yield request
+        finished.set()
+
+    monkeypatch.setattr(module.aiohttp, "ClientSession", client)
+    await session._receive_model()
+    worker = asyncio.create_task(session._readonly_tool_worker())
+    try:
+        await asyncio.wait_for(finished.wait(), timeout=2)
+        assert calls == ["power-status"]
+        current_prompt = request.post.call_args.kwargs["json"]["messages"][1]["content"]
+        assert question in current_prompt
+        assert list(session._tool_dialogue) == [prior]
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+    await _play_queued_tool(session, monkeypatch, sent=sent)
+    session._advance_human_turn()
+    session._tool_speech_turn = (session._generation, session._readonly_turn)
+    followup = make_http("I can check.")
+    followup.post = Mock(wraps=followup.post)
+    await session._speak_tool_results(
+        followup, "What color is the desk?",
+        [{"source": "local_camera_model_guess", "interpretation_not_proof": "A desk."}],
+        *session._tool_speech_turn,
+    )
+    next_prompt = followup.post.call_args.kwargs["json"]["messages"][1]["content"]
+    assert list(session._tool_dialogue)[0] == prior
+    assert next_prompt.count("Earlier user question (model ASR): Is it quiet?") == 1
+    assert (reply in next_prompt) is sent
+    quote = question[:180]
+    assert (f"Earlier user question (model ASR): {quote}" in next_prompt) is (sent and drawer == "1")
+
+
 @pytest.mark.parametrize(("length", "sent", "barge"), [
     (133, True, False), (137, True, False), (137, True, True), (137, False, False),
     (200, True, False), (201, True, False), (280, True, False), (281, True, False),
