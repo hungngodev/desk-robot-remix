@@ -306,11 +306,11 @@ def test_fuel_age_boundary(age, elapsed, expected):
 
 def test_sound_event_kinds_are_passive_physical_triggers():
     from desk_robot.brain_context import compose_brain_context
-    from desk_robot.conversation import Conversation
     from desk_robot.sensor_event_contract import (
         DIRECT_INTERACTION_KINDS,
         PHYSICAL_INITIATIVE_KINDS,
         SOUND_EVENT_KINDS,
+        is_independent_nonvisual_observation,
     )
 
     assert SOUND_EVENT_KINDS == frozenset({"sound_clap", "whistle"})
@@ -322,7 +322,7 @@ def test_sound_event_kinds_are_passive_physical_triggers():
         text = compose_brain_context([], [], [camera]).interaction
         assert f"external sound report: {kind}" in text.lower() and "sensor edge" not in text
     for channel, kind in (("sensor", "touch_tap"), ("sensor", None), ("camera", "whistle")):
-        assert not Conversation._group_independent_nonvisual({
+        assert not is_independent_nonvisual_observation({
             "channel": channel, "kind": kind, "source": "external_sound_report",
         })
 
