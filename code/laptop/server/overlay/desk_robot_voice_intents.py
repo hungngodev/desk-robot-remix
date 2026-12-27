@@ -1145,10 +1145,12 @@ def _ground_interaction_context(result: dict) -> dict | None:
     summary = result.get("model_context")
     if (result.get("persistent_memory_included") is not False
             or result.get("raw_media_included") is not False
-            or not isinstance(summary, str)):
+            or not isinstance(summary, str)
+            or len(summary) > 400):
         return None
+    # Mac already fits whole cues within 400 characters. Do not cut a reading.
     fact: dict = {"source": "transient_mac_events",
-                  "untrusted_summary": " ".join(summary.split())[:350]}
+                  "untrusted_summary": " ".join(summary.split())}
     host_stop = _blocked_host_stop_fact(result.get("host_stop_state"))
     if host_stop is not None:
         fact["host_stop_state"] = host_stop
