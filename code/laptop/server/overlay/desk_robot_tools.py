@@ -513,6 +513,10 @@ def _format_receipt(response, route, robot, readonly):
                     events.append(event)
                 elif event.startswith("object_lost:"):
                     events.append("object_lost: hold unverified; no retry")
+                    if event == "object_lost: jaw contact below threshold; hold unverified":
+                        # Only the known Coordinator hold-check result becomes
+                        # a typed cue. The validated raw receipt cannot set it.
+                        result["_desk_robot_pickup_hold_contact_low"] = True
             result["events"] = events
     return result
 
@@ -745,7 +749,9 @@ async def desk_robot_stop(conn, /, **unexpected):
     ToolType.IOT_CTL,
 )
 async def desk_robot_job(conn, /, **unexpected):
-    return voice_turn_response(await call(conn, "latest-pickup", unexpected))
+    result = await call(conn, "latest-pickup", unexpected)
+    result.pop("_desk_robot_pickup_hold_contact_low", None)
+    return voice_turn_response(result)
 
 @register_function(
     "desk_robot_memories",

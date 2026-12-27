@@ -1073,10 +1073,14 @@ async def test_pickup_accepted_after_new_speech_remains_queryable_after_reconnec
     ]
 
 
-@pytest.mark.parametrize("state", ["failed", "cancelled", None])
+@pytest.mark.parametrize(("state", "scenario"), [
+    ("failed", "ordinary"), ("cancelled", "ordinary"), (None, "read_failure"),
+    ("failed", "contact_low"), ("running", "contact_low"),
+    ("failed", "unrecognized"), ("failed", "forged"),
+])
 @pytest.mark.parametrize("compound", [False, True])
 async def test_native_pickup_job_failure_is_not_a_lookup_failure(
-    bridge_tools, monkeypatch, state, compound,
+    bridge_tools, monkeypatch, state, scenario, compound,
 ):
     from desk_robot.controller import Job
 
@@ -1109,8 +1113,21 @@ async def test_native_pickup_job_failure_is_not_a_lookup_failure(
             })
         if state is None:
             return httpx.Response(503)
-        job = Job("one", "robot-01", "pickup", state=state, error="private detail")
-        return httpx.Response(200, json={"available": True, **job.data()})
+        contact = "object_lost: jaw contact below threshold; hold unverified"
+        if scenario == "contact_low":
+            error = contact + "; STOP failed" if state == "failed" else None
+            events = [contact]
+        elif scenario == "unrecognized":
+            # A recognized-looking string not linked to the terminal failure
+            # is not the typed fact minted by the validated adapter.
+            error, events = "private detail", ["object_lost: hold unverified; no retry"]
+        else:
+            error, events = "private detail", []
+        job = Job("one", "robot-01", "pickup", state=state, error=error, events=events)
+        receipt = {"available": True, **job.data()}
+        if scenario == "forged":
+            receipt["_desk_robot_pickup_hold_contact_low"] = True
+        return httpx.Response(200, json=receipt)
 
     monkeypatch.setattr(bridge_tools.httpx, "AsyncClient", lambda **kwargs:
                         original(transport=httpx.MockTransport(handler), **kwargs))
@@ -1123,11 +1140,23 @@ async def test_native_pickup_job_failure_is_not_a_lookup_failure(
     assert all(method == "GET" for method, _ in calls)
     if compound:
         assert facts[-1]["source"] == "transient_mac_events"
-    if state is not None:
+    if state is not None and scenario != "forged":
         assert len(facts) == len(calls)
-        assert facts[0] == {
+        expected = {
             "source": "mac_pickup_job", "state": state, "physical_grasp_verified": False,
         }
+        if state == "failed" and scenario == "contact_low":
+            expected["hold_unverified_reason"] = "jaw_contact_below_threshold"
+            # The installed legacy wrapper retains its old status and bounded event.
+            legacy = json.loads((await bridge_tools.desk_robot_job(head)).result)
+            assert legacy == {
+                "available": True, "id": "one", "robot_id": "robot-01",
+                "kind": "pickup", "state": "failed", "result": None, "error": None,
+                "events": ["object_lost: hold unverified; no retry"],
+            }
+            assert calls.count(("GET", "/v1/robots/robot-01/jobs/latest-pickup")) == 2
+        assert facts[0] == expected
+        assert json.loads(native.pack_grounded_facts(facts))[0] == expected
     elif compound:
         assert facts[0]["source"] == "mac_tool_execution_unavailable"
     else:
