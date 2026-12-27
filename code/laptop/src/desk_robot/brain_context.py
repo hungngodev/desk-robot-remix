@@ -204,8 +204,11 @@ def memory_provenance_label(entry: Memory) -> str:
         owner = "My" if entry.source_robot == entry.robot_id else f"{entry.source_robot}'s"
         return f"{owner} fictional dream (imagined, not a physical observation)"
     if entry.kind in SOUND_EVENT_KINDS:
-        return ("External sound report" if entry.source_robot == entry.robot_id
-                else f"External sound report relayed by {entry.source_robot}")
+        label = ("External sound report" if entry.source_robot == entry.robot_id
+                 else f"External sound report relayed by {entry.source_robot}")
+        if getattr(entry, "operator_edited", False) is True:
+            label += " (operator edit)"
+        return label
     if entry.kind == "heard_human":
         if getattr(entry, "operator_edited", False) is True:
             if entry.witnessed is False and entry.source_robot != entry.robot_id:
