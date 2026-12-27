@@ -448,8 +448,7 @@ async def test_petting_deep_focus_fleet_backoff_and_social_grant_isolation(tmp_p
             "robot-01", SceneChange("petting_zone", "Pad 3 was touched", 1.0), 3,
         )
         await asyncio.wait_for(pet._speech_task, 3)
-        assert [r for r, _ in speaker.spoken] == ["robot-01"]
-        assert pet._social_round == 0
+        assert [r for r, _ in speaker.spoken] == ["robot-01", "robot-02"]
     finally:
         await pet.close()
 

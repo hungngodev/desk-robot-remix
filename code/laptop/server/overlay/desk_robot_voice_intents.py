@@ -1419,7 +1419,10 @@ def native_tool_speech_violates_facts(
     if not cleaned:
         return False
     receipt = _synthetic_fuel_receipt(facts)
-    from desk_robot.brain_arbiter import speech_claim_violates_receipt
+    try:
+        from desk_robot.brain_arbiter import speech_claim_violates_receipt
+    except ModuleNotFoundError:
+        from desk_robot_brain_arbiter import speech_claim_violates_receipt
 
     if re.search(
         r"\b(?:fully\s+charged|full\s+(?:charge|battery)|charge\s+complete|"

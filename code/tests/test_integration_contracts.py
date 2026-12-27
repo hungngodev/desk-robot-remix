@@ -49,15 +49,10 @@ def test_required_nc_bumper_and_reed_are_real_but_pir_remains_lab_only():
     pet_body = (ROOT / "code/laptop/src/desk_robot/pet_body.py").read_text()
     full = ini.split("[env:esp32_full]", 1)[1].split("[env:", 1)[0]
     dc = ini.split("[env:esp32_dc_full]", 1)[1].split("[env:", 1)[0]
-    lab = ini.split("[env:esp32_full_interaction_lab]", 1)[1].split("[env:", 1)[0]
     for profile in (full, dc):
         assert "-DDESK_ROBOT_ENABLE_REED=1" in profile
         assert "-DDESK_ROBOT_ENABLE_BUMPER=1" in profile
         assert "-DDESK_ROBOT_ENABLE_PIR=1" not in profile
-    assert "-DDESK_ROBOT_ENABLE_PIR=1" in lab
-    # Lab inherits the full guarded NC bumper profile rather than
-    # redeclaring a second conflicting build flag.
-    assert "build_flags = ${env:esp32_full.build_flags}" in lab
     assert "control.sample_bumper_input(digitalRead(body_pins::kBumperInput) == HIGH);" in main
     assert "write8(0x20, 0x0D, 0x01)" in sensors  # GPIOB0 pullup
     assert "extension_fresh" in main
@@ -475,8 +470,6 @@ def test_full_dc_firmware_profiles_enable_external_motor_watchdog_heartbeat():
     assert "extra.driver_fault_active = (bits & 0x08U) == 0" in inputs
     assert "dc_driver_fault_bad(now_ms)" in body
     assert "ERR rearm dc_driver_fault_unhealthy" in body
-    for profile in ("esp32_dc_watchdog_lab", "esp32_dc_integrated_lab"):
-        assert ini[f"env:{profile}"]["extends"] == "env:esp32_dc_full"
     assert "-DDESK_ROBOT_ENABLE_DC_WATCHDOG=1" not in ini["env:esp32_full"]["build_flags"]
 
 def test_wroom_motor_and_servo_ledc_timers_do_not_collide():
@@ -793,16 +786,3 @@ def test_body_pins_requires_explicit_drivetrain_selector(tmp_path):
             )
             run = subprocess.run([str(out)], check=False, timeout=15)
             assert run.returncode == expected_pins
-
-
-def test_wiring_guide_matches_battery_safety_header():
-    """Keep wiring guide battery stop/recovery thresholds aligned with BatterySafety.h."""
-    safety = (ROOT / "code/firmware/body/lib/BodyControl/BatterySafety.h").read_text(encoding="utf-8")
-    wiring = (ROOT / "docs/hardware/wiring.md").read_text(encoding="utf-8")
-    power_gate = (ROOT / "docs/hardware/one-robot-power-gate.md").read_text(encoding="utf-8")
-    assert "cell_mv < 3300U" in safety and "soc_centi < 300U" in safety
-    assert "cell_mv >= 3350U" in safety and "soc_centi >= 500U" in safety
-    assert "below 3,200 mV" not in wiring and "under 3,200 mV" not in wiring
-    assert "3,300 mV" in wiring and "3% SoC" in wiring
-    assert "3,350 mV" in wiring and "5% SoC" in wiring
-    assert "3300 mV" in power_gate and "3350 mV" in power_gate

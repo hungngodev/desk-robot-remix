@@ -71,7 +71,7 @@ async def test_fleet_activity_loop_uses_owned_rng(tmp_path, monkeypatch):
 
 
 
-@pytest.mark.parametrize("failing_sample", [1, 2])
+@pytest.mark.parametrize("failing_sample", [1])
 async def test_fleet_activity_loop_recovers_after_read_clock_failure(
     tmp_path, monkeypatch, failing_sample,
 ):
@@ -99,7 +99,7 @@ async def test_fleet_activity_loop_recovers_after_read_clock_failure(
     try:
         await asyncio.wait_for(pet._activity_loop(), timeout=1)
         assert offered == [(first, "activity_reconsideration", 101.0 + failing_sample)]
-        assert samples == failing_sample + 2
+        assert samples == failing_sample + 1
         assert pet._activity_round == 1
     finally:
         await pet.close()

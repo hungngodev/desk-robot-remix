@@ -17,6 +17,11 @@ def is_finite_number(value: object) -> bool:
         return False
 
 
+def is_nonnegative_finite_number(value: object) -> bool:
+    """Return True for non-bool int/float timestamps/durations >= 0."""
+    return is_finite_number(value) and value >= 0.0
+
+
 def reject_nonfinite_json(token: str) -> NoReturn:
     """Fail closed on NaN/Infinity/-Infinity JSON constants."""
     raise ValueError(f"Non-finite JSON constant: {token}")

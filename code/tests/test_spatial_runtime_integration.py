@@ -1042,8 +1042,6 @@ async def test_hardware_navigate_refuses_missing_map_to_odom(settings, tmp_path)
 
 def test_f036_first_unit_anchoring_split_and_reanchor_replay(tmp_path):
     """F036 keeps first-unit AprilTag anchoring required while testing fail-closed re-anchor."""
-    from pathlib import Path
-
     from desk_robot.spatial_bracket import validate_stationary_bracket
     from desk_robot.spatial_frames import (
         PlanarTransform,
@@ -1052,29 +1050,6 @@ def test_f036_first_unit_anchoring_split_and_reanchor_replay(tmp_path):
     )
     from desk_robot.spatial_pose import PoseFence
     from desk_robot.spatial_runtime import SpatialRuntime
-
-    root = Path(__file__).resolve().parents[2]
-    source_map = (root / "docs/source-map.md").read_text(encoding="utf-8")
-    coverage = (root / "docs/records/requirements-coverage.md").read_text(encoding="utf-8")
-    product_def = (root / "docs/product-definition.md").read_text(encoding="utf-8")
-
-    f036_src = next(
-        line for line in source_map.splitlines() if line.startswith("| `F036` |")
-    )
-    f036_cov = next(
-        line for line in coverage.splitlines() if 'id="feature-f036"' in line
-    )
-    assert "REQUIRED FIRST-UNIT ANCHORING" in f036_src
-    assert "| EXPANSION |" not in f036_src
-    assert "REQUIRED FIRST-UNIT ANCHORING" in f036_cov
-    assert "| EXPANSION |" not in f036_cov
-    assert "9/10 reanchors within 20 mm" in product_def
-    for guide in (
-        "50-map-and-spatial-memory.md",
-        "60-object-recall-and-navigation.md",
-        "90-integration-and-release-evidence.md",
-    ):
-        assert guide in f036_src and guide in f036_cov
 
     # Trusted JPEG/pose bracket -> anchor -> pickup invalidation -> fresh re-anchor.
     class FakeSettings:

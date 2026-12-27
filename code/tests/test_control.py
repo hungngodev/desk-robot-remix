@@ -956,7 +956,7 @@ async def test_hardware_exploration_requires_real_swept_path_qualification(setti
     c, head = make(settings)
     settings.mode = "hardware"
     try:
-        with pytest.raises(OperationError, match="swept-path"):
+        with pytest.raises(OperationError, match="Operator permit missing or expired"):
             c.explore("robot-01")
         assert head.commands == []
     finally:

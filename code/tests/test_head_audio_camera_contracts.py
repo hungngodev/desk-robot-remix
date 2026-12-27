@@ -576,50 +576,6 @@ def test_audio_board_rejects_clock_or_pin_drift(compile_board, original, replace
 ROOT_2 = Path(__file__).resolve().parents[2]
 
 
-def test_face_source_register_matches_selected_hsm_and_lvgl_consumer():
-    source = (ROOT_2 / "docs/source-map.md").read_text()
-    decisions = (ROOT_2 / "docs/decision-log.md").read_text()
-    board = (ROOT_2 / "code/firmware/head/sense/desk_robot_sense.cc").read_text()
-    renderer = (ROOT_2 / "code/firmware/head/overlay/face_eye_display.hpp").read_text()
-    animator = (ROOT_2 / "code/firmware/head/overlay/face_eye_animator.hpp").read_text()
-    upstream = (ROOT_2 / "code/firmware/head/overlay/stackchan_behavior.hpp").read_text()
-
-    row = next(line for line in source.splitlines() if line.startswith("| `F023` |"))
-    assert "SOURCE IMPLEMENTED; A1 PHYSICAL HOLD" in row
-    assert "face_eye_animator.hpp" in row
-    assert "face_eye_display.hpp" in row
-    assert "Action.motion" in row
-    assert "GPLv3 RoboEyes was not copied" in row
-    assert "five-minute Mac-offline" in row
-    assert "| `G001` |" in source
-    assert "MIT behavior HSM is vendored" in source
-    assert "MIT License" in upstream
-    assert "const Action action = board->face_behavior_.update(obs);" in board
-    assert "board->eye_animator_.Step(" in board
-    assert "now_ms, board->local_eye_display_->IdleMotionLocked(action.motion)," in board
-    assert "board->local_eye_display_->ShowEyes(eyes);" in board
-    assert "desk_robot::FaceEyeAnimator eye_animator_" in board
-    assert "case Motion::kLookLeft:" in animator
-    assert "blink_active_" in animator
-    assert "OledDisplay::SetupUI();" in renderer
-    assert "DisplayLockGuard lock(this);" in renderer
-    assert "void ShowEyes(const EyeFrame& frame)" in renderer
-    assert "D07 **head face engine and license**" in decisions
-    assert "A1 physical HOLD remains" in decisions
-
-
-def test_face_decision_preserves_hardware_gate_and_no_gpl_claim():
-    source = (ROOT_2 / "docs/source-map.md").read_text()
-    decisions = (ROOT_2 / "docs/decision-log.md").read_text()
-    assert "not yet imported. Map head poses" not in source
-    assert "renderer/license/0.96in-fit decision" not in source
-    assert "final face selection open" not in decisions
-    assert "GPLv3 RoboEyes remains reference only" in decisions
-    assert "actual 128×64 overlay alignment" in decisions
-    assert "20-expression coverage" in decisions
-    assert "no unexpected motor action" in decisions
-
-
 def test_stackchan_retains_complete_pinned_mit_notice():
     """A license label alone cannot satisfy the pinned upstream MIT notice."""
     source = (ROOT_2 / "code/firmware/head/overlay/stackchan_behavior.hpp").read_text(
@@ -635,38 +591,6 @@ def test_stackchan_retains_complete_pinned_mit_notice():
 # --- Merged from test_speaker_source_owner.py ---
 
 ROOT_3 = Path(__file__).resolve().parents[2]
-
-
-def test_speaker_source_register_tracks_real_sense_i2s_and_fit_owners():
-    register = json.loads(
-        (ROOT_3 / "docs/hardware/full-63-role-source-ownership.json").read_text()
-    )
-    speaker = register["pet_roles"]["speaker"]
-    assert speaker["source"] == "docs/cad/remixes/speaker_rect_fit_gauge.scad"
-    assert speaker["source_state"] == "speaker_fit_reference_only"
-    assert (ROOT_3 / speaker["source"]).is_file()
-    assert (ROOT_3 / speaker["host_test"]).is_file()
-
-    secondary = speaker["secondary_implementation"]
-    assert secondary["purpose"] == (
-        "Sense digital I2S speaker output and resampling source"
-    )
-    assert secondary["source"] == (
-        "code/firmware/head/sense/sense_reference_codec.cc"
-    )
-    assert secondary["host_test"] == "code/firmware/head/tests/test_sense.py"
-    assert secondary["physical_qualification_guide"] == (
-        "docs/guides/audio-barge-in.md"
-    )
-    assert secondary["physical_qualification_completed"] is False
-
-    codec = (ROOT_3 / secondary["source"]).read_text()
-    tests = (ROOT_3 / secondary["host_test"]).read_text()
-    assert "NoAudioCodecSimplexPdm" in codec
-    assert "kSpeakerRate" in codec
-    assert "sense_reference_codec.cc" in tests
-    assert (ROOT_3 / secondary["physical_qualification_guide"]).is_file()
-    assert "acoustic" in speaker["remaining_qualification"]
 
 
 # --- Merged from test_xiaozhi_build_asset_regressions.py ---

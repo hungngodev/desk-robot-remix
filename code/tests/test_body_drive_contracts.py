@@ -71,7 +71,7 @@ def test_every_body_profile_has_one_explicit_entry_point():
     [
         ("env", "build_src_filter", "+<*> -<vl53l0x_bench.cpp> -<servo_center_bench.cpp>"),
         ("env:esp32_full", "build_src_filter", "+<*>"),
-        ("env:esp32_full_interaction_lab", "extends", "env:esp32_vl53l0x_bench"),
+        ("env:esp32_dc_full", "extends", "env:esp32_vl53l0x_bench"),
         ("env:esp32_dc_full", "build_src_filter", "-<*> +<main.cpp> +<vl53l0x_bench.cpp>"),
         ("env:esp32_vl53l0x_bench", "build_src_filter", "-<*> +<main.cpp>"),
         ("env:esp32_servo_center_bench", "build_src_filter", "-<*> +<vl53l0x_bench.cpp>"),

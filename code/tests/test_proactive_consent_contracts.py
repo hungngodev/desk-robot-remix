@@ -336,6 +336,7 @@ async def test_pickup_context_never_substitutes_a_stock_line(kind, backend):
         ),
         max_observation_age=30.0,
         _cue_decided_face=cue_face,
+        _load_effective_behavior=lambda _rid: (robot.persona, tuple(robot.preferences), (), 0),
     )
     context = SimpleNamespace(
         recent="The user and robot were playing chess.",

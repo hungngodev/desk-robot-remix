@@ -97,7 +97,10 @@ def test_generated_omni_wire_matches_mac_protocol_and_manifest(installer, tmp_pa
     expected = (ROOT / "laptop/src/desk_robot/realtime_omni_protocol.py").read_bytes()
     # Mirror the laptop layout without editing the real canonical source.
     canonical = overlay.parent.parent / "src/desk_robot/realtime_omni_protocol.py"
+    canonical.parent.mkdir(parents=True, exist_ok=True)
     canonical.write_bytes(expected)
+    brain_arbiter = overlay.parent.parent / "src/desk_robot/brain_arbiter.py"
+    brain_arbiter.write_bytes((ROOT / "laptop/src/desk_robot/brain_arbiter.py").read_bytes())
     # Isolate unrelated upstream anchor substitutions, not the wire generation,
     # inventory, installation, hashing or verification paths under test.
     monkeypatch.setattr(module, "once", lambda source, old, new: source)
@@ -157,7 +160,10 @@ def _setup_overlay_repo(tmp_path: Path, installer, monkeypatch) -> tuple[object,
     module, overlay = installer
     expected = (ROOT / "laptop/src/desk_robot/realtime_omni_protocol.py").read_bytes()
     canonical = overlay.parent.parent / "src/desk_robot/realtime_omni_protocol.py"
+    canonical.parent.mkdir(parents=True, exist_ok=True)
     canonical.write_bytes(expected)
+    brain_arbiter = overlay.parent.parent / "src/desk_robot/brain_arbiter.py"
+    brain_arbiter.write_bytes((ROOT / "laptop/src/desk_robot/brain_arbiter.py").read_bytes())
     monkeypatch.setattr(module, "once", lambda source, old, new: source)
     upstream = tmp_path / "upstream"
     root = upstream / "main/xiaozhi-server"

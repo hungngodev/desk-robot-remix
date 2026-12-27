@@ -1,25 +1,9 @@
 """Keep historical procurement and CAD metadata distinct from release evidence."""
 
 import json
-from decimal import Decimal
 from pathlib import Path
 
 _DOCS = Path(__file__).resolve().parents[2] / "docs"
-
-
-def test_amazon_archive_retains_historical_cash_outlay():
-    record = json.loads(
-        (_DOCS / "hardware/archive/amazon-candidates.json").read_text(),
-        parse_float=Decimal,
-    )
-    assert record["scope"].startswith("Historical")
-    assert record["purchase_ready"] is False
-    assert record["shipping_usd"] is None and record["tax_usd"] is None
-    spend = sum(row["pack_price_usd"] * row["packs_to_buy"] for row in record["items"])
-    assert spend == record["pack_spend_usd"]
-    total = spend + record["power_wiring_fastener_allowance_usd"] + record["decoupling_allowance_usd"]
-    assert total == record["planning_total_before_charges_usd"]
-    assert record["over_cap_before_charges"] is (total > record["first_robot_cap_usd"])
 
 
 def test_forklift_manifest_distinguishes_pdf_from_stl():

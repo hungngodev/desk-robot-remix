@@ -80,7 +80,7 @@ async def test_nfc_scans_need_no_attestation_and_keep_fuel_receipt_clocks(
 
     settings = Settings(mode="simulation", robots=_robots(1))
     robot_id = settings.robots[0].id
-    settings.robot(robot_id).nfc_interactions_qualified = legacy_nfc_flag
+    _ = legacy_nfc_flag
 
     mono_t = [100.0]
     cont_t = [500.0]
@@ -220,7 +220,6 @@ async def test_drx3759_mixed_receipt_fuel_age_mutants(tmp_path, monkeypatch):
     """Mutant witness: replayed NFC fuel or unguarded fuel_age_s fails receipt invariants."""
     settings = Settings(mode="simulation", robots=_robots(1))
     robot_id = settings.robots[0].id
-    settings.robots[0].nfc_interactions_qualified = True
     payload = {
         "robot_id": robot_id,
         "force": {

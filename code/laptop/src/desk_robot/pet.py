@@ -2806,6 +2806,7 @@ class PetController:
             or not self._social_safety_clear(robot_id)
             or not self.settings.fleet_social_autonomy_enabled
             or not self.settings.fleet_text_sharing_enabled
+            or self.proactive_bids.blocked_reason(robot_id, kind, now) is not None
         ):
             return None
         candidates = [
@@ -2814,6 +2815,7 @@ class PetController:
             and self.states[robot.id].enabled
             and not self.is_quiet(robot.id)
             and self._social_safety_clear(robot.id)
+            and self.proactive_bids.blocked_reason(robot.id, kind, now) is None
         ]
         if not candidates:
             return None
