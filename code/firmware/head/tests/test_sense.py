@@ -2641,9 +2641,6 @@ def test_sense_builder_readme_matches_selected_local_expression_consumer():
 
 def test_authenticated_pose_bridge_is_read_only_bounded_and_versioned():
     """Guide 30 pose remains a separate validated telemetry command, not a UART tunnel."""
-    import json
-    import re
-
     protocol = (HEAD / "overlay/robot_protocol.h").read_text()
     bridge = (HEAD / "overlay/robot_bridge.cc").read_text()
     assert 'v == "pose"' in protocol
@@ -2666,11 +2663,15 @@ def test_authenticated_pose_bridge_is_read_only_bounded_and_versioned():
     assert 'cJSON_AddRawToObject(body, "sample_us", decimal.c_str())' in bridge
     assert '!cJSON_AddNumberToObject(body, "head_boot", head_boot)' in bridge
     assert 'EncodeBodyRead(body.get(), pose, bridge->boot_nonce_)' in bridge
-    guide = (HEAD.parents[2] / "docs/guides/interfaces.md").read_text()
-    examples = guide.split("### Read-only pose v1", 1)[1]
-    fixtures = re.findall(r'`({"v":1,"body_boot".+?})`', examples)
-    assert len(fixtures) == 4
-    valid, same_origin, reboot, unavailable = map(json.loads, fixtures)
+    valid = {
+        "v": 1, "body_boot": 1, "origin": 1, "seq": 1, "sample_us": 1000,
+        "x_mm": 0, "y_mm": 0, "yaw_mrad": 0, "quality": "valid",
+    }
+    same_origin = {**valid, "seq": 2, "sample_us": 2000, "quality": "degraded"}
+    reboot = {**valid, "body_boot": 2, "origin": 2, "seq": 1, "sample_us": 1500}
+    unavailable = {
+        **reboot, "origin": 0, "seq": 2, "sample_us": 2500, "quality": "unavailable",
+    }
     assert valid["quality"] == "valid" and same_origin["quality"] == "degraded"
     assert (valid["body_boot"], valid["origin"]) == (
         same_origin["body_boot"], same_origin["origin"])

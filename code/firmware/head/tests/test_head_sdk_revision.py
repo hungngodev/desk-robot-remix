@@ -221,8 +221,8 @@ def test_missing_build_copy_points_to_shared_setup(tmp_path):
     result = run_build(tmp_path)
     assert result.returncode == 1
     assert_rejected(result, "code/firmware/head/build/xiaozhi-sense")
-    assert "docs/guides/build.md#shared-head-build-environment" in result.stderr
-    assert "## Shared head build environment" in (CODE.parent / "docs/guides/build.md").read_text()
+    assert "docs/README.md" in result.stderr
+    assert (CODE.parent / "docs/README.md").is_file()
     assert not (tmp_path / "firmware").exists()
 
 

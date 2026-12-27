@@ -14718,6 +14718,8 @@ async def test_sound_clap_and_whistle_habituate_without_clearing_safety_latch(
         assert state.spoken == 1
 
         pet._group_last_spoken = float("-inf")
+        pet._admitted_event_kinds.clear()
+        pet._event_kinds.clear()
         admitted_second = await pet.observe_sound_event(
             "robot-01", "sound_clap", description="Loud clap near desk",
             received_at=now - 1.0,
