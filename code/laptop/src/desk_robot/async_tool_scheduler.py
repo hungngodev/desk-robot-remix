@@ -202,6 +202,7 @@ class AsyncToolScheduler:
 
     def _revoke(self, item: _TrackedToolWork) -> bool:
         item.revoked = True
+        item.result = None
         self._revoked_keys[item.dedup_key] = None
         if len(self._revoked_keys) > self.MAX_RETAINED_RETIRED:
             del self._revoked_keys[next(iter(self._revoked_keys))]
@@ -279,7 +280,7 @@ class AsyncToolScheduler:
             execution = asyncio.create_task(factory())
             item.execution = execution
             try:
-                item.result = await asyncio.wait_for(
+                result = await asyncio.wait_for(
                     asyncio.shield(execution), timeout=remaining,
                 )
             except asyncio.TimeoutError:
@@ -296,7 +297,11 @@ class AsyncToolScheduler:
                 item.state = "failed"
                 item.error = type(exc).__name__
             else:
-                item.state = "cancelled" if item.revoked else "succeeded"
+                if item.revoked:
+                    item.state = "cancelled"
+                else:
+                    item.result = result
+                    item.state = "succeeded"
 
         runner = _runner()
         try:
