@@ -1313,6 +1313,81 @@ def test_power_tool_does_not_write_old_sensor_receipt_into_new_human_turn(
         assert hub.recent_tool_context(robot, __import__("time").monotonic()) == []
 
 
+def test_signed_power_read_does_not_replace_status_with_an_untimed_fuel_cue(
+    settings, tokens, monkeypatch,
+):
+    from types import SimpleNamespace
+
+    from desk_robot import api, api_readonly_context, multimodal, sleep_clock
+
+    settings.mode = "hardware"
+    robot = settings.robots[0].id
+    clock = [100.0]
+    clocks = SimpleNamespace(
+        monotonic=lambda: clock[0],
+        monotonic_ns=time.monotonic_ns,
+        clock_gettime=lambda _: clock[0] + 100,
+        CLOCK_MONOTONIC=1,
+        CLOCK_BOOTTIME=2,
+    )
+    for module in (api, api_readonly_context, multimodal, sleep_clock):
+        monkeypatch.setattr(module, "time", clocks)
+
+    async def status():
+        return {"robot_id": robot, "backend": "stepper_28byj48", "armed": False}
+
+    async def aux_status():
+        return {"robot_id": robot, "power": {
+            "fuel_valid": True, "fuel_seq": 43, "fuel_age_ms": 450,
+            "cell_mv": 3875, "soc_centi": 6275,
+        }}
+
+    async def noop():
+        pass
+
+    hub = multimodal.CameraFrameHub([robot])
+    runtime = SimpleNamespace(
+        coordinator=SimpleNamespace(
+            robot=settings.robot,
+            heads={robot: SimpleNamespace(status=status, aux_status=aux_status)},
+        ),
+        multimodal=SimpleNamespace(hub=hub, _turn_epoch={robot: 10}),
+        _voice_turn_generations={robot: 10},
+        voice_events=SimpleNamespace(monitor_ready=True, _event_generation=0),
+        pet=SimpleNamespace(voice_monitor_ready=True),
+        start=noop, close=noop,
+    )
+    status_path = f"/v1/robots/{robot}/status"
+    power_path = f"/v1/pet/{robot}/power-status"
+    context_path = f"/v1/pet/{robot}/interaction-context"
+    tool = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    with TestClient(create_app(settings, runtime=runtime)) as client:
+        assert client.get(status_path, headers=_signed_tool_headers(
+            settings, tokens, robot, status_path, 10, monkeypatch,
+        )).status_code == 200
+        clock[0] = 100.01  # A later power receipt would replace the generic status slot.
+        result = client.get(power_path, headers=_signed_tool_headers(
+            settings, tokens, robot, power_path, 10, monkeypatch,
+        ))
+        assert result.status_code == 200
+        assert result.json()["raw_fuel_age_ms"] == 450
+        assert result.json()["raw_fuel_acquisition_seq"] == 43
+        assert result.json()["reported_cell_mv"] == 3875
+        assert result.json()["reported_soc_centi"] == 6275
+        assert result.json()["charging_authorized"] is False
+
+        clock[0] = 100.07  # The direct numeric sample has now exceeded 500 ms.
+        context = client.get(context_path, headers=tool)
+        assert context.status_code == 200
+        data = context.json()
+        row, = (
+            item for item in data["current_interaction_timeline"] if item["kind"] == "robot_status"
+        )
+        assert "WROOM fuel gauge" not in row["content"]
+        assert "62.8%" not in data["model_context"] and "3875mV" not in data["model_context"]
+        assert "armed=False" in row["content"] and "armed=False" in data["model_context"]
+
+
 @pytest.mark.parametrize("lost", [False, True])
 def test_xiaozhi_readonly_status_and_job_receipts_share_live_context_only(
     settings, tokens, monkeypatch, lost,

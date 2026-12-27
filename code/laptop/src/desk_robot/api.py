@@ -871,7 +871,6 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
     register_readonly_context_routes(
         app, settings, authorize=authorize, coordinator=coordinator,
         requested_tool_context=requested_tool_context,
-        remember_tool_context=remember_tool_context,
         current_tool_context=current_tool_context,
         native_pet_speech_policy=native_pet_speech_policy,
     )
