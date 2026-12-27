@@ -366,6 +366,8 @@ async def test_dock_status_cannot_claim_valid_without_fresh_hardware_sample(
     ((0xffffffff, 1, 2), True),
     ((1, 0xfffffffe, 2), False),
     ((0xfffffffe, 0xfffffffe, 1), False),
+    ((1, 0x80000000, 0x80000001), True),
+    ((1, 0x80000001, 2), False),
 ])
 async def test_dock_gpio_sequence_rollover_matches_wroom_half_range_rule(
     monkeypatch, sequences, expected_stable,

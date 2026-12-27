@@ -14,18 +14,12 @@ from time import monotonic
 from . import sleep_clock
 from .aux import validate_aux
 from .operations import bounded_head_reply
-from .sensor_event_contract import is_finite_number
+from .sensor_event_contract import is_finite_number, uint32_is_newer
 
 _DOCK_READ_TIMEOUT_S = 2.0
 _DOCK_SAMPLE_MAX_AGE_MS = 500
 _DOCK_DEFAULT_DWELL_S = 2.0
 _MAX_RETIRED_DOCK_BOOTS = 128
-
-
-def _newer_u32(new: int, old: int) -> bool:
-    delta = (new - old) & 0xffffffff
-    return 0 < delta < 0x80000000
-
 
 @dataclass
 class DockContactInhibit:
@@ -78,7 +72,7 @@ class DockContactInhibit:
             self.sequence = None
             self.invalidate()
         seq = dock["seq"]
-        if self.sequence is not None and not _newer_u32(seq, self.sequence):
+        if self.sequence is not None and not uint32_is_newer(seq, self.sequence):
             self.invalidate()
             return False
         self.sequence = seq
@@ -219,7 +213,7 @@ class DockChargingDwell:
                 confirmed=False, elapsed=0.0,
             )
         dock_seq = dock["seq"]
-        if self.last_dock_seq is not None and not _newer_u32(dock_seq, self.last_dock_seq):
+        if self.last_dock_seq is not None and not uint32_is_newer(dock_seq, self.last_dock_seq):
             self.reset_dwell()
             return self._status(
                 robot_id, "dock_sample_replayed_or_reset", confirmed=False, elapsed=0.0,
@@ -248,7 +242,7 @@ class DockChargingDwell:
             return self._status(
                 robot_id, "current_sample_stale_or_invalid", confirmed=False, elapsed=0.0,
             )
-        if self.last_pack_seq is not None and not _newer_u32(pack_seq, self.last_pack_seq):
+        if self.last_pack_seq is not None and not uint32_is_newer(pack_seq, self.last_pack_seq):
             self.reset_dwell()
             return self._status(
                 robot_id, "current_sample_replayed", confirmed=False, elapsed=0.0,
@@ -443,8 +437,8 @@ async def observe_dock_evidence(
         epoch != boot_epochs[0] for epoch in boot_epochs[1:]
     ):
         return _result(robot_id, "dock_sample_epoch_unverified_or_changed", False)
-    if not (_newer_u32(sample_sequences[1], sample_sequences[0])
-            and _newer_u32(sample_sequences[2], sample_sequences[1])):
+    if not (uint32_is_newer(sample_sequences[1], sample_sequences[0])
+            and uint32_is_newer(sample_sequences[2], sample_sequences[1])):
         return _result(robot_id, "dock_sample_replayed_or_reset", False)
     if snapshots[0] != snapshots[1] or snapshots[1] != snapshots[2]:
         return _result(robot_id, "dock_evidence_changed", False)
@@ -464,7 +458,7 @@ async def observe_dock_evidence(
             result["raw_pack_direction"] = "current_sample_stale_or_age_unverified"
             return result
         ids = [item[1] for item in raw_pack_samples]
-        if _newer_u32(ids[1], ids[0]) and _newer_u32(ids[2], ids[1]):
+        if uint32_is_newer(ids[1], ids[0]) and uint32_is_newer(ids[2], ids[1]):
             amps = [item[2] for item in raw_pack_samples]
             result["raw_pack_ma"] = amps
             result["raw_pack_samples_fresh"] = True

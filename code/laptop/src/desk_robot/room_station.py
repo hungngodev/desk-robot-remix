@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from .json_strict import is_finite_number, make_nonfinite_rejector, make_unique_pairs_hook
-from .sensor_event_contract import is_uint
+from .sensor_event_contract import is_uint, uint32_is_newer
 from .serial_device import is_local_serial_path, require_local_serial_device
 from .sleep_clock import ClockStamp, continuous_monotonic, is_valid_clock_sample
 from .soil_calibration import SoilCalibration
@@ -424,10 +424,10 @@ class RoomStationDecoder:
         seq = _uint(payload["seq"])
         clock = _uint(payload["at_ms"])
         if (self._last_seq is not None
-                and not 0 < (seq - self._last_seq) & UINT32 < 0x80000000):
+                and not uint32_is_newer(seq, self._last_seq)):
             raise ValueError("Replayed or backwards room station sequence")
         if (self._last_ms is not None
-                and not 0 < (clock - self._last_ms) & UINT32 < 0x80000000):
+                and not uint32_is_newer(clock, self._last_ms)):
             raise ValueError("Replayed or backwards room station acquisition clock")
         # Accumulate validated forward intervals, including every uint32 wrap.
         # Subtracting the first raw millis value would reset the drift fence
