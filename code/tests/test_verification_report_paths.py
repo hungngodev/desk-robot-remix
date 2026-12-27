@@ -1,7 +1,11 @@
 """Verification receipts must stay in the explicitly selected directory."""
+import errno
 import importlib.util
 import json
+import stat
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -125,3 +129,55 @@ def test_report_refuses_parent_traversal(tmp_path, report_runner, calls):
     assert error.value.code == 1
     assert calls == []
     assert not (tmp_path / "receipt.json").exists()
+
+
+@pytest.mark.parametrize("failure_at", ["write", "close"])
+def test_report_write_failure_can_retry_same_output(
+    tmp_path, report_runner, monkeypatch, capsys, failure_at,
+):
+    report = tmp_path / "receipt.json"
+    fdopen = verify.os.fdopen
+
+    @contextmanager
+    def fail_after_prefix(*args, **kwargs):
+        with fdopen(*args, **kwargs) as stream:
+            def write(contents):
+                stream.write(contents[:32])
+                stream.flush()
+                if failure_at == "write":
+                    raise OSError(errno.ENOSPC, "synthetic write failure")
+            yield SimpleNamespace(write=write)
+        raise OSError(errno.ENOSPC, "synthetic close failure")
+
+    with monkeypatch.context() as failure:
+        failure.setattr(verify.os, "fdopen", fail_after_prefix)
+        with pytest.raises(SystemExit) as error:
+            report_runner(report)
+
+    assert error.value.code == 1
+    output = capsys.readouterr()
+    assert "Cannot write verification report" in output.err
+    assert "Machine-readable verification:" not in output.out
+    assert not list(tmp_path.iterdir())
+
+    assert report_runner(report) == 0
+    assert json.loads(report.read_text(encoding="utf-8"))["source_suite_pass"] is True
+    assert stat.S_IMODE(report.stat().st_mode) == 0o600
+    assert list(tmp_path.iterdir()) == [report]
+
+
+def test_report_does_not_fall_back_to_replacing_output(
+    tmp_path, report_runner, monkeypatch, capsys,
+):
+    def link_unsupported(*args, **kwargs):
+        raise OSError(errno.EOPNOTSUPP, "verification report cannot be linked")
+
+    monkeypatch.setattr(verify.os, "link", link_unsupported)
+    with pytest.raises(SystemExit) as error:
+        report_runner(tmp_path / "receipt.json")
+
+    assert error.value.code == 1
+    output = capsys.readouterr()
+    assert "Cannot write verification report" in output.err
+    assert "Machine-readable verification:" not in output.out
+    assert not list(tmp_path.iterdir())
