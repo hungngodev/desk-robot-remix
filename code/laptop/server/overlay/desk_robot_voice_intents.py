@@ -201,7 +201,7 @@ def withdraws_readonly_request(
 
 def _advice_only_request(text: str, *, robot_name: str | None = None,
                          fleet_names: tuple[str, ...] = ()) -> bool:
-    """Keep how-to advice in natural conversation, not sensor/tool routing."""
+    """Keep how-to advice and unit conversions in natural conversation."""
     if not isinstance(text, str):
         return False
     normalized = _addressed_request_text(
@@ -215,6 +215,8 @@ def _advice_only_request(text: str, *, robot_name: str | None = None,
         r"^(?:can|could|would|will) you (?:please )?", "", normalized,
     )
     normalized = re.sub(r"^(?:tell|show) me ", "", normalized)
+    if _UNIT_CONVERSION_FOLLOWUP.fullmatch(normalized):
+        return True
     return bool(re.match(
         r"^(?:(?:is|are) there (?:a |an |any )?"
         r"(?:way|method|reason|chance|plan)\b|"
