@@ -1248,6 +1248,73 @@ async def test_five_pet_memory_context_does_not_block_live_voice_loop(settings, 
             await asyncio.wait_for(finished.wait(), timeout=5)
 
 
+async def test_group_stop_keeps_live_memory_read_slot_until_worker_exits(settings, monkeypatch):
+    loop = asyncio.get_running_loop()
+    old_started = asyncio.Event()
+    old_queued = asyncio.Event()
+    current_queued = asyncio.Event()
+    release_old = Event()
+    pets = [robot.id for robot in settings.robots]
+    started = []
+
+    def recent(robot_id, **_kwargs):
+        started.append(robot_id)
+        if len(started) == 1:
+            loop.call_soon_threadsafe(old_started.set)
+            assert release_old.wait(5), "Test did not release the old memory read"
+        return []
+
+    memory = SimpleNamespace(
+        recent=recent, core_facts=lambda *_a, **_k: [],
+        search=lambda *_a, **_k: [], remember=lambda *_a, **_k: False,
+    )
+    speaker = SimulatedSpeaker()
+    c = Conversation(settings, SimulatedChat(), speaker, memory=memory)
+    slot = asyncio.Semaphore(1)
+    acquire = slot.acquire
+    attempts = 0
+
+    async def signal_waiters():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2:
+            old_queued.set()
+        elif attempts == 4:
+            current_queued.set()
+        return await acquire()
+
+    monkeypatch.setattr(slot, "acquire", signal_waiters)
+    monkeypatch.setattr(c, "_memory_read_sem", slot)
+    old = asyncio.create_task(c.run(pets, "Original topic", 1))
+    current = None
+    try:
+        await asyncio.wait_for(old_started.wait(), 5)
+        await asyncio.wait_for(old_queued.wait(), 5)
+        await asyncio.wait_for(c.stop(), 5)
+        assert old.cancelled() and c.active is None and not speaker.spoken
+        assert c.has_pending_memory_reads() and c._memory_read_pending == 1
+
+        current = asyncio.create_task(c.run(pets, "Current topic", 1))
+        await asyncio.wait_for(current_queued.wait(), 5)
+        assert started == pets[:1]
+        assert c._memory_read_pending == 3
+        assert not speaker.spoken
+
+        release_old.set()
+        assert len(await asyncio.wait_for(current, 5)) == 1
+        assert started == [pets[0], *pets]
+        assert len(speaker.spoken) == 1
+    finally:
+        release_old.set()
+        tasks = [old] if current is None else [old, current]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.wait_for(c.drain_memory_reads(), 5)
+    assert not c.has_pending_memory_reads() and c._memory_read_pending == 0
+
+
 async def test_cancelled_reply_stream_bounds_aclose_and_releases_session(settings, monkeypatch):
     """Wedged provider stream __anext__ cleanup is bounded on cancellation (#272)."""
     import desk_robot.conversation as conv_mod

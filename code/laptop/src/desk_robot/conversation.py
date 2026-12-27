@@ -414,18 +414,6 @@ class Conversation:
             getLogger(__name__).warning("Could not prune expired timed quiet state")
         return False
 
-    def _track_memory_read(self, future: asyncio.Future) -> asyncio.Future:
-        reads = self.__dict__.setdefault("_in_flight_memory_reads", set())
-        reads.add(future)
-
-        def _retire(done: asyncio.Future) -> None:
-            reads.discard(done)
-            if not done.cancelled():
-                done.exception()
-
-        future.add_done_callback(_retire)
-        return future
-
     def has_pending_memory_reads(self) -> bool:
         reads = self._in_flight_memory_reads
         return bool(reads and any(not future.done() for future in reads))
@@ -451,12 +439,29 @@ class Conversation:
             raise RuntimeError("Memory read admission capacity reached")
         self._memory_read_pending = pending + 1
         try:
-            async with sem:
+            await sem.acquire()
+            try:
                 task = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
-                self._track_memory_read(task)
-                return await asyncio.shield(task)
-        finally:
+            except BaseException:
+                sem.release()
+                raise
+        except BaseException:
             self._memory_read_pending -= 1
+            raise
+
+        reads = self._in_flight_memory_reads
+        reads.add(task)
+
+        def retire(done: asyncio.Task) -> None:
+            # Caller cancellation does not stop the SQLite worker.
+            reads.discard(done)
+            sem.release()
+            self._memory_read_pending -= 1
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(retire)
+        return await asyncio.shield(task)
 
     @property
     def active(self) -> asyncio.Task | None:
