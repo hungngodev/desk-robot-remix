@@ -1192,7 +1192,7 @@ class Conversation:
         last_audio_robot: RobotConfig | None = None
         turn_claimed = False
 
-        async def say_group(robot: RobotConfig, text: str) -> tuple[float, float]:
+        async def say_group(robot: RobotConfig, text: str) -> tuple[float, float] | None:
             def mark_transmission() -> None:
                 nonlocal last_audio_robot, turn_claimed
                 if not turn_claimed:
@@ -1206,12 +1206,14 @@ class Conversation:
                 robot, text, consent_still_valid,
                 transmission_started=mark_transmission,
             )
-            # Capture the send, not the next stream read or SQLite completion.
-            sent_clocks = time.monotonic(), continuous_monotonic()
+            # Count the matched bridge submission even if its freshness stamp fails.
+            record["last_sent_clocks"] = None
             completed_segments.append(text)
             record["sent_segments"] += 1
-            stamp_activity(record)
-            record_sent_attention(robot.id, text)
+            sent_clocks = stamp_activity(record)
+            if sent_clocks is not None:
+                record["last_sent_clocks"] = sent_clocks
+                record_sent_attention(robot.id, text, *sent_clocks)
             if origin == "autonomous_social" and segment_sent is not None:
                 segment_sent(robot.id)
             return sent_clocks
@@ -1228,12 +1230,15 @@ class Conversation:
         epoch = self._group_activity_epoch
         topic_excerpt = evidence_excerpt(topic, limit=100)
 
-        def stamp_activity(record: dict) -> None:
-            record["updated_at"] = time.monotonic()
+        def stamp_activity(record: dict) -> tuple[float, float] | None:
             try:
-                record["updated_continuous_at"] = continuous_monotonic()
+                stamp = time.monotonic(), continuous_monotonic()
             except OSError:
-                record["updated_continuous_at"] = None
+                stamp = None
+            if stamp is not None and not all(map(is_valid_clock_sample, stamp)):
+                stamp = None
+            record["updated_at"], record["updated_continuous_at"] = stamp or (None, None)
+            return stamp
 
         for robot in robots:
             self._group_activity[robot.id] = {
@@ -1247,7 +1252,9 @@ class Conversation:
         attention = self.attention
         attention_tokens: dict[str, int] = {}
 
-        def record_sent_attention(robot_id: str, spoken: str) -> None:
+        def record_sent_attention(
+            robot_id: str, spoken: str, sent_at: float, continuous_at: float,
+        ) -> None:
             # Attention is optional telemetry, not part of the audio receipt.
             # A broken callback must not turn transmitted speech into failure
             # or cancel the next legitimate group turn.
@@ -1256,7 +1263,7 @@ class Conversation:
             try:
                 sent = getattr(attention, "sent", None)
                 if callable(sent):
-                    sent(robot_id, spoken, time.monotonic())
+                    sent(robot_id, spoken, sent_at, continuous_at=continuous_at)
             except Exception:
                 self.attention_failures += 1
 
@@ -1476,6 +1483,7 @@ class Conversation:
                             if not consent_still_valid():
                                 raise RuntimeError("Group conversation consent revoked")
                             if (origin == "operator" and consent.room_generation is None
+                                    and sent_clocks is not None
                                     and (self.settings.mode != "hardware" or sharing_at_start)
                                     and self._private_memory_generation[robot.id]
                                     == memory_generation[robot.id]):
@@ -1555,11 +1563,12 @@ class Conversation:
                             confirmed_text = join_spoken_segments(completed_segments)
                             hub = getattr(self.multimodal, "hub", None)
                             remember = getattr(hub, "remember_spoken", None)
-                            if callable(remember):
+                            send_clocks = record.get("last_sent_clocks")
+                            if callable(remember) and send_clocks is not None:
                                 try:
                                     remember(
                                         current_robot.id, confirmed_text[:200],
-                                        time.monotonic(),
+                                        send_clocks[0],
                                     )
                                 except Exception:
                                     # Best-effort RAM context must never mask
@@ -1601,14 +1610,17 @@ class Conversation:
                 hub = getattr(self.multimodal, "hub", None)
                 remember = getattr(hub, "remember_spoken", None)
                 if callable(remember):
-                    now = time.monotonic()
                     for turn in transcript:
+                        send_record = self._group_activity[turn["robot_id"]]
+                        send_clocks = send_record.get("last_sent_clocks")
+                        if send_clocks is None:
+                            continue  # A group completion clock cannot date an earlier send.
                         text = turn["text"]
                         if isinstance(text, str) and "\x00" not in text:
                             # Match the live recorder's stored excerpt without
                             # dropping its validation of invalid text.
                             text = " ".join(text.split())[:200]
-                        remember(turn["robot_id"], text, now)
+                        remember(turn["robot_id"], text, send_clocks[0])
             return transcript
         except asyncio.CancelledError:
             outcome = "interrupted"
