@@ -3158,7 +3158,7 @@ async def test_heard_queue_keeps_a_correction_with_its_utterance(native, occupie
     for i in range(occupied):
         session._accept_heard_transcript({"item_id": str(i), "transcript": "earlier"})
     seen = set(session._heard_seen)
-    pending = session._heard_turn_generations.copy()
+    pending = tuple(queue._queue)
     text = "The keys are in the drawer. " + "blue " * 42 + "Correction: in my bag."
     if parts == 13:
         # Each space is a valid cut at 180, even within the 2,400 character limit.
@@ -3171,24 +3171,23 @@ async def test_heard_queue_keeps_a_correction_with_its_utterance(native, occupie
     if occupied + parts > queue.maxsize:
         assert queue.qsize() == occupied
         assert set(session._heard_seen) == seen
-        assert session._heard_turn_generations == pending
+        assert tuple(queue._queue) == pending
         assert session.heard_memories_dropped == parts
         return
     assert queue.qsize() == occupied + parts and session.heard_memories_dropped == 0
     for _ in range(occupied):
-        assert queue.get_nowait()[1] == "earlier"
+        assert queue.get_nowait().transcript == "earlier"
     group = [queue.get_nowait() for _ in range(parts)]
-    assert " ".join(part for _, part, *_ in group) == text
-    assert len({accepted for _, _, accepted, _ in group}) == 1
-    assert all(commit == stamp <= accepted for _, _, accepted, commit in group)
+    assert " ".join(chunk.transcript for chunk in group) == text
+    assert len({chunk.accepted_at_us for chunk in group}) == 1
+    assert all(chunk.audio_committed_at_us == stamp <= chunk.accepted_at_us for chunk in group)
 
 
 async def test_heard_replay_window_keeps_in_flight_and_pending_ids(native):
     session = _fleet_read_session(native, "one-turn")
     for i in range(126):
         session._accept_heard_transcript({"item_id": str(i), "transcript": "earlier"})
-        event_id, *_ = session._heard_queue.get_nowait()
-        session._heard_turn_generations.pop(event_id)
+        session._heard_queue.get_nowait()
 
     entered = asyncio.Event()
 
@@ -3210,7 +3209,7 @@ async def test_heard_replay_window_keeps_in_flight_and_pending_ids(native):
         session._accept_heard_transcript(pair)
         session._accept_heard_transcript(first)
         session._accept_heard_transcript(pair)
-        assert session._heard_queue.qsize() == len(session._heard_turn_generations) == 2
+        assert session._heard_queue.qsize() == 2
         assert len(session._heard_seen) == 128
         assert session.heard_memories_dropped == 0
     finally:
@@ -3310,8 +3309,8 @@ async def test_native_asr_writer_retires_on_consent_revoke_before_next_chunk(
     )
     session.connected = True
     session._transcript_memory_enabled = True
-    session._heard_queue.put_nowait(("omni_" + "a" * 12 + "_" + "b" * 20, "private first"))
-    session._heard_queue.put_nowait(("omni_" + "a" * 12 + "_" + "c" * 20, "private second"))
+    session._accept_heard_transcript({"item_id": "b", "transcript": "private first"})
+    session._accept_heard_transcript({"item_id": "c", "transcript": "private second"})
     calls = []
 
     class Reply:
@@ -3353,9 +3352,7 @@ async def test_native_asr_consent_does_not_require_every_event_to_persist(native
     )
     session.connected = True
     session._transcript_memory_enabled = True
-    session._heard_queue.put_nowait((
-        "omni_" + "a" * 12 + "_" + "b" * 20, "already forgotten",
-    ))
+    session._accept_heard_transcript({"item_id": "b", "transcript": "already forgotten"})
     delivered = asyncio.Event()
 
     class Reply:
@@ -3404,7 +3401,7 @@ async def test_native_asr_writer_detects_unexpected_new_storage_opt_in(native):
         model="openbmb/MiniCPM-o-4_5", token="p" * 32,
     )
     session._live_transcript_enabled = True
-    session._heard_queue.put_nowait(("omni_" + "a" * 12 + "_" + "b" * 20, "test speech"))
+    session._accept_heard_transcript({"item_id": "b", "transcript": "test speech"})
 
     class Reply:
         status = 200
@@ -4133,7 +4130,8 @@ async def test_native_completed_asr_around_final_send(endpoint, early):
     await asyncio.wait_for(endpoint.drained.wait(), timeout=1)
     await endpoint.deliver(*events[early:], endpoint.asr)
     assert session._heard_queue.qsize() == session._readonly_queue.qsize() == 1
-    _, text, _, committed = session._heard_queue.get_nowait()
+    chunk = session._heard_queue.get_nowait()
+    text, committed = chunk.transcript, chunk.audio_committed_at_us
     assert (text, committed) == ("Check your battery", stamp[2])
     assert session._readonly_queue.get_nowait()[0] == "power-status"
     assert not session._asr_item_turns and not session._pending_audio_commits
@@ -4255,11 +4253,9 @@ def test_native_audio_commit_clock_survives_delayed_asr_queue(native):
     assert session._accept_current_audio_item(event)
     session._accept_heard_transcript(event)
     queued = session._heard_queue.get_nowait()
-    assert len(queued) == 4
-    _, transcript, model_accepted_us, source_audio_us = queued
-    assert "committed" in transcript
-    assert source_audio_us == old_audio_us
-    assert model_accepted_us >= source_audio_us
+    assert "committed" in queued.transcript
+    assert queued.audio_committed_at_us == old_audio_us
+    assert queued.accepted_at_us >= queued.audio_committed_at_us
 
 
 def test_native_audio_output_preemption_does_not_erase_same_human_asr(native):
@@ -6959,7 +6955,7 @@ async def test_visual_followup_uses_the_last_sent_grounded_look(
         await session._receive_asr({"item_id": str(i), "transcript": question})
     looks = []
 
-    async def read(conn, route, payload):
+    async def read(conn, route, payload, *, native_recall_turn=None):
         if route == "look":
             looks.append(payload["question"])
             return {"robot_id": "robot-01", "source": "authenticated_xiao_camera_and_local_vlm",
@@ -7954,7 +7950,9 @@ async def test_native_planned_recall_keeps_distinct_questions_in_speech_order(
     release, answered = asyncio.Event(), asyncio.Event()
     reads, spoken = [], []
 
-    async def call(conn, route, payload):
+    async def call(conn, route, payload, *, native_recall_turn=None):
+        if route == "voice-context":
+            assert native_recall_turn == f"{session._heard_session}:{session._readonly_turn}"
         if route == "plan-readonly":
             question = payload["transcript"]
             if question != questions[first]:
@@ -8343,6 +8341,7 @@ async def test_split_request_limit_reaches_native_update(
             reply = client.post(
                 f"/v1/pet/{robot}/omni-heard", headers={"Authorization": f"Bearer {token}"},
                 json={
+                    "native_turn": 0,
                     "event_id": f"omni_000000000001_{i:020d}", "transcript": text,
                     "accepted_at_us": stamp, "audio_committed_at_us": stamp,
                     "voice_turn_generation": 1,
@@ -9029,7 +9028,7 @@ async def test_native_asr_live_only_context_does_not_count_as_saved_memory(nativ
     session._accept_heard_transcript(event)
     assert session._heard_queue.qsize() == 1
     # This stamp belongs to the accepted model event, not the later POST.
-    queued_source_us = session._heard_queue._queue[0][2]
+    queued_source_us = session._heard_queue._queue[0].accepted_at_us
     assert 0 < queued_source_us <= time.monotonic_ns() // 1000
     await asyncio.sleep(0.02)
     delivered = []
@@ -10141,8 +10140,8 @@ async def test_native_context_writer_retires_on_foreign_robot_reply(
     calls = []
 
     if route == "heard":
-        session._heard_queue.put_nowait(("omni_" + "a" * 12 + "_" + "b" * 20, "first"))
-        session._heard_queue.put_nowait(("omni_" + "a" * 12 + "_" + "c" * 20, "second"))
+        session._accept_heard_transcript({"item_id": "b", "transcript": "first"})
+        session._accept_heard_transcript({"item_id": "c", "transcript": "second"})
     else:
         session._spoken_queue.put_nowait((
             "omni_sent_" + "a" * 12 + "_" + "b" * 20, "first", 1,
@@ -11415,7 +11414,7 @@ async def test_native_plan_reports_bounded_unavailable_requested_clauses(
         tools.append({"route": "voice-context", "payload": {"question": "Recall the notebook?"}})
     calls = []
 
-    async def call(conn, route, payload):
+    async def call(conn, route, payload, *, native_recall_turn=None):
         calls.append(route)
         if route == "plan-readonly":
             plan = {
@@ -12863,12 +12862,12 @@ async def test_five_pet_interleaved_native_and_legacy_private_turns(native, monk
                 session._queue_sent_text(f"response-{turn}", f"sent:{session.robot}:{turn}")
                 await asyncio.sleep(0)
             for session in sessions:
-                heard_id, heard, *_ = session._heard_queue.get_nowait()
+                chunk = session._heard_queue.get_nowait()
                 sent_id, sent, *_ = session._spoken_queue.get_nowait()
-                assert heard == f"heard:{session.robot}:{turn}"
+                assert chunk.transcript == f"heard:{session.robot}:{turn}"
                 assert sent == f"sent:{session.robot}:{turn}"
                 assert session._heard_queue.empty() and session._spoken_queue.empty()
-                heard_ids.add(heard_id)
+                heard_ids.add(chunk.event_id)
                 sent_ids.add(sent_id)
             assert len(heard_ids) == len(sent_ids) == 5
 
@@ -12995,8 +12994,8 @@ async def test_native_asr_queue_drops_on_disconnect_and_generation_rollover(nati
                 return Reply(200)
             return Reply(409)
 
-    session2._heard_queue.put_nowait(("omni_" + "a" * 12 + "_" + "f" * 20, "second gen rejected"))
-    session2._heard_queue.put_nowait(("omni_" + "a" * 12 + "_" + "1" * 20, "fourth gen live"))
+    session2._accept_heard_transcript({"item_id": "f", "transcript": "second gen rejected"})
+    session2._accept_heard_transcript({"item_id": "1", "transcript": "fourth gen live"})
     worker2 = asyncio.create_task(session2._persist_heard(Mac409()))
     try:
         await asyncio.wait_for(done2.wait(), timeout=1.0)
@@ -13810,7 +13809,7 @@ async def test_native_battery_at_final_scene_check(
     calls = []
     power_started = asyncio.Event()
 
-    async def read(_conn, route, payload):
+    async def read(_conn, route, payload, *, native_recall_turn=None):
         calls.append(route)
         if route == "voice-context":
             await power_started.wait()
@@ -14235,13 +14234,15 @@ async def test_native_nose_scene_loses_turn(native_nose_read, replace):
 
 
 @pytest.mark.parametrize("count", [1, 2, 3, 4])
-@pytest.mark.parametrize("kind", ["conversation", "own_utterance"])
+@pytest.mark.parametrize("kind", ["conversation", "own_utterance", "heard_human"])
 async def test_voice_memory_to_model(native, settings, tokens, tmp_path, monkeypatch, count, kind):
     from unittest.mock import AsyncMock
 
     from desk_robot.api import create_app
     from desk_robot.memory import MemoryStore
+    from desk_robot.multimodal import CameraFrameHub
     from fastapi.testclient import TestClient
+    from test_multimodal_api import _signed_tool_headers
 
     module, bridge = native
     conn, _ = connection()
@@ -14258,26 +14259,35 @@ async def test_voice_memory_to_model(native, settings, tokens, tmp_path, monkeyp
     if count == 1:
         summaries = ["The novel Dune is at my house. " + "Yesterday I was reading there. " * 6
                      + "Correction: Dune is at Maya’s house, not mine."]
+    old_turn = "f" * 12 + ":91"
     for i, summary in enumerate(summaries):
-        memory.remember(rid, f"novel-{i}", summary,
-                        kind=kind, source_robot=rid, witnessed=True,
-                        observed_at=1700000000 + i)
+        origin = {"native_heard_turn": old_turn} if kind == "heard_human" else {}
+        event_id = f"omni_{'f' * 12}_{i:020x}" if origin else f"novel-{i}"
+        memory.remember(rid, event_id, summary, **origin, kind=kind,
+                        source_robot=rid, witnessed=True, observed_at=1700000000 + i)
     if kind == "own_utterance" and count == 2:
         summaries[-1] = summaries[-1].removesuffix(".") + "!"
         assert memory.correct_episode(rid, "novel-1", summaries[-1])
     runtime = SimpleNamespace(
-        coordinator=SimpleNamespace(robot=settings.robot), memory=memory, multimodal=None,
+        coordinator=SimpleNamespace(robot=settings.robot), memory=memory,
+        multimodal=SimpleNamespace(hub=CameraFrameHub([rid]), _turn_epoch={rid: 0}),
+        _voice_turn_generations={rid: 7},
+        voice_events=SimpleNamespace(monitor_ready=True, _event_generation=0),
+        pet=SimpleNamespace(voice_monitor_ready=True),
         conversation=SimpleNamespace(_private_memory_generation={rid: 7}),
         start=AsyncMock(), close=AsyncMock(),
     )
     question = "Recall the three novels I mentioned." if count > 1 else "Do you remember Dune?"
     with TestClient(create_app(settings, runtime=runtime)) as client:
-        async def call(current, route, payload):
+        async def call(current, route, payload, *, native_recall_turn=None):
             assert route == "voice-context"
-            response = client.get(
-                f"/v1/pet/{rid}/voice-context", params={"query": payload["question"]},
-                headers={"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]},
-            )
+            assert native_recall_turn == f"{session._heard_session}:{session._readonly_turn}"
+            path = f"/v1/pet/{rid}/voice-context"
+            params = {"query": payload["question"], "native_recall_turn": native_recall_turn}
+            response = client.get(path, params=params, headers=_signed_tool_headers(
+                settings, tokens, rid, path, 7, monkeypatch, params=params,
+            ))
+            assert old_turn not in response.text and "native_heard_turn" not in response.text
             response.raise_for_status()
             return response.json()
 
@@ -14295,6 +14305,7 @@ async def test_voice_memory_to_model(native, settings, tokens, tmp_path, monkeyp
 
     with pytest.raises(OSError, match="stop before inference"):
         await session._speak_tool_results(SimpleNamespace(post=capture), question, facts, 0, 0)
+    assert old_turn not in json.dumps(captured) and "native_heard_turn" not in json.dumps(captured)
     content = captured[0]["messages"][1]["content"]
     packed = content.split("Completed Mac tool facts: ")[1].splitlines()[0]
     assert len(packed) <= 1800
@@ -14305,6 +14316,8 @@ async def test_voice_memory_to_model(native, settings, tokens, tmp_path, monkeyp
     for i, row in enumerate(rows):
         assert row["source_robot"] == rid and row["observed_at"] == 1700000000 + count - i - 1
         assert row["kind"] == kind and row["witnessed"] is True
+        if kind == "heard_human":
+            assert row["event_id"] == f"omni_{'f' * 12}_{count - i - 1:020x}"
         if kind == "own_utterance":
             assert row["playback_verified"] is False
             assert row.get("summary_source") == (
@@ -14313,6 +14326,169 @@ async def test_voice_memory_to_model(native, settings, tokens, tmp_path, monkeyp
         else:
             assert "playback_verified" not in row
     assert fact.get("partial_recall", False) is (count > 3)
+
+
+@pytest.mark.parametrize("recall_question", ["violin", "what did I say?"])
+async def test_native_recall_excludes_two_late_same_turn_chunks(
+    native, settings, tokens, tmp_path, monkeypatch, recall_question,
+):
+    """Two chunks arrive during the signed recall; identical older speech survives."""
+    from contextlib import asynccontextmanager
+
+    import httpx
+    from desk_robot.api import create_app
+    from desk_robot.memory import MemoryStore
+    from test_tool_receipt_bridge_signature import _load_tools
+
+    module, native_bridge = native
+    tools, bridge = _load_tools(monkeypatch)
+    # Use the same registered head and voice generation in tools and ASR.
+    bridge.human_speech_active = native_bridge.human_speech_active
+    bridge.active_idle_speech_robots = native_bridge.active_idle_speech_robots
+    bridge.lease_stopping = native_bridge.lease_stopping
+    bridge.lease_ids = native_bridge.lease_ids
+    bridge.lease_until = native_bridge.lease_until
+    bridge.speaker_lock = native_bridge.speaker_lock
+    monkeypatch.setitem(sys.modules, "plugins_func.functions.desk_robot_tools", tools)
+    whisper = tokens["DESK_ROBOT_TOOL_TOKEN"]
+    monkeypatch.setenv("DESK_ROBOT_SPEECH_TOKEN", "s" * 40)
+    settings.mode = "hardware"
+    settings.voice_memory_tools_enabled = True
+    settings.voice_transcript_memory_enabled = True
+    settings.robots[0].device_id = "mac-01"
+    rid = settings.robots[0].id
+
+    conn, _ = connection()
+    bridge.connections["mac-01"] = conn
+
+    def make_session():
+        session = module.NativeOmniSession(
+            conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+            model="fake", token=whisper,
+        )
+        session.connected = session._memory_tools_enabled = True
+        session._transcript_memory_enabled = True
+        return session
+
+    session = make_session()
+    db = MemoryStore(tmp_path / "memory", [rid])
+    query_entered, release_query, both_committed = (
+        asyncio.Event(), asyncio.Event(), asyncio.Event(),
+    )
+
+    async def read(function, *args, **kwargs):
+        if function in (db.search, db.recent):
+            query_entered.set()
+            await release_query.wait()
+        return function(*args, **kwargs)
+
+    async def noop():
+        pass
+
+    runtime = SimpleNamespace(
+        coordinator=SimpleNamespace(robot=settings.robot), memory=db,
+        multimodal=SimpleNamespace(
+            _turn_epoch={rid: 4},
+            hub=SimpleNamespace(recent_events=lambda *args: [],
+                                remember_tool=lambda *args: None),
+        ),
+        conversation=SimpleNamespace(_private_memory_generation={rid: 0},
+                                     _run_tracked_memory_read=read),
+        _voice_turn_generations={rid: 7},
+        voice_events=SimpleNamespace(monitor_ready=True, _event_generation=1),
+        pet=SimpleNamespace(voice_monitor_ready=True),
+        start=noop, close=noop,
+    )
+    app = create_app(settings, runtime=runtime)
+    actual_client = httpx.AsyncClient
+    receipts = []
+
+    async def on_response(response):
+        receipts.append(response)
+
+    def local_tool_client(**kwargs):
+        return actual_client(
+            transport=httpx.ASGITransport(app=app),
+            event_hooks={"response": [on_response]}, **kwargs,
+        )
+
+    monkeypatch.setattr(tools, "httpx", SimpleNamespace(
+        AsyncClient=local_tool_client, URL=httpx.URL,
+        TransportError=httpx.TransportError,
+    ))
+    content = "The violin belongs to Maya. " + "violin " * 38
+    # Current and prior turns deliberately contain the exact same two chunks.
+    # Use the authentic native queue writer for both, not hand-built requests.
+    session._accept_heard_transcript({"item_id": "prior", "transcript": content})
+    hold_post = asyncio.Event()
+    writes = []
+
+    async with app.router.lifespan_context(app), actual_client(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765",
+    ) as client:
+        @asynccontextmanager
+        async def post(url, *, headers, json, timeout):
+            if len(writes) >= 2:
+                await hold_post.wait()
+            response = await client.post(url, headers=headers, json=json)
+            assert response.status_code == 200, response.text
+            assert response.json()["episode_persisted"] is True
+            writes.append(json["event_id"])
+            if len(writes) in (2, 4):
+                both_committed.set()
+
+            async def data():
+                return response.json()
+
+            yield SimpleNamespace(status=response.status_code, json=data)
+
+        worker = asyncio.create_task(session._persist_heard(SimpleNamespace(post=post)))
+        try:
+            await asyncio.wait_for(both_committed.wait(), 2)
+            prior = tuple(writes)
+            both_committed.clear()
+            session._advance_human_turn()
+            session._accept_heard_transcript({"item_id": "current", "transcript": content})
+            request = ("voice-context", {"question": recall_question},
+                       session._generation, session._readonly_turn)
+            pending = asyncio.create_task(session._run_readonly_batch([request]))
+            try:
+                await asyncio.wait_for(query_entered.wait(), 2)
+                hold_post.set()
+                await asyncio.wait_for(both_committed.wait(), 2)
+                release_query.set()
+                facts = await pending
+            finally:
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+            current = writes[2:]
+            assert len(prior) == len(current) == 2
+            response = receipts[-1]
+            assert response.status_code == 200
+            rows = response.json()["memories"]
+            assert {row["event_id"] for row in rows} == set(prior)
+            assert {row["event_id"] for row in facts[0]["recollections"]} == set(prior)
+            assert all("native" not in key for row in rows for key in row)
+
+            # A different native socket generation can now recall those saved
+            # words; the exclusion is not a blanket transcript or time ban.
+            reconnected = make_session()
+            request = ("voice-context", {"question": "what did I say?"},
+                       reconnected._generation, reconnected._readonly_turn)
+            await reconnected._run_readonly_batch([request])
+            assert receipts[-1].status_code == 200
+            assert set(current) <= {
+                row["event_id"] for row in receipts[-1].json()["memories"]
+            }
+            denied = await client.get(
+                f"/v1/pet/{rid}/voice-context",
+                headers={"Authorization": f"Bearer {whisper}"},
+                params={"native_recall_turn": f"{session._heard_session}:{session._readonly_turn}"},
+            )
+            assert denied.status_code == 409
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
 
 
 def test_native_response_stall_retires_stalled_created_response(native):

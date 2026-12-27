@@ -90,9 +90,10 @@ async def test_bridge_signs_current_device_generation_and_unique_request(monkeyp
             return False
 
         async def get(self, path, *, headers, params=None, **_kwargs):
-            raw_query = str(httpx.QueryParams(params)) if params is not None else ""
+            assert params is None
+            target = httpx.URL(path)
             captured.append((
-                "GET", path, raw_query, hashlib.sha256(b"").hexdigest(),
+                "GET", target.path, target.query.decode("ascii"), hashlib.sha256(b"").hexdigest(),
                 {**self.base_headers, **headers},
             ))
             return httpx.Response(200, json={
@@ -116,8 +117,17 @@ async def test_bridge_signs_current_device_generation_and_unique_request(monkeyp
     second = await module.call(connection, "status")
     third = await module.call(connection, "stop", {})
     assert first["robot_id"] == second["robot_id"] == third["robot_id"] == "robot-01"
-    assert len(captured) == 3
-    assert [method for method, _, _, _, _ in captured] == ["GET", "GET", "POST"]
+    native_turn = "a" * 12 + ":4"
+    await module.call(connection, "voice-context", {"question": "red keys"},
+                      native_recall_turn=native_turn)
+    rejected = await module.call(connection, "voice-context", {
+        "question": "red keys", "native_recall_turn": native_turn,
+    })
+    assert "error" in rejected and len(captured) == 4
+    assert [method for method, _, _, _, _ in captured] == ["GET", "GET", "POST", "GET"]
+    assert dict(httpx.QueryParams(captured[3][2])) == {
+        "query": "red keys", "native_recall_turn": native_turn,
+    }
     first_id = captured[0][4]["X-Desk-Robot-Tool-Receipt-Id"]
     second_id = captured[1][4]["X-Desk-Robot-Tool-Receipt-Id"]
     assert first_id != second_id

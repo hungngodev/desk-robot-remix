@@ -649,15 +649,19 @@ def test_voice_memory_rejects_invalid_or_replaced_revision_after_read(
 
 
 def test_voice_transcript_persists_across_sessions_without_unrelated_recall(
-    settings, tokens, tmp_path,
+    settings, tokens, tmp_path, monkeypatch,
 ):
     """Real authenticated routes and reopened private SQLite, no audio claim."""
+    import threading
     import time
+    from concurrent.futures import ThreadPoolExecutor
     from types import SimpleNamespace
 
     from desk_robot.api import create_app
     from desk_robot.memory import MemoryStore
+    from desk_robot.multimodal import CameraFrameHub
     from fastapi.testclient import TestClient
+    from test_multimodal_api import _signed_tool_headers
 
     settings.mode = "hardware"
     settings.voice_vision_tools_enabled = True
@@ -674,19 +678,25 @@ def test_voice_transcript_persists_across_sessions_without_unrelated_recall(
     def runtime():
         return SimpleNamespace(
             coordinator=SimpleNamespace(robot=settings.robot),
-            memory=MemoryStore(root, ids), multimodal=None,
+            memory=MemoryStore(root, ids),
+            multimodal=SimpleNamespace(hub=CameraFrameHub(ids), _turn_epoch={robot.id: 0}),
+            _voice_turn_generations={robot.id: 7},
+            voice_events=SimpleNamespace(monitor_ready=True, _event_generation=0),
+            pet=SimpleNamespace(voice_monitor_ready=True),
             conversation=SimpleNamespace(
                 _private_memory_generation=dict.fromkeys(ids, 0),
             ),
             start=noop, close=noop,
         )
 
+    robot.device_id = "mac-01"
     first = runtime()
     with TestClient(create_app(settings, runtime=first)) as client:
         stamp = time.monotonic_ns() // 1000
         heard = client.post(
             f"/v1/pet/{robot.id}/omni-heard", headers=headers,
             json={
+                "native_turn": 0, "voice_turn_generation": 7,
                 "event_id": "omni_" + "a" * 12 + "_" + "b" * 20,
                 "transcript": "Do you remember the red mug?",
                 "accepted_at_us": stamp,
@@ -706,6 +716,61 @@ def test_voice_transcript_persists_across_sessions_without_unrelated_recall(
         assert "red mug" in data["untrusted_historical_evidence"]["recent"]
         assert "red mug" not in data["instructions"]
         path = f"/v1/pet/{robot.id}/voice-context"
+        prior_id = f"omni_{'a'*12}_{'b'*20}"
+        def recall(turn, query):
+            params = {"native_recall_turn": turn}
+            if query is not None:
+                params["query"] = query
+            return client.get(path, params=params, headers=_signed_tool_headers(
+                settings, tokens, robot.id, path, 7, monkeypatch, params=params,
+            ))
+
+        def durably_hear(event_id, turn):
+            now = time.monotonic_ns() // 1000
+            return client.post(f"/v1/pet/{robot.id}/omni-heard", headers=headers, json={
+                "event_id": event_id, "native_turn": turn, "voice_turn_generation": 7,
+                "transcript": "Do you remember the red mug?",
+                "accepted_at_us": now, "audio_committed_at_us": now,
+            })
+
+        # Nothing older: do not present this question as its own historical answer.
+        current = "a" * 12 + ":0"
+        unsigned = client.get(path, headers=headers, params={"native_recall_turn": current})
+        assert unsigned.status_code == 409
+        for query in (None, "red mug"):
+            result = recall(current, query)
+            assert result.status_code == 200 and not result.json()["matched"]
+            assert result.json()["memories"] == []
+
+        # A duplicate cannot relabel the old event; the new turn exceeds the 6-row read cap.
+        assert not durably_hear(prior_id, 1).json()["stored"]
+        entered, release = threading.Event(), threading.Event()
+        original_search = second.memory.search
+
+        def before_select(*args, **kwargs):
+            entered.set()
+            assert release.wait(5)
+            return original_search(*args, **kwargs)
+
+        # A late ASR item can finish after signed GET admission but before the SELECT.
+        with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as worker:
+            patch.setattr(second.memory, "search", before_select)
+            pending = worker.submit(recall, "a" * 12 + ":1", "red mug")
+            try:
+                assert entered.wait(5)
+                for n in range(8):
+                    assert durably_hear(f"omni_{'a'*12}_{n:020x}", 1).json()["stored"]
+            finally:
+                release.set()
+            assert [m["event_id"] for m in pending.result(5).json()["memories"]] == [prior_id]
+        for query in (None, "red mug", "what did I say", "what did we discuss"):
+            result = recall("a" * 12 + ":1", query)
+            assert result.status_code == 200 and result.json()["matched"]
+            assert [m["event_id"] for m in result.json()["memories"]] == [prior_id]
+            assert current not in result.text and "native_heard_turn" not in result.text
+
+        # Reconnecting reuses turn ordinal 1 but not the previous native session.
+        assert len(recall("b" * 12 + ":1", None).json()["memories"]) == 6
         same = client.get(path, headers=headers, params={
             "query": "Do you remember the red mug?",
         })

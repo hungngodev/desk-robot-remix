@@ -1133,6 +1133,7 @@ async def test_b02_native_omni_heard_route_and_hardware_consent_revoke(
         tool_headers = {"Authorization": f"Bearer {tokens['DESK_ROBOT_TOOL_TOKEN']}"}
         early_us = time_mod.monotonic_ns() // 1000
         early = {
+            "native_turn": 0,
             "event_id": "omni_" + "a" * 12 + "_" + "0" * 20,
             "transcript": "Not now, leave me alone.",
             "accepted_at_us": early_us,
@@ -1216,7 +1217,7 @@ async def test_b02_native_omni_heard_route_and_hardware_consent_revoke(
 
         punctuation_us = time_mod.monotonic_ns() // 1000
         punctuation = await client.post(url, headers=tool_headers, json={
-            **early, "event_id": "omni_" + "a" * 12 + "_" + "3" * 20,
+            **early, "native_turn": 0, "event_id": "omni_" + "a" * 12 + "_" + "3" * 20,
             "transcript": "… ?!_-",
             "accepted_at_us": punctuation_us, "audio_committed_at_us": punctuation_us,
         })
@@ -1229,6 +1230,7 @@ async def test_b02_native_omni_heard_route_and_hardware_consent_revoke(
             "/v1/pet/robot-01/omni-heard",
             headers=tool_headers,
             json={
+                "native_turn": 0,
                 "event_id": "omni_" + "a" * 12 + "_" + "2" * 20,
                 "transcript": "Yes, tell me now and remind me later.",
                 "accepted_at_us": now3_us,
@@ -1724,6 +1726,7 @@ async def _run_drx3218_schedule(
                             "/v1/pet/robot-01/omni-heard",
                             headers=tool_headers,
                             json={
+                                "native_turn": 0,
                                 "event_id": f"omni_{'a' * 12}_{event_id_seq[0]:020d}",
                                 "transcript": transcript,
                                 "accepted_at_us": us,
@@ -1743,6 +1746,7 @@ async def _run_drx3218_schedule(
                                 "/v1/pet/robot-01/omni-heard",
                                 headers=tool_headers,
                                 json={
+                                    "native_turn": 0,
                                     "event_id": f"omni_{'a' * 12}_{event_id_seq[0]:020d}",
                                     "transcript": "Not now!",
                                     "accepted_at_us": us + 10,
@@ -1767,6 +1771,7 @@ async def _run_drx3218_schedule(
                             "/v1/pet/robot-01/omni-heard",
                             headers=tool_headers,
                             json={
+                                "native_turn": 0,
                                 "event_id": f"omni_{'a' * 12}_{event_id_seq[0]:020d}",
                                 "transcript": "mm-hm",
                                 "accepted_at_us": us,
