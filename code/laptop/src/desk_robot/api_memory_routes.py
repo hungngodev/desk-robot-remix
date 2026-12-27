@@ -34,7 +34,6 @@ from .memory import (
     match_curated_fact,
     voice_recall_local_window,
     voice_recall_scope,
-    voice_recall_time_scope,
 )
 from .memory_worker import MemoryAdmissionController, MemoryWriteBackpressure
 
@@ -450,8 +449,7 @@ async def _read_voice_records(
         kwargs["exclude_native_turn"] = native_recall_turn
     runner = read_runner or asyncio.to_thread
     try:
-        scope, query = voice_recall_scope(query)
-        time_scope, query = voice_recall_time_scope(query)
+        scope, time_scope, query = voice_recall_scope(query)
         if scope:
             kwargs["speech_scope"] = scope
         if time_scope is not None:
