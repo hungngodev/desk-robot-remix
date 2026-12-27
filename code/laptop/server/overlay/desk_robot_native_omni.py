@@ -1853,7 +1853,7 @@ class NativeOmniSession:
             return
         spoken = (data.get("spoken") or data.get("text", "")) if data else ""
         text = " ".join(spoken[:280].split())
-        question = self._last_human_transcript[:180] if direct_reply and text else ""
+        question = self._last_human_transcript if direct_reply and text else ""
         self._tool_dialogue.append((
             time.monotonic(), question, text if len(spoken) <= 280 else "", "",
         ))
@@ -3203,7 +3203,7 @@ class NativeOmniSession:
             return
         if not self._accept_current_audio_item(event):
             return
-        heard = clean_asr_transcript(event.get("transcript"))
+        heard, complete = clean_asr_transcript(event.get("transcript"))
         overlap_key = getattr(self, "_active_overlap_key", None)
         if overlap_key is not None and _overlap_arbiter is not None:
             import desk_robot_bridge as bridge
@@ -3253,7 +3253,7 @@ class NativeOmniSession:
                 self._clear_overlap_state()
                 return
         if heard:
-            self._last_human_transcript = heard
+            self._last_human_transcript = heard if complete else ""
         self._accept_heard_transcript(event)
         if self._queue_readonly_tool(event):
             self._voice_timing.intent(

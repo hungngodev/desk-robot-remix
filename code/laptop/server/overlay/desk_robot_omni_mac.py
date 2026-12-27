@@ -464,12 +464,12 @@ def parse_camera_frame_headers(
     return None
 
 
-def clean_asr_transcript(raw_heard: object) -> str:
-    return (
-        " ".join(raw_heard.split())[:180]
-        if isinstance(raw_heard, str) and "\x00" not in raw_heard
-        else ""
-    )
+def clean_asr_transcript(raw_heard: object) -> tuple[str, bool]:
+    """Return the bounded overlap text and whether it can be quoted whole."""
+    if not isinstance(raw_heard, str) or "\x00" in raw_heard:
+        return "", False
+    text = " ".join(raw_heard.split())
+    return text[:180], len(text) <= 180
 
 
 def is_valid_audio_commit_item(item: object, turn_id: object) -> bool:
