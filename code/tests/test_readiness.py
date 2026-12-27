@@ -33,14 +33,18 @@ def _anchored_spatial() -> dict:
 @pytest.mark.parametrize("setup", [{}, {"dock_setup_blockers": None}])
 def test_hardware_readiness_requires_dock_setup_evidence(mode, setup):
     with pytest.raises(TypeError):
-        derive_capability_readiness(_hardware_ready_body(), mode=mode, **setup)
+        derive_capability_readiness(
+            _hardware_ready_body(), mode=mode, camera_head_reachable=True,
+            camera_consent_enabled=True, **setup,
+        )
 
 
 def test_hardware_all_capabilities_ready_when_observed_healthy():
     caps = derive_capability_readiness(
         _hardware_ready_body(),
         mode="hardware",
-        camera_ready=True,
+        camera_head_reachable=True,
+        camera_consent_enabled=True,
         spatial_summary=_anchored_spatial(),
         dock_inhibited=False,
         dock_setup_blockers=(),
@@ -60,7 +64,8 @@ def test_missing_boolean_safety_result_does_not_confirm_actuator_readiness(safet
     else:
         body["safety"] = safety
     caps = derive_capability_readiness(
-        body, mode="hardware", camera_ready=True, dock_setup_blockers=(),
+        body, mode="hardware", camera_head_reachable=True,
+        camera_consent_enabled=True, dock_setup_blockers=(),
     )
     for name in ("wheels", "turn_reverse", "lift", "grip", "dock"):
         assert caps[name] == {
@@ -77,7 +82,8 @@ def test_setup_gaps_surface_per_capability_without_manual_flags():
     caps = derive_capability_readiness(
         body,
         mode="hardware",
-        camera_ready=True,
+        camera_head_reachable=True,
+        camera_consent_enabled=True,
         spatial_summary={"initialized": True, "anchored": False, "blocked_reason": "unanchored"},
         dock_setup_blockers=("dock_calibration_missing", "dock_beacon_unassigned"),
     )
@@ -105,8 +111,8 @@ def test_joint_unqualified_fault_does_not_block_unrelated_capabilities():
     caps = derive_capability_readiness(
         body,
         mode="hardware",
-        camera_ready=False,
-        camera_blockers=("camera_consent_disabled",),
+        camera_head_reachable=True,
+        camera_consent_enabled=False,
         spatial_summary=None,
         dock_setup_blockers=(),
     )
@@ -131,7 +137,8 @@ def test_host_stop_and_dock_faults_fail_closed_across_capabilities():
         _hardware_ready_body(),
         mode="hardware",
         host_stop={"state": "unconfirmed", "blocked": True},
-        camera_ready=True,
+        camera_head_reachable=True,
+        camera_consent_enabled=True,
         spatial_summary=_anchored_spatial(),
         dock_inhibited=True,
         dock_setup_blockers=(),
@@ -144,7 +151,8 @@ def test_host_stop_and_dock_faults_fail_closed_across_capabilities():
     caps_dock = derive_capability_readiness(
         dock_fault_body,
         mode="hardware",
-        camera_ready=True,
+        camera_head_reachable=True,
+        camera_consent_enabled=True,
         spatial_summary=_anchored_spatial(),
         dock_setup_blockers=(),
     )

@@ -270,19 +270,12 @@ def _status_capabilities(
             or getattr(robot_cfg, "dock_forward_sign", None) != 1
         ):
             dock_setup_blockers.append("dock_polarity_unmeasured")
-    vision_enabled = bool(getattr(settings, "voice_vision_tools_enabled", False))
-    camera_blockers: list[str] = []
-    if not head_reachable:
-        camera_blockers.append("camera_head_unavailable")
-    if mode == "hardware" and not vision_enabled:
-        camera_blockers.append("camera_consent_disabled")
-    camera_ready = head_reachable and (mode == "simulation" or vision_enabled)
     return derive_capability_readiness(
         body_status,
         mode=mode,
         host_stop=host_stop,
-        camera_ready=camera_ready,
-        camera_blockers=tuple(camera_blockers),
+        camera_head_reachable=head_reachable,
+        camera_consent_enabled=bool(getattr(settings, "voice_vision_tools_enabled", False)),
         spatial_summary=spatial_summary,
         dock_inhibited=dock_inhibited,
         dock_setup_blockers=tuple(dock_setup_blockers),

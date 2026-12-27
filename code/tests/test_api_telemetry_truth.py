@@ -10,13 +10,22 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 
-def _status_client(heads, *, room_enabled=False, room_error=None, mode="hardware"):
+def _status_client(
+    heads, *, room_enabled=False, room_error=None, mode="hardware",
+    vision_enabled=False, stop_blocked=False,
+):
     app = FastAPI()
     app.state.runtime = SimpleNamespace(room_feed=SimpleNamespace(last_error=room_error))
     heard = []
     owner = SimpleNamespace(robot=lambda _: None, heads=heads)
+    if stop_blocked:
+        owner.host_stop_state = lambda _: {"state": "pending", "blocked": True}
+    settings = SimpleNamespace(
+        mode=mode, robots=[], room_station_enabled=room_enabled,
+        voice_vision_tools_enabled=vision_enabled,
+    )
     register_robot_status_routes(
-        app, SimpleNamespace(mode=mode, robots=[], room_station_enabled=room_enabled),
+        app, settings,
         authorize=lambda: None, coordinator=lambda: owner,
         requested_tool_context=lambda request, robot_id: object(),
         remember_tool_context=lambda *args: heard.append(args),
@@ -105,16 +114,51 @@ def test_status_only_attributes_matching_bridge_error(
         except httpx.HTTPStatusError as exc:
             raise HeadError("head request failed") from exc
 
-    client, heard = _status_client({"robot-01": SimpleNamespace(status=status)})
+    client, heard = _status_client(
+        {"robot-01": SimpleNamespace(status=status)}, vision_enabled=True,
+    )
     with client:
         result = client.get("/v1/robots/robot-01/status")
     assert result.status_code == 503
-    health = result.json()["health"]
+    payload = result.json()
+    health = payload["health"]
     expected = expected if valid_envelope else "unconfirmed"
     assert health["body"] == expected
     assert health["head"] == ("unconfirmed" if expected == "unconfirmed" else "responded")
     assert health["state"] == "degraded"
+    head_responded = expected != "unconfirmed"
+    assert payload["capabilities"]["camera"] == {
+        "ready": head_responded,
+        "state": "ready" if head_responded else "unavailable",
+        "blockers": [] if head_responded else ["camera_head_unavailable"],
+    }
     assert heard == []
+
+
+@pytest.mark.parametrize(("mode", "has_head", "consent", "stopped", "blockers"), [
+    ("hardware", True, False, False, ["camera_consent_disabled"]),
+    ("hardware", False, True, False, ["camera_head_unavailable"]),
+    ("hardware", False, False, False, ["camera_head_unavailable", "camera_consent_disabled"]),
+    ("hardware", False, False, True, ["host_stop_blocked"]),
+    ("simulation", True, False, False, []),
+    ("simulation", False, False, False, ["camera_head_unavailable"]),
+])
+def test_status_camera_readiness_from_head_and_consent(mode, has_head, consent, stopped, blockers):
+    async def status():
+        return {"robot_id": "robot-01", "armed": False}
+
+    client, _ = _status_client(
+        {"robot-01": SimpleNamespace(status=status)} if has_head else {},
+        mode=mode, vision_enabled=consent, stop_blocked=stopped,
+    )
+    with client:
+        response = client.get("/v1/robots/robot-01/status")
+    assert response.status_code == (200 if has_head else 503)
+    assert response.json()["capabilities"]["camera"] == {
+        "ready": not blockers,
+        "state": "fault" if stopped else "unavailable" if blockers else "ready",
+        "blockers": blockers,
+    }
 
 
 def test_head_connection_failure_does_not_claim_body_failure():
