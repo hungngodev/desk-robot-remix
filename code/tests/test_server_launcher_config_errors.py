@@ -81,6 +81,11 @@ def launcher(monkeypatch):
     ("disappeared", "Cannot enter the installed Xiaozhi server directory"),
     ("app-error", None),
     ("valid", None),
+    ("single-line-persona", None),
+    ("multiline-persona", None),
+    ("multiline-name", "Provisioned robot name cannot contain control characters"),
+    ("nul-persona", "Provisioned robot persona cannot contain control characters"),
+    ("cr-persona", "Provisioned robot persona cannot contain control characters"),
 ])
 def test_launcher_preflight(launcher, tmp_path, monkeypatch, capsys, phase, error):
     server = tmp_path / "laptop/server/build/xiaozhi/main/xiaozhi-server"
@@ -104,10 +109,20 @@ def test_launcher_preflight(launcher, tmp_path, monkeypatch, capsys, phase, erro
         ("Pet-D", "head-01", "af_nicole"),
         ("Pet-B", "head-03", "af_bella"),
     ]
+    persona = "Nói tiếng Việt khi được hỏi.\nUse English when asked."
+    fields = {
+        "single-line-persona": 'name = "Píp"\npersona = "Nói tiếng Việt khi được hỏi."\n',
+        "multiline-persona": f'name = "Píp"\npersona = """{persona}"""\n',
+        "multiline-name": 'name = """Píp\nDot"""\n',
+        "nul-persona": 'persona = "Nói tiếng Việt.\\u0000Use English."\n',
+        "cr-persona": 'persona = "Nói tiếng Việt.\\rUse English."\n',
+    }
+    if phase in fields:
+        fleet_voices = fleet_voices[:1]
     fleet.write_text("".join(
         f'[[robots]]\nid="{robot}"\ndevice_id="{head}"\nvoice="{voice}"\n'
         for robot, head, voice in fleet_voices
-    ))
+    ) + fields.get(phase, ""), encoding="utf-8")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(launcher, "ROOT", tmp_path)
     monkeypatch.setattr(sys, "argv", ["run_server.py", "--config", str(fleet)])
@@ -151,8 +166,15 @@ def test_launcher_preflight(launcher, tmp_path, monkeypatch, capsys, phase, erro
             launcher.main()
     else:
         launcher.main()
+    expected_characters = {}
+    if phase in {"single-line-persona", "multiline-persona"}:
+        if phase == "single-line-persona":
+            persona = persona.splitlines()[0]
+        expected_characters["Pet-C", "head-04"] = f"Robot name: Píp\nCharacter persona: {persona}"
     run.assert_called_once_with(
-        str(server / "app.py"), run_name="__main__", init_globals={"_desk_voice_characters": {}},
+        str(server / "app.py"),
+        run_name="__main__",
+        init_globals={"_desk_voice_characters": expected_characters},
     )
     assert Path.cwd() == server and sys.path[0] == str(server)
     assert env["DESK_ROBOT_COORDINATOR_URL"] == "http://127.0.0.1:9876"
