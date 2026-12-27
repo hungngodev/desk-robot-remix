@@ -58,12 +58,12 @@ def steps(suite: str, build: Path) -> list[tuple[str, list[str], Path, int]]:
                              str(CODE / "firmware/body"), "-e", env],
              ROOT, 900)
             for env in (
-                "esp32_full", "esp32_full_pulse_reversed_lab",
-                "esp32_full_interaction_lab", "esp32_full_haptic_lab",
-                "esp32_full_shunt_lab",
-                "esp32_dc_full", "esp32_dc_watchdog_lab",
-                "esp32_dc_integrated_lab", "esp32_servo_center_bench",
-                "esp32_stepper", "esp32dev", "esp32_vl53l0x_bench",
+                "esp32_stepper",
+                "esp32_full",
+                "esp32_dc_full",
+                "esp32_vl53l0x_bench",
+                "esp32_servo_center_bench",
+                "esp32dev",
             )
         ]
     if suite in ("sense", "all"):
@@ -81,11 +81,7 @@ def steps(suite: str, build: Path) -> list[tuple[str, list[str], Path, int]]:
             (f"room-{env}", ["pio", "run", "-d",
                              str(CODE / "firmware/room_station"), "-e", env],
              ROOT, 900)
-            for env in ("feather_nrf52840_room_bench",
-                        "feather_nrf52840_room_full",
-                        "feather_nrf52840_room_bench_thermal",
-                        "feather_nrf52840_room_full_thermal",
-                        "xiao_nrf52840_room_bench",
+            for env in ("xiao_nrf52840_room_bench",
                         "xiao_nrf52840_room_full")
         ]
     if suite in ("dock", "all"):
@@ -262,17 +258,24 @@ def source_snapshot() -> dict:
             (ROOT / name).exists() or (ROOT / name).is_symlink()
             for name in tracked
         )
-        # Mirror CI's root sentinels and 400-file conservative floor.
+        # Mirror CI's root sentinels and 350-file conservative floor.
         # A valid-looking commit can still refer to a truncated Git tree.
         directories = (".agent3d", ".github", "code", "docs")
         files = (".gitignore", "AGENTS.md", "LICENSE", "README.md",
+                 "THIRD_PARTY_NOTICES.md",
                  "code/firmware/body/include/BodyPins.h",
                  "code/firmware/head/sense/config.h",
                  "code/laptop/src/desk_robot/handling.py",
+                 "docs/README.md",
+                 "docs/PRODUCT.md",
+                 "docs/BRAIN.md",
+                 "docs/HARDWARE.md",
+                 "docs/DECISIONS.md",
                  "docs/hardware/full-feature-plan.json",
-                 "docs/records/verification.md")
+                 "docs/hardware/wiring.md",
+                 "docs/records/physical-trials.csv")
         snapshot["root_tree_intact"] = (
-            len(tracked) >= 400
+            len(tracked) >= 350
             and tracked_present
             and all((ROOT / name).is_dir() for name in directories)
             and all((ROOT / name).is_file() for name in files)

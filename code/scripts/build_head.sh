@@ -37,7 +37,7 @@ if $show_help; then
 fi
 build_root="firmware/head/build/$build_copy"
 if [[ ! -f "$build_root/scripts/build.py" ]]; then
-  echo "Missing $board build copy at code/$build_root. For prerequisites, see docs/guides/build.md#shared-head-build-environment." >&2
+  echo "Missing $board build copy at code/$build_root. For prerequisites, see docs/README.md." >&2
   exit 1
 fi
 # Resolve the same component versions as the verified project-local lock.
@@ -53,7 +53,7 @@ if [[ ! -f "$tools_root/esp-idf/export.sh" ]]; then
   tools_root="$project_root/.tools"
 fi
 if [[ ! -x "$tools_root/sdk-bootstrap/bin/python" || ! -f "$tools_root/esp-idf/export.sh" ]]; then
-  echo "Project-local ESP-IDF/Python environment missing; see docs/guides/build.md." >&2
+  echo "Project-local ESP-IDF/Python environment missing; see docs/README.md." >&2
   exit 1
 fi
 # Check the SDK before its export script or build can run.
