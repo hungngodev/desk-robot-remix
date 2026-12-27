@@ -41,6 +41,34 @@ def test_autostart_cannot_accept_a_padded_device_mapping():
         })
 
 
+
+@pytest.mark.parametrize(
+    ("header", "overrides", "expected"),
+    [
+        ("", None, "memory"),
+        ('mode = "hardware"\n', None, "memory"),
+        ('mode = "simulation"\n', None, "simulation-memory"),
+        ('mode = "simulation"\nmemory_dir = "../data/private/memory"\n', None, "memory"),
+        ('mode = "simulation"\nmemory_dir = "../data/private/custom"\n', None, "custom"),
+        ('mode = "hardware"\n', {"mode": "simulation"}, "simulation-memory"),
+        ('mode = "simulation"\n', {"memory_dir": "../data/private/override"}, "override"),
+        (
+            'mode = "simulation"\n',
+            {"memory_dir": "/configured/private/memory"},
+            "/configured/private/memory",
+        ),
+    ],
+)
+def test_memory_directory_default_follows_mode(tmp_path, header, overrides, expected):
+    path = tmp_path / "robots.toml"
+    path.write_text(
+        header + '[[robots]]\nid = "robot-01"\nname = "Pip"\ntoken_env = "HEAD_TOKEN"\n',
+        encoding="utf-8",
+    )
+    settings = load_settings(path, overrides=overrides)
+    assert settings.memory_dir == tmp_path / "../data/private" / expected
+
+
 # --- Merged from test_config_startup_redaction.py ---
 
 @pytest.mark.parametrize(
