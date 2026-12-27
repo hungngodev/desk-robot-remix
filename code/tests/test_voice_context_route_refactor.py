@@ -201,6 +201,77 @@ def test_targeted_voice_recall_ranks_full_curated_notebook(settings, tokens, fil
         assert response["selected_core_fact"] == older
 
 
+
+def test_voice_and_proactive_recall_match_explicit_favourite_colour(settings, tokens):
+    from functools import partial
+
+    from desk_robot.api import create_app
+    from desk_robot.proactive_brain import execute_extended_proactive_tool
+
+    settings = settings.model_copy(update={"robots": settings.robots[:1]})
+    settings.voice_memory_tools_enabled = True
+    robot = settings.robots[0].id
+    operator = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    tool = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    fav = {"slot": "favorite_color", "value": "xanh lá"}
+
+    with TestClient(create_app(settings)) as client:
+        def put(fact):
+            result = client.put(
+                f"/v1/pet/{robot}/core-memory/{fact['slot']}",
+                headers=operator, json={"value": fact["value"]},
+            )
+            assert result.status_code == 200 and result.json()["changed"]
+
+        def check(question, expected, *, observation=None):
+            voice = client.get(
+                f"/v1/pet/{robot}/voice-context", headers=tool, params={"query": question},
+            )
+            assert voice.status_code == 200
+            response = voice.json()
+            assert response["selected_core_fact"] == expected, question
+            assert response["matched"] is (expected is not None or observation is not None)
+            if observation is not None:
+                (row,) = response["memories"]
+                assert row["summary"] == observation
+                assert row["kind"] == "object"
+            proactive = client.portal.call(partial(
+                execute_extended_proactive_tool, client.app.state.runtime.pet,
+                robot, "memory_recall", query_hint=question,
+            ))
+            assert proactive["data"]["memory_recall"]["selected_core_fact"] == expected
+
+        check("Do you remember my favourite colour?", None)
+        put(fav)
+        for style in ("favorite color", "favourite color", "favorite colour", "favourite colour"):
+            check(f"Do you remember my {style}?", fav)
+        check("  FAVOURITE   COLOUR?  ", fav)
+        for question in (
+            "Do you remember my favorite flower?",
+            "What colour is my backpack?",
+            "What colour do I not like?",
+            "Do I not like my favourite colour?",
+            "Where did I leave my favourite colour-changing mug?",
+            "Do you remember where I left my favourite colour-coded notebook?",
+            "Did I say my favourite colour was green when I bought the backpack?",
+            "What did I say about my favourite colour?",
+            "Do you remember your favourite colour?",
+            "Do you remember my favourite colour from yesterday?",
+        ):
+            check(question, None)
+
+        observation = "Backpack colour is orange."
+        assert client.app.state.runtime.memory.remember(
+            robot, "backpack-observation", observation, kind="object",
+            source_robot=robot, witnessed=True, observed_at=time.time(), confidence=0.9,
+        )
+        check("What colour is my backpack?", None, observation=observation)
+
+        literal = {"slot": "favourite_colour", "value": "tím"}
+        put(literal)
+        check("Do you remember my favourite colour?", literal)
+        check("Do you remember my favorite color?", fav)
+
 def test_voice_recall_selects_speech_before_limiting(settings, tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "laptop/server/overlay"))
     from desk_robot_omni_http_protocol import build_tool_completion_payload
