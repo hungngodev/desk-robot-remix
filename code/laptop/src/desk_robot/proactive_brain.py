@@ -72,7 +72,7 @@ ACTIVE_TOOLS: tuple[ActiveToolName, ...] = (
     "approach",
 )
 _READ_ONLY_ACTIVE_TOOLS: frozenset[str] = frozenset({"look", "recall"})
-_PRIVATE_CONTEXT_KEYS: frozenset[str] = frozenset({
+PRIVATE_CONTEXT_KEYS: frozenset[str] = frozenset({
     "memories",
     "memory_recall",
     "historical_context",
@@ -84,6 +84,11 @@ _PRIVATE_CONTEXT_KEYS: frozenset[str] = frozenset({
     "mac_context",
     "interaction_cues",
 })
+_PRIVATE_CONTEXT_KEYS = PRIVATE_CONTEXT_KEYS
+PRIVATE_HISTORY_MARKERS: tuple[str, ...] = (
+    "opt-in private past memory",
+    *sorted(PRIVATE_CONTEXT_KEYS),
+)
 
 
 @dataclass(frozen=True, slots=True)

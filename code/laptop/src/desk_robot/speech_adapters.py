@@ -20,6 +20,7 @@ from .expression_policy import MODEL_MOODS
 from .json_strict import reject_nonfinite_json, unique_json_pairs
 from .proactive_brain import (
     ACTIVE_TOOLS,
+    PRIVATE_HISTORY_MARKERS,
     PROACTIVE_DEFAULT_TOOLS,
     PROACTIVE_EXTENDED_TOOLS,
     BrainDecision,
@@ -131,18 +132,16 @@ class OllamaChat:
         return {}
 
     def _fence_history(self, history: list[dict]) -> list[dict]:
-        """When endpoint is remote, strip private memory/context markers from outbound turns."""
+        """When endpoint is remote, strip all private memory/context markers from outbound turns."""
         if is_local_endpoint(self._endpoint().url):
             return history
         fenced: list[dict] = []
         for msg in history:
             content = msg.get("content", "")
-            if isinstance(content, str) and (
-                "Opt-in private past memory" in content
-                or "historical_context" in content
-                or "operator_curated_preferences" in content
-            ):
-                continue
+            if isinstance(content, str):
+                lowered = content.casefold()
+                if any(marker in lowered for marker in PRIVATE_HISTORY_MARKERS):
+                    continue
             fenced.append(msg)
         return fenced or [{"role": "user", "content": "Respond briefly without private context."}]
 
@@ -217,28 +216,34 @@ class OllamaChat:
         ep = self._endpoint()
         allowed = [t for t in dict.fromkeys(tools) if t in ACTIVE_TOOLS]
         payload = redact_context_for_endpoint(context, endpoint_url=ep.url)
+        action_enum = ["silence", "speak", "tool"] if allowed else ["silence", "speak"]
+        tool_calls_schema: dict[str, object] = (
+            {
+                "type": "array",
+                "maxItems": 4,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "enum": allowed},
+                        "arguments": {"type": "object"},
+                    },
+                    "required": ["name", "arguments"],
+                    "additionalProperties": False,
+                },
+            }
+            if allowed
+            else {"type": "array", "maxItems": 0, "items": {"type": "string"}}
+        )
         schema = {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["silence", "speak", "tool"]},
+                "action": {"type": "string", "enum": action_enum},
                 "text": {"type": "string", "maxLength": 400},
                 "mood": {"type": "string", "enum": list(_PROACTIVE_MOODS)},
                 "active_target": {"type": ["string", "null"], "maxLength": 80},
-                "tool_calls": {
-                    "type": "array",
-                    "maxItems": 4,
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "name": {"type": "string", "enum": allowed or ["look"]},
-                            "arguments": {"type": "object"},
-                        },
-                        "required": ["name", "arguments"],
-                        "additionalProperties": False,
-                    },
-                },
+                "tool_calls": tool_calls_schema,
             },
-            "required": ["action", "text", "mood", "tool_calls"],
+            "required": ["action", "text", "mood", "active_target", "tool_calls"],
             "additionalProperties": False,
         }
         messages = [

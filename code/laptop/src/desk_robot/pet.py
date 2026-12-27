@@ -62,6 +62,7 @@ from .brain_context import (
 from .config import Settings, quiet_hours_active
 from .conversation import Conversation
 from .dock_evidence import DockContactInhibit
+from .expression_policy import cooldown_pending as _cooldown_pending
 from .expression_policy import model_mood_event
 from .handling import HandlingGate
 from .memory import MemoryStore, MemoryWriteSealed
@@ -241,25 +242,6 @@ def _fleet_speech_elapsed(
     if not is_finite_number(elapsed) or elapsed < 0:
         return None
     return elapsed + float(prior_elapsed)
-
-
-def _cooldown_pending(
-    *, now: float, last: float, interval: float, prior_elapsed: float = 0.0,
-) -> bool:
-    if (
-        not is_valid_clock_sample(now)
-        or not is_valid_clock_sample(interval)
-        or not is_valid_clock_sample(prior_elapsed)
-    ):
-        return True
-    if interval <= 0:
-        return False
-    if type(last) is float and last == -math.inf:
-        return False if prior_elapsed == 0.0 else prior_elapsed < interval
-    if not is_valid_clock_sample(last):
-        return True
-    elapsed = now - last
-    return elapsed >= 0 and 0 <= elapsed + prior_elapsed < interval
 
 
 def _first_veto(*rules: tuple[str, Callable[[], bool]]) -> str | None:
@@ -1292,7 +1274,7 @@ class PetController:
 
     def _bid_fence_valid(self, robot_id: str, bid_id: str) -> bool:
         state = self.states[robot_id]
-        if (self._closed or not state.enabled or state.quiet or state.deep_focus
+        if (self._closed or not state.enabled or state.quiet
                 or self._quiet_hours_active() or self._timed_quiet_active(robot_id)):
             return False
         if not self.voice_monitor_ready:
