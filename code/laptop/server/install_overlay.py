@@ -450,22 +450,6 @@ def files(root):
     changes[path] = patch_unified_tool_handler((root / path).read_text(encoding="utf-8"))
     path = "core/handle/intentHandler.py"
     changes[path] = patch_intent_speech_guard((root / path).read_text(encoding="utf-8"))
-    # Pinned Xiaozhi (MIT) reuses the ASR instance across listen modes.
-    # Snapshot the mode before connecting; never change later tasks' silence.
-    path = "core/providers/asr/aliyunbl_stream.py"
-    source = once(
-        (root / path).read_text(encoding="utf-8"),
-        '            if conn.client_listen_mode == "manual":\n'
-        '                self.max_sentence_silence = 6000',
-        '            manual = conn.client_listen_mode == "manual"',
-    )
-    changes[path] = once(
-        source,
-        "            run_task_msg = self._build_run_task_message()",
-        "            run_task_msg = self._build_run_task_message()\n"
-        "            if manual:\n"
-        '                run_task_msg["payload"]["parameters"]["max_sentence_silence"] = 6000',
-    )
     # Verify syntax before modifying any build source.
     for name, source in changes.items():
         compile(source, name, "exec")
