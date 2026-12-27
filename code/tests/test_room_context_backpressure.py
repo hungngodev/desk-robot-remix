@@ -315,3 +315,98 @@ def test_room_disabled_flood_never_schedules_dispatch():
     assert len(loop.callbacks) == 1
     loop.callbacks.pop()()
     assert [item.seq for item in delivered] == [1002]
+
+
+@pytest.mark.parametrize("transition", ["repeat", "new", "malformed_repeat", "expired_repeat"])
+@pytest.mark.parametrize("sleep", [False, True])
+def test_pending_room_cue_respects_coalesced_conversion_deadline(
+    monkeypatch, transition, sleep,
+):
+    # Feed real decoded observations to the Runtime's latest-only queue.
+    # The earlier cue still owns its conversion, even after a newer one lands.
+    import json
+
+    import desk_robot.multimodal as mm
+    from desk_robot.room_station import SENSORS, STATION, RoomStationDecoder
+
+    runtime, _ = make_runtime()
+    runtime.settings = SimpleNamespace(
+        mode="hardware", room_station_context_enabled=True, room_station_consent_generation=7,
+    )
+    robot_id = "robot-01"
+    hub = CameraFrameHub([robot_id], room_settings=runtime.settings)
+    runtime.multimodal = SimpleNamespace(hub=hub)
+    loop = QueuedLoop()
+    decoder = RoomStationDecoder()
+    clocks = [100.0, 200.0]
+    monkeypatch.setattr(mm, "time", SimpleNamespace(monotonic=lambda: clocks[0]))
+    monkeypatch.setattr(mm, "continuous_monotonic", lambda: clocks[1])
+
+    def queue(seq, tick, sample, *, delay=0, malformed=False):
+        readings = {sensor: {"valid": False} for sensor in SENSORS}
+        readings["bme688"] = {
+            "valid": True, "sample_ms": sample, "temp_c": 24, "humidity_pct": 44,
+            "pressure_pa": 100830, "gas_ohms": 35000,
+        }
+        if malformed:
+            readings["amg8833"] = {"valid": True, "sample_ms": tick, "pixels_c": []}
+        observation = decoder.accept(
+            json.dumps({
+                "v": 1, "station": STATION, "seq": seq, "at_ms": tick, "readings": readings,
+            }),
+            now=clocks[0], continuous_now=clocks[1], transport_delay_ms=delay,
+        )
+        runtime._queue_room_observation(loop, replace(
+            observation, acquisition_consent_generation=7, acquisition_connection_epoch=0,
+        ))
+        assert len(loop.callbacks) == 1
+        return observation
+
+    def cue():
+        items, stamp = hub.interaction_timeline_with_room_stamp(robot_id, clocks[0])
+        assert stamp is not None
+        summary = next(item["content"] for item in items if item["channel"] == "room_station")
+        assert "BME688 24.0 C" in summary
+        pending = hub.room_cue(stamp, summary)
+        assert pending is not None and pending()
+        return pending
+
+    first = queue(1, 1000, 1000)
+    loop.callbacks.pop()()
+    pending = cue()
+    detached = hub.shared_room
+    detached.readings["bme688"]["temp_c"] = 84
+    assert hub.shared_room.readings["bme688"]["temp_c"] == 24
+
+    if transition == "expired_repeat":
+        clocks[:] = [102.0, 202.0]
+        expired = queue(2, 3000, 1000, delay=2000)
+        assert not expired.readings["bme688"]["valid"]
+        assert not pending()  # Even before the event-loop callback runs.
+        clocks[:] = [102.2, 202.2]
+        queue(3, 3200, 3200, delay=200)
+        loop.callbacks.pop()()
+        cue()
+        assert not pending()
+        return
+
+    clocks[:] = [101.0, 201.0]
+    if transition == "malformed_repeat":
+        with pytest.raises(ValueError, match="64 thermal values"):
+            queue(2, 2000, 1000, delay=1000, malformed=True)
+        second = queue(2, 2000, 1000)
+    else:
+        second = queue(2, 2000, 1000 if transition == "repeat" else 2000, delay=1000)
+    assert second.sensor_deadlines["bme688"] == (102 if transition == "repeat" else 103)
+
+    clocks[:] = [101.9, 201.9]
+    queue(3, 2900, 2900, delay=900)
+    loop.callbacks.pop()()
+    assert hub.shared_room.seq == 3  # Receipt 2 did not reach the hub.
+    assert first.sensor_deadlines["bme688"] == 103  # Receipt diagnostics remain snapshots.
+
+    clocks[:] = [101.95 if sleep else 102.0, 202.0]
+    assert pending()  # Inclusive bound.
+    clocks[:] = [101.95 if sleep else 102.01, 202.01]
+    assert pending() is (transition != "repeat")
+    cue()
