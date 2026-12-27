@@ -500,14 +500,14 @@ _TimelineCue = tuple[float, str, str | None, bool]
 
 def _budget_interaction(
     cue_parts: list[_TimelineCue], requested_tools: set[str],
-    omitted_current_tool_kinds: set[str],
+    omitted_current_tool_kinds: set[str], *, limit: int,
 ) -> str:
     cue_parts.sort(key=lambda candidate: (
         0.5 if candidate[3] and candidate[2] in requested_tools
         else candidate[0]
     ))
     selected: list[str] = []
-    remaining = 400
+    remaining = limit
     omitted_requested_receipt = bool(requested_tools & omitted_current_tool_kinds)
     for _, phrase, tool_kind, current_turn in cue_parts:
         cost = len(phrase) + (2 if selected else 0)
@@ -526,7 +526,7 @@ def _budget_interaction(
         )
         # Preserve highest priority safety/turn evidence. Retire the
         # lowest-priority selected cues to make the limitation explicit.
-        while selected and len("; ".join([*selected, limitation])) > 400:
+        while selected and len("; ".join([*selected, limitation])) > limit:
             selected.pop()
         selected.append(limitation)
     return "; ".join(selected)
@@ -1037,6 +1037,7 @@ def compose_brain_context(
     *,
     topical_event_id: str | None = None,
     requested_tools: set[str] | None = None,
+    interaction_limit: int = 400,
 ) -> ContextBundle:
     """Format evidence by authority under independent, tight text budgets.
 
@@ -1055,7 +1056,7 @@ def compose_brain_context(
     if requested_tools is None:
         requested_tools = requested_tool_kinds(heard_requests)
     interaction = _budget_interaction(
-        cue_parts, requested_tools, omitted_current_tool_kinds,
+        cue_parts, requested_tools, omitted_current_tool_kinds, limit=interaction_limit,
     )
     return ContextBundle(recent_text, core_text, interaction)
 

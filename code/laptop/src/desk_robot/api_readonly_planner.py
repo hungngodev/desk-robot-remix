@@ -532,7 +532,7 @@ def _capture_context(app: FastAPI, settings: Settings, robot_id: str) -> _PlanCo
             )
     memory_granted_at_request = settings.voice_memory_tools_enabled
     memory_consent_generation = settings.voice_memory_consent_generation
-    context = compose_brain_context([], [], timeline).interaction[:280]
+    context = compose_brain_context([], [], timeline, interaction_limit=280).interaction
     return _PlanContext(
         visual=visual,
         turn_at_request=turn_at_request,
