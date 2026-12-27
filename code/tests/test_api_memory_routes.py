@@ -286,16 +286,61 @@ def test_read_limits(route_app):
 
 
 @pytest.mark.parametrize("path,reader", [("memories", "recent"), ("core-memory", "core_facts")])
-@pytest.mark.parametrize("error", [sqlite3.OperationalError, OSError])
-def test_operator_read_reports_unavailable(route_app, path, reader, error):
+@pytest.mark.parametrize(("error", "status"), [
+    (sqlite3.OperationalError, 503), (OSError, 503),
+    (sqlite3.DatabaseError, 500), (sqlite3.ProgrammingError, 500), (RuntimeError, 500),
+])
+def test_operator_read_classifies_known_storage_errors(route_app, path, reader, error, status):
     app, memory, *_ = route_app
     read = getattr(memory, reader)
     read.side_effect = error("private backend /local/pet.db")
     with TestClient(app, raise_server_exceptions=False) as client:
         response = client.get(f"/v1/pet/robot-01/{path}", headers={"Authorization": "operator"})
-    assert response.status_code == 503
-    assert response.json() == {"detail": "Local memory unavailable"}
+    assert response.status_code == status
+    if status == 503:
+        assert response.json() == {"detail": "Local memory unavailable"}
+    else:
+        assert response.text == "Internal Server Error"
     read.assert_called_once()
+
+
+@pytest.mark.parametrize("path", ["memories", "core-memory"])
+def test_operator_read_reports_wrong_database_format(settings, tokens, path):
+    robot = settings.robots[0].id
+    url = f"/v1/pet/{robot}/{path}"
+    auth = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    with TestClient(create_app(settings), headers=auth, raise_server_exceptions=False) as client:
+        memory = client.app.state.runtime.memory
+        assert memory.remember(
+            robot, "event_a", "A green notebook", source_robot=robot,
+            kind="object", witnessed=True,
+        )
+        assert memory.set_core_fact(robot, "favorite_color", "green")
+        good = client.get(url)
+        assert good.status_code == 200
+        database = memory.root / f"{robot}.sqlite3"
+        parked = database.with_suffix(".parked")
+        database.rename(parked)
+        try:
+            missing = client.get(url)
+            assert missing.status_code == 503
+            assert missing.json() == {"detail": "Local memory unavailable"}
+            database.touch(mode=0o600, exist_ok=False)
+            contents = b"Not a SQLite database" * 1024
+            database.write_bytes(contents)
+            # Use a real SQLite diagnostic, not an exception with a fabricated code.
+            with pytest.raises(sqlite3.DatabaseError) as failure:
+                memory.recent(robot)
+            assert failure.value.sqlite_errorcode == sqlite3.SQLITE_NOTADB
+            unreadable = client.get(url)
+            assert unreadable.status_code == 503
+            assert unreadable.json() == {"detail": "Local memory unavailable"}
+            assert database.read_bytes() == contents
+        finally:
+            parked.replace(database)
+        restored = client.get(url)
+        assert restored.status_code == 200
+        assert restored.json() == good.json()
 
 
 @pytest.mark.parametrize("method,path,body,reserve,mutate,superseded", OPERATIONS)
