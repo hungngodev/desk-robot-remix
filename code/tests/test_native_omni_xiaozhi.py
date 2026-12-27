@@ -174,9 +174,11 @@ def connection():
 
 
 def test_native_audiovisual_readiness_requires_live_mic_and_fresh_selected_video(
-    native,
+    native, monkeypatch,
 ):
     module, bridge = native
+    continuous_now = module.time.monotonic()
+    monkeypatch.setattr(module, "continuous_monotonic", lambda: continuous_now)
     conn, _ = connection()
     bridge.connections["mac-01"] = conn
     session = module.NativeOmniSession(
@@ -196,20 +198,27 @@ def test_native_audiovisual_readiness_requires_live_mic_and_fresh_selected_video
         session.queue_mic(b"\0" * 3200, False)  # actual quiet-room PCM
         # Queue receipt and selection alone must NEVER claim live video forwarding.
         assert module.status("mac-01")["continuous_av_input_receiving"] is False
-        session._last_mic_forwarded_at = module.time.monotonic()
+        session._last_mic_forwarded_at = continuous_now
         assert module.status("mac-01")["continuous_av_input_receiving"] is False
-        session._last_video_forwarded_at = module.time.monotonic()
+        session._last_video_forwarded_at = continuous_now
         ready = module.status("mac-01")
         assert ready["continuous_av_input_receiving"] is True
         assert 0 <= ready["microphone_last_forwarded_age_ms"] <= 200
         session._last_mic_forwarded_at -= 3
         assert module.status("mac-01")["continuous_av_input_receiving"] is False
-        session._last_mic_forwarded_at = module.time.monotonic()
+        session._last_mic_forwarded_at = continuous_now
         session._last_video_forwarded_at -= 5
         assert module.status("mac-01")["continuous_av_input_receiving"] is False
-        session._last_video_forwarded_at = module.time.monotonic()
+        session._last_video_forwarded_at = continuous_now
         session._camera_stream_connected = False
         assert module.status("mac-01")["continuous_av_input_receiving"] is False
+        session._camera_stream_connected = True
+        # Wake can precede notification that a transport stopped while asleep.
+        continuous_now += 60
+        after_sleep = module.status("mac-01")
+        assert after_sleep["native_backend_connected"]
+        assert not after_sleep["continuous_av_input_receiving"]
+        assert after_sleep["microphone_last_forwarded_age_ms"] == 60_000
     finally:
         session.closed = True
 
@@ -294,9 +303,11 @@ async def test_failed_native_quiet_pcm_send_never_counts_as_model_input(native):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fail_final_send", [False, True])
+@pytest.mark.parametrize(("fail_final_send", "clock_unavailable"), [
+    (False, False), (True, False), (False, True),
+])
 async def test_actual_model_video_receipt_count_follows_successful_audio_send(
-    native, fail_final_send,
+    native, monkeypatch, fail_final_send, clock_unavailable,
 ):
     """A generated wire JPEG is not necessarily forwarded over the model WS."""
     module, bridge = native
@@ -315,25 +326,31 @@ async def test_actual_model_video_receipt_count_follows_successful_audio_send(
     jpeg = bytes((0xff, 0xd8)) + b"current desk" + bytes((0xff, 0xd9))
     session.latest_jpeg = jpeg
     delivered = []
-    ready = asyncio.Event()
+    timing = module.continuous_monotonic
+
+    def missing_clock():
+        raise OSError("continuous timing unavailable after send")
 
     async def transport(event):
         if fail_final_send and len(delivered) == 9:
             raise ConnectionError("model lost the AV boundary")
         delivered.append(event)
-        if len(delivered) == 10:
-            ready.set()
+        if len(delivered) == 10 and clock_unavailable:
+            monkeypatch.setattr(module, "continuous_monotonic", missing_clock)
 
     session._send = transport
     for _ in range(10):
         session.queue_mic(bytes(3200), False)
+    drained = _observe_playback_drain(session.incoming, monkeypatch)
     task = asyncio.create_task(session._send_mic())
     try:
         if fail_final_send:
             with pytest.raises(ConnectionError, match="AV boundary"):
                 await asyncio.wait_for(task, timeout=1)
         else:
-            await asyncio.wait_for(ready.wait(), timeout=1)
+            await asyncio.wait_for(drained.wait(), timeout=1)
+        # Reads can recover without making a previous send's stamp current.
+        monkeypatch.setattr(module, "continuous_monotonic", timing)
         stats = module.status("mac-01")
         assert stats["native_quiet_pcm_frames_forwarded"] == (
             9 if fail_final_send else 10
@@ -345,7 +362,11 @@ async def test_actual_model_video_receipt_count_follows_successful_audio_send(
         assert stats["jpeg_frames_forwarded"] == (
             0 if fail_final_send else 1
         )
-        assert stats["continuous_av_input_receiving"] is (not fail_final_send)
+        assert stats["continuous_av_input_receiving"] is (
+            not fail_final_send and not clock_unavailable
+        )
+        if clock_unavailable:
+            assert stats["microphone_last_forwarded_age_ms"] is None
         if not fail_final_send:
             assert len(delivered[-1]["video_frames"]) == 1
     finally:

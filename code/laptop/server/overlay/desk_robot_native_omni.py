@@ -84,6 +84,7 @@ from desk_robot_voice_intents import (
 )
 from desk_robot_voice_intents import (
     addressed_to_other_pet,
+    continuous_clock_supported,
     continuous_monotonic,
     elapsed_with_sleep,
     fuel_sample_fresh,
@@ -367,6 +368,11 @@ def _preroll_continuous_time() -> float | None:
         return None
 
 
+def _forwarded_media_time() -> float | None:
+    """Sample optional, suspend-aware readiness timing, not transport authority."""
+    return _preroll_continuous_time() if continuous_clock_supported() else None
+
+
 def mark_human_onset_for_preroll(device: str) -> bool:
     """Freeze staged pre-roll at confirmed human onset for once-ordered flush."""
     import desk_robot_bridge as bridge
@@ -465,6 +471,16 @@ def status(device: str) -> dict:
         s._head_i2s_prefix.committed_ms
         if s._head_playback_current(s._generation) else 0
     )
+    # The receipt stamps and this sample already include host sleep.
+    now = _forwarded_media_time()
+    mic_age = (
+        elapsed_with_sleep(s._last_mic_forwarded_at, now_mono=now)
+        if now is not None and s._last_mic_forwarded_at is not None else None
+    )
+    video_age = (
+        elapsed_with_sleep(s._last_video_forwarded_at, now_mono=now)
+        if now is not None and s._last_video_forwarded_at is not None else None
+    )
     return {
         "native_omni_enabled": True,
         "native_backend_connected": s.connected and not s.closed,
@@ -477,8 +493,7 @@ def status(device: str) -> dict:
         "mic_frames_forwarded": s.audio_frames,
         "native_quiet_pcm_frames_forwarded": s.quiet_pcm_frames,
         "microphone_last_forwarded_age_ms": (
-            round((time.monotonic() - s._last_mic_forwarded_at) * 1000)
-            if s._last_mic_forwarded_at is not None else None
+            round(mic_age * 1000) if mic_age is not None else None
         ),
         "native_model_listen_decisions": s.native_listen_decisions,
         "microphone_last_frame_age_ms": (
@@ -488,9 +503,8 @@ def status(device: str) -> dict:
         "continuous_av_input_receiving": (
             s.connected and not s.closed
             and s._camera_stream_connected
-            and s._last_mic_forwarded_at is not None
-            and 0 <= time.monotonic() - s._last_mic_forwarded_at < 1.5
-            and 0 <= time.monotonic() - s._last_video_forwarded_at < 2.5
+            and mic_age is not None and mic_age < 1.5
+            and video_age is not None and video_age < 2.5
         ),
         "jpeg_frames_forwarded": s.video_frames_forwarded,
         "camera_frames_selected": s.video_frames_selected,
@@ -798,7 +812,7 @@ class NativeOmniSession:
         self._video_turn_started_us = 0
         self._last_video_sent_receipt_us: int | None = None
         self._last_video_selected_at = float("-inf")
-        self._last_video_forwarded_at = float("-inf")
+        self._last_video_forwarded_at: float | None = None
         self.video_frames_selected = 0
         self.video_frames_skipped_static = 0
         self.video_frames_skipped_duplicate = 0
@@ -2821,7 +2835,7 @@ class NativeOmniSession:
                                 self.video_frames_skipped_static += 1
                 # An ended subscription is NOT a valid last scene.
                 self._camera_stream_connected = False
-                self._last_video_forwarded_at = float("-inf")
+                self._last_video_forwarded_at = None
                 self.latest_jpeg = None
                 self.latest_frame_continuous_time = None
                 self._latest_frame_receipt_us = None
@@ -2995,7 +3009,8 @@ class NativeOmniSession:
                 await asyncio.wait_for(self._send(event), timeout=1.5)
             finally:
                 self._submitting_audio = None
-            self._last_mic_forwarded_at = time.monotonic()
+            forwarded_at = _forwarded_media_time()
+            self._last_mic_forwarded_at = forwarded_at
             self.audio_frames += 1
             if not packet.speech:
                 # Count only PCM successfully submitted to the model, not
@@ -3007,7 +3022,7 @@ class NativeOmniSession:
             # one-second audio unit; do not offer the same receipt again.
             if event.get("video_frames"):
                 self._last_video_sent_receipt_us = receipt
-                self._last_video_forwarded_at = time.monotonic()
+                self._last_video_forwarded_at = forwarded_at
                 self.video_frames_forwarded += 1
             if packet.peer_turn is not self._peer_turn:
                 continue  # An onset during send retired this packet's commit authority.
