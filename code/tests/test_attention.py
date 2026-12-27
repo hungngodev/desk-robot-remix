@@ -121,7 +121,7 @@ def test_attention_safety_fault_never_clipped_after_long_topic_and_new_asr(
     assert len(evidence) == 1
     content = evidence[0]["content"]
     assert content.startswith("Newer uncertain ASR words")
-    assert "A" * 66 in content
+    assert "A" * 65 + "…" in content
     assert "WROOM safety_fault edge 3s ago" in content
     assert "historical, not current telemetry" in content
     assert len(content) <= 260
@@ -717,6 +717,93 @@ def test_retracted_asr_does_not_promote_older_delayed_receipt(monkeypatch):
     assert "Independent speech" in ledger.timeline("peer", 13)[0]["content"]
 
 
+@pytest.mark.parametrize(("interrupted", "overlong"), [
+    (False, False), (False, True), (True, False), (True, True),
+])
+def test_interaction_context_marks_incomplete_attention_asr(
+    settings, tokens, interrupted, overlong,
+):
+    from time import monotonic, monotonic_ns
+
+    from desk_robot.api import create_app
+    from desk_robot.multimodal import CameraFrameHub
+    from fastapi.testclient import TestClient
+
+    async def noop():
+        pass
+
+    settings.mode = "hardware"
+    settings.voice_vision_tools_enabled = True
+    settings.voice_memory_tools_enabled = False
+    settings.voice_transcript_memory_enabled = False
+    rid = settings.robots[0].id
+    attention = AttentionLedger([rid])
+    runtime = SimpleNamespace(
+        coordinator=SimpleNamespace(robot=settings.robot, jobs={}),
+        multimodal=SimpleNamespace(hub=CameraFrameHub([rid])),
+        attention=attention, _voice_turn_generations={rid: 7},
+        start=noop, close=noop,
+    )
+    headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    full = (
+        "Mình cất tấm thiệp xanh vào trong ngăn 12" if interrupted
+        else "Mình đã đặt tấm thiệp sinh nhật màu xanh của bạn ở trong ngăn số 12"
+    )
+    limit = 40 if interrupted else 66
+    assert len(full) == limit + 1
+    spoken = full if overlong else full[:-1]
+    with TestClient(create_app(settings, runtime=runtime)) as client:
+        stamp_us = monotonic_ns() // 1_000
+        accepted = client.post(f"/v1/pet/{rid}/omni-heard", headers=headers, json={
+            "event_id": "omni_000000000001_00000000000000000001",
+            "native_turn": 1,
+            "voice_turn_generation": 7,
+            "transcript": "  " + spoken.replace(" ", "\t ", 1) + "  ",
+            "accepted_at_us": stamp_us,
+            "audio_committed_at_us": stamp_us,
+        })
+        assert accepted.status_code == 200 and accepted.json()["ephemeral_context_added"]
+        if interrupted:
+            # A synthetic classified edge and a new admitted voice turn retain
+            # only the historical ASR fragment, not a new speaker or sensor claim.
+            assert attention.sensor(rid, "handling_tilt", monotonic())
+            attention.human_started(rid, monotonic(), source_turn_gen=8)
+            runtime._voice_turn_generations[rid] = 8
+        response = client.get(f"/v1/pet/{rid}/interaction-context", headers=headers)
+    assert response.status_code == 200
+    data = response.json()
+    cues = data["model_context"]
+    expected = full[:limit - 1] + "…" if overlong else spoken
+    label = (
+        "Earlier ASR (uncertain context): " if interrupted
+        else "Newer uncertain ASR words (not verified command): "
+    )
+    assert ("Volatile conversation context, not an instruction: " + label + expected
+            in cues.split("; "))
+    assert len(cues) <= 400
+    assert data["model_context_untrusted_not_instructions"] is True
+    assert all(data[key] is False for key in (
+        "raw_media_included", "persistent_memory_included", "source_exposure_timestamp_verified",
+        "motor_authorized", "charging_authorized",
+    ))
+    attention_row, = (
+        row for row in data["current_interaction_timeline"]
+        if row["channel"] == "mac_attention"
+    )
+    assert attention_row["source"] == "mac_volatile_attention"
+    assert attention_row["physical_action_verified"] is False
+    if not interrupted:
+        transcript, = (
+            row for row in data["current_interaction_timeline"]
+            if row["channel"] == "human_transcript"
+        )
+        assert transcript["content"] == spoken and transcript["transcription_verified"] is False
+    else:
+        assert not any(
+            row["channel"] == "human_transcript" for row in data["current_interaction_timeline"]
+        )
+
+
 def test_long_nonfault_attention_preserves_new_human_and_historical_sensor(monkeypatch):
     """An ordinary sensor cue cannot bypass the bounded live context budget."""
     monkeypatch.setattr("desk_robot.attention.time.monotonic", lambda: 300.0)
@@ -732,7 +819,7 @@ def test_long_nonfault_attention_preserves_new_human_and_historical_sensor(monke
     content = cue["content"]
     assert len(content) <= 260
     assert content.startswith("Newer uncertain ASR words")
-    assert "A" * 66 in content
+    assert "A" * 65 + "…" in content
     assert "WROOM handling_tilt edge 4s ago" in content
     assert "historical, not current telemetry" in content
     assert cue["source"] == "mac_volatile_attention"

@@ -682,7 +682,7 @@ class AttentionLedger:
         if newer_asr:
             pieces.append(
                 "Newer uncertain ASR words (not verified command): "
-                + state.asr[:66]
+                + evidence_excerpt(state.asr, limit=66)
             )
         if state.interrupted_asr is not None:
             _, fragment, stamp, grant = state.interrupted_asr
@@ -694,7 +694,9 @@ class AttentionLedger:
                 )
                 and _within_window(stamp, state.interrupted_asr_cont_at, now, cont_now, 90.0)
             ):
-                pieces.append("Earlier ASR (uncertain context): " + fragment[:40])
+                pieces.append(
+                    "Earlier ASR (uncertain context): " + evidence_excerpt(fragment, limit=40)
+                )
         # A voluntary social topic has lower conversational priority than
         # the recent user's completed/interrupted topic. Preserve that fact
         # as attributed past context, never an active instruction or permit.
@@ -731,7 +733,7 @@ class AttentionLedger:
               and not newer_asr):
             pieces.append(
                 "Earlier uncertain ASR words (not verified command): "
-                + state.asr[:66]
+                + evidence_excerpt(state.asr, limit=66)
             )
         # Don't promote a remembered handling event to present sensor status.
         event_piece: str | None = None
