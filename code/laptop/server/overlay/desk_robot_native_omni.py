@@ -1868,7 +1868,7 @@ class NativeOmniSession:
         expected_gen, question, spoken_text, visual_target = entry
         if expected_gen == generation:
             self._tool_dialogue.append(
-                (time.monotonic(), question[:180], spoken_text, visual_target)
+                (time.monotonic(), question, spoken_text, visual_target)
             )
             self._queue_sent_text(response_id, spoken_text[:200])
 
@@ -2004,11 +2004,11 @@ class NativeOmniSession:
                 timing.record("intent_to_tool_model_request_ms", timing.intent_at, model_started)
             timing.record("tool_model_request_to_pcm_ms", model_started, pcm_ready_at)
             timing.pcm_ready = (response_id, epoch, pcm_ready_at, "tool")
-            # Keep the user's preceding real question even when the model
-            # returns valid audio but omits a text choice. Never fabricate
-            # a spoken transcript from a WAV payload.
+            # Preserve a complete prior question even for an audio-only reply,
+            # without turning a clipped detail into a quoted ASR question.
+            question, complete = clean_asr_transcript(transcript)
             self._tool_reply_pending[response_id] = (
-                epoch, "" if visual_target and len(transcript) > 180 else transcript[:180],
+                epoch, question if complete else "",
                 " ".join(generated_text.split())
                 if 1 <= len(generated_text) <= 280 else "",
                 visual_target,
