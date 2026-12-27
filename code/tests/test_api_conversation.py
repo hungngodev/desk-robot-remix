@@ -4173,3 +4173,133 @@ async def test_group_rechecks_only_rendered_voice_sources(settings, cue, change,
     assert ("violet drawer" in prompt) == (cue != "clipped")
     if cue == "clipped":
         assert "safety fault" in prompt
+
+
+@pytest.mark.parametrize(
+    "clock_fault", ["metadata", "both", "deadline", "awake_metadata", "awake_both"],
+)
+async def test_group_tracks_transmission_when_its_diagnostic_stamp_fails(
+    settings, tokens, monkeypatch, clock_fault,
+):
+    import desk_robot.conversation as conversation_module
+
+    later_clock_fails = clock_fault in {"both", "deadline", "awake_both"}
+    clock_unavailable = awake_unavailable = False
+
+    class Stream:
+        async def stream_reply(self, history):
+            nonlocal clock_unavailable
+            yield "First transmitted phrase."
+            yield "Second transmitted phrase."
+            # The stream only resumes after the owner has recorded the send.
+            clock_unavailable = later_clock_fails
+
+    async def noop(*args):
+        pass
+
+    ids = ["robot-01", "robot-02"]
+    async with _blocked_speaker(settings, monkeypatch, block_at="none") as (owner, calls, _, _):
+        owner.chat = Stream()
+        hub = CameraFrameHub(ids)
+        owner.multimodal = SimpleNamespace(hub=hub)
+        runtime = SimpleNamespace(
+            conversation=owner, pet=SimpleNamespace(interrupt=noop), start=noop, close=noop,
+        )
+        app = create_app(settings, runtime=runtime)
+        original_say = owner._say_with_permission
+        original_abort = owner._abort_speaker_or_latch
+        real_clock = conversation_module.continuous_monotonic
+        receipts = []
+        faults_observed = []
+        sends = 0
+        last_receipt_at = None
+        aborted_at = None
+
+        async def mark_receipt(*args, **kwargs):
+            nonlocal sends, last_receipt_at, clock_unavailable, awake_unavailable
+            result = await original_say(*args, **kwargs)
+            sends += 1
+            if sends == 2:
+                last_receipt_at = time.monotonic()
+                # The matching transmission is already acknowledged.
+                clock_unavailable = clock_fault in {"metadata", "both"}
+                awake_unavailable = clock_fault in {"awake_metadata", "awake_both"}
+            return result
+
+        def clock():
+            nonlocal clock_unavailable
+            if clock_unavailable:
+                clock_unavailable = False
+                faults_observed.append("continuous")
+                raise OSError("clock unavailable")
+            return real_clock()
+
+        def awake_clock():
+            nonlocal awake_unavailable
+            if awake_unavailable:
+                awake_unavailable = False
+                faults_observed.append("awake")
+                raise OSError("awake clock unavailable")
+            return time.monotonic()
+
+        async def mark_abort(robot):
+            nonlocal aborted_at
+            await original_abort(robot)
+            aborted_at = time.monotonic()
+
+        async def save_receipt(speaker, text, participants, *, private_context_current):
+            assert private_context_current()
+            receipts.append((speaker.id, text, [p.id for p in participants]))
+
+        monkeypatch.setattr(owner, "_say_with_permission", mark_receipt)
+        monkeypatch.setattr(owner, "_abort_speaker_or_latch", mark_abort)
+        monkeypatch.setattr(owner, "_persist_spoken_turn", save_receipt)
+        monkeypatch.setattr(conversation_module, "continuous_monotonic", clock)
+        monkeypatch.setattr(conversation_module, "time", SimpleNamespace(monotonic=awake_clock))
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://test",
+        ) as client:
+            reply = await client.post(
+                "/v1/conversation",
+                headers={"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"},
+                json={"robot_ids": ids, "topic": "Compare notes", "utterances": 2},
+            )
+
+        counts = [owner._group_activity[robot_id]["sent_segments"] for robot_id in ids]
+        assert counts == ([2, 0] if later_clock_fails else [2, 2])
+        rows = [owner.group_activity_timeline(robot_id)[0] for robot_id in ids]
+        assert [row["sent_segments"] for row in rows] == counts
+        assert all(row["playback_verified"] is False for row in rows)
+        assert not owner.session_lock.locked() and not owner.speaker_lock.locked()
+        assert calls[-1][0] == "/session" and calls[-1][1]["enabled"] is False
+
+        text = "First transmitted phrase. Second transmitted phrase."
+        assert last_receipt_at is not None
+        assert not owner.repeats_recent_group_line(ids[0], text)
+        if later_clock_fails:
+            assert reply.status_code == 500
+            assert [path for path, _ in calls][-3:] == ["/speak", "/interrupt", "/session"]
+            assert receipts == [(ids[0], f"I started to say (sent, playback unverified): {text}",
+                                 [ids[0]])]
+            assert not hub.spoken_history[ids[1]]
+            if clock_fault == "deadline":
+                assert aborted_at is not None
+                ((partial, stamp, source),) = hub.spoken_history[ids[0]]
+                assert partial == text and source == "mac_tts_transmitted_not_speaker_playback_ack"
+                assert last_receipt_at <= stamp < aborted_at
+            else:
+                assert not hub.spoken_history[ids[0]]
+        else:
+            assert reply.status_code == 200
+            assert reply.json()["transcript"] == [
+                {"robot_id": robot_id, "text": text} for robot_id in ids
+            ]
+            assert reply.json()["physical_playback_verified"] is False
+            assert owner.repeats_recent_group_line(ids[1], text)
+            assert not any(path == "/interrupt" for path, _ in calls)
+        assert faults_observed == {
+            "metadata": ["continuous"], "both": ["continuous", "continuous"],
+            "deadline": ["continuous"], "awake_metadata": ["awake"],
+            "awake_both": ["awake", "continuous"],
+        }[clock_fault]
