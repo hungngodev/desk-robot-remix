@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from .json_strict import is_finite_number, make_nonfinite_rejector, make_unique_pairs_hook
-from .sensor_event_contract import is_uint
+from .sensor_event_contract import is_uint, uint32_is_newer
 from .serial_device import is_local_serial_path, require_local_serial_device
 from .sleep_clock import ClockStamp, continuous_monotonic, is_valid_clock_sample
 from .soil_calibration import SoilCalibration
@@ -39,6 +39,11 @@ STATION_CLOCK_DRIFT_RATIO = 0.001
 MAX_AGES_MS = {"scd40": 8500, "bme688": 3000, "ld2410c": 3000,
                "soil": 3000, "amg8833": 3000}
 SENSORS = tuple(MAX_AGES_MS)
+
+
+@dataclass(slots=True)
+class _ConversionDeadline:
+    stamp: ClockStamp
 
 
 @dataclass(frozen=True)
@@ -69,6 +74,11 @@ class RoomObservation:
     scd40_asc_verified: bool = field(default=False, repr=False, compare=False)
     sensor_revoked_acquisitions_ms: dict[str, int] = field(
         default_factory=dict, repr=False, compare=False,
+    )
+    # Private validity read, not part of the detached measurement snapshot.
+    # A copied observation retains this read-only view of its conversions.
+    _read_sensor_bounds: Callable[[], dict[str, ClockStamp]] | None = field(
+        default=None, repr=False, compare=False,
     )
 
 
@@ -298,6 +308,7 @@ def fresh_room_evidence(
             return None
     if observation.sensor_ages_ms is None:
         return observation.summary, ()
+    bounds = observation._read_sensor_bounds() if observation._read_sensor_bounds else {}
     filtered: dict[str, dict] = {}
     contributors = []
     for sensor in SENSORS:
@@ -309,22 +320,21 @@ def fresh_room_evidence(
         if age_at_receipt is None:
             filtered[sensor] = {"valid": False}
             continue
-        cont_expired = False
-        if continuous_now is not None:
-            if sensor in observation.sensor_continuous_deadlines:
-                cont_expired = (
-                    float(continuous_now) > observation.sensor_continuous_deadlines[sensor]
-                )
-            elif observation.received_continuous_at is not None:
-                cont_expired = (
-                    float(continuous_now)
-                    > observation.received_continuous_at
-                    + (MAX_AGES_MS[sensor] - age_at_receipt) / 1000
-                )
-        # Decoded conversions retain their exact bound; age-only observations
-        # have just their own receipt to anchor it.
-        if cont_expired or now > observation.sensor_deadlines.get(
-            sensor, observation.received_at + (MAX_AGES_MS[sensor] - age_at_receipt) / 1000,
+        bound = bounds.get(sensor)
+        if bound is None:
+            # Standalone age-only observations have only their own receipt.
+            remaining_s = (MAX_AGES_MS[sensor] - age_at_receipt) / 1000
+            observed_continuous = observation.received_continuous_at
+            bound = ClockStamp(
+                observation.sensor_deadlines.get(sensor, observation.received_at + remaining_s),
+                observation.sensor_continuous_deadlines.get(
+                    sensor,
+                    observed_continuous + remaining_s if observed_continuous is not None else None,
+                ),
+            )
+        if now > bound.awake_s or (
+            continuous_now is not None and bound.continuous_s is not None
+            and continuous_now > bound.continuous_s
         ):
             filtered[sensor] = {"valid": False}
         else:
@@ -355,8 +365,10 @@ class RoomStationDecoder:
         self._station_elapsed_ms = 0
         self._last_sensor_elapsed_ms: dict[str, int] = {}
         self._last_sensor_readings: dict[str, dict] = {}
-        self._sensor_deadlines: dict[str, float] = {}
-        self._sensor_continuous_deadlines: dict[str, float] = {}
+        # Only this serial decoder writes bounds. Readers of previously
+        # admitted evidence keep that conversion, not the decoder or a history.
+        self._sensor_bounds: dict[str, _ConversionDeadline] = {}
+        self._bounds_lock = threading.Lock()
         # Keep the last explicitly revoked conversion even after recovery;
         # intermediate invalid reports can be coalesced on the Mac.
         self._sensor_revoked_acquisitions_ms: dict[str, int] = {}
@@ -412,10 +424,10 @@ class RoomStationDecoder:
         seq = _uint(payload["seq"])
         clock = _uint(payload["at_ms"])
         if (self._last_seq is not None
-                and not 0 < (seq - self._last_seq) & UINT32 < 0x80000000):
+                and not uint32_is_newer(seq, self._last_seq)):
             raise ValueError("Replayed or backwards room station sequence")
         if (self._last_ms is not None
-                and not 0 < (clock - self._last_ms) & UINT32 < 0x80000000):
+                and not uint32_is_newer(clock, self._last_ms)):
             raise ValueError("Replayed or backwards room station acquisition clock")
         # Accumulate validated forward intervals, including every uint32 wrap.
         # Subtracting the first raw millis value would reset the drift fence
@@ -448,8 +460,7 @@ class RoomStationDecoder:
         # or an intervening invalid reading. Stage all updates atomically.
         sensor_elapsed_ms = self._last_sensor_elapsed_ms.copy()
         sensor_readings = self._last_sensor_readings.copy()
-        deadlines = self._sensor_deadlines.copy()
-        cont_deadlines = self._sensor_continuous_deadlines.copy()
+        bounds: dict[str, tuple[_ConversionDeadline, ClockStamp]] = {}
         revoked = self._sensor_revoked_acquisitions_ms.copy()
         sensor_ages_ms: dict[str, int] = {}
         for sensor in SENSORS:
@@ -465,6 +476,7 @@ class RoomStationDecoder:
                     if continuous_now is not None else None
                 )
                 previous = sensor_elapsed_ms.get(sensor)
+                cell = None
                 if previous is not None and acquired < previous:
                     raise ValueError(f"Backwards {sensor} acquisition clock")
                 if previous is not None and acquired == previous:
@@ -477,16 +489,17 @@ class RoomStationDecoder:
                         continue
                     # Variable transport delay can tighten a conversion's
                     # deadline on any receipt, but never extend it.
-                    deadline = min(deadline, deadlines[sensor])
-                    if cont_deadline is not None and sensor in cont_deadlines:
-                        cont_deadline = min(cont_deadline, cont_deadlines[sensor])
+                    cell = self._sensor_bounds[sensor]
+                    bound = cell.stamp
+                    deadline = min(deadline, bound.awake_s)
+                    if cont_deadline is not None and bound.continuous_s is not None:
+                        cont_deadline = min(cont_deadline, bound.continuous_s)
                 else:
                     # Returned observations contain mutable dictionaries/lists.
                     # Keep a detached witness even if a consumer edits them.
                     sensor_readings[sensor] = deepcopy(reading)
-                deadlines[sensor] = deadline
-                if cont_deadline is not None:
-                    cont_deadlines[sensor] = cont_deadline
+                stamp = ClockStamp(deadline, cont_deadline)
+                bounds[sensor] = (cell if cell is not None else _ConversionDeadline(stamp), stamp)
                 sensor_elapsed_ms[sensor] = acquired
                 if now > deadline or (
                     cont_deadline is not None and float(continuous_now) > cont_deadline
@@ -500,8 +513,41 @@ class RoomStationDecoder:
                     sensor_ages_ms[sensor] = max(age, MAX_AGES_MS[sensor] - remaining_ms)
             elif sensor in sensor_elapsed_ms:
                 revoked[sensor] = sensor_elapsed_ms[sensor]
-        # Invalid frames never mutate counter fences. A USB reconnect must
-        # create a NEW decoder instance only after actual port reopening.
+        # Share only a reader of the retained conversions. Snapshot paired
+        # clocks together; no validation, copies of raw data, or I/O under lock.
+        cells = tuple((sensor, bounds[sensor][0]) for sensor in sensor_ages_ms)
+        lock = self._bounds_lock
+
+        def read_sensor_bounds() -> dict[str, ClockStamp]:
+            with lock:
+                return {sensor: cell.stamp for sensor, cell in cells}
+
+        scd = readings["scd40"]
+        asc_enabled = scd.get("asc_enabled") if scd.get("valid") else None
+        receipt_bounds = {sensor: bounds[sensor][1] for sensor in sensor_ages_ms}
+        observation = RoomObservation(
+            seq, clock, float(now), readings,
+            _summary(readings, self._soil_calibration),
+            station_id=payload["station"],
+            sensor_ages_ms=sensor_ages_ms,
+            sensor_deadlines={sensor: pair.awake_s for sensor, pair in receipt_bounds.items()},
+            received_continuous_at=float(continuous_now) if continuous_now is not None else None,
+            sensor_continuous_deadlines={
+                sensor: pair.continuous_s for sensor, pair in receipt_bounds.items()
+                if pair.continuous_s is not None
+            },
+            soil_calibration=self._soil_calibration,
+            scd40_asc_enabled=asc_enabled if type(asc_enabled) is bool else None,
+            scd40_asc_verified=False,
+            sensor_revoked_acquisitions_ms=revoked.copy(),
+            _read_sensor_bounds=read_sensor_bounds,
+        )
+        # Publish only after the entire frame validates. An expired repeat can
+        # still tighten its old conversion even if omitted from this receipt.
+        with lock:
+            for sensor, (cell, stamp) in bounds.items():
+                cell.stamp = stamp
+                self._sensor_bounds[sensor] = cell
         if self._first_received_at is None:
             self._first_received_at = float(now)
         if continuous_now is not None and self._first_received_continuous_at is None:
@@ -511,31 +557,11 @@ class RoomStationDecoder:
         self._station_elapsed_ms = elapsed_ms
         self._last_sensor_elapsed_ms = sensor_elapsed_ms
         self._last_sensor_readings = sensor_readings
-        self._sensor_deadlines = deadlines
-        self._sensor_continuous_deadlines = cont_deadlines
         self._sensor_revoked_acquisitions_ms = revoked
         self._last_received_at = float(now)
         if continuous_now is not None:
             self._last_received_continuous_at = float(continuous_now)
-        scd = readings["scd40"]
-        asc_enabled = scd.get("asc_enabled") if scd.get("valid") else None
-        return RoomObservation(
-            seq, clock, float(now), readings,
-            _summary(readings, self._soil_calibration),
-            station_id=payload["station"],
-            sensor_ages_ms=sensor_ages_ms,
-            sensor_deadlines={sensor: deadlines[sensor] for sensor in sensor_ages_ms},
-            received_continuous_at=float(continuous_now) if continuous_now is not None else None,
-            sensor_continuous_deadlines={
-                sensor: cont_deadlines[sensor]
-                for sensor in sensor_ages_ms
-                if sensor in cont_deadlines
-            },
-            soil_calibration=self._soil_calibration,
-            scd40_asc_enabled=asc_enabled if type(asc_enabled) is bool else None,
-            scd40_asc_verified=False,
-            sensor_revoked_acquisitions_ms=revoked.copy(),
-        )
+        return observation
 
 
 class RoomSerialFeed:

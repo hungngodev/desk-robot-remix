@@ -115,6 +115,10 @@ def validate_head_drain_receipt(
     return receipt
 
 
+class OllamaPlannerResponseError(RuntimeError):
+    """Ollama did not return a bounded read-only planner message."""
+
+
 class OllamaChat:
     """Single model endpoint adapter supporting local Ollama and OpenAI-compatible HTTP APIs."""
 
@@ -146,6 +150,30 @@ class OllamaChat:
             fenced.append(msg)
         return fenced or [{"role": "user", "content": "Respond briefly without private context."}]
 
+    @staticmethod
+    def _extract_chat_message(
+        response: httpx.Response,
+        *,
+        api_format: str,
+        error_cls: type[RuntimeError] = RuntimeError,
+        error_message: str = "Invalid model endpoint response",
+    ) -> dict:
+        try:
+            body = response.json()
+        except (ValueError, RecursionError) as exc:
+            raise error_cls(error_message) from exc
+        if not isinstance(body, dict):
+            raise error_cls(error_message)
+        if api_format == "openai":
+            choices = body.get("choices")
+            first = choices[0] if isinstance(choices, list) and choices else None
+            message = first.get("message") if isinstance(first, dict) else None
+        else:
+            message = body.get("message")
+        if not isinstance(message, dict):
+            raise error_cls(error_message)
+        return dict(message)
+
     async def _chat_raw(
         self,
         messages: list[dict],
@@ -155,6 +183,8 @@ class OllamaChat:
         max_tokens: int = 100,
         temperature: float | None = None,
         timeout: float = 60,
+        error_cls: type[RuntimeError] = RuntimeError,
+        error_message: str = "Invalid model endpoint response",
     ) -> dict:
         ep = self._endpoint()
         safe_messages = self._fence_history(messages)
@@ -181,7 +211,9 @@ class OllamaChat:
                 timeout=timeout,
             )
             response.raise_for_status()
-            return dict(response.json()["choices"][0]["message"])
+            return self._extract_chat_message(
+                response, api_format="openai", error_cls=error_cls, error_message=error_message,
+            )
         body = {
             "model": ep.model,
             "messages": safe_messages,
@@ -203,7 +235,9 @@ class OllamaChat:
             timeout=timeout,
         )
         response.raise_for_status()
-        return dict(response.json()["message"])
+        return self._extract_chat_message(
+            response, api_format="ollama", error_cls=error_cls, error_message=error_message,
+        )
 
     async def _chat_json(
         self,
@@ -213,6 +247,8 @@ class OllamaChat:
         max_tokens: int = 100,
         temperature: float | None = None,
         timeout: float = 60,
+        error_cls: type[RuntimeError] = RuntimeError,
+        error_message: str = "Invalid model endpoint response",
     ) -> str:
         message = await self._chat_raw(
             messages,
@@ -220,8 +256,13 @@ class OllamaChat:
             max_tokens=max_tokens,
             temperature=temperature,
             timeout=timeout,
+            error_cls=error_cls,
+            error_message=error_message,
         )
-        return str(message.get("content", ""))
+        content = message.get("content")
+        if not isinstance(content, str):
+            raise error_cls(error_message)
+        return content
 
     async def reply(self, history: list[dict]) -> str:
         text = (await self._chat_json(history, max_tokens=100, timeout=60)).strip()
@@ -583,10 +624,16 @@ class OllamaChat:
             "additionalProperties": False,
         }
         reply = await self._chat_json(
-            history, schema=schema, max_tokens=128, temperature=0, timeout=4,
+            history,
+            schema=schema,
+            max_tokens=128,
+            temperature=0,
+            timeout=4,
+            error_cls=OllamaPlannerResponseError,
+            error_message="Invalid Ollama planner response",
         )
         if not isinstance(reply, str) or not 1 <= len(reply) <= 1200:
-            raise RuntimeError("Invalid bounded model read-only plan")
+            raise OllamaPlannerResponseError("Invalid Ollama planner response")
         return reply
 
     async def stream_reply(self, history: list[dict]):

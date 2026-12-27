@@ -343,7 +343,28 @@ async def test_live_look_requires_text_and_bounds_output(answer):
 
 # --- Merged from test_cli_signal_drain.py ---
 
-def test_cli_serve_bounds_request_drain_before_runtime_cleanup(monkeypatch):
+@pytest.mark.parametrize("port", ["-1", "65536"])
+def test_cli_serve_rejects_invalid_port_before_startup(monkeypatch, capsys, port):
+    from desk_robot import api, cli
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("invalid serve port reached startup")
+
+    monkeypatch.setattr(cli, "load_settings", unexpected)
+    monkeypatch.setattr(cli, "load_env", unexpected)
+    monkeypatch.setattr(api, "create_app", unexpected)
+    monkeypatch.setattr(sys, "argv", ["desk-robot", "serve", "--port", port])
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+
+    assert error.value.code == 2
+    stderr = capsys.readouterr().err
+    assert "--port must be between 0 and 65535" in stderr
+    assert "Traceback" not in stderr
+
+
+@pytest.mark.parametrize("port", [None, 0, 1, 65535])
+def test_cli_serve_bounds_request_drain_before_runtime_cleanup(monkeypatch, port):
     import uvicorn
     from desk_robot import api, cli
 
@@ -354,12 +375,16 @@ def test_cli_serve_bounds_request_drain_before_runtime_cleanup(monkeypatch):
     monkeypatch.setattr(cli, "load_env", lambda _path, *, missing_ok: None)
     monkeypatch.setattr(api, "create_app", lambda config: app)
     monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: calls.append((args, kwargs)))
-    monkeypatch.setattr(sys, "argv", ["desk-robot", "serve"])
+    argv = ["desk-robot", "serve"]
+    if port is not None:
+        argv.extend(["--port", str(port)])
+    monkeypatch.setattr(sys, "argv", argv)
 
     cli.main()
 
     assert calls == [((app,), {
-        "host": "127.0.0.1", "port": 8765, "timeout_graceful_shutdown": 1,
+        "host": "127.0.0.1", "port": 8765 if port is None else port,
+        "timeout_graceful_shutdown": 1,
     })]
 
 

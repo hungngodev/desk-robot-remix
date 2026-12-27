@@ -278,6 +278,7 @@ def _bridge_session_current(
 
 class NativeHeardRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    native_turn: int = Field(ge=0, le=9_223_372_036_854_775_807, strict=True)
     event_id: str = Field(pattern=r"^omni_[0-9a-f]{12}_[0-9a-f]{20}$")
     transcript: str = Field(min_length=1, max_length=240)
     # Mac-host monotonic time when the current native audio item completed.
@@ -466,7 +467,11 @@ def register_native_omni_routes(
             "camera_exposure_sync_verified": False,
         }
 
-    @app.post("/v1/pet/{robot_id}/omni-heard", dependencies=[Depends(authorize)])
+    @app.post(
+        "/v1/pet/{robot_id}/omni-heard",
+        dependencies=[Depends(authorize)],
+        include_in_schema=False,
+    )
     async def omni_heard(robot_id: str, request: NativeHeardRequest):
         """Idempotent opt-in model-estimated human speech, NEVER raw PCM.
 
@@ -742,6 +747,7 @@ def register_native_omni_routes(
                             observed_at=audio_wall,
                             kind="heard_human", source_robot=robot_id,
                             witnessed=True, confidence=0.6, insert_token=insert_token,
+                            native_heard_turn=f"{request.event_id.split('_')[1]}:{request.native_turn}",
                         )
                     if transcript_grant_valid():
                         retained_episode = memory.get_episode(

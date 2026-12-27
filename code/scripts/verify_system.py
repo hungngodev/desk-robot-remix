@@ -9,6 +9,7 @@ import argparse
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -387,6 +388,31 @@ def _open_report_parent(parent: Path, *, create_missing: bool = True) -> int:
         os.close(directory)
 
 
+def _publish_report(directory: int, name: str, contents: str) -> None:
+    """Publish only complete report text, without replacing older evidence."""
+    temporary = f".verification-report-{secrets.token_hex(16)}.tmp"
+    fd = os.open(
+        temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        0o600, dir_fd=directory,
+    )
+    try:
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as output:
+                fd = -1
+                output.write(contents)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        # Both names stay in the validated directory; a concurrent owner wins.
+        os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory,
+                follow_symlinks=False)
+    finally:
+        try:
+            os.unlink(temporary, dir_fd=directory)
+        except OSError:
+            print("Could not remove temporary verification report.", file=sys.stderr)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -464,11 +490,7 @@ def main() -> int:
     except OSError as exc:
         parser.exit(1, f"Cannot create verification report directory: {exc}\n")
     try:
-        # Anchor exclusive creation to the validated directory descriptor.
-        fd = os.open(args.report.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                     0o600, dir_fd=report_dir)
-        with os.fdopen(fd, "w", encoding="utf-8") as report_file:
-            report_file.write(json.dumps(receipt, indent=2) + "\n")
+        _publish_report(report_dir, args.report.name, json.dumps(receipt, indent=2) + "\n")
     except FileExistsError:
         parser.error("Verification report already exists; choose an unused path")
     except OSError as exc:

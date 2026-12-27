@@ -322,6 +322,11 @@ def test_uint32_clock_and_sequence_wrap_uses_real_forward_progress():
     assert accept(frame(0, 744), decoder=decoder).seq == 0
     with pytest.raises(ValueError, match="Replayed"):
         accept(frame(0xffffffff, 0xffffff00), decoder=decoder)
+    with pytest.raises(ValueError, match="backwards room station sequence"):
+        accept(frame(0x80000000, 1744), decoder=decoder, now=3.0)
+    with pytest.raises(ValueError, match="backwards room station acquisition clock"):
+        accept(frame(1, 744 + 0x80000000), decoder=decoder, now=3.0)
+    assert accept(frame(1, 1744), decoder=decoder, now=3.0).seq == 1
 
 
 

@@ -42,6 +42,8 @@ from typing import (
     TypeVar,
 )
 
+import httpx
+
 from . import pet_brain as _pet_brain
 from .aux import NoseDialGate, aux_boot_epoch, fresh_aux_acquisition, validate_aux
 from .brain_arbiter import (
@@ -584,7 +586,11 @@ class PetState:
 
 
 class _NoFreshProactiveEvidence(RuntimeError):
-    """Current authenticated optional aux_status read had no fresh sensor update."""
+    """Bounded optional aux_status read supplied no fresh sensor update."""
+
+
+class _UnreachableProactiveAux(_NoFreshProactiveEvidence):
+    """The optional AUX connection failed before any receipt was available."""
 
 
 @dataclass(frozen=True)
@@ -1319,12 +1325,8 @@ class PetController:
         """Record verified playback evidence (never inferred from a queued packet)."""
         if robot_id not in self._states:
             return False
-        target = (
-            self.proactive_bids._bids.get(bid_id)
-            if bid_id is not None
-            else self.proactive_bids.active_bid_for_robot(robot_id)
-        )
-        if target is None or target.finalized or target.robot_id != robot_id:
+        target = self.proactive_bids.active_bid_for_robot(robot_id, bid_id=bid_id)
+        if target is None:
             return False
         if not self._bid_fence_valid(robot_id, target.bid_id):
             self.proactive_bids.cancel_neutral(target.bid_id, reason="fence_revoked")
@@ -1351,12 +1353,10 @@ class PetController:
             turn_state.on_human_speech_onset()
         ts = time.monotonic() if now is None else now
         self.sweep_proactive_bids(ts)
-        target = (
-            self.proactive_bids._bids.get(bid_id)
-            if bid_id is not None
-            else self.proactive_bids.active_bid_for_robot(robot_id)
+        target = self.proactive_bids.active_bid_for_robot(
+            robot_id, bid_id=bid_id, feedback_at=ts,
         )
-        if target is None or target.finalized or target.robot_id != robot_id:
+        if target is None:
             return None
         state = self._states[robot_id]
         if (target.generation != state.generation
@@ -3401,11 +3401,23 @@ class PetController:
             )
             if not done:
                 raise TimeoutError("Optional proactive read-only tool timed out")
-            result = await pending
+            failure = pending.exception()
+            if failure is not None and not (
+                tool == "aux_status"
+                and isinstance(failure, HeadError)
+                and isinstance(failure.__cause__, httpx.ConnectError)
+            ):
+                raise failure
             if self._closed or pending.cancelling() or state.generation != generation:
                 raise RuntimeError("Proactive head read was retired")
-            received_at = time.monotonic()
-            received_continuous_at = continuous_monotonic()
+            try:
+                received_at = time.monotonic()
+                received_continuous_at = continuous_monotonic()
+            except OSError:
+                if failure is not None:
+                    # No completion clock means no authority to continue.
+                    raise failure from failure.__cause__
+                raise
             transport_s = PetController._observation_age_s(
                 requested_at, requested_continuous_at,
                 now_monotonic=received_at, now_continuous=received_continuous_at,
@@ -3414,6 +3426,9 @@ class PetController:
                 raise RuntimeError("Proactive tool acquisition clock invalid")
             if transport_s >= _PROACTIVE_TOOL_TIMEOUT_S:
                 raise TimeoutError("Optional proactive read-only tool timed out")
+            if failure is not None:
+                raise _UnreachableProactiveAux("Optional AUX connection unavailable") from failure
+            result = pending.result()
             transport_ms = transport_s * 1000
         finally:
             if not pending.done() and not pending.cancelling():
@@ -4236,10 +4251,6 @@ class PetController:
             return spatial_current
         return None
 
-    @staticmethod
-    def _unavailable_proactive_aux(robot_id: str) -> dict[str, Any]:
-        return _proactive_unavailable_aux(robot_id)
-
     async def _execute_proactive_inspect(
         self,
         robot_id: str,
@@ -4251,7 +4262,7 @@ class PetController:
         query_hint: str = "",
         exclude_event_id: str = "",
         evidence: ProactiveEvidence | None = None,
-    ) -> ProactiveToolReceipt | ProactiveContextReceipt | None:
+    ) -> ProactiveToolReceipt | ProactiveContextReceipt | dict[str, Any] | None:
         """Run one bounded read-only tool inspection and append its receipt to history."""
         if not model_context_permitted():
             state.suppressed += 1
@@ -4266,23 +4277,12 @@ class PetController:
                 )
             else:
                 receipt = await self._proactive_tool_receipt(robot_id, tool)
-        except _NoFreshProactiveEvidence:
-            if not model_context_permitted() or (
-                tool_permission is not None and not tool_permission()
-            ):
-                state.suppressed += 1
-                state.last_initiative_suppression = "tool_result_superseded"
-                return None
-            unavailable = PetController._unavailable_proactive_aux(robot_id)
-            history.append({
-                "role": "assistant", "content": "",
-                "tool_calls": [{"function": {"name": tool, "arguments": {}}}],
-            })
-            history.append({
-                "role": "tool", "tool_name": tool,
-                "content": json.dumps(unavailable, ensure_ascii=True, separators=(",", ":")),
-            })
-            return unavailable  # type: ignore[return-value]
+        except _NoFreshProactiveEvidence as exc:
+            receipt = _proactive_unavailable_aux(
+                robot_id,
+                reason=("head_unreachable" if isinstance(exc, _UnreachableProactiveAux)
+                        else "no_fresh_optional_evidence"),
+            )
         except (RuntimeError, ValueError, asyncio.TimeoutError, HeadError, sqlite3.Error):
             state.suppressed += 1
             state.last_initiative_suppression = (
@@ -4294,7 +4294,14 @@ class PetController:
             state.suppressed += 1
             state.last_initiative_suppression = "tool_result_superseded"
             return None
-        if evidence is not None:
+        if (
+            "available" in receipt and receipt["reason"] == "head_unreachable"
+            and (evidence is None or evidence.receipt is None)
+        ):
+            state.suppressed += 1
+            state.last_initiative_suppression = "read_only_tool_unavailable"
+            return None
+        if evidence is not None and "data" in receipt:
             evidence.receipt = receipt
             evidence.received_at = (
                 receipt["received_at"] if "received_at" in receipt else time.monotonic()
@@ -4308,7 +4315,8 @@ class PetController:
                 evidence.tool_permissions.append(tool_permission)
         # Reuse per-pet Mac brain timeline for live head/job telemetry only;
         # never cache string-only memory_recall or unanchored spatial summaries.
-        if (tool in {"status", "aux_status", "pickup_status"}
+        if ("data" in receipt
+                and tool in {"status", "aux_status", "pickup_status"}
                 and self.settings.mode == "hardware"
                 and self.settings.voice_vision_tools_enabled
                 and self.multimodal is not None
@@ -4481,7 +4489,9 @@ class PetController:
             structured_initiative=callable(decide),
             available_tools=first_tools,
         )
-        inspected_receipt: ProactiveToolReceipt | ProactiveContextReceipt | None = None
+        inspected_receipt: (
+            ProactiveToolReceipt | ProactiveContextReceipt | dict[str, Any] | None
+        ) = None
 
         if not callable(decide):
             return await PetController._generate_unstructured_proactive_line(
@@ -4515,7 +4525,9 @@ class PetController:
                         current_receipt = dict(receipt, data=siblings)
                         del current_receipt["fuel_age_s"]
                     else:
-                        current_receipt = PetController._unavailable_proactive_aux(robot_id)
+                        current_receipt = _proactive_unavailable_aux(
+                            robot_id, reason="no_fresh_optional_evidence",
+                        )
                     message = dict(history[-1], content=json.dumps(
                         current_receipt, ensure_ascii=True, separators=(",", ":"), default=str,
                     ))
@@ -4580,10 +4592,16 @@ class PetController:
             ):
                 current = available_proactive_tools(self, robot_id)
                 tools = tuple(t for t in first_tools if t != tool and t in current)
-            history[0]["content"] = prompt + (
-                f" Remaining optional check: {', '.join(tools)}." if tools
-                else " Inspection complete. Choose speak or silence now."
-            )
+            if inspected_receipt.get("reason") == "head_unreachable":
+                history[0]["content"] = (
+                    prompt + " The optional AUX check was unavailable. Earlier recall is "
+                    "historical, not a current observation. Choose speak or silence now."
+                )
+            else:
+                history[0]["content"] = prompt + (
+                    f" Remaining optional check: {', '.join(tools)}." if tools
+                    else " Inspection complete. Choose speak or silence now."
+                )
         if not model_context_permitted():
             state.suppress_initiative(
                 "tool_result_superseded" if turn_permitted() else "model_context_superseded"
@@ -5245,6 +5263,24 @@ class PetController:
             def still_current() -> bool:
                 return current_context() and evidence.permitted()
 
+            def mark_bid_transmitted() -> None:
+                bid = self.proactive_bids._bids.get(bid_id) if bid_id is not None else None
+                if bid is None or bid.finalized or clean is None:
+                    return
+                # An unavailable learning timestamp must not abort audio
+                # that already has a successful transport receipt.
+                try:
+                    tx_now = time.monotonic()
+                except OSError:
+                    return
+                if not is_valid_clock_sample(tx_now):
+                    return
+                bid.transmitted_at = tx_now
+                bid.issued_at = tx_now
+                bid.response_window_end = tx_now + 60.0
+                bid.response_seeking = self._is_response_seeking_text(clean)
+                bid.voice_monitored = bool(self.voice_monitor_ready)
+
             claim_deadline = evidence.speech_claim_deadline(turn_id=generation)
             if clean is not None and await self.conversation.say_proactive(
                 robot, clean, permission_check=still_current,
@@ -5254,6 +5290,7 @@ class PetController:
                     else None
                 ),
                 deliberate=(not camera_derived and change.kind in _DIRECT_INTERACTION_KINDS),
+                on_transmitted=mark_bid_transmitted if bid_id is not None else None,
                 **(
                     {"claim_deadline": claim_deadline}
                     if claim_deadline is not None
@@ -5261,16 +5298,8 @@ class PetController:
                 ),
             ):
                 transmitted = True
-                if bid_id is not None:
-                    bid_rec = self.proactive_bids._bids.get(bid_id)
-                    if bid_rec is not None and not bid_rec.finalized:
-                        bid_rec.response_seeking = self._is_response_seeking_text(clean)
-                        tx_now = time.monotonic()
-                        bid_rec.issued_at = tx_now
-                        bid_rec.response_window_end = tx_now + 60.0
-                        bid_rec.voice_monitored = bool(self.voice_monitor_ready)
-                        if self._speaker_confirmed_playback():
-                            self.proactive_bids.confirm_delivery(bid_id, confirmed_at=tx_now)
+                if bid_id is not None and self._speaker_confirmed_playback():
+                    self.proactive_bids.confirm_delivery(bid_id)
                 await PetController._record_transmitted_proactive_speech(
                     self, robot_id, state, clean, change=change, generation=generation,
                     scheduled_activity=scheduled_activity, room_context_used=room_context_used,

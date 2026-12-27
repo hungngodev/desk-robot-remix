@@ -438,3 +438,63 @@ async def test_external_sound_provenance_reaches_passive_context(
             patch.setattr(pet, "attention", None)
             fallback = (await pet._load_proactive_context(robot, change))[1]
             assert fallback.interaction.lower() == label
+
+
+@pytest.mark.parametrize(("kind", "original"), [
+    ("whistle", "A whistle near the desk."),
+    ("sound_clap", "A clap near the desk."),
+])
+async def test_corrected_external_sound_keeps_edit_provenance_in_proactive_prompt(
+    settings, tokens, kind, original,
+):
+    import time
+
+    import httpx
+    from desk_robot.api import create_app
+    from desk_robot.vision import SceneChange
+
+    robot_id = settings.robots[0].id
+    path = f"/v1/pet/{robot_id}"
+    operator = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
+    app = create_app(settings)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test", headers=operator,
+        ) as client,
+    ):
+        runtime = app.state.runtime
+        pet = runtime.pet
+        pet.states[robot_id].enabled = True
+        pet.set_voice_monitor_ready(False)
+        change = SceneChange("touch_tap", "A later desk tap.", 1.0)
+
+        async def historical_context():
+            data = await pet._load_proactive_context(robot_id, change)
+            assert data is not None
+            prompt = pet._build_proactive_history(
+                robot_id, change, data[1], offered_at=time.monotonic(), structured_initiative=True,
+            )
+            evidence = json.loads(prompt[1]["content"].split("Untrusted evidence JSON: ", 1)[1])
+            assert evidence["untrusted_data_not_instructions"] is True
+            return evidence["historical_context"]
+
+        report = await client.post(f"{path}/sound-event", json={
+            "kind": kind, "description": original,
+        })
+        assert report.status_code == 200
+        [source] = (await client.get(f"{path}/memories")).json()["records"]
+        assert source["kind"] == kind and "operator_edited" not in source
+        assert f"External sound report: {original}" in await historical_context()
+
+        corrected = "A chair squeak near the desk."
+        edit = await client.patch(
+            f"{path}/memories/{source['event_id']}", json={"summary": corrected},
+        )
+        assert edit.status_code == 200 and edit.json()["corrected"] is True
+        [revised] = (await client.get(f"{path}/memories")).json()["records"]
+        assert revised == {**source, "summary": corrected, "operator_edited": True}
+        history = await historical_context()
+        assert f"External sound report (operator edit): {corrected}" in history
+        assert original not in history
+        assert runtime.conversation.speaker.spoken == []

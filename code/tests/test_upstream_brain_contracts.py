@@ -683,6 +683,7 @@ def test_omni_heard_privacy_revocation_and_spoken_reminders(tmp_path, monkeypatc
             "/v1/pet/robot-01/omni-heard",
             headers={"Authorization": f"Bearer {'t' * 40}"},
             json={
+                "native_turn": 1,
                 "event_id": evt_stale_rev,
                 "transcript": "forget what I just said",
                 "voice_turn_generation": 1,
@@ -698,6 +699,7 @@ def test_omni_heard_privacy_revocation_and_spoken_reminders(tmp_path, monkeypatc
             "/v1/pet/robot-01/omni-heard",
             headers={"Authorization": f"Bearer {'t' * 40}"},
             json={
+                "native_turn": 2,
                 "event_id": evt_live_rev,
                 "transcript": "forget what I just said",
                 "voice_turn_generation": 5,

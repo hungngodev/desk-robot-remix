@@ -204,12 +204,17 @@ def memory_provenance_label(entry: Memory) -> str:
         owner = "My" if entry.source_robot == entry.robot_id else f"{entry.source_robot}'s"
         return f"{owner} fictional dream (imagined, not a physical observation)"
     if entry.kind in SOUND_EVENT_KINDS:
-        return ("External sound report" if entry.source_robot == entry.robot_id
-                else f"External sound report relayed by {entry.source_robot}")
+        label = ("External sound report" if entry.source_robot == entry.robot_id
+                 else f"External sound report relayed by {entry.source_robot}")
+        if getattr(entry, "operator_edited", False) is True:
+            label += " (operator edit)"
+        return label
     if entry.kind == "heard_human":
-        if (entry.witnessed is True and entry.source_robot == entry.robot_id
-                and getattr(entry, "operator_edited", False) is True):
-            return "Operator-edited human speech summary (not verbatim)"
+        if getattr(entry, "operator_edited", False) is True:
+            if entry.witnessed is False and entry.source_robot != entry.robot_id:
+                return f"{entry.source_robot}'s human speech relay, operator-edited (not verbatim)"
+            if entry.witnessed is True and entry.source_robot == entry.robot_id:
+                return "Operator-edited human speech summary (not verbatim)"
         return ("I may have heard (uncertain transcription)"
                 if entry.source_robot == entry.robot_id
                 else f"{entry.source_robot} reported uncertain human speech")
@@ -500,14 +505,14 @@ _TimelineCue = tuple[float, str, str | None, bool]
 
 def _budget_interaction(
     cue_parts: list[_TimelineCue], requested_tools: set[str],
-    omitted_current_tool_kinds: set[str],
+    omitted_current_tool_kinds: set[str], *, limit: int,
 ) -> str:
     cue_parts.sort(key=lambda candidate: (
         0.5 if candidate[3] and candidate[2] in requested_tools
         else candidate[0]
     ))
     selected: list[str] = []
-    remaining = 400
+    remaining = limit
     omitted_requested_receipt = bool(requested_tools & omitted_current_tool_kinds)
     for _, phrase, tool_kind, current_turn in cue_parts:
         cost = len(phrase) + (2 if selected else 0)
@@ -526,7 +531,7 @@ def _budget_interaction(
         )
         # Preserve highest priority safety/turn evidence. Retire the
         # lowest-priority selected cues to make the limitation explicit.
-        while selected and len("; ".join([*selected, limitation])) > 400:
+        while selected and len("; ".join([*selected, limitation])) > limit:
             selected.pop()
         selected.append(limitation)
     return "; ".join(selected)
@@ -796,7 +801,7 @@ def _robot_speech_cue(item: dict) -> str:
             "native_model_text_opus_sent_playback_unverified"
             else "I previously sent this spoken line (playback unverified): "
         )
-        phrase = label + _clean(result, limit=90)
+        phrase = label + evidence_excerpt(result, limit=90)
     return phrase
 
 
@@ -1035,6 +1040,7 @@ def compose_brain_context(
     *,
     topical_event_id: str | None = None,
     requested_tools: set[str] | None = None,
+    interaction_limit: int = 400,
 ) -> ContextBundle:
     """Format evidence by authority under independent, tight text budgets.
 
@@ -1053,7 +1059,7 @@ def compose_brain_context(
     if requested_tools is None:
         requested_tools = requested_tool_kinds(heard_requests)
     interaction = _budget_interaction(
-        cue_parts, requested_tools, omitted_current_tool_kinds,
+        cue_parts, requested_tools, omitted_current_tool_kinds, limit=interaction_limit,
     )
     return ContextBundle(recent_text, core_text, interaction)
 

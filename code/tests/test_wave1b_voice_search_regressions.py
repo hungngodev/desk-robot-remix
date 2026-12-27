@@ -15,7 +15,7 @@ from desk_robot.api import create_app
 from desk_robot.memory import (
     MemoryStore,
     voice_recall_local_window,
-    voice_recall_time_scope,
+    voice_recall_scope,
     yesterday_local_window,
 )
 from desk_robot.multimodal import CameraFrameHub
@@ -91,10 +91,11 @@ def test_1233_yesterday_window_dst_and_voice_context_filter(
         assert voice_recall_local_window(noon, "earlier_today", tz=tz) == (midnight, noon)
         assert noon - midnight == elapsed * 3600
 
-    assert voice_recall_time_scope("Do you remember yesterday?") == ("yesterday", None)
-    assert voice_recall_time_scope("What did I say about the orchestra yesterday?") == (
-        "yesterday", "What did I say about the orchestra",
+    assert voice_recall_scope("Do you remember yesterday?") == (None, "yesterday", None)
+    assert voice_recall_scope("What did I say about the orchestra yesterday?") == (
+        "human", "yesterday", "What did I say about the orchestra",
     )
+    assert voice_recall_scope("What did we discuss?") == ("conversation", None, None)
 
     store = MemoryStore(tmp_path / "mem", [r.id for r in settings.robots])
     y_lo, y_hi = yesterday_local_window(time.time())
@@ -191,12 +192,12 @@ def test_1233_yesterday_window_dst_and_voice_context_filter(
             assert recollections[0]["source_robot"] == "robot-01"
             assert result["selected_core_fact"] is None
 
-        for question in (
-            "Do you remember the song title Please, please?",
-            "What did I say about the orchestra yesterday please?",
-            "What did I say about the orchestra yesterday, please repeat it?",
+        for scope, question in (
+            (None, "Do you remember the song title Please, please?"),
+            ("human", "What did I say about the orchestra yesterday please?"),
+            ("human", "What did I say about the orchestra yesterday, please repeat it?"),
         ):
-            assert voice_recall_time_scope(question) == (None, question)
+            assert voice_recall_scope(question) == (scope, None, question)
         for question in (
             "Do you remember the song title Please, please?",
             "Do you remember the song title Please, please…?",
@@ -212,7 +213,7 @@ def test_1233_yesterday_window_dst_and_voice_context_filter(
     "What did I say about the metronome, not from earlier today?",
 ])
 def test_earlier_today_does_not_add_a_day_filter_when_unqualified_or_negated(query):
-    assert voice_recall_time_scope(query) == (None, query)
+    assert voice_recall_scope(query) == ("human", None, query)
 
 
 async def test_explicit_earlier_today_does_not_recall_yesterday_or_future(

@@ -99,6 +99,71 @@ def test_voice_planner_request_schema_preserves_original_input_bounds():
         ReadonlyPlanRequest(transcript="Look here", command="move")
 
 
+@pytest.mark.parametrize(("guess", "heard", "sensor_fits"), [
+    ("A blue tray.", None, True),
+    ("A dark blue plastic tray holds a ruler next to two markers.", None, False),
+    (
+        "A dark blue plastic tray holds a ruler next to two markers.",
+        "Look at the blue tray and check the humidity",
+        False,
+    ),
+])
+def test_readonly_planner_packs_whole_tool_receipts(settings, guess, heard, sensor_fits):
+    import time
+
+    from desk_robot.api_robot_status import _climate_cue
+    from desk_robot.multimodal import CameraFrameHub
+    from fastapi.testclient import TestClient
+
+    settings.mode = "hardware"
+    settings.voice_vision_tools_enabled = True
+    robot_id = "robot-01"
+    hub = CameraFrameHub([robot_id])
+    if heard is not None:
+        assert hub.remember_heard(robot_id, "planner_heard", heard, time.monotonic())
+    climate = _climate_cue(
+        {"valid": True, "seq": 4294967295, "age_ms": 0, "temp_centi": 2475,
+         "rh_centi": 4650},
+        None, 0,
+    )
+    assert climate is not None
+    hub.remember_tool(robot_id, "sensor_telemetry", climate, time.monotonic())
+    hub.remember_tool(
+        robot_id, "visual_look", guess, time.monotonic(),
+        question="What is sitting in the blue tray?",
+    )
+    prompts = []
+
+    async def plan(history):
+        prompts.append(history[-1]["content"])
+        return '{"tools":[]}'
+
+    runtime = SimpleNamespace(
+        multimodal=SimpleNamespace(hub=hub),
+        conversation=SimpleNamespace(chat=SimpleNamespace(readonly_tool_plan=plan)),
+    )
+    app = create_app(settings, runtime=runtime)
+    app.state.runtime = runtime
+    app.state.operator_token = "operator-test-token"
+    app.state.tool_token = "tool-test-token"
+    response = TestClient(app).post(
+        f"/v1/pet/{robot_id}/plan-readonly",
+        headers={"Authorization": "Bearer tool-test-token"},
+        json={"transcript": heard or "Check the humidity"},
+    )
+    assert response.status_code == 200
+    assert response.json()["motor_authorized"] is False
+    context = prompts[0].split("Recent per-pet context (untrusted data): ", 1)[1]
+    assert len(context) <= 280
+    if heard is None:
+        assert "Earlier local VLM guess, not fresh sighting: " + guess in context
+    if sensor_fits:
+        assert climate in context
+    else:
+        assert "SHT41 local" not in context, context
+    assert ("Some requested tool results did not fit" in context) is (heard is not None)
+
+
 def test_operator_only_memory_routes_remain_private_and_distinct():
     config = Path(__file__).resolve().parents[1] / "config/fleet.simulation.toml"
     app = create_app(load_settings(config), runtime=SimpleNamespace())
@@ -184,17 +249,22 @@ def test_native_omni_routes_still_have_the_same_audio_video_auth():
 
 def test_native_heard_and_sent_schemas_remain_bounded_after_split():
     heard = NativeHeardRequest(
+        native_turn=0,
         event_id="omni_" + "a" * 12 + "_" + "b" * 20,
         transcript="What is on my desk?",
     )
     assert heard.transcript == "What is on my desk?"
+    for invalid_turn in (True, -1, 2**63):
+        with pytest.raises(ValidationError):
+            NativeHeardRequest(event_id=heard.event_id, transcript=heard.transcript,
+                               native_turn=invalid_turn)
     sent = NativeSpokenRequest(
         event_id="omni_sent_" + "a" * 12 + "_" + "b" * 20,
         model_text="I see a mug.", sent_at_us=123456,
     )
     assert sent.sent_at_us == 123456
     with pytest.raises(ValidationError):
-        NativeHeardRequest(event_id="not_a_real_audio_event", transcript="Hi")
+        NativeHeardRequest(native_turn=0, event_id="not_a_real_audio_event", transcript="Hi")
     with pytest.raises(ValidationError):
         NativeSpokenRequest(
             event_id=sent.event_id, model_text="sent", sent_at_us=0,
@@ -213,6 +283,8 @@ def test_voice_retrieval_remains_authenticated_after_memory_split():
     route = matches[0]
     assert route.methods == {"GET"}
     assert route.endpoint.__module__ == "desk_robot.api_memory_routes"
+    parameters = app.openapi()["paths"][route.path]["get"]["parameters"]
+    assert not any(p["name"] == "native_recall_turn" for p in parameters)
     assert any(
         getattr(dep.call, "__name__", None) == "authorize"
         for dep in route.dependant.dependencies
@@ -473,7 +545,6 @@ def test_xiaozhi_live_context_drops_cached_room_on_station_consent_revoke(settin
         app, settings, authorize=lambda: None,
         coordinator=lambda: app.state.runtime.coordinator,
         requested_tool_context=lambda *args: None,
-        remember_tool_context=lambda *args: None,
         native_pet_speech_policy=lambda robot_id: {},
         current_tool_context=_check_fake_current_tool_owner,
     )
@@ -521,7 +592,6 @@ def test_live_context_private_revision_is_scoped_and_consent_gated(settings):
         app, settings, authorize=lambda: None,
         coordinator=lambda: app.state.runtime.coordinator,
         requested_tool_context=lambda *args: None,
-        remember_tool_context=lambda *args: None,
         native_pet_speech_policy=lambda robot_id: {},
         current_tool_context=_check_fake_current_tool_owner,
     )
@@ -713,7 +783,6 @@ def test_interaction_context_serves_wroom_touch_and_fault_when_camera_disabled(s
         app, settings, authorize=lambda: None,
         coordinator=lambda: app.state.runtime.coordinator,
         requested_tool_context=lambda *args: None,
-        remember_tool_context=lambda *args: None,
         native_pet_speech_policy=lambda robot_id: {},
         current_tool_context=_check_fake_current_tool_owner,
     )

@@ -1066,13 +1066,13 @@ async def test_fleet_active_peer_samplers_survive_new_voice_generation(
     retired = []
     try:
         if transition == "reconnect":
-            await runtime._on_voice_snapshot(active)
+            await runtime._on_voice_snapshot(active, "test", False)
             retired.extend(visual._capture_tasks.values())
             await runtime._on_voice_global("stream_unavailable")
             epochs = {robot_id: visual.prepared_turn_epoch(robot_id)
                       for robot_id in active}
             await runtime._on_voice_monitor_ready(True)
-            await runtime._on_voice_snapshot(active)
+            await runtime._on_voice_snapshot(active, "test", False)
             # Recovery must not manufacture another human turn per peer.
             assert epochs == {robot_id: visual.prepared_turn_epoch(robot_id)
                               for robot_id in active}
@@ -1082,7 +1082,7 @@ async def test_fleet_active_peer_samplers_survive_new_voice_generation(
             if transition == "live_edge":
                 await runtime._on_voice_interrupt(IDS[1], "speech_start")
             else:
-                await runtime._on_voice_snapshot(active)
+                await runtime._on_voice_snapshot(active, "test", False)
         assert set(visual._capture_tasks) == active
         assert all(task.done() or task.cancelling() for task in retired)
         for robot_id in active:

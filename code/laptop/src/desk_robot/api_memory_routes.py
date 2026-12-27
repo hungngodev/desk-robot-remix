@@ -26,14 +26,15 @@ from .brain_context import (
 from .config import Settings
 from .memory import (
     FICTIONAL_MEMORY_KINDS,
+    NATIVE_HEARD_TURN_PATTERN,
     PEER_MEMORY_KINDS,
     CoreMemoryMutationSuperseded,
     EpisodeMemoryMutationSuperseded,
     Memory,
+    MemoryDatabaseMissing,
     match_curated_fact,
     voice_recall_local_window,
     voice_recall_scope,
-    voice_recall_time_scope,
 )
 from .memory_worker import MemoryAdmissionController, MemoryWriteBackpressure
 
@@ -81,6 +82,13 @@ def _create_memory_mutation_runner(settings: Settings, *, admission_getter=None)
 
     async def apply_mutation(reserve, mutate, robot_id, *args, invalidate,
                              always_invalidate=False):
+        def storage_call(operation, **kwargs):
+            try:
+                return operation(robot_id, *args, **kwargs)
+            except MemoryDatabaseMissing as exc:
+                # A missing file detected before SQLite opens is not a commit failure.
+                raise HTTPException(503, "Local memory unavailable") from exc
+
         async def owned_mutation():
             lock = reservation_locks[robot_id]
             admission = admission_getter() if callable(admission_getter) else None
@@ -101,10 +109,10 @@ def _create_memory_mutation_runner(settings: Settings, *, admission_getter=None)
                     try:
                         # A rejected edit must not supersede an admitted write.
                         # Release ordering on the loop as soon as SQLite reserves it.
-                        generation = reserve(robot_id, *args)
+                        generation = storage_call(reserve)
                         loop.call_soon_threadsafe(release_reservation)
                         outcome.append(
-                            mutate(robot_id, *args, mutation_generation=generation)
+                            storage_call(mutate, mutation_generation=generation)
                         )
                     except BaseException as exc:
                         failure.append(exc)
@@ -131,9 +139,9 @@ def _create_memory_mutation_runner(settings: Settings, *, admission_getter=None)
                 changed = outcome[0]
             else:
                 async with lock:
-                    generation = await asyncio.to_thread(reserve, robot_id, *args)
+                    generation = await asyncio.to_thread(storage_call, reserve)
                 changed = await asyncio.to_thread(
-                    mutate, robot_id, *args, mutation_generation=generation,
+                    storage_call, mutate, mutation_generation=generation,
                 )
             if changed or always_invalidate:
                 invalidate()
@@ -254,7 +262,10 @@ def _register_memory_read_routes(app: FastAPI, settings: Settings, operator):
     async def read(reader, robot_id: str, *, limit: int):
         try:
             return await asyncio.to_thread(reader, robot_id, limit=limit)
-        except (sqlite3.OperationalError, OSError) as exc:
+        except (sqlite3.DatabaseError, OSError) as exc:
+            if (not isinstance(exc, (sqlite3.OperationalError, OSError))
+                    and getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_NOTADB):
+                raise
             raise HTTPException(503, "Local memory unavailable") from exc
 
     @app.get("/v1/pet/{robot_id}/memories", dependencies=[Depends(operator)])
@@ -442,13 +453,14 @@ def _admit_voice_context(app, settings, request, robot_id, requested_tool_contex
 
 
 async def _read_voice_records(
-    memory, robot_id, query, sharing_at_start, *, read_runner=None,
+    memory, robot_id, query, sharing_at_start, *, read_runner=None, native_recall_turn=None,
 ):
     kwargs = {"own_only": not sharing_at_start, "limit": 6}
+    if native_recall_turn is not None:
+        kwargs["exclude_native_turn"] = native_recall_turn
     runner = read_runner or asyncio.to_thread
     try:
-        scope, query = voice_recall_scope(query)
-        time_scope, query = voice_recall_time_scope(query)
+        scope, time_scope, query = voice_recall_scope(query)
         if scope:
             kwargs["speech_scope"] = scope
         if time_scope is not None:
@@ -637,8 +649,8 @@ def _voice_context_payload(robot_id, memory_revision, core, curated, records, qu
                     and (
                         (entry.kind in ("own_utterance", "heard_human") and entry.witnessed is True
                          and entry.source_robot == robot_id)
-                        or (entry.kind == "peer_utterance" and entry.witnessed is False
-                            and entry.source_robot != robot_id)
+                        or (entry.kind in ("heard_human", "peer_utterance")
+                            and entry.witnessed is False and entry.source_robot != robot_id)
                         or (entry.kind in ("person", "hand", "key", "candy", "object", "scene")
                             and entry.witnessed is (entry.source_robot == robot_id))
                     )
@@ -656,14 +668,19 @@ def register_voice_context_route(
     async def pet_voice_context(
         robot_id: str, request: Request,
         query: str | None = Query(default=None, max_length=240),
+        native_recall_turn: str | None = Query(
+            default=None, pattern=NATIVE_HEARD_TURN_PATTERN, include_in_schema=False,
+        ),
     ):
         owner, conversation, memory_revision, grant = _admit_voice_context(
             app, settings, request, robot_id, requested_tool_context,
         )
+        if native_recall_turn is not None and owner is None:
+            raise HTTPException(409, "Native recall turn requires a current voice tool receipt")
         read_runner = getattr(conversation, "_run_tracked_memory_read", None)
         records, query, scope, time_scope = await _read_voice_records(
             app.state.runtime.memory, robot_id, query, grant.sharing_at_start,
-            read_runner=read_runner,
+            read_runner=read_runner, native_recall_turn=native_recall_turn,
         )
 
         async def read_core(limit):

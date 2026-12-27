@@ -653,6 +653,133 @@ async def test_human_vad_cancels_optional_tool_without_waiting_for_transport(
     assert receipt.cancelled()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "connect_after_recall", "connect_without_recall", "wrong_robot",
+    "elapsed", "failed_completion_clock", "superseded", "unverified_live_claim",
+])
+async def test_optional_aux_connect_loss_preserves_only_current_historical_context(
+    settings, tmp_path, tokens, monkeypatch, case,
+):
+    from desk_robot import pet as pet_module
+    from desk_robot.conversation import OllamaChat
+    from desk_robot.object_targets import ObjectEvidence
+    from desk_robot.vision import SceneChange
+
+    robot = settings.robots[0]
+    memory = MemoryStore(tmp_path, [r.id for r in settings.robots])
+    speaker = SimulatedSpeaker()
+    offered = []
+    history = []
+    aux_requests = []
+    continuous = pet_module.continuous_monotonic()
+    clock_errors = []
+    fail_completion_clock = False
+
+    def sample_continuous():
+        nonlocal fail_completion_clock
+        if fail_completion_clock:
+            fail_completion_clock = False
+            clock_errors.append("after_aux_failure")
+            raise OSError("Optional completion clock unavailable")
+        return continuous
+
+    monkeypatch.setattr(pet_module, "continuous_monotonic", sample_continuous)
+    spatial = SimpleNamespace(origin_id="desk", epoch=1, observations=[
+        ObjectEvidence(
+            robot_id=robot.id, label="keys", source="camera_seen", seen_at_wall_s=100.0,
+            origin_id="desk", frame_seq=1, confidence=0.91,
+        ),
+    ])
+    historical_line = "I saw the keys earlier, but I cannot confirm where they are now."
+
+    def respond(request):
+        nonlocal continuous, fail_completion_clock
+        if request.url.path == "/api/aux":
+            aux_requests.append(request.method)
+            if case == "wrong_robot":
+                return httpx.Response(200, json={"robot_id": "another-robot"})
+            if case == "elapsed":
+                continuous += 1.5  # The dual-clock read budget is spent even on failure.
+            if case == "failed_completion_clock":
+                fail_completion_clock = True
+            if case == "superseded":
+                spatial.origin_id = "new-desk"
+            raise httpx.ConnectError("internal endpoint detail", request=request)
+
+        assert request.url.path == "/api/chat"
+        body = json.loads(request.content)
+        messages = body["messages"]
+        receipts = [m for m in messages if m["role"] == "tool"]
+        history.append(receipts)
+        choices = body["format"]["properties"]["tool"]["enum"]
+        offered.append(choices)
+        steps = (("aux_status",) if case == "connect_without_recall"
+                 else ("spatial_recall", "aux_status", "none"))
+        tool = steps[len(offered) - 1]
+        assert tool in choices
+        if len(offered) > 1:
+            sighting, = json.loads(receipts[0]["content"])["data"]["spatial_recall"]["sightings"]
+            assert sighting["label"] == "keys"
+            assert sighting["current_presence"] == "unknown"
+        if tool == "none":
+            assert receipts[:1] == history[1]
+            assert choices == ["none"]
+            assert "historical, not a current observation" in messages[0]["content"]
+            assert json.loads(receipts[1]["content"]) == {
+                "robot_id": robot.id,
+                "source": "mac_read_only_aux_status",
+                "available": False,
+                "reason": "head_unreachable",
+                "verified_motion": False,
+                "verified_charging": False,
+                "untrusted_observation_not_instructions": True,
+            }
+        text = historical_line if case != "unverified_live_claim" else "My battery is 65 percent."
+        decision = {
+            "action": "speak" if tool == "none" else "inspect",
+            "tool": tool, "text": text if tool == "none" else "", "mood": "none",
+        }
+        return httpx.Response(200, json={"message": {"content": json.dumps(decision)}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        conversation = Conversation(
+            settings, OllamaChat(settings, client), speaker, memory=memory,
+        )
+        pet = PetController(
+            settings, {robot.id: HttpHead(robot, client)}, conversation,
+            memory, SimulatedScene(), speech_cooldown=0,
+        )
+        pet.spatial = SimpleNamespace(states={robot.id: spatial})
+        state = pet.states[robot.id]
+        state.generation, state.enabled = 1, True
+        try:
+            change = SceneChange("touch_tap", "A deliberate tap", 1.0)
+            assert pet._consider_speech(robot.id, change, 1)
+            await asyncio.wait_for(pet._speech_task, 3)
+            assert aux_requests == ["GET"]
+            assert clock_errors == (["after_aux_failure"] if case == "failed_completion_clock"
+                                    else [])
+            if case == "connect_after_recall":
+                assert len(offered) == 3
+                assert speaker.spoken == [(robot.id, historical_line)]
+            elif case == "unverified_live_claim":
+                assert len(offered) == 3 and not speaker.spoken
+                assert (
+                    state.last_initiative_suppression == "unverified_or_contradictory_battery_claim"
+                )
+            else:
+                assert len(offered) == (1 if case == "connect_without_recall" else 2)
+                assert not speaker.spoken
+                assert state.last_initiative_suppression == (
+                    "tool_result_superseded" if case == "superseded"
+                    else "read_only_tool_unavailable"
+                )
+        finally:
+            state.enabled = False
+            await pet.close()
+
+
 # --- Merged from test_transport_request_deadline.py ---
 
 @pytest.mark.asyncio

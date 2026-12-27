@@ -83,7 +83,9 @@ def fleet_character_map(robots: list[dict]) -> dict[tuple[str, str], str]:
             if not isinstance(value, str):
                 raise ValueError(f"Provisioned robot {field} must be a string")
             cleaned = value.strip()
-            if any(ord(ch) < 32 and ch not in "\t " for ch in cleaned):
+            # Persona is prompt text, not a single-line display name.
+            allowed_controls = "\t\n" if field == "persona" else "\t"
+            if any(ord(ch) < 32 and ch not in allowed_controls for ch in cleaned):
                 raise ValueError(f"Provisioned robot {field} cannot contain control characters")
             if cleaned:
                 lines.append(f"{label}: {cleaned}")

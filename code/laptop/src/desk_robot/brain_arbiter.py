@@ -279,6 +279,9 @@ class ProactiveBidRecord:
     response_window_end: float
     finalized: bool = False
     outcome_reason: str | None = None
+    # A candidate may exist before it reaches the speaker. Playback confirmation
+    # may re-anchor the response window, but never changes this send boundary.
+    transmitted_at: float | None = None
 
 
 class ProactiveBidTracker:
@@ -337,6 +340,7 @@ class ProactiveBidTracker:
             user_present=bool(user_present),
             issued_at=float(issued_at),
             response_window_end=float(issued_at) + float(response_window_s),
+            transmitted_at=float(issued_at) if delivery_confirmed else None,
         )
         while len(self._bids) >= self.MAX_RECORDS:
             del self._bids[next(iter(self._bids))]
@@ -347,7 +351,7 @@ class ProactiveBidTracker:
         self, bid_id: str, *, confirmed_at: float | None = None,
     ) -> bool:
         bid = self._bids.get(bid_id)
-        if bid is None or bid.finalized:
+        if bid is None or bid.finalized or bid.transmitted_at is None:
             return False
         if confirmed_at is not None:
             if not _valid_stamp(confirmed_at):
@@ -392,12 +396,20 @@ class ProactiveBidTracker:
                     cancelled += 1
         return cancelled
 
-    def active_bid_for_robot(self, robot_id: str) -> ProactiveBidRecord | None:
-        """Return the most recent unfinalized bid for robot_id, if any."""
-        for bid_id in reversed(self._bids):
-            bid = self._bids.get(bid_id)
-            if bid is not None and not bid.finalized and bid.robot_id == robot_id:
+    def active_bid_for_robot(
+        self, robot_id: str, *, bid_id: str | None = None, feedback_at: float | None = None,
+    ) -> ProactiveBidRecord | None:
+        """Find an active bid, ignoring unsent candidates for captured feedback."""
+        bids = reversed(self._bids.values()) if bid_id is None else (self._bids.get(bid_id),)
+        for bid in bids:
+            if bid is None or bid.finalized or bid.robot_id != robot_id:
+                continue
+            if feedback_at is None:
                 return bid
+            if bid.transmitted_at is not None:
+                # Do not retarget an older reply to an earlier bid once a
+                # newer one was sent.
+                return bid if bid.transmitted_at <= feedback_at else None
         return None
 
     def record_engagement(

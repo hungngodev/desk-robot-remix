@@ -1248,6 +1248,74 @@ async def test_five_pet_memory_context_does_not_block_live_voice_loop(settings, 
             await asyncio.wait_for(finished.wait(), timeout=5)
 
 
+async def test_group_stop_keeps_live_memory_read_slot_until_worker_exits(settings, monkeypatch):
+    loop = asyncio.get_running_loop()
+    old_started = asyncio.Event()
+    old_queued = asyncio.Event()
+    current_queued = asyncio.Event()
+    release_old = Event()
+    pets = [robot.id for robot in settings.robots]
+    started = []
+
+    def recent(robot_id, **_kwargs):
+        started.append(robot_id)
+        if len(started) == 1:
+            loop.call_soon_threadsafe(old_started.set)
+            assert release_old.wait(5), "Test did not release the old memory read"
+        return []
+
+    memory = SimpleNamespace(
+        recent=recent, core_facts=lambda *_a, **_k: [],
+        search=lambda *_a, **_k: [], remember=lambda *_a, **_k: False,
+    )
+    speaker = SimulatedSpeaker()
+    c = Conversation(settings, SimulatedChat(), speaker, memory=memory)
+    slot = asyncio.Semaphore(1)
+    acquire = slot.acquire
+    attempts = 0
+    reads_per_run = 2 * len(pets)
+
+    async def signal_waiters():
+        nonlocal attempts
+        attempts += 1
+        if attempts == reads_per_run:
+            old_queued.set()
+        elif attempts == 2 * reads_per_run:
+            current_queued.set()
+        return await acquire()
+
+    monkeypatch.setattr(slot, "acquire", signal_waiters)
+    monkeypatch.setattr(c, "_memory_read_sem", slot)
+    old = asyncio.create_task(c.run(pets, "Original topic", 1))
+    current = None
+    try:
+        await asyncio.wait_for(old_started.wait(), 5)
+        await asyncio.wait_for(old_queued.wait(), 5)
+        await asyncio.wait_for(c.stop(), 5)
+        assert old.cancelled() and c.active is None and not speaker.spoken
+        assert c.has_pending_memory_reads() and c._memory_read_pending == 1
+
+        current = asyncio.create_task(c.run(pets, "Current topic", 1))
+        await asyncio.wait_for(current_queued.wait(), 5)
+        assert started == pets[:1]
+        assert c._memory_read_pending == 1 + reads_per_run
+        assert not speaker.spoken
+
+        release_old.set()
+        assert len(await asyncio.wait_for(current, 5)) == 1
+        assert started == [pets[0], *pets]
+        assert len(speaker.spoken) == 1
+    finally:
+        release_old.set()
+        tasks = [old] if current is None else [old, current]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.wait_for(c.drain_memory_reads(), 5)
+    assert not c.has_pending_memory_reads() and c._memory_read_pending == 0
+
+
 async def test_cancelled_reply_stream_bounds_aclose_and_releases_session(settings, monkeypatch):
     """Wedged provider stream __anext__ cleanup is bounded on cancellation (#272)."""
     import desk_robot.conversation as conv_mod
@@ -2929,7 +2997,10 @@ async def test_unrelated_pet_memory_revision_does_not_cancel_group(tmp_path):
     assert len(transcript) == 2 and len(speaker.spoken) == 2
 
 
-@pytest.mark.parametrize("failure", ["ollama_connection", "ollama_model", "kokoro_timeout"])
+@pytest.mark.parametrize("failure", [
+    "ollama_connection", "ollama_model", "kokoro_timeout",
+    "ollama_error_frame", "ollama_error_after_speech", "ollama_malformed_error_frame",
+])
 async def test_operator_group_reports_backend_unavailable_and_releases_speaker(
     settings, tokens, monkeypatch, failure,
 ):
@@ -2941,6 +3012,8 @@ async def test_operator_group_reports_backend_unavailable_and_releases_speaker(
     routes = []
     lease = None
     failing = True
+    submitted_first = failure == "ollama_error_after_speech"
+    provider_detail = "private provider detail"
 
     async def backend(request):
         nonlocal lease
@@ -2953,6 +3026,19 @@ async def test_operator_group_reports_backend_unavailable_and_releases_speaker(
                 raise httpx.ConnectError("private backend address", request=request)
             if failing and failure == "ollama_model":
                 return httpx.Response(404, text="private missing model")
+            if failing and failure in {
+                "ollama_error_frame", "ollama_error_after_speech", "ollama_malformed_error_frame",
+            }:
+                lines = []
+                if submitted_first:
+                    lines.append({
+                        "message": {"role": "assistant", "content": "A genuine speech fragment. "},
+                        "done": False,
+                    })
+                detail = ({"message": provider_detail}
+                          if failure == "ollama_malformed_error_frame" else provider_detail)
+                lines.append({"error": detail})
+                return httpx.Response(200, text="".join(json.dumps(line) + "\n" for line in lines))
             return httpx.Response(200, text=json.dumps({
                 "message": {"role": "assistant", "content": "I heard you."},
                 "done": True, "done_reason": "stop",
@@ -2978,7 +3064,7 @@ async def test_operator_group_reports_backend_unavailable_and_releases_speaker(
                 "device_id": payload["device_id"], "interrupted": True,
                 "head_flush_requested": True, "head_flush_acknowledged": True,
                 "head_queue_drained": True, "queued_pcm_samples": 0,
-                "flush_generation": int(failing and failure == "kokoro_timeout"),
+                "flush_generation": int(failing and (failure == "kokoro_timeout" or submitted_first)),
             })
         if path == "/speak":
             assert payload["lease_id"] == lease
@@ -3015,15 +3101,21 @@ async def test_operator_group_reports_backend_unavailable_and_releases_speaker(
             response = await client.post("/v1/conversation", json=body)
             assert routes == [
                 "/session", "/api/chat",
-                *(["/v1/audio/speech"] if failure == "kokoro_timeout" else []),
+                *(["/v1/audio/speech"] if failure == "kokoro_timeout" or submitted_first else []),
+                *(["/speak"] if submitted_first else []),
                 "/interrupt", "/session",
             ]
             assert lease is None
             assert runtime.conversation.active is None
             assert not runtime.conversation.speaker_stop_unconfirmed
             assert not runtime.conversation.speaker.lease_retirement_uncertain
-            assert response.status_code == 503
-            assert response.json() == {"detail": "Conversation backend unavailable"}
+            assert "A genuine speech fragment" not in str(runtime.conversation.histories)
+            if failure == "ollama_malformed_error_frame":
+                assert response.status_code == 409
+                assert response.json() == {"detail": "Ollama streaming provider error"}
+            else:
+                assert response.status_code == 503
+                assert response.json() == {"detail": "Conversation backend unavailable"}
 
             failing = False
             response = await client.post("/v1/conversation", json=body)
@@ -4154,3 +4246,134 @@ async def test_group_rechecks_only_rendered_voice_sources(settings, cue, change,
     assert ("violet drawer" in prompt) == (cue != "clipped")
     if cue == "clipped":
         assert "safety fault" in prompt
+
+
+@pytest.mark.parametrize(
+    "clock_fault", ["metadata", "both", "deadline", "awake_metadata", "awake_both"],
+)
+async def test_group_tracks_transmission_when_its_diagnostic_stamp_fails(
+    settings, tokens, monkeypatch, clock_fault,
+):
+    import desk_robot.conversation as conversation_module
+
+    later_clock_fails = clock_fault in {"both", "deadline", "awake_both"}
+    clock_unavailable = awake_unavailable = False
+
+    class Stream:
+        async def stream_reply(self, history):
+            nonlocal clock_unavailable
+            yield "First transmitted phrase."
+            yield "Second transmitted phrase."
+            # The stream only resumes after the owner has recorded the send.
+            clock_unavailable = later_clock_fails
+
+    async def noop(*args):
+        pass
+
+    ids = ["robot-01", "robot-02"]
+    async with _blocked_speaker(settings, monkeypatch, block_at="none") as (owner, calls, _, _):
+        owner.chat = Stream()
+        hub = CameraFrameHub(ids)
+        owner.multimodal = SimpleNamespace(hub=hub)
+        runtime = SimpleNamespace(
+            conversation=owner, pet=SimpleNamespace(interrupt=noop), start=noop, close=noop,
+        )
+        app = create_app(settings, runtime=runtime)
+        original_say = owner._say_with_permission
+        original_abort = owner._abort_speaker_or_latch
+        real_clock = conversation_module.continuous_monotonic
+        receipts = []
+        faults_observed = []
+        sends = 0
+        last_receipt_at = None
+        aborted_at = None
+
+        async def mark_receipt(*args, **kwargs):
+            nonlocal sends, last_receipt_at, clock_unavailable, awake_unavailable
+            result = await original_say(*args, **kwargs)
+            sends += 1
+            if sends == 2:
+                last_receipt_at = time.monotonic()
+                # The matching transmission is already acknowledged.
+                clock_unavailable = clock_fault in {"metadata", "both"}
+                awake_unavailable = clock_fault in {"awake_metadata", "awake_both"}
+            return result
+
+        def clock():
+            nonlocal clock_unavailable
+            if clock_unavailable:
+                clock_unavailable = False
+                faults_observed.append("continuous")
+                raise OSError("clock unavailable")
+            return real_clock()
+
+        def awake_clock():
+            nonlocal awake_unavailable
+            if awake_unavailable:
+                awake_unavailable = False
+                faults_observed.append("awake")
+                raise OSError("awake clock unavailable")
+            return time.monotonic()
+
+        async def mark_abort(robot):
+            nonlocal aborted_at
+            await original_abort(robot)
+            aborted_at = time.monotonic()
+
+        async def save_receipt(speaker, text, participants, *, private_context_current):
+            assert private_context_current()
+            receipts.append((speaker.id, text, [p.id for p in participants]))
+
+        monkeypatch.setattr(owner, "_say_with_permission", mark_receipt)
+        monkeypatch.setattr(owner, "_abort_speaker_or_latch", mark_abort)
+        monkeypatch.setattr(owner, "_persist_spoken_turn", save_receipt)
+        monkeypatch.setattr(conversation_module, "continuous_monotonic", clock)
+        monkeypatch.setattr(conversation_module, "time", SimpleNamespace(monotonic=awake_clock))
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://test",
+        ) as client:
+            reply = await client.post(
+                "/v1/conversation",
+                headers={"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"},
+                json={"robot_ids": ids, "topic": "Compare notes", "utterances": 2},
+            )
+
+        counts = [owner._group_activity[robot_id]["sent_segments"] for robot_id in ids]
+        assert counts == ([2, 0] if later_clock_fails else [2, 2])
+        rows = [owner.group_activity_timeline(robot_id)[0] for robot_id in ids]
+        assert [row["sent_segments"] for row in rows] == counts
+        assert all(row["playback_verified"] is False for row in rows)
+        assert not owner.session_lock.locked()
+        assert not any(lock.locked() for lock in owner._speaker_locks.values())
+        assert calls[-1][0] == "/session" and calls[-1][1]["enabled"] is False
+
+        text = "First transmitted phrase. Second transmitted phrase."
+        assert last_receipt_at is not None
+        assert not owner.repeats_recent_group_line(ids[0], text)
+        if later_clock_fails:
+            assert reply.status_code == 500
+            assert [path for path, _ in calls][-3:] == ["/speak", "/interrupt", "/session"]
+            assert receipts == [(ids[0], f"I started to say (sent, playback unverified): {text}",
+                                 [ids[0]])]
+            assert not hub.spoken_history[ids[1]]
+            if clock_fault == "deadline":
+                assert aborted_at is not None
+                ((partial, stamp, source),) = hub.spoken_history[ids[0]]
+                assert partial == text and source == "mac_tts_transmitted_not_speaker_playback_ack"
+                assert last_receipt_at <= stamp < aborted_at
+            else:
+                assert not hub.spoken_history[ids[0]]
+        else:
+            assert reply.status_code == 200
+            assert reply.json()["transcript"] == [
+                {"robot_id": robot_id, "text": text} for robot_id in ids
+            ]
+            assert reply.json()["physical_playback_verified"] is False
+            assert owner.repeats_recent_group_line(ids[1], text)
+            assert not any(path == "/interrupt" for path, _ in calls)
+        assert faults_observed == {
+            "metadata": ["continuous"], "both": ["continuous", "continuous"],
+            "deadline": ["continuous"], "awake_metadata": ["awake"],
+            "awake_both": ["awake", "continuous"],
+        }[clock_fault]

@@ -27,7 +27,6 @@ def _check_fake_current_tool_owner(owner, robot_id, message):
 @pytest.mark.parametrize("cell_mv", [0, 2499, 2500, 3875, 4500, 4501])
 @pytest.mark.parametrize("fuel_valid", [True, False])
 async def test_power_status_no_impossible_voltage_enters_current_human_turn(cell_mv, fuel_valid):
-    recorded = []
 
     async def aux_status():
         return {"robot_id": "robot-01", "power": {
@@ -54,8 +53,6 @@ async def test_power_status_no_impossible_voltage_enters_current_human_turn(cell
         ), authorize=lambda: None,
         coordinator=lambda: coordinator,
         requested_tool_context=lambda request, robot_id: owner,
-        remember_tool_context=lambda owner, robot_id, kind, summary:
-            recorded.append((owner, robot_id, kind, summary)),
         native_pet_speech_policy=lambda *args: False,
         current_tool_context=_check_fake_current_tool_owner,
     )
@@ -71,15 +68,10 @@ async def test_power_status_no_impossible_voltage_enters_current_human_turn(cell
         assert result["reported_soc_centi"] is None
         assert result["raw_fuel_acquisition_seq"] is None
         assert result["charging_verified"] is False
-        assert recorded == [
-            (owner, "robot-01", "robot_status",
-             "WROOM fuel gauge unavailable; no verified charge or battery percentage"),
-        ]
         return
     if not 2500 <= cell_mv <= 4500:
         with pytest.raises(OperationError, match="Malformed WROOM auxiliary fuel"):
             await endpoint("robot-01", request)
-        assert recorded == []
         return
     result = await endpoint("robot-01", request)
     assert result["gauge_available"] is True
@@ -88,11 +80,6 @@ async def test_power_status_no_impossible_voltage_enters_current_human_turn(cell
     assert 25 <= result["raw_fuel_age_ms"] < 500
     assert result["sample_freshness_verified"] is False
     assert result["charging_verified"] is False
-    assert recorded == [
-        (owner, "robot-01", "robot_status",
-         f"WROOM fuel gauge reports 62.8% estimate and {cell_mv}mV "
-         f"(age {result['raw_fuel_age_ms']}ms); sample freshness and charging unverified"),
-    ]
 
 
 @pytest.mark.parametrize("cell_mv", [0, 2499, 2500, 3875, 4500, 4501])
@@ -159,7 +146,6 @@ async def test_power_status_route_rejects_missing_malformed_stale_and_expired_fu
 
     clock = 0.0
     monkeypatch.setattr(readonly_ctx.time, "monotonic", lambda: clock)
-    recorded = []
     power = {"fuel_valid": True, "fuel_seq": 9, "cell_mv": 3875, "soc_centi": 6275}
     if fuel_age_ms is not _MISSING:
         power["fuel_age_ms"] = fuel_age_ms
@@ -188,8 +174,6 @@ async def test_power_status_route_rejects_missing_malformed_stale_and_expired_fu
         ), authorize=lambda: None,
         coordinator=lambda: coordinator,
         requested_tool_context=lambda request, robot_id: owner,
-        remember_tool_context=lambda owner, robot_id, kind, summary:
-            recorded.append((owner, robot_id, kind, summary)),
         native_pet_speech_policy=lambda *args: False,
         current_tool_context=_check_fake_current_tool_owner,
     )
@@ -207,20 +191,11 @@ async def test_power_status_route_rejects_missing_malformed_stale_and_expired_fu
         assert result["reported_cell_mv"] == 3875
         assert result["reported_soc_centi"] == 6275
         assert result["raw_fuel_acquisition_seq"] == 9
-        assert recorded == [
-            (owner, "robot-01", "robot_status",
-             f"WROOM fuel gauge reports 62.8% estimate and 3875mV "
-             f"(age {expected_age}ms); sample freshness and charging unverified"),
-        ]
     else:
         assert result["gauge_available"] is False
         assert result["reported_cell_mv"] is None
         assert result["reported_soc_centi"] is None
         assert result["raw_fuel_acquisition_seq"] is None
-        assert recorded == [
-            (owner, "robot-01", "robot_status",
-             "WROOM fuel gauge unavailable; no verified charge or battery percentage"),
-        ]
 
 
 @pytest.mark.parametrize(

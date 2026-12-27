@@ -1087,6 +1087,9 @@ def _ground_latest_pickup(result: dict) -> dict | None:
     fact = {"source": "mac_pickup_job",
             "state": state if result.get("available") is True else "none",
             "physical_grasp_verified": False}
+    if (fact["state"] in ("failed", "cancelled")
+            and result.get("_desk_robot_pickup_hold_contact_low") is True):
+        fact["hold_unverified_reason"] = "jaw_contact_below_threshold"
     if fact["state"] == "succeeded":
         # Only the completed Job result identifies the target. The latest
         # success says nothing about a pickup of the other object.
@@ -1145,10 +1148,12 @@ def _ground_interaction_context(result: dict) -> dict | None:
     summary = result.get("model_context")
     if (result.get("persistent_memory_included") is not False
             or result.get("raw_media_included") is not False
-            or not isinstance(summary, str)):
+            or not isinstance(summary, str)
+            or len(summary) > 400):
         return None
+    # Mac already fits whole cues within 400 characters. Do not cut a reading.
     fact: dict = {"source": "transient_mac_events",
-                  "untrusted_summary": " ".join(summary.split())[:350]}
+                  "untrusted_summary": " ".join(summary.split())}
     host_stop = _blocked_host_stop_fact(result.get("host_stop_state"))
     if host_stop is not None:
         fact["host_stop_state"] = host_stop
@@ -1208,7 +1213,7 @@ def _ground_voice_context(result: dict) -> dict | None:
                 and witnessed is (source_robot == robot_id)):
             if recollection["kind"] in ("person", "hand", "key", "candy", "object", "scene"):
                 recollection["summary_source"] = "Operator edit of a camera guess"
-            elif kind == "peer_utterance" and witnessed is False:
+            elif kind in ("heard_human", "peer_utterance") and witnessed is False:
                 recollection["summary_source"] = "Operator edit, not verbatim speech"
         event_id = item.get("event_id")
         observed_at = item.get("observed_at")

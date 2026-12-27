@@ -163,33 +163,24 @@ def chunk_heard_transcript(
     return chunks
 
 
-def unpack_heard_queue_item(queued: tuple, *, now_us: int) -> tuple[str, str, int, int]:
-    if len(queued) == 4:
-        return queued
-    if len(queued) == 3:
-        event_id, transcript, accepted_at_us = queued
-        return event_id, transcript, accepted_at_us, accepted_at_us
-    # Compatibility with preexisting local queue fixtures.
-    event_id, transcript = queued
-    return event_id, transcript, now_us, now_us
+@dataclass(frozen=True, slots=True)
+class NativeHeardChunk:
+    event_id: str
+    transcript: str
+    accepted_at_us: int
+    audio_committed_at_us: int
+    voice_turn_generation: int
+    native_turn: int
 
-
-def build_heard_payload(
-    event_id: str,
-    transcript: str,
-    accepted_at_us: int,
-    audio_committed_at_us: int,
-    turn_generation: int | None,
-) -> dict[str, object]:
-    payload: dict[str, object] = {
-        "event_id": event_id,
-        "transcript": transcript,
-        "accepted_at_us": accepted_at_us,
-        "audio_committed_at_us": audio_committed_at_us,
-    }
-    if turn_generation is not None:
-        payload["voice_turn_generation"] = turn_generation
-    return payload
+    def payload(self) -> dict[str, object]:
+        return {
+            "event_id": self.event_id,
+            "transcript": self.transcript,
+            "accepted_at_us": self.accepted_at_us,
+            "audio_committed_at_us": self.audio_committed_at_us,
+            "voice_turn_generation": self.voice_turn_generation,
+            "native_turn": self.native_turn,
+        }
 
 
 def classify_heard_response(
@@ -473,12 +464,12 @@ def parse_camera_frame_headers(
     return None
 
 
-def clean_asr_transcript(raw_heard: object) -> str:
-    return (
-        " ".join(raw_heard.split())[:180]
-        if isinstance(raw_heard, str) and "\x00" not in raw_heard
-        else ""
-    )
+def clean_asr_transcript(raw_heard: object) -> tuple[str, bool]:
+    """Return the bounded overlap text and whether it can be quoted whole."""
+    if not isinstance(raw_heard, str) or "\x00" in raw_heard:
+        return "", False
+    text = " ".join(raw_heard.split())
+    return text[:180], len(text) <= 180
 
 
 def is_valid_audio_commit_item(item: object, turn_id: object) -> bool:

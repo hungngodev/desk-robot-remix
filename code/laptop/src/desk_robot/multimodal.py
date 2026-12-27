@@ -64,7 +64,7 @@ from .sleep_clock import (
     is_valid_clock_sample,
     validate_elapsed_with_sleep,
 )
-from .vision import OllamaScene, valid_visual_text
+from .vision import OllamaScene, OllamaVisionReplyError, valid_visual_text
 from .vision_admission import (
     FrameAdmissionDropped,
     LatestFrameAdmission,
@@ -3128,7 +3128,7 @@ class MultimodalOrchestrator:
             raise RuntimeError(
                 "Live visual analysis timed out; do not describe old scene"
             ) from exc
-        except (httpx.HTTPError, OSError) as exc:
+        except (httpx.HTTPError, OSError, OllamaVisionReplyError) as exc:
             if not admit_answer():
                 raise RuntimeError(
                     "Visual question or camera evidence invalidated"

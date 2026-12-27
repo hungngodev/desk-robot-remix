@@ -784,6 +784,76 @@ async def test_kokoro_session_rejects_unconfirmed_release_and_duplicate_devices(
 
 
 
+@pytest.mark.parametrize(("parts", "expected"), [
+    (("... ", "「…」 ", '"…" ', "?"), ()),
+    (("… ", "Chào bạn", "!", " Tiếp tục nhé", "?"), ("… Chào bạn!", "Tiếp tục nhé?")),
+    (("Chào bạn! ", '"…" ', "... "), ("Chào bạn!",)),
+    (("12", ".", " "), ("12.",)),
+    (("😀",), ("😀",)),
+])
+async def test_group_stream_does_not_complete_a_punctuation_only_turn(
+    settings, tmp_path, parts, expected,
+):
+    from desk_robot.memory import MemoryStore
+
+    requests = []
+    sent = []
+
+    def respond(request):
+        assert request.url.path == "/api/chat"
+        payload = json.loads(request.content)
+        assert payload["stream"] is True
+        requests.append(payload)
+        fragments = parts if len(requests) == 1 else ("Được rồi!",)
+        frames = [
+            {"message": {"role": "assistant", "content": part}, "done": False}
+            for part in fragments
+        ]
+        frames.append({"done": True, "done_reason": "stop"})
+        return httpx.Response(200, text="\n".join(map(json.dumps, frames)))
+
+    class Speaker:
+        @asynccontextmanager
+        async def session(self, _robots):
+            yield
+
+        async def say(self, robot, text):
+            sent.append((robot.id, text))
+
+        async def interrupt(self, _robot):
+            pass
+
+    from desk_robot.config import ModelEndpointConfig
+
+    ids = ["robot-01", "robot-02"]
+    store = MemoryStore(tmp_path, ids)
+    model = SimpleNamespace(
+        model_endpoint=ModelEndpointConfig(url="http://ollama.local:11434", model="local"),
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        c = Conversation(settings, OllamaChat(model, client), Speaker(), memory=store)
+        if expected:
+            result = await c.run(ids, "Talk naturally", 2)
+            assert [row["robot_id"] for row in result] == ids
+            assert result[0]["text"] == " ".join(expected)
+        else:
+            with pytest.raises(RuntimeError, match="empty streamed speech"):
+                await c.run(ids, "Talk naturally", 2)
+
+    await asyncio.wait_for(c.memory_admission.drain(), timeout=5)
+    if expected:
+        assert sent == [*(("robot-01", text) for text in expected), ("robot-02", "Được rồi!")]
+        assert len(requests) == 2 and store.recent("robot-01")
+    else:
+        assert not sent and len(requests) == 1
+        assert all(not store.recent(robot_id) for robot_id in ids)
+        assert not any(
+            message["role"] == "assistant"
+            for history in c.histories.values()
+            for message in history
+        )
+
+
 @pytest.mark.parametrize("reason", ["stop", None])
 async def test_ollama_normal_terminal_reason_or_legacy_absence_completes(reason):
     terminal = {

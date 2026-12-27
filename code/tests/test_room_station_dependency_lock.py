@@ -125,15 +125,7 @@ def test_xiao_resolved_toolchain(tmp_path, fault):
             verify_xiao_toolchain(tmp_path, target)
 
 
-@pytest.mark.parametrize(
-    'fault',
-    [
-        'none', 'missing', 'extra', 'duplicate', 'version',
-        'uri', 'sha', 'owner', 'missing_owner_spec', 'lock_owner_missing',
-    ],
-)
-def test_room_station_resolved_inventory(tmp_path, fault):
-    lock = copy.deepcopy(LOCK)
+def _locked_inventory_packages(lock):
     owners = lock['transitive_registry_owners']
     assert owners.keys() == lock['transitive_libraries'].keys()
     packages = []
@@ -147,6 +139,19 @@ def test_room_station_resolved_inventory(tmp_path, fault):
         {'name': name, 'version': version, 'spec': {'owner': owners[name]}}
         for name, version in lock['transitive_libraries'].items()
     )
+    return packages
+
+
+@pytest.mark.parametrize(
+    'fault',
+    [
+        'none', 'missing', 'extra', 'duplicate', 'version',
+        'uri', 'sha', 'owner', 'missing_owner_spec', 'lock_owner_missing',
+    ],
+)
+def test_room_station_resolved_inventory(tmp_path, fault):
+    lock = copy.deepcopy(LOCK)
+    packages = _locked_inventory_packages(lock)
     if fault == 'missing':
         packages.pop()
     elif fault == 'extra':
@@ -270,6 +275,34 @@ def test_room_station_cli_reports_missing_profile_inventory(
             f"pio run -d code/firmware/room_station -e {environment}"
         )
     assert err == expected + '\n'
+
+
+def test_room_station_cli_names_incomplete_inventory(tmp_path):
+    script = tmp_path / 'scripts/verify_room_station_dependencies.py'
+    script.parent.mkdir()
+    script.write_bytes((CODE / 'scripts' / script.name).read_bytes())
+    (tmp_path / 'toolchain-lock.json').write_text(json.dumps({'room_station': LOCK}))
+    root = tmp_path / 'firmware/room_station/.pio/libdeps'
+    complete, incomplete = 'xiao_nrf52840_room_bench', 'xiao_nrf52840_room_full'
+    packages = _locked_inventory_packages(LOCK)
+    for name, inventory in ((complete, packages), (incomplete, packages[:-1])):
+        for index, item in enumerate(inventory):
+            directory = root / name / str(index)
+            directory.mkdir(parents=True)
+            (directory / '.piopm').write_text(json.dumps(item), encoding='utf-8')
+
+    result = subprocess.run(
+        [sys.executable, str(script), complete, incomplete],
+        capture_output=True, text=True, timeout=10,
+    )
+
+    assert result.returncode == 1
+    assert result.stdout.splitlines() == [f'Room station library inventory verified: {complete}']
+    assert result.stderr == (
+        f'Room station dependency inventory is incomplete for {incomplete}. '
+        f'Missing libraries: {[packages[-1]["name"]]}. '
+        'Follow the locked preinstall and build steps in code/firmware/room_station/README.md.\n'
+    )
 
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["inherit", "override"])

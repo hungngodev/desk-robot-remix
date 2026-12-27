@@ -134,18 +134,19 @@ def _camera_state(
     *,
     simulation: bool,
     host_blocked: bool,
-    camera_ready: bool | None,
-    camera_blockers: tuple[str, ...],
+    head_reachable: bool,
+    consent_enabled: bool,
 ) -> CapabilityState:
     if host_blocked:
         return CapabilityState(False, "fault", ("host_stop_blocked",))
-    blockers = list(camera_blockers)
-    if not blockers and camera_ready is not True:
-        blockers.append("camera_consent_disabled" if not simulation else "camera_unavailable")
-    unique = tuple(dict.fromkeys(blockers))
-    if not unique:
-        return CapabilityState(True, "ready", ())
-    return CapabilityState(False, _classify_status(unique), unique)
+    blockers = []
+    if not head_reachable:
+        blockers.append("camera_head_unavailable")
+    if not simulation and not consent_enabled:
+        blockers.append("camera_consent_disabled")
+    if blockers:
+        return CapabilityState(False, "unavailable", tuple(blockers))
+    return CapabilityState(True, "ready")
 
 
 def _spatial_state(
@@ -200,8 +201,8 @@ def derive_capability_readiness(
     *,
     mode: str = "hardware",
     host_stop: Mapping[str, object] | None = None,
-    camera_ready: bool | None = None,
-    camera_blockers: tuple[str, ...] = (),
+    camera_head_reachable: bool,
+    camera_consent_enabled: bool,
     spatial_summary: Mapping[str, object] | None = None,
     dock_inhibited: bool = False,
     dock_setup_blockers: tuple[str, ...],
@@ -245,8 +246,8 @@ def derive_capability_readiness(
     camera = _camera_state(
         simulation=simulation,
         host_blocked=host_blocked,
-        camera_ready=camera_ready,
-        camera_blockers=camera_blockers,
+        head_reachable=camera_head_reachable,
+        consent_enabled=camera_consent_enabled,
     )
     spatial = _spatial_state(spatial_summary, host_blocked=host_blocked)
     dock = _dock_state(

@@ -28,7 +28,6 @@ from .memory import (
     match_curated_fact,
     voice_recall_local_window,
     voice_recall_scope,
-    voice_recall_time_scope,
 )
 from .object_targets import ObjectEvidence, valid_object_evidence
 
@@ -680,8 +679,7 @@ async def proactive_memory_recall_receipt(
     # Cancellation retires the caller, not a running SQLite worker. Only the
     # caller may start the next query, under the original deadline and grants.
     read = conversation._run_tracked_memory_read
-    speech_scope, query = voice_recall_scope(clean_query or None)
-    time_scope, query = voice_recall_time_scope(query)
+    speech_scope, time_scope, query = voice_recall_scope(clean_query or None)
     kwargs = {"own_only": own_only, "limit": 4 if query is None and clean_exclude else 3}
     if speech_scope is not None:
         kwargs["speech_scope"] = speech_scope

@@ -24,6 +24,7 @@ from .brain_context import (
 )
 from .config import RobotConfig, Settings, is_local_endpoint, quiet_hours_active
 from .conversation_consent import GroupContextConsent
+from .json_strict import is_finite_number
 from .memory import Memory, MemoryStore, MemoryWriteSealed
 from .memory_worker import MemoryAdmissionController, MemoryWriteBackpressure
 from .private_files import read_private_text, replace_private_text
@@ -332,9 +333,8 @@ class Conversation:
             until = entry["until_wall"]
             event_ids = entry["event_ids"]
             if (
-                type(until) not in (int, float)
-                or not math.isfinite(float(until))
-                or float(until) <= 0.0
+                not is_finite_number(until)
+                or until <= 0.0
                 or not isinstance(event_ids, list)
                 or len(event_ids) > 32
                 or any(not isinstance(eid, str) or not eid.strip() for eid in event_ids)
@@ -409,18 +409,6 @@ class Conversation:
             getLogger(__name__).warning("Could not prune expired timed quiet state")
         return False
 
-    def _track_memory_read(self, future: asyncio.Future) -> asyncio.Future:
-        reads = self.__dict__.setdefault("_in_flight_memory_reads", set())
-        reads.add(future)
-
-        def _retire(done: asyncio.Future) -> None:
-            reads.discard(done)
-            if not done.cancelled():
-                done.exception()
-
-        future.add_done_callback(_retire)
-        return future
-
     def has_pending_memory_reads(self) -> bool:
         reads = self._in_flight_memory_reads
         return bool(reads and any(not future.done() for future in reads))
@@ -446,12 +434,29 @@ class Conversation:
             raise RuntimeError("Memory read admission capacity reached")
         self._memory_read_pending = pending + 1
         try:
-            async with sem:
+            await sem.acquire()
+            try:
                 task = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
-                self._track_memory_read(task)
-                return await asyncio.shield(task)
-        finally:
+            except BaseException:
+                sem.release()
+                raise
+        except BaseException:
             self._memory_read_pending -= 1
+            raise
+
+        reads = self._in_flight_memory_reads
+        reads.add(task)
+
+        def retire(done: asyncio.Task) -> None:
+            # Caller cancellation does not stop the SQLite worker.
+            reads.discard(done)
+            sem.release()
+            self._memory_read_pending -= 1
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(retire)
+        return await asyncio.shield(task)
 
     def speaker_lock_for(self, device_id: str) -> asyncio.Lock:
         """Return the asyncio.Lock scoped strictly to one physical device_id."""
@@ -1231,7 +1236,7 @@ class Conversation:
 
         last_audio_robot: RobotConfig | None = None
 
-        async def say_group(robot: RobotConfig, text: str) -> tuple[float, float]:
+        async def say_group(robot: RobotConfig, text: str) -> tuple[float, float] | None:
             def mark_transmission() -> None:
                 nonlocal last_audio_robot
                 self.pending_social_owner = None
@@ -1242,12 +1247,14 @@ class Conversation:
                 robot, text, consent_still_valid,
                 transmission_started=mark_transmission,
             )
-            # Capture the send, not the next stream read or SQLite completion.
-            sent_clocks = time.monotonic(), continuous_monotonic()
+            # Count the matched bridge submission even if its freshness stamp fails.
+            record["last_sent_clocks"] = None
             completed_segments.append(text)
             record["sent_segments"] += 1
-            stamp_activity(record)
-            record_sent_attention(robot.id, text)
+            sent_clocks = stamp_activity(record)
+            if sent_clocks is not None:
+                record["last_sent_clocks"] = sent_clocks
+                record_sent_attention(robot.id, text, *sent_clocks)
             if origin == "autonomous_social" and segment_sent is not None:
                 segment_sent(robot.id)
             return sent_clocks
@@ -1264,12 +1271,15 @@ class Conversation:
         epoch = self._group_activity_epoch
         topic_excerpt = evidence_excerpt(topic, limit=100)
 
-        def stamp_activity(record: dict) -> None:
-            record["updated_at"] = time.monotonic()
+        def stamp_activity(record: dict) -> tuple[float, float] | None:
             try:
-                record["updated_continuous_at"] = continuous_monotonic()
+                stamp = time.monotonic(), continuous_monotonic()
             except OSError:
-                record["updated_continuous_at"] = None
+                stamp = None
+            if stamp is not None and not all(map(is_valid_clock_sample, stamp)):
+                stamp = None
+            record["updated_at"], record["updated_continuous_at"] = stamp or (None, None)
+            return stamp
 
         for robot in robots:
             self._group_activity[robot.id] = {
@@ -1283,7 +1293,9 @@ class Conversation:
         attention = self.attention
         attention_tokens: dict[str, int] = {}
 
-        def record_sent_attention(robot_id: str, spoken: str) -> None:
+        def record_sent_attention(
+            robot_id: str, spoken: str, sent_at: float, continuous_at: float,
+        ) -> None:
             # Attention is optional telemetry, not part of the audio receipt.
             # A broken callback must not turn transmitted speech into failure
             # or cancel the next legitimate group turn.
@@ -1292,7 +1304,7 @@ class Conversation:
             try:
                 sent = getattr(attention, "sent", None)
                 if callable(sent):
-                    sent(robot_id, spoken, time.monotonic())
+                    sent(robot_id, spoken, sent_at, continuous_at=continuous_at)
             except Exception:
                 self.attention_failures += 1
 
@@ -1532,6 +1544,7 @@ class Conversation:
                             if not consent_still_valid():
                                 raise RuntimeError("Group conversation consent revoked")
                             if (origin == "operator" and consent.room_generation is None
+                                    and sent_clocks is not None
                                     and (self.settings.mode != "hardware" or sharing_at_start)
                                     and self._private_memory_generation[robot.id]
                                     == memory_generation[robot.id]):
@@ -1611,11 +1624,12 @@ class Conversation:
                             confirmed_text = join_spoken_segments(completed_segments)
                             hub = getattr(self.multimodal, "hub", None)
                             remember = getattr(hub, "remember_spoken", None)
-                            if callable(remember):
+                            send_clocks = record.get("last_sent_clocks")
+                            if callable(remember) and send_clocks is not None:
                                 try:
                                     remember(
                                         current_robot.id, confirmed_text[:200],
-                                        time.monotonic(),
+                                        send_clocks[0],
                                     )
                                 except Exception:
                                     # Best-effort RAM context must never mask
@@ -1657,14 +1671,17 @@ class Conversation:
                 hub = getattr(self.multimodal, "hub", None)
                 remember = getattr(hub, "remember_spoken", None)
                 if callable(remember):
-                    now = time.monotonic()
                     for turn in transcript:
+                        send_record = self._group_activity[turn["robot_id"]]
+                        send_clocks = send_record.get("last_sent_clocks")
+                        if send_clocks is None:
+                            continue  # A group completion clock cannot date an earlier send.
                         text = turn["text"]
                         if isinstance(text, str) and "\x00" not in text:
                             # Match the live recorder's stored excerpt without
                             # dropping its validation of invalid text.
                             text = " ".join(text.split())[:200]
-                        remember(turn["robot_id"], text, now)
+                        remember(turn["robot_id"], text, send_clocks[0])
             return transcript
         except asyncio.CancelledError:
             outcome = "interrupted"
@@ -1747,9 +1764,11 @@ class Conversation:
         admission_check: Callable[[], bool] | None = None,
         deliberate: bool = False,
         claim_deadline: dict[str, object] | None = None,
+        on_transmitted: Callable[[], None] | None = None,
     ) -> bool:
         """Reuse exactly one speaker/session owner for optional autonomous remarks.
 
+        Report successful transmission before lease release, not physical playback.
         The caller owns cancellation on quiet/user speech. This method deliberately
         cannot make the model's audio bypass the same exclusive bridge lease used
         for robot-to-robot group conversation.
@@ -1832,6 +1851,8 @@ class Conversation:
                             raise RuntimeError(
                                 "Proactive speech permission revoked during transmission"
                             )
+                        if on_transmitted is not None:
+                            on_transmitted()
                     except BaseException:
                         # A failed WAV/Opus transfer, not just cancellation,
                         # can leave already queued audio in the XIAO decoder.

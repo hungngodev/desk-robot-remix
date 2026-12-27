@@ -8,12 +8,17 @@ from __future__ import annotations
 
 import asyncio
 import re
+import unicodedata
 from collections.abc import AsyncIterable, AsyncIterator
 
 from .json_strict import loads_strict
 
 _NAME_ABBREVIATIONS = re.compile(r"\b(?:(?i:Mr|Mrs|Ms|Dr|Prof|TS|ThS|GS|PGS)|TP)\.\Z")
 _END = re.compile(r"""(?:[.!?。！？]+|…+)["'”’»」』）)\]}]*""")
+
+
+class OllamaStreamProviderError(RuntimeError):
+    """Ollama reported a service failure after accepting the HTTP stream."""
 
 
 class _SpeechSegment(str):
@@ -36,10 +41,20 @@ def join_spoken_segments(segments: list[str]) -> str:
     return "".join(parts)
 
 
-def _cut(buffer: str, target: int) -> tuple[str, str] | None:
+def _first_speech_char(text: str) -> int | None:
+    """Letters, numbers and symbols (including emoji) can carry an utterance."""
+    return next(
+        (index for index, char in enumerate(text) if unicodedata.category(char)[0] in "LNS"),
+        None,
+    )
+
+
+def _cut(buffer: str, target: int, first_speech: int | None) -> tuple[str, str] | None:
+    if first_speech is None:
+        return None
     # Keep closing quotes with the sentence even across frames. A final mark
     # needs one more character (or validated EOF); ASCII periods can be decimals.
-    for mark in _END.finditer(buffer):
+    for mark in _END.finditer(buffer, first_speech):
         end = mark.end()
         if end == len(buffer):
             break
@@ -52,7 +67,9 @@ def _cut(buffer: str, target: int) -> tuple[str, str] | None:
     # The preceding sentence's gap is neither a word nor part of the TTS budget.
     start = len(buffer) - len(buffer.lstrip())
     if len(buffer) >= start + target:
-        for end in range(min(len(buffer) - 1, start + target), start + target // 2, -1):
+        for end in range(
+            min(len(buffer) - 1, start + target), max(first_speech, start + target // 2), -1,
+        ):
             if (buffer[end] == " " and not buffer[end - 1].isspace()
                     and not _NAME_ABBREVIATIONS.search(buffer, 0, end)):
                 return buffer[:end], buffer[end:]
@@ -71,6 +88,7 @@ async def ollama_speech_segments(
     if not 30 <= target <= 300 or not 1 <= max_total <= 5000:
         raise ValueError("Invalid streaming speech limits")
     buffered = ""
+    first_speech: int | None = None
     count = 0
     emitted = False
     done = False
@@ -87,8 +105,9 @@ async def ollama_speech_segments(
             raise RuntimeError("Malformed Ollama streaming frame") from exc
         if not isinstance(packet, dict):
             raise RuntimeError("Ollama streaming frame must be an object")
-        if packet.get("error"):
-            raise RuntimeError("Ollama streaming provider error")
+        if error := packet.get("error"):
+            error_type = OllamaStreamProviderError if isinstance(error, str) else RuntimeError
+            raise error_type("Ollama streaming provider error")
         if "done" in packet and type(packet["done"]) is not bool:
             raise RuntimeError("Ollama streaming completion marker invalid")
         # done=True means the HTTP stream ended, not necessarily that the
@@ -124,23 +143,29 @@ async def ollama_speech_segments(
             fragment.encode("utf-8")
         except UnicodeEncodeError as exc:
             raise RuntimeError("Ollama streaming content is not valid UTF-8") from exc
+        if first_speech is None:
+            # Scan new text only; a long punctuation prefix may span many frames.
+            if (speech := _first_speech_char(fragment)) is not None:
+                first_speech = len(buffered) + speech
         buffered += fragment
         if packet.get("done") is True:
             # Hold all remaining speech until EOF validates the terminal frame.
             # Earlier nonterminal sentences still stream incrementally.
             done = True
             continue
-        while (piece := _cut(buffered, target)) is not None:
+        while (piece := _cut(buffered, target, first_speech)) is not None:
             sentence, buffered = piece
+            first_speech = _first_speech_char(buffered)
             emitted = True
             yield _SpeechSegment(sentence)
     if not done:
         raise RuntimeError("Ollama streaming response ended without done marker")
-    while (piece := _cut(buffered, target)) is not None:
+    while (piece := _cut(buffered, target, first_speech)) is not None:
         sentence, buffered = piece
+        first_speech = _first_speech_char(buffered)
         emitted = True
         yield _SpeechSegment(sentence)
-    if tail := _SpeechSegment(buffered):
-        yield tail
+    if first_speech is not None:
+        yield _SpeechSegment(buffered)
     elif not emitted:
         raise RuntimeError("Ollama returned empty streamed speech")

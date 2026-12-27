@@ -919,6 +919,8 @@ def main() -> None:
     args = p.parse_args()
     if args.action == "doctor" and args.robot is not None and not (args.live or args.look):
         p.error("--robot requires --live or --look")
+    if args.action == "serve" and not 0 <= args.port <= 65535:
+        p.error("--port must be between 0 and 65535")
     exit_diagnostic = None
     try:
         if args.action == "setup":

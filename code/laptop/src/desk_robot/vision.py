@@ -524,6 +524,10 @@ class SceneChange:
     confidence: float
 
 
+class OllamaVisionReplyError(ValueError):
+    """A local Ollama vision response violates the expected output contract."""
+
+
 class OllamaScene:
     """Reuse the already configured local Ollama server for two-frame semantics.
 
@@ -659,14 +663,14 @@ class OllamaScene:
         )
         data = await self._model_reply(prompt, frames, token_budget=180)
         if data is None:
-            raise ValueError("Invalid visual model answer")
+            raise OllamaVisionReplyError("Invalid visual model answer")
         supported = data.get("visually_supported")
         confidence = data.get("confidence")
         answer = data.get("answer")
         if (type(supported) is not bool or type(confidence) not in (int, float)
                 or not 0 <= confidence <= 1 or not math.isfinite(confidence)
                 or not valid_visual_text(answer, 1, 400)):
-            raise ValueError("Unbounded or malformed local vision answer")
+            raise OllamaVisionReplyError("Unbounded or malformed local vision answer")
         if not supported or confidence < 0.65:
             return "I can't tell from my camera right now."
         return answer.strip()

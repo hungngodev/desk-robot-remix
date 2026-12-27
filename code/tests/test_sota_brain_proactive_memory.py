@@ -1109,6 +1109,7 @@ async def test_voice_and_proactive_recall_keep_negated_corrections(
         )):
             stamp = time.monotonic_ns() // 1000
             heard = client.post(f"/v1/pet/{robot}/omni-heard", json={
+                "native_turn": 0,
                 "event_id": f"omni_aaaaaaaaaaaa_{i:020x}", "transcript": text,
                 "accepted_at_us": stamp, "audio_committed_at_us": stamp,
             })
@@ -1164,7 +1165,7 @@ async def test_native_omni_memory_tools_work_without_live_camera_consent(monkeyp
 
     called_routes: list[str] = []
 
-    async def fake_call(_conn, route, _payload):
+    async def fake_call(_conn, route, _payload, *, native_recall_turn=None):
         called_routes.append(route)
         return {
             "robot_id": "robot-01",

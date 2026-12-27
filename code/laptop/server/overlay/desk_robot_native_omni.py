@@ -40,7 +40,7 @@ from desk_robot_omni_http_protocol import (
 )
 from desk_robot_omni_mac import (
     LiveContextPolicy,
-    build_heard_payload,
+    NativeHeardChunk,
     build_live_context_instructions,
     build_spoken_payload,
     camera_frame_is_fresh,
@@ -55,7 +55,6 @@ from desk_robot_omni_mac import (
     parse_omni_context_policy,
     parse_ws_output_delta,
     resolve_live_context_policy,
-    unpack_heard_queue_item,
     validate_live_context_response,
     validate_tool_scene_response,
 )
@@ -85,6 +84,7 @@ from desk_robot_voice_intents import (
 )
 from desk_robot_voice_intents import (
     addressed_to_other_pet,
+    continuous_clock_supported,
     continuous_monotonic,
     elapsed_with_sleep,
     fuel_sample_fresh,
@@ -368,6 +368,11 @@ def _preroll_continuous_time() -> float | None:
         return None
 
 
+def _forwarded_media_time() -> float | None:
+    """Sample optional, suspend-aware readiness timing, not transport authority."""
+    return _preroll_continuous_time() if continuous_clock_supported() else None
+
+
 def mark_human_onset_for_preroll(device: str) -> bool:
     """Freeze staged pre-roll at confirmed human onset for once-ordered flush."""
     import desk_robot_bridge as bridge
@@ -479,6 +484,16 @@ def status(device: str) -> dict:
         s._head_i2s_prefix.committed_ms
         if s._head_playback_current(s._generation) else 0
     )
+    # The receipt stamps and this sample already include host sleep.
+    now = _forwarded_media_time()
+    mic_age = (
+        elapsed_with_sleep(s._last_mic_forwarded_at, now_mono=now)
+        if now is not None and s._last_mic_forwarded_at is not None else None
+    )
+    video_age = (
+        elapsed_with_sleep(s._last_video_forwarded_at, now_mono=now)
+        if now is not None and s._last_video_forwarded_at is not None else None
+    )
     return {
         "native_omni_enabled": True,
         "native_backend_connected": s.connected and not s.closed,
@@ -491,8 +506,7 @@ def status(device: str) -> dict:
         "mic_frames_forwarded": s.audio_frames,
         "native_quiet_pcm_frames_forwarded": s.quiet_pcm_frames,
         "microphone_last_forwarded_age_ms": (
-            round((time.monotonic() - s._last_mic_forwarded_at) * 1000)
-            if s._last_mic_forwarded_at is not None else None
+            round(mic_age * 1000) if mic_age is not None else None
         ),
         "native_model_listen_decisions": s.native_listen_decisions,
         "microphone_last_frame_age_ms": (
@@ -502,9 +516,8 @@ def status(device: str) -> dict:
         "continuous_av_input_receiving": (
             s.connected and not s.closed
             and s._camera_stream_connected
-            and s._last_mic_forwarded_at is not None
-            and 0 <= time.monotonic() - s._last_mic_forwarded_at < 1.5
-            and 0 <= time.monotonic() - s._last_video_forwarded_at < 2.5
+            and mic_age is not None and mic_age < 1.5
+            and video_age is not None and video_age < 2.5
         ),
         "jpeg_frames_forwarded": s.video_frames_forwarded,
         "camera_frames_selected": s.video_frames_selected,
@@ -783,8 +796,7 @@ class NativeOmniSession:
         self.native_tool_audio_sent = 0
         self.native_tool_speech_errors = 0
         self._heard_session = uuid.uuid4().hex[:12]
-        queue_item = tuple[str, str] | tuple[str, str, int] | tuple[str, str, int, int]
-        self._heard_queue: asyncio.Queue[queue_item] = asyncio.Queue(maxsize=12)
+        self._heard_queue: asyncio.Queue[NativeHeardChunk] = asyncio.Queue(maxsize=12)
         # Native replies share Mac's existing live timeline only AFTER Opus
         # and TTS STOP were sent. Never persist model text as heard speech.
         self._spoken_queue: asyncio.Queue[tuple[str, str, int]] = (
@@ -801,7 +813,6 @@ class NativeOmniSession:
         self.native_spoken_context_delivered = 0
         self.native_spoken_context_dropped = 0
         self._heard_seen: deque[str] = deque(maxlen=128)
-        self._heard_turn_generations: dict[str, int] = {}
         self.heard_memories_stored = 0
         self.heard_memories_dropped = 0
         self.heard_live_delivered = 0
@@ -815,7 +826,7 @@ class NativeOmniSession:
         self._video_turn_started_us = 0
         self._last_video_sent_receipt_us: int | None = None
         self._last_video_selected_at = float("-inf")
-        self._last_video_forwarded_at = float("-inf")
+        self._last_video_forwarded_at: float | None = None
         self.video_frames_selected = 0
         self.video_frames_skipped_static = 0
         self.video_frames_skipped_duplicate = 0
@@ -1402,36 +1413,29 @@ class NativeOmniSession:
             self.heard_memories_dropped += len(pending)
             return
         for event_id, part in pending:
-            self._heard_queue.put_nowait((
-                event_id, part, accepted_at_us,
-                self._accepted_audio_committed_at_us or accepted_at_us,
+            self._heard_queue.put_nowait(NativeHeardChunk(
+                event_id=event_id,
+                transcript=part,
+                accepted_at_us=accepted_at_us,
+                audio_committed_at_us=self._accepted_audio_committed_at_us or accepted_at_us,
+                voice_turn_generation=turn_generation,
+                native_turn=self._readonly_turn,
             ))
             self._heard_seen.append(event_id)
-            self._heard_turn_generations[event_id] = turn_generation
 
     async def _persist_heard(self, http: aiohttp.ClientSession) -> None:
         """Deliver uncertain ASR for live RAM context or opt-in disk memory."""
         url = _pet_coordinator_url(self.robot, "omni-heard")
         while not self.closed:
-            event_id, transcript, accepted_at_us, audio_committed_at_us = unpack_heard_queue_item(
-                await self._heard_queue.get(), now_us=time.monotonic_ns() // 1000,
-            )
-            turn_generation = self._heard_turn_generations.pop(event_id, None)
-            current_generation = self._voice_turn_generation()
-            if (
-                current_generation is None
-                or (turn_generation is not None and current_generation != turn_generation)
-            ):
+            chunk = await self._heard_queue.get()
+            if self._voice_turn_generation() != chunk.voice_turn_generation:
                 self.heard_memories_dropped += 1
                 continue
-            payload = build_heard_payload(
-                event_id, transcript, accepted_at_us, audio_committed_at_us, turn_generation,
-            )
             try:
                 async with http.post(
                     url,
                     headers={"Authorization": f"Bearer {self.token}"},
-                    json=payload,
+                    json=chunk.payload(),
                     timeout=aiohttp.ClientTimeout(total=2),
                 ) as response:
                     if response.status in (401, 403):
@@ -1863,7 +1867,7 @@ class NativeOmniSession:
             return
         spoken = (data.get("spoken") or data.get("text", "")) if data else ""
         text = " ".join(spoken[:280].split())
-        question = self._last_human_transcript[:180] if direct_reply and text else ""
+        question = self._last_human_transcript if direct_reply and text else ""
         self._tool_dialogue.append((
             time.monotonic(), question, text if len(spoken) <= 280 else "", "",
         ))
@@ -1878,7 +1882,7 @@ class NativeOmniSession:
         expected_gen, question, spoken_text, visual_target = entry
         if expected_gen == generation:
             self._tool_dialogue.append(
-                (time.monotonic(), question[:180], spoken_text, visual_target)
+                (time.monotonic(), question, spoken_text, visual_target)
             )
             self._queue_sent_text(response_id, spoken_text[:200])
 
@@ -2014,11 +2018,11 @@ class NativeOmniSession:
                 timing.record("intent_to_tool_model_request_ms", timing.intent_at, model_started)
             timing.record("tool_model_request_to_pcm_ms", model_started, pcm_ready_at)
             timing.pcm_ready = (response_id, epoch, pcm_ready_at, "tool")
-            # Keep the user's preceding real question even when the model
-            # returns valid audio but omits a text choice. Never fabricate
-            # a spoken transcript from a WAV payload.
+            # Preserve a complete prior question even for an audio-only reply,
+            # without turning a clipped detail into a quoted ASR question.
+            question, complete = clean_asr_transcript(transcript)
             self._tool_reply_pending[response_id] = (
-                epoch, "" if visual_target and len(transcript) > 180 else transcript[:180],
+                epoch, question if complete else "",
                 " ".join(generated_text.split())
                 if 1 <= len(generated_text) <= 280 else "",
                 visual_target,
@@ -2266,6 +2270,11 @@ class NativeOmniSession:
                     return None
                 if elapsed is None or elapsed >= READONLY_BATCH_MAX_AGE_S:
                     return None
+                if route == "voice-context":
+                    return await call(
+                        self.conn, route, payload,
+                        native_recall_turn=f"{self._heard_session}:{request_turn}",
+                    )
                 return await call(self.conn, route, payload)
 
             scheduler = getattr(self, "_tool_scheduler", None)
@@ -2840,7 +2849,7 @@ class NativeOmniSession:
                                 self.video_frames_skipped_static += 1
                 # An ended subscription is NOT a valid last scene.
                 self._camera_stream_connected = False
-                self._last_video_forwarded_at = float("-inf")
+                self._last_video_forwarded_at = None
                 self.latest_jpeg = None
                 self.latest_frame_continuous_time = None
                 self._latest_frame_receipt_us = None
@@ -3014,7 +3023,8 @@ class NativeOmniSession:
                 await asyncio.wait_for(self._send(event), timeout=1.5)
             finally:
                 self._submitting_audio = None
-            self._last_mic_forwarded_at = time.monotonic()
+            forwarded_at = _forwarded_media_time()
+            self._last_mic_forwarded_at = forwarded_at
             self.audio_frames += 1
             if not packet.speech:
                 # Count only PCM successfully submitted to the model, not
@@ -3026,7 +3036,7 @@ class NativeOmniSession:
             # one-second audio unit; do not offer the same receipt again.
             if event.get("video_frames"):
                 self._last_video_sent_receipt_us = receipt
-                self._last_video_forwarded_at = time.monotonic()
+                self._last_video_forwarded_at = forwarded_at
                 self.video_frames_forwarded += 1
             if packet.peer_turn is not self._peer_turn:
                 continue  # An onset during send retired this packet's commit authority.
@@ -3207,7 +3217,7 @@ class NativeOmniSession:
             return
         if not self._accept_current_audio_item(event):
             return
-        heard = clean_asr_transcript(event.get("transcript"))
+        heard, complete = clean_asr_transcript(event.get("transcript"))
         overlap_key = getattr(self, "_active_overlap_key", None)
         if overlap_key is not None and _overlap_arbiter is not None:
             import desk_robot_bridge as bridge
@@ -3257,7 +3267,7 @@ class NativeOmniSession:
                 self._clear_overlap_state()
                 return
         if heard:
-            self._last_human_transcript = heard
+            self._last_human_transcript = heard if complete else ""
         self._accept_heard_transcript(event)
         if self._queue_readonly_tool(event):
             self._voice_timing.intent(

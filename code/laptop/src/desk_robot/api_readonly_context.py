@@ -63,7 +63,7 @@ def _active_robot_activity(jobs: object, robot_id: str) -> str:
 
 def register_readonly_context_routes(
     app: FastAPI, settings: Settings, *, authorize, coordinator,
-    requested_tool_context, remember_tool_context, current_tool_context,
+    requested_tool_context, current_tool_context,
     native_pet_speech_policy,
 ) -> None:
     @app.get("/v1/pet/{robot_id}/power-status",
@@ -123,7 +123,9 @@ def register_readonly_context_routes(
             min(FUEL_SAMPLE_MAX_AGE_MS - 1, int(fuel_age_ms + elapsed_ms))
             if fresh else None
         )
-        result = {
+        # The typed tool receipt keeps its acquisition age for native speech.
+        # Do not copy numeric fuel into the generic, longer-lived status cue.
+        return {
             "robot_id": robot_id,
             "gauge_available": fresh,
             "reported_cell_mv": cell if fresh else None,
@@ -137,15 +139,6 @@ def register_readonly_context_routes(
             "charging_authorized": False,
             "source": "wroom_aux_fuel_gauge_raw_unqualified",
         }
-        if fresh:
-            summary = (
-                f"WROOM fuel gauge reports {soc / 100:.1f}% estimate and "
-                f"{cell}mV (age {effective_age_ms}ms); sample freshness and charging unverified"
-            )
-        else:
-            summary = "WROOM fuel gauge unavailable; no verified charge or battery percentage"
-        remember_tool_context(owner, robot_id, "robot_status", summary)
-        return result
 
     @app.get("/v1/pet/{robot_id}/interaction-context",
              dependencies=[Depends(authorize)])

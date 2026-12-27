@@ -110,8 +110,9 @@ def test_stale_ambient_age_never_generates_new_tool_fact(sensor, age):
 
 
 @pytest.mark.parametrize("sensor", ["climate", "bmp280"])
-def test_fresh_ambient_once_then_duplicate_and_replay_remain_silent(sensor):
-    first = _climate() if sensor == "climate" else _bmp()
+@pytest.mark.parametrize("initial,next_seq", [(12, 13), (0xffffffff, 1)])
+def test_fresh_ambient_once_then_duplicate_and_replay_remain_silent(sensor, initial, next_seq):
+    first = _climate(seq=initial) if sensor == "climate" else _bmp(seq=initial)
     app, data, heard, owner = _route({sensor: first})
     with TestClient(app) as client:
         def request():
@@ -124,12 +125,14 @@ def test_fresh_ambient_once_then_duplicate_and_replay_remain_silent(sensor):
         assert heard[0][:3] == (owner, "robot-01", "sensor_telemetry")
         assert f"seq={first['seq']}" in heard[0][3]
         assert f"age_ms={first['age_ms']}" in heard[0][3]
-        request()  # The same cached WROOM sample is not another acquisition.
-        assert len(heard) == 1
-        data[sensor]["seq"] += 1
+        for rejected in (initial, 0, (initial + 0x80000000) & 0xffffffff):
+            data[sensor]["seq"] = rejected
+            assert request().status_code == 200  # Raw diagnostics remain available.
+            assert len(heard) == 1
+        data[sensor]["seq"] = next_seq
         assert request().status_code == 200
         assert len(heard) == 2
-        data[sensor]["seq"] -= 1
+        data[sensor]["seq"] = initial
         assert request().status_code == 200
         assert len(heard) == 2
 

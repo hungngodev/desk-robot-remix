@@ -38,6 +38,7 @@ from .private_files import (
 
 _EVENT_ID = re.compile(r"[A-Za-z0-9_-]{1,96}\Z")
 _EVENT_KIND = re.compile(r"[a-z_]{1,40}\Z")
+NATIVE_HEARD_TURN_PATTERN = r"^[0-9a-f]{12}:(?:0|[1-9][0-9]{0,18})$"
 _RELAY_TOKEN = re.compile(r"[0-9a-f]{32}\Z")
 
 # G005 producers use one canonical fictional event kind (no legacy "dream" alias).
@@ -60,6 +61,10 @@ _MAX_EPISODE_MUTATION_IDS = 100_000
 
 # SQLite INTEGER is a signed 64-bit value. Mutation receipts use its positive range.
 _MAX_MUTATION_GENERATION = (1 << 63) - 1
+
+
+class MemoryDatabaseMissing(sqlite3.OperationalError):
+    """The configured private database is missing before SQLite opens it."""
 
 
 class MemoryWriteSealed(RuntimeError):
@@ -178,22 +183,6 @@ _VOICE_RECALL_PREFIX = re.compile(
 )
 
 
-def voice_recall_scope(query: str | None) -> tuple[str | None, str | None]:
-    """Separate who spoke from pet ownership before FTS removes the question."""
-    if query is None:
-        return None, None
-    _validate_memory_text(query, 240, "Bounded memory question and limit required")
-    text = query.casefold().strip()
-    wrapper = _VOICE_RECALL_PREFIX.match(text)
-    if wrapper and wrapper.lastgroup:
-        # Only the bare question means recent. Even an explicit topic with
-        # no searchable terms must go through normal no-match handling.
-        if not text[wrapper.end(wrapper.lastgroup):].strip(" ?!.,"):
-            return wrapper.lastgroup, None
-        return wrapper.lastgroup, query
-    return None, query
-
-
 _TRAILING_TIME_QUALIFIER = re.compile(
     r"\s+(?:(?:earlier(?:\s+today)?|last\s+time|before|previously|just\s+now)"
     r"|a\s+(?:moment|minute|while)\s+ago)\Z",
@@ -239,10 +228,21 @@ def voice_recall_local_window(
     raise ValueError("Invalid voice recall day")
 
 
-def voice_recall_time_scope(query: str | None) -> tuple[str | None, str | None]:
-    """Extract explicit calendar-day scope (e.g. yesterday) without turning it into FTS text."""
+def voice_recall_scope(query: str | None) -> tuple[str | None, str | None, str | None]:
+    """Return speaker scope, explicit calendar day, and the remaining query."""
     if query is None:
-        return None, None
+        return None, None, None
+    _validate_memory_text(query, 240, "Bounded memory question and limit required")
+    text = query.casefold().strip()
+    speaker_wrapper = _VOICE_RECALL_PREFIX.match(text)
+    speech_scope = speaker_wrapper.lastgroup if speaker_wrapper else None
+    # Only the bare question means recent. A topic with no searchable
+    # terms still goes through normal no-match handling.
+    if speaker_wrapper and speech_scope and not text[speaker_wrapper.end(speech_scope):].strip(
+        " ?!.,"
+    ):
+        return speech_scope, None, None
+
     cleaned = unicodedata.normalize("NFC", query.strip()).rstrip(" ?!.,…")
     # Strip trailing courtesy only when looking for an explicit day.
     cleaned = re.sub(r"\s*,\s+please\Z", "", cleaned, flags=re.I)
@@ -250,23 +250,23 @@ def voice_recall_time_scope(query: str | None) -> tuple[str | None, str | None]:
     wrapper = _VOICE_RECALL_PREFIX.match(folded)
     remainder = folded[wrapper.end():].strip() if wrapper else folded
     if _YESTERDAY_BARE.fullmatch(remainder):
-        return "yesterday", None
+        return speech_scope, "yesterday", None
     bare_remainder = remainder.lstrip(" ,") if wrapper else remainder
     if _EARLIER_TODAY_BARE.fullmatch(bare_remainder):
-        return "earlier_today", None
+        return speech_scope, "earlier_today", None
     earlier_today = _EARLIER_TODAY_TRAILING.search(remainder)
     if earlier_today is not None:
         prefix = remainder[:earlier_today.start()].rstrip(" ,?!")
         if prefix.rsplit(maxsplit=1)[-1:] != ["not"]:
             match = _EARLIER_TODAY_TRAILING.search(cleaned)
             if match is not None:
-                return "earlier_today", cleaned[:match.start()].strip(" ,?!")
+                return speech_scope, "earlier_today", cleaned[:match.start()].strip(" ,?!")
     match = _YESTERDAY_TRAILING.search(cleaned)
     if match is not None and _YESTERDAY_TRAILING.search(remainder):
         stripped = cleaned[:match.start()].strip(" ,?!")
         if stripped:
-            return "yesterday", stripped
-    return None, query
+            return speech_scope, "yesterday", stripped
+    return speech_scope, None, query
 
 
 def _fts_query(text: str) -> str:
@@ -967,6 +967,7 @@ class MemoryStore:
                          observed_at REAL NOT NULL,
                          confidence REAL NOT NULL CHECK(confidence >= 0 AND confidence <= 1),
                          relay_token TEXT,
+                         native_heard_turn TEXT,
                          operator_edited INTEGER NOT NULL DEFAULT 0
                              CHECK(operator_edited IN (0,1)),
                          last_access_at REAL,
@@ -976,6 +977,8 @@ class MemoryStore:
         self._bind_database_identity(db, robot)
         # Older private databases lack nullable relay, edit provenance, or Petrov access columns.
         cols = {row[1] for row in db.execute("PRAGMA table_info(memories)")}
+        if "native_heard_turn" not in cols:
+            db.execute("ALTER TABLE memories ADD COLUMN native_heard_turn TEXT")
         if "relay_token" not in cols:
             db.execute("ALTER TABLE memories ADD COLUMN relay_token TEXT")
         if "operator_edited" not in cols:
@@ -1435,7 +1438,7 @@ class MemoryStore:
             if header_fd is None and not initializing:
                 # Retain the established SQLite-facing missing-file contract,
                 # without chaining an OS exception containing a private path.
-                raise sqlite3.OperationalError("Private memory database unavailable")
+                raise MemoryDatabaseMissing("Private memory database unavailable")
             if header_fd is not None:
                 try:
                     header = os.pread(header_fd, 20, 0)
@@ -1608,6 +1611,7 @@ class MemoryStore:
         observed_at: float | None = None,
         confidence: float = 1.0,
         camera_provenance: CameraProvenance | None = None,
+        native_heard_turn: str | None = None,
         relay_token: str | None = None,
         relay_operator_edited: bool = False,
         insert_token: str | None = None,
@@ -1630,6 +1634,12 @@ class MemoryStore:
             raise ValueError("Only this robot's own sensor observations are witnessed")
         if witnessed and kind in PEER_MEMORY_KINDS:
             raise ValueError("Peer reports cannot be witnessed memories")
+        if native_heard_turn is not None and (
+            not witnessed or kind != "heard_human" or type(native_heard_turn) is not str
+            or not re.fullmatch(NATIVE_HEARD_TURN_PATTERN, native_heard_turn)
+            or not event_id.startswith(f"omni_{native_heard_turn[:12]}_")
+        ):
+            raise ValueError("Native turn must match the originating heard episode")
         if relay_token is not None and (
             witnessed or type(relay_token) is not str
             or _RELAY_TOKEN.fullmatch(relay_token) is None
@@ -1715,12 +1725,12 @@ class MemoryStore:
             cursor = db.execute(
                 """INSERT OR IGNORE INTO memories
                    (event_id,source_robot,witnessed,kind,summary,observed_at,confidence,
-                    relay_token,operator_edited,last_access_at,access_count)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,1)""",
+                    relay_token,operator_edited,native_heard_turn,last_access_at,access_count)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,1)""",
                 (
                     event_id, source_robot, int(witnessed), kind, summary.strip(),
                     float(when), float(confidence), relay_token, int(relay_operator_edited),
-                    float(when),
+                    native_heard_turn, float(when),
                 ),
             )
             # Keep a bounded episodic store; rich long term semantic memory can
@@ -1866,6 +1876,7 @@ class MemoryStore:
 
     def recent(
         self, robot_id: str, *, limit: int = 12, own_only: bool = False,
+        exclude_native_turn: str = "",
         speech_scope: str | None = None,
         since: float | None = None, until: float | None = None,
     ) -> list[Memory]:
@@ -1885,7 +1896,8 @@ class MemoryStore:
                     """SELECT event_id,source_robot,witnessed,kind,summary,observed_at,confidence,
                               COALESCE(operator_edited,0)
                        FROM memories
-                       WHERE observed_at >= ? AND observed_at <= ?
+                       WHERE native_heard_turn IS NOT ?
+                         AND observed_at >= ? AND observed_at <= ?
                          AND (? IS NULL OR observed_at < ?)
                          AND (kind='heard_human'
                               OR (? AND kind IN ('own_utterance','peer_utterance')))
@@ -1893,31 +1905,35 @@ class MemoryStore:
                        ORDER BY row_number() OVER (
                            PARTITION BY kind='heard_human' ORDER BY observed_at DESC,event_id DESC
                        ),observed_at DESC,event_id DESC LIMIT ?""",
-                    (min_observed, max_observed, before_observed, before_observed,
-                     speech_scope == "conversation", not own_only, robot_id, limit),
+                    (exclude_native_turn, min_observed, max_observed,
+                     before_observed, before_observed, speech_scope == "conversation",
+                     not own_only, robot_id, limit),
                 ).fetchall()
             elif own_only:
                 rows = db.execute(
                     """SELECT event_id,source_robot,witnessed,kind,summary,observed_at,confidence,
                               COALESCE(operator_edited,0)
                        FROM memories
-                       WHERE observed_at >= ? AND observed_at <= ?
+                       WHERE native_heard_turn IS NOT ?
+                         AND observed_at >= ? AND observed_at <= ?
                        AND (? IS NULL OR observed_at < ?)
                        AND witnessed=1 AND source_robot=?
                        AND kind NOT IN (?,?,?)
                        ORDER BY observed_at DESC,event_id DESC LIMIT ?""",
-                    (min_observed, max_observed, before_observed, before_observed,
-                     robot_id, *PEER_MEMORY_KINDS, limit),
+                    (exclude_native_turn, min_observed, max_observed,
+                     before_observed, before_observed, robot_id, *PEER_MEMORY_KINDS, limit),
                 ).fetchall()
             else:
                 rows = db.execute(
                     """SELECT event_id,source_robot,witnessed,kind,summary,observed_at,confidence,
                               COALESCE(operator_edited,0)
                        FROM memories
-                       WHERE observed_at >= ? AND observed_at <= ?
+                       WHERE native_heard_turn IS NOT ?
+                         AND observed_at >= ? AND observed_at <= ?
                        AND (? IS NULL OR observed_at < ?)
                        ORDER BY observed_at DESC,event_id DESC LIMIT ?""",
-                    (min_observed, max_observed, before_observed, before_observed, limit),
+                    (exclude_native_turn, min_observed, max_observed, before_observed,
+                     before_observed, limit),
                 ).fetchall()
         return [
             Memory(robot_id, event_id, source, bool(witnessed) and kind not in PEER_MEMORY_KINDS,
@@ -1949,6 +1965,7 @@ class MemoryStore:
 
     def search(
         self, robot_id: str, query: str, *, limit: int = 6, own_only: bool = False,
+        exclude_native_turn: str = "",
         speech_scope: str | None = None,
         since: float | None = None, until: float | None = None,
         exclude_event_id: str = "",
@@ -1983,6 +2000,9 @@ class MemoryStore:
             if own_only:
                 owner_filter = "AND m.witnessed=1 AND m.source_robot=? AND m.kind NOT IN (?,?,?)"
                 args += (robot_id, *PEER_MEMORY_KINDS)
+            if exclude_native_turn:
+                owner_filter += " AND m.native_heard_turn IS NOT ?"
+                args += (exclude_native_turn,)
             rows = db.execute(
                 f"""SELECT m.event_id,m.source_robot,m.witnessed,m.kind,m.summary,
                            m.observed_at,m.confidence,bm25(memories_fts,1.0,0.5),

@@ -685,13 +685,14 @@ def test_room_station_context_plan_uses_original_permission_epoch(
     settings.room_station_context_enabled = True
     initial_epoch = settings.room_station_consent_generation
     robot = settings.robots[0].id
-    timeline = [{
-        "channel": "room_station",
-        "kind": "climate",
-        "content": "ROOM_SENSOR_PRIVATE_TEST_READING",
-        "shared_not_robot_eyewitness": True,
-        "identity_verified": False,
-    }]
+    from desk_robot.multimodal import CameraFrameHub
+    from desk_robot.room_station import RoomObservation
+
+    hub = CameraFrameHub([robot], room_settings=settings)
+    hub.remember_room(RoomObservation(
+        seq=1, at_ms=100, received_at=time.monotonic(), readings={},
+        summary="ROOM_SENSOR_PRIVATE_TEST_READING",
+    ), grant_generation=initial_epoch)
     seen = []
 
     class Model:
@@ -707,7 +708,6 @@ def test_room_station_context_plan_uses_original_permission_epoch(
     async def noop():
         pass
 
-    hub = SimpleNamespace(interaction_timeline=lambda *args, **kwargs: timeline)
     runtime = SimpleNamespace(
         conversation=SimpleNamespace(chat=Model()),
         multimodal=SimpleNamespace(hub=hub),
@@ -1182,6 +1182,79 @@ async def test_existing_ollama_semantic_planner_uses_strict_json_schema(
     assert not {"move", "stop", "pickup", "enable", "charge"} & set(routes)
 
 
+async def test_signed_readonly_plan_distinguishes_provider_failure_from_noop(
+    settings, tokens, monkeypatch,
+):
+    from types import SimpleNamespace
+
+    import httpx
+    from desk_robot.multimodal import CameraFrameHub
+    from desk_robot.speech_adapters import OllamaChat
+
+    settings.mode = "hardware"
+    robot = settings.robots[0].id
+    visual = SimpleNamespace(hub=CameraFrameHub([robot]), _turn_epoch={robot: 1})
+    bad_envelope = httpx.Response(200, json={"error": "private provider detail"})
+    responses = iter([
+        httpx.Response(200, json={"message": {"content": '{"tools":[]}'}}),
+        bad_envelope,
+        httpx.Response(200, json={"message": {"content": None}}),
+        httpx.Response(200, content=b"not a JSON response"),
+        httpx.Response(200, json={"message": {"content": '{"tools":[{"route":"move"}]}'}}),
+        httpx.Response(200, json={"message": {"content": '{"tools":[{"route":"aux-status"}]}'}}),
+        bad_envelope,
+    ])
+    calls = 0
+
+    def reply(request):
+        nonlocal calls
+        assert request.url.path == "/api/chat"
+        calls += 1
+        if calls == 7:
+            visual._turn_epoch[robot] += 1
+        return next(responses)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as provider:
+        runtime = SimpleNamespace(
+            multimodal=visual,
+            conversation=SimpleNamespace(chat=OllamaChat(settings, provider)),
+            voice_events=SimpleNamespace(monitor_ready=True, _event_generation=1),
+            pet=SimpleNamespace(voice_monitor_ready=True),
+            _voice_turn_generations={robot: 7},
+        )
+        app = create_app(settings, runtime=runtime)
+        app.state.runtime = runtime
+        app.state.operator_token = tokens["DESK_ROBOT_API_TOKEN"]
+        app.state.tool_token = tokens["DESK_ROBOT_TOOL_TOKEN"]
+        path = f"/v1/pet/{robot}/plan-readonly"
+        body = b'{"transcript":"Do your temperature readings agree?"}'
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://fixture.invalid",
+        ) as mac:
+            async def plan():
+                headers = _signed_tool_headers(
+                    settings, tokens, robot, path, 7, monkeypatch, method="POST", body=body,
+                )
+                return await mac.post(
+                    path, content=body, headers={**headers, "Content-Type": "application/json"},
+                )
+
+            noop, no_message, no_content, non_json, invalid, recovered, stale = [
+                await plan() for _ in range(7)
+            ]
+    assert calls == 7
+    assert noop.status_code == invalid.status_code == recovered.status_code == 200
+    assert noop.json()["tools"] == invalid.json()["tools"] == []
+    assert invalid.json()["rejected_routes"] == ["move"]
+    assert recovered.json()["tools"] == [{"route": "aux-status", "payload": {}}]
+    assert recovered.json()["motor_authorized"] is recovered.json()["charging_authorized"] is False
+    for failed in no_message, no_content, non_json:
+        assert failed.status_code == 409, failed.text
+        assert failed.json() == {"error": "Existing Mac language model unavailable"}
+    assert stale.status_code == 409
+    assert stale.json() == {"detail": "Voice planner receipt superseded during read"}
+
+
 def test_real_wroom_power_tool_reports_raw_gauge_only_without_charging_claim(
     settings, tokens,
 ):
@@ -1311,6 +1384,81 @@ def test_power_tool_does_not_write_old_sensor_receipt_into_new_human_turn(
         assert "superseded" in result.json()["detail"]
         assert visual._turn_epoch[robot] == 11
         assert hub.recent_tool_context(robot, __import__("time").monotonic()) == []
+
+
+def test_signed_power_read_does_not_replace_status_with_an_untimed_fuel_cue(
+    settings, tokens, monkeypatch,
+):
+    from types import SimpleNamespace
+
+    from desk_robot import api, api_readonly_context, multimodal, sleep_clock
+
+    settings.mode = "hardware"
+    robot = settings.robots[0].id
+    clock = [100.0]
+    clocks = SimpleNamespace(
+        monotonic=lambda: clock[0],
+        monotonic_ns=time.monotonic_ns,
+        clock_gettime=lambda _: clock[0] + 100,
+        CLOCK_MONOTONIC=1,
+        CLOCK_BOOTTIME=2,
+    )
+    for module in (api, api_readonly_context, multimodal, sleep_clock):
+        monkeypatch.setattr(module, "time", clocks)
+
+    async def status():
+        return {"robot_id": robot, "backend": "stepper_28byj48", "armed": False}
+
+    async def aux_status():
+        return {"robot_id": robot, "power": {
+            "fuel_valid": True, "fuel_seq": 43, "fuel_age_ms": 450,
+            "cell_mv": 3875, "soc_centi": 6275,
+        }}
+
+    async def noop():
+        pass
+
+    hub = multimodal.CameraFrameHub([robot])
+    runtime = SimpleNamespace(
+        coordinator=SimpleNamespace(
+            robot=settings.robot,
+            heads={robot: SimpleNamespace(status=status, aux_status=aux_status)},
+        ),
+        multimodal=SimpleNamespace(hub=hub, _turn_epoch={robot: 10}),
+        _voice_turn_generations={robot: 10},
+        voice_events=SimpleNamespace(monitor_ready=True, _event_generation=0),
+        pet=SimpleNamespace(voice_monitor_ready=True),
+        start=noop, close=noop,
+    )
+    status_path = f"/v1/robots/{robot}/status"
+    power_path = f"/v1/pet/{robot}/power-status"
+    context_path = f"/v1/pet/{robot}/interaction-context"
+    tool = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    with TestClient(create_app(settings, runtime=runtime)) as client:
+        assert client.get(status_path, headers=_signed_tool_headers(
+            settings, tokens, robot, status_path, 10, monkeypatch,
+        )).status_code == 200
+        clock[0] = 100.01  # A later power receipt would replace the generic status slot.
+        result = client.get(power_path, headers=_signed_tool_headers(
+            settings, tokens, robot, power_path, 10, monkeypatch,
+        ))
+        assert result.status_code == 200
+        assert result.json()["raw_fuel_age_ms"] == 450
+        assert result.json()["raw_fuel_acquisition_seq"] == 43
+        assert result.json()["reported_cell_mv"] == 3875
+        assert result.json()["reported_soc_centi"] == 6275
+        assert result.json()["charging_authorized"] is False
+
+        clock[0] = 100.07  # The direct numeric sample has now exceeded 500 ms.
+        context = client.get(context_path, headers=tool)
+        assert context.status_code == 200
+        data = context.json()
+        row, = (
+            item for item in data["current_interaction_timeline"] if item["kind"] == "robot_status"
+        )
+        assert "WROOM fuel gauge" not in row["content"]
+        assert "62.8%" not in data["model_context"] and "3875mV" not in data["model_context"]
+        assert "armed=False" in row["content"] and "armed=False" in data["model_context"]
 
 
 @pytest.mark.parametrize("lost", [False, True])
@@ -1750,6 +1898,7 @@ def test_native_asr_memory_requires_independent_consent_and_deduplicates(
     url = f"/v1/pet/{pet.id}/omni-heard"
     source_stamp_us = time.monotonic_ns() // 1000
     request = {
+        "native_turn": 0,
         "event_id": "omni_" + "a" * 12 + "_" + "b" * 20,
         "transcript": "I put a key beside the robot",
         "accepted_at_us": source_stamp_us,
@@ -1779,6 +1928,7 @@ def test_native_asr_memory_requires_independent_consent_and_deduplicates(
         assert altered.json()["retention_consent_enabled"] is True
         assert altered.json()["retained_on_disk"] is False
         assert client.post(url, headers=tool, json={
+            "native_turn": 0,
             "event_id": "../bad", "transcript": "Move the robot"
         }).status_code == 422
         assert len(memory.recent(pet.id)) == 1
@@ -1837,6 +1987,7 @@ def test_delayed_asr_keeps_audio_commit_order_after_reopening_memory(
     )
     event_id = "omni_" + "a" * 12 + "_" + "b" * 20
     request = {
+        "native_turn": 0,
         "event_id": event_id, "transcript": "Put the book on the desk.",
         "accepted_at_us": (now - accepted_age) * 1_000_000,
         "audio_committed_at_us": (now - audio_age) * 1_000_000,
@@ -1888,7 +2039,7 @@ def test_native_asr_tombstone_and_immediate_eviction_do_not_claim_persistence(
     url = f"/v1/pet/{robot}/omni-heard"
     event_id = "omni_" + "a" * 12 + "_" + "c" * 20
     source_stamp_us = time.monotonic_ns() // 1000
-    payload = {"event_id": event_id, "transcript": "The red key is on the desk",
+    payload = {"native_turn": 0, "event_id": event_id, "transcript": "The red key is on the desk",
                "accepted_at_us": source_stamp_us,
                "audio_committed_at_us": source_stamp_us}
     with TestClient(create_app(settings, runtime=runtime)) as client:
@@ -1922,6 +2073,7 @@ def test_native_asr_tombstone_and_immediate_eviction_do_not_claim_persistence(
         memory.remember = immediately_old
         eviction_source_us = time.monotonic_ns() // 1000
         evicted = client.post(url, headers=headers, json={
+            "native_turn": 0,
             "event_id": old_id, "transcript": "An old discarded observation",
             "accepted_at_us": eviction_source_us,
             "audio_committed_at_us": eviction_source_us,
@@ -1975,6 +2127,7 @@ def test_native_queued_asr_cannot_impersonate_a_newer_human_vad(
     now = time.monotonic()
     attention.human_started(robot, now - 0.25)
     stale = {
+        "native_turn": 0,
         "event_id": "omni_" + "a" * 12 + "_" + "b" * 20,
         "transcript": "Old question about the key",
         # A model acceptance after the newer VAD cannot retime older PCM.
@@ -1991,6 +2144,7 @@ def test_native_queued_asr_cannot_impersonate_a_newer_human_vad(
 
         current_stamp_us = time.monotonic_ns() // 1000
         current = {
+            "native_turn": 0,
             "event_id": "omni_" + "a" * 12 + "_" + "c" * 20,
             "transcript": "New question about the robot",
             "accepted_at_us": current_stamp_us,
@@ -2074,6 +2228,7 @@ def test_native_asr_delete_keeps_live_ordering_fence(settings, tokens, tmp_path)
 
     def receipt(event, transcript, audio_us):
         return {
+            "native_turn": 0,
             "event_id": event, "transcript": transcript,
             "audio_committed_at_us": audio_us,
             "accepted_at_us": time.monotonic_ns() // 1000,
@@ -2148,6 +2303,7 @@ def test_completed_native_asr_blends_with_live_camera_context_without_disk_conse
     headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
     stamp_us = time.monotonic_ns() // 1000
     request = {
+        "native_turn": 0,
         "event_id": "omni_" + "a" * 12 + "_" + "b" * 20,
         "transcript": "The red key is beside the mug",
         "accepted_at_us": stamp_us,
@@ -2241,6 +2397,7 @@ def test_native_asr_write_revoked_during_sqlite_commit_rolls_back_only_new_event
             source_stamp_us = time.monotonic_ns() // 1000
             response = client.post(
                 url, headers=auth, json={
+                    "native_turn": 0,
                     "event_id": event_id,
                     "transcript": "I left a key on the shelf",
                     "accepted_at_us": source_stamp_us,
@@ -2303,6 +2460,7 @@ async def test_native_asr_retention_read_offloads_and_rechecks_consent(
     def request_for(suffix):
         stamp_us = time.monotonic_ns() // 1000
         return NativeHeardRequest(
+            native_turn=0,
             event_id="omni_" + "a" * 12 + "_" + suffix * 20,
             transcript="A private transcript",
             accepted_at_us=stamp_us,
@@ -2381,6 +2539,7 @@ async def test_cancelled_native_asr_sqlite_write_retracts_revoked_memory(
     )
     stamp_us = time.monotonic_ns() // 1000
     request = NativeHeardRequest(
+        native_turn=0,
         event_id="omni_" + "a" * 12 + "_" + "c" * 20,
         transcript="This private transcript should not survive opt out",
         accepted_at_us=stamp_us,
@@ -2447,7 +2606,7 @@ def test_native_asr_live_optout_during_disk_write_retracts_only_ephemeral_item(
         source_stamp_us = time.monotonic_ns() // 1000
         response = client.post(
             f"/v1/pet/{robot}/omni-heard", headers=headers,
-            json={"event_id": event_id, "transcript": "My private key is here",
+            json={"native_turn": 0, "event_id": event_id, "transcript": "My private key is here",
                   "accepted_at_us": source_stamp_us,
                   "audio_committed_at_us": source_stamp_us},
         )
@@ -3789,6 +3948,7 @@ def test_native_delayed_asr_never_gains_retroactive_storage_consent(
         settings.voice_transcript_memory_enabled = False
         settings.voice_transcript_memory_enabled = True
         stale = client.post(url, headers=headers, json={
+            "native_turn": 0,
             "event_id": "omni_" + "a" * 12 + "_" + "b" * 20,
             "transcript": "Audio from before transcript permission",
             "accepted_at_us": before,
@@ -3800,6 +3960,7 @@ def test_native_delayed_asr_never_gains_retroactive_storage_consent(
         assert memory.recent(robot) == []
 
         legacy = client.post(url, headers=headers, json={
+            "native_turn": 0,
             "event_id": "omni_" + "a" * 12 + "_" + "c" * 20,
             "transcript": "Unknown source time",
         })
@@ -3808,6 +3969,7 @@ def test_native_delayed_asr_never_gains_retroactive_storage_consent(
 
         fresh_source_us = time.monotonic_ns() // 1000
         fresh = client.post(url, headers=headers, json={
+            "native_turn": 0,
             "event_id": "omni_" + "a" * 12 + "_" + "d" * 20,
             "transcript": "Consented current human speech",
             "accepted_at_us": fresh_source_us,
@@ -3821,6 +3983,7 @@ def test_native_delayed_asr_never_gains_retroactive_storage_consent(
         settings.voice_memory_tools_enabled = False
         settings.voice_memory_tools_enabled = True
         old_parent = client.post(url, headers=headers, json={
+            "native_turn": 0,
             "event_id": "omni_" + "a" * 12 + "_" + "e" * 20,
             "transcript": "Audio from before parent memory regrant",
             "accepted_at_us": before_parent_regrant,
@@ -4182,6 +4345,7 @@ def test_native_asr_storage_error_retracts_new_live_receipt(
         stamp_us = time.monotonic_ns() // 1000
         response = client.post(
             f"/v1/pet/{robot}/omni-heard", headers=auth, json={
+                "native_turn": 0,
                 "event_id": event_id,
                 "transcript": "Unfinished receipt",
                 "accepted_at_us": stamp_us,

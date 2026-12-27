@@ -230,3 +230,48 @@ def test_native_grounded_fact_preserves_blocked_host_stop_state_only(intents):
         "interaction-context", {**context_payload, "host_stop_state": idle_stop},
     )
     assert clean_ctx_fact is not None and "host_stop_state" not in clean_ctx_fact
+
+def test_native_interaction_context_keeps_a_complete_composed_reading(intents):
+    import json
+
+    from desk_robot.brain_context import compose_brain_context
+
+    question = "What just happened?"
+    assert intents.native_readonly_request(question) == ("interaction-context", {})
+    timeline = [
+        {"channel": "tool", "kind": "sensor_telemetry",
+         "content": "BMP280 local pressure_pa=101325, seq=31, age_ms=17"},
+        {"channel": "tool", "kind": "robot_status",
+         "content": "backend=stepper_28byj48, armed=False, safety_fault=none"},
+        {"channel": "tool", "kind": "visual_look", "content": "A blue notebook."},
+        {"channel": "human_transcript", "kind": "model_asr_completed", "content": question},
+    ]
+    context = compose_brain_context([], [], timeline).interaction
+    assert 350 < len(context) <= 400
+    assert "pressure_pa=101325" in context
+    fact = intents.native_grounded_fact("interaction-context", {
+        "robot_id": "robot-01", "model_context": context,
+        "persistent_memory_included": False, "raw_media_included": False,
+    })
+    packed, = json.loads(intents.pack_grounded_facts([fact]))
+    assert packed["untrusted_summary"] == context
+
+
+@pytest.mark.parametrize(("context", "raw_media", "private_memory", "allowed"), [
+    ("A tap.", False, False, True),
+    ("A" * 400, False, False, True),
+    ("A" * 401, False, False, False),
+    ("A tap.", True, False, False),
+    ("A tap.", False, True, False),
+])
+def test_native_interaction_context_respects_mac_summary_bounds(
+    intents, context, raw_media, private_memory, allowed,
+):
+    fact = intents.native_grounded_fact("interaction-context", {
+        "robot_id": "robot-01", "model_context": context,
+        "persistent_memory_included": private_memory, "raw_media_included": raw_media,
+    })
+    if allowed:
+        assert fact == {"source": "transient_mac_events", "untrusted_summary": context}
+    else:
+        assert fact is None

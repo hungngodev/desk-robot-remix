@@ -1339,7 +1339,9 @@ async def test_native_overlap_distinguishes_backchannels_from_questions(
             assert await scheduler.await_retired("t0")
             assert scheduler.state("t0") == "cancelled"
             assert session._last_human_transcript == spoken
-            assert session._heard_queue.get_nowait()[1] == spoken
+            heard = session._heard_queue.get_nowait()
+            assert heard.transcript == spoken
+            assert heard.native_turn == 1
             assert session._heard_queue.empty() and session._readonly_queue.empty()
             return
 

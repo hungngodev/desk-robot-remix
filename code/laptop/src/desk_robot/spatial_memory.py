@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from .memory import FICTIONAL_MEMORY_KINDS
+from .sensor_event_contract import is_int_in_range
 
 _FICTIONAL_MARKS = ",".join("?" for _ in FICTIONAL_MEMORY_KINDS)
 
@@ -68,10 +69,6 @@ class SpatialSighting:
     age_s: float | None = None  # Unknown if the read clock precedes observation.
 
 
-def _integer(value: object, low: int, high: int) -> bool:
-    return type(value) is int and low <= value <= high
-
-
 def _validate_common(e: SpatialEvidence) -> None:
     if (type(e) is not SpatialEvidence or type(e.object_key) is not str
             or not _OBJECT_KEY.fullmatch(e.object_key)):
@@ -81,20 +78,20 @@ def _validate_common(e: SpatialEvidence) -> None:
     if (type(e.observed_at) not in (float, int)
             or not 0 <= e.observed_at <= time.time() + 60):
         raise ValueError("Invalid spatial observation wall clock")
-    if (not _integer(e.body_boot, 0, 0xffffffff)
+    if (not is_int_in_range(e.body_boot, 0, 0xffffffff)
             or type(e.origin_id) is not str or not _TOKEN.fullmatch(e.origin_id)
-            or not _integer(e.pose_seq, 1, 0xffffffff)
-            or not _integer(e.pose_sample_us, 1, _MAX_I64)
-            or not _integer(e.camera_boot, 0, 0xffffffff)
-            or not _integer(e.camera_seq, 1, 0xffffffff)
-            or not _integer(e.camera_complete_us, 1, _MAX_I64)
+            or not is_int_in_range(e.pose_seq, 1, 0xffffffff)
+            or not is_int_in_range(e.pose_sample_us, 1, _MAX_I64)
+            or not is_int_in_range(e.camera_boot, 0, 0xffffffff)
+            or not is_int_in_range(e.camera_seq, 1, 0xffffffff)
+            or not is_int_in_range(e.camera_complete_us, 1, _MAX_I64)
             or type(e.calibration_id) is not str
             or not _TOKEN.fullmatch(e.calibration_id)):
         raise ValueError("Invalid spatial frame identity or calibration")
-    if (not _integer(e.x_mm, -1_000_000, 1_000_000)
-            or not _integer(e.y_mm, -1_000_000, 1_000_000)
-            or not _integer(e.yaw_mrad, -3142, 3142)
-            or not _integer(e.uncertainty_mm, 1, 1_000_000)):
+    if (not is_int_in_range(e.x_mm, -1_000_000, 1_000_000)
+            or not is_int_in_range(e.y_mm, -1_000_000, 1_000_000)
+            or not is_int_in_range(e.yaw_mrad, -3142, 3142)
+            or not is_int_in_range(e.uncertainty_mm, 1, 1_000_000)):
         raise ValueError("Invalid spatial coordinate or uncertainty")
 
 
@@ -135,7 +132,7 @@ def _validate_anchored(
 
 def _validate_origin_tuple(current_origin: object) -> None:
     if (type(current_origin) is not tuple or len(current_origin) != 2
-            or not _integer(current_origin[0], 0, 0xffffffff)
+            or not is_int_in_range(current_origin[0], 0, 0xffffffff)
             or type(current_origin[1]) is not str
             or not _TOKEN.fullmatch(current_origin[1])):
         raise ValueError("Invalid current body origin")
@@ -143,9 +140,9 @@ def _validate_origin_tuple(current_origin: object) -> None:
 
 def _validate_camera_tuple(current_camera: object) -> None:
     if (type(current_camera) is not tuple or len(current_camera) != 3
-            or not _integer(current_camera[0], 0, 0xffffffff)
-            or not _integer(current_camera[1], 1, 0xffffffff)
-            or not _integer(current_camera[2], 1, _MAX_I64)):
+            or not is_int_in_range(current_camera[0], 0, 0xffffffff)
+            or not is_int_in_range(current_camera[1], 1, 0xffffffff)
+            or not is_int_in_range(current_camera[2], 1, _MAX_I64)):
         raise ValueError("Invalid current camera receipt")
 
 

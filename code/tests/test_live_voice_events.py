@@ -8,7 +8,8 @@ def event_response(payload):
     return httpx.Response(200, headers={"X-Desk-Robot-Bridge-Session": "test"}, json=payload)
 
 
-async def test_authenticated_turn_generations_precede_slow_vad_and_clear_on_reset():
+@pytest.mark.parametrize("generation", [6, 2**63 - 1])
+async def test_authenticated_turn_generations_precede_slow_vad_and_clear_on_reset(generation):
     observed = []
     request_count = 0
 
@@ -25,10 +26,10 @@ async def test_authenticated_turn_generations_precede_slow_vad_and_clear_on_rese
             return event_response({
                 "cursor": 5, "reset": False, "lost": False,
                 "active_human_robots": ["robot-01"],
-                "voice_turn_generations": {"robot-01": 6, "robot-02": 3},
+                "voice_turn_generations": {"robot-01": generation, "robot-02": 3},
                 "events": [{
                     "seq": 5, "robot_id": "robot-01", "kind": "speech_start",
-                    "source": "xiaozhi_server_vad", "voice_turn_generation": 6,
+                    "source": "xiaozhi_server_vad", "voice_turn_generation": generation,
                 }],
             })
         if request_count == 3:
@@ -49,7 +50,7 @@ async def test_authenticated_turn_generations_precede_slow_vad_and_clear_on_rese
         snapshots.append(None if generations is None else dict(generations))
 
     async def interrupt(robot_id, kind):
-        assert snapshots[-1] == {"robot-01": 6, "robot-02": 3}
+        assert snapshots[-1] == {"robot-01": generation, "robot-02": 3}
         observed.append((robot_id, kind))
 
     async def global_stop(reason):
@@ -444,7 +445,7 @@ async def test_current_vad_snapshot_survives_missed_start_at_bootstrap():
         async def on_event(robot_id, kind):
             raise AssertionError("No synthetic speech event allowed")
 
-        async def snapshot(active):
+        async def snapshot(active, _session, _replacing_bridge):
             snapshots.append(active)
 
         listener = VoiceEventListener(
@@ -836,7 +837,7 @@ async def test_failed_bootstrap_snapshot_does_not_consume_cursor():
             })
         raise AssertionError("Cannot poll events before bootstrap is accepted")
 
-    async def snapshot(active):
+    async def snapshot(active, _session, _replacing_bridge):
         nonlocal reject_first
         snapshots.append(active)
         if reject_first:
@@ -1398,21 +1399,24 @@ async def test_session_change_rebases_equal_or_greater_cursor_before_ack(new_cur
         assert listener._bridge_session_id == "B"
 
 
-async def test_voice_event_timestamps_do_not_cross_bridge_sessions():
+@pytest.mark.parametrize(("old_seq", "event_timestamp"), [(1, 100), (2**63 - 1, 2**63 - 1)])
+async def test_voice_event_timestamps_do_not_cross_bridge_sessions(old_seq, event_timestamp):
     import json
 
     def response(session, cursor, *, event=False, timestamp=None):
-        events = ([{"seq": 1, "robot_id": "robot-01", "kind": "normal",
+        events = ([{"seq": cursor, "robot_id": "robot-01", "kind": "normal",
                     "source": "xiaozhi_aec_vad"}] if event else [])
         return httpx.Response(200, json={
             "cursor": cursor, "events": events, "reset": False, "lost": False,
         }, headers={
             "X-Desk-Robot-Bridge-Session": session,
-            "X-Desk-Robot-Event-Timestamps": json.dumps({"1": timestamp} if timestamp else {}),
+            "X-Desk-Robot-Event-Timestamps": json.dumps(
+                {str(cursor): timestamp} if timestamp is not None else {},
+            ),
         })
 
     responses = iter([
-        response("A", 0), response("A", 1, event=True, timestamp=100),
+        response("A", old_seq - 1), response("A", old_seq, event=True, timestamp=event_timestamp),
         response("B", 0), response("B", 0), response("B", 1, event=True),
     ])
     deliveries = []
@@ -1431,17 +1435,18 @@ async def test_voice_event_timestamps_do_not_cross_bridge_sessions():
         )
         for _ in range(5):
             await listener.poll()
-    assert deliveries == [("A", 100), ("B", None)]
+    assert deliveries == [("A", event_timestamp), ("B", None)]
 
 
-async def test_malformed_new_session_response_cannot_change_committed_identity():
+@pytest.mark.parametrize("bad_cursor", ["invalid", True, -1, 2**63])
+async def test_malformed_new_session_response_cannot_change_committed_identity(bad_cursor):
     count = 0
 
     def mock(_request):
         nonlocal count
         count += 1
         return httpx.Response(200, json={
-            "cursor": 0 if count == 1 else "invalid", "events": [],
+            "cursor": 0 if count == 1 else bad_cursor, "events": [],
             "reset": False, "lost": False,
         }, headers={"X-Desk-Robot-Bridge-Session": "A" if count == 1 else "B"})
 
@@ -1462,7 +1467,8 @@ async def test_malformed_new_session_response_cannot_change_committed_identity()
 @pytest.mark.parametrize(("session", "timestamps"), [
     (None, None), ("", None), ("bridgé", None), ("a" * 129, None),
     ("A", '{"1":true}'), ("A", '{"1":-1}'), ("A", '{"01":100}'),
-    ("A", '{"1":100,"1":200}'),
+    ("A", '{"1":100,"1":200}'), ("A", r'{"\u0661":100}'),
+    ("A", '{"9223372036854775808":100}'), ("A", '{"1":9223372036854775808}'),
 ])
 async def test_required_bridge_provenance_fails_closed(session, timestamps):
     headers = {}
@@ -1651,7 +1657,7 @@ async def test_failed_speech_snapshot_retries_without_replaying_acked_interrupt(
     async def interrupt(robot, kind):
         calls.append((robot, kind))
 
-    async def snapshot(active):
+    async def snapshot(active, _session, _replacing_bridge):
         nonlocal snapshots
         snapshots += 1
         if snapshots == 2:
@@ -1945,7 +1951,7 @@ async def test_cross_peer_vad_handoff_never_opens_fleet_floor():
     active = set()
     events = []
 
-    async def snapshot(robots):
+    async def snapshot(robots, _session, _replacing_bridge):
         active.clear()
         active.update(robots)
 

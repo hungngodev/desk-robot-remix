@@ -3384,7 +3384,7 @@ async def test_idle_failed_stop_exposes_host_stop_state_until_explicit_operator_
             with pytest.raises(OperationError, match="WROOM STOP unconfirmed"):
                 await runtime._on_voice_interrupt("robot-01", "speech_start")
             with pytest.raises(OperationError, match="WROOM STOP unconfirmed"):
-                await runtime._on_voice_snapshot(frozenset({"robot-01"}))
+                await runtime._on_voice_snapshot(frozenset({"robot-01"}), "test", False)
             assert runtime._voice_stop_unconfirmed is True
 
             # 2. 503 status while head unreachable still exposes host_stop_state & degraded health.
@@ -3451,7 +3451,7 @@ async def test_idle_failed_stop_exposes_host_stop_state_until_explicit_operator_
             op_stop = await client.post("/v1/robots/robot-01/stop", headers=operator_headers)
             assert op_stop.status_code == 200
             assert coord.host_stop_state("robot-01")["state"] == "idle_or_confirmed"
-            await runtime._on_voice_snapshot(frozenset({"robot-01"}))
+            await runtime._on_voice_snapshot(frozenset({"robot-01"}), "test", False)
             await runtime._on_voice_interrupt("robot-01", "speech_end")
             assert runtime._voice_stop_unconfirmed is False
 
