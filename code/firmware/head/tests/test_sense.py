@@ -3556,6 +3556,8 @@ int httpd_resp_set_hdr(httpd_req_t*, const char*, const char*) { return result()
 int httpd_resp_send(httpd_req_t*, const char*, size_t) { return result(); }
 int httpd_resp_send_chunk(httpd_req_t*, const char*, size_t) { return result(); }
 std::unique_ptr<int> Parse(const std::string&) { return std::make_unique<int>(); }
+void cJSON_DeleteItemFromObjectCaseSensitive(int*, const char*) {}
+void cJSON_AddNumberToObject(int*, const char*, double) {}
 std::string EncodeBodyRead(int*, bool, uint32_t) { return "{}"; }
 void vTaskDelete(void*) {}
 void vTaskDelay(int) {}
@@ -3588,6 +3590,7 @@ struct Bridge {
     std::atomic<bool> body_read_busy_{true};
     std::atomic<int> command_workers_{4};
     struct Reply { bool ok; int status; std::string text; };
+    uint32_t PlaybackCompletedSeq() const { return 0; }
     Reply Transact(const char*, bool) { return {true, 200, "{}"}; }
     esp_err_t HandleCommandBody(httpd_req_t*) { return ESP_OK; }
     void Json(httpd_req_t*, int, const std::string&) { ++errors; }
@@ -4289,7 +4292,25 @@ enum class CosmeticMood { kNone, kHappy };
 struct FaceEyes { static int mouth_height; bool visible = true; };
 int FaceEyes::mouth_height = 0;
 struct FaceMoodMorph { int Step(uint32_t, const char*, bool, bool = true) { return 0; } };
-struct FaceEyeAnimator { FaceEyes Step(uint32_t, stackchan::behavior::Motion, bool, bool) { return {}; } };
+struct ExpressionStyle {
+    uint16_t blink_cadence_ms = 4000;
+    uint8_t gaze_curiosity_pct = 50;
+    uint8_t resting_mood = 0;
+};
+inline const char* ExpressionRestingMoodName(uint8_t mood) {
+    switch (mood) {
+        case 1: return "happy";
+        case 2: return "thinking";
+        case 3: return "surprised";
+        default: return "neutral";
+    }
+}
+struct FaceEyeAnimator {
+    ExpressionStyle style{};
+    void SetExpressionStyle(ExpressionStyle s) { style = s; }
+    ExpressionStyle GetExpressionStyle() const { return style; }
+    FaceEyes Step(uint32_t, stackchan::behavior::Motion, bool, bool) { return {}; }
+};
 struct FacePanelFlushRecovery {
     uint64_t last_retry_ms = 0;
     void Retry(uint64_t at_ms) { last_retry_ms = at_ms; }
@@ -4323,6 +4344,10 @@ struct Bridge {
     BodyInteraction interaction{true, false, false};
     BodyInteraction PollInteraction() const { return interaction; }
     bool TakePersonCue() { return false; }
+    uint32_t playback_completed = 0;
+    void NotePlaybackCompleted() { ++playback_completed; }
+    ExpressionStyle expr_style{};
+    ExpressionStyle GetExpressionStyle() const { return expr_style; }
     CosmeticMood mood = CosmeticMood::kNone;
     CosmeticMood TakeCosmeticMoodCue() {
         ++cue_drains;

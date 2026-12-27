@@ -135,6 +135,39 @@ desk_robot::PulsePad paw_pulse;
 desk_robot::AccessorySensors accessories;
 desk_robot::TerminalIr terminal_ir; // 2 independent direct RMT inputs, read-only
 desk_robot::BerryImu berry_imu;  // One six-axis adapter, MPU6050 or BerryIMU; shares Wire
+// Runtime read-only I2C/mux accessory discovery bitmask. Exposes presence in
+// telemetry without mandatory per-accessory compile-time rebuilds; sensitive
+// optical/NFC sensors (MAX30102, PN532) stay strictly opt-in / fail-closed.
+constexpr std::uint16_t kAccDiscMux0x71     = 1U << 0;  // 0x0001 TCA9548A 0x71
+constexpr std::uint16_t kAccDiscCap1188     = 1U << 1;  // 0x0002 CAP1188 lane 0 (0x29/0x28)
+constexpr std::uint16_t kAccDiscApds9960    = 1U << 2;  // 0x0004 APDS9960 lane 1 (0x39)
+constexpr std::uint16_t kAccDiscAds1115     = 1U << 3;  // 0x0008 ADS1115 lane 2 (0x48)
+constexpr std::uint16_t kAccDiscSht41       = 1U << 4;  // 0x0010 SHT41 lane 3 (0x44)
+constexpr std::uint16_t kAccDiscBmp280      = 1U << 5;  // 0x0020 BMP280 lane 3 (0x76/0x77, id=0x58)
+constexpr std::uint16_t kAccDiscIna226      = 1U << 6;  // 0x0040 INA226 lane 4 (0x40, mfg=0x5449)
+constexpr std::uint16_t kAccDiscMax17048    = 1U << 7;  // 0x0080 MAX17048 lane 4 (0x36, ver=0x001x)
+constexpr std::uint16_t kAccDiscMcp23017    = 1U << 8;  // 0x0100 MCP23017 lane 5 (0x20)
+constexpr std::uint16_t kAccDiscAs5600Nose  = 1U << 9;  // 0x0200 AS5600 lane 1 (0x36)
+constexpr std::uint16_t kAccDiscAs5600Left  = 1U << 10; // 0x0400 AS5600 lane 6 (0x36)
+constexpr std::uint16_t kAccDiscAs5600Right = 1U << 11; // 0x0800 AS5600 lane 7 (0x36)
+
+std::uint16_t compute_accessory_discovery_mask() {
+  const auto& r = accessories.readings();
+  std::uint16_t mask = 0;
+  if (accessories.mux_present()) mask |= kAccDiscMux0x71;
+  if (cap1188.present()) mask |= kAccDiscCap1188;
+  if (r.proximity.present) mask |= kAccDiscApds9960;
+  if (r.force.present) mask |= kAccDiscAds1115;
+  if (r.climate.present) mask |= kAccDiscSht41;
+  if (r.barometer.present) mask |= kAccDiscBmp280;
+  if (r.gauge.monitor_present) mask |= kAccDiscIna226;
+  if (r.gauge.fuel_present) mask |= kAccDiscMax17048;
+  if (r.dock.present) mask |= kAccDiscMcp23017;
+  if (r.angle[0].present) mask |= kAccDiscAs5600Nose;
+  if (r.angle[1].present) mask |= kAccDiscAs5600Left;
+  if (r.angle[2].present) mask |= kAccDiscAs5600Right;
+  return mask;
+}
 // AT42QT1010 owns the input threshold. Sample without internal pullups
 // (GPIO34 is input-only), debounce three equal 25ms samples, and retain
 // an edge counter so the Mac can detect short taps between status polls.
@@ -883,6 +916,17 @@ void setup() {
     tof.note_optional_mux_present();
   Serial.println(accessory_mux ? "INFO optional_accessory_bus_probed" :
                                  "INFO optional_accessory_bus_unavailable");
+  // Publish safe runtime discovery bitmask regardless of DESK_ROBOT_ENABLE_* flags.
+  // Clear mask if the shared bus faulted during startup probing (fail-closed).
+  const std::uint16_t discovered_mask =
+      tof.clients_accessible() ? compute_accessory_discovery_mask() : 0U;
+  control.set_accessory_discovery_mask(discovered_mask);
+  Serial.printf("INFO accessory_discovery mask=0x%03x bmp280=%u apds9960=%u mcp23017=%u ina226=%u\n",
+                static_cast<unsigned>(discovered_mask),
+                (discovered_mask & kAccDiscBmp280) ? 1U : 0U,
+                (discovered_mask & kAccDiscApds9960) ? 1U : 0U,
+                (discovered_mask & kAccDiscMcp23017) ? 1U : 0U,
+                (discovered_mask & kAccDiscIna226) ? 1U : 0U);
 #if DESK_ROBOT_ENABLE_HAPTIC
   Serial.println(accessories.haptic_ready() ?
       "INFO haptic_edge_source_ready_external_one_shot_required" :
@@ -952,6 +996,7 @@ void invalidate_shared_bus_if_faulted() {
 #endif
   accessories.invalidate_bus();
   control.set_accessories(accessories.readings(), millis());
+  control.set_accessory_discovery_mask(0U);
 }
 
 void service_safety_checkpoint() {
