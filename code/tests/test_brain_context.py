@@ -1080,11 +1080,12 @@ def test_full_multimodal_timeline_preserves_current_tool_kinds_before_idle_cues(
 
 
 @pytest.mark.parametrize("limit", range(6, 11))
-def test_split_questions_survive_tool_reservations(limit):
+def test_split_questions_survive_tool_reservations(limit, monkeypatch):
     from desk_robot.brain_context import live_asr_in_current_grant
 
     robot = "robot-01"
     now = time.monotonic()
+    monkeypatch.setattr("desk_robot.multimodal.continuous_monotonic", lambda: now)
     hub = CameraFrameHub([robot])
     hub.notify(robot, "human_voice", now - 4)
     hub.remember_heard(robot, "first", "What can you see?", now - 4, voice_turn_generation=2)
