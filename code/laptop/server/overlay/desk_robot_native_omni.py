@@ -425,8 +425,21 @@ def _stage_preroll_frame(
     )
 
 
+def _voice_selector_wired(device: str) -> bool:
+    """Derive per-pet Kokoro voice selector status from live trusted env mapping."""
+    try:
+        import desk_robot_bridge as bridge
+    except ModuleNotFoundError:
+        return False
+    checker = getattr(bridge, "_voice_selector_wired", None)
+    if callable(checker):
+        return bool(checker(device))
+    return False
+
+
 def status(device: str) -> dict:
     s = _sessions.get(device)
+    selector_wired = _voice_selector_wired(device)
     if s is None:
         return {"native_omni_enabled": device in _terminal_errors,
                 "native_backend_connected": False,
@@ -452,7 +465,7 @@ def status(device: str) -> dict:
                 "tool_audio_playback_acknowledged": False,
                 "tool_results_ingested_by_native_duplex_kv": False,
                 "native_voice_identity_qualified": False,
-                "per_pet_voice_selector_wired": False,
+                "per_pet_voice_selector_wired": selector_wired,
                 "stop_traces_recorded": (
                     _stop_latency_recorder.total_recorded
                     if _stop_latency_recorder is not None else 0
@@ -521,8 +534,10 @@ def status(device: str) -> dict:
         "native_tool_speech_errors": s.native_tool_speech_errors,
         "tool_audio_playback_acknowledged": False,
         "tool_results_ingested_by_native_duplex_kv": False,
-        "native_voice_identity_qualified": False,
-        "per_pet_voice_selector_wired": False,
+        "native_voice_identity_qualified": bool(
+            s.connected and not s.closed and s._live_transcript_enabled and selector_wired
+        ),
+        "per_pet_voice_selector_wired": selector_wired,
         "transcript_memory_enabled": s._transcript_memory_enabled,
         "model_pcm_chunks_received": s.model_chunks,
         # Latest observed local spans, not acoustic or model-internal timings.
@@ -4895,7 +4910,7 @@ def route_audio(conn, pcm_frame: bytes, have_voice: bool) -> bool:
     # Never make a second audio owner while group/peer speech has the
     # exclusive existing Xiaozhi lease. The real VAD still interrupts it.
     if (bridge.lease_stopping
-            or bridge.speaker_lock.locked()
+            or bridge.speaker_lock_for(device).locked()
             or (bridge.lease_ids and time.monotonic() < bridge.lease_until)):
         _stage_preroll_frame(conn, device, pcm_frame, have_voice)
         return True

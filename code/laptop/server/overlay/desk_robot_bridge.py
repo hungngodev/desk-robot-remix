@@ -24,11 +24,13 @@ import time
 import wave
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from io import BytesIO
 from types import MappingProxyType as _MappingProxyType
 from urllib.parse import urlsplit
 
+import aiohttp
 from aiohttp import web
 from desk_robot_json_strict import loads_strict
 from desk_robot_voice_intents import (
@@ -74,7 +76,16 @@ lease_voice_turns: dict[str, int] = {}
 lease_token: str | None = None
 last_released_lease: tuple[str, frozenset[str], bool] | None = None
 lease_cleanup_task: asyncio.Task | None = None
-speaker_lock = asyncio.Lock()
+speaker_locks: dict[str, asyncio.Lock] = {}
+
+
+def speaker_lock_for(device_id: str) -> asyncio.Lock:
+    """Return the exclusive speaker lock for one physical pet head."""
+    lock = speaker_locks.get(device_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        speaker_locks[device_id] = lock
+    return lock
 # The upstream WAV to Opus conversion is synchronous CPU work. Cancellation
 # of asyncio.to_thread does not stop it. Keep the one native encoder owned
 # until the underlying worker really exits; reject extra queued speech while
@@ -433,8 +444,8 @@ def native_tts_config(conn):
     voice = assignments[robot]
     selected = config.get("selected_module", {}).get("TTS")
     if selected != "CustomTTS":
-        # A Volcengine speaker ID is not a Kokoro voice; refuse silent voice
-        # aliasing until that provider has its own verified per-pet mapping.
+        # Non-Kokoro speaker IDs are not Kokoro voices; refuse silent voice
+        # aliasing without an explicit per-pet Kokoro mapping.
         raise RuntimeError("Per-pet native voice requires CustomTTS Kokoro")
     provider = config.get("TTS", {}).get("CustomTTS")
     params = provider.get("params") if isinstance(provider, dict) else None
@@ -964,7 +975,9 @@ def _start_lease_cleanup() -> None:
     async def finish_stop():
         global lease_ids, lease_until, lease_until_cont, lease_stopping, active_device_id
         global lease_passive, lease_transmission_started, lease_token, last_released_lease
-        async with speaker_lock:
+        async with AsyncExitStack() as stack:
+            for device in sorted(lease_ids):
+                await stack.enter_async_context(speaker_lock_for(device))
             # A delayed cleanup cannot erase a newer grant for the same devices.
             if lease_token != closing_token:
                 return
@@ -1514,7 +1527,7 @@ async def transmit(
     except asyncio.CancelledError as exc:
         cancelled = exc
     finally:
-        # Join the bounded STOP and lease release under speaker_lock. Cancelling
+        # Join the bounded STOP and lease release under the device speaker lock. Cancelling
         # an asyncio.wait waiter does not cancel the task it owns.
         retirement = asyncio.create_task(retire())
         while not retirement.done():
@@ -1600,7 +1613,7 @@ def retire_idle_passive_lease() -> bool:
         or not lease_passive
         or lease_stopping
         or lease_transmission_started
-        or speaker_lock.locked()
+        or any(speaker_locks[d].locked() for d in lease_ids if d in speaker_locks)
         or active_device_id is not None
         or human_speech_active()
     ):
@@ -1664,7 +1677,11 @@ def _grant_session_lease(selected: frozenset[str], passive: bool, token: str) ->
     # Expiry revokes permission, not the old sender's ownership of
     # the transmit/STOP critical section. Do not admit its successor
     # until that section has settled, even for a different device.
-    if lease_stopping or speaker_lock.locked() or _lease_active():
+    if (
+        lease_stopping
+        or any(speaker_locks[d].locked() for d in selected if d in speaker_locks)
+        or _lease_active()
+    ):
         raise RuntimeError("A coordinated session is already active")
     for device in selected:
         conn = connections.get(device)
@@ -1793,7 +1810,7 @@ async def _handle_speak(request):
         # Never clear a more recent interrupt by beginning an obsolete request.
         generation = interrupt_generation.get(device, 0)
         async with asyncio.timeout(40):
-            async with speaker_lock:
+            async with speaker_lock_for(device):
                 if (lease_stopping or not muted(device) or connections.get(device) is not connection
                         or coordinated_speech_preempted()
                         or request_token != lease_token
@@ -1827,7 +1844,7 @@ async def _handle_speak(request):
 
 
 async def _handle_interrupt(request):
-    """Immediate authenticated head DMA flush without awaiting speaker_lock.
+    """Immediate authenticated head DMA flush without awaiting speaker_lock_for(device).
 
     Only the specified registered device is canceled. The generation bump
     fences previously queued, encoding and transmitting requests. A returned
@@ -1938,13 +1955,14 @@ async def _handle_voice_readiness(request):
     mode = getattr(conn, "client_listen_mode", None) if connected else None
     if mode not in ("auto", "manual", "realtime"):
         mode = None
+    selector_wired = _voice_selector_wired(device)
     native_info = (
         native.status(device) if (native := _native_adapter()) is not None
         else {
             "native_backend_connected": False,
             "head_audio_playback_acknowledged": False,
-            "native_voice_identity_qualified": False,
-            "per_pet_voice_selector_wired": False,
+            "native_voice_identity_qualified": bool(connected and selector_wired),
+            "per_pet_voice_selector_wired": selector_wired,
         }
     )
     aec_configured, aec_reference_healthy = _device_aec_telemetry(conn)
@@ -2041,6 +2059,102 @@ def create_app():
     app.router.add_post("/interrupt", _handle_interrupt)
     app.router.add_get("/voice-readiness", _handle_voice_readiness)
     return app
+
+
+def _voice_selector_wired(device: str) -> bool:
+    """Return True when this device maps to a validated per-pet Kokoro voice."""
+    robot_id = robot_for_device(device)
+    if robot_id is None:
+        return False
+    raw = os.environ.get("DESK_ROBOT_NATIVE_VOICE_MAP", "")
+    if not raw:
+        return False
+    try:
+        mapping = json.loads(raw)
+    except ValueError:
+        return False
+    voice = mapping.get(robot_id) if isinstance(mapping, dict) else None
+    return isinstance(voice, str) and bool(
+        re.fullmatch(r"[a-z]{2}_[a-z][a-z0-9_]{0,31}", voice)
+    )
+
+
+def unified_brain_routing_enabled() -> bool:
+    """True only when unified Mac /v1/pet/{robot_id}/turn routing is opted in."""
+    return os.environ.get("DESK_ROBOT_UNIFIED_BRAIN_ENABLED", "").strip().lower() in {
+        "1", "true", "yes",
+    }
+
+
+async def forward_unified_turn(
+    robot_id: str,
+    text: str,
+    *,
+    role: str = "human",
+    active_target: str | None = None,
+    is_directed: bool = True,
+    priority: int = 1,
+    base_url: str | None = None,
+    token: str | None = None,
+    timeout_s: float = 15.0,
+) -> dict[str, object] | None:
+    """Forward a turn to the Mac's POST /v1/pet/{robot_id}/turn when configured.
+
+    Returns None when unified brain routing is disabled. Raises ValueError for
+    invalid input or unsafe target URLs and aiohttp.ClientError on transport faults.
+    """
+    if not unified_brain_routing_enabled():
+        return None
+    if not isinstance(robot_id, str) or re.fullmatch(r"[A-Za-z0-9_-]{1,64}", robot_id) is None:
+        raise ValueError("Invalid robot_id for unified brain turn")
+    if not isinstance(text, str) or not 1 <= len(text.strip()) <= 800:
+        raise ValueError("Unified turn text must be 1..800 characters")
+    if role not in ("human", "observation", "initiative"):
+        raise ValueError("Invalid unified turn role")
+    if type(priority) is not int or not 0 <= priority <= 3:
+        raise ValueError("Unified turn priority must be an int in 0..3")
+    if type(is_directed) is not bool:
+        raise ValueError("is_directed must be a bool")
+    raw_url = (
+        base_url if base_url is not None else os.environ.get("DESK_ROBOT_COORDINATOR_URL", "")
+    ).strip().rstrip("/")
+    parsed = urlsplit(raw_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("DESK_ROBOT_COORDINATOR_URL must be an explicit http(s) URL")
+    host = parsed.hostname.strip("[]").lower()
+    is_loopback = host == "localhost"
+    if not is_loopback:
+        try:
+            is_loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            is_loopback = False
+    if not is_loopback:
+        raise ValueError("Unified brain turn routing requires a loopback Mac coordinator URL")
+    auth_token = (
+        token if token is not None else os.environ.get("DESK_ROBOT_OPERATOR_TOKEN", "")
+    ).strip()
+    if not auth_token:
+        raise ValueError("DESK_ROBOT_OPERATOR_TOKEN is required for unified brain turn routing")
+    payload: dict[str, object] = {
+        "text": text.strip(),
+        "role": role,
+        "active_target": active_target[:80] if isinstance(active_target, str) else None,
+        "is_directed": is_directed,
+        "priority": priority,
+    }
+    url = f"{raw_url}/v1/pet/{robot_id}/turn"
+    headers = {
+        "Authorization": f"Bearer {auth_token}",
+        "Content-Type": "application/json",
+    }
+    timeout = aiohttp.ClientTimeout(total=timeout_s)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(url, json=payload, headers=headers) as resp:
+            resp.raise_for_status()
+            body = await resp.json(loads=loads_strict)
+            if not isinstance(body, dict):
+                raise RuntimeError("Unified brain turn returned non-object JSON")
+            return body
 
 
 async def start():

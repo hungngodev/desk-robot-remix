@@ -53,6 +53,118 @@ _TIMED_QUIET_RE = re.compile(
     rf"\s+for\s+{_TIMED_QUIET_NUM_PAT}(?:[,\s]+please)?$",
     re.IGNORECASE,
 )
+_PRIVACY_REVOCATION_RE = re.compile(
+    r"\b(?:don['\u2019]?t\s+remember\s+this"
+    r"|do\s+not\s+remember\s+this"
+    r"|forget\s+what\s+i\s+just\s+said"
+    r"|keep\s+this\s+between\s+us)\b",
+    re.IGNORECASE,
+)
+_SPOKEN_REMINDER_SIGHT_RE = re.compile(
+    r"^(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?|please\s+)?"
+    r"remind\s+me\s+when\s+you\s+see\s+(?P<query>.+?)"
+    r"(?:\s+(?:to|that)\s+(?P<message>.+))?$",
+    re.IGNORECASE,
+)
+_SPOKEN_REMINDER_TASK_RE = re.compile(
+    r"^(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?|please\s+)?"
+    r"remind\s+me\s+to\s+(?P<message>.+)$",
+    re.IGNORECASE,
+)
+_INDIRECT_OR_TOOL_RE = re.compile(
+    r"\b(?:tool\s+output|quote:|said\s+(?:to\s+say|me)|wrote|according\s+to)\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_addressed_prefix(
+    text: str, *, robot_name: str, fleet_names: tuple[str, ...] = (),
+) -> str | None:
+    """Strip an optional 'hey <robot>' prefix; return None if addressed to a sibling."""
+    collapsed = " ".join(text.split())
+    if not collapsed or len(collapsed) > 240:
+        return None
+    if collapsed[:4].casefold() != "hey ":
+        return collapsed
+    tail = collapsed[4:]
+    keys = {pet_name_key(name) for name in (robot_name, *fleet_names)}
+    matched = None
+    for end in range(min(len(tail), MAX_PET_NAME_INPUT), 0, -1):
+        if end < len(tail) and tail[end] not in " ,!.?:":
+            continue
+        key = pet_name_key(tail[:end])
+        if key == "robot" or (key is not None and key in keys):
+            matched = (key, tail[end + 1:].strip())
+            break
+    if matched is None:
+        return None
+    key, body = matched
+    if key not in ("robot", pet_name_key(robot_name)):
+        return None
+    return body
+
+
+def is_privacy_revocation_utterance(text: str) -> bool:
+    """Detect explicit, unquoted human requests not to retain or to forget this turn."""
+    if not isinstance(text, str) or not text.strip() or "?" in text:
+        return False
+    if any(ch in text for ch in ('"', "\u201c", "\u201d")):
+        return False
+    collapsed = " ".join(text.split())
+    if not collapsed or len(collapsed) > 240:
+        return False
+    if collapsed[0] in ("'", "\u2018") and collapsed[-1] in ("'", "\u2019"):
+        return False
+    return _PRIVACY_REVOCATION_RE.search(collapsed) is not None
+
+
+def parse_spoken_reminder(
+    text: str, *, robot_name: str = "", fleet_names: tuple[str, ...] = (),
+) -> tuple[str, str, str] | None:
+    """Parse a direct, unquoted spoken reminder into (trigger_kind, trigger_query, message).
+
+    Rejects quoted text, indirect speech, questions, and tool-output phrasing.
+    """
+    if not isinstance(text, str) or not text.strip() or "?" in text:
+        return None
+    if any(ch in text for ch in ('"', "\u201c", "\u201d")):
+        return None
+    if _INDIRECT_OR_TOOL_RE.search(text):
+        return None
+    raw = " ".join(text.split())
+    if not raw or len(raw) > 240:
+        return None
+    if raw[0] in ("'", "\u2018") and raw[-1] in ("'", "\u2019"):
+        return None
+    if robot_name:
+        stripped = _strip_addressed_prefix(
+            raw, robot_name=robot_name, fleet_names=fleet_names,
+        )
+        if stripped is None:
+            return None
+        raw = stripped
+    body = raw.strip(" .,!")
+    if not body:
+        return None
+    sight = _SPOKEN_REMINDER_SIGHT_RE.fullmatch(body)
+    if sight is not None:
+        query = " ".join(sight.group("query").split()).strip(" .,!")[:240]
+        raw_msg = sight.group("message")
+        if not query:
+            return None
+        message = (
+            " ".join(raw_msg.split()).strip(" .,!")[:240]
+            if raw_msg and raw_msg.strip(" .,!")
+            else f"Remind you when I see {query}"[:240]
+        )
+        return ("observation", query, message)
+    task = _SPOKEN_REMINDER_TASK_RE.fullmatch(body)
+    if task is not None:
+        detail = " ".join(task.group("message").split()).strip(" .,!")[:240]
+        if not detail:
+            return None
+        return ("spoken_reminder", detail, f"Remind you to {detail}"[:240])
+    return None
 
 
 def parse_timed_quiet_duration_s(
@@ -401,6 +513,58 @@ def register_native_omni_routes(
                 robot_id, audio_at
             ))
         )
+        # Immediately advance per-pet turn state on live human speech onset
+        # so obsolete audio/tool work is fenced before any storage await.
+        if live_source_current:
+            pet = getattr(app.state.runtime, "pet", None)
+            turn_states = getattr(pet, "turn_states", None)
+            turn_state = turn_states.get(robot_id) if isinstance(turn_states, dict) else None
+            on_onset = getattr(turn_state, "on_human_speech_onset", None)
+            if callable(on_onset):
+                on_onset()
+
+        last_heard_map = getattr(app.state, "_last_heard_event_ids", None)
+        if not isinstance(last_heard_map, dict):
+            last_heard_map = {}
+            app.state._last_heard_event_ids = last_heard_map
+
+        memory_opt_in = (
+            settings.voice_transcript_memory_enabled
+            and settings.voice_memory_tools_enabled
+        )
+        if is_privacy_revocation_utterance(spoken):
+            forget_ids = [request.event_id]
+            previous_event_id = last_heard_map.pop(robot_id, None)
+            if previous_event_id and previous_event_id != request.event_id:
+                forget_ids.append(previous_event_id)
+            memory = getattr(app.state.runtime, "memory", None)
+            forget_fn = getattr(memory, "forget_linked_context", None)
+            forget_counts: dict[str, int] = {}
+            if callable(forget_fn):
+                try:
+                    forget_counts = await asyncio.to_thread(
+                        forget_fn, robot_id, event_ids=tuple(forget_ids),
+                    )
+                except sqlite3.Error as exc:
+                    raise HTTPException(
+                        503, "Native privacy revocation storage unavailable",
+                    ) from exc
+            return {
+                "robot_id": robot_id,
+                "stored": False,
+                "ephemeral_context_added": False,
+                "retention_consent_enabled": memory_opt_in,
+                "episode_persisted": False,
+                "retained_on_disk": False,
+                "no_retention": True,
+                "privacy_revoked": True,
+                "forget_counts": forget_counts,
+                "source": "model_estimated_xiaozhi_audio_transcription",
+                "speaker_identity_verified": False,
+                "audio_playback_verified": False,
+                "motor_authorized": False,
+            }
+
         hub = getattr(visual, "hub", None)
         accepted_by_attention = False
 
@@ -427,6 +591,8 @@ def register_native_omni_routes(
                 robot_id, request.event_id, spoken[:240], audio_at,
                 voice_turn_generation=request.voice_turn_generation, check=admit_attention,
             )
+        if ephemeral or (hub is None and live_source_current):
+            last_heard_map[robot_id] = request.event_id
         if ephemeral and accepted_by_attention:
             pet = getattr(app.state.runtime, "pet", None)
             observe = getattr(pet, "observe_human_response", None)
@@ -446,10 +612,39 @@ def register_native_omni_routes(
                     except RuntimeError:
                         # Corrupt persisted state already fails closed for every robot.
                         pass
-        memory_opt_in = (
-            settings.voice_transcript_memory_enabled
-            and settings.voice_memory_tools_enabled
-        )
+        reminder_created: dict[str, object] | None = None
+        if ephemeral or (hub is None and live_source_current):
+            robot_cfg = settings.robot(robot_id)
+            fleet_names = tuple(r.name for r in settings.robots if r.id != robot_id)
+            reminder_spec = parse_spoken_reminder(
+                spoken, robot_name=robot_cfg.name, fleet_names=fleet_names,
+            )
+            if reminder_spec is not None:
+                memory = getattr(app.state.runtime, "memory", None)
+                create_intent = getattr(memory, "create_standing_intent", None)
+                if callable(create_intent):
+                    trigger_kind, trigger_query, message = reminder_spec
+                    try:
+                        intent = await asyncio.to_thread(
+                            create_intent,
+                            robot_id,
+                            trigger_kind,
+                            trigger_query,
+                            message,
+                            source_event_id=request.event_id,
+                        )
+                    except ValueError:
+                        reminder_created = None
+                    except sqlite3.Error as exc:
+                        raise HTTPException(
+                            503, "Native reminder storage unavailable",
+                        ) from exc
+                    else:
+                        reminder_created = {
+                            "intent_id": intent.id,
+                            "trigger_kind": intent.trigger_kind,
+                            "state": intent.state,
+                        }
         # A queued model estimate accepted before either storage consent
         # grant must not be retroactively stored after an opt-in or regrant.
         # Legacy receipts missing either authenticated source clock are
@@ -593,7 +788,7 @@ def register_native_omni_routes(
                     "Someone spoke (uncertain ASR): " + spoken[:240]
                 )
             )
-        return {
+        response_payload: dict[str, object] = {
             "robot_id": robot_id, "stored": inserted,
             "ephemeral_context_added": ephemeral,
             "retention_consent_enabled": memory_opt_in,
@@ -604,6 +799,9 @@ def register_native_omni_routes(
             "audio_playback_verified": False,
             "motor_authorized": False,
         }
+        if reminder_created is not None:
+            response_payload["reminder_created"] = reminder_created
+        return response_payload
 
     @app.post("/v1/pet/{robot_id}/omni-spoken",
               dependencies=[Depends(authorize)])

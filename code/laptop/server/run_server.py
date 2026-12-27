@@ -126,7 +126,7 @@ def verified_xiaozhi_auth_config(path: Path) -> None:
 
 
 def verified_xiaozhi_fleet_tts_config(path: Path) -> None:
-    """Reject cloud streaming TTS profiles for the configured fleet."""
+    """Require local Kokoro CustomTTS for the configured fleet."""
     try:
         config = yaml.safe_load(read_private_text(path))
     except (OSError, UnicodeError, yaml.YAMLError):
@@ -135,8 +135,7 @@ def verified_xiaozhi_fleet_tts_config(path: Path) -> None:
     tts = selected.get("TTS") if isinstance(selected, dict) else None
     if tts != "CustomTTS":
         raise ValueError(
-            "Fleet Xiaozhi requires selected_module.TTS=CustomTTS (local Kokoro); "
-            "cloud streaming profiles are isolated single-head benchmarks only"
+            "Fleet Xiaozhi requires selected_module.TTS=CustomTTS (local Kokoro)"
         )
 
 
