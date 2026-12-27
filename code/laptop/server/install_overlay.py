@@ -442,6 +442,13 @@ def files(root):
         "from .sensor_event_contract import is_finite_number",
         "from desk_robot_json_strict import is_finite_number",
     )
+    # A transient failure must not block other sockets or voice turns.
+    path = "core/providers/asr/fun_local.py"
+    changes[path] = once(
+        (root / path).read_text(encoding="utf-8"),
+        "                time.sleep(RETRY_DELAY)\n",
+        "                await asyncio.sleep(RETRY_DELAY)\n",
+    )
     path = "core/providers/tools/server_plugins/plugin_executor.py"
     changes[path] = patch_plugin_executor((root / path).read_text(encoding="utf-8"))
     path = "core/providers/tools/unified_tool_handler.py"
