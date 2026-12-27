@@ -279,6 +279,107 @@ async def _request_live_read(
     return result
 
 
+def _read_behavior_proposal(path: Path) -> dict[str, object]:
+    """Read a bounded JSON behavior proposal file without following symlinks."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "r", encoding="utf-8") as handle:
+        st = os.fstat(handle.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("Proposal path must be a regular file")
+        raw = handle.read(65537)
+    if len(raw) > 65536:
+        raise ValueError("Proposal JSON exceeds 64 KiB limit")
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("Proposal JSON must be an object")
+    required = {"expected_revision", "character", "preferences"}
+    allowed = required | {"note"}
+    if not required.issubset(data.keys()) or set(data.keys()) - allowed:
+        raise ValueError(
+            "Proposal JSON must contain expected_revision, character, preferences (optional note)"
+        )
+    return data
+
+
+async def _request_pet(client: httpx.AsyncClient, args: argparse.Namespace) -> object:
+    cmd = args.pet_action
+    if cmd == "list":
+        result = await client.get("/v1/pets", timeout=8)
+    elif cmd == "show":
+        result = await client.get(f"/v1/pet/{args.robot}/profile", timeout=8)
+    elif cmd == "history":
+        result = await client.get(
+            f"/v1/pet/{args.robot}/outcomes",
+            params={"since_days": args.since_days, "limit": args.limit},
+            timeout=8,
+        )
+    elif cmd == "feedback":
+        result = await client.post(
+            f"/v1/pet/{args.robot}/feedback",
+            json={"event_id": args.event_id, "feedback": args.feedback},
+            timeout=8,
+        )
+    elif cmd == "edit":
+        proposal: dict[str, object] = {
+            "expected_revision": args.expected_revision,
+            "character": args.character if args.character is not None else "",
+            "preferences": list(args.preference or ()),
+            "note": args.note,
+        }
+        if args.dry_run:
+            return {"robot_id": args.robot, "dry_run": True, "proposal": proposal}
+        result = await client.post(
+            f"/v1/pet/{args.robot}/behavior",
+            json=proposal,
+            timeout=8,
+        )
+    elif cmd == "apply":
+        proposal = _read_behavior_proposal(args.file)
+        result = await client.post(
+            f"/v1/pet/{args.robot}/behavior",
+            json=proposal,
+            timeout=8,
+        )
+    elif cmd == "undo":
+        result = await client.post(
+            f"/v1/pet/{args.robot}/behavior/undo",
+            json={"target_revision": args.target_revision},
+            timeout=8,
+        )
+    elif cmd == "reset-habits":
+        result = await client.post(f"/v1/pet/{args.robot}/habits/reset", timeout=8)
+    elif cmd == "reminders":
+        if args.cancel is not None:
+            result = await client.delete(
+                f"/v1/pet/{args.robot}/reminders/{args.cancel}", timeout=8,
+            )
+        elif args.add:
+            if not (args.trigger_kind and args.trigger_query and args.message):
+                raise ValueError(
+                    "reminders --add requires --trigger-kind, --trigger-query, and --message"
+                )
+            payload: dict[str, object] = {
+                "trigger_kind": args.trigger_kind,
+                "trigger_query": args.trigger_query,
+                "message": args.message,
+                "max_deliveries": args.max_deliveries,
+            }
+            if args.deadline_at is not None:
+                payload["deadline_at"] = args.deadline_at
+            result = await client.post(
+                f"/v1/pet/{args.robot}/reminders", json=payload, timeout=8,
+            )
+        else:
+            params = [("state", item) for item in (args.state or ())]
+            result = await client.get(
+                f"/v1/pet/{args.robot}/reminders", params=params, timeout=8,
+            )
+    else:
+        raise ValueError(f"Unknown pet action: {cmd}")
+    result.raise_for_status()
+    return result.json()
+
+
 async def request(args: argparse.Namespace, settings: Settings) -> object:
     mode = settings.mode
     if args.action == "power" and mode != "hardware":
@@ -298,6 +399,8 @@ async def request(args: argparse.Namespace, settings: Settings) -> object:
                     or state.get("runtime_ready") is not True):
                 raise ValueError("Simulation CLI requires a ready simulation server")
         client.headers["X-Desk-Robot-Mode"] = mode
+        if args.action == "pet":
+            return await _request_pet(client, args)
         if args.action == "status":
             result = await client.get(f"/v1/robots/{args.robot}/status")
         elif args.action == "job":
@@ -323,13 +426,83 @@ async def request(args: argparse.Namespace, settings: Settings) -> object:
         return result.json()
 
 
+def _add_pet_subparser(sub: argparse._SubParsersAction) -> None:
+    json_parent = argparse.ArgumentParser(add_help=False)
+    json_parent.add_argument(
+        "--json", action="store_true", dest="pet_json", default=argparse.SUPPRESS,
+        help="Emit compact machine-readable JSON",
+    )
+    pet = sub.add_parser(
+        "pet", parents=[json_parent],
+        help="Inspect pet profiles, 7-day outcomes, reminders, and reversible preferences",
+    )
+    pet_sub = pet.add_subparsers(dest="pet_action", required=True)
+    pet_sub.add_parser("list", parents=[json_parent], help="List configured pets")
+    show = pet_sub.add_parser("show", parents=[json_parent], help="Show pet profile")
+    show.add_argument("robot")
+    history = pet_sub.add_parser(
+        "history", parents=[json_parent], help="List 7-day brief interaction outcomes",
+    )
+    history.add_argument("robot")
+    history.add_argument("--since-days", type=float, default=7.0)
+    history.add_argument("--limit", type=int, default=100)
+    feedback = pet_sub.add_parser(
+        "feedback", parents=[json_parent], help="Attach brief feedback to an outcome event_id",
+    )
+    feedback.add_argument("robot")
+    feedback.add_argument("event_id")
+    feedback.add_argument("feedback")
+    edit = pet_sub.add_parser(
+        "edit", parents=[json_parent],
+        help="Update or dry-run a reversible behavior revision",
+    )
+    edit.add_argument("robot")
+    edit.add_argument("--expected-revision", type=int, required=True)
+    edit.add_argument("--character", default=None)
+    edit.add_argument("--preference", action="append", default=[])
+    edit.add_argument("--note", default="")
+    edit.add_argument("--dry-run", action="store_true")
+    apply_cmd = pet_sub.add_parser(
+        "apply", parents=[json_parent],
+        help="Apply a JSON behavior proposal file",
+    )
+    apply_cmd.add_argument("robot")
+    apply_cmd.add_argument("file", type=Path)
+    undo = pet_sub.add_parser(
+        "undo", parents=[json_parent],
+        help="Revert pet behavior to a target revision",
+    )
+    undo.add_argument("robot")
+    undo.add_argument("target_revision", type=int)
+    reset_habits = pet_sub.add_parser(
+        "reset-habits", parents=[json_parent],
+        help="Reset learned habits while preserving character",
+    )
+    reset_habits.add_argument("robot")
+    reminders = pet_sub.add_parser(
+        "reminders", parents=[json_parent],
+        help="List, add, or cancel standing reminders",
+    )
+    reminders.add_argument("robot")
+    reminders.add_argument("--state", action="append", default=[])
+    reminders.add_argument("--add", action="store_true")
+    reminders.add_argument("--trigger-kind", default=None)
+    reminders.add_argument("--trigger-query", default=None)
+    reminders.add_argument("--message", default=None)
+    reminders.add_argument("--deadline-at", type=float, default=None)
+    reminders.add_argument("--max-deliveries", type=int, default=1)
+    reminders.add_argument("--cancel", default=None)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Desk robot setup and supervised controls")
     p.add_argument("--config", type=Path, default=ROOT / "config/robots.example.toml")
     p.add_argument("--secrets", type=Path,
                    help="Private file (default: local.env beside --config); ignored by demo")
     p.add_argument("--url", default="http://127.0.0.1:8765")
+    p.add_argument("--json", action="store_true", help="Emit compact JSON output")
     sub = p.add_subparsers(dest="action", required=True)
+    _add_pet_subparser(sub)
     setup = sub.add_parser("setup", help="Guide local USB installation setup without arming")
     setup.add_argument("--port", required=True, help="Exact WROOM USB serial device")
     setup.add_argument(
@@ -666,7 +839,10 @@ def main() -> None:
                 result, args.robot, expected_ack("halt"),
             ):
                 p.exit(1, "Coordinator STOP acknowledgement invalid; completion unconfirmed.\n")
-        print(json.dumps(result, indent=2))
+        if getattr(args, "json", False) or getattr(args, "pet_json", False):
+            print(json.dumps(result, separators=(",", ":")))
+        else:
+            print(json.dumps(result, indent=2))
         if exit_code:
             p.exit(exit_code)
     except httpx.HTTPStatusError as exc:
@@ -676,7 +852,10 @@ def main() -> None:
             except ValueError:
                 result = None
             if _degraded_status(result, args.robot):
-                print(json.dumps(result, indent=2))
+                if getattr(args, "json", False) or getattr(args, "pet_json", False):
+                    print(json.dumps(result, separators=(",", ":")))
+                else:
+                    print(json.dumps(result, indent=2))
                 p.exit(1)
         p.exit(
             1,
