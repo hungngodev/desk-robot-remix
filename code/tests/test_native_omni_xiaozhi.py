@@ -6487,7 +6487,8 @@ async def test_native_duplex_speech_text_enters_dialogue_only_after_opus_stop(
         await asyncio.gather(playing, return_exceptions=True)
 
 
-async def test_native_passive_audio_is_not_paired_with_last_human_question(native, monkeypatch):
+@pytest.mark.parametrize("drawer", ["1", "12"])
+async def test_native_dialogue_only_pairs_complete_direct_questions(native, monkeypatch, drawer):
     module, bridge = native
     bridge.active_idle_speech_robots = lambda: frozenset()
     conn, sent = connection()
@@ -6543,27 +6544,43 @@ async def test_native_passive_audio_is_not_paired_with_last_human_question(nativ
             while len(session._tool_dialogue) != count:
                 await asyncio.sleep(0)
 
-    mic = asyncio.create_task(session._send_mic())
-    player = asyncio.create_task(session._play())
-    try:
+    async def hear(item, turn_id, transcript):
+        committed.clear()
         session.queue_mic(bytes(2560), True)
         session.queue_mic(bytes(9600), False)
         await asyncio.wait_for(committed.wait(), 1)
         async with asyncio.timeout(1):
             while session._user_was_talking:
                 await asyncio.sleep(0)
-        question = "Tell me a joke."
-        session._bind_native_audio_commit({"item_id": "human", "event": {"turn_id": 0}})
-        await session._receive_asr({"item_id": "human", "transcript": question})
-        await output("direct", "Here's a joke.", 1)
-        await output("passive", "I like how quiet it is now.", 2)
-        assert starts == [("direct", True, True), ("passive", True, False)]
-        assert sum(isinstance(packet, bytes) for packet in sent) >= 2
+        session._bind_native_audio_commit({"item_id": item, "event": {"turn_id": turn_id}})
+        await session._receive_asr({"item_id": item, "transcript": transcript})
+
+    mic = asyncio.create_task(session._send_mic())
+    player = asyncio.create_task(session._play())
+    try:
+        await hear("first", 0, "Tell me a joke.")
+        await output("first", "Here's a joke.", 1)
+        question = (
+            "I am making up a story for my friends about a tiny robot that loves collecting "
+            "supplies. Could you tell a short joke about a little robot who put all of its "
+            f"paper clips in drawer {drawer}"
+        )
+        assert len(question) == (180 if drawer == "1" else 181)
+        await hear("next", 1, "  " + question + "\n")
+        await output("direct", "Here's another joke.", 2)
+        await output("passive", "I like how quiet it is now.", 3)
+        assert starts == [("first", True, True), ("direct", True, True), ("passive", True, False)]
+        assert sum(isinstance(packet, bytes) for packet in sent) >= 3
+        quoted = question if drawer == "1" else ""
         assert [entry[1:] for entry in session._tool_dialogue] == [
-            (question, "Here's a joke.", ""), ("", "I like how quiet it is now.", ""),
+            ("Tell me a joke.", "Here's a joke.", ""),
+            (quoted, "Here's another joke.", ""), ("", "I like how quiet it is now.", ""),
         ]
         context = session._tool_dialogue_context(module.time.monotonic())
-        assert context.count(question) == 1 and "I like how quiet it is now." in context
+        assert ("Earlier user question" in context) == bool(quoted)
+        assert (question[:180] in context) == bool(quoted)
+        assert "Tell me a joke." not in context
+        assert "Here's another joke." in context and "I like how quiet it is now." in context
         assert "playback unverified" in context
     finally:
         mic.cancel()
@@ -11584,7 +11601,7 @@ async def test_native_asr_keeps_grounding_with_the_admitted_read(
 
     assert session._readonly_queue.get_nowait()[:2] == expected
     assert session._tool_question == grounding
-    assert session._last_human_transcript == transcript[:180]
+    assert session._last_human_transcript == (transcript if len(transcript) <= 180 else "")
     session._reserve_tool_speech.assert_awaited_once()
 
     # A duplicate completion must not append or overwrite the grounded text.
