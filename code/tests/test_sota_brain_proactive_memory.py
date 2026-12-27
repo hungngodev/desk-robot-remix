@@ -1311,7 +1311,8 @@ def test_api_deep_focus_and_sound_event_endpoints(tmp_path, tokens):
         assert s1.json()["safety_latch_cleared"] is False
         assert pet.states[r0].last_safety_fault == "cliff_detected"
 
-        # Third repeated sound habituates rather than spamming speech.
+        # Repeated sounds are admitted (habituation cages removed in Wave 2)
+        # without ever clearing the local safety fault latch.
         client.post(
             f"/v1/pet/{r0}/sound-event", headers=tool,
             json={"kind": "sound_clap", "description": "Clap 2"},
@@ -1321,7 +1322,8 @@ def test_api_deep_focus_and_sound_event_endpoints(tmp_path, tokens):
             json={"kind": "sound_clap", "description": "Clap 3"},
         )
         assert s3.status_code == 200
-        assert s3.json()["admitted"] is False
+        assert s3.json()["admitted"] is True
+        assert s3.json()["safety_latch_cleared"] is False
         assert pet.states[r0].last_safety_fault == "cliff_detected"
 
 

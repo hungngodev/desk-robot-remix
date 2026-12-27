@@ -14,6 +14,13 @@ struct ExpressionStyle {
     uint16_t blink_cadence_ms = 4000U;   // [1500..12000]
     uint8_t gaze_curiosity_pct = 50U;    // [0..100]
     uint8_t resting_mood = 0U;           // [0..3]: neutral, happy, thinking, surprised
+
+    constexpr ExpressionStyle() noexcept = default;
+    constexpr ExpressionStyle(
+        uint16_t blink_ms, uint8_t curiosity_pct, uint8_t mood) noexcept
+        : blink_cadence_ms(blink_ms),
+          gaze_curiosity_pct(curiosity_pct),
+          resting_mood(mood) {}
 };
 
 inline ExpressionStyle ClampExpressionStyle(ExpressionStyle style) noexcept {

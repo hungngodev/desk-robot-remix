@@ -2051,7 +2051,7 @@ void BodyControl::execute(const char* line, std::size_t length,
         "\"proximity\":{\"raw\":%u,\"valid\":%s,\"saturated\":%s,\"gesture\":%u,\"gesture_events\":%lu,\"boot_id\":%lu,\"seq\":%lu,\"age_ms\":%lu,\"g_age_ms\":%lu,\"physically_qualified\":false},"
         "\"dock\":{\"present\":%s,\"valid\":%s,\"left_seated\":%s,\"right_seated\":%s,"
         "\"input_good\":%s,\"charge_indicated\":%s,\"seq\":%lu,\"age_ms\":%lu,"
-        "\"charging_verified\":false},\"nfc\":{\"v\":%s,\"t\":%lu,\"e\":%lu,\"s\":%lu}}",
+        "\"charging_verified\":false},\"nfc\":{\"v\":%s,\"t\":%lu,\"e\":%lu,\"s\":%lu},\"acc_mask\":%u}",
         raw.present ? "true" : "false",
         raw.valid && age <= 250U ? "true" : "false",
         static_cast<unsigned>(raw.part_id),
@@ -2136,7 +2136,8 @@ void BodyControl::execute(const char* line, std::size_t length,
         nfc_fresh ? "true" : "false",
         static_cast<unsigned long>(nfc_fresh && a.nfc.tag_visible ? a.nfc.tag_token : 0U),
         static_cast<unsigned long>(a.nfc.tag_events),
-        static_cast<unsigned long>(a.nfc.scan_seq));
+        static_cast<unsigned long>(a.nfc.scan_seq),
+        static_cast<unsigned>(state_.accessory_discovery_mask));
     if (!complete)
       format_reply(reply, capacity, "ERR aux response_too_long");
   } else if (status) {
@@ -2266,7 +2267,7 @@ void BodyControl::execute(const char* line, std::size_t length,
         "\"grip_target\":%d,\"settled\":%s,\"attached\":%s,\"position_source\":\"commanded\"},"
         "\"setup\":{\"imu\":%s,\"lift\":%s,\"grip\":%s,\"dir\":%s},"
         "\"watchdog_ms\":%lu,\"drive_ms\":%lu,\"protocol\":2,"
-        "\"backend\":\"%s\",\"touch\":{\"active\":%s,\"count\":%lu,\"tap_count\":%lu,\"double_count\":%lu,\"hold_count\":%lu},\"extras\":{\"mask\":%u,\"bumper\":%s,\"bumps\":%lu,\"reed\":%s,\"reed_count\":%lu,\"pir\":%s,\"pir_count\":%lu,\"cap\":%u,\"cap_ok\":%s,\"cap_events\":%lu,\"acc_mask\":%u},\"side_ranges\":{\"mm\":[%u,%u,%u],\"age_ms\":[%lu,%lu,%lu],\"sample_ms\":[%lu,%lu,%lu],\"boot_id\":%lu,\"present_mask\":%u,\"valid_mask\":%u,\"motion_certified\":false},\"imu\":{\"family\":%u,\"gyro_id\":%u,\"aux_id\":%u,\"valid\":%s,\"acc\":[%d,%d,%d],\"gyro\":[%d,%d,%d],\"temp_raw\":%d,\"temp_valid\":%s,\"low_g_valid\":%s,\"low_g_irq\":%s,\"low_g_seq\":%lu,\"age_ms\":%lu,\"sample_ms\":%lu,\"boot_id\":%lu},\"safety\":{\"required\":%s,\"ready\":%s,"
+        "\"backend\":\"%s\",\"touch\":{\"active\":%s,\"count\":%lu,\"tap_count\":%lu,\"double_count\":%lu,\"hold_count\":%lu},\"extras\":{\"mask\":%u,\"bumper\":%s,\"bumps\":%lu,\"reed\":%s,\"reed_count\":%lu,\"pir\":%s,\"pir_count\":%lu,\"cap\":%u,\"cap_ok\":%s,\"cap_events\":%lu},\"side_ranges\":{\"mm\":[%u,%u,%u],\"age_ms\":[%lu,%lu,%lu],\"sample_ms\":[%lu,%lu,%lu],\"boot_id\":%lu,\"present_mask\":%u,\"valid_mask\":%u,\"motion_certified\":false},\"imu\":{\"family\":%u,\"gyro_id\":%u,\"aux_id\":%u,\"valid\":%s,\"acc\":[%d,%d,%d],\"gyro\":[%d,%d,%d],\"temp_raw\":%d,\"temp_valid\":%s,\"low_g_valid\":%s,\"low_g_irq\":%s,\"low_g_seq\":%lu,\"age_ms\":%lu,\"sample_ms\":%lu,\"boot_id\":%lu},\"safety\":{\"required\":%s,\"ready\":%s,"
         "\"fault\":\"%s\",\"sensor\":%u},\"ranges\":{\"mm\":[%u,%u,%u,%u,%u],"
         "\"age_ms\":[%lu,%lu,%lu,%lu,%lu],\"present_mask\":%u,\"valid_mask\":%u}}",
         state_.armed ? "true" : "false", state_.left, state_.right,
@@ -2297,7 +2298,6 @@ void BodyControl::execute(const char* line, std::size_t length,
         static_cast<unsigned>(state_.cap_mask),
         state_.cap_valid ? "true" : "false",
         static_cast<unsigned long>(state_.cap_events),
-        static_cast<unsigned>(state_.accessory_discovery_mask),
         static_cast<unsigned>(state_.side_mm[0]),
         static_cast<unsigned>(state_.side_mm[1]),
         static_cast<unsigned>(state_.side_mm[2]),

@@ -1650,6 +1650,7 @@ async def test_hardware_guarded_navigate_refuses_turn_route_pre_drive(
         settings, tmp_path, head, PlanarTransform("map", "odom", 0.0, 0.0, 0.0),
     )
     settings.robots[0].motor_backend = motor_backend
+    rt.coordinator._last_body_status["robot-01"] = await head.status()
     try:
         with pytest.raises(
             OperationError, match="guarded WROOM profile prohibits unqualified differential turn",
