@@ -636,7 +636,7 @@ async def test_pet_interrupt_cancels_speech_before_blocked_cooldown_persist(tmp_
 
     monkeypatch.setattr(PetController, "_write_fleet_cooldowns_sync", staticmethod(blocking_write))
     pet._speech_participants = frozenset({"robot-01"})
-    pet._speech_task = asyncio.create_task(slow_speech())
+    pet._speech_tasks["robot-01"] = asyncio.create_task(slow_speech())
     await asyncio.wait_for(speech_started.wait(), timeout=1.0)
 
     try:
@@ -784,13 +784,15 @@ async def test_belly_pressure_transition_edges_and_aux_paths(tmp_path, age):
 
 @pytest.mark.asyncio
 async def test_native_omni_stale_live_context_cannot_restore_revoked_policy(monkeypatch):
+    locks: dict[str, asyncio.Lock] = {}
     fake_bridge = SimpleNamespace(
         connections={},
         robot_for_device=lambda dev: "robot-01" if dev == "mac-01" else None,
         lease_stopping=False,
         lease_ids=frozenset(),
         lease_until=0.0,
-        speaker_lock=asyncio.Lock(),
+        speaker_locks=locks,
+        speaker_lock_for=lambda dev: locks.setdefault(dev, asyncio.Lock()),
         human_speech_active=lambda: False,
     )
     monkeypatch.setitem(sys.modules, "desk_robot_bridge", fake_bridge)

@@ -610,7 +610,7 @@ async def test_human_vad_cancels_optional_tool_without_waiting_for_transport(
     pet = PetController(settings, heads, conversation, memory, SimulatedScene())
     pet._speech_participants = {tool_robot}
     receipt = asyncio.create_task(pet._proactive_tool_receipt(tool_robot, tool))
-    pet._speech_task = receipt
+    pet._speech_tasks[tool_robot] = receipt
 
     runtime = Runtime.__new__(Runtime)
     runtime.settings = settings

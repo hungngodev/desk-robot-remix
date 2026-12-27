@@ -721,7 +721,14 @@ async def test_native_spoken_context_prevents_mac_repeating_same_line(
         ],
     )
 
+    from desk_robot.memory import BehaviorConstraints
+
     memory = MemoryStore(tmp_path, ids)
+    memory.save_behavior_revision(
+        "robot-01", 0, character="", preferences=(),
+        constraints=BehaviorConstraints(dedup_window_s=900.0),
+    )
+
     class RepeatChat:
         async def reply(self, history):
             return candidate
@@ -765,6 +772,13 @@ async def test_repeating_an_old_spontaneous_line_is_silently_suppressed(
         kind="own_utterance", source_robot="robot-01", witnessed=True,
     )
 
+    from desk_robot.memory import BehaviorConstraints
+
+    memory.save_behavior_revision(
+        "robot-01", 0, character="", preferences=(),
+        constraints=BehaviorConstraints(dedup_window_s=900.0),
+    )
+
     class RepetitiveChat:
         async def reply(self, history):
             return candidate
@@ -793,7 +807,13 @@ async def test_unrelated_observations_do_not_displace_sent_history(
     settings, tmp_path, kind, newer_objects,
 ):
     robot = "robot-01"
+    from desk_robot.memory import BehaviorConstraints
+
     memory = MemoryStore(tmp_path, [r.id for r in settings.robots])
+    memory.save_behavior_revision(
+        robot, 0, character="", preferences=(),
+        constraints=BehaviorConstraints(dedup_window_s=900.0),
+    )
     said = "Want to play a game?"
     now = time.time()
     assert memory.remember(

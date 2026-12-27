@@ -144,7 +144,7 @@ def _exercise_pet_routes(client, store, robot_id, headers):
     reset = client.post(f"/v1/pet/{robot_id}/habits/reset", headers=headers)
     assert reset.status_code == 200
     assert reset.json()["character_preserved"] is True
-    assert reset.json()["removed"] == 1
+    assert reset.json()["removed"] == 2  # tone_hint + feedback_signal from feedback learning
     after_reset = client.get(f"/v1/pet/{robot_id}/profile", headers=headers).json()
     assert after_reset["character"] == "Steady buddy"
     assert after_reset["learned_habits"] == []

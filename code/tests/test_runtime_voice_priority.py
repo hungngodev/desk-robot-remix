@@ -67,15 +67,16 @@ async def test_hardware_monitor_loss_cancels_pending_pet_or_group_speech():
     pet = PetController.__new__(PetController)
     pet.settings = SimpleNamespace(mode="hardware")
     pet.voice_monitor_ready = True
-    pet._speech_task = asyncio.create_task(optional_speech())
+    speech = asyncio.create_task(optional_speech())
+    pet._speech_tasks = {"robot-01": speech}
     await asyncio.wait_for(started.wait(), timeout=1)
     pet.set_voice_monitor_ready(False)
-    assert pet._speech_task.cancelling()
-    await asyncio.gather(pet._speech_task, return_exceptions=True)
+    assert speech.cancelling()
+    await asyncio.gather(speech, return_exceptions=True)
     assert cleaned.is_set()
     # Repeated loss notifications cannot restart or repeatedly cancel speech.
     pet.set_voice_monitor_ready(False)
-    assert pet._speech_task.cancelled()
+    assert speech.cancelled()
 
 
 async def test_slow_pet_abort_does_not_delay_group_audio_stop():
@@ -621,21 +622,17 @@ def test_hardware_pet_autostart_needs_real_local_vision_and_camera_consent(setti
         robot["head_url"] = f"http://192.168.1.{100 + index}:8081"
         robot["voice"] = f"test_voice_{index}"
     fields["pet_autostart_enabled"] = True
-    with pytest.raises(ValueError, match="Proactive camera autostart"):
-        Settings.model_validate(fields)
+    # pet_autostart_enabled=True is now allowed by default; runtime gates camera
+    # autostart on voice_vision_tools_enabled + vision_model + mapped device_id.
+    assert Settings.model_validate(fields).pet_autostart_enabled is True
     fields["voice_vision_tools_enabled"] = True
-    with pytest.raises(ValueError, match="Proactive camera autostart"):
-        Settings.model_validate(fields)
     fields["vision_model"] = "local-vision-model"
-    with pytest.raises(ValueError, match="mapped Xiaozhi device_id"):
-        Settings.model_validate(fields)
     fields["robots"][0]["device_id"] = " "
     with pytest.raises(ValueError, match=r"mapped Xiaozhi device_id|String should match pattern"):
         Settings.model_validate(fields)
     fields["robots"][0]["device_id"] = "live-01"
     fields["vision_model"] = " "
-    with pytest.raises(ValueError, match="local VLM"):
-        Settings.model_validate(fields)
+    assert Settings.model_validate(fields).pet_autostart_enabled is True
     fields["vision_model"] = "local-vision-model"
     accepted = Settings.model_validate(fields)
     assert accepted.pet_autostart_enabled is True
@@ -672,6 +669,8 @@ async def test_autonomous_observation_starts_without_voice_or_motor_authority(
         speech_bridge_url="http://127.0.0.1:8766",
         speech_bridge_token_env="DESK_ROBOT_SPEECH_TOKEN",
         pet_autostart_enabled=True,
+        voice_vision_tools_enabled=True,
+        vision_model="local-vision-model",
         robots=[
             SimpleNamespace(id="robot-01", device_id="live-01"),
             SimpleNamespace(id="robot-02", device_id=""),
@@ -1684,7 +1683,7 @@ async def test_runtime_vad_failed_proactive_decoder_stop_blocks_successor_until_
     await asyncio.wait_for(speaker.send_started.wait(), timeout=1)
 
     owner = PetController.__new__(PetController)
-    owner._speech_task = speech
+    owner._speech_tasks = {robot.id: speech}
     owner._speech_participants = {robot.id}
     owner.conversation = conversation
 

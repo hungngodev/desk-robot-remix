@@ -493,15 +493,16 @@ async def test_activity_cooldown_does_not_consume_fleet_rotation(
         for _ in robot_ids:
             now += 121
             pet._reconsider_activity()
-            assert pet._speech_task is not None
-            await pet._speech_task
             previous = pet._speech_task
+            assert previous is not None
+            await previous
             for _ in range(blocked_ticks):
                 pet._reconsider_activity()
-                assert pet._speech_task is not None
-                await pet._speech_task
-                assert pet._speech_task is not previous
-                previous = pet._speech_task
+                current = pet._speech_task
+                assert current is not None
+                await current
+                assert current is not previous
+                previous = current
         assert offers[:len(robot_ids)] == robot_ids
     finally:
         await pet.close()
@@ -528,8 +529,15 @@ async def test_activity_skips_local_bid_backoff_without_lifting_the_shared_floor
     pet._speak = record_offer
     bids = pet.proactive_bids
     try:
+        from desk_robot.memory import BehaviorConstraints
+
         for robot_id in ids:
             pet.states[robot_id].enabled = True
+            memory.save_behavior_revision(
+                robot_id, 0, character="", preferences=(),
+                constraints=BehaviorConstraints(backoff_enabled=True),
+            )
+            pet.proactive_bids.set_backoff_enabled(True, robot_id=robot_id)
         for robot_id in ids[:-1]:
             bids.record_decline(robot_id, kind, now)
         pet._reconsider_activity()
@@ -1533,6 +1541,12 @@ async def test_wroom_gesture_counters_feed_firsthand_memory_without_replaying_re
 
     head = GestureHead()
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    from desk_robot.memory import BehaviorConstraints
+
+    memory.save_behavior_revision(
+        "robot-01", 0, character="", preferences=(),
+        constraints=BehaviorConstraints(dedup_window_s=120.0),
+    )
     speaker = SimulatedSpeaker()
     conversation = Conversation(fleet, GroundedChat(), speaker, memory=memory)
     pet = PetController(
@@ -1718,6 +1732,7 @@ async def test_opt_in_camera_observation_shares_only_text_with_correct_fleet_pro
     fleet, tmp_path
 ):
     fleet.fleet_text_sharing_enabled = True
+    fleet.fleet_text_auto_fanout_enabled = True
     head, chat, speaker, scene = (
         ChangingCamera(), GroundedChat(), SimulatedSpeaker(), KeyScene()
     )
@@ -1757,6 +1772,7 @@ async def test_opt_in_touch_event_shares_peer_report_without_reclassifying_as_fi
     fleet, tmp_path
 ):
     fleet.fleet_text_sharing_enabled = True
+    fleet.fleet_text_auto_fanout_enabled = True
 
     class TouchHead:
         def __init__(self):
@@ -1800,6 +1816,7 @@ async def test_failing_peer_storage_does_not_erase_eyewitness_or_block_speech(
     fleet, tmp_path
 ):
     fleet.fleet_text_sharing_enabled = True
+    fleet.fleet_text_auto_fanout_enabled = True
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
     remember = memory.remember
 
@@ -1913,6 +1930,12 @@ async def test_different_observations_of_same_kind_are_not_falsely_coalesced(
             return WHITE
 
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    from desk_robot.memory import BehaviorConstraints
+
+    memory.save_behavior_revision(
+        "robot-01", 0, character="", preferences=(),
+        constraints=BehaviorConstraints(dedup_window_s=120.0),
+    )
     speaker = SimulatedSpeaker()
     pet = PetController(
         fleet, {"robot-01": StillCamera()},
@@ -5759,7 +5782,8 @@ async def test_undated_hold_fences_same_tick_without_changing_quiet_or_later_spe
     await pet._observe_touch(robot, 9, body, received_at=tick)
     touch.update(count=21, tap_count=20, hold_count=1)
     first = asyncio.create_task(entered.wait())
-    pet._speech_task, pet._speech_participants = first, {robot}
+    pet._speech_tasks[robot] = first
+    pet._speech_participants = {robot}
     fresh = asyncio.Event()
     try:
         with monkeypatch.context() as frozen:
@@ -5770,7 +5794,7 @@ async def test_undated_hold_fences_same_tick_without_changing_quiet_or_later_spe
         await first
         # A new owner can replace the old task while the stop callback is suspended.
         later = asyncio.create_task(fresh.wait())
-        pet._speech_task = later
+        pet._speech_tasks[robot] = later
         release.set()
         await asyncio.wait_for(task, timeout=2)
         assert not later.done()
@@ -5922,7 +5946,7 @@ async def test_body_batch_retirement_cannot_touch_new_generation(
         state.last_extra_mask = state.last_cap_mask = None
         state.touch_burst_counts = {}
         fresh_speech = asyncio.create_task(fresh_release.wait())
-        pet._speech_task = fresh_speech
+        pet._speech_tasks["robot-01"] = fresh_speech
         pet._speech_participants = {"robot-01"}
         release.set()
         await asyncio.wait_for(task, timeout=2)
@@ -7104,7 +7128,13 @@ async def test_proactive_sensor_private_live_context_revoked_during_tts(
 
 
 async def test_proactive_source_prompt_does_not_claim_sensor_is_camera(fleet, tmp_path):
+    from desk_robot.memory import BehaviorConstraints
+
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    memory.save_behavior_revision(
+        "robot-01", 0, character="", preferences=(),
+        constraints=BehaviorConstraints(dedup_window_s=120.0),
+    )
     chat = GroundedChat()
     speaker = SimulatedSpeaker()
     conversation = Conversation(fleet, chat, speaker, memory=memory)
@@ -7225,6 +7255,12 @@ async def test_optional_tap_after_own_group_line_without_private_retrieval(
     ):
         rt = app.state.runtime
         pet, group = rt.pet, rt.conversation
+        from desk_robot.memory import BehaviorConstraints
+
+        rt.memory.save_behavior_revision(
+            rid, 0, character="", preferences=(),
+            constraints=BehaviorConstraints(dedup_window_s=120.0),
+        )
         settings.mode = "hardware"  # Consent checks only; keep simulated endpoints.
         settings.fleet_text_sharing_enabled = settings.voice_vision_tools_enabled = True
         settings.voice_memory_tools_enabled = False
@@ -7945,6 +7981,7 @@ async def test_opt_in_sensor_event_invites_one_peer_without_extra_audio_owner(
     fleet, tmp_path, description,
 ):
     fleet.fleet_text_sharing_enabled = True
+    fleet.fleet_text_auto_fanout_enabled = True
     fleet.fleet_social_autonomy_enabled = True
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
     speaker = SimulatedSpeaker()
@@ -9965,7 +10002,7 @@ async def test_pet_speaker_interrupt_is_bounded_when_task_ignores_cancel(
             await release.wait()
 
     task = asyncio.create_task(cancellation_resistant_speech())
-    pet._speech_task = task
+    pet._speech_tasks["robot-01"] = task
     pet._speech_participants = frozenset({"robot-01"})
     try:
         await asyncio.wait_for(entered.wait(), timeout=1)
@@ -10442,7 +10479,8 @@ async def test_pet_pause_retains_status_read_until_adapter_exits(
     try:
         pet.start("robot-01")
         await asyncio.wait_for(entered.wait(), 1)
-        speech = pet._speech_task = asyncio.create_task(asyncio.sleep(60))
+        speech = asyncio.create_task(asyncio.sleep(60))
+        pet._speech_tasks["robot-01"] = speech
         pet._speech_participants = frozenset({"robot-01"})
         pause = asyncio.create_task(pet.pause("robot-01"))
         if cleanup == "immediate":
@@ -11774,7 +11812,7 @@ async def test_pet_pause_joins_inflight_permission_revocation_stop(
         robot, "That sounds interesting.",
         permission_check=lambda: allowed, deliberate=True,
     ))
-    pet._speech_task = task
+    pet._speech_tasks[robot.id] = task
     pet._speech_participants = frozenset({robot.id})
     pause_task = None
     try:
@@ -13036,7 +13074,13 @@ async def test_privacy_mode_optional_transmission_dedup_across_cooldown_with_ide
     fleet.mode = "hardware"
     fleet.voice_memory_tools_enabled = False
     fleet.voice_vision_tools_enabled = True
+    from desk_robot.memory import BehaviorConstraints
+
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    memory.save_behavior_revision(
+        "robot-01", 0, character="", preferences=(),
+        constraints=BehaviorConstraints(dedup_window_s=300.0),
+    )
     speaker = HardwareSpeaker()
     conversation = Conversation(fleet, RepeatChat(), speaker, memory=memory)
     stopped = []

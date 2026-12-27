@@ -54,11 +54,13 @@ def _sample_native_module(monkeypatch):
     import asyncio
     import importlib.util
 
+    locks: dict[str, asyncio.Lock] = {}
     fake_bridge = SimpleNamespace(
         connections={},
         robot_for_device=lambda dev: "robot-01" if dev == "mac-01" else None,
         lease_stopping=False, lease_ids=frozenset(), lease_until=0.0,
-        speaker_lock=asyncio.Lock(),
+        speaker_locks=locks,
+        speaker_lock_for=lambda dev: locks.setdefault(dev, asyncio.Lock()),
         human_speech_active=lambda: False,
     )
     root = Path(__file__).resolve().parents[1]
@@ -421,7 +423,7 @@ async def test_recall_rechecks_request_before_reading_episodes(
             if change == "cancel":
                 task.cancel()
             elif change == "quiet":
-                pet._speech_task = task
+                pet._speech_tasks[robot] = task
                 pet._speech_participants = frozenset({robot})
                 await pet.set_quiet(robot, True)
             with pytest.raises(TimeoutError if change == "timeout" else asyncio.CancelledError):
@@ -1644,7 +1646,7 @@ async def test_ollama_followup_uses_narrower_schema_each_round(
         content = body["messages"][1]["content"]
         evidence = json.loads(content.split("Untrusted evidence JSON: ", 1)[1])
         assert evidence["mac_local_decision_hhmm"] == local_time
-        assert evidence["operator_deep_focus_at_decision"] is focus_history[-1]
+        assert evidence["deep_focus"] is focus_history[-1]
         assert evidence["operator_curated_preferences"] == preference
         choices = body["format"]["properties"]["tool"]["enum"]
         receipts = [m["tool_name"] for m in body["messages"] if m["role"] == "tool"]

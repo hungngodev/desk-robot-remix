@@ -228,7 +228,7 @@ def test_proactive_bid_tracker_exponential_backoff_neutral_and_restart_validatio
     assert [backoff_seconds(s) for s in range(7)] == [
         120.0, 240.0, 480.0, 960.0, 1800.0, 1800.0, 1800.0,
     ]
-    tracker = ProactiveBidTracker(idle_decay_interval_s=3600.0)
+    tracker = ProactiveBidTracker(idle_decay_interval_s=3600.0, backoff_enabled=True)
     now = 1000.0
 
     # Ordinary non-question comments, unconfirmed delivery, missing monitoring -> strictly neutral.
@@ -271,12 +271,12 @@ def test_proactive_bid_tracker_exponential_backoff_neutral_and_restart_validatio
 
     # Atomic corrupt metadata rejection preserves live state.
     meta = tracker.export_metadata(wall_now=50000.0, mono_now=t)
-    fresh = ProactiveBidTracker()
+    fresh = ProactiveBidTracker(backoff_enabled=True)
     assert fresh.import_metadata(meta, wall_now=50060.0, mono_now=200.0) is True
     assert fresh.streak("robot-01", "scene") == 5
     bad_meta = {"version": 1, "exported_wall_at": 50000.0, "fleet_streak": 0,
                 "fleet_remaining_s": 0.0, "pets": [{"robot_id": "", "category": "x"}]}
-    fresh_before = ProactiveBidTracker()
+    fresh_before = ProactiveBidTracker(backoff_enabled=True)
     assert fresh_before.import_metadata(bad_meta, wall_now=50010.0, mono_now=10.0) is False
     assert fresh_before._fleet_streak == 0
 
@@ -289,7 +289,7 @@ def test_proactive_bid_tracker_exponential_backoff_neutral_and_restart_validatio
     10**400, True, math.nan, math.inf, -math.inf, "1", None, -1,
 ], ids=["unrepresentable", "boolean", "nan", "inf", "-inf", "string", "null", "negative"])
 def test_backoff_restore_rejects_bad_numbers_without_mutating_state(field, invalid):
-    tracker = ProactiveBidTracker()
+    tracker = ProactiveBidTracker(backoff_enabled=True)
     payload = {
         "version": 1, "exported_wall_at": 50000.0, "fleet_streak": 2,
         "fleet_remaining_s": 100.0,
@@ -313,7 +313,7 @@ def test_backoff_restore_rejects_bad_numbers_without_mutating_state(field, inval
 
 
 def test_backoff_restore_accepts_zero_age_limit_and_exact_duration_bound():
-    tracker = ProactiveBidTracker()
+    tracker = ProactiveBidTracker(backoff_enabled=True)
     payload = {
         "version": 1, "exported_wall_at": 50000, "fleet_streak": 2,
         "fleet_remaining_s": 1800,
@@ -329,7 +329,7 @@ def test_backoff_restore_accepts_zero_age_limit_and_exact_duration_bound():
 @pytest.mark.parametrize("interval", [3600, 900])
 @pytest.mark.parametrize("field", ["fleet_idle_elapsed_s", "idle_elapsed_s", "snapshot_age"])
 def test_restart_idle_limits_are_inclusive_and_independent(interval, field):
-    tracker = ProactiveBidTracker(idle_decay_interval_s=interval)
+    tracker = ProactiveBidTracker(idle_decay_interval_s=interval, backoff_enabled=True)
     for _ in range(5):
         tracker.record_decline("A", "scene", 0)
         tracker.record_decline("B", "person", 0)
@@ -476,7 +476,7 @@ def test_atomic_room_timeline_stamp_rejects_detached_after_disconnect(fleet, tmp
     "unknown", "foreign", "category", "stale", "declined", "engaged", "cancelled", "expired",
 ])
 def test_b02_engagement_only_settles_the_matching_open_bid(case):
-    tracker = ProactiveBidTracker()
+    tracker = ProactiveBidTracker(backoff_enabled=True)
     owner, peer = "robot-01", "robot-02"
     for robot in (owner, peer):
         tracker.record_decline(robot, "scene", 9.0)
@@ -523,7 +523,7 @@ def test_b02_engagement_only_settles_the_matching_open_bid(case):
 @pytest.mark.parametrize("poll", [None, "robot-01", "robot-02"])
 @pytest.mark.parametrize("outcome", ["decline", "unanswered", "unverified"])
 def test_bid_recovery_is_independent_of_who_was_polled(poll, outcome):
-    tracker = ProactiveBidTracker()
+    tracker = ProactiveBidTracker(backoff_enabled=True)
     owner, peer = "robot-01", "robot-02"
     for stamp in (100, 300):
         tracker.record_decline(owner, "person", stamp)
@@ -552,8 +552,8 @@ def test_bid_recovery_is_independent_of_who_was_polled(poll, outcome):
 
 @pytest.mark.parametrize("start, interval, steps", [(0.01, 3600, 5), (1000, 0.1, 3)])
 def test_fractional_boundaries_match_with_or_without_polls(start, interval, steps):
-    sparse = ProactiveBidTracker(idle_decay_interval_s=interval)
-    polled = ProactiveBidTracker(idle_decay_interval_s=interval)
+    sparse = ProactiveBidTracker(idle_decay_interval_s=interval, backoff_enabled=True)
+    polled = ProactiveBidTracker(idle_decay_interval_s=interval, backoff_enabled=True)
     for tracker in (sparse, polled):
         for _ in range(5):
             tracker.record_decline("robot-01", "person", start)
@@ -566,13 +566,13 @@ def test_fractional_boundaries_match_with_or_without_polls(start, interval, step
 
 
 def test_irregular_polls_keep_unused_idle_time_across_restart():
-    tracker = ProactiveBidTracker()
+    tracker = ProactiveBidTracker(backoff_enabled=True)
     for stamp in (100, 300, 600):
         tracker.record_decline("robot-01", "person", stamp)
     assert tracker.blocked_reason("robot-01", "person", 6000) is None
     saved = tracker.export_metadata(wall_now=10_000, mono_now=6000)
     assert saved["pets"][0]["idle_elapsed_s"] == saved["fleet_idle_elapsed_s"] == 1800
-    restarted = ProactiveBidTracker()
+    restarted = ProactiveBidTracker(backoff_enabled=True)
     assert restarted.import_metadata(saved, wall_now=10_000, mono_now=6000)
     for current in (tracker, restarted):
         for stamp, streak in ((7799, 2), (7800, 1), (7800, 1), (7801, 1)):
@@ -589,11 +589,11 @@ def test_irregular_polls_keep_unused_idle_time_across_restart():
 ])
 def test_fractional_save_keeps_decline_boundary(saved_at, elapsed, expected):
     # Binary fractions isolate the save's rounding from clock arithmetic.
-    live = ProactiveBidTracker()
+    live = ProactiveBidTracker(backoff_enabled=True)
     for stamp in (100, 1100, 2100, 3100):
         live.record_decline("robot-01", "person", stamp)
     saved = live.export_metadata(wall_now=10_000 + saved_at, mono_now=3100 + saved_at)
-    restored = ProactiveBidTracker()
+    restored = ProactiveBidTracker(backoff_enabled=True)
     assert restored.import_metadata(json.loads(json.dumps(saved)), wall_now=13_200, mono_now=50)
 
     for bids, now in ((live, 3100 + elapsed), (restored, 50 + elapsed - 3200)):
@@ -610,7 +610,7 @@ def test_idle_decay_requires_a_positive_finite_interval(interval):
 
 
 def test_streak_recovery_does_not_shorten_an_active_cooldown():
-    tracker = ProactiveBidTracker(idle_decay_interval_s=0.1)
+    tracker = ProactiveBidTracker(idle_decay_interval_s=0.1, backoff_enabled=True)
     tracker.record_decline("robot-01", "person", 0)
     assert tracker.blocked_reason("robot-01", "person", 0.1) == "proactive_bid_backoff"
     assert tracker.streak("robot-01", "person") == 0
@@ -620,7 +620,7 @@ def test_streak_recovery_does_not_shorten_an_active_cooldown():
 
 def test_b02_proactive_bid_tracker_identity_scope_and_restart_idle_decay():
     """DRX-2392 / #340: enforce bid identity/generation scope and restart idle decay."""
-    tracker = ProactiveBidTracker(idle_decay_interval_s=3600.0)
+    tracker = ProactiveBidTracker(idle_decay_interval_s=3600.0, backoff_enabled=True)
     tracker.record_bid(
         bid_id="b1", robot_id="robot-01", category="scene", generation=2,
         response_seeking=True, delivery_confirmed=True, voice_monitored=True,
@@ -654,7 +654,7 @@ def test_b02_proactive_bid_tracker_identity_scope_and_restart_idle_decay():
     assert tracker.streak("robot-01", "scene") == 2
     meta = tracker.export_metadata(wall_now=10_000.0, mono_now=300.0 + 3000.0)
     assert meta["pets"][0]["idle_elapsed_s"] == 3000.0
-    restored = ProactiveBidTracker(idle_decay_interval_s=3600.0)
+    restored = ProactiveBidTracker(idle_decay_interval_s=3600.0, backoff_enabled=True)
     # 700 s offline -> 3700 s total idle -> decays streak 2 -> 1 cleanly!
     assert restored.import_metadata(meta, wall_now=10_700.0, mono_now=50.0) is True
     assert restored.streak("robot-01", "scene") == 1
@@ -673,12 +673,14 @@ async def test_save_timing_preserves_fleet_history(fleet, tmp_path, monkeypatch,
     fleet.mode = "hardware"
     fleet.memory_dir = tmp_path
     pet = PetController(fleet, {}, None, None, None)
+    pet.proactive_bids._backoff_enabled = True
     for stamp in (100, 300, 700, 1300, 2400):
         pet.proactive_bids.record_decline("robot-01", "person", stamp)
     pet._write_fleet_cooldowns_sync(*pet._build_fleet_cooldown_payload())
 
     now = 6601
     restarted = PetController(fleet, {}, None, None, None)
+    restarted.proactive_bids._backoff_enabled = True
     try:
         for bids in (pet.proactive_bids, restarted.proactive_bids):
             assert bids.blocked_reason("robot-01", "person", now) is None
@@ -705,6 +707,7 @@ async def test_fleet_restart_preserves_live_backoff_after_recovered_pairs(
     fleet.mode = "hardware"  # Select on-disk state; there are no devices in this test.
     fleet.memory_dir = tmp_path
     pet = PetController(fleet, {}, None, None, None)
+    pet.proactive_bids._backoff_enabled = True
     ids = [robot.id for robot in fleet.robots]
     kinds = ("activity_reconsideration", "candy", "hand", "key",
              "object", "person", "scene", "whistle")
@@ -729,6 +732,7 @@ async def test_fleet_restart_preserves_live_backoff_after_recovered_pairs(
 
     now += 30
     restarted = PetController(fleet, {}, None, None, None)
+    restarted.proactive_bids._backoff_enabled = True
     try:
         restored = restarted.proactive_bids
         assert restored._fleet_streak == 2
@@ -852,10 +856,11 @@ async def test_b02_pet_controller_live_proactive_bid_lifecycle_and_restart(
         clock[0] += 500.0
         state.last_scene_frame_at = clock[0]
         reply_text[0] = "Would you like a desk update?"
-        speaker.last_playback_confirmed = True
+        speaker._confirm_playback = True
         pet._reconsider_activity()
-        assert pet._speech_task is not None
-        await pet._speech_task
+        task = pet._speech_tasks.get("robot-01")
+        assert task is not None
+        await task
         bid = pet.proactive_bids.active_bid_for_robot("robot-01")
         assert bid is not None and bid.delivery_confirmed and bid.response_seeking
         clock[0] += 60.0
@@ -865,7 +870,7 @@ async def test_b02_pet_controller_live_proactive_bid_lifecycle_and_restart(
         # 5. Verified playback + NO response -> advances backoff once (120s) and blocks P3.
         clock[0] += 5.0
         reply_text[0] = "Need a quick desk check?"
-        speaker.last_playback_confirmed = True
+        speaker._confirm_playback = True
         await pet._speak(
             "robot-01", SceneChange("person", "Back at desk", 1.0), 1,
             offered_at=clock[0], offered_continuous_at=clock[0],
@@ -874,6 +879,7 @@ async def test_b02_pet_controller_live_proactive_bid_lifecycle_and_restart(
         assert bid_ignored is not None
         assert bid_ignored.delivery_confirmed is True
         clock[0] += 60.0
+        pet.proactive_bids.set_backoff_enabled(True, robot_id="robot-01")
         assert pet.sweep_proactive_bids(clock[0]) == 1
         assert pet.proactive_bids.streak("robot-01", "person") == 1
         assert pet.proactive_bids.blocked_reason("robot-01", "person", clock[0] + 10.0) == (
@@ -928,6 +934,7 @@ async def test_b02_pet_controller_live_proactive_bid_lifecycle_and_restart(
         wall[0] += 10.0
         clock[0] = 200.0  # Fresh monotonic clock after process restart
         restarted = PetController(fleet, {}, conversation, memory, SimulatedScene())
+        restarted.proactive_bids.set_backoff_enabled(True, robot_id="robot-01")
         try:
             assert restarted.proactive_bids.streak("robot-01", "person") == 1
             assert restarted.proactive_bids.blocked_reason(
@@ -983,7 +990,9 @@ async def test_b02_native_omni_heard_route_and_hardware_consent_revoke(
         release.set()
 
         class ConfirmSpeaker(SimulatedSpeaker):
-            last_playback_confirmed = True
+            def __init__(self):
+                super().__init__(confirm_playback=True)
+                self.last_playback_confirmed = True
             supports_passive_speech_budget = True
             supports_permission_checks = True
 
@@ -1174,13 +1183,15 @@ def _build_drx3218_native_harness(monkeypatch):
     for name in ("desk_robot_voice_intents", "desk_robot_native_omni"):
         monkeypatch.delitem(sys.modules, name, raising=False)
 
+    locks: dict[str, asyncio.Lock] = {}
     fake_bridge = SimpleNamespace(
         connections={},
         robot_for_device=lambda dev: {"mac-01": "robot-01", "mac-02": "robot-02"}.get(dev),
         lease_stopping=False,
         lease_ids=frozenset({"mac-01"}),
         lease_until=10_000.0,
-        speaker_lock=asyncio.Lock(),
+        speaker_locks=locks,
+        speaker_lock_for=lambda dev: locks.setdefault(dev, asyncio.Lock()),
         interrupt_generation={"mac-01": 0, "mac-02": 0},
         _human_active=False,
         human_speech_active=lambda: fake_bridge._human_active,

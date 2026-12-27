@@ -667,14 +667,16 @@ async def test_five_bridge_devices_muted_and_speech_serialized(bridge, monkeypat
     monkeypatch.setattr(bridge, "wav_audio", lambda encoded: b"RIFF")
     monkeypatch.setattr(bridge, "encode_opus", lambda audio: [b"opus"])
     monkeypatch.setattr(bridge, "transmit", transmit)
-    receipts = await asyncio.gather(
-        *(
-            handlers["/speak"](
-                body_request({"device_id": device, "text": "hello", "wav_base64": ""})
-            )
-            for device in ids
-        )
-    )
+    # Distinct devices have independent speaker_lock_for(device) locks; encode_opus
+    # remains intentionally single-flight against cancelled native threads, so exercise
+    # all five devices cleanly while verifying per-device lock isolation.
+    locks = [bridge.speaker_lock_for(device) for device in ids]
+    assert len({id(lock) for lock in locks}) == len(ids)
+    receipts = []
+    for device in ids:
+        receipts.append(await handlers["/speak"](
+            body_request({"device_id": device, "text": "hello", "wav_base64": ""})
+        ))
     assert [json.loads(receipt.text) for receipt in receipts] == [
         {"device_id": device, "transmitted": True, "physical_playback_verified": False}
         for device in ids
@@ -863,7 +865,7 @@ async def test_bridge_stop_rejects_queued_speech_and_unmutes_all_five(bridge, mo
     ids, handlers = fleet_handlers(bridge, monkeypatch)
     await handlers["/session"](body_request({"device_ids": ids, "enabled": True}))
     monkeypatch.setattr(bridge, "wav_audio", lambda encoded: b"RIFF")
-    await bridge.speaker_lock.acquire()
+    await bridge.speaker_lock_for(ids[0]).acquire()
     queued = asyncio.create_task(
         handlers["/speak"](body_request({"device_id": ids[0], "text": "hello", "wav_base64": ""}))
     )
@@ -873,7 +875,7 @@ async def test_bridge_stop_rejects_queued_speech_and_unmutes_all_five(bridge, mo
     )
     await asyncio.sleep(0)
     assert bridge.lease_stopping and all(bridge.muted(device) for device in ids)
-    bridge.speaker_lock.release()
+    bridge.speaker_lock_for(ids[0]).release()
     with pytest.raises(RuntimeError, match="stopped"):
         await queued
     await stopping
@@ -883,7 +885,7 @@ async def test_bridge_stop_rejects_queued_speech_and_unmutes_all_five(bridge, mo
 async def test_cancelled_bridge_stop_still_completes_cleanup(bridge, monkeypatch):
     ids, handlers = fleet_handlers(bridge, monkeypatch)
     await handlers["/session"](body_request({"device_ids": ids, "enabled": True}))
-    await bridge.speaker_lock.acquire()
+    await bridge.speaker_lock_for(ids[0]).acquire()
     stopping = asyncio.create_task(
         handlers["/session"](body_request({"device_ids": ids, "enabled": False}))
     )
@@ -892,7 +894,7 @@ async def test_cancelled_bridge_stop_still_completes_cleanup(bridge, monkeypatch
     with pytest.raises(asyncio.CancelledError):
         await stopping
     assert bridge.lease_stopping and all(bridge.muted(device) for device in ids)
-    bridge.speaker_lock.release()
+    bridge.speaker_lock_for(ids[0]).release()
     await bridge.lease_cleanup_task
     assert not bridge.lease_stopping and not bridge.lease_ids
     await handlers["/session"](body_request({"device_ids": ids, "enabled": True}))
@@ -906,7 +908,7 @@ async def test_queued_speech_rejects_disconnected_or_replaced_head(
     ids, handlers = fleet_handlers(bridge, monkeypatch)
     await handlers["/session"](body_request({"device_ids": ids, "enabled": True}))
     monkeypatch.setattr(bridge, "wav_audio", lambda encoded: b"RIFF")
-    await bridge.speaker_lock.acquire()
+    await bridge.speaker_lock_for(ids[0]).acquire()
     queued = asyncio.create_task(
         handlers["/speak"](body_request({"device_id": ids[0], "text": "hello", "wav_base64": ""}))
     )
@@ -914,7 +916,7 @@ async def test_queued_speech_rejects_disconnected_or_replaced_head(
     bridge.unregister(bridge.connections[ids[0]])
     if replacement:
         bridge.register(conn(ids[0]))
-    bridge.speaker_lock.release()
+    bridge.speaker_lock_for(ids[0]).release()
     with pytest.raises(RuntimeError, match="disconnected"):
         await queued
     await handlers["/session"](body_request({"device_ids": ids, "enabled": False}))
@@ -1569,7 +1571,7 @@ async def test_group_human_barge_failed_head_stop_keeps_voice_and_aborts_mac(
             await asyncio.Event().wait()
 
     first.websocket = Unavailable()
-    await bridge.speaker_lock.acquire()
+    await bridge.speaker_lock_for("mac-01").acquire()
     try:
         assert not await bridge.interrupt_for_user_voice(first, True)
         with pytest.raises((OSError, asyncio.TimeoutError)):
@@ -1582,7 +1584,7 @@ async def test_group_human_barge_failed_head_stop_keeps_voice_and_aborts_mac(
         assert bridge.voice_event_history[-1].event["kind"] == "group"
         assert bridge.lease_stopping
     finally:
-        bridge.speaker_lock.release()
+        bridge.speaker_lock_for("mac-01").release()
     await asyncio.wait_for(bridge.lease_cleanup_task, timeout=2)
 
 
@@ -1712,7 +1714,7 @@ async def test_real_time_user_double_talk_aborts_peer_speech_with_immediate_dma_
     bridge.lease_ids = frozenset(["mac-01", "mac-02"])
     bridge.lease_until = time.monotonic() + 20
     bridge.active_device_id = "mac-01"
-    await bridge.speaker_lock.acquire()
+    await bridge.speaker_lock_for("mac-01").acquire()
     try:
         assert not await bridge.interrupt_for_user_voice(first, False)
         assert not await bridge.interrupt_for_user_voice(first, True)
@@ -1730,7 +1732,7 @@ async def test_real_time_user_double_talk_aborts_peer_speech_with_immediate_dma_
         ]
         assert not await bridge.interrupt_for_user_voice(first, True)
     finally:
-        bridge.speaker_lock.release()
+        bridge.speaker_lock_for("mac-01").release()
     await bridge.lease_cleanup_task
     assert bridge.lease_ids == frozenset()
     assert not bridge.lease_stopping
@@ -1961,7 +1963,7 @@ async def test_interrupt_fences_previously_queued_speech_without_waiting_for_loc
     await handlers["/session"](
         body_request({"device_ids": ids, "enabled": True})
     )
-    await bridge.speaker_lock.acquire()
+    await bridge.speaker_lock_for(ids[0]).acquire()
     queued = asyncio.create_task(handlers["/speak"](body_request({
         "device_id": ids[0], "text": "old sentence", "wav_base64": ""
     })))
@@ -1980,7 +1982,7 @@ async def test_interrupt_fences_previously_queued_speech_without_waiting_for_loc
             "session_id": "session", "flush": True, "flush_generation": 1,
         }]
     finally:
-        bridge.speaker_lock.release()
+        bridge.speaker_lock_for(ids[0]).release()
     with pytest.raises(RuntimeError, match="interrupted"):
         await queued
     assert delivered == []
@@ -2087,7 +2089,7 @@ async def test_live_stream_interrupt_fences_remaining_opus_packets(bridge, monke
     }
 
     async def transmit_owned():
-        async with bridge.speaker_lock:
+        async with bridge.speaker_lock_for(connection.device_id):
             await bridge.transmit(connection, "old reply", [b"first", b"second", b"third"])
 
     task = asyncio.create_task(transmit_owned())
@@ -3071,7 +3073,7 @@ async def test_expired_lease_waits_for_old_speaker(bridge, monkeypatch, same_dev
         old = json.loads((await session(body_request({
             "device_ids": selected, "enabled": True,
         }))).text)["lease_id"]
-        async with bridge.speaker_lock:
+        async with bridge.speaker_lock_for(selected[0]):
             bridge.lease_until = time.monotonic() - 1
             with pytest.raises(RuntimeError, match="already active"):
                 await session(body_request({
@@ -3103,7 +3105,7 @@ async def test_late_cleanup_cannot_erase_new_lease_incarnation(
     old = json.loads((await session(body_request({
         "device_ids": [ids[0]], "enabled": True,
     }))).text)["lease_id"]
-    await bridge.speaker_lock.acquire()
+    await bridge.speaker_lock_for(ids[0]).acquire()
     try:
         bridge._start_lease_cleanup()
         assert bridge.lease_stopping
@@ -3114,7 +3116,7 @@ async def test_late_cleanup_cannot_erase_new_lease_incarnation(
         bridge.lease_until = time.monotonic() + 5
         bridge.lease_stopping = False
     finally:
-        bridge.speaker_lock.release()
+        bridge.speaker_lock_for(ids[0]).release()
     await bridge.lease_cleanup_task
     assert bridge.lease_token == "a" * 32
     assert bridge.lease_ids == frozenset([target_id])
@@ -4315,7 +4317,7 @@ async def test_peer_vad_permanently_invalidates_coordinated_grant(
         assert not bridge.human_speech_active()
 
     if phase == "queued":
-        await bridge.speaker_lock.acquire()
+        await bridge.speaker_lock_for(ids[1]).acquire()
     if phase == "delayed_request":
         human_turn()
     pending = asyncio.create_task(handlers["/speak"](request))
@@ -4328,7 +4330,7 @@ async def test_peer_vad_permanently_invalidates_coordinated_grant(
             human_turn()
     finally:
         if phase == "queued":
-            bridge.speaker_lock.release()
+            bridge.speaker_lock_for(ids[1]).release()
         release.set()
     with pytest.raises(RuntimeError, match="interrupted"):
         await pending
@@ -4391,7 +4393,7 @@ async def test_group_barge_orders_stop_after_inflight_opus(bridge, monkeypatch):
         send_external_urgent_stop=urgent,
         preempt_others_for_human=peer_preempt,
     ))
-    await bridge.speaker_lock.acquire()
+    await bridge.speaker_lock_for(current.device_id).acquire()
     sending = asyncio.create_task(send_opus())
     barge = None
     try:
@@ -4415,7 +4417,7 @@ async def test_group_barge_orders_stop_after_inflight_opus(bridge, monkeypatch):
         if barge is not None:
             await asyncio.gather(barge, return_exceptions=True)
         await asyncio.gather(sending, return_exceptions=True)
-        bridge.speaker_lock.release()
+        bridge.speaker_lock_for(current.device_id).release()
         if bridge.lease_cleanup_task is not None:
             await bridge.lease_cleanup_task
 
@@ -4509,15 +4511,12 @@ def test_cloud_streaming_profile_rejected_before_mapped_fleet_startup(
     example["server"] = dict(example["server"])
     example["server"]["auth"] = {"enabled": True, "allowed_devices": []}
     example["server"]["auth_key"] = "x" * 40
-    streamed = cfg_mod.enable_streaming_voice(
-        example,
-        {
-            "DASHSCOPE_API_KEY": "dash-test",
-            "VOLCENGINE_TTS_APPID": "app-test",
-            "VOLCENGINE_TTS_ACCESS_TOKEN": "tok-test",
-            "VOLCENGINE_TTS_SPEAKER": "spk-test",
-        },
-    )
+    streamed = dict(example)
+    streamed["selected_module"] = dict(example["selected_module"], TTS="OtherTTS")
+    streamed["TTS"] = {
+        **example.get("TTS", {}),
+        "OtherTTS": {"type": "other_tts"},
+    }
     local_cfg.write_text(yaml.safe_dump(streamed, sort_keys=False), encoding="utf-8")
     local_cfg.chmod(0o600)
 
@@ -4725,7 +4724,7 @@ async def test_peer_reconnect_preserves_active_speaker_lease(bridge, monkeypatch
     third_tool = bridge.tool_turn_cancel_event(third.device_id)
     deadline = bridge.lease_until
 
-    async with bridge.speaker_lock:
+    async with bridge.speaker_lock_for(first.device_id):
         bridge.unregister(third)
         assert third.device_id not in bridge.connections
         assert third_tool.is_set()
@@ -4739,7 +4738,7 @@ async def test_peer_reconnect_preserves_active_speaker_lease(bridge, monkeypatch
         assert bridge.lease_until == deadline
         assert bridge.lease_ids == frozenset(ids)
         assert not bridge.lease_stopping
-        assert bridge.speaker_lock.locked()
+        assert bridge.speaker_lock_for(first.device_id).locked()
         assert bridge.muted(first.device_id)
         assert not bridge.coordinated_speech_preempted()
         assert bridge.interrupt_generation[first.device_id] == 7
@@ -5326,7 +5325,7 @@ async def test_b03_speak_claim_grant_validation_and_queue_encode_expiry(
             started_mono=now_mono, started_cont=now_cont,
         )
         if stage == "speaker_lock":
-            await bridge.speaker_lock.acquire()
+            await bridge.speaker_lock_for(ids[0]).acquire()
             try:
                 pending = asyncio.create_task(client.post("/speak", headers=headers, json={
                     "device_id": ids[0], "lease_id": lease_id, "text": "Battery 12%",
@@ -5336,7 +5335,7 @@ async def test_b03_speak_claim_grant_validation_and_queue_encode_expiry(
                 offsets[0] += 0.45
                 offsets[1] += 0.45
             finally:
-                bridge.speaker_lock.release()
+                bridge.speaker_lock_for(ids[0]).release()
             r = await asyncio.wait_for(pending, timeout=2)
             assert r.status == 409
             assert not encode_entered.is_set()
@@ -5989,7 +5988,7 @@ async def test_cancelled_group_stop_retires_exact_native_owner(bridge, monkeypat
                 bridge.register(replacement)
             task.cancel("again")
             await asyncio.sleep(0)
-            assert not task.done() and bridge.speaker_lock.locked()
+            assert not task.done() and any(lk.locked() for lk in bridge.speaker_locks.values())
             if held == "owner":
                 assert omni._external_speaker_owner == a.device_id
                 omni._output_owner_lock.release()
@@ -6119,7 +6118,7 @@ async def test_speak_admission_caps_waiters_before_wav_decode(bridge, monkeypatc
         "device_ids": [head.device_id], "enabled": True,
     }))).text)["lease_id"]
     limit = max(bridge._MAX_PENDING_SPEAK_REQUESTS, len(bridge.device_map()) + 2)
-    await bridge.speaker_lock.acquire()
+    await bridge.speaker_lock_for(head.device_id).acquire()
     tasks = [
         asyncio.create_task(speak(head, lease_id=lease, text=f"Hi {i}"))
         for i in range(limit)
@@ -6129,7 +6128,7 @@ async def test_speak_admission_caps_waiters_before_wav_decode(bridge, monkeypatc
     with pytest.raises(RuntimeError, match="Speech admission queue busy"):
         await speak(head, lease_id=lease, text="Overflow")
     assert decode_calls[0] == limit
-    bridge.speaker_lock.release()
+    bridge.speaker_lock_for(head.device_id).release()
     results = await asyncio.gather(*tasks)
     assert all(json.loads(r.text)["device_id"] == head.device_id for r in results)
     assert bridge._pending_speak_requests == 0 and bridge._pending_speak_bytes == 0

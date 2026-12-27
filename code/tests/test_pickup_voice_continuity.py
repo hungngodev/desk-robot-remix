@@ -412,7 +412,7 @@ async def test_pickup_body_memory_failure_does_not_strand_touch_or_voice(
 
         # Admit real Conversation speech and let the touch hold cancel its owner.
         speech = asyncio.create_task(conversation.say_proactive(robot, "A long remark"))
-        pet._speech_task = speech
+        pet._speech_tasks[robot.id] = speech
         pet._speech_participants = frozenset({robot.id})
         await asyncio.wait_for(speaker.started.wait(), timeout=2.0)
 

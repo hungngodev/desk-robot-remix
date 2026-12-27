@@ -76,11 +76,21 @@ class _JsonResponseBody:
 
 @pytest.fixture
 def native(monkeypatch):
+    locks: dict[str, asyncio.Lock] = {}
+
+    def _lock_for(device_id: str) -> asyncio.Lock:
+        lock = locks.get(device_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            locks[device_id] = lock
+        return lock
+
     fake_bridge = SimpleNamespace(
         connections={},
         robot_for_device=lambda dev: "robot-01" if dev == "mac-01" else None,
         lease_stopping=False, lease_ids=frozenset(), lease_until=0.0,
-        speaker_lock=asyncio.Lock(),
+        speaker_locks=locks,
+        speaker_lock_for=_lock_for,
         human_speech_active=lambda: False,
         active_idle_speech_robots=lambda: [],
     )
@@ -12660,7 +12670,7 @@ async def test_native_defers_while_expired_mac_lease_still_transmits(
         module._sessions["mac-01"] = SimpleNamespace(
             conn=conn, closed=False, queue_mic=lambda *_: calls.append("pcm"),
         )
-    async with bridge.speaker_lock:
+    async with bridge.speaker_lock_for("mac-01"):
         assert module.route_audio(conn, b"\0" * 1920, True) is True
         assert calls == []
         # A renewed lease must survive release of the physical send lock.

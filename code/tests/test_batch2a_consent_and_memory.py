@@ -276,8 +276,8 @@ def test_social_autonomy_revoke_and_regrant_cannot_revive_queued_speech():
     pet._closed = False
     pet.voice_monitor_ready = True
     pet.max_observation_age = 30.0
-    pet._speech_task = None
-    pet._speech_participants = frozenset()
+    pet._speech_tasks = {}
+    pet._speech_participants = {}
     pet.multimodal = None
     pet.coordinator_jobs = None
     pet._states = {

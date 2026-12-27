@@ -358,7 +358,8 @@ async def test_simulated_chat_matches_ollama_brain_decision_registry_loop():
         turn_generation=gen.value,
     )
     assert isinstance(sim_decision, BrainDecision)
-    assert sim_decision.action == "speak"
+    assert sim_decision.action == "tool"
+    assert sim_decision.tool_calls and sim_decision.tool_calls[0].name == "look"
     assert sim_decision.active_target == "mug"
     assert sim_decision.turn_generation == gen.value
 
@@ -644,7 +645,7 @@ async def test_live_standing_intent_cas_delivery_once_and_no_retrigger(tmp_path)
 
     cfg = _make_settings(tmp_path)
     store = MemoryStore(tmp_path / "memory", ["robot-01"])
-    speaker = SimulatedSpeaker()
+    speaker = SimulatedSpeaker(confirm_playback=True)
     convo = Conversation(cfg, SimulatedChat(), speaker, memory=store)
     pet = PetController(
         cfg, {"robot-01": SimulatedHead("robot-01")}, convo, store, SimulatedScene(),
@@ -855,7 +856,7 @@ async def test_standing_intent_deadline_rechecked_after_blocking_prior_send(tmp_
 
     cfg = _make_settings(tmp_path)
     store = MemoryStore(tmp_path / "memory", ["robot-01"])
-    speaker = SimulatedSpeaker()
+    speaker = SimulatedSpeaker(confirm_playback=True)
     convo = Conversation(cfg, SimulatedChat(), speaker, memory=store)
     pet = PetController(
         cfg, {"robot-01": SimulatedHead("robot-01")}, convo, store, SimulatedScene(),
@@ -876,6 +877,7 @@ async def test_standing_intent_deadline_rechecked_after_blocking_prior_send(tmp_
     async def _slow_say(robot, text, **kwargs):
         clock["t"] = 1006.0  # Second intent expires while first is speaking.
         speaker.spoken.append((robot.id, text))
+        speaker.last_playback_confirmed = True
         return True
 
     convo.say_proactive = _slow_say  # type: ignore[method-assign]
@@ -949,12 +951,11 @@ async def test_remote_endpoint_redacts_private_memory_in_live_run_brain_turn(tmp
         )
         decision = await pet.run_brain_turn("robot-01", turn)
         assert decision.action == "speak"
-        assert len(captured_payloads) == 2
-        combined = "\n".join(captured_payloads)
-        assert "PRIVATE_SECRET_MEMORY_ALPHA" not in combined
-        assert "PRIVATE_HABIT_BETA" not in combined
-        assert "PRIVATE_INTENT_GAMMA" not in combined
-        assert "privacy_fenced" in combined
+        # Q21: recall queries on a remote endpoint are answered strictly from
+        # local SQLite with zero outbound HTTP requests.
+        assert captured_payloads == []
+        assert speaker.spoken
+        assert "PRIVATE_HABIT_BETA" not in speaker.spoken[-1][1]
 
 
 @pytest.mark.asyncio

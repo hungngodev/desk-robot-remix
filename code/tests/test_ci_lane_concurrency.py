@@ -139,6 +139,7 @@ def test_tree_guard_rejects_missing_worktree_and_partial_index(tmp_path):
         "docs/hardware/wiring.md", "code/laptop/src/desk_robot/handling.py",
         "agents/README.md",
         "docs/README.md", "docs/PRODUCT.md", "docs/BRAIN.md",
+        "docs/brain-map.html",
         "docs/HARDWARE.md", "docs/DECISIONS.md",
         "docs/records/physical-trials.csv",
     )

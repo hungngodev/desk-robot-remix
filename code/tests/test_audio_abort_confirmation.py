@@ -231,11 +231,12 @@ async def test_proactive_stop_request_recovery_reaches_runtime_and_blocks_audio(
     pet = PetController.__new__(PetController)
     pet.conversation = conversation
     pet._speech_participants = frozenset({"robot-01"})
-    pet._speech_task = asyncio.create_task(
+    speech_task = asyncio.create_task(
         conversation.say_proactive(
             robot, "unconfirmed optional audio", permission_check=lambda: True,
         )
     )
+    pet._speech_tasks = {"robot-01": speech_task}
     await asyncio.wait_for(speaker.started.wait(), timeout=2)
 
     class CancelPet:
@@ -248,7 +249,7 @@ async def test_proactive_stop_request_recovery_reaches_runtime_and_blocks_audio(
     runtime.conversation = conversation
     with pytest.raises(RuntimeError, match="Unable to preempt"):
         await runtime._preempt_audio_floor()
-    assert pet._speech_task.cancelled()
+    assert speech_task.cancelled()
     assert conversation.speaker_stop_unconfirmed
     assert speaker.grants == 1
     with pytest.raises(RuntimeError, match="STOP unconfirmed"):
@@ -405,11 +406,12 @@ async def test_proactive_generation_bound_drain_blocks_until_current_drain_evide
     pet = PetController.__new__(PetController)
     pet.conversation = conversation
     pet._speech_participants = frozenset({"robot-01"})
-    pet._speech_task = asyncio.create_task(
+    queued_task = asyncio.create_task(
         conversation.say_proactive(
             robot, "proactive queued audio", permission_check=lambda: True,
         )
     )
+    pet._speech_tasks = {"robot-01": queued_task}
     await asyncio.wait_for(speaker.started.wait(), timeout=2)
     assert speaker.queued_pcm_samples["robot-01"] == 2400
 
@@ -423,7 +425,7 @@ async def test_proactive_generation_bound_drain_blocks_until_current_drain_evide
     runtime.conversation = conversation
     with pytest.raises(RuntimeError, match="Unable to preempt"):
         await runtime._preempt_audio_floor()
-    assert pet._speech_task.cancelled()
+    assert queued_task.cancelled()
     assert conversation.speaker_stop_unconfirmed is True
     assert speaker.queued_pcm_samples["robot-01"] == 2400
     assert speaker.grants == 1
@@ -445,7 +447,7 @@ async def test_proactive_generation_bound_drain_blocks_until_current_drain_evide
             robot, "admitted after drain", permission_check=lambda: True,
         )
     )
-    pet._speech_task = successor
+    pet._speech_tasks["robot-01"] = successor
     await asyncio.wait_for(speaker.started.wait(), timeout=2)
     assert speaker.grants == 2
     await pet._cancel_speech(robot.id)

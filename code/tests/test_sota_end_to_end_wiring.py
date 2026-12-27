@@ -73,13 +73,15 @@ def _load_bridge(monkeypatch):
 
 def _load_native(monkeypatch, bridge=None):
     if bridge is None:
+        locks: dict[str, asyncio.Lock] = {}
         bridge = SimpleNamespace(
             connections={},
             robot_for_device=lambda dev: "robot-01" if dev == "mac-01" else None,
             lease_stopping=False,
             lease_ids=frozenset(),
             lease_until=0.0,
-            speaker_lock=asyncio.Lock(),
+            speaker_locks=locks,
+            speaker_lock_for=lambda dev: locks.setdefault(dev, asyncio.Lock()),
             human_speech_active=lambda: False,
             voice_turn_generation={"mac-01": 1},
             BRIDGE_SESSION_ID="bridge_s1",

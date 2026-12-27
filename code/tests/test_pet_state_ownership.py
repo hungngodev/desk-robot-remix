@@ -212,7 +212,7 @@ async def test_restart_waits_for_retired_speech_owner(tmp_path, monkeypatch, soc
 
     monkeypatch.setattr(pet, "_observe", idle_observer)
     task = asyncio.create_task(old_speech())
-    pet._speech_task = task
+    pet._speech_tasks[first] = task
     pet._speech_robot = first
     pet._speech_participants = frozenset({first, second} if social_peer else {first})
     try:
@@ -553,7 +553,8 @@ async def test_pet_state_snapshots_are_immutable_and_feed_api_policy(
         await runtime.pet.set_deep_focus("robot-01", True)
         during = client.get("/v1/pet/robot-01/interaction-context", headers=headers)
         assert during.status_code == 200
-        assert during.json()["pet_quiet"] is True
+        # deep_focus is advisory context only; it must not force pet_quiet=True.
+        assert during.json()["pet_quiet"] is False
 
 
 async def test_api_safety_policy_sound_limit_timed_quiet_and_ain0_bound(settings, tokens, tmp_path):

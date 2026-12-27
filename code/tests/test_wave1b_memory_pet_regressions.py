@@ -307,6 +307,7 @@ def test_invalid_cooldown_timestamp_keeps_other_cooldowns(
     assert pet._group_last_spoken == expected_group
     assert pet._social_last_started == expected_social
     bids = pet.proactive_bids
+    bids._backoff_enabled = True
     assert bids.blocked_reason("robot-01", "scene", 144.0) == "proactive_fleet_backoff"
     assert bids.blocked_reason("robot-01", "scene", 145.0) is None
 
@@ -350,7 +351,7 @@ def test_pre_reboot_persisted_cooldown_resumes_after_expiry(tmp_path):
 
 def test_bid_backoff_and_quiet_hours_and_punctuated_declines(tmp_path):
     # #1212: unanswered bid penalty anchors to response_window_end, not delayed sweep.
-    tracker = ProactiveBidTracker()
+    tracker = ProactiveBidTracker(backoff_enabled=True)
     tracker.record_bid(
         bid_id="b1", robot_id="robot-01", category="scene", generation=1,
         response_seeking=True, delivery_confirmed=True, voice_monitored=True,
@@ -418,6 +419,7 @@ async def test_proactive_feedback_distinguishes_deferral_from_later_mentions(
         await asyncio.wait_for(task, timeout=5.0)
         assert speaker.spoken == [(rid, prompt)]
         tracker = pet.proactive_bids
+        tracker.set_backoff_enabled(True, robot_id=rid)
         bid = tracker.active_bid_for_robot(rid)
         assert bid is not None and bid.response_seeking and not bid.delivery_confirmed
         observed_at = bid.issued_at + 1.0
@@ -459,6 +461,8 @@ async def test_petting_deep_focus_fleet_backoff_and_social_grant_isolation(tmp_p
     speaker2 = SimulatedSpeaker()
     conv2 = Conversation(settings2, _StubChat("Happy to see you!"), speaker2, memory=store2)
     pet2 = PetController(settings2, {}, conv2, store2, _StubScene())
+    pet2.proactive_bids.set_backoff_enabled(True, robot_id="robot-01")
+    pet2.proactive_bids.set_backoff_enabled(True, robot_id="robot-02")
     _enable_all_pets(pet2, generation=3)
     try:
         pet2.proactive_bids.record_decline("robot-01", "scene", time.monotonic())
@@ -470,7 +474,7 @@ async def test_petting_deep_focus_fleet_backoff_and_social_grant_isolation(tmp_p
         assert pet2._social_round == 0
 
         # Clear decline and trigger mid-turn decline after first segment of social chat.
-        pet2.proactive_bids = ProactiveBidTracker()
+        pet2.proactive_bids = ProactiveBidTracker(backoff_enabled=True)
         pet2._group_last_spoken = -float("inf")
         pet2._social_last_started = -float("inf")
 
@@ -517,7 +521,7 @@ async def test_petting_deep_focus_fleet_backoff_and_social_grant_isolation(tmp_p
 
         pet3._group_last_spoken = -float("inf")
         pet3._social_last_started = -float("inf")
-        pet3._speech_task = asyncio.create_task(hold())
+        pet3._speech_tasks["robot-01"] = asyncio.create_task(hold())
         pet3._consider_speech(
             "robot-01", SceneChange("petting_zone", "Pad 2 touched while busy", 1.0), 3,
         )
@@ -540,7 +544,7 @@ async def test_petting_deep_focus_fleet_backoff_and_social_grant_isolation(tmp_p
         settings3.fleet_social_autonomy_enabled = False
         pet3._group_last_spoken = -float("inf")
         pet3._social_last_started = -float("inf")
-        pet3._speech_task = asyncio.create_task(hold2())
+        pet3._speech_tasks["robot-01"] = asyncio.create_task(hold2())
         pet3._consider_speech(
             "robot-01", SceneChange("petting_zone", "Pad 1 touched while off", 1.0), 3,
         )

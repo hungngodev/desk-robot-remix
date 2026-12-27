@@ -1960,7 +1960,7 @@ async def test_group_admission_and_unrelated_pet_reply(fleet, tokens, changes, s
     ):
         runtime = app.state.runtime
         owner = runtime.conversation
-        owner.chat.reply = reply
+        owner.chat = SimpleNamespace(reply=reply)
         owner.run = create_autospec(owner.run, side_effect=owner.run)
         runtime.pet.interrupt = create_autospec(runtime.pet.interrupt, side_effect=runtime.pet.interrupt)
         assert (await client.post("/v1/pet/robot-03/start")).status_code == 200
