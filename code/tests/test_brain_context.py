@@ -19,6 +19,7 @@ from desk_robot.memory import CoreFact, Memory, MemoryStore
 from desk_robot.motion_authority import StopConfirmationTracker
 from desk_robot.multimodal import CameraEvidence, CameraFrameHub
 from desk_robot.pet import PetController
+from desk_robot.pet_memory import share_with_peer
 from desk_robot.simulator import SimulatedSpeaker
 from desk_robot.vision import SceneChange
 
@@ -143,6 +144,42 @@ def test_peer_sourced_human_asr_never_claims_firsthand_hearing():
     assert "robot-02 reported uncertain human speech:" in context.recent
     assert "I may have heard" not in context.recent
     assert "I observed" not in context.recent
+
+
+@pytest.mark.parametrize("edit_before_sharing", [True, False])
+async def test_shared_human_speech_preserves_operator_edit_provenance(
+    fleet, tmp_path, edit_before_sharing,
+):
+    fleet.fleet_text_sharing_enabled = True
+    source, target = (robot.id for robot in fleet.robots[:2])
+    memory = MemoryStore(tmp_path, [source, target])
+    original = "I left the keys outside."
+    corrected = "I left the keys in the desk drawer."
+    event_id = "shared_asr"
+    assert memory.remember(
+        source, event_id, original, kind="heard_human",
+        source_robot=source, witnessed=True,
+    )
+    if edit_before_sharing:
+        assert memory.correct_episode(source, event_id, corrected)
+
+    host = SimpleNamespace(settings=fleet, memory=memory)
+    assert (await share_with_peer(host, source, target, event_id))["stored"]
+    if not edit_before_sharing:
+        assert memory.correct_episode(target, event_id, corrected)
+
+    source_record = memory.get_episode(source, event_id)
+    assert source_record is not None
+    assert source_record.summary == (corrected if edit_before_sharing else original)
+    assert source_record.operator_edited is edit_before_sharing
+    shared = memory.recent(target)
+    assert len(shared) == 1
+    assert shared[0].operator_edited is True
+    assert shared[0].source_robot == source and shared[0].witnessed is False
+    context = compose_brain_context(shared, [], []).recent
+    label = f"{source}'s human speech relay, operator-edited (not verbatim)"
+    assert f"{label}: {corrected}" in context
+    assert original not in context
 
 
 def test_mismatched_own_speech_source_never_claims_first_person():
