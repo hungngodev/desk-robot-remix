@@ -3,9 +3,29 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .initiative_policy import cooldown_pending
+from .sleep_clock import is_valid_clock_sample
 
 MODEL_MOODS = ("neutral", "happy", "thinking", "surprised")
+
+
+def cooldown_pending(
+    *, now: float, last: float, interval: float, prior_elapsed: float = 0.0,
+) -> bool:
+    """Canonical monotonic cooldown check shared by expression and pet helpers."""
+    if (
+        not is_valid_clock_sample(now)
+        or not is_valid_clock_sample(interval)
+        or not is_valid_clock_sample(prior_elapsed)
+    ):
+        return True
+    if interval <= 0:
+        return False
+    if last == float("-inf"):
+        return False if prior_elapsed == 0.0 else prior_elapsed < interval
+    if not is_valid_clock_sample(last):
+        return True
+    elapsed = now - last
+    return elapsed >= 0 and 0 <= elapsed + prior_elapsed < interval
 
 
 def model_mood_event(mood: object) -> str | None:

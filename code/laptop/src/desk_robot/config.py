@@ -7,6 +7,7 @@ import threading
 import time
 import tomllib
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from ipaddress import ip_address
 from pathlib import Path
 from typing import Annotated, Literal
@@ -25,10 +26,50 @@ from pydantic import (
 )
 
 from .fleet_identity import device_identity_key, valid_unique_robot_ids
-from .personality_policy import PersonalityProfile
 from .private_files import read_private_env as read_private_env
 from .realtime_omni_protocol import pet_name_key
 from .serial_device import is_local_serial_path
+
+ModelApiFormat = Literal["ollama", "openai"]
+DEFAULT_MODEL_ENDPOINT_URL = "http://127.0.0.1:11434"
+DEFAULT_MODEL_NAME = "qwen3:8b"
+
+
+def is_local_endpoint(url: str) -> bool:
+    """True only for localhost, 127.0.0.1, ::1, or *.local hostnames."""
+    if not isinstance(url, str) or not url.strip():
+        return False
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return False
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return False
+    host = parsed.hostname.rstrip(".").casefold()
+    if host == "localhost" or (host.endswith(".local") and len(host) > len(".local")):
+        return True
+    try:
+        addr = ip_address(host)
+    except ValueError:
+        return False
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        addr = mapped
+    return str(addr) in {"127.0.0.1", "::1"}
+
+
+@dataclass(frozen=True, slots=True)
+class ModelEndpointConfig:
+    """Single model endpoint descriptor (100% local by default)."""
+
+    url: str = DEFAULT_MODEL_ENDPOINT_URL
+    model: str = DEFAULT_MODEL_NAME
+    api_format: ModelApiFormat = "ollama"
+    api_key_env: str | None = None
+
+    @property
+    def is_local(self) -> bool:
+        return is_local_endpoint(self.url)
 
 CredentialEnvName = Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
 LocalClockTime = Annotated[
@@ -142,8 +183,8 @@ class RobotConfig(BaseModel):
     _motion_toggle_generation: int = PrivateAttr(default=0)
     id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,40}$")
     name: str
-    persona: str = "You are a friendly desk companion. Keep replies to one short sentence."
-    personality_profile: PersonalityProfile = Field(default="balanced", frozen=True)
+    persona: str = "You are a desk robot."
+    preferences: tuple[str, ...] = ()
     head_url: str = "http://127.0.0.1:8081"
     token_env: CredentialEnvName
     # The bridge uses literal identity matching; only an empty string is unmapped.
@@ -151,7 +192,6 @@ class RobotConfig(BaseModel):
     motion_enabled: StrictBool = False
     # Set only after verifying installed driver, wiring, and flashed WROOM.
     motor_backend: Literal["stepper_28byj48", "dc_pwm_guarded"] | None = None
-    exploration_qualified: StrictBool = False  # Real swept-path trial gate, not sim claim.
     # Optional physical sensor-triggered interactions. None means NOT calibrated.
     nose_twist_threshold_counts: int | None = Field(default=None, strict=True, ge=80, le=1800)
     # AIN0 3.3 V divider rail is ~26400 counts at 125 uV/count.
@@ -161,27 +201,18 @@ class RobotConfig(BaseModel):
     battery_low_percent: int = Field(default=20, strict=True, ge=5, le=40)
     # An actual measured optical contact threshold, NOT a heart-rate model.
     paw_contact_ir_raw_threshold: int | None = Field(default=None, strict=True, ge=1000, le=250000)
-    # Legacy TOML input only; admission derives from configured thresholds and live evidence.
-    paw_contact_interactions_qualified: StrictBool = Field(default=False, exclude=True)
-    # Legacy TOML input only; fresh PN532 scans need no measurement attestation.
-    nfc_interactions_qualified: StrictBool = Field(default=False, exclude=True)
     # Ambient change thresholds use actual SHT41 readings, never guessed room conditions.
     ambient_temp_change_centi: int | None = Field(default=None, strict=True, ge=100, le=2000)
     ambient_humidity_change_centi: int | None = Field(default=None, strict=True, ge=500, le=3000)
     # Only opt-in after observing repeatable BMP280 readings in the actual shell.
     bmp280_pressure_change_pa: int | None = Field(default=None, strict=True, ge=100, le=5000)
-    gesture_interactions_qualified: StrictBool = Field(default=False, exclude=True)
     handling_tilt_threshold_deg: int = Field(default=38, strict=True, ge=25, le=75)
     handling_shake_delta_mg: int = Field(default=550, strict=True, ge=300, le=1400)
     side_near_threshold_mm: int | None = Field(default=None, strict=True, ge=35, le=1000)
     calibration: Path | None = None
     dock_calibration: Path | None = None
     side_calibration: Path | None = None
-    # Legacy TOML input only; readiness is derived from live evidence instead of manual flags.
-    dock_motion_qualified: StrictBool = Field(default=False, exclude=True)
     autonomous_low_battery_dock_enabled: StrictBool = False
-    spatial_navigation_qualified: StrictBool = Field(default=False, exclude=True)
-    object_detector_qualified: StrictBool = Field(default=False, exclude=True)
     # Actual AVR dock beacon is flashed per physical station. Never infer
     # an assigned dock from a pet name or from one matching IR observation.
     dock_beacon_id: int | None = Field(default=None, strict=True, ge=1, le=5)
@@ -272,8 +303,10 @@ class Settings(BaseModel):
     mode: Literal["hardware", "simulation"] = "hardware"
     coordinator_token_env: CredentialEnvName = "DESK_ROBOT_API_TOKEN"
     tools_token_env: CredentialEnvName = "DESK_ROBOT_TOOL_TOKEN"
-    ollama_url: str = "http://127.0.0.1:11434"
-    ollama_model: str = "qwen3:8b"
+    model_endpoint_url: str = DEFAULT_MODEL_ENDPOINT_URL
+    model_name: str = DEFAULT_MODEL_NAME
+    model_api_format: ModelApiFormat = "ollama"
+    model_api_key_env: CredentialEnvName | None = None
     kokoro_url: str = "http://127.0.0.1:8880"
     speech_bridge_url: str = "http://127.0.0.1:8766"
     speech_bridge_token_env: CredentialEnvName = "DESK_ROBOT_SPEECH_TOKEN"
@@ -291,8 +324,7 @@ class Settings(BaseModel):
         default=None, frozen=True,
     )
     fleet_text_sharing_enabled: StrictBool = False  # Opt-in local, provenance-tagged text only.
-    fleet_social_autonomy_enabled: StrictBool = False  # Bounded pet-to-pet talk, explicit opt-in.
-    fleet_social_min_interval_seconds: int = Field(default=300, strict=True, ge=30, le=3600)
+    fleet_social_autonomy_enabled: StrictBool = False  # Opt-in pet-to-pet dialogue.
     room_station_enabled: StrictBool = False  # One explicit USB source, never an extra robot
     room_station_port: str | None = None  # Actual local /dev/tty.* device
     room_station_context_enabled: StrictBool = False  # Consent for all pets to read room facts
@@ -343,7 +375,7 @@ class Settings(BaseModel):
 
     @model_validator(mode="after")
     def unique_ids(self):
-        _require_service_url(self.ollama_url, "ollama_url")
+        _require_service_url(self.model_endpoint_url, "model_endpoint_url")
         if self.mode == "hardware":
             _require_service_url(self.kokoro_url, "kokoro_url")
         if any(robot.device_id for robot in self.robots):
@@ -450,18 +482,25 @@ class Settings(BaseModel):
             ):
                 raise ValueError("vision_weights_sha256 must be a 64-character SHA-256 hex digest")
             object.__setattr__(self, "vision_weights_sha256", digest.lower())
-        if self.mode == "hardware" and any(
-            r.dock_motion_qualified and r.dock_beacon_id is None
-            for r in self.robots
-        ):
-            raise ValueError("Qualified dock approach requires assigned beacon ID")
         return self
 
+    @property
+    def model_endpoint(self) -> ModelEndpointConfig:
+        """Return the single typed model endpoint descriptor."""
+        return ModelEndpointConfig(
+            url=self.model_endpoint_url,
+            model=self.model_name,
+            api_format=self.model_api_format,
+            api_key_env=self.model_api_key_env,
+        )
+
     def credential_env_names(self) -> tuple[str, ...]:
+        extra = (self.model_api_key_env,) if self.model_api_key_env is not None else ()
         return (
             self.coordinator_token_env,
             self.tools_token_env,
             self.speech_bridge_token_env,
+            *extra,
             *(robot.token_env for robot in self.robots),
         )
 
@@ -479,10 +518,6 @@ class Settings(BaseModel):
 
     def __setattr__(self, name: str, value: object) -> None:
         _require_boolean_assignment(self, name, value)
-        if name == "fleet_social_min_interval_seconds" and (
-            type(value) is not int or not 30 <= value <= 3600
-        ):
-            raise ValueError("fleet_social_min_interval_seconds must be an int in 30..3600")
         camera_listeners: tuple[ReferenceType[Callable[[Settings], None]], ...] = ()
         room_listeners: tuple[ReferenceType[Callable[[Settings], None]], ...] = ()
         with self._ensure_consent_lock():

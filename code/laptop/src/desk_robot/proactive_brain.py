@@ -10,10 +10,18 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any, Literal, TypedDict
 
+from .brain_arbiter import (
+    PRIORITY_HUMAN_SPEECH,
+    PRIORITY_INITIATIVE,
+    PRIORITY_STOP,
+    PRIORITY_TOOL_REPLY,
+)
 from .brain_context import latest_pickup_job, memory_provenance_label
+from .config import is_local_endpoint
 from .json_strict import is_nonnegative_finite_number
 from .memory import (
     FICTIONAL_MEMORY_KINDS,
@@ -51,6 +59,347 @@ PROACTIVE_EXTENDED_TOOLS: tuple[str, ...] = (
     "pickup_status",
     "spatial_recall",
 )
+
+# --- Unified Single-Pet Brain Core Contracts ---
+
+ActiveToolName = Literal["look", "recall", "express", "remind", "idea", "approach"]
+ACTIVE_TOOLS: tuple[ActiveToolName, ...] = (
+    "look",
+    "recall",
+    "express",
+    "remind",
+    "idea",
+    "approach",
+)
+_READ_ONLY_ACTIVE_TOOLS: frozenset[str] = frozenset({"look", "recall"})
+PRIVATE_CONTEXT_KEYS: frozenset[str] = frozenset({
+    "memories",
+    "memory_recall",
+    "historical_context",
+    "habits",
+    "standing_intents",
+    "reminders",
+    "ideas",
+    "operator_curated_preferences",
+    "mac_context",
+    "interaction_cues",
+})
+_PRIVATE_CONTEXT_KEYS = PRIVATE_CONTEXT_KEYS
+PRIVATE_HISTORY_MARKERS: tuple[str, ...] = (
+    "opt-in private past memory",
+    *sorted(PRIVATE_CONTEXT_KEYS),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class TurnGeneration:
+    """Monotonic turn fence preserving active interaction target across barge-in."""
+
+    value: int
+    active_target: str | None = None
+    priority: int = PRIORITY_INITIATIVE
+
+
+@dataclass(frozen=True, slots=True)
+class InteractionTurn:
+    """One normalized human, pet, tool, or sensory turn."""
+
+    robot_id: str
+    turn_generation: int
+    role: Literal["human", "pet", "tool", "event"]
+    text: str
+    priority: int = PRIORITY_HUMAN_SPEECH
+    active_target: str | None = None
+    is_directed: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ToolCall:
+    """Structured call targeting one of the 6 active brain tools."""
+
+    call_id: str
+    name: ActiveToolName
+    arguments: Mapping[str, object] = field(default_factory=dict)
+    turn_generation: int = 0
+
+    def __post_init__(self) -> None:
+        if self.name not in ACTIVE_TOOLS:
+            raise ValueError(f"Unsupported active tool: {self.name!r}")
+
+
+@dataclass(frozen=True, slots=True)
+class ToolResult:
+    """Generation-tagged tool output; stale generations must be discarded."""
+
+    call_id: str
+    name: ActiveToolName
+    turn_generation: int
+    ok: bool
+    data: Mapping[str, object] = field(default_factory=dict)
+    error: str | None = None
+    local_only: bool = False
+    verified_motion: bool = False
+    verified_charging: bool = False
+    pickup_authorized: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class BrainDecision:
+    """Unified output contract shared by real model endpoints and SimulatedChat."""
+
+    action: Literal["silence", "speak", "tool"]
+    text: str = ""
+    mood: str = "none"
+    tool_calls: tuple[ToolCall, ...] = ()
+    active_target: str | None = None
+    turn_generation: int = 0
+
+
+def redact_context_for_endpoint(
+    context: Mapping[str, object],
+    *,
+    endpoint_url: str,
+) -> dict[str, object]:
+    """Strip private memories, habits, and Mac context for remote model endpoints."""
+    if is_local_endpoint(endpoint_url):
+        return dict(context)
+    cleaned = {
+        key: value
+        for key, value in context.items()
+        if key not in _PRIVATE_CONTEXT_KEYS
+    }
+    cleaned["privacy_fenced"] = True
+    return cleaned
+
+
+class TurnState:
+    """Tracks monotonic turn_generation, active target, and in-flight tool cancellation."""
+
+    def __init__(self) -> None:
+        self._generation = 0
+        self._active_target: str | None = None
+        self._priority: int = PRIORITY_INITIATIVE
+        self._inflight: dict[str, asyncio.Task[ToolResult]] = {}
+
+    @property
+    def generation(self) -> int:
+        return self._generation
+
+    @property
+    def active_target(self) -> str | None:
+        return self._active_target
+
+    @property
+    def priority(self) -> int:
+        return self._priority
+
+    def snapshot(self) -> TurnGeneration:
+        return TurnGeneration(
+            value=self._generation,
+            active_target=self._active_target,
+            priority=self._priority,
+        )
+
+    def advance(
+        self,
+        *,
+        priority: int,
+        active_target: str | None = None,
+        preserve_target: bool = True,
+    ) -> TurnGeneration:
+        """Increment generation, cancel obsolete in-flight calls, optionally keep target."""
+        self._generation += 1
+        self._priority = priority
+        if active_target is not None:
+            self._active_target = active_target
+        elif not preserve_target:
+            self._active_target = None
+        self.cancel_inflight()
+        return self.snapshot()
+
+    def on_stop(self) -> TurnGeneration:
+        """PRIORITY_STOP (0): cancel all in-flight work immediately."""
+        return self.advance(priority=PRIORITY_STOP, preserve_target=True)
+
+    def on_human_speech_onset(self) -> TurnGeneration:
+        """PRIORITY_HUMAN_SPEECH (1): cut obsolete audio/tools, preserve active target."""
+        return self.advance(priority=PRIORITY_HUMAN_SPEECH, preserve_target=True)
+
+    def on_tool_reply(self, *, active_target: str | None = None) -> TurnGeneration:
+        return self.advance(
+            priority=PRIORITY_TOOL_REPLY,
+            active_target=active_target,
+            preserve_target=True,
+        )
+
+    def register_task(self, call_id: str, task: asyncio.Task[ToolResult]) -> None:
+        self._inflight[call_id] = task
+
+        def _cleanup(done: asyncio.Task[ToolResult]) -> None:
+            if self._inflight.get(call_id) is done:
+                self._inflight.pop(call_id, None)
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(_cleanup)
+
+    def cancel_inflight(self) -> int:
+        tasks = list(self._inflight.values())
+        self._inflight.clear()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        return len(tasks)
+
+    def accept_result(self, result: ToolResult) -> bool:
+        """Strictly discard late results from superseded turn generations."""
+        return result.turn_generation == self._generation
+
+
+ActiveToolHandler = Callable[[ToolCall, InteractionTurn], Awaitable[Mapping[str, object]]]
+
+
+class ActiveToolRegistry:
+    """Unified registry and concurrent read executor for the 6 active brain tools."""
+
+    def __init__(self, handlers: Mapping[ActiveToolName, ActiveToolHandler] | None = None) -> None:
+        self._handlers: dict[ActiveToolName, ActiveToolHandler] = dict(handlers or {})
+
+    def register(self, name: ActiveToolName, handler: ActiveToolHandler) -> None:
+        if name not in ACTIVE_TOOLS:
+            raise ValueError(f"Unsupported active tool: {name!r}")
+        self._handlers[name] = handler
+
+    @property
+    def available(self) -> tuple[ActiveToolName, ...]:
+        return tuple(name for name in ACTIVE_TOOLS if name in self._handlers)
+
+    async def _run_one(
+        self,
+        call: ToolCall,
+        turn: InteractionTurn,
+        turn_state: TurnState,
+        *,
+        endpoint_url: str,
+        motion_ready: bool,
+    ) -> ToolResult:
+        if call.name == "remind" and not turn.is_directed:
+            return ToolResult(
+                call_id=call.call_id,
+                name=call.name,
+                turn_generation=call.turn_generation,
+                ok=False,
+                error="remind_requires_directed_user_request",
+            )
+        if call.name == "approach" and not motion_ready:
+            return ToolResult(
+                call_id=call.call_id,
+                name=call.name,
+                turn_generation=call.turn_generation,
+                ok=False,
+                error="approach_requires_active_motion_and_pose",
+                pickup_authorized=False,
+            )
+        local_only = call.name == "recall" and not is_local_endpoint(endpoint_url)
+        handler = self._handlers.get(call.name)
+        if handler is None:
+            return ToolResult(
+                call_id=call.call_id,
+                name=call.name,
+                turn_generation=call.turn_generation,
+                ok=False,
+                error=f"tool_unavailable:{call.name}",
+                local_only=local_only,
+            )
+        try:
+            payload = await handler(call, turn)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            return ToolResult(
+                call_id=call.call_id,
+                name=call.name,
+                turn_generation=call.turn_generation,
+                ok=False,
+                error=str(exc)[:160],
+                local_only=local_only,
+            )
+        data = dict(payload) if isinstance(payload, Mapping) else {}
+        if call.name == "approach":
+            # Navigation proposals NEVER authorize pickup or grasping.
+            data["pickup_authorized"] = False
+        return ToolResult(
+            call_id=call.call_id,
+            name=call.name,
+            turn_generation=call.turn_generation,
+            ok=True,
+            data=data,
+            local_only=local_only,
+            verified_motion=False,
+            verified_charging=False,
+            pickup_authorized=False,
+        )
+
+    async def execute_batch(
+        self,
+        calls: Sequence[ToolCall],
+        turn: InteractionTurn,
+        turn_state: TurnState,
+        *,
+        endpoint_url: str = "http://127.0.0.1:11434",
+        motion_ready: bool = False,
+    ) -> tuple[ToolResult, ...]:
+        """Run read-only tools concurrently; discard any result from a stale generation."""
+        bound = [
+            ToolCall(
+                call_id=c.call_id,
+                name=c.name,
+                arguments=c.arguments,
+                turn_generation=turn_state.generation,
+            )
+            for c in calls
+        ]
+        reads = [c for c in bound if c.name in _READ_ONLY_ACTIVE_TOOLS]
+        writes = [c for c in bound if c.name not in _READ_ONLY_ACTIVE_TOOLS]
+        results: list[ToolResult] = []
+        if reads:
+            tasks = []
+            for call in reads:
+                task = asyncio.create_task(
+                    self._run_one(
+                        call,
+                        turn,
+                        turn_state,
+                        endpoint_url=endpoint_url,
+                        motion_ready=motion_ready,
+                    )
+                )
+                turn_state.register_task(call.call_id, task)
+                tasks.append(task)
+            outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+            for outcome in outcomes:
+                if isinstance(outcome, ToolResult) and turn_state.accept_result(outcome):
+                    results.append(outcome)
+        for call in writes:
+            if call.turn_generation != turn_state.generation:
+                break
+            task = asyncio.create_task(
+                self._run_one(
+                    call,
+                    turn,
+                    turn_state,
+                    endpoint_url=endpoint_url,
+                    motion_ready=motion_ready,
+                )
+            )
+            turn_state.register_task(call.call_id, task)
+            try:
+                outcome = await task
+            except asyncio.CancelledError:
+                break
+            if turn_state.accept_result(outcome):
+                results.append(outcome)
+        return tuple(results)
 
 
 def _is_hardware(settings: Any) -> bool:

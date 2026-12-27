@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping, Sequence
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from io import BytesIO
@@ -11,6 +12,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from .command_framing import drive_arguments, expected_ack, validate_command
+from .proactive_brain import ACTIVE_TOOLS, BrainDecision
 from .transport import HeadError
 from .vision import Detection, SceneChange
 
@@ -285,8 +287,37 @@ class SimulatedSpeaker:
 
 
 class SimulatedChat:
+    """Deterministic local chat matching the real BrainDecision endpoint contract."""
+
     async def reply(self, history):
-        return "I see a candy on the desk." if len(history) <= 2 else "Let us take turns exploring."
+        return "I see a candy on the desk." if len(history) <= 2 else "That looks interesting."
+
+    async def decide(
+        self,
+        context: Mapping[str, object],
+        tools: Sequence[str] = ACTIVE_TOOLS,
+        *,
+        turn_generation: int = 0,
+    ) -> BrainDecision:
+        target = context.get("active_target")
+        active_target = target if isinstance(target, str) and target.strip() else None
+        text = str(context.get("text", "")).strip()
+        if not text:
+            return BrainDecision(
+                action="silence", active_target=active_target, turn_generation=turn_generation,
+            )
+        reply_text = (
+            "I see a candy on the desk."
+            if active_target is None
+            else f"Checking {active_target}."
+        )
+        return BrainDecision(
+            action="speak",
+            text=reply_text,
+            mood="neutral",
+            active_target=active_target,
+            turn_generation=turn_generation,
+        )
 
 
 

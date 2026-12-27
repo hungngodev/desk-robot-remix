@@ -579,7 +579,7 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
                 submit_fn=lambda: coord.explore(robot_id),
                 consent_check=lambda: (
                     not app.state.runtime.pet.is_quiet(robot_id)
-                    and coord.robot(robot_id).exploration_qualified
+                    and coord.robot(robot_id).motion_enabled
                 ),
             ).data()
         return coord.explore(robot_id).data()
@@ -1062,4 +1062,6 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
             return {"stopped": True, "speaker_release_unconfirmed": True}
         return {"stopped": True}
 
+    # Phase 2 integration hook: call register_pet_routes(app, app.state.runtime, ingress) here
+    # once memory-cli's api_pet_routes.py lands on the integration branch.
     return app

@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from typing import Callable
@@ -14,10 +15,18 @@ from typing import Callable
 import httpx
 
 from .async_tool_scheduler import READONLY_ROUTE_ORDER
-from .config import RobotConfig, Settings, secret
+from .config import RobotConfig, Settings, is_local_endpoint, secret
 from .expression_policy import MODEL_MOODS
 from .json_strict import reject_nonfinite_json, unique_json_pairs
-from .proactive_brain import PROACTIVE_DEFAULT_TOOLS, PROACTIVE_EXTENDED_TOOLS
+from .proactive_brain import (
+    ACTIVE_TOOLS,
+    PRIVATE_HISTORY_MARKERS,
+    PROACTIVE_DEFAULT_TOOLS,
+    PROACTIVE_EXTENDED_TOOLS,
+    BrainDecision,
+    ToolCall,
+    redact_context_for_endpoint,
+)
 from .sleep_clock import continuous_clock_supported, is_valid_clock_sample
 from .streamed_ollama import ollama_speech_segments
 
@@ -106,26 +115,188 @@ def validate_head_drain_receipt(
 
 
 class OllamaChat:
+    """Single model endpoint adapter supporting local Ollama and OpenAI-compatible HTTP APIs."""
+
     def __init__(self, settings: Settings, client: httpx.AsyncClient):
         self.settings, self.client = settings, client
 
-    async def reply(self, history: list[dict]) -> str:
-        response = await self.client.post(
-            self.settings.ollama_url.rstrip("/") + "/api/chat",
-            json={
-                "model": self.settings.ollama_model,
-                "messages": history,
+    def _endpoint(self):
+        return self.settings.model_endpoint
+
+    def _headers(self) -> dict[str, str]:
+        ep = self._endpoint()
+        if ep.api_key_env:
+            key = os.environ.get(ep.api_key_env, "").strip()
+            if key:
+                return {"Authorization": f"Bearer {key}"}
+        return {}
+
+    def _fence_history(self, history: list[dict]) -> list[dict]:
+        """When endpoint is remote, strip all private memory/context markers from outbound turns."""
+        if is_local_endpoint(self._endpoint().url):
+            return history
+        fenced: list[dict] = []
+        for msg in history:
+            content = msg.get("content", "")
+            if isinstance(content, str):
+                lowered = content.casefold()
+                if any(marker in lowered for marker in PRIVATE_HISTORY_MARKERS):
+                    continue
+            fenced.append(msg)
+        return fenced or [{"role": "user", "content": "Respond briefly without private context."}]
+
+    async def _chat_json(
+        self,
+        messages: list[dict],
+        *,
+        schema: dict | None = None,
+        max_tokens: int = 100,
+        temperature: float | None = None,
+        timeout: float = 60,
+    ) -> str:
+        ep = self._endpoint()
+        safe_messages = self._fence_history(messages)
+        if ep.api_format == "openai":
+            body: dict[str, object] = {
+                "model": ep.model,
+                "messages": safe_messages,
+                "max_tokens": max_tokens,
                 "stream": False,
-                "think": False,
-                "options": {"num_predict": 100},
+            }
+            if temperature is not None:
+                body["temperature"] = temperature
+            if schema is not None:
+                body["response_format"] = {
+                    "type": "json_schema",
+                    "json_schema": {"name": "brain_decision", "schema": schema, "strict": True},
+                }
+            response = await self.client.post(
+                ep.url.rstrip("/") + "/v1/chat/completions",
+                headers=self._headers(),
+                json=body,
+                timeout=timeout,
+            )
+            response.raise_for_status()
+            return str(response.json()["choices"][0]["message"]["content"])
+        body = {
+            "model": ep.model,
+            "messages": safe_messages,
+            "stream": False,
+            "think": False,
+            "options": {
+                "num_predict": max_tokens,
+                **({"temperature": temperature} if temperature is not None else {}),
             },
-            timeout=60,
+        }
+        if schema is not None:
+            body["format"] = schema
+        response = await self.client.post(
+            ep.url.rstrip("/") + "/api/chat",
+            headers=self._headers(),
+            json=body,
+            timeout=timeout,
         )
         response.raise_for_status()
-        text = response.json()["message"]["content"].strip()
+        return str(response.json()["message"]["content"])
+
+    async def reply(self, history: list[dict]) -> str:
+        text = (await self._chat_json(history, max_tokens=100, timeout=60)).strip()
         if not text or len(text) > 2000:
-            raise RuntimeError("Ollama returned empty or oversized speech")
+            raise RuntimeError("Model endpoint returned empty or oversized speech")
         return text
+
+    async def decide(
+        self,
+        context: Mapping[str, object],
+        tools: Sequence[str] = ACTIVE_TOOLS,
+        *,
+        turn_generation: int = 0,
+    ) -> BrainDecision:
+        """Structured decision/tool contract enforcing the remote-endpoint privacy fence."""
+        ep = self._endpoint()
+        allowed = [t for t in dict.fromkeys(tools) if t in ACTIVE_TOOLS]
+        payload = redact_context_for_endpoint(context, endpoint_url=ep.url)
+        action_enum = ["silence", "speak", "tool"] if allowed else ["silence", "speak"]
+        tool_calls_schema: dict[str, object] = (
+            {
+                "type": "array",
+                "maxItems": 4,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "enum": allowed},
+                        "arguments": {"type": "object"},
+                    },
+                    "required": ["name", "arguments"],
+                    "additionalProperties": False,
+                },
+            }
+            if allowed
+            else {"type": "array", "maxItems": 0, "items": {"type": "string"}}
+        )
+        schema = {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": action_enum},
+                "text": {"type": "string", "maxLength": 400},
+                "mood": {"type": "string", "enum": list(_PROACTIVE_MOODS)},
+                "active_target": {"type": ["string", "null"], "maxLength": 80},
+                "tool_calls": tool_calls_schema,
+            },
+            "required": ["action", "text", "mood", "active_target", "tool_calls"],
+            "additionalProperties": False,
+        }
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "Return JSON matching the schema. "
+                    "Use silence when nothing needs to be said, speak to reply, or tool "
+                    f"to invoke from {allowed}. Never fabricate sensor facts or assume pickup."
+                ),
+            },
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=True)},
+        ]
+        raw = await self._chat_json(
+            messages, schema=schema, max_tokens=220, temperature=0, timeout=15,
+        )
+        parsed = json.loads(
+            raw, parse_constant=reject_nonfinite_json, object_pairs_hook=unique_json_pairs,
+        )
+        action = parsed.get("action", "silence")
+        if action not in ("silence", "speak", "tool"):
+            action = "silence"
+        raw_calls = parsed.get("tool_calls") or []
+        calls = tuple(
+            ToolCall(
+                call_id=f"call-{uuid.uuid4().hex[:8]}",
+                name=item["name"],
+                arguments=item["arguments"] if isinstance(item.get("arguments"), Mapping) else {},
+                turn_generation=turn_generation,
+            )
+            for item in raw_calls
+            if isinstance(item, Mapping) and item.get("name") in allowed
+        )
+        raw_target = parsed.get("active_target")
+        target = (
+            raw_target.strip()[:80]
+            if isinstance(raw_target, str) and raw_target.strip()
+            else None
+        )
+        mood = parsed.get("mood", "none")
+        if mood not in _PROACTIVE_MOODS:
+            mood = "none"
+        text = str(parsed.get("text", "")).strip()
+        if action == "tool" and not calls:
+            action = "speak" if text else "silence"
+        return BrainDecision(
+            action=action,
+            text=text,
+            mood=mood,
+            tool_calls=calls,
+            active_target=target,
+            turn_generation=turn_generation,
+        )
 
     @staticmethod
     def _validate_proactive_decision(
@@ -210,21 +381,11 @@ class OllamaChat:
             "required": ["action", "text", "tool"],
             "additionalProperties": False,
         }
-        response = await self.client.post(
-            self.settings.ollama_url.rstrip("/") + "/api/chat",
-            json={
-                "model": self.settings.ollama_model,
-                "messages": history,
-                "format": schema,
-                "stream": False,
-                "think": False,
-                "options": {"num_predict": 140, "temperature": 0},
-            },
-            timeout=15,
+        raw = await self._chat_json(
+            history, schema=schema, max_tokens=140, temperature=0, timeout=15,
         )
-        response.raise_for_status()
         return self._validate_proactive_decision(
-            response.json()["message"]["content"],
+            raw,
             action_enum=action_enum,
             tool_enum=tool_enum,
         )
@@ -255,32 +416,29 @@ class OllamaChat:
             "required": ["tools"],
             "additionalProperties": False,
         }
-        response = await self.client.post(
-            self.settings.ollama_url.rstrip("/") + "/api/chat",
-            json={
-                "model": self.settings.ollama_model,
-                "messages": history,
-                "format": schema,
-                "stream": False,
-                "think": False,
-                "options": {"num_predict": 128, "temperature": 0},
-            },
-            timeout=4,
+        reply = await self._chat_json(
+            history, schema=schema, max_tokens=128, temperature=0, timeout=4,
         )
-        response.raise_for_status()
-        reply = response.json()["message"]["content"]
         if not isinstance(reply, str) or not 1 <= len(reply) <= 1200:
-            raise RuntimeError("Invalid bounded Ollama read-only plan")
+            raise RuntimeError("Invalid bounded model read-only plan")
         return reply
 
     async def stream_reply(self, history: list[dict]):
-        """Speak the first sentence before Ollama finishes the entire reply."""
+        """Speak the first sentence before the model finishes the entire reply."""
+        ep = self._endpoint()
+        safe_messages = self._fence_history(history)
+        if ep.api_format == "openai":
+            text = await self.reply(safe_messages)
+            if text:
+                yield text
+            return
         async with self.client.stream(
             "POST",
-            self.settings.ollama_url.rstrip("/") + "/api/chat",
+            ep.url.rstrip("/") + "/api/chat",
+            headers=self._headers(),
             json={
-                "model": self.settings.ollama_model,
-                "messages": history,
+                "model": ep.model,
+                "messages": safe_messages,
                 "stream": True,
                 "think": False,
                 "options": {"num_predict": 100},
