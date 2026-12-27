@@ -4216,6 +4216,14 @@ class PetController:
             op = str(call.arguments.get("op") or "create").strip().casefold()
             if op == "cancel":
                 intent_id = str(call.arguments.get("intent_id") or "").strip()
+                existing = self.memory.get_standing_intent(intent_id)
+                if existing is None or existing.robot_id != robot_id:
+                    return {
+                        "canceled": False,
+                        "intent_id": intent_id,
+                        "state": None,
+                        "error": "standing_intent_not_found_for_robot",
+                    }
                 canceled = self.memory.cancel_standing_intent(intent_id)
                 return {
                     "canceled": canceled is not None,
@@ -4228,7 +4236,11 @@ class PetController:
             message = str(call.arguments.get("message") or "").strip()
             trigger_kind = str(call.arguments.get("trigger_kind") or "observation").strip()
             deadline_raw = call.arguments.get("deadline_at")
-            deadline_at = float(deadline_raw) if isinstance(deadline_raw, (int, float)) else None
+            deadline_at = (
+                float(deadline_raw)
+                if type(deadline_raw) in (int, float)
+                else None
+            )
             created = self.memory.create_standing_intent(
                 robot_id, trigger_kind, trigger_query, message, deadline_at=deadline_at,
             )
@@ -4416,7 +4428,11 @@ class PetController:
                 }
                 if res.error:
                     entry["error"] = res.error
-                if not res.local_only:
+                hide_data = res.local_only or (
+                    not is_local_endpoint(endpoint_url)
+                    and res.name in {"recall", "remind", "idea"}
+                )
+                if not hide_data:
                     entry["data"] = dict(res.data)
                 tool_summaries.append(entry)
             decision = await decide_fn(
@@ -4560,8 +4576,10 @@ class PetController:
         list_fn = getattr(self.memory, "list_standing_intents", None)
         if not (callable(expire_fn) and callable(list_fn)):
             return []
-        ts = time.time() if now is None else float(now)
-        expire_fn(robot_id, now=ts)
+        def _current_ts() -> float:
+            return time.time() if now is None else float(now)
+
+        expire_fn(robot_id, now=_current_ts())
         cue_tokens = _intent_tokens(cue_text)
         if not cue_tokens:
             return []
@@ -4571,6 +4589,7 @@ class PetController:
         delivered_ids: list[str] = []
 
         def _blocked(deadline_at: float | None) -> bool:
+            current_ts = _current_ts()
             return (
                 self._closed
                 or not self.voice_monitor_ready
@@ -4579,7 +4598,7 @@ class PetController:
                 or self._timed_quiet_active(robot_id)
                 or state.last_safety_fault is not None
                 or self._host_stopped(robot_id)
-                or (deadline_at is not None and deadline_at <= ts)
+                or (deadline_at is not None and deadline_at <= current_ts)
             )
 
         for intent in armed:
@@ -4587,11 +4606,13 @@ class PetController:
             if not query_tokens or not query_tokens.issubset(cue_tokens):
                 continue
             attempt_id = f"att_{uuid.uuid4().hex[:12]}"
-            claimed = self.memory.claim_standing_intent(intent.id, attempt_id, now=ts)
+            claimed = self.memory.claim_standing_intent(intent.id, attempt_id, now=_current_ts())
             if claimed is None:
                 continue
             if _blocked(claimed.deadline_at):
-                self.memory.release_standing_intent_claim(intent.id, attempt_id, now=ts)
+                self.memory.release_standing_intent_claim(
+                    intent.id, attempt_id, now=_current_ts(),
+                )
                 continue
             try:
                 sent = await self.conversation.say_proactive(
@@ -4601,16 +4622,24 @@ class PetController:
                     deliberate=False,
                 )
             except asyncio.CancelledError:
-                self.memory.mark_standing_intent_ambiguous(intent.id, attempt_id, now=ts)
+                self.memory.mark_standing_intent_ambiguous(
+                    intent.id, attempt_id, now=_current_ts(),
+                )
                 raise
             except Exception:
-                self.memory.mark_standing_intent_ambiguous(intent.id, attempt_id, now=ts)
+                self.memory.mark_standing_intent_ambiguous(
+                    intent.id, attempt_id, now=_current_ts(),
+                )
                 continue
             if sent:
-                self.memory.mark_standing_intent_delivered(intent.id, attempt_id, now=ts)
+                self.memory.mark_standing_intent_delivered(
+                    intent.id, attempt_id, now=_current_ts(),
+                )
                 delivered_ids.append(intent.id)
             else:
-                self.memory.release_standing_intent_claim(intent.id, attempt_id, now=ts)
+                self.memory.release_standing_intent_claim(
+                    intent.id, attempt_id, now=_current_ts(),
+                )
         return delivered_ids
 
     async def _timely_proactive_model(

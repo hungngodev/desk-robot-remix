@@ -717,6 +717,175 @@ async def test_live_standing_intent_cas_delivery_once_and_no_retrigger(tmp_path)
 
 
 @pytest.mark.asyncio
+async def test_remind_cross_pet_cancel_rejected_and_bool_deadline_ignored(tmp_path):
+    """Pet A cannot cancel Pet B's standing intent, and bool deadline_at is ignored."""
+    from desk_robot.pet import PetController
+    from desk_robot.simulator import SimulatedHead, SimulatedScene
+
+    cfg = _make_settings(tmp_path)
+    store = MemoryStore(tmp_path / "memory", ["robot-01", "robot-02"])
+    convo = Conversation(cfg, SimulatedChat(), SimulatedSpeaker(), memory=store)
+    heads = {r.id: SimulatedHead(r.id) for r in cfg.robots}
+    pet = PetController(cfg, heads, convo, store, SimulatedScene())
+
+    peer_intent = store.create_standing_intent(
+        "robot-02", "observation", "mug", "Check the mug!",
+    )
+    reg = pet._build_active_tool_registry("robot-01")
+    turn = InteractionTurn(
+        robot_id="robot-01",
+        turn_generation=1,
+        role="human",
+        text="Cancel that reminder",
+        priority=PRIORITY_HUMAN_SPEECH,
+        is_directed=True,
+    )
+    res_cancel = await reg.execute_batch(
+        [ToolCall("rm-1", "remind", {"op": "cancel", "intent_id": peer_intent.id}, 1)],
+        turn,
+        pet.turn_states["robot-01"],
+        endpoint_url=DEFAULT_MODEL_ENDPOINT_URL,
+    )
+    assert res_cancel[0].data["canceled"] is False
+    assert store.get_standing_intent(peer_intent.id).state == "armed"
+
+    res_create = await reg.execute_batch(
+        [
+            ToolCall(
+                "rm-2",
+                "remind",
+                {
+                    "op": "create",
+                    "trigger_query": "keys",
+                    "message": "Grab keys",
+                    "deadline_at": True,
+                },
+                1,
+            ),
+        ],
+        turn,
+        pet.turn_states["robot-01"],
+        endpoint_url=DEFAULT_MODEL_ENDPOINT_URL,
+    )
+    created_id = res_create[0].data["intent_id"]
+    assert store.get_standing_intent(created_id).deadline_at is None
+
+
+@pytest.mark.asyncio
+async def test_remote_endpoint_redacts_remind_idea_and_persona_core_recent(tmp_path):
+    """Remote endpoint strips remind/idea tool data and skips core/recent in persona."""
+    from desk_robot.pet import PetController
+    from desk_robot.simulator import SimulatedHead, SimulatedScene
+
+    remote_url = "https://api.example.invalid"
+    cfg = _make_settings(tmp_path, endpoint_url=remote_url, api_format="ollama")
+    store = MemoryStore(tmp_path / "memory", ["robot-01"])
+    store.remember(
+        "robot-01", "ep-1", "PRIVATE_EPISODE_DELTA", kind="user_note",
+        source_robot="robot-01", witnessed=True,
+    )
+    tok = store.reserve_core_fact_mutation("robot-01", "secret_slot")
+    store.set_core_fact("robot-01", "secret_slot", "PRIVATE_CORE_EPSILON", mutation_generation=tok)
+
+    convo = Conversation(cfg, SimulatedChat(), SimulatedSpeaker(), memory=store)
+    persona_text, _ = convo._persona_with_memory(cfg.robots[0])
+    assert "PRIVATE_EPISODE_DELTA" not in persona_text
+    assert "PRIVATE_CORE_EPSILON" not in persona_text
+
+    captured_payloads: list[str] = []
+    step = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_payloads.append(request.content.decode("utf-8"))
+        step["n"] += 1
+        if step["n"] == 1:
+            decision = {
+                "action": "tool",
+                "text": "",
+                "mood": "none",
+                "active_target": "desk",
+                "tool_calls": [
+                    {
+                        "name": "remind",
+                        "arguments": {
+                            "op": "create",
+                            "trigger_query": "PRIVATE_TRIGGER_ZETA",
+                            "message": "PRIVATE_MSG_ETA",
+                        },
+                    },
+                    {"name": "idea", "arguments": {"summary": "PRIVATE_IDEA_THETA"}},
+                ],
+            }
+        else:
+            decision = {
+                "action": "speak",
+                "text": "Saved locally.",
+                "mood": "none",
+                "active_target": "desk",
+                "tool_calls": [],
+            }
+        return httpx.Response(200, json={"message": {"content": json.dumps(decision)}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        convo_remote = Conversation(cfg, OllamaChat(cfg, client), SimulatedSpeaker(), memory=store)
+        pet = PetController(
+            cfg, {"robot-01": SimulatedHead("robot-01")}, convo_remote, store, SimulatedScene(),
+        )
+        turn = InteractionTurn(
+            robot_id="robot-01",
+            turn_generation=0,
+            role="human",
+            text="Save these privately",
+            priority=PRIORITY_HUMAN_SPEECH,
+            active_target="desk",
+            is_directed=True,
+        )
+        await pet.run_brain_turn("robot-01", turn)
+        assert len(captured_payloads) == 2
+        assert "PRIVATE_TRIGGER_ZETA" not in captured_payloads[1]
+        assert "PRIVATE_MSG_ETA" not in captured_payloads[1]
+        assert "PRIVATE_IDEA_THETA" not in captured_payloads[1]
+
+
+@pytest.mark.asyncio
+async def test_standing_intent_deadline_rechecked_after_blocking_prior_send(tmp_path, monkeypatch):
+    """When now=None, an earlier blocking say_proactive cannot deliver a later expired intent."""
+    from desk_robot.pet import PetController
+    from desk_robot.simulator import SimulatedHead, SimulatedScene
+
+    cfg = _make_settings(tmp_path)
+    store = MemoryStore(tmp_path / "memory", ["robot-01"])
+    speaker = SimulatedSpeaker()
+    convo = Conversation(cfg, SimulatedChat(), speaker, memory=store)
+    pet = PetController(
+        cfg, {"robot-01": SimulatedHead("robot-01")}, convo, store, SimulatedScene(),
+    )
+
+    clock = {"t": 1000.0}
+    monkeypatch.setattr("desk_robot.pet.time.time", lambda: clock["t"])
+
+    first = store.create_standing_intent(
+        "robot-01", "observation", "keys", "First keys reminder",
+        deadline_at=1010.0, now=1000.0,
+    )
+    second = store.create_standing_intent(
+        "robot-01", "observation", "keys", "Second keys reminder",
+        deadline_at=1005.0, now=999.0,
+    )
+
+    async def _slow_say(robot, text, **kwargs):
+        clock["t"] = 1006.0  # Second intent expires while first is speaking.
+        speaker.spoken.append((robot.id, text))
+        return True
+
+    convo.say_proactive = _slow_say  # type: ignore[method-assign]
+    delivered = await pet._match_and_deliver_standing_intents("robot-01", "red keys on desk")
+    assert delivered == [first.id]
+    assert store.get_standing_intent(first.id).state == "delivered"
+    assert store.get_standing_intent(second.id).state == "armed"
+
+
+@pytest.mark.asyncio
 async def test_remote_endpoint_redacts_private_memory_in_live_run_brain_turn(tmp_path):
     """Remote model endpoint never receives private memories, habits, or standing intents."""
     from desk_robot.pet import PetController

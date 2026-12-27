@@ -810,8 +810,9 @@ class Conversation:
         base_persona = character
         if prefs:
             base_persona = base_persona + f" User preferences: {' '.join(prefs)}."
-        recent = self.memory.recent(robot.id, limit=6)
-        core = self.memory.core_facts(robot.id, limit=8)
+        local_endpoint = is_local_endpoint(self.settings.model_endpoint_url)
+        recent = self.memory.recent(robot.id, limit=6) if local_endpoint else []
+        core = self.memory.core_facts(robot.id, limit=8) if local_endpoint else []
         if not recent and not core and not habits:
             return base_persona, frozenset()
         facts = "\n".join(
