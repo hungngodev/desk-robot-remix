@@ -72,7 +72,7 @@ class VoiceEventListener:
         ),
         on_global_interrupt: Callable[[str], Awaitable[None]] | None = None,
         on_monitor_ready: Callable[[bool], Awaitable[None]] | None = None,
-        on_speech_snapshot: Callable[[frozenset[str]], Awaitable[None]] | None = None,
+        on_speech_snapshot: Callable[[frozenset[str], str, bool], Awaitable[None]] | None = None,
         require_snapshot: bool = False,
         on_voice_generations: Callable[[dict[str, int] | None], None] | None = None,
         require_turn_generations: bool = False,
@@ -297,7 +297,10 @@ class VoiceEventListener:
         # Supported by our pinned bridge; legacy fixtures without this field
         # retain the event-only behavior but cannot certify gap recovery.
         if self.on_speech_snapshot is not None and "active_human_robots" in data:
-            await self.on_speech_snapshot(frozenset(data["active_human_robots"]))
+            session = data["_bridge_session_id"]
+            await self.on_speech_snapshot(
+                frozenset(data["active_human_robots"]), session, session != self._bridge_session_id,
+            )
 
     async def _abort_unavailable(self) -> None:
         # A recovered HTTP stream does not acknowledge the global audio

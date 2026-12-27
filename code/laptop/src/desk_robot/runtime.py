@@ -656,7 +656,9 @@ class Runtime:
         if callable(stop):
             await stop()
 
-    async def _on_voice_snapshot(self, active: frozenset[str]) -> None:
+    async def _on_voice_snapshot(
+        self, active: frozenset[str], bridge_session_id: str, replacing_bridge: bool,
+    ) -> None:
         if self._closed:
             return
         visual = self.multimodal
@@ -697,11 +699,20 @@ class Runtime:
         # A matching retry snapshot must still retry the unresolved speaker
         # abort instead of publishing a healthy monitor and cursor.
         retry_unconfirmed_stop = self._voice_stop_unconfirmed
+        attention = self.attention
+        if attention is not None:
+            generations = self._voice_turn_generations or {}
+            # A failed bootstrap can leave VAD prepared without committing
+            # its bridge session. Bind a replacement's positive turns even
+            # when the already active head needs no further physical STOP.
+            for robot_id in active if replacing_bridge else missing_starts:
+                generation = generations.get(robot_id, 0)
+                if generation > 0:
+                    attention.human_started(
+                        robot_id, time.monotonic(), source_turn_gen=generation,
+                        bridge_session_id=bridge_session_id,
+                    )
         if missing_starts or retry_unconfirmed_stop:
-            attention = self.attention
-            if attention is not None:
-                for robot_id in missing_starts:
-                    attention.human_started(robot_id, time.monotonic())
             prepare = getattr(visual, "prepare_human_turn", None)
             # Mark authenticated VAD NOW. A slow Xiaozhi STOP cannot keep
             # old camera or VLM activity alive during speaker teardown.
