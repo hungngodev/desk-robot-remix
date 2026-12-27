@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from .sensor_event_contract import is_int_in_range
 from .spatial_frames import FrameError, PlanarTransform, odom_base_transform
 from .spatial_pose import PoseFence, PoseReceipt
 
@@ -25,15 +26,11 @@ def _number(value: object, lo: float, hi: float) -> bool:
     return type(value) in (int, float) and lo <= value <= hi
 
 
-def _integer(value: object, lo: int, hi: int) -> bool:
-    return type(value) is int and lo <= value <= hi
-
-
 def _camera_identity(identity: object) -> bool:
     return (type(identity) is tuple and len(identity) == 3
-            and _integer(identity[0], 0, 0xffffffff)
-            and _integer(identity[1], 1, 0xffffffff)
-            and _integer(identity[2], 1, _MAX_CLOCK))
+            and is_int_in_range(identity[0], 0, 0xffffffff)
+            and is_int_in_range(identity[1], 1, 0xffffffff)
+            and is_int_in_range(identity[2], 1, _MAX_CLOCK))
 
 
 @dataclass(frozen=True)
@@ -90,28 +87,28 @@ def validate_stationary_bracket(
         raise BracketError("Before pose is not from current authenticated continuity")
     if (before.robot_id != fence.robot_id or after.robot_id != fence.robot_id
             or before.head_boot is None or after.head_boot is None
-            or not _integer(before.body_boot, 1, 0xffffffff)
-            or not _integer(before.origin, 1, 0xffffffff)
+            or not is_int_in_range(before.body_boot, 1, 0xffffffff)
+            or not is_int_in_range(before.origin, 1, 0xffffffff)
             or (before.body_boot, before.origin, before.head_boot)
             != (after.body_boot, after.origin, after.head_boot)
             or before.quality != "valid" or after.quality != "valid"
-            or not _integer(before.seq, 1, 0xffffffff)
-            or not _integer(after.seq, 1, 0xffffffff)
+            or not is_int_in_range(before.seq, 1, 0xffffffff)
+            or not is_int_in_range(after.seq, 1, 0xffffffff)
             or not before.seq < after.seq
-            or not _integer(before.sample_us, 1, _MAX_CLOCK)
-            or not _integer(after.sample_us, 1, _MAX_CLOCK)
+            or not is_int_in_range(before.sample_us, 1, _MAX_CLOCK)
+            or not is_int_in_range(after.sample_us, 1, _MAX_CLOCK)
             or not before.sample_us < after.sample_us):
         raise BracketError("Pose identity, origin or ordering changed")
     if (not _camera_identity(previous_camera) or not _camera_identity(camera)
             or previous_camera[0] != camera[0] or camera[0] != after.head_boot
             or not previous_camera[1] < camera[1]
             or not previous_camera[2] < camera[2]
-            or not _integer(stream_generation_before, 1, _MAX_CLOCK)
-            or not _integer(stream_generation_after, 1, _MAX_CLOCK)
+            or not is_int_in_range(stream_generation_before, 1, _MAX_CLOCK)
+            or not is_int_in_range(stream_generation_after, 1, _MAX_CLOCK)
             or stream_generation_before != stream_generation_after):
         raise BracketError("Camera boot, sequence or stream generation changed")
-    if (not _integer(motion_epoch_before, 0, _MAX_CLOCK)
-            or not _integer(motion_epoch_after, 0, _MAX_CLOCK)
+    if (not is_int_in_range(motion_epoch_before, 0, _MAX_CLOCK)
+            or not is_int_in_range(motion_epoch_after, 0, _MAX_CLOCK)
             or motion_epoch_before != motion_epoch_after
             or disarmed_before is not True or disarmed_after is not True):
         raise BracketError("Motion or pickup epoch changed or body not disarmed")
