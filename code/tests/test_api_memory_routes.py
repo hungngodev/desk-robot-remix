@@ -8,6 +8,7 @@ from unittest.mock import create_autospec
 
 import httpx
 import pytest
+from desk_robot.api import create_app
 from desk_robot.api_memory_routes import (
     CoreMemoryMutationSuperseded,
     EpisodeMemoryMutationSuperseded,
@@ -17,6 +18,7 @@ from desk_robot.api_memory_routes import (
 from desk_robot.attention import AttentionLedger
 from desk_robot.conversation import Conversation
 from desk_robot.memory import MemoryStore
+from desk_robot.memory_worker import MemoryAdmissionController
 from desk_robot.multimodal import CameraFrameHub
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.testclient import TestClient
@@ -55,6 +57,99 @@ OPERATIONS = [
     ("DELETE", "memories/event_a", None,
      "reserve_episode_mutation", "forget_episode", EpisodeMemoryMutationSuperseded),
 ]
+
+
+@pytest.mark.parametrize("method,path,body,reserve", [row[:4] for row in OPERATIONS])
+@pytest.mark.parametrize("after_reservation", [False, True])
+def test_operator_mutation_reports_missing_database(
+    settings, tokens, monkeypatch, method, path, body, reserve, after_reservation,
+):
+    robot = settings.robots[0].id
+    prefix = f"/v1/pet/{robot}"
+    auth = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    with TestClient(create_app(settings), headers=auth, raise_server_exceptions=False) as client:
+        runtime = client.app.state.runtime
+        assert isinstance(runtime.memory_admission, MemoryAdmissionController)
+        memory = runtime.memory
+        assert memory.remember(
+            robot, "event_a", "Original notebook description", source_robot=robot,
+            kind="object", witnessed=True,
+        )
+        assert memory.set_core_fact(robot, "favorite_color", "blue")
+        read_path = prefix + "/" + path.split("/", 1)[0]
+        before = client.get(read_path).json()
+        database = memory.root / f"{robot}.sqlite3"
+        parked = database.with_suffix(".parked")
+        if after_reservation:
+            original_reserve = getattr(memory, reserve)
+
+            def reserve_then_park(*args, **kwargs):
+                generation = original_reserve(*args, **kwargs)
+                database.rename(parked)
+                return generation
+
+            monkeypatch.setattr(memory, reserve, reserve_then_park)
+        else:
+            database.rename(parked)
+        try:
+            rejected = client.request(method, f"{prefix}/{path}", json=body)
+            assert rejected.status_code == 503
+            assert rejected.json() == {"detail": "Local memory unavailable"}
+            assert not database.exists()
+            assert not client.app.state._has_pending_memory_mutations(robot)
+        finally:
+            if parked.exists():
+                parked.rename(database)
+            if after_reservation:
+                monkeypatch.setattr(memory, reserve, original_reserve)
+        assert client.get(read_path).json() == before
+
+        accepted = client.request(method, f"{prefix}/{path}", json=body)
+        assert accepted.status_code == 200
+        flag = {"PUT": "changed", "PATCH": "corrected", "DELETE": "removed"}[method]
+        assert accepted.json()[flag] is True
+        after = client.get(read_path).json()
+        if method == "DELETE":
+            assert after.get("records", after.get("core_facts")) == []
+        elif method == "PATCH":
+            assert after["records"] == [
+                {**before["records"][0], "summary": body["summary"], "operator_edited": True}
+            ]
+        else:
+            assert after["core_facts"][0]["value"] == body["value"]
+
+
+@pytest.mark.parametrize("after_commit", [False, True])
+def test_other_operator_mutation_errors_are_not_database_missing(
+    settings, tokens, monkeypatch, after_commit,
+):
+    robot = settings.robots[0].id
+    path = f"/v1/pet/{robot}/memories"
+    auth = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    with TestClient(create_app(settings), headers=auth, raise_server_exceptions=False) as client:
+        runtime = client.app.state.runtime
+        runtime.memory.remember(
+            robot, "event_a", "Original notebook description", source_robot=robot,
+            kind="object", witnessed=True,
+        )
+
+        def fail(*args, **kwargs):
+            if after_commit:
+                raise OSError("Unexpected invalidator error")
+            raise sqlite3.OperationalError("unexpected SQL error")
+
+        if after_commit:
+            monkeypatch.setattr(runtime.pet, "discard_camera_episode", fail)
+        else:
+            monkeypatch.setattr(runtime.memory, "reserve_episode_mutation", fail)
+        response = client.patch(path + "/event_a", json={"summary": "Corrected text"})
+        assert response.status_code == 500
+        assert not client.app.state._has_pending_memory_mutations(robot)
+        record = client.get(path).json()["records"][0]
+        assert record["summary"] == (
+            "Corrected text" if after_commit else "Original notebook description"
+        )
+        assert record.get("operator_edited", False) is after_commit
 
 
 @pytest.mark.parametrize("method,path,body,reserve,mutate,superseded", OPERATIONS)

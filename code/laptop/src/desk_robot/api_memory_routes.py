@@ -31,6 +31,7 @@ from .memory import (
     CoreMemoryMutationSuperseded,
     EpisodeMemoryMutationSuperseded,
     Memory,
+    MemoryDatabaseMissing,
     match_curated_fact,
     voice_recall_local_window,
     voice_recall_scope,
@@ -81,6 +82,13 @@ def _create_memory_mutation_runner(settings: Settings, *, admission_getter=None)
 
     async def apply_mutation(reserve, mutate, robot_id, *args, invalidate,
                              always_invalidate=False):
+        def storage_call(operation, **kwargs):
+            try:
+                return operation(robot_id, *args, **kwargs)
+            except MemoryDatabaseMissing as exc:
+                # A missing file detected before SQLite opens is not a commit failure.
+                raise HTTPException(503, "Local memory unavailable") from exc
+
         async def owned_mutation():
             lock = reservation_locks[robot_id]
             admission = admission_getter() if callable(admission_getter) else None
@@ -101,10 +109,10 @@ def _create_memory_mutation_runner(settings: Settings, *, admission_getter=None)
                     try:
                         # A rejected edit must not supersede an admitted write.
                         # Release ordering on the loop as soon as SQLite reserves it.
-                        generation = reserve(robot_id, *args)
+                        generation = storage_call(reserve)
                         loop.call_soon_threadsafe(release_reservation)
                         outcome.append(
-                            mutate(robot_id, *args, mutation_generation=generation)
+                            storage_call(mutate, mutation_generation=generation)
                         )
                     except BaseException as exc:
                         failure.append(exc)
@@ -131,9 +139,9 @@ def _create_memory_mutation_runner(settings: Settings, *, admission_getter=None)
                 changed = outcome[0]
             else:
                 async with lock:
-                    generation = await asyncio.to_thread(reserve, robot_id, *args)
+                    generation = await asyncio.to_thread(storage_call, reserve)
                 changed = await asyncio.to_thread(
-                    mutate, robot_id, *args, mutation_generation=generation,
+                    storage_call, mutate, mutation_generation=generation,
                 )
             if changed or always_invalidate:
                 invalidate()

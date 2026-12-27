@@ -60,6 +60,10 @@ _MAX_EPISODE_MUTATION_IDS = 100_000
 _MAX_MUTATION_GENERATION = (1 << 63) - 1
 
 
+class MemoryDatabaseMissing(sqlite3.OperationalError):
+    """The configured private database is missing before SQLite opens it."""
+
+
 class MemoryWriteSealed(RuntimeError):
     """Private episode writes are disabled after the deletion fence fills."""
 
@@ -1081,7 +1085,7 @@ class MemoryStore:
             if header_fd is None and not initializing:
                 # Retain the established SQLite-facing missing-file contract,
                 # without chaining an OS exception containing a private path.
-                raise sqlite3.OperationalError("Private memory database unavailable")
+                raise MemoryDatabaseMissing("Private memory database unavailable")
             if header_fd is not None:
                 try:
                     header = os.pread(header_fd, 20, 0)
