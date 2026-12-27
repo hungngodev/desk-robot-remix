@@ -3016,7 +3016,10 @@ async def test_unrelated_pet_memory_revision_does_not_cancel_group(tmp_path):
     assert len(transcript) == 2 and len(speaker.spoken) == 2
 
 
-@pytest.mark.parametrize("failure", ["ollama_connection", "ollama_model", "kokoro_timeout"])
+@pytest.mark.parametrize("failure", [
+    "ollama_connection", "ollama_model", "kokoro_timeout",
+    "ollama_error_frame", "ollama_error_after_speech", "ollama_malformed_error_frame",
+])
 async def test_operator_group_reports_backend_unavailable_and_releases_speaker(
     settings, tokens, monkeypatch, failure,
 ):
@@ -3028,6 +3031,8 @@ async def test_operator_group_reports_backend_unavailable_and_releases_speaker(
     routes = []
     lease = None
     failing = True
+    submitted_first = failure == "ollama_error_after_speech"
+    provider_detail = "private provider detail"
 
     async def backend(request):
         nonlocal lease
@@ -3040,6 +3045,19 @@ async def test_operator_group_reports_backend_unavailable_and_releases_speaker(
                 raise httpx.ConnectError("private backend address", request=request)
             if failing and failure == "ollama_model":
                 return httpx.Response(404, text="private missing model")
+            if failing and failure in {
+                "ollama_error_frame", "ollama_error_after_speech", "ollama_malformed_error_frame",
+            }:
+                lines = []
+                if submitted_first:
+                    lines.append({
+                        "message": {"role": "assistant", "content": "A genuine speech fragment. "},
+                        "done": False,
+                    })
+                detail = ({"message": provider_detail}
+                          if failure == "ollama_malformed_error_frame" else provider_detail)
+                lines.append({"error": detail})
+                return httpx.Response(200, text="".join(json.dumps(line) + "\n" for line in lines))
             return httpx.Response(200, text=json.dumps({
                 "message": {"role": "assistant", "content": "I heard you."},
                 "done": True, "done_reason": "stop",
@@ -3065,7 +3083,7 @@ async def test_operator_group_reports_backend_unavailable_and_releases_speaker(
                 "device_id": payload["device_id"], "interrupted": True,
                 "head_flush_requested": True, "head_flush_acknowledged": True,
                 "head_queue_drained": True, "queued_pcm_samples": 0,
-                "flush_generation": int(failing and failure == "kokoro_timeout"),
+                "flush_generation": int(failing and (failure == "kokoro_timeout" or submitted_first)),
             })
         if path == "/speak":
             assert payload["lease_id"] == lease
@@ -3102,15 +3120,21 @@ async def test_operator_group_reports_backend_unavailable_and_releases_speaker(
             response = await client.post("/v1/conversation", json=body)
             assert routes == [
                 "/session", "/api/chat",
-                *(["/v1/audio/speech"] if failure == "kokoro_timeout" else []),
+                *(["/v1/audio/speech"] if failure == "kokoro_timeout" or submitted_first else []),
+                *(["/speak"] if submitted_first else []),
                 "/interrupt", "/session",
             ]
             assert lease is None
             assert runtime.conversation.active is None
             assert not runtime.conversation.speaker_stop_unconfirmed
             assert not runtime.conversation.speaker.lease_retirement_uncertain
-            assert response.status_code == 503
-            assert response.json() == {"detail": "Conversation backend unavailable"}
+            assert "A genuine speech fragment" not in str(runtime.conversation.histories)
+            if failure == "ollama_malformed_error_frame":
+                assert response.status_code == 409
+                assert response.json() == {"detail": "Ollama streaming provider error"}
+            else:
+                assert response.status_code == 503
+                assert response.json() == {"detail": "Conversation backend unavailable"}
 
             failing = False
             response = await client.post("/v1/conversation", json=body)

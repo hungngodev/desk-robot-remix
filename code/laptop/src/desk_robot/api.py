@@ -52,6 +52,7 @@ from .controller import OperationError
 from .conversation import Conversation, conversation_turns
 from .operations import bounded_head_reply as _bounded_head_reply
 from .runtime import Runtime
+from .streamed_ollama import OllamaStreamProviderError
 from .transport import HeadError
 
 _PET_SHUTDOWN_TIMEOUT_S = 1.0
@@ -1012,7 +1013,7 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
                 transcript = await owner.run(
                     request.robot_ids, request.topic, request.utterances
                 )
-            except httpx.HTTPError as exc:
+            except (httpx.HTTPError, OllamaStreamProviderError) as exc:
                 raise HTTPException(503, "Conversation backend unavailable") from exc
             except asyncio.CancelledError:
                 interrupted = owner.consume_interrupted_run(

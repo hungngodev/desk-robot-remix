@@ -17,6 +17,10 @@ _NAME_ABBREVIATIONS = re.compile(r"\b(?:(?i:Mr|Mrs|Ms|Dr|Prof|TS|ThS|GS|PGS)|TP)
 _END = re.compile(r"""(?:[.!?。！？]+|…+)["'”’»」』）)\]}]*""")
 
 
+class OllamaStreamProviderError(RuntimeError):
+    """Ollama reported a service failure after accepting the HTTP stream."""
+
+
 class _SpeechSegment(str):
     """Speak trimmed text, but retain the original gap before it for turn history."""
 
@@ -101,8 +105,9 @@ async def ollama_speech_segments(
             raise RuntimeError("Malformed Ollama streaming frame") from exc
         if not isinstance(packet, dict):
             raise RuntimeError("Ollama streaming frame must be an object")
-        if packet.get("error"):
-            raise RuntimeError("Ollama streaming provider error")
+        if error := packet.get("error"):
+            error_type = OllamaStreamProviderError if isinstance(error, str) else RuntimeError
+            raise error_type("Ollama streaming provider error")
         if "done" in packet and type(packet["done"]) is not bool:
             raise RuntimeError("Ollama streaming completion marker invalid")
         # done=True means the HTTP stream ended, not necessarily that the
