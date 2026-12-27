@@ -1,15 +1,16 @@
 # Desk Robot Remix — Handbook
 
-One complete expressive desk pet first (camera, speech, OLED eyes, tracks, lifting claw, dedicated dock, shared read-only room station). **100% local Mac runtime — zero paid cloud infrastructure.** Multi-pet scaling is deferred until Unit 1 passes physical acceptance.
+One complete expressive desk pet first (camera, speech, OLED eyes, tracks, lifting claw, dedicated dock, shared read-only room station). **100% local Mac runtime — zero paid cloud infrastructure (`aliyun-volcengine` removed).** Multi-pet scaling is deferred until Unit 1 passes physical acceptance.
 
 ## Canonical docs
 
 | Doc | Scope |
 | --- | --- |
-| [PRODUCT.md](PRODUCT.md) | Unit 1 requirements, A1–A12 + spatial retrieval acceptance, controls, safety, privacy, timed silence |
-| [BRAIN.md](BRAIN.md) | 100%-local brain architecture, Model Endpoint abstraction, privacy fence, tool contract, barge-in, CLI self-tuning |
-| [HARDWARE.md](HARDWARE.md) | Unit 1 BOM/MCU roles, power, PlatformIO profiles, guided first-run calibration, preserved hardware assets |
-| [DECISIONS.md](DECISIONS.md) | Settled ADRs (Q1–Q43, 100%-local policy, zero shims, Great Cut, pinned history at `7323a2e47`) |
+| [PRODUCT.md](PRODUCT.md) | Unit 1 requirements, startup defaults (`motion_enabled=False`), A1–A12 + spatial retrieval acceptance, safety, privacy |
+| [BRAIN.md](BRAIN.md) | 100%-local brain architecture, open-source patterns, privacy fence, 6 tools, `BehaviorConstraints`, CAS state machine, CLI |
+| [brain-map.html](brain-map.html) | Offline interactive SVG brain map (Live Loop, 6 Tools, Privacy & Priority Ladder, Standing-Intent CAS & Forgetting) |
+| [HARDWARE.md](HARDWARE.md) | Unit 1 BOM/MCU roles, head `ExpressionStyle`/NVS `dr_expr`/`playback_completed_seq`, WROOM auto-discovery, calibration |
+| [DECISIONS.md](DECISIONS.md) | Settled ADRs (ADR-01..08, Q1–Q43, 100%-local policy, zero shims, Great Cut, pinned history at `7323a2e47`) |
 
 Preserved non-prose assets: [hardware/full-feature-plan.json](hardware/full-feature-plan.json) (component allocation), [hardware/wiring.md](hardware/wiring.md) (pin/bus/power wiring reference), [records/physical-trials.csv](records/physical-trials.csv) (physical trial ledger), `cad/` (meshes/STL/3MF/renders/reviews), `licenses/`.
 
@@ -34,7 +35,8 @@ uv run --no-sync ruff check laptop/src laptop/server/overlay laptop/server/*.py 
 - **LLM / VLM:** Ollama at `http://127.0.0.1:11434` (configured via `model_endpoint_url` / `model_api_format = "ollama" | "openai"`).
 - **STT:** FunASR or local Whisper.
 - **TTS:** Kokoro local synthesis.
-- **CLI:** `uv run --no-sync desk-robot --config config/local.toml status robot-01` (self-tuning commands in [BRAIN.md](BRAIN.md#cli--api-self-tuning)).
+- **CLI:** `uv run --no-sync desk-robot --config config/local.toml pet list` (self-tuning commands in [BRAIN.md](BRAIN.md#cli--api-self-tuning)).
+- **Startup defaults:** `motion_enabled=False` (Q7 `L190553`), `pet_autostart_enabled=True`, `fleet_text_auto_fanout_enabled=False` (Q41), `mac_attention_enabled=False` (Q15).
 
 ### Firmware builds (from repo root)
 
@@ -71,15 +73,15 @@ Read-only WROOM USB inspection (motors disconnected/on stand):
 
 | Path | Responsibility |
 | --- | --- |
-| `code/laptop/src/desk_robot/` | Mac brain, memory (SQLite FTS5), runtime, attention, vision, route planner, API, CLI |
-| `code/laptop/server/` | Xiaozhi server overlay, native voice/tool bridge, Kokoro binding |
-| `code/firmware/head/` | XIAO ESP32S3 Sense ESP-IDF 6.1 overlay (OLED eyes, PDM/AEC, MAX98357A, camera, UART) |
-| `code/firmware/body/` | ESP32-WROOM-32 PlatformIO firmware (28BYJ-48/ULN2003, 2×MG90S, 8×VL53L0X, MPU6050, safety latch) |
+| `code/laptop/src/desk_robot/` | Unified `PetBrain`, `TurnState`, `ActiveToolRegistry`, SQLite FTS5/ACT-R memory, `mac_attention`, vision, route planner, API, CLI |
+| `code/laptop/server/` | 100%-local Xiaozhi server overlay, per-`device_id` speaker lock bridge, Kokoro binding |
+| `code/firmware/head/` | XIAO ESP32S3 Sense ESP-IDF 6.1 overlay (OLED eyes, `dr_expr` NVS `ExpressionStyle`, `kVadOnset`, `playback_completed_seq`, PDM/AEC, MAX98357A, camera, UART) |
+| `code/firmware/body/` | ESP32-WROOM-32 PlatformIO firmware (28BYJ-48/ULN2003, 2×MG90S, 8×VL53L0X, MPU6050, optional-accessory auto-discovery, safety latch) |
 | `code/firmware/room_station/` | Shared read-only XIAO nRF52840 station (SCD40, BME688, LD2410C, optional soil) |
 | `code/firmware/dock/` | Classic NEC IR dock beacon (`bench_nano_dock_01..05`) |
 | `code/scripts/` | Hardware bench, calibration, capture, upstream restore, verification scripts |
 | `code/tests/` | Host pytest suite (unit, integration, concurrency, CI invariants) |
 | `.github/workflows/host-verification.yml` | CI: mac-fast, python-and-head-host, body-platformio, body-host, sense-idf |
-| `docs/` | 5 canonical docs + `hardware/`, `records/`, `cad/`, `licenses/` |
+| `docs/` | 5 canonical docs + offline `brain-map.html` + `hardware/`, `records/`, `cad/`, `licenses/` |
 
 Historical research, audits, procurement scripts, and retired guides live in Git history at [`7323a2e47`](https://github.com/hungngodev/desk-robot-remix/tree/7323a2e477a59699e3b51a78c74e65644c2b40bc).
