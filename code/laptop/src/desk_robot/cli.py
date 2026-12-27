@@ -458,7 +458,7 @@ async def _request_pet(client: httpx.AsyncClient, args: argparse.Namespace) -> o
                 f"/v1/pet/{robot}/attention",
                 json={
                     "idle_seconds": args.idle_seconds,
-                    "app_switch_count": args.app_switches,
+                    "app_switch_count": args.app_switch_count,
                     "focus_active": bool(args.focus_active),
                 },
                 timeout=8,
@@ -529,6 +529,15 @@ async def request(args: argparse.Namespace, settings: Settings) -> object:
             result = await client.post(f"/v1/robots/{args.robot}/{args.action}", json=payload)
         result.raise_for_status()
         return result.json()
+
+
+def _parse_bool_arg(value: str) -> bool:
+    lowered = value.strip().casefold()
+    if lowered == "true":
+        return True
+    if lowered == "false":
+        return False
+    raise argparse.ArgumentTypeError("Expected 'true' or 'false'")
 
 
 def _add_pet_subparser(sub: argparse._SubParsersAction) -> None:
@@ -642,7 +651,7 @@ def _add_pet_subparser(sub: argparse._SubParsersAction) -> None:
     )
     attn_cmd.add_argument("robot")
     attn_cmd.add_argument("--idle-seconds", type=float, default=None)
-    attn_cmd.add_argument("--app-switches", type=int, default=0)
+    attn_cmd.add_argument("--app-switch-count", type=int, default=0)
     attn_cmd.add_argument("--focus-active", action="store_true")
     constraints_cmd = pet_sub.add_parser(
         "constraints", parents=[json_parent],
@@ -650,7 +659,7 @@ def _add_pet_subparser(sub: argparse._SubParsersAction) -> None:
     )
     constraints_cmd.add_argument("robot")
     constraints_cmd.add_argument("--expected-revision", type=int, default=None)
-    constraints_cmd.add_argument("--backoff-enabled", action="store_true")
+    constraints_cmd.add_argument("--backoff-enabled", type=_parse_bool_arg, default=False)
     constraints_cmd.add_argument("--dedup-window-s", type=float, default=0.0)
     constraints_cmd.add_argument("--max-utterance-chars", type=int, default=None)
     constraints_cmd.add_argument("--activity-interval-s", type=float, default=None)

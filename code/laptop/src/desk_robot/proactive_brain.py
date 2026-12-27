@@ -76,6 +76,7 @@ PRIVATE_CONTEXT_KEYS: frozenset[str] = frozenset({
     "memories",
     "memory_recall",
     "historical_context",
+    "conversation_history",
     "habits",
     "standing_intents",
     "reminders",

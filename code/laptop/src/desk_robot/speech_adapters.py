@@ -319,7 +319,7 @@ class OllamaChat:
             f"Available tool schemas: {json.dumps(schema_summary, ensure_ascii=True)}"
         )
         messages: list[dict] = [{"role": "system", "content": " ".join(system_parts)}]
-        if isinstance(conv_history, list):
+        if local and isinstance(conv_history, list):
             for entry in conv_history[-12:]:
                 if not isinstance(entry, Mapping):
                     continue
@@ -407,9 +407,36 @@ class OllamaChat:
                 active_target=None,
                 turn_generation=turn_generation,
             )
-        parsed = json.loads(
-            raw_content, parse_constant=reject_nonfinite_json, object_pairs_hook=unique_json_pairs,
-        )
+        if not raw_content:
+            return BrainDecision(
+                action="silence",
+                active_target=None,
+                turn_generation=turn_generation,
+            )
+        try:
+            parsed = json.loads(
+                raw_content,
+                parse_constant=reject_nonfinite_json,
+                object_pairs_hook=unique_json_pairs,
+            )
+        except ValueError:
+            if tool_defs:
+                return BrainDecision(
+                    action="speak",
+                    text=raw_content[:400],
+                    mood="none",
+                    active_target=None,
+                    turn_generation=turn_generation,
+                )
+            raise
+        if not isinstance(parsed, Mapping):
+            return BrainDecision(
+                action="speak",
+                text=raw_content[:400],
+                mood="none",
+                active_target=None,
+                turn_generation=turn_generation,
+            )
         action = parsed.get("action", "silence")
         if action not in ("silence", "speak", "tool"):
             action = "silence"

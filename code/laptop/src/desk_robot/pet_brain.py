@@ -272,11 +272,11 @@ def build_working_context(
         "turn_generation": turn_generation,
         "observations": observations,
     }
-    if recent_history:
-        raw["conversation_history"] = recent_history
     if continuity:
         raw["attention_continuity"] = continuity
     if local_model:
+        if recent_history:
+            raw["conversation_history"] = recent_history
         raw["preferences"] = list(prefs)
         mac_attention = getattr(host, "mac_attention", {}).get(robot_id)
         if mac_attention is not None:
@@ -1007,9 +1007,11 @@ async def run_brain_turn(
                 permission_check=still_valid_local,
                 deliberate=True,
             )
-        _append_conversation_history(host, robot_id, role="user", text=active_turn.text)
-        if sent:
-            _append_conversation_history(host, robot_id, role="assistant", text=reply_text)
+        # Never append Q21 local-recall replies into history visible to remote endpoints.
+        if local_model:
+            _append_conversation_history(host, robot_id, role="user", text=active_turn.text)
+            if sent:
+                _append_conversation_history(host, robot_id, role="assistant", text=reply_text)
         record_brief_outcome(
             host, robot_id, turn=active_turn, action="speak",
             outcome="local_recall_spoken" if sent else "local_recall_suppressed",

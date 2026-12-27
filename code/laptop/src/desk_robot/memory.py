@@ -3146,7 +3146,8 @@ class MemoryStore:
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
             cursor = db.execute(
-                f"UPDATE short_lived_ideas SET {', '.join(updates)} WHERE id=?",
+                f"UPDATE short_lived_ideas SET {', '.join(updates)} "
+                "WHERE id=? AND state IN ('active', 'expired')",
                 tuple(params),
             )
             if cursor.rowcount != 1:

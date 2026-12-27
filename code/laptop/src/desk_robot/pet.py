@@ -1226,16 +1226,6 @@ class PetController:
                 return task
         return None
 
-    @_speech_task.setter
-    def _speech_task(self, task: asyncio.Task[None] | None) -> None:
-        if task is None:
-            for rid, existing in list(self._speech_tasks.items()):
-                if existing.done():
-                    self._speech_tasks.pop(rid, None)
-            return
-        robot_id = self._speech_robot or next(iter(self.states), "default")
-        self._speech_tasks[robot_id] = task
-
     def _active_speech_task_for(self, robot_id: str) -> asyncio.Task[None] | None:
         task = self._speech_tasks.get(robot_id)
         if task is not None and not task.done():
@@ -2935,7 +2925,8 @@ class PetController:
             constraints = _pet_brain.load_behavior_constraints(self, robot_id)
             if constraints is not None:
                 self.proactive_bids.set_backoff_enabled(
-                    bool(getattr(constraints, "backoff_enabled", False))
+                    bool(getattr(constraints, "backoff_enabled", False)),
+                    robot_id=robot_id,
                 )
             state.last_initiative_gate_reason = self._activity_local_veto(robot_id, now)
             if state.last_initiative_gate_reason is not None:
@@ -2997,7 +2988,7 @@ class PetController:
         self._speech_robot = robot_id
         self._speech_participants = frozenset({robot_id})
         self._speech_non_focus_exempt = True
-        self._speech_task = asyncio.create_task(
+        self._speech_tasks[robot_id] = asyncio.create_task(
             self._speak(
                 robot_id, change, state.generation,
                 offered_at=now, offered_continuous_at=offered_continuous_at,
@@ -3009,7 +3000,6 @@ class PetController:
                 receptivity_epoch=state.receptivity_epoch,
             )
         )
-        self._speech_tasks[robot_id] = self._speech_task
 
     def _camera_generation_current(
         self, robot_id: str, generation: int | None,
@@ -5399,7 +5389,8 @@ class PetController:
             constraints = _pet_brain.load_behavior_constraints(self, robot_id)
             if constraints is not None:
                 self.proactive_bids.set_backoff_enabled(
-                    bool(getattr(constraints, "backoff_enabled", False))
+                    bool(getattr(constraints, "backoff_enabled", False)),
+                    robot_id=robot_id,
                 )
             if (
                 social_peer_id is None
