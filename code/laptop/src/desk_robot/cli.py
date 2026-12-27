@@ -301,81 +301,107 @@ def _read_behavior_proposal(path: Path) -> dict[str, object]:
     return data
 
 
+_PATH_ROBOT_ID = re.compile(r"[A-Za-z0-9_-]{1,40}\Z")
+_PATH_INTENT_ID = re.compile(r"[A-Za-z0-9_.:-]{1,96}\Z")
+
+
+def _require_path_id(value: str, label: str, pattern: re.Pattern[str]) -> str:
+    if not isinstance(value, str) or ".." in value or not pattern.fullmatch(value):
+        raise ValueError(f"Invalid {label}")
+    return value
+
+
 async def _request_pet(client: httpx.AsyncClient, args: argparse.Namespace) -> object:
     cmd = args.pet_action
     if cmd == "list":
         result = await client.get("/v1/pets", timeout=8)
-    elif cmd == "show":
-        result = await client.get(f"/v1/pet/{args.robot}/profile", timeout=8)
-    elif cmd == "history":
-        result = await client.get(
-            f"/v1/pet/{args.robot}/outcomes",
-            params={"since_days": args.since_days, "limit": args.limit},
-            timeout=8,
-        )
-    elif cmd == "feedback":
-        result = await client.post(
-            f"/v1/pet/{args.robot}/feedback",
-            json={"event_id": args.event_id, "feedback": args.feedback},
-            timeout=8,
-        )
-    elif cmd == "edit":
-        proposal: dict[str, object] = {
-            "expected_revision": args.expected_revision,
-            "character": args.character if args.character is not None else "",
-            "preferences": list(args.preference or ()),
-            "note": args.note,
-        }
-        if args.dry_run:
-            return {"robot_id": args.robot, "dry_run": True, "proposal": proposal}
-        result = await client.post(
-            f"/v1/pet/{args.robot}/behavior",
-            json=proposal,
-            timeout=8,
-        )
-    elif cmd == "apply":
-        proposal = _read_behavior_proposal(args.file)
-        result = await client.post(
-            f"/v1/pet/{args.robot}/behavior",
-            json=proposal,
-            timeout=8,
-        )
-    elif cmd == "undo":
-        result = await client.post(
-            f"/v1/pet/{args.robot}/behavior/undo",
-            json={"target_revision": args.target_revision},
-            timeout=8,
-        )
-    elif cmd == "reset-habits":
-        result = await client.post(f"/v1/pet/{args.robot}/habits/reset", timeout=8)
-    elif cmd == "reminders":
-        if args.cancel is not None:
-            result = await client.delete(
-                f"/v1/pet/{args.robot}/reminders/{args.cancel}", timeout=8,
-            )
-        elif args.add:
-            if not (args.trigger_kind and args.trigger_query and args.message):
-                raise ValueError(
-                    "reminders --add requires --trigger-kind, --trigger-query, and --message"
-                )
-            payload: dict[str, object] = {
-                "trigger_kind": args.trigger_kind,
-                "trigger_query": args.trigger_query,
-                "message": args.message,
-                "max_deliveries": args.max_deliveries,
-            }
-            if args.deadline_at is not None:
-                payload["deadline_at"] = args.deadline_at
-            result = await client.post(
-                f"/v1/pet/{args.robot}/reminders", json=payload, timeout=8,
-            )
-        else:
-            params = [("state", item) for item in (args.state or ())]
-            result = await client.get(
-                f"/v1/pet/{args.robot}/reminders", params=params, timeout=8,
-            )
     else:
-        raise ValueError(f"Unknown pet action: {cmd}")
+        robot = _require_path_id(args.robot, "robot ID", _PATH_ROBOT_ID)
+        if cmd == "show":
+            result = await client.get(f"/v1/pet/{robot}/profile", timeout=8)
+        elif cmd == "history":
+            result = await client.get(
+                f"/v1/pet/{robot}/outcomes",
+                params={"since_days": args.since_days, "limit": args.limit},
+                timeout=8,
+            )
+        elif cmd == "feedback":
+            result = await client.post(
+                f"/v1/pet/{robot}/feedback",
+                json={"event_id": args.event_id, "feedback": args.feedback},
+                timeout=8,
+            )
+        elif cmd == "edit":
+            character = args.character
+            if character is None:
+                profile_resp = await client.get(f"/v1/pet/{robot}/profile", timeout=8)
+                profile_resp.raise_for_status()
+                profile_data = profile_resp.json()
+                if (
+                    not isinstance(profile_data, dict)
+                    or not isinstance(profile_data.get("character"), str)
+                ):
+                    raise ValueError(
+                        "Invalid pet profile response; refusing to overwrite character"
+                    )
+                character = profile_data["character"]
+            proposal: dict[str, object] = {
+                "expected_revision": args.expected_revision,
+                "character": character,
+                "preferences": list(args.preference or ()),
+                "note": args.note,
+            }
+            if args.dry_run:
+                return {"robot_id": robot, "dry_run": True, "proposal": proposal}
+            result = await client.post(
+                f"/v1/pet/{robot}/behavior",
+                json=proposal,
+                timeout=8,
+            )
+        elif cmd == "apply":
+            proposal = _read_behavior_proposal(args.file)
+            result = await client.post(
+                f"/v1/pet/{robot}/behavior",
+                json=proposal,
+                timeout=8,
+            )
+        elif cmd == "undo":
+            result = await client.post(
+                f"/v1/pet/{robot}/behavior/undo",
+                json={"target_revision": args.target_revision},
+                timeout=8,
+            )
+        elif cmd == "reset-habits":
+            result = await client.post(f"/v1/pet/{robot}/habits/reset", timeout=8)
+        elif cmd == "reminders":
+            if args.cancel is not None:
+                intent_id = _require_path_id(args.cancel, "reminder ID", _PATH_INTENT_ID)
+                result = await client.delete(
+                    f"/v1/pet/{robot}/reminders/{intent_id}", timeout=8,
+                )
+            elif args.add:
+                if not (args.trigger_kind and args.trigger_query and args.message):
+                    raise ValueError(
+                        "reminders --add requires --trigger-kind, --trigger-query, and --message"
+                    )
+                payload: dict[str, object] = {
+                    "trigger_kind": args.trigger_kind,
+                    "trigger_query": args.trigger_query,
+                    "message": args.message,
+                    "max_deliveries": args.max_deliveries,
+                }
+                if args.deadline_at is not None:
+                    payload["deadline_at"] = args.deadline_at
+                result = await client.post(
+                    f"/v1/pet/{robot}/reminders", json=payload, timeout=8,
+                )
+            else:
+                params = [("state", item) for item in (args.state or ())]
+                result = await client.get(
+                    f"/v1/pet/{robot}/reminders", params=params, timeout=8,
+                )
+        else:
+            raise ValueError(f"Unknown pet action: {cmd}")
     result.raise_for_status()
     return result.json()
 

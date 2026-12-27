@@ -52,11 +52,11 @@ class BehaviorUndoRequest(BaseModel):
 
 
 class ReminderCreateRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     trigger_kind: str = Field(pattern=_SAFE_KEY_PATTERN)
     trigger_query: str = Field(min_length=1, max_length=240)
     message: str = Field(min_length=1, max_length=240)
-    deadline_at: float | None = Field(default=None, ge=0)
+    deadline_at: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     max_deliveries: int = Field(default=1, strict=True, ge=1, le=10)
     source_event_id: str | None = Field(default=None, pattern=_EVENT_ID_PATTERN)
 
