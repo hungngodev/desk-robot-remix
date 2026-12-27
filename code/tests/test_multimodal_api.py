@@ -685,13 +685,14 @@ def test_room_station_context_plan_uses_original_permission_epoch(
     settings.room_station_context_enabled = True
     initial_epoch = settings.room_station_consent_generation
     robot = settings.robots[0].id
-    timeline = [{
-        "channel": "room_station",
-        "kind": "climate",
-        "content": "ROOM_SENSOR_PRIVATE_TEST_READING",
-        "shared_not_robot_eyewitness": True,
-        "identity_verified": False,
-    }]
+    from desk_robot.multimodal import CameraFrameHub
+    from desk_robot.room_station import RoomObservation
+
+    hub = CameraFrameHub([robot], room_settings=settings)
+    hub.remember_room(RoomObservation(
+        seq=1, at_ms=100, received_at=time.monotonic(), readings={},
+        summary="ROOM_SENSOR_PRIVATE_TEST_READING",
+    ), grant_generation=initial_epoch)
     seen = []
 
     class Model:
@@ -707,7 +708,6 @@ def test_room_station_context_plan_uses_original_permission_epoch(
     async def noop():
         pass
 
-    hub = SimpleNamespace(interaction_timeline=lambda *args, **kwargs: timeline)
     runtime = SimpleNamespace(
         conversation=SimpleNamespace(chat=Model()),
         multimodal=SimpleNamespace(hub=hub),
