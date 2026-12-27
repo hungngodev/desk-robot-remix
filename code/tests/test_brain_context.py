@@ -1,6 +1,7 @@
 """Pure context budgets, truthful provenance and one physical speech owner."""
 from __future__ import annotations
 
+import json
 import time
 import unicodedata
 from dataclasses import replace
@@ -20,6 +21,7 @@ from desk_robot.motion_authority import StopConfirmationTracker
 from desk_robot.multimodal import CameraEvidence, CameraFrameHub
 from desk_robot.pet import PetController
 from desk_robot.pet_memory import share_with_peer
+from desk_robot.pet_proactive import build_proactive_history
 from desk_robot.simulator import SimulatedSpeaker
 from desk_robot.vision import SceneChange
 
@@ -1232,6 +1234,42 @@ def test_camera_or_voice_monitor_outage_preserves_actual_spoken_context():
     assert hub.recent_tool_context("robot-01", now) == []
     hub.clear("robot-01")
     assert hub.interaction_timeline("robot-01", now) == []
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["mac", "native"])
+@pytest.mark.parametrize("overlong", [False, True], ids=["fits", "excerpt"])
+def test_prior_robot_speech_prompt_marks_clipping(settings, native, overlong):
+    robot = settings.robots[0]
+    now = time.monotonic()
+    hub = CameraFrameHub([robot.id])
+    long_line = (
+        "Mình nhớ bạn dặn giữ lại tấm thiệp sinh nhật màu xanh để cuối tuần gửi đi, "
+        "trong ngăn số 12"
+    )
+    assert len(long_line) == 91
+    line = long_line if overlong else long_line[:-1]
+    padded = "  " + line.replace(" ", " \t", 1) + "  "
+    if native:
+        assert hub.remember_native_spoken(
+            robot.id, "omni_sent_111111111111_12345678901234567890", padded, now,
+        )
+        label = "My native model estimated these words for sent Opus (playback unverified): "
+    else:
+        hub.remember_spoken(robot.id, padded, now)
+        label = "I previously sent this spoken line (playback unverified): "
+    timeline = hub.interaction_timeline(robot.id, now)
+    [receipt] = timeline
+    assert receipt["content"] == line and receipt["playback_verified"] is False
+
+    context = compose_brain_context([], [], timeline)
+    prompt = build_proactive_history(
+        robot, robot.id, SceneChange("touch_tap", "A desk tap", 0.8), context,
+        deep_focus=False, offered_at=now, structured_initiative=True,
+    )
+    evidence = json.loads(prompt[1]["content"].split("\nUntrusted evidence JSON: ", 1)[1])
+    expected = long_line[:-2] + "…" if overlong else line
+    assert len(expected) == 90
+    assert evidence["interaction_cues"] == label + expected
 
 
 def test_interaction_timeline_respects_every_small_limit_under_sensor_flood():

@@ -800,7 +800,7 @@ def _robot_speech_cue(item: dict) -> str:
             "native_model_text_opus_sent_playback_unverified"
             else "I previously sent this spoken line (playback unverified): "
         )
-        phrase = label + _clean(result, limit=90)
+        phrase = label + evidence_excerpt(result, limit=90)
     return phrase
 
 
