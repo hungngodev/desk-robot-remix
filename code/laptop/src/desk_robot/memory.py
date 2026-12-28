@@ -89,6 +89,8 @@ StandingIntentState = Literal[
 _STANDING_INTENT_STATES = frozenset({
     "armed", "claimed", "delivered", "ambiguous", "canceled", "expired",
 })
+StandingIntentScope = Literal["private", "shared"]
+_STANDING_INTENT_SCOPES = frozenset({"private", "shared"})
 
 PetIdeaState = Literal["active", "dismissed", "expired"]
 
@@ -371,6 +373,7 @@ class StandingIntent:
     source_event_id: str | None
     created_at: float
     updated_at: float
+    scope: StandingIntentScope = "private"
 
 
 @dataclass(frozen=True, slots=True)
@@ -386,6 +389,7 @@ class PetIdea:
     source_event_id: str | None
     created_at: float
     updated_at: float
+    scope: StandingIntentScope = "private"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1162,9 +1166,19 @@ class MemoryStore:
                          checkin_count INTEGER NOT NULL DEFAULT 0,
                          source_event_id TEXT,
                          created_at REAL NOT NULL,
-                         updated_at REAL NOT NULL
+                         updated_at REAL NOT NULL,
+                         scope TEXT NOT NULL DEFAULT 'private'
+                             CHECK(scope IN ('private', 'shared'))
                        )"""
         )
+        intent_cols = {
+            row[1] for row in db.execute("PRAGMA table_info(standing_intents)")
+        }
+        if "scope" not in intent_cols:
+            db.execute(
+                "ALTER TABLE standing_intents "
+                "ADD COLUMN scope TEXT NOT NULL DEFAULT 'private'"
+            )
         db.execute(
             """CREATE INDEX IF NOT EXISTS standing_intents_robot_state
                        ON standing_intents(robot_id, state, deadline_at)"""
@@ -2727,12 +2741,13 @@ class MemoryStore:
             source_event_id=str(row[11]) if row[11] is not None else None,
             created_at=float(row[12]),
             updated_at=float(row[13]),
+            scope=row[14],  # type: ignore[arg-type]
         )
 
     _INTENT_COLUMNS = (
         "id, robot_id, trigger_kind, trigger_query, message, state, "
         "deadline_at, attempt_id, delivery_count, max_deliveries, "
-        "checkin_count, source_event_id, created_at, updated_at"
+        "checkin_count, source_event_id, created_at, updated_at, scope"
     )
 
     # --- Deterministic SQLite Standing Intents ---
@@ -2748,11 +2763,14 @@ class MemoryStore:
         deadline_at: float | None = None,
         max_deliveries: int = 1,
         source_event_id: str | None = None,
+        scope: StandingIntentScope = "private",
         now: float | None = None,
     ) -> StandingIntent:
         self._require_robot(robot_id)
         if type(trigger_kind) is not str or not _SAFE_KEY.fullmatch(trigger_kind):
             raise ValueError("Invalid standing intent trigger_kind")
+        if type(scope) is not str or scope not in _STANDING_INTENT_SCOPES:
+            raise ValueError("Invalid standing intent scope")
         clean_query = self._validate_brief_text(
             trigger_query, _MAX_INTENT_TEXT_LEN, "standing intent trigger_query",
         )
@@ -2784,11 +2802,11 @@ class MemoryStore:
                 """INSERT INTO standing_intents (
                        id, robot_id, trigger_kind, trigger_query, message, state,
                        deadline_at, attempt_id, delivery_count, max_deliveries,
-                       checkin_count, source_event_id, created_at, updated_at
-                   ) VALUES (?, ?, ?, ?, ?, 'armed', ?, NULL, 0, ?, 0, ?, ?, ?)""",
+                       checkin_count, source_event_id, created_at, updated_at, scope
+                   ) VALUES (?, ?, ?, ?, ?, 'armed', ?, NULL, 0, ?, 0, ?, ?, ?, ?)""",
                 (
                     resolved_id, robot_id, trigger_kind, clean_query, clean_message,
-                    deadline_val, max_deliveries, source_event_id, ts, ts,
+                    deadline_val, max_deliveries, source_event_id, ts, ts, scope,
                 ),
             )
             row = db.execute(
@@ -2945,6 +2963,7 @@ class MemoryStore:
         trigger_query: str | None = None,
         message: str | None = None,
         deadline_at: float | None = ...,  # type: ignore[assignment]
+        scope: StandingIntentScope | None = None,
         now: float | None = None,
     ) -> StandingIntent | None:
         self._validate_entity_id(intent_id, "standing intent ID")
@@ -2955,6 +2974,11 @@ class MemoryStore:
                 raise ValueError("Invalid standing intent trigger_kind")
             updates.append("trigger_kind=?")
             params.append(trigger_kind)
+        if scope is not None:
+            if type(scope) is not str or scope not in _STANDING_INTENT_SCOPES:
+                raise ValueError("Invalid standing intent scope")
+            updates.append("scope=?")
+            params.append(scope)
         if trigger_query is not None:
             updates.append("trigger_query=?")
             params.append(

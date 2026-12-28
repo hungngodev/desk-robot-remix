@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import re
 import sqlite3
 import time
@@ -49,12 +50,43 @@ from .sensor_event_contract import (
     PHYSICAL_INITIATIVE_KINDS,
     SOUND_EVENT_KINDS,
     TOUCH_EVENT_KINDS,
+    is_int_in_range,
 )
 from .sleep_clock import continuous_monotonic, is_valid_clock_sample
 from .transport import HeadError
 from .vision import SceneChange
 
+logger = logging.getLogger(__name__)
+_EVENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
 _INTENT_TOKEN_RE = re.compile(r"[^\W_]+")
+_NEGATED_CUE_RE = re.compile(
+    r"\b(?:no|not|never|none|nothing|without|missing|gone|absent|disappeared|"
+    r"removed|empty|cannot see|can't see|couldn't see|couldn't find|can't find|"
+    r"didn't see|no sign of|nowhere)\b",
+    re.I,
+)
+_FEEDBACK_STOP_RE = re.compile(
+    r"\b(?:stop|quit|shut up|leave me alone|don'?t do (?:that|this)|never do (?:that|this))\b",
+    re.I,
+)
+_FEEDBACK_NEGATED_POS_RE = re.compile(
+    r"\b(?:not|never|wasn'?t|isn'?t|aren'?t|hardly|barely)\s+"
+    r"(?:good|nice|helpful|great|useful|right|accurate)\b|\bno\s+thanks\b",
+    re.I,
+)
+_FEEDBACK_TIMING_NEG_RE = re.compile(
+    r"\b(?:badly timed|bad timing|wrong time|terrible timing|poor timing|"
+    r"busy right now|not right now|wait until|too early|too late|interrupted)\b",
+    re.I,
+)
+_FEEDBACK_POS_RE = re.compile(
+    r"\b(?:good|nice|helpful|thanks|thank you|great|useful|spot on)\b",
+    re.I,
+)
+_FEEDBACK_NEG_RE = re.compile(
+    r"\b(?:too much|bad|annoying|less|wrong|unhelpful|noisy|distracting|intrusive)\b",
+    re.I,
+)
 _DISCREET_CHECKIN_MESSAGE = "Did you catch my earlier reminder?"
 _LOCAL_RECALL_CUE_RE = re.compile(
     r"\b(?:remember|recall|saved memory|my memories|what did i say|what did we talk|"
@@ -93,6 +125,45 @@ class ProactiveTurnContext:
     person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None = None
     vision_epoch: int | None = None
     exclude_event_id: str = ""
+
+
+def _valid_event_id(value: object) -> str | None:
+    return value if type(value) is str and _EVENT_ID_RE.fullmatch(value) else None
+
+
+def _cue_allows_standing_intent(
+    cue_text: str,
+    *,
+    cue_source: str | None = None,
+    intent_trigger_kind: str | None = None,
+) -> bool:
+    if (
+        cue_source is not None
+        and cue_source.strip().casefold() == "virtual"
+        and intent_trigger_kind != "virtual"
+    ):
+        return False
+    normalized = unicodedata.normalize("NFC", cue_text).casefold().replace("\u2019", "'")
+    return _NEGATED_CUE_RE.search(normalized) is None
+
+
+def _classify_feedback_signal(feedback: str) -> str:
+    lowered = unicodedata.normalize("NFC", feedback).casefold().replace("\u2019", "'")
+    if _FEEDBACK_STOP_RE.search(lowered):
+        return "stop"
+    if _FEEDBACK_NEGATED_POS_RE.search(lowered):
+        return "negative"
+    if _FEEDBACK_TIMING_NEG_RE.search(lowered):
+        return "timing_negative"
+    has_pos = _FEEDBACK_POS_RE.search(lowered) is not None
+    has_neg = _FEEDBACK_NEG_RE.search(lowered) is not None
+    if has_pos and has_neg:
+        return "uncertain"
+    if has_neg:
+        return "negative"
+    if has_pos:
+        return "positive"
+    return "uncertain"
 
 
 def intent_tokens(text: str) -> frozenset[str]:
@@ -245,6 +316,7 @@ def _load_local_active_intents(host: Any, robot_id: str) -> list[dict[str, objec
                 "trigger_query": it.trigger_query,
                 "message": it.message,
                 "state": it.state,
+                "scope": getattr(it, "scope", "private"),
                 "deadline_at": it.deadline_at,
             }
             for it in list_intents(robot_id, states=("armed", "claimed", "ambiguous"))[:8]
@@ -1025,8 +1097,13 @@ def build_active_tool_registry(
         op = str(call.arguments.get("op") or "create").strip().casefold()
         identity_uncertain = bool(call.arguments.get("identity_uncertain", False))
         bystander_present = bool(call.arguments.get("bystander_present", False))
-        raw_scope = str(call.arguments.get("scope") or "private").strip().casefold()
-        scope = "shared" if raw_scope == "shared" else "private"
+        raw_scope = call.arguments.get("scope")
+        if raw_scope is None:
+            scope = "private"
+        elif type(raw_scope) is str and raw_scope.strip().casefold() in ("private", "shared"):
+            scope = raw_scope.strip().casefold()
+        else:
+            raise ValueError("Invalid standing intent scope")
         if op == "list":
             items = _load_local_active_intents(host, robot_id)
             if bystander_present:
@@ -1035,6 +1112,7 @@ def build_active_tool_registry(
                         "id": it["id"],
                         "trigger_kind": it["trigger_kind"],
                         "state": it["state"],
+                        "scope": it.get("scope", "private"),
                         "message": "A reminder is active.",
                     }
                     for it in items
@@ -1092,6 +1170,7 @@ def build_active_tool_registry(
                 if type(deadline_raw) in (int, float)
                 else (... if "deadline_at" not in call.arguments else None)
             )
+            update_scope = scope if "scope" in call.arguments and raw_scope is not None else None
             updated = update_fn(
                 intent_id,
                 trigger_kind=(
@@ -1110,12 +1189,17 @@ def build_active_tool_registry(
                     else None
                 ),
                 deadline_at=deadline_val,
+                scope=update_scope,
             )
             return {
                 "updated": updated is not None,
                 "intent_id": intent_id,
                 "state": updated.state if updated is not None else None,
-                "scope": scope,
+                "scope": (
+                    updated.scope
+                    if updated is not None
+                    else getattr(existing, "scope", "private")
+                ),
             }
         trigger_query = str(
             call.arguments.get("trigger_query") or turn.active_target or ""
@@ -1129,14 +1213,20 @@ def build_active_tool_registry(
             else None
         )
         created = host.memory.create_standing_intent(
-            robot_id, trigger_kind, trigger_query, message, deadline_at=deadline_at,
+            robot_id,
+            trigger_kind,
+            trigger_query,
+            message,
+            deadline_at=deadline_at,
+            scope=scope,
+            source_event_id=_valid_event_id(turn.source_event_id),
         )
         return {
             "created": True,
             "intent_id": created.id,
             "trigger_query": created.trigger_query,
             "state": created.state,
-            "scope": scope,
+            "scope": created.scope,
             "bystander_cue": "A reminder is saved." if bystander_present else None,
         }
 
@@ -1182,7 +1272,12 @@ def build_active_tool_registry(
                 "state": revisited.state if revisited is not None else None,
             }
         summary = str(call.arguments.get("summary") or turn.text).strip()[:240]
-        saved = host.memory.save_idea(robot_id, summary, context_tags=tags or ())
+        saved = host.memory.save_idea(
+            robot_id,
+            summary,
+            context_tags=tags or (),
+            source_event_id=_valid_event_id(turn.source_event_id),
+        )
         return {"saved": True, "idea_id": saved.id, "state": saved.state}
 
     async def handle_approach(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
@@ -1190,17 +1285,27 @@ def build_active_tool_registry(
             raise RuntimeError("approach_requires_active_motion_and_pose")
         if host_stopped(host, robot_id) or state.last_safety_fault is not None:
             raise RuntimeError("approach_preempted_by_stop_or_fault")
+        raw_max_steps = call.arguments.get("max_steps")
+        if raw_max_steps is None:
+            max_steps: int | None = None
+        elif is_int_in_range(raw_max_steps, 1, 12):
+            max_steps = raw_max_steps
+        else:
+            raise ValueError("approach max_steps must be an integer in 1..12")
         target = str(call.arguments.get("target") or turn.active_target or "").strip()[:80]
         spatial = getattr(host, "spatial", None)
         plan_fn = getattr(spatial, "plan_navigation", None) if spatial is not None else None
         if not callable(plan_fn):
-            return {
+            out_unavail: dict[str, object] = {
                 "target": target or None,
                 "proposal": False,
                 "reason": "spatial_planner_unavailable",
                 "pickup_authorized": False,
                 "verified_motion": False,
             }
+            if max_steps is not None:
+                out_unavail["max_steps"] = max_steps
+            return out_unavail
         route_res, _obj_target, _search_res = plan_fn(
             robot_id,
             label=target or None,
@@ -1217,6 +1322,8 @@ def build_active_tool_registry(
             "pickup_authorized": False,
             "verified_motion": False,
         }
+        if max_steps is not None:
+            out["max_steps"] = max_steps
         coordinator = getattr(host, "coordinator", None)
         navigate_fn = getattr(coordinator, "navigate", None) if coordinator is not None else None
         if (
@@ -1232,6 +1339,7 @@ def build_active_tool_registry(
                     label=target or None,
                     session_id=f"brain-{robot_id}",
                     turn_id=f"turn-{turn.turn_generation}",
+                    max_steps=max_steps,
                 )
                 out["dispatched"] = True
                 out["job_id"] = getattr(job, "id", None)
@@ -1271,6 +1379,7 @@ def record_brief_outcome(
         recorder(
             robot_id,
             revision=max(0, int(revision)),
+            event_id=_valid_event_id(turn.source_event_id),
             cue=cue,
             chosen_action=action[:40],
             outcome=outcome[:40],
@@ -1302,18 +1411,9 @@ def record_feedback_learning(
     memory = getattr(host, "memory", None)
     if memory is None:
         return
-    lowered = feedback.casefold()
+    signal = _classify_feedback_signal(feedback)
     set_habit = getattr(memory, "set_habit", None)
-    if callable(set_habit):
-        signal = (
-            "positive"
-            if any(w in lowered for w in ("good", "nice", "helpful", "thanks", "great"))
-            else (
-                "negative"
-                if any(w in lowered for w in ("too much", "stop", "bad", "annoying", "less"))
-                else "neutral"
-            )
-        )
+    if callable(set_habit) and signal != "uncertain":
         try:
             set_habit(
                 robot_id,
@@ -1487,6 +1587,11 @@ async def run_brain_turn(
     bid_id: str | None = None
     transmitted = False
     try:
+        turn_event_id = (
+            _valid_event_id(turn.source_event_id)
+            or (_valid_event_id(proactive.exclude_event_id) if proactive is not None else None)
+            or f"turn_{uuid.uuid4().hex[:12]}"
+        )
         active_turn = InteractionTurn(
             robot_id=robot_id,
             turn_generation=start_gen,
@@ -1495,6 +1600,7 @@ async def run_brain_turn(
             priority=turn.priority,
             active_target=active_target,
             is_directed=turn.is_directed,
+            source_event_id=turn_event_id,
         )
         synced_constraints = getattr(host, "_synced_constraints", None)
         _character, _prefs, _habits, behavior_rev = host._load_effective_behavior(robot_id)
@@ -2147,7 +2253,12 @@ async def run_brain_turn(
 
 
 def maybe_schedule_standing_intent_match(
-    host: Any, robot_id: str, cue_text: str, *, event_id: str | None = None,
+    host: Any,
+    robot_id: str,
+    cue_text: str,
+    *,
+    event_id: str | None = None,
+    cue_source: str | None = None,
 ) -> None:
     if host._closed or host.memory is None:
         return
@@ -2162,7 +2273,11 @@ def maybe_schedule_standing_intent_match(
     except Exception:
         return
     matched = any(
-        (q := intent_tokens(it.trigger_query)) and q.issubset(cue_tokens)
+        _cue_allows_standing_intent(
+            cue_text, cue_source=cue_source, intent_trigger_kind=it.trigger_kind,
+        )
+        and (q := intent_tokens(it.trigger_query))
+        and q.issubset(cue_tokens)
         for it in armed
     )
     if not matched:
@@ -2173,7 +2288,7 @@ def maybe_schedule_standing_intent_match(
         return
     task = loop.create_task(
         host._match_and_deliver_standing_intents(
-            robot_id, cue_text, event_id=event_id,
+            robot_id, cue_text, event_id=event_id, cue_source=cue_source,
         )
     )
     host._register_owned_task(
@@ -2191,6 +2306,7 @@ async def match_and_deliver_standing_intents(
     cue_text: str,
     *,
     event_id: str | None = None,
+    cue_source: str | None = None,
     now: float | None = None,
 ) -> list[str]:
     """Match armed standing intents against a fresh cue and deliver via atomic CAS."""
@@ -2227,6 +2343,10 @@ async def match_and_deliver_standing_intents(
         )
 
     for intent in armed:
+        if not _cue_allows_standing_intent(
+            cue_text, cue_source=cue_source, intent_trigger_kind=intent.trigger_kind,
+        ):
+            continue
         query_tokens = intent_tokens(intent.trigger_query)
         if not query_tokens or not query_tokens.issubset(cue_tokens):
             continue

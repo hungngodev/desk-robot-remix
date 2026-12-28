@@ -345,12 +345,13 @@ async def test_all_six_active_tools_real_contracts(tmp_path):
             return (SimpleNamespace(status="planned", reason=None), None, None)
 
     class FakeCoordinator:
-        def navigate(self, robot_id, *, label, session_id, turn_id):
+        def navigate(self, robot_id, *, label, session_id, turn_id, max_steps=None):
             nav_calls.append({
                 "robot_id": robot_id,
                 "label": label,
                 "session_id": session_id,
                 "turn_id": turn_id,
+                "max_steps": max_steps,
             })
             return SimpleNamespace(id="job-nav-1", state="queued")
 

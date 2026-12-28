@@ -4218,10 +4218,15 @@ class PetController:
         )
 
     def _maybe_schedule_standing_intent_match(
-        self, robot_id: str, cue_text: str, *, event_id: str | None = None,
+        self,
+        robot_id: str,
+        cue_text: str,
+        *,
+        event_id: str | None = None,
+        cue_source: str | None = None,
     ) -> None:
         _pet_brain.maybe_schedule_standing_intent_match(
-            self, robot_id, cue_text, event_id=event_id,
+            self, robot_id, cue_text, event_id=event_id, cue_source=cue_source,
         )
 
     async def _match_and_deliver_standing_intents(
@@ -4230,10 +4235,11 @@ class PetController:
         cue_text: str,
         *,
         event_id: str | None = None,
+        cue_source: str | None = None,
         now: float | None = None,
     ) -> list[str]:
         return await _pet_brain.match_and_deliver_standing_intents(
-            self, robot_id, cue_text, event_id=event_id, now=now,
+            self, robot_id, cue_text, event_id=event_id, cue_source=cue_source, now=now,
         )
 
     async def check_ambiguous_standing_intents(

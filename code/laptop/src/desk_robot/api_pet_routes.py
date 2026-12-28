@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+import uuid
 from collections.abc import Callable
 from dataclasses import asdict
 from typing import Literal
@@ -64,6 +65,7 @@ class ReminderCreateRequest(BaseModel):
     deadline_at: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     max_deliveries: int = Field(default=1, strict=True, ge=1, le=10)
     source_event_id: str | None = Field(default=None, pattern=_EVENT_ID_PATTERN)
+    scope: Literal["private", "shared"] = "private"
 
 
 class BrainTurnRequest(BaseModel):
@@ -73,6 +75,7 @@ class BrainTurnRequest(BaseModel):
     active_target: str | None = Field(default=None, max_length=80)
     is_directed: bool = True
     priority: int = Field(default=PRIORITY_HUMAN_SPEECH, strict=True, ge=0, le=3)
+    event_id: str | None = Field(default=None, pattern=_EVENT_ID_PATTERN)
 
 
 class VoiceBrainTurnRequest(BaseModel):
@@ -81,6 +84,7 @@ class VoiceBrainTurnRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     text: str = Field(min_length=1, max_length=800)
     active_target: str | None = Field(default=None, max_length=80)
+    event_id: str | None = Field(default=None, pattern=_EVENT_ID_PATTERN)
 
 
 class ForgetContextRequest(BaseModel):
@@ -436,6 +440,7 @@ def register_pet_routes(
                 deadline_at=request.deadline_at,
                 max_deliveries=request.max_deliveries,
                 source_event_id=request.source_event_id,
+                scope=request.scope,
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
@@ -468,6 +473,7 @@ def register_pet_routes(
             raise HTTPException(503, "Pet brain controller unavailable")
         turn_states = getattr(pet, "turn_states", {})
         current_gen = turn_states[robot_id].generation if robot_id in turn_states else 0
+        turn_event_id = request.event_id or f"turn_{uuid.uuid4().hex[:12]}"
         turn = InteractionTurn(
             robot_id=robot_id,
             turn_generation=current_gen,
@@ -476,6 +482,7 @@ def register_pet_routes(
             priority=request.priority,
             active_target=request.active_target,
             is_directed=request.is_directed,
+            source_event_id=turn_event_id,
         )
         try:
             decision = await run_turn(robot_id, turn)
@@ -485,6 +492,7 @@ def register_pet_routes(
             raise HTTPException(503, str(exc)) from exc
         return {
             "robot_id": robot_id,
+            "event_id": turn_event_id,
             "action": decision.action,
             "text": decision.text,
             "mood": decision.mood,
@@ -525,6 +533,7 @@ def register_pet_routes(
         else:
             turn_gen = 0
             active_target = request.active_target
+        turn_event_id = request.event_id or f"turn_{uuid.uuid4().hex[:12]}"
         turn = InteractionTurn(
             robot_id=robot_id,
             turn_generation=turn_gen,
@@ -533,6 +542,7 @@ def register_pet_routes(
             priority=PRIORITY_HUMAN_SPEECH,
             active_target=active_target,
             is_directed=True,
+            source_event_id=turn_event_id,
         )
         try:
             decision = await run_turn(robot_id, turn)
@@ -543,6 +553,7 @@ def register_pet_routes(
         current_tool_context(owner, robot_id, "Voice brain turn superseded during execution")
         return {
             "robot_id": robot_id,
+            "event_id": turn_event_id,
             "action": decision.action,
             "text": decision.text,
             "mood": decision.mood,

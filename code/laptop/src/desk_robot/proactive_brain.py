@@ -283,6 +283,7 @@ class InteractionTurn:
     priority: int = PRIORITY_HUMAN_SPEECH
     active_target: str | None = None
     is_directed: bool = False
+    source_event_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
