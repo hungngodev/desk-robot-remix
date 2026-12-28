@@ -2706,6 +2706,24 @@ def maybe_schedule_standing_intent_match(
     )
 
 
+def _standing_intent_blocked(
+    host: Any, robot_id: str, state: Any, deadline_at: float | None, current_ts: float,
+) -> bool:
+    return (
+        host._closed
+        or not host.voice_monitor_ready
+        or host.is_quiet(robot_id)
+        or host._quiet_hours_active()
+        or host._timed_quiet_active(robot_id)
+        or (
+            state.last_safety_fault is not None
+            and (state.last_safety_fault != "none" or state.last_safety_ready is not True)
+        )
+        or host_stopped(host, robot_id)
+        or (deadline_at is not None and deadline_at <= current_ts)
+    )
+
+
 async def match_and_deliver_standing_intents(
     host: Any,
     robot_id: str,
@@ -2736,17 +2754,7 @@ async def match_and_deliver_standing_intents(
     delivered_ids: list[str] = []
 
     def _blocked(deadline_at: float | None) -> bool:
-        current_ts = _current_ts()
-        return (
-            host._closed
-            or not host.voice_monitor_ready
-            or host.is_quiet(robot_id)
-            or host._quiet_hours_active()
-            or host._timed_quiet_active(robot_id)
-            or state.last_safety_fault is not None
-            or host_stopped(host, robot_id)
-            or (deadline_at is not None and deadline_at <= current_ts)
-        )
+        return _standing_intent_blocked(host, robot_id, state, deadline_at, _current_ts())
 
     for intent in armed:
         if not _cue_allows_standing_intent(
@@ -2834,17 +2842,7 @@ async def check_ambiguous_standing_intents(
     state = host.states[robot_id]
 
     def _blocked(deadline_at: float | None) -> bool:
-        current_ts = _current_ts()
-        return (
-            host._closed
-            or not host.voice_monitor_ready
-            or host.is_quiet(robot_id)
-            or host._quiet_hours_active()
-            or host._timed_quiet_active(robot_id)
-            or state.last_safety_fault is not None
-            or host_stopped(host, robot_id)
-            or (deadline_at is not None and deadline_at <= current_ts)
-        )
+        return _standing_intent_blocked(host, robot_id, state, deadline_at, _current_ts())
 
     checked_in: list[str] = []
     for intent in list_fn(robot_id, states=("ambiguous",)):
