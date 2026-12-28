@@ -83,6 +83,10 @@ class BehaviorRevisionConflict(RuntimeError):
     """Optimistic concurrency conflict on a pet behavior profile revision."""
 
 
+class ProjectRevisionConflict(RuntimeError):
+    """Optimistic concurrency conflict on a long-term pet project revision."""
+
+
 StandingIntentState = Literal[
     "armed", "claimed", "delivered", "ambiguous", "canceled", "expired"
 ]
@@ -93,6 +97,11 @@ StandingIntentScope = Literal["private", "shared"]
 _STANDING_INTENT_SCOPES = frozenset({"private", "shared"})
 
 PetIdeaState = Literal["active", "dismissed", "expired"]
+ProjectState = Literal["active", "paused", "retired"]
+_PROJECT_STATES = frozenset({"active", "paused", "retired"})
+_MAX_PROJECT_TITLE_LEN = 120
+_MAX_PROJECT_TEXT_LEN = 240
+_MAX_PROJECT_SOURCE_LEN = 64
 
 _FORBIDDEN_PERMISSION_KEYS = frozenset({
     "motion", "pickup", "camera", "mic", "quiet", "budget", "cutoff",
@@ -390,6 +399,27 @@ class PetIdea:
     created_at: float
     updated_at: float
     scope: StandingIntentScope = "private"
+    reconsider_at: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PetProject:
+    """Long-lived pet project/interest whose progress outlives short-lived ideas."""
+
+    id: str
+    robot_id: str
+    revision: int
+    title: str
+    summary: str
+    last_verified_step: str
+    next_experiment: str
+    evidence_source: str
+    state: ProjectState
+    origin_idea_id: str | None
+    source_event_id: str | None
+    reconsider_at: float | None
+    created_at: float
+    updated_at: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -1195,12 +1225,40 @@ class MemoryStore:
                          ),
                          source_event_id TEXT,
                          created_at REAL NOT NULL,
+                         updated_at REAL NOT NULL,
+                         reconsider_at REAL
+                       )"""
+        )
+        idea_cols = {row[1] for row in db.execute("PRAGMA table_info(short_lived_ideas)")}
+        if "reconsider_at" not in idea_cols:
+            db.execute("ALTER TABLE short_lived_ideas ADD COLUMN reconsider_at REAL")
+        db.execute(
+            """CREATE INDEX IF NOT EXISTS short_lived_ideas_robot_active
+                       ON short_lived_ideas(robot_id, state, expires_at)"""
+        )
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS pet_projects (
+                         id TEXT PRIMARY KEY,
+                         robot_id TEXT NOT NULL,
+                         revision INTEGER NOT NULL DEFAULT 1,
+                         title TEXT NOT NULL,
+                         summary TEXT NOT NULL,
+                         last_verified_step TEXT NOT NULL DEFAULT '',
+                         next_experiment TEXT NOT NULL DEFAULT '',
+                         evidence_source TEXT NOT NULL DEFAULT 'conversation',
+                         state TEXT NOT NULL CHECK(
+                             state IN ('active', 'paused', 'retired')
+                         ),
+                         origin_idea_id TEXT,
+                         source_event_id TEXT,
+                         reconsider_at REAL,
+                         created_at REAL NOT NULL,
                          updated_at REAL NOT NULL
                        )"""
         )
         db.execute(
-            """CREATE INDEX IF NOT EXISTS short_lived_ideas_robot_active
-                       ON short_lived_ideas(robot_id, state, expires_at)"""
+            """CREATE INDEX IF NOT EXISTS pet_projects_robot_state
+                       ON pet_projects(robot_id, state, updated_at DESC)"""
         )
         db.execute(
             """CREATE TABLE IF NOT EXISTS interaction_outcomes (
@@ -2798,6 +2856,20 @@ class MemoryStore:
         deadline_val = float(deadline_at) if deadline_at is not None else None
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
+            if source_event_id is not None:
+                if db.execute(
+                    "SELECT 1 FROM deleted_episode_ids WHERE event_id=?",
+                    (source_event_id,),
+                ).fetchone() is not None:
+                    raise ValueError("Source event was forgotten")
+                existing = db.execute(
+                    f"""SELECT {self._INTENT_COLUMNS} FROM standing_intents
+                        WHERE robot_id=? AND source_event_id=?
+                        ORDER BY created_at ASC, id ASC LIMIT 1""",
+                    (robot_id, source_event_id),
+                ).fetchone()
+                if existing is not None:
+                    return self._intent_from_row(existing)
             db.execute(
                 """INSERT INTO standing_intents (
                        id, robot_id, trigger_kind, trigger_query, message, state,
@@ -3052,6 +3124,16 @@ class MemoryStore:
 
     # --- Short-Lived Ideas ---
 
+    _IDEA_COLUMNS = (
+        "id, robot_id, summary, context_tags_json, expires_at, state, "
+        "source_event_id, created_at, updated_at, reconsider_at"
+    )
+    _PROJECT_COLUMNS = (
+        "id, robot_id, revision, title, summary, last_verified_step, "
+        "next_experiment, evidence_source, state, origin_idea_id, "
+        "source_event_id, reconsider_at, created_at, updated_at"
+    )
+
     @staticmethod
     def _idea_from_row(row: tuple[object, ...]) -> PetIdea:
         try:
@@ -3059,6 +3141,9 @@ class MemoryStore:
             tags = tuple(str(t) for t in raw_tags) if isinstance(raw_tags, list) else ()
         except json.JSONDecodeError:
             tags = ()
+        reconsider_val = (
+            float(row[9]) if len(row) > 9 and row[9] is not None else None
+        )
         return PetIdea(
             id=str(row[0]),
             robot_id=str(row[1]),
@@ -3069,7 +3154,35 @@ class MemoryStore:
             source_event_id=str(row[6]) if row[6] is not None else None,
             created_at=float(row[7]),
             updated_at=float(row[8]),
+            reconsider_at=reconsider_val,
         )
+
+    @staticmethod
+    def _project_from_row(row: tuple[object, ...]) -> PetProject:
+        return PetProject(
+            id=str(row[0]),
+            robot_id=str(row[1]),
+            revision=int(row[2]),
+            title=str(row[3]),
+            summary=str(row[4]),
+            last_verified_step=str(row[5]),
+            next_experiment=str(row[6]),
+            evidence_source=str(row[7]),
+            state=row[8],  # type: ignore[arg-type]
+            origin_idea_id=str(row[9]) if row[9] is not None else None,
+            source_event_id=str(row[10]) if row[10] is not None else None,
+            reconsider_at=float(row[11]) if row[11] is not None else None,
+            created_at=float(row[12]),
+            updated_at=float(row[13]),
+        )
+
+    @staticmethod
+    def _validate_optional_ts(value: object, label: str) -> float | None:
+        if value is None:
+            return None
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"Invalid {label}")
+        return float(value)
 
     def save_idea(
         self,
@@ -3080,6 +3193,7 @@ class MemoryStore:
         context_tags: Iterable[str] = (),
         expires_at: float | None = None,
         ttl_s: float = 3600.0,
+        reconsider_at: float | None = None,
         source_event_id: str | None = None,
         now: float | None = None,
     ) -> PetIdea:
@@ -3098,6 +3212,7 @@ class MemoryStore:
             type(source_event_id) is not str or not _EVENT_ID.fullmatch(source_event_id)
         ):
             raise ValueError("Invalid source_event_id")
+        reconsider_val = self._validate_optional_ts(reconsider_at, "idea reconsider_at")
         ts = self._coerce_now(now)
         if expires_at is None:
             if type(ttl_s) not in (int, float) or not math.isfinite(ttl_s) or ttl_s <= 0:
@@ -3119,20 +3234,33 @@ class MemoryStore:
         tags_json = json.dumps(tags, ensure_ascii=True, separators=(",", ":"))
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
+            if source_event_id is not None:
+                if db.execute(
+                    "SELECT 1 FROM deleted_episode_ids WHERE event_id=?",
+                    (source_event_id,),
+                ).fetchone() is not None:
+                    raise ValueError("Source event was forgotten")
+                existing = db.execute(
+                    f"""SELECT {self._IDEA_COLUMNS} FROM short_lived_ideas
+                        WHERE robot_id=? AND source_event_id=? AND summary=?
+                        ORDER BY created_at ASC, id ASC LIMIT 1""",
+                    (robot_id, source_event_id, clean_summary),
+                ).fetchone()
+                if existing is not None:
+                    return self._idea_from_row(existing)
             db.execute(
                 """INSERT INTO short_lived_ideas (
                        id, robot_id, summary, context_tags_json,
-                       expires_at, state, source_event_id, created_at, updated_at
-                   ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)""",
+                       expires_at, state, source_event_id, created_at, updated_at,
+                       reconsider_at
+                   ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)""",
                 (
                     resolved_id, robot_id, clean_summary, tags_json,
-                    exp_val, source_event_id, ts, ts,
+                    exp_val, source_event_id, ts, ts, reconsider_val,
                 ),
             )
             row = db.execute(
-                """SELECT id, robot_id, summary, context_tags_json,
-                          expires_at, state, source_event_id, created_at, updated_at
-                     FROM short_lived_ideas WHERE id=?""",
+                f"SELECT {self._IDEA_COLUMNS} FROM short_lived_ideas WHERE id=?",
                 (resolved_id,),
             ).fetchone()
         assert row is not None
@@ -3145,8 +3273,7 @@ class MemoryStore:
         ts = self._coerce_now(now)
         with self._connect(robot_id) as db:
             rows = db.execute(
-                """SELECT id, robot_id, summary, context_tags_json,
-                          expires_at, state, source_event_id, created_at, updated_at
+                f"""SELECT {self._IDEA_COLUMNS}
                      FROM short_lived_ideas
                     WHERE robot_id=? AND state='active' AND expires_at > ?
                     ORDER BY created_at DESC, id ASC""",
@@ -3158,17 +3285,23 @@ class MemoryStore:
         self,
         idea_id: str,
         *,
+        robot_id: str | None = None,
         summary: str | None = None,
         context_tags: Iterable[str] | None = None,
         extend_ttl_s: float | None = None,
+        reconsider_at: object = ...,
         now: float | None = None,
     ) -> PetIdea | None:
         self._validate_entity_id(idea_id, "idea ID")
         ts = self._coerce_now(now)
-        robot_id = self._find_robot_for_row("short_lived_ideas", idea_id)
-        if robot_id is None:
+        owner_robot = self._find_robot_for_row("short_lived_ideas", idea_id)
+        if owner_robot is None:
             return None
-        updates = ["state='active'", "updated_at=?"]
+        if robot_id is not None:
+            self._require_robot(robot_id)
+            if owner_robot != robot_id:
+                return None
+        updates = ["updated_at=?"]
         params: list[object] = [ts]
         if summary is not None:
             updates.append("summary=?")
@@ -3194,51 +3327,282 @@ class MemoryStore:
                 or extend_ttl_s <= 0
             ):
                 raise ValueError("Invalid extend_ttl_s")
-            updates.append("expires_at=?")
+            updates.append("expires_at=MAX(expires_at, ?)")
             params.append(ts + float(extend_ttl_s))
-        params.append(idea_id)
-        with self._connect(robot_id) as db:
+        if reconsider_at is not ...:
+            updates.append("reconsider_at=?")
+            params.append(self._validate_optional_ts(reconsider_at, "idea reconsider_at"))
+        params.extend((idea_id, owner_robot, ts))
+        with self._connect(owner_robot) as db:
             db.execute("BEGIN IMMEDIATE")
             cursor = db.execute(
                 f"UPDATE short_lived_ideas SET {', '.join(updates)} "
-                "WHERE id=? AND state IN ('active', 'expired')",
+                "WHERE id=? AND robot_id=? AND state='active' AND expires_at > ?",
                 tuple(params),
             )
             if cursor.rowcount != 1:
                 return None
             row = db.execute(
-                """SELECT id, robot_id, summary, context_tags_json,
-                          expires_at, state, source_event_id, created_at, updated_at
-                     FROM short_lived_ideas WHERE id=?""",
+                f"SELECT {self._IDEA_COLUMNS} FROM short_lived_ideas WHERE id=?",
                 (idea_id,),
             ).fetchone()
         return self._idea_from_row(row) if row is not None else None
 
     def dismiss_idea(
-        self, idea_id: str, *, now: float | None = None,
+        self, idea_id: str, *, robot_id: str | None = None, now: float | None = None,
     ) -> PetIdea | None:
         self._validate_entity_id(idea_id, "idea ID")
         ts = self._coerce_now(now)
-        robot_id = self._find_robot_for_row("short_lived_ideas", idea_id)
-        if robot_id is None:
+        owner_robot = self._find_robot_for_row("short_lived_ideas", idea_id)
+        if owner_robot is None:
             return None
-        with self._connect(robot_id) as db:
+        if robot_id is not None:
+            self._require_robot(robot_id)
+            if owner_robot != robot_id:
+                return None
+        with self._connect(owner_robot) as db:
             db.execute("BEGIN IMMEDIATE")
             cursor = db.execute(
                 """UPDATE short_lived_ideas
                       SET state='dismissed', updated_at=?
-                    WHERE id=? AND state='active'""",
-                (ts, idea_id),
+                    WHERE id=? AND robot_id=? AND state='active'""",
+                (ts, idea_id, owner_robot),
             )
             if cursor.rowcount != 1:
                 return None
             row = db.execute(
-                """SELECT id, robot_id, summary, context_tags_json,
-                          expires_at, state, source_event_id, created_at, updated_at
-                     FROM short_lived_ideas WHERE id=?""",
+                f"SELECT {self._IDEA_COLUMNS} FROM short_lived_ideas WHERE id=?",
                 (idea_id,),
             ).fetchone()
         return self._idea_from_row(row) if row is not None else None
+
+    # --- Long-Term Pet Projects ---
+
+    def create_project(
+        self,
+        robot_id: str,
+        title: str,
+        summary: str = "",
+        *,
+        last_verified_step: str = "",
+        next_experiment: str = "",
+        evidence_source: str = "conversation",
+        origin_idea_id: str | None = None,
+        source_event_id: str | None = None,
+        reconsider_at: float | None = None,
+        project_id: str | None = None,
+        now: float | None = None,
+    ) -> PetProject:
+        self._require_robot(robot_id)
+        clean_title = self._validate_brief_text(title, _MAX_PROJECT_TITLE_LEN, "project title")
+        clean_summary = self._bound_metadata_str(summary, _MAX_PROJECT_TEXT_LEN, "project summary")
+        clean_step = self._bound_metadata_str(
+            last_verified_step, _MAX_PROJECT_TEXT_LEN, "last_verified_step",
+        )
+        clean_next = self._bound_metadata_str(
+            next_experiment, _MAX_PROJECT_TEXT_LEN, "next_experiment",
+        )
+        clean_src = self._validate_brief_text(
+            evidence_source, _MAX_PROJECT_SOURCE_LEN, "evidence_source",
+        )
+        if origin_idea_id is not None:
+            self._validate_entity_id(origin_idea_id, "origin idea ID")
+        if source_event_id is not None and (
+            type(source_event_id) is not str or not _EVENT_ID.fullmatch(source_event_id)
+        ):
+            raise ValueError("Invalid source_event_id")
+        reconsider_val = self._validate_optional_ts(reconsider_at, "project reconsider_at")
+        ts = self._coerce_now(now)
+        resolved_id = (
+            f"proj_{secrets.token_hex(8)}"
+            if project_id is None
+            else self._validate_entity_id(project_id, "project ID")
+        )
+        with self._connect(robot_id) as db:
+            db.execute("BEGIN IMMEDIATE")
+            if source_event_id is not None:
+                if db.execute(
+                    "SELECT 1 FROM deleted_episode_ids WHERE event_id=?",
+                    (source_event_id,),
+                ).fetchone() is not None:
+                    raise ValueError("Source event was forgotten")
+                existing = db.execute(
+                    f"""SELECT {self._PROJECT_COLUMNS} FROM pet_projects
+                        WHERE robot_id=? AND source_event_id=?
+                        ORDER BY created_at ASC, id ASC LIMIT 1""",
+                    (robot_id, source_event_id),
+                ).fetchone()
+                if existing is not None:
+                    return self._project_from_row(existing)
+            if origin_idea_id is not None:
+                existing = db.execute(
+                    f"""SELECT {self._PROJECT_COLUMNS} FROM pet_projects
+                        WHERE robot_id=? AND origin_idea_id=?
+                        ORDER BY created_at ASC, id ASC LIMIT 1""",
+                    (robot_id, origin_idea_id),
+                ).fetchone()
+                if existing is not None:
+                    return self._project_from_row(existing)
+            db.execute(
+                """INSERT INTO pet_projects (
+                       id, robot_id, revision, title, summary, last_verified_step,
+                       next_experiment, evidence_source, state, origin_idea_id,
+                       source_event_id, reconsider_at, created_at, updated_at
+                   ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)""",
+                (
+                    resolved_id, robot_id, clean_title, clean_summary, clean_step,
+                    clean_next, clean_src, origin_idea_id, source_event_id,
+                    reconsider_val, ts, ts,
+                ),
+            )
+            row = db.execute(
+                f"SELECT {self._PROJECT_COLUMNS} FROM pet_projects WHERE id=?",
+                (resolved_id,),
+            ).fetchone()
+        assert row is not None
+        return self._project_from_row(row)
+
+    def get_project(self, robot_id: str, project_id: str) -> PetProject | None:
+        self._require_robot(robot_id)
+        self._validate_entity_id(project_id, "project ID")
+        with self._connect(robot_id) as db:
+            row = db.execute(
+                f"SELECT {self._PROJECT_COLUMNS} FROM pet_projects WHERE robot_id=? AND id=?",
+                (robot_id, project_id),
+            ).fetchone()
+        return self._project_from_row(row) if row is not None else None
+
+    def list_projects(
+        self,
+        robot_id: str,
+        *,
+        states: Iterable[ProjectState] = ("active", "paused"),
+    ) -> list[PetProject]:
+        self._require_robot(robot_id)
+        state_list = list(states)
+        if not state_list:
+            return []
+        if any(s not in _PROJECT_STATES for s in state_list):
+            raise ValueError("Invalid project state filter")
+        marks = ",".join("?" for _ in state_list)
+        with self._connect(robot_id) as db:
+            rows = db.execute(
+                f"""SELECT {self._PROJECT_COLUMNS} FROM pet_projects
+                    WHERE robot_id=? AND state IN ({marks})
+                    ORDER BY updated_at DESC, id ASC""",
+                (robot_id, *state_list),
+            ).fetchall()
+        return [self._project_from_row(row) for row in rows]
+
+    def update_project(
+        self,
+        robot_id: str,
+        project_id: str,
+        expected_revision: int,
+        *,
+        title: str | None = None,
+        summary: str | None = None,
+        last_verified_step: str | None = None,
+        next_experiment: str | None = None,
+        evidence_source: str | None = None,
+        state: ProjectState | None = None,
+        reconsider_at: object = ...,
+        now: float | None = None,
+    ) -> PetProject:
+        self._require_robot(robot_id)
+        self._validate_entity_id(project_id, "project ID")
+        if type(expected_revision) is not int or expected_revision < 0:
+            raise ValueError("expected_revision must be a non-negative integer")
+        if state is not None and state not in _PROJECT_STATES:
+            raise ValueError("Invalid project state")
+        updates = ["revision=revision+1", "updated_at=?"]
+        ts = self._coerce_now(now)
+        params: list[object] = [ts]
+        if title is not None:
+            updates.append("title=?")
+            params.append(self._validate_brief_text(title, _MAX_PROJECT_TITLE_LEN, "project title"))
+        if summary is not None:
+            updates.append("summary=?")
+            params.append(
+                self._bound_metadata_str(summary, _MAX_PROJECT_TEXT_LEN, "project summary")
+            )
+        if last_verified_step is not None:
+            updates.append("last_verified_step=?")
+            params.append(
+                self._bound_metadata_str(
+                    last_verified_step, _MAX_PROJECT_TEXT_LEN, "last_verified_step",
+                )
+            )
+        if next_experiment is not None:
+            updates.append("next_experiment=?")
+            params.append(
+                self._bound_metadata_str(
+                    next_experiment, _MAX_PROJECT_TEXT_LEN, "next_experiment",
+                )
+            )
+        if evidence_source is not None:
+            updates.append("evidence_source=?")
+            params.append(
+                self._validate_brief_text(
+                    evidence_source, _MAX_PROJECT_SOURCE_LEN, "evidence_source",
+                )
+            )
+        if state is not None:
+            updates.append("state=?")
+            params.append(state)
+        if reconsider_at is not ...:
+            updates.append("reconsider_at=?")
+            params.append(self._validate_optional_ts(reconsider_at, "project reconsider_at"))
+        params.extend((project_id, robot_id, expected_revision))
+        with self._connect(robot_id) as db:
+            db.execute("BEGIN IMMEDIATE")
+            exists = db.execute(
+                "SELECT revision, state FROM pet_projects WHERE id=? AND robot_id=?",
+                (project_id, robot_id),
+            ).fetchone()
+            if exists is None:
+                raise KeyError(f"Project not found: {project_id}")
+            if str(exists[1]) == "retired":
+                raise ProjectRevisionConflict("Project is retired and cannot be modified")
+            if int(exists[0]) != expected_revision:
+                raise ProjectRevisionConflict(
+                    f"Project revision conflict: expected {expected_revision}, got {exists[0]}"
+                )
+            cursor = db.execute(
+                f"UPDATE pet_projects SET {', '.join(updates)} "
+                "WHERE id=? AND robot_id=? AND revision=? AND state <> 'retired'",
+                tuple(params),
+            )
+            if cursor.rowcount != 1:
+                raise ProjectRevisionConflict("Project revision conflict")
+            row = db.execute(
+                f"SELECT {self._PROJECT_COLUMNS} FROM pet_projects WHERE id=?",
+                (project_id,),
+            ).fetchone()
+        assert row is not None
+        return self._project_from_row(row)
+
+    def retire_project(
+        self, robot_id: str, project_id: str, *, now: float | None = None,
+    ) -> PetProject | None:
+        self._require_robot(robot_id)
+        self._validate_entity_id(project_id, "project ID")
+        ts = self._coerce_now(now)
+        with self._connect(robot_id) as db:
+            db.execute("BEGIN IMMEDIATE")
+            cursor = db.execute(
+                """UPDATE pet_projects
+                      SET state='retired', revision=revision+1, updated_at=?
+                    WHERE id=? AND robot_id=? AND state <> 'retired'""",
+                (ts, project_id, robot_id),
+            )
+            if cursor.rowcount != 1:
+                return None
+            row = db.execute(
+                f"SELECT {self._PROJECT_COLUMNS} FROM pet_projects WHERE id=?",
+                (project_id,),
+            ).fetchone()
+        return self._project_from_row(row) if row is not None else None
 
     def expire_ideas(
         self, robot_id: str | None = None, *, now: float | None = None,
@@ -3346,6 +3710,11 @@ class MemoryStore:
         )
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
+            if event_id is not None and db.execute(
+                "SELECT 1 FROM deleted_episode_ids WHERE event_id=?",
+                (event_id,),
+            ).fetchone() is not None:
+                raise ValueError("Event was forgotten")
             db.execute(
                 "DELETE FROM interaction_outcomes WHERE robot_id=? AND created_at < ?",
                 (robot_id, cutoff),
@@ -3400,23 +3769,62 @@ class MemoryStore:
             ).fetchall()
         return [self._outcome_from_row(row) for row in rows]
 
+    def get_outcome(
+        self,
+        robot_id: str,
+        outcome_id: str,
+        *,
+        now: float | None = None,
+    ) -> InteractionOutcome | None:
+        self._require_robot(robot_id)
+        self._validate_entity_id(outcome_id, "outcome ID")
+        ts = self._coerce_now(now)
+        cutoff = ts - _OUTCOME_RETENTION_S
+        with self._connect(robot_id) as db:
+            row = db.execute(
+                """SELECT id, robot_id, revision, event_id, cue,
+                          chosen_action, outcome, feedback, created_at
+                     FROM interaction_outcomes
+                    WHERE robot_id=? AND id=? AND created_at >= ?""",
+                (robot_id, outcome_id, cutoff),
+            ).fetchone()
+            if row is None:
+                return None
+            ev_id = row[3]
+            if ev_id is not None and db.execute(
+                "SELECT 1 FROM deleted_episode_ids WHERE event_id=?",
+                (ev_id,),
+            ).fetchone() is not None:
+                return None
+        return self._outcome_from_row(row)
+
     def attach_outcome_feedback(
         self,
         robot_id: str,
         event_id: str,
         feedback: str,
         *,
+        outcome_id: str | None = None,
         now: float | None = None,
     ) -> int:
         self._require_robot(robot_id)
         if type(event_id) is not str or not _EVENT_ID.fullmatch(event_id):
             raise ValueError("Invalid outcome event_id")
+        if outcome_id is not None:
+            self._validate_entity_id(outcome_id, "outcome ID")
         clean_feedback = self._validate_brief_text(
             feedback, _MAX_FEEDBACK_LEN, "outcome feedback",
         )
         _ = self._coerce_now(now)
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
+            if outcome_id is not None:
+                return db.execute(
+                    """UPDATE interaction_outcomes
+                          SET feedback=?
+                        WHERE robot_id=? AND id=? AND event_id=?""",
+                    (clean_feedback, robot_id, outcome_id, event_id),
+                ).rowcount
             return db.execute(
                 """UPDATE interaction_outcomes
                       SET feedback=?
@@ -3523,6 +3931,22 @@ class MemoryStore:
             created_at=float(row[5]),
             constraints=constraints,
         )
+
+    def get_behavior_revision(
+        self, robot_id: str, revision: int,
+    ) -> BehaviorProfile | None:
+        self._require_robot(robot_id)
+        if type(revision) is not int or revision <= 0:
+            return None
+        with self._connect(robot_id) as db:
+            row = db.execute(
+                """SELECT revision, robot_id, character, preferences_json, note,
+                          created_at, constraints_json
+                     FROM pet_behavior_revisions
+                    WHERE robot_id=? AND revision=?""",
+                (robot_id, revision),
+            ).fetchone()
+        return self._behavior_from_row(row) if row is not None else None
 
     def get_effective_behavior(
         self, robot_id: str, default_character: str = "",
@@ -3703,17 +4127,23 @@ class MemoryStore:
 
     # --- Linked Forgetting ---
 
-    @staticmethod
+    @classmethod
     def _forget_linked_context_tx(
-        db: sqlite3.Connection, robot_id: str, clean_ids: list[str],
+        cls, db: sqlite3.Connection, robot_id: str, clean_ids: list[str],
     ) -> dict[str, int]:
         marks = ",".join("?" for _ in clean_ids)
+        for event_id in clean_ids:
+            cls._fence_episode_replay(db, event_id)
         ideas_deleted = db.execute(
             f"DELETE FROM short_lived_ideas WHERE robot_id=? AND source_event_id IN ({marks})",
             (robot_id, *clean_ids),
         ).rowcount
         intents_removed = db.execute(
             f"DELETE FROM standing_intents WHERE robot_id=? AND source_event_id IN ({marks})",
+            (robot_id, *clean_ids),
+        ).rowcount
+        projects_deleted = db.execute(
+            f"DELETE FROM pet_projects WHERE robot_id=? AND source_event_id IN ({marks})",
             (robot_id, *clean_ids),
         ).rowcount
         outcomes_cleared = db.execute(
@@ -3726,16 +4156,22 @@ class MemoryStore:
         return {
             "ideas_deleted": ideas_deleted,
             "intents_removed": intents_removed,
+            "projects_deleted": projects_deleted,
             "outcomes_cleared": outcomes_cleared,
         }
 
     def forget_linked_context(
         self, robot_id: str, *, event_ids: tuple[str, ...] = (),
     ) -> dict[str, int]:
-        """Purge ideas, remove standing intents, and clear outcome cues/feedback for event IDs."""
+        """Purge ideas, reminders, projects, and outcome cues/feedback; fence resurrection."""
         self._require_robot(robot_id)
         if not event_ids:
-            return {"ideas_deleted": 0, "intents_removed": 0, "outcomes_cleared": 0}
+            return {
+                "ideas_deleted": 0,
+                "intents_removed": 0,
+                "projects_deleted": 0,
+                "outcomes_cleared": 0,
+            }
         clean_ids: list[str] = []
         for event_id in dict.fromkeys(event_ids):
             if type(event_id) is not str or not _EVENT_ID.fullmatch(event_id):
