@@ -337,7 +337,11 @@ def _render_ui_html(robot_id: str, robot_name: str, csrf_token: str) -> str:
   const eyeL = document.getElementById('eyeL');
   const eyeR = document.getElementById('eyeR');
   const led = document.getElementById('previewLed');
+  const micButton = document.getElementById('micBtn');
+  const browserMicButton = document.getElementById('browserMicBtn');
+  let micCapture = null;
   let curState = {{}};
+  let stateRequest = 0;
   let previewTimer = null;
   let previewPct = 0;
 
@@ -354,12 +358,13 @@ def _render_ui_html(robot_id: str, robot_name: str, csrf_token: str) -> str:
     eyeL.style.fill = color; eyeR.style.fill = color;
   }}
 
-  async function postJson(path, body) {{
+  async function postJson(path, body, signal) {{
     const res = await fetch(`${{apiBase}}${{path}}`, {{
       method: 'POST',
       credentials: 'same-origin',
       headers: {{ 'Content-Type': 'application/json', 'X-Desk-Robot-UI-CSRF': csrf }},
       body: JSON.stringify(body || {{}}),
+      signal,
     }});
     if (!res.ok) throw new Error(`HTTP ${{res.status}}`);
     return res.json();
@@ -372,6 +377,7 @@ def _render_ui_html(robot_id: str, robot_name: str, csrf_token: str) -> str:
     document.getElementById('targetLabel').textContent = `target: ${{st.active_target || 'none'}}`;
     document.getElementById('jobLabel').textContent = `job: ${{st.job_state || 'idle'}}`;
     const m = st.media || {{}};
+    if (!m.mic_enabled) stopBrowserMic();
     document.getElementById('sourceSel').value = m.source || 'none';
     const pills = [
       ['cam', m.camera_enabled, m.camera_capture_active ? 'capturing' : 'idle'],
@@ -386,8 +392,11 @@ def _render_ui_html(robot_id: str, robot_name: str, csrf_token: str) -> str:
   }}
 
   async function refresh() {{
+    const request = ++stateRequest;
     const res = await fetch(`${{apiBase}}/state`, {{ credentials: 'same-origin' }});
-    if (res.ok) renderState(await res.json());
+    if (!res.ok) return;
+    const state = await res.json();
+    if (request === stateRequest) renderState(state);
   }}
 
   function addLog(who, text, meta) {{
@@ -422,9 +431,26 @@ def _render_ui_html(robot_id: str, robot_name: str, csrf_token: str) -> str:
     const next = !(curState.media && curState.media.camera_enabled);
     postJson('/permissions', {{ camera_enabled: next }}).then(refresh);
   }});
-  document.getElementById('micBtn').addEventListener('click', () => {{
-    const next = !(curState.media && curState.media.mic_enabled);
-    postJson('/permissions', {{ mic_enabled: next }}).then(refresh);
+  micButton.addEventListener('click', async () => {{
+    if (micButton.disabled) return;
+    const next = !curState.media?.mic_enabled;
+    micButton.disabled = true;
+    if (!next) stopBrowserMic();
+    try {{
+      const out = await postJson('/permissions', {{ mic_enabled: next }});
+      if (curState.media) curState.media.mic_enabled = out.mic_enabled;
+      await refresh();
+    }} catch (err) {{
+      // A failed response may have hidden a committed permission change.
+      ++stateRequest;
+      renderState({{
+        ...curState,
+        media: {{ ...curState.media, mic_enabled: false, mic_available: false }},
+      }});
+      addLog('System', String(err.message), 'mic permission update failed');
+    }} finally {{
+      micButton.disabled = false;
+    }}
   }});
   document.getElementById('motionBtn').addEventListener('click', () =>
     postJson('/permissions', {{ motion_enabled: !curState.motion_enabled }}).then(refresh));
@@ -491,28 +517,65 @@ def _render_ui_html(robot_id: str, robot_name: str, csrf_token: str) -> str:
     deskAction({{ action: 'reset', scene: 'default' }});
   }});
 
-  document.getElementById('browserMicBtn').addEventListener('click', async () => {{
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
-    const stream = await navigator.mediaDevices.getUserMedia({{ audio: true, video: false }});
-    const ctx = new AudioContext({{ sampleRate: 16000 }});
-    const src = ctx.createMediaStreamSource(stream);
-    const proc = ctx.createScriptProcessor(1024, 1, 1);
-    proc.onaudioprocess = async (e) => {{
-      const ch = e.inputBuffer.getChannelData(0);
-      const pcm = new Int16Array(ch.length);
-      for (let i = 0; i < ch.length; i++) {{
-        pcm[i] = Math.max(-32768, Math.min(32767, ch[i] * 32767));
+  function stopBrowserMic() {{
+    const capture = micCapture;
+    if (!capture) return;
+    micCapture = null;
+    capture.controller.abort();
+    capture.stream?.getTracks().forEach(track => track.stop());
+    if (capture.proc) {{
+      capture.proc.onaudioprocess = null;
+      capture.proc.disconnect();
+    }}
+    capture.src?.disconnect();
+    capture.ctx?.close().catch(() => {{}});
+    browserMicButton.disabled = false;
+    browserMicButton.textContent = 'Start Browser Mic';
+  }}
+  window.addEventListener('pagehide', stopBrowserMic);
+
+  browserMicButton.addEventListener('click', async () => {{
+    if (micCapture || micButton.disabled || !curState.media?.mic_enabled
+        || !navigator.mediaDevices?.getUserMedia) return;
+    const capture = {{ controller: new AbortController() }};
+    micCapture = capture;
+    browserMicButton.disabled = true;
+    browserMicButton.textContent = 'Starting Browser Mic…';
+    try {{
+      const stream = await navigator.mediaDevices.getUserMedia({{ audio: true, video: false }});
+      if (micCapture !== capture) {{
+        stream.getTracks().forEach(track => track.stop());
+        return;
       }}
-      const bytes = new Uint8Array(pcm.buffer);
-      let bin = ''; for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-      try {{
-        await postJson('/media/audio', {{
-          format: 'pcm16', sample_rate: 16000, channels: 1, data_base64: btoa(bin)
-        }});
-      }} catch (_) {{ /* mic muted or session expired */ }}
-    }};
-    src.connect(proc); proc.connect(ctx.destination);
-    document.getElementById('browserMicBtn').textContent = 'Browser Mic Active';
+      capture.stream = stream;
+      const ctx = capture.ctx = new AudioContext({{ sampleRate: 16000 }});
+      const src = capture.src = ctx.createMediaStreamSource(stream);
+      const proc = capture.proc = ctx.createScriptProcessor(1024, 1, 1);
+      proc.onaudioprocess = async (e) => {{
+        if (micCapture !== capture) return;
+        const ch = e.inputBuffer.getChannelData(0);
+        const pcm = new Int16Array(ch.length);
+        for (let i = 0; i < ch.length; i++) {{
+          pcm[i] = Math.max(-32768, Math.min(32767, ch[i] * 32767));
+        }}
+        const bytes = new Uint8Array(pcm.buffer);
+        let bin = ''; for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+        try {{
+          await postJson('/media/audio', {{
+            format: 'pcm16', sample_rate: 16000, channels: 1, data_base64: btoa(bin)
+          }}, capture.controller.signal);
+        }} catch (_) {{
+          if (micCapture === capture) stopBrowserMic();
+        }}
+      }};
+      src.connect(proc); proc.connect(ctx.destination);
+      browserMicButton.textContent = 'Browser Mic Active';
+    }} catch (err) {{
+      if (micCapture === capture) {{
+        stopBrowserMic();
+        addLog('System', String(err.message), 'browser mic unavailable');
+      }}
+    }}
   }});
 
   document.getElementById('browserCamBtn').addEventListener('click', async () => {{
