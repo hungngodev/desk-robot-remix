@@ -401,6 +401,7 @@ class _BrowserPlayback:
     audio: bytes
     finished: asyncio.Future[bool]
     permitted: Callable[[], bool] | None
+    may_take: Callable[[], bool] | None
     owner: str | None = None
 
 
@@ -446,7 +447,10 @@ class LocalVirtualSpeaker:
         clip = self._pending.get(robot_id)
         if clip is None or clip.finished.done():
             return None
-        if self.muted or self.disconnected or (clip.permitted and not clip.permitted()):
+        if (
+            self.muted or self.disconnected or (clip.permitted and not clip.permitted())
+            or (clip.owner is None and clip.may_take and not clip.may_take())
+        ):
             self.cancel_browser_playback(robot_id)
             return None
         return clip.key
@@ -521,6 +525,7 @@ class LocalVirtualSpeaker:
         on_transmitted: Callable[[], None] | None = None,
         claim_deadline: object = None,
         utterance_id: str | None = None,
+        admission_check: Callable[[], bool] | None = None,
     ) -> bool:
         rid = robot.id
         self.cancel_browser_playback(rid)
@@ -546,7 +551,7 @@ class LocalVirtualSpeaker:
                 return False
             clip = _BrowserPlayback(
                 uuid.uuid4().hex, audio, asyncio.get_running_loop().create_future(),
-                permission_check,
+                permission_check, admission_check,
             )
             self._pending[rid] = clip
             # No browser has received the clip until a session claims it.
