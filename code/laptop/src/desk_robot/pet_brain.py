@@ -986,7 +986,11 @@ def build_active_tool_registry(
             look = getattr(host.multimodal, "look", None)
             if not callable(look):
                 raise RuntimeError("camera_unavailable")
-            receipt = await look(robot_id, question, turn_is_current=_look_permitted)
+            retain = (state_bag or {}).get("retain_visual_evidence")
+            receipt = await look(
+                robot_id, question, turn_is_current=_look_permitted,
+                retain_evidence=(lambda current: retain(call.call_id, current)) if retain else None,
+            )
             if not _look_permitted():
                 raise RuntimeError("camera_consent_revoked_or_superseded")
             answer = receipt["answer"]
@@ -2122,7 +2126,14 @@ async def run_brain_turn(
                 proactive.grants.camera_grant,
                 host.conversation.stop_generation,
             )
+        pending_look: dict[str, Callable[[], bool]] = {}
+        visual_checks: dict[int, Callable[[], bool]] = {}
+
+        def visual_current() -> bool:
+            return all(check() for check in visual_checks.values())
+
         state_bag: dict[str, Any] = {
+            "retain_visual_evidence": pending_look.__setitem__,
             "latest_hardware_receipt": None,
             "last_inspect_receipt": None,
             "head_unreachable_seen": False,
@@ -2211,6 +2222,8 @@ async def run_brain_turn(
             )
 
         async def _invoke_decide(*, allow_tools: bool = True) -> BrainDecision | None:
+            if not visual_current():
+                return BrainDecision(action="silence", turn_generation=start_gen)
             if proactive is None:
                 return await decide_fn(
                     _build_context(),
@@ -2270,6 +2283,8 @@ async def run_brain_turn(
 
         for round_idx in range(max_tool_rounds):
             if decision.action != "tool" or not decision.tool_calls:
+                break
+            if not visual_current():
                 break
             if proactive is not None and not _model_context_permitted():
                 state.suppressed += 1
@@ -2372,6 +2387,8 @@ async def run_brain_turn(
                             "The optional AUX check was unavailable. Earlier recall is "
                             "historical, not a current observation."
                         )
+                if res.ok and res.name == "look" and res.call_id in pending_look:
+                    visual_checks[len(tool_summaries)] = pending_look.pop(res.call_id)
                 tool_summaries.append(entry)
             decision = await _invoke_decide(
                 allow_tools=(round_idx + 1) < max_tool_rounds,
@@ -2421,6 +2438,8 @@ async def run_brain_turn(
                 state.last_activity_decision = "defer"
             return _silence(state.last_initiative_suppression or "model_context_superseded")
 
+        if not visual_current():
+            decision = BrainDecision(action="silence", turn_generation=start_gen)
         speak_text = decision.text.strip()
         max_chars = getattr(constraints, "max_utterance_chars", None)
         if speak_text and type(max_chars) is int and max_chars > 0:
@@ -2646,6 +2665,7 @@ async def run_brain_turn(
                     robot,
                     speak_text,
                     permission_check=still_valid,
+                    admission_check=visual_current if visual_checks else None,
                     deliberate=active_turn.is_directed,
                 )
                 outcome_label = "spoken" if sent else "suppressed"
@@ -2662,7 +2682,6 @@ async def run_brain_turn(
             if decision.active_target is not None
             else active_turn.active_target
         )
-        turn_state.set_active_target(start_gen, final_target)
         resolved = BrainDecision(
             action=decision.action,
             text=speak_text,
@@ -2671,9 +2690,14 @@ async def run_brain_turn(
             active_target=final_target,
             turn_generation=start_gen,
             tool_results=tuple(dict(item) for item in tool_summaries),
+            look_checks=tuple(visual_checks.items()),
         )
+        delivery = resolved.for_delivery()
+        if delivery is resolved:
+            turn_state.set_active_target(start_gen, final_target)
         record_brief_outcome(
-            host, robot_id, turn=active_turn, action=resolved.action,
+            host, robot_id, turn=active_turn,
+            action=resolved.action if outcome_label == "spoken" else delivery.action,
             outcome=outcome_label, revision=behavior_rev,
         )
         if explicit_event_id is not None and proactive is None and not evaluate_only:
