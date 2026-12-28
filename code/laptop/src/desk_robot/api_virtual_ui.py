@@ -581,11 +581,10 @@ def register_virtual_ui_routes(
         _require_valid_session(request, store, require_csrf=True)
         require_configured_robot(settings, robot_id)
         rt = app.state.runtime
-        ts = rt.pet.turn_states.get(robot_id)
         event_id = payload.event_id or f"ui_{uuid.uuid4().hex[:12]}"
         turn = InteractionTurn(
             robot_id=robot_id,
-            turn_generation=ts.generation if ts is not None else 0,
+            turn_generation=0,
             role="human",
             text=payload.text,
             priority=PRIORITY_HUMAN_SPEECH,

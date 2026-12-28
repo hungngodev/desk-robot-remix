@@ -514,12 +514,10 @@ def register_pet_routes(
         run_turn = getattr(pet, "run_brain_turn", None)
         if pet is None or not callable(run_turn):
             raise HTTPException(503, "Pet brain controller unavailable")
-        turn_states = getattr(pet, "turn_states", {})
-        current_gen = turn_states[robot_id].generation if robot_id in turn_states else 0
         turn_event_id = request.event_id or f"turn_{uuid.uuid4().hex[:12]}"
         turn = InteractionTurn(
             robot_id=robot_id,
-            turn_generation=current_gen,
+            turn_generation=0,
             role=request.role,
             text=request.text,
             priority=request.priority,

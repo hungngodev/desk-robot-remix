@@ -1663,14 +1663,18 @@ async def run_brain_turn(
         if existing_future is not None and not existing_future.done():
             return await asyncio.shield(existing_future)
 
+    inherit_target = (
+        turn.active_target is not None
+        or _should_inherit_active_target(turn.text, turn_state.active_target)
+    )
     if turn.turn_generation > 0 and turn.turn_generation == turn_state.generation:
         start_gen = turn_state.generation
-        active_target = turn.active_target or turn_state.active_target
-    else:
-        inherit_target = (
-            turn.active_target is not None
-            or _should_inherit_active_target(turn.text, turn_state.active_target)
+        active_target = (
+            turn.active_target
+            if turn.active_target is not None
+            else (turn_state.active_target if inherit_target else None)
         )
+    else:
         snap = turn_state.try_advance(
             priority=turn.priority,
             active_target=turn.active_target,
