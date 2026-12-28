@@ -2255,7 +2255,7 @@ async def forward_unified_turn(
         resolved_event_id = event_id
     else:
         dev_hash = hashlib.sha256(device_id.strip().encode("utf-8")).hexdigest()[:8]
-        resolved_event_id = f"vx_{dev_hash}_{voice_turn_generation}"
+        resolved_event_id = f"vx_{BRIDGE_SESSION_ID}_{dev_hash}_{voice_turn_generation}"
     payload: dict[str, object] = {
         "text": text.strip(),
         "active_target": clean_target,
