@@ -1432,7 +1432,7 @@ def build_active_tool_registry(
             if type(deadline_raw) in (int, float)
             else None
         )
-        created = host.memory.create_standing_intent(
+        intent = host.memory.create_standing_intent(
             robot_id,
             trigger_kind,
             trigger_query,
@@ -1441,13 +1441,14 @@ def build_active_tool_registry(
             scope=scope,
             source_event_id=_valid_event_id(turn.source_event_id),
         )
+        saved = intent.state not in ("canceled", "delivered", "expired")
         return {
-            "created": True,
-            "intent_id": created.id,
-            "trigger_query": created.trigger_query,
-            "state": created.state,
-            "scope": created.scope,
-            "bystander_cue": "A reminder is saved." if bystander_present else None,
+            "created": saved,
+            "intent_id": intent.id,
+            "trigger_query": intent.trigger_query,
+            "state": intent.state,
+            "scope": intent.scope,
+            "bystander_cue": "A reminder is saved." if saved and bystander_present else None,
         }
 
     async def handle_idea(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
