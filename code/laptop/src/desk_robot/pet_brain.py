@@ -26,7 +26,6 @@ from .brain_arbiter import (
 from .config import is_local_endpoint, mac_local_hhmm
 from .expression_policy import ExpressionStyle, model_mood_event
 from .memory import (
-    ProjectRevisionConflict,
     voice_recall_local_window,
     voice_recall_scope,
 )
@@ -1532,51 +1531,39 @@ def build_active_tool_registry(
             project_id = str(call.arguments.get("project_id") or "").strip()
             existing = host.memory.get_project(robot_id, project_id)
             if existing is None:
-                return {
-                    "updated": False,
-                    "project_id": project_id,
-                    "error": "project_not_found_for_robot",
-                }
+                raise RuntimeError("project_not_found_for_robot")
             exp_rev_raw = call.arguments.get("expected_revision")
             exp_rev = (
                 exp_rev_raw if type(exp_rev_raw) is int else existing.revision
             )
-            try:
-                updated = host.memory.update_project(
-                    robot_id,
-                    project_id,
-                    exp_rev,
-                    title=(
-                        str(call.arguments["title"]).strip()[:120]
-                        if isinstance(call.arguments.get("title"), str)
-                        and call.arguments["title"].strip()
-                        else None
-                    ),
-                    summary=(
-                        str(call.arguments["summary"]).strip()[:240]
-                        if isinstance(call.arguments.get("summary"), str)
-                        else None
-                    ),
-                    last_verified_step=(
-                        str(call.arguments["last_verified_step"]).strip()[:240]
-                        if isinstance(call.arguments.get("last_verified_step"), str)
-                        else None
-                    ),
-                    next_experiment=(
-                        str(call.arguments["next_experiment"]).strip()[:240]
-                        if isinstance(call.arguments.get("next_experiment"), str)
-                        else None
-                    ),
-                    state="paused" if op == "pause_project" else None,
-                    reconsider_at=reconsider_val,
-                )
-            except ProjectRevisionConflict as exc:
-                return {
-                    "updated": False,
-                    "conflict": True,
-                    "project_id": project_id,
-                    "error": str(exc),
-                }
+            updated = host.memory.update_project(
+                robot_id,
+                project_id,
+                exp_rev,
+                title=(
+                    str(call.arguments["title"]).strip()[:120]
+                    if isinstance(call.arguments.get("title"), str)
+                    and call.arguments["title"].strip()
+                    else None
+                ),
+                summary=(
+                    str(call.arguments["summary"]).strip()[:240]
+                    if isinstance(call.arguments.get("summary"), str)
+                    else None
+                ),
+                last_verified_step=(
+                    str(call.arguments["last_verified_step"]).strip()[:240]
+                    if isinstance(call.arguments.get("last_verified_step"), str)
+                    else None
+                ),
+                next_experiment=(
+                    str(call.arguments["next_experiment"]).strip()[:240]
+                    if isinstance(call.arguments.get("next_experiment"), str)
+                    else None
+                ),
+                state="paused" if op == "pause_project" else None,
+                reconsider_at=reconsider_val,
+            )
             return {
                 "updated": True,
                 "project_id": updated.id,
