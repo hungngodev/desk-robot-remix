@@ -8,9 +8,12 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import sqlite3
 import stat
+import subprocess
 import threading
+import webbrowser
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -19,7 +22,15 @@ import httpx
 from .body_setup import USBReplyError
 from .calibration import Calibration
 from .command_framing import command_ack_matches, expected_ack
-from .config import RobotConfig, Settings, api_credentials, load_settings, read_private_env, secret
+from .config import (
+    RobotConfig,
+    Settings,
+    api_credentials,
+    is_local_endpoint,
+    load_settings,
+    read_private_env,
+    secret,
+)
 from .conversation import conversation_turns
 from .operations import OperationError
 from .private_files import parse_private_env
@@ -671,7 +682,7 @@ def _add_pet_subparser(sub: argparse._SubParsersAction) -> None:
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Desk robot setup and supervised controls")
-    p.add_argument("--config", type=Path, default=ROOT / "config/robots.example.toml")
+    p.add_argument("--config", type=Path, default=None)
     p.add_argument("--secrets", type=Path,
                    help="Private file (default: local.env beside --config); ignored by demo")
     p.add_argument("--url", default="http://127.0.0.1:8765")
@@ -715,6 +726,16 @@ def _build_parser() -> argparse.ArgumentParser:
     serve = sub.add_parser("serve")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8765)
+    launch = sub.add_parser(
+        "launch",
+        help="Launch one local virtual pet with readiness checks and scoped teardown",
+    )
+    launch.add_argument("--host", default="127.0.0.1")
+    launch.add_argument("--port", type=int, default=8765)
+    launch.add_argument("--memory-dir", type=Path, default=None)
+    launch.add_argument("--no-browser", action="store_true")
+    launch.add_argument("--check-only", action="store_true")
+    launch.add_argument("--start-ollama", action="store_true")
     for action in ("status", "enable", "stop", "move", "pickup"):
         part = sub.add_parser(action)
         part.add_argument("robot")
@@ -917,13 +938,136 @@ def _run_uvicorn_server(app: object, *, host: str, port: int) -> None:
             signal.signal(sighup, previous_sighup)
 
 
+def _check_port_available(host: str, port: int) -> None:
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("--port must be between 1 and 65535")
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((host, port))
+        except OSError as exc:
+            raise ValueError(
+                f"Port {port} on {host} is already in use; "
+                "stop the conflicting app or pass --port <other>"
+            ) from exc
+
+
+def _probe_local_http(url: str, *, timeout_s: float = 1.5) -> bool:
+    if not is_local_endpoint(url):
+        return False
+    try:
+        with httpx.Client(trust_env=False, timeout=timeout_s) as client:
+            resp = client.get(url)
+            return 200 <= resp.status_code < 500
+    except (httpx.HTTPError, OSError, TimeoutError):
+        return False
+
+
+def _terminate_managed_procs(procs: list[subprocess.Popen]) -> None:
+    for proc in reversed(procs):
+        if proc.poll() is not None:
+            continue
+        try:
+            proc.terminate()
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+        except OSError:
+            pass
+
+
+def _launch_virtual_pet(
+    args: argparse.Namespace,
+    settings: Settings,
+    secrets_path: Path,
+) -> dict[str, object]:
+    """Check local readiness, auto-create private secrets, and serve one virtual pet."""
+    managed_procs: list[subprocess.Popen] = []
+    browser_timer: threading.Timer | None = None
+    try:
+        if args.memory_dir is not None:
+            settings.memory_dir = args.memory_dir
+        added_secrets = write_secrets(secrets_path, settings, add_missing=True)
+        load_env(secrets_path, missing_ok=False)
+        _check_port_available(args.host, args.port)
+        model_url = settings.model_endpoint_url.rstrip("/")
+        model_probe_url = (
+            f"{model_url}/api/tags"
+            if settings.model_api_format == "ollama"
+            else f"{model_url}/v1/models"
+        )
+        model_status = (
+            "already_running" if _probe_local_http(model_probe_url) else "unavailable"
+        )
+        if (
+            model_status == "unavailable"
+            and args.start_ollama
+            and is_local_endpoint(model_url)
+            and settings.model_api_format == "ollama"
+        ):
+            ollama_bin = shutil.which("ollama")
+            if ollama_bin is not None:
+                proc = subprocess.Popen(
+                    [ollama_bin, "serve"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                managed_procs.append(proc)
+                model_status = "started_by_session"
+        kokoro_probe = f"{settings.kokoro_url.rstrip('/')}/v1/audio/voices"
+        speech_status = "available" if _probe_local_http(kokoro_probe) else "unavailable"
+        report: dict[str, object] = {
+            "mode": settings.mode,
+            "virtual_interactive": bool(settings.virtual_interactive),
+            "robot_id": settings.robots[0].id,
+            "motion_enabled": False,
+            "url": f"http://{args.host}:{args.port}/ui",
+            "memory_dir": str(settings.memory_dir),
+            "secrets_added": added_secrets,
+            "model_endpoint": model_url,
+            "model_status": model_status,
+            "speech_status": speech_status,
+            "managed_processes_started": len(managed_procs),
+            "cloud_fallback": False,
+        }
+        if args.check_only:
+            return report
+        from .api import create_app
+
+        if not args.no_browser:
+            browser_timer = threading.Timer(
+                0.4, webbrowser.open, args=(str(report["url"]),),
+            )
+            browser_timer.daemon = True
+            browser_timer.start()
+        _run_uvicorn_server(create_app(settings), host=args.host, port=args.port)
+        return report
+    finally:
+        if browser_timer is not None:
+            browser_timer.cancel()
+        _terminate_managed_procs(managed_procs)
+
+
 def main() -> None:
     p = _build_parser()
     args = p.parse_args()
+    if args.config is None:
+        args.config = (
+            ROOT / "config/virtual-pet.toml"
+            if args.action == "launch"
+            else ROOT / "config/robots.example.toml"
+        )
     if args.action == "doctor" and args.robot is not None and not (args.live or args.look):
         p.error("--robot requires --live or --look")
     if args.action == "serve" and not 0 <= args.port <= 65535:
         p.error("--port must be between 0 and 65535")
+    if args.action == "launch" and not 1 <= args.port <= 65535:
+        p.error("--port must be between 1 and 65535")
     exit_diagnostic = None
     try:
         if args.action == "setup":
@@ -976,6 +1120,20 @@ def main() -> None:
             ))
             return
         settings = load_settings(args.config)
+        if args.action == "launch":
+            explicit_secrets = args.secrets is not None
+            secrets_path = (
+                args.secrets
+                if explicit_secrets
+                else args.config.resolve().with_name("local.env")
+            )
+            result = _launch_virtual_pet(args, settings, secrets_path)
+            if args.check_only:
+                if getattr(args, "json", False):
+                    print(json.dumps(result, separators=(",", ":")))
+                else:
+                    print(json.dumps(result, indent=2))
+            return
         if args.action != "demo":
             explicit_secrets = args.secrets is not None
             if not explicit_secrets:
