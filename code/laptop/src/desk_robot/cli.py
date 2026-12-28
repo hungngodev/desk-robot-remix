@@ -381,6 +381,8 @@ async def _request_pet(client: httpx.AsyncClient, args: argparse.Namespace) -> o
             }
             if args.target is not None:
                 payload["active_target"] = args.target
+            if args.event_id is not None:
+                payload["event_id"] = args.event_id
             result = await client.post(
                 f"/v1/pet/{robot}/turn",
                 json=payload,
@@ -613,6 +615,7 @@ def _add_pet_subparser(sub: argparse._SubParsersAction) -> None:
     turn_cmd.add_argument("robot")
     turn_cmd.add_argument("text")
     turn_cmd.add_argument("--target", default=None)
+    turn_cmd.add_argument("--event-id", default=None)
     turn_cmd.add_argument(
         "--role", choices=("human", "observation", "initiative"), default="human",
     )

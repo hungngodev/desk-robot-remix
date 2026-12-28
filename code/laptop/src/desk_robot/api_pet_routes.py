@@ -514,6 +514,7 @@ def register_pet_routes(
                 {"call_id": c.call_id, "name": c.name, "arguments": dict(c.arguments)}
                 for c in decision.tool_calls
             ],
+            "tool_results": [dict(item) for item in decision.tool_results],
             "motor_authorized": False,
         }
 
@@ -579,6 +580,7 @@ def register_pet_routes(
                 {"call_id": c.call_id, "name": c.name, "arguments": dict(c.arguments)}
                 for c in decision.tool_calls
             ],
+            "tool_results": [dict(item) for item in decision.tool_results],
             "motor_authorized": False,
             "pickup_authorized": False,
         }

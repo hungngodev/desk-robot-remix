@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import threading
 import time
 from contextlib import contextmanager
@@ -310,6 +311,7 @@ class Runtime:
         self._voice_stop_attempt = 0
         self._voice_stop_unconfirmed = False
         self._voice_speech_active: set[str] = set()
+        self._virtual_started: bool = False
 
     def _on_room_observation(
         self, observation: RoomObservation, *, epoch: int | None = None,
@@ -544,11 +546,56 @@ class Runtime:
         if callable(requester):
             await requester(robot_id, initial_low=initial_low)
 
+    def _on_optional_voice_done(self, task: asyncio.Task) -> None:
+        if self._closed:
+            return
+        cause = None if task.cancelled() else task.exception()
+        if cause is not None:
+            logging.getLogger(__name__).warning(
+                "Optional virtual voice listener stopped (%s); typed chat continues",
+                type(cause).__name__,
+            )
+
+    def _start_virtual_interactive(self) -> None:
+        """Start the single virtual interactive pet loop without touching hardware."""
+        if self._virtual_started:
+            return
+        self._virtual_started = True
+        self.pet.set_voice_monitor_ready(True)
+        has_bridge_token = bool(os.environ.get(self.settings.speech_bridge_token_env, "").strip())
+        if (
+            any(robot.device_id for robot in self.settings.robots)
+            and has_bridge_token
+            and self._voice_task is None
+        ):
+            self.voice_events = VoiceEventListener(
+                self.client,
+                url=self.settings.speech_bridge_url,
+                token=secret(self.settings.speech_bridge_token_env),
+                robot_ids={robot.id for robot in self.settings.robots},
+                on_interrupt=self._on_voice_interrupt,
+                on_global_interrupt=self._on_voice_global,
+                on_monitor_ready=self._on_voice_monitor_ready,
+                on_speech_snapshot=self._on_voice_snapshot,
+                on_voice_generations=self._on_voice_generations,
+                require_snapshot=True,
+                require_turn_generations=True,
+            )
+            self._voice_task = asyncio.create_task(self.voice_events.run())
+            self._voice_task.add_done_callback(self._on_optional_voice_done)
+        if self.settings.pet_autostart_enabled:
+            for robot in self.settings.robots:
+                self.pet.start(robot.id)
+
     async def start(self):
         """Bridge Xiaozhi's real voice interruption into Mac speech cancellation."""
         if self._closed:
             raise RuntimeError("Closed runtime cannot restart voice listeners")
-        if self.settings.mode != "hardware" or self._voice_task is not None:
+        if self.settings.mode == "simulation":
+            if self.settings.virtual_interactive:
+                self._start_virtual_interactive()
+            return
+        if self._voice_task is not None:
             return
         if any(getattr(robot, "dock_calibration", None) is not None
                for robot in self.settings.robots):
@@ -1249,6 +1296,7 @@ class Runtime:
 
     def _begin_shutdown(self) -> asyncio.Task:
         self._closed = True
+        self._virtual_started = False
         self._voice_turn_generations = None
         self._clear_ephemeral_heard()
         task = self._close_task

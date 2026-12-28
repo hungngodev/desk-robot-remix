@@ -94,7 +94,41 @@ _LOCAL_RECALL_CUE_RE = re.compile(
     re.I,
 )
 _MAX_HISTORY_TURNS = 20
+_MAX_COMPLETED_TURNS_PER_ROBOT = 128
 _UNSET = object()
+_IDIOM_IT_RE = re.compile(
+    r"\b(?:what time is it|what day is it|how is it going|how's it going|"
+    r"is it (?:raining|sunny|cold|warm|hot|late|early))\b",
+    re.I,
+)
+_ANAPHORA_RE = re.compile(
+    r"\b(?:it|its|them|they|their|that|those|these|one|ones|there|closer|again|same|both|another)\b",
+    re.I,
+)
+_SHORT_REF_PREFIX_RE = re.compile(
+    r"^\s*(?:the\s+\w+\s+(?:one|ones)|the\s+(?:red|blue|green|yellow|black|white|other|left|right)\b|"
+    r"look\s+closer|check\s+(?:again|closer))\b",
+    re.I,
+)
+_TARGET_STOPWORDS = frozenset({
+    "a", "an", "the", "my", "your", "our", "is", "are", "was", "were",
+    "in", "on", "at", "to", "for", "of", "and", "or", "me", "please",
+    "where", "what", "which", "about", "tell", "say", "show", "find",
+})
+
+
+def _should_inherit_active_target(text: str, prior_target: str | None) -> bool:
+    """Inherit prior active_target only for elliptical/pronoun follow-ups or shared tokens."""
+    if not prior_target or not isinstance(text, str) or not text.strip():
+        return False
+    folded = unicodedata.normalize("NFC", text).casefold().replace("\u2019", "'")
+    scrubbed = _IDIOM_IT_RE.sub(" ", folded)
+    if _SHORT_REF_PREFIX_RE.search(scrubbed) or _ANAPHORA_RE.search(scrubbed):
+        return True
+    prior_tokens = intent_tokens(prior_target) - _TARGET_STOPWORDS
+    if not prior_tokens:
+        return False
+    return bool((intent_tokens(scrubbed) - _TARGET_STOPWORDS) & prior_tokens)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1567,14 +1601,46 @@ async def run_brain_turn(
             turn_generation=turn_state.generation,
         )
 
+    explicit_event_id = _valid_event_id(turn.source_event_id)
+    completed_map: dict[str, dict[str, BrainDecision]] | None = getattr(
+        host, "_completed_turns", None,
+    )
+    inflight_map: dict[tuple[str, str], asyncio.Future[BrainDecision]] | None = getattr(
+        host, "_inflight_turns", None,
+    )
+    if not isinstance(completed_map, dict):
+        completed_map = {}
+        try:
+            host._completed_turns = completed_map
+        except Exception:
+            pass
+    if not isinstance(inflight_map, dict):
+        inflight_map = {}
+        try:
+            host._inflight_turns = inflight_map
+        except Exception:
+            pass
+    inflight_key = (robot_id, explicit_event_id) if explicit_event_id is not None else None
+    if explicit_event_id is not None and proactive is None and not evaluate_only:
+        cached = completed_map.get(robot_id, {}).get(explicit_event_id)
+        if cached is not None:
+            return cached
+        existing_future = inflight_map.get(inflight_key) if inflight_key is not None else None
+        if existing_future is not None and not existing_future.done():
+            return await asyncio.shield(existing_future)
+
     if turn.turn_generation > 0 and turn.turn_generation == turn_state.generation:
         start_gen = turn_state.generation
         active_target = turn.active_target or turn_state.active_target
     else:
+        inherit_target = (
+            turn.active_target is not None
+            or _should_inherit_active_target(turn.text, turn_state.active_target)
+        )
         snap = turn_state.try_advance(
             priority=turn.priority,
             active_target=turn.active_target,
-            preserve_target=True,
+            preserve_target=inherit_target,
         )
         if snap is None:
             return BrainDecision(
@@ -1584,11 +1650,21 @@ async def run_brain_turn(
             )
         start_gen = snap.value
         active_target = snap.active_target
+    owned_future: asyncio.Future[BrainDecision] | None = None
+    if inflight_key is not None and proactive is None and not evaluate_only:
+        try:
+            owned_future = asyncio.get_running_loop().create_future()
+            owned_future.add_done_callback(
+                lambda f: None if f.cancelled() else f.exception()
+            )
+            inflight_map[inflight_key] = owned_future
+        except RuntimeError:
+            owned_future = None
     bid_id: str | None = None
     transmitted = False
     try:
         turn_event_id = (
-            _valid_event_id(turn.source_event_id)
+            explicit_event_id
             or (_valid_event_id(proactive.exclude_event_id) if proactive is not None else None)
             or f"turn_{uuid.uuid4().hex[:12]}"
         )
@@ -2234,20 +2310,43 @@ async def run_brain_turn(
             _append_conversation_history(host, robot_id, role="user", text=active_turn.text)
             if outcome_label == "spoken" and speak_text:
                 _append_conversation_history(host, robot_id, role="assistant", text=speak_text)
+        final_target = (
+            decision.active_target
+            if decision.active_target is not None
+            else active_turn.active_target
+        )
+        turn_state.set_active_target(start_gen, final_target)
         resolved = BrainDecision(
             action=decision.action,
             text=speak_text,
             mood=decision.mood,
             tool_calls=decision.tool_calls,
-            active_target=decision.active_target or active_turn.active_target,
+            active_target=final_target,
             turn_generation=start_gen,
+            tool_results=tuple(dict(item) for item in tool_summaries),
         )
         record_brief_outcome(
             host, robot_id, turn=active_turn, action=resolved.action,
             outcome=outcome_label, revision=behavior_rev,
         )
+        if explicit_event_id is not None and proactive is None and not evaluate_only:
+            robot_cache = completed_map.setdefault(robot_id, {})
+            robot_cache[explicit_event_id] = resolved
+            while len(robot_cache) > _MAX_COMPLETED_TURNS_PER_ROBOT:
+                robot_cache.pop(next(iter(robot_cache)))
+        if owned_future is not None and not owned_future.done():
+            owned_future.set_result(resolved)
         return resolved
+    except BaseException as exc:
+        if owned_future is not None and not owned_future.done():
+            owned_future.set_exception(exc)
+        raise
     finally:
+        if inflight_key is not None and owned_future is not None:
+            if inflight_map.get(inflight_key) is owned_future:
+                inflight_map.pop(inflight_key, None)
+            if not owned_future.done():
+                owned_future.cancel()
         turn_state.finish(start_gen)
         if bid_id is not None and not transmitted:
             host.proactive_bids.cancel_neutral(bid_id, reason="not_transmitted")
