@@ -3821,6 +3821,78 @@ def _pcm_wav_bytes(samples: list[int], *, sample_rate: int = 16000, channels: in
     return buf.getvalue()
 
 
+@pytest.mark.parametrize(
+    ("rate", "channels", "frames"),
+    [(8000, 1, 1), (48000, 2, 1), (24000, 1, 401), (8000, 1, 240000)],
+)
+def test_bridge_wav_audio_keeps_complete_pcm_and_ancillary_chunks(bridge, rate, channels, frames):
+    pcm = _pcm_wav_bytes([210] * (channels * frames), sample_rate=rate, channels=channels)
+    ancillary = b"JUNK\x04\x00\x00\x00size"
+    riff_size = (len(pcm) + len(ancillary) - 8).to_bytes(4, "little")
+    audio = pcm[:4] + riff_size + pcm[8:] + ancillary
+    assert bridge.wav_audio(base64.b64encode(audio).decode("ascii")) == audio
+
+
+@pytest.mark.parametrize("body", [
+    "lost_frames", "lost_half_sample", "lost_stereo_channel",
+    "lost_header", "overdeclared_pcm", "zero_rate",
+])
+async def test_bridge_speak_rejects_incomplete_kokoro_wav_before_encoding(
+    bridge, monkeypatch, body,
+):
+    head = conn("mac-01")
+    bridge.register(head)
+    encodes, sends = [], []
+    channels = 2 if body == "lost_stereo_channel" else 1
+    audio = _pcm_wav_bytes([200] * (channels * 400), channels=channels)
+
+    async def encode(raw):
+        encodes.append(raw)
+        return [b"inert-frame"]
+
+    async def send(device, text, frames):
+        assert device is head and frames == [b"inert-frame"]
+        sends.append(text)
+
+    monkeypatch.setattr(bridge, "encode_opus_owned", encode)
+    monkeypatch.setattr(bridge, "transmit", send)
+    headers = {"Authorization": "Bearer " + "s" * 40}
+    async with TestClient(TestServer(bridge.create_app())) as client:
+        grant = await client.post("/session", headers=headers, json={
+            "device_ids": ["mac-01"], "enabled": True,
+        })
+        assert grant.status == 200
+        lease = (await grant.json())["lease_id"]
+
+        async def speak(wav_bytes):
+            return await client.post("/speak", headers=headers, json={
+                "device_id": "mac-01", "lease_id": lease, "text": "See you later.",
+                "wav_base64": base64.b64encode(wav_bytes).decode("ascii"),
+            })
+
+        try:
+            complete = await speak(audio)
+            assert complete.status == 200
+            assert (await complete.json())["physical_playback_verified"] is False
+            incomplete = {
+                "lost_frames": audio[:-80],
+                "lost_half_sample": audio[:-1],
+                "lost_stereo_channel": audio[:-2],
+                "lost_header": audio[:4],
+                # The data chunk claims more PCM than fits in the outer RIFF chunk.
+                "overdeclared_pcm": audio[:40] + (1200).to_bytes(4, "little") + audio[44:],
+                "zero_rate": audio[:24] + b"\0" * 4 + audio[28:],
+            }[body]
+            rejected = await speak(incomplete)
+            assert rejected.status == 400
+            assert encodes == [audio] and sends == ["See you later."]
+            assert bridge._pending_speak_requests == bridge._pending_speak_bytes == 0
+        finally:
+            released = await client.post("/session", headers=headers, json={
+                "device_ids": ["mac-01"], "enabled": False, "lease_id": lease,
+            })
+            assert released.status == 200
+
 def test_bridge_wav_audio_and_encode_opus_preserve_short_and_partial_tails(
     bridge, monkeypatch,
 ):
