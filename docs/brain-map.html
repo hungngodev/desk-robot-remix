@@ -526,7 +526,7 @@
             <g class="node tone-ok" data-node="tool-inspect" tabindex="0" role="button" aria-label="inspect tool">
               <rect class="box" x="38" y="164" width="366" height="102"/>
               <text class="title" x="56" y="188">2. inspect(target)</text>
-              <text class="sub" x="56" y="206">target: body | battery | room | aux_status</text>
+              <text class="sub" x="56" y="206">target: status | aux_status | pickup_status</text>
               <text class="sub" x="56" y="222">read-only live WROOM / battery / room telemetry</text>
               <text class="sub" x="56" y="238">live_context &amp; room_context consent enforced</text>
               <text class="sub" x="56" y="254">grounds proactive speech in fresh sensor truth</text>
@@ -957,7 +957,7 @@
       title: "inspect(target)",
       body: "Reads live freshness-checked body, battery, room-station, or optional aux_status telemetry during proactive and directed turns without mutating robot state.",
       source: "pet_brain.py::handle_inspect · proactive_brain.py",
-      contract: "target: body | battery | room | aux_status (concurrent read-only)",
+      contract: "target: status | aux_status | pickup_status (concurrent read-only)",
       safety: "Enforces live_context and room_context consent; rejects stale cache",
       bullets: [
         "Replaces legacy proactive inspect branch inside one canonical loop.",

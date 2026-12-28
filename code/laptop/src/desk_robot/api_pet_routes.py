@@ -12,6 +12,7 @@ from collections.abc import Callable
 from dataclasses import asdict
 from typing import Literal
 
+import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field
@@ -30,6 +31,8 @@ from .memory import (
 )
 from .pet_brain import record_feedback_learning
 from .proactive_brain import InteractionTurn
+from .speech_adapters import ModelDecisionError
+from .streamed_ollama import OllamaStreamProviderError
 
 _SAFE_KEY_PATTERN = r"^[a-z][a-z0-9_.:-]{0,63}$"
 _EVENT_ID_PATTERN = r"^[A-Za-z0-9_-]{1,96}$"
@@ -190,7 +193,12 @@ def _default_operator_dependency(app: FastAPI, ingress: object | None):
 async def _run_memory(fn, *args, **kwargs):
     try:
         return await asyncio.to_thread(fn, *args, **kwargs)
-    except (sqlite3.OperationalError, OSError) as exc:
+    except (sqlite3.DatabaseError, OSError) as exc:
+        if (
+            not isinstance(exc, (sqlite3.OperationalError, OSError))
+            and getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_NOTADB
+        ):
+            raise
         raise HTTPException(503, "Local memory unavailable") from exc
 
 
@@ -488,8 +496,12 @@ def register_pet_routes(
             decision = await run_turn(robot_id, turn)
         except KeyError as exc:
             raise HTTPException(404, "Robot not found") from exc
-        except (RuntimeError, ValueError) as exc:
-            raise HTTPException(503, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except (ModelDecisionError, OllamaStreamProviderError, httpx.HTTPError) as exc:
+            raise HTTPException(503, "Model backend unavailable") from exc
+        except RuntimeError as exc:
+            raise HTTPException(503, "Pet brain turn unavailable") from exc
         return {
             "robot_id": robot_id,
             "event_id": turn_event_id,
@@ -548,8 +560,12 @@ def register_pet_routes(
             decision = await run_turn(robot_id, turn)
         except KeyError as exc:
             raise HTTPException(404, "Robot not found") from exc
-        except (RuntimeError, ValueError) as exc:
-            raise HTTPException(503, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except (ModelDecisionError, OllamaStreamProviderError, httpx.HTTPError) as exc:
+            raise HTTPException(503, "Model backend unavailable") from exc
+        except RuntimeError as exc:
+            raise HTTPException(503, "Pet brain turn unavailable") from exc
         current_tool_context(owner, robot_id, "Voice brain turn superseded during execution")
         return {
             "robot_id": robot_id,

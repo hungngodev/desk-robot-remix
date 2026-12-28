@@ -123,6 +123,10 @@ class OllamaPlannerResponseError(RuntimeError):
     """Ollama did not return a bounded read-only planner message."""
 
 
+class ModelDecisionError(RuntimeError):
+    """Model endpoint returned an invalid or unavailable decision response."""
+
+
 class OllamaChat:
     """Single model endpoint adapter supporting local Ollama and OpenAI-compatible HTTP APIs."""
 
@@ -297,11 +301,11 @@ class OllamaChat:
         if raw_calls is None:
             return ()
         if not isinstance(raw_calls, list):
-            raise RuntimeError("Invalid model decision tool_calls")
+            raise ModelDecisionError("Invalid model decision tool_calls")
         calls: list[ToolCall] = []
         for item in raw_calls[:4]:
             if not isinstance(item, Mapping):
-                raise RuntimeError("Invalid model decision tool_calls")
+                raise ModelDecisionError("Invalid model decision tool_calls")
             fn = item.get("function")
             if isinstance(fn, Mapping):
                 name = fn.get("name")
@@ -310,7 +314,7 @@ class OllamaChat:
                 name = item.get("name")
                 raw_args = item.get("arguments", {})
             if type(name) is not str or name not in allowed:
-                raise RuntimeError("Invalid model decision tool_calls")
+                raise ModelDecisionError("Invalid model decision tool_calls")
             if raw_args is None:
                 args: dict[str, object] = {}
             elif isinstance(raw_args, str):
@@ -325,14 +329,14 @@ class OllamaChat:
                             object_pairs_hook=unique_json_pairs,
                         )
                     except (ValueError, RecursionError) as exc:
-                        raise RuntimeError("Invalid model decision tool_calls") from exc
+                        raise ModelDecisionError("Invalid model decision tool_calls") from exc
                     if not isinstance(decoded, Mapping):
-                        raise RuntimeError("Invalid model decision tool_calls")
+                        raise ModelDecisionError("Invalid model decision tool_calls")
                     args = dict(decoded)
             elif isinstance(raw_args, Mapping):
                 args = dict(raw_args)
             else:
-                raise RuntimeError("Invalid model decision tool_calls")
+                raise ModelDecisionError("Invalid model decision tool_calls")
             raw_id = item.get("id")
             call_id = (
                 raw_id.strip()[:64]
@@ -461,13 +465,15 @@ class OllamaChat:
             max_tokens=512,
             temperature=0.4,
             timeout=30,
+            error_cls=ModelDecisionError,
+            error_message="Invalid model decision response",
         )
         raw_tool_calls = raw_msg.get("tool_calls")
         if raw_tool_calls is not None and not isinstance(raw_tool_calls, list):
-            raise RuntimeError("Invalid model decision tool_calls")
+            raise ModelDecisionError("Invalid model decision tool_calls")
         raw_content_obj = raw_msg.get("content")
         if raw_content_obj is not None and not isinstance(raw_content_obj, str):
-            raise RuntimeError("Invalid model decision message content")
+            raise ModelDecisionError("Invalid model decision message content")
         raw_content = (raw_content_obj or "").strip()
         native_calls = self._parse_native_tool_calls(
             raw_tool_calls, allowed, turn_generation,
@@ -482,7 +488,7 @@ class OllamaChat:
                 turn_generation=turn_generation,
             )
         if raw_content_obj is None:
-            raise RuntimeError("Invalid model decision message content")
+            raise ModelDecisionError("Invalid model decision message content")
         if not raw_content:
             return BrainDecision(
                 action="silence",
@@ -504,21 +510,21 @@ class OllamaChat:
                     active_target=None,
                     turn_generation=turn_generation,
                 )
-            raise RuntimeError("Malformed model decision JSON") from exc
+            raise ModelDecisionError("Malformed model decision JSON") from exc
         if not isinstance(parsed, Mapping):
-            raise RuntimeError("Invalid model decision envelope")
+            raise ModelDecisionError("Invalid model decision envelope")
         action = parsed.get("action", "silence")
         if type(action) is not str or action not in action_enum:
-            raise RuntimeError("Invalid model decision action")
+            raise ModelDecisionError("Invalid model decision action")
         parsed_calls = parsed.get("tool_calls")
         if parsed_calls is not None and not isinstance(parsed_calls, list):
-            raise RuntimeError("Invalid model decision tool_calls")
+            raise ModelDecisionError("Invalid model decision tool_calls")
         calls = self._parse_native_tool_calls(
             parsed_calls or [], allowed, turn_generation,
         )
         raw_target = parsed.get("active_target")
         if raw_target is not None and not isinstance(raw_target, str):
-            raise RuntimeError("Invalid model decision active_target")
+            raise ModelDecisionError("Invalid model decision active_target")
         target = (
             raw_target.strip()[:80]
             if isinstance(raw_target, str) and raw_target.strip()
@@ -528,11 +534,11 @@ class OllamaChat:
         if raw_mood is not None and (
             type(raw_mood) is not str or raw_mood not in _PROACTIVE_MOODS
         ):
-            raise RuntimeError("Invalid model decision mood")
+            raise ModelDecisionError("Invalid model decision mood")
         mood = raw_mood if isinstance(raw_mood, str) else "none"
         raw_text = parsed.get("text", "")
         if raw_text is not None and not isinstance(raw_text, str):
-            raise RuntimeError("Invalid model decision text")
+            raise ModelDecisionError("Invalid model decision text")
         text = (raw_text or "").strip()[:400]
         if action == "tool" and not calls:
             action = "speak" if text else "silence"

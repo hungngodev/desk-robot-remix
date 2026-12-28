@@ -1712,10 +1712,7 @@ async def run_brain_turn(
         }
         builder = getattr(host, "_build_active_tool_registry", None)
         if callable(builder):
-            try:
-                registry = builder(robot_id, proactive=proactive, state_bag=state_bag)
-            except TypeError:
-                registry = builder(robot_id)
+            registry = builder(robot_id, proactive=proactive, state_bag=state_bag)
         else:
             registry = build_active_tool_registry(
                 host, robot_id, proactive=proactive, state_bag=state_bag,
@@ -1870,7 +1867,12 @@ async def run_brain_turn(
                     endpoint_url=endpoint_url,
                     motion_ready=motion_ready,
                 )
-            except (RuntimeError, ValueError, asyncio.TimeoutError, HeadError, sqlite3.Error):
+            except (
+                RuntimeError, ValueError, asyncio.TimeoutError, HeadError, sqlite3.Error,
+            ) as exc:
+                logger.warning(
+                    "Brain tool batch failed for %s: %s", robot_id, type(exc).__name__,
+                )
                 if proactive is not None:
                     state.suppressed += 1
                     state.last_initiative_suppression = (
@@ -1932,12 +1934,12 @@ async def run_brain_turn(
                     "pickup_authorized": False,
                     "verified_motion": False,
                 }
-                if res.error:
-                    entry["error"] = res.error
                 hide_data = res.local_only or (
                     not local_model
                     and res.name in {"recall", "remind", "idea"}
                 )
+                if res.error:
+                    entry["error"] = "local_tool_error" if hide_data else res.error
                 if not hide_data:
                     entry["data"] = dict(res.data)
                     if (

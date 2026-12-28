@@ -4517,6 +4517,7 @@ class PetController:
             now_wall=time.time(),
             evidence=evidence,
             dedup_window_s=dedup_window_s,
+            max_utterance_chars=getattr(constraints, "max_utterance_chars", None),
         )
 
     async def _record_transmitted_proactive_speech(
