@@ -447,7 +447,7 @@ class LocalVirtualSpeaker:
         if clip is None or clip.finished.done():
             return None
         if self.muted or self.disconnected or (clip.permitted and not clip.permitted()):
-            self._abort(robot_id)
+            self.cancel_browser_playback(robot_id)
             return None
         return clip.key
 
@@ -474,7 +474,7 @@ class LocalVirtualSpeaker:
     async def session(self, robots, *, passive: bool = False):
         yield
 
-    def _abort(self, rid: str) -> None:
+    def cancel_browser_playback(self, rid: str) -> None:
         clip = self._pending.pop(rid, None)
         if clip and not clip.finished.done():
             clip.finished.set_result(False)
@@ -485,7 +485,7 @@ class LocalVirtualSpeaker:
             self.active_robot = None
 
     async def interrupt(self, robot) -> None:
-        self._abort(robot.id if hasattr(robot, "id") else str(robot))
+        self.cancel_browser_playback(robot.id if hasattr(robot, "id") else str(robot))
 
     async def _synthesize(self, robot, text: str) -> bytes:
         url = self.settings.kokoro_url.strip().rstrip("/")
@@ -523,7 +523,7 @@ class LocalVirtualSpeaker:
         utterance_id: str | None = None,
     ) -> bool:
         rid = robot.id
-        self._abort(rid)
+        self.cancel_browser_playback(rid)
         receipt = PlaybackReceipt(
             utterance_id=utterance_id or f"utt_{uuid.uuid4().hex}",
             robot_id=rid, device_id=getattr(robot, "device_id", "") or rid,

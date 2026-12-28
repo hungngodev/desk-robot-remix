@@ -1932,10 +1932,10 @@ class PetController:
         self._direct_vision_requests -= 1
 
     async def _cancel_speech(self, robot_id: str) -> None:
-        if self.settings.virtual_interactive:
-            interrupt = getattr(self.conversation.speaker, "interrupt", None)
-            if interrupt is not None:
-                await interrupt(self.settings.robot(robot_id))
+        speaker = getattr(self.conversation, "speaker", None)
+        cancel_clip = getattr(speaker, "cancel_browser_playback", None)
+        if cancel_clip is not None:
+            cancel_clip(robot_id)
         task = self._active_speech_task_for(robot_id)
         if task is None:
             candidate = self._speech_task
