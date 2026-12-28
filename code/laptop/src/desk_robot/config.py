@@ -36,7 +36,7 @@ DEFAULT_MODEL_NAME = "qwen3:8b"
 
 
 def is_local_endpoint(url: str) -> bool:
-    """True only for localhost, 127.0.0.1, ::1, or *.local hostnames."""
+    """Return whether the model endpoint names this machine's loopback interface."""
     if not isinstance(url, str) or not url.strip():
         return False
     try:
@@ -46,7 +46,7 @@ def is_local_endpoint(url: str) -> bool:
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         return False
     host = parsed.hostname.rstrip(".").casefold()
-    if host == "localhost" or (host.endswith(".local") and len(host) > len(".local")):
+    if host == "localhost":
         return True
     try:
         addr = ip_address(host)
