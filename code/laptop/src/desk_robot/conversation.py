@@ -51,6 +51,10 @@ _STREAM_CLOSE_TIMEOUT_S = 0.4
 _GROUP_ACTIVITY_TIMEOUT_S = 300.0
 
 
+class SpeechPermissionRevoked(RuntimeError):
+    """The conversation owner observed a revoked speech grant during delivery."""
+
+
 async def _bounded_speaker_abort(
     interrupt,
     robot: RobotConfig,
@@ -712,7 +716,7 @@ class Conversation:
         without an explicit permission-aware capability before any PCM send.
         """
         if permission_check is not None and not permission_check():
-            raise RuntimeError("Speech permission revoked before transmission")
+            raise SpeechPermissionRevoked("Speech permission revoked before transmission")
         aware = getattr(self.speaker, "supports_permission_checks", False) is True
         if self.settings.mode == "hardware" and not aware:
             raise RuntimeError("Hardware speaker lacks permission-aware speech contract")
@@ -758,7 +762,7 @@ class Conversation:
         else:
             await self.speaker.say(robot, text)
         if permission_check is not None and not permission_check():
-            raise RuntimeError("Speech permission revoked during transmission")
+            raise SpeechPermissionRevoked("Speech permission revoked during transmission")
         return True
 
     def _group_memory_label(self, entry: Memory) -> str:
@@ -1847,7 +1851,7 @@ class Conversation:
                         # Simulated and alternate speakers may yield during say.
                         # Never report a completed proactive remark after opt-out.
                         if permission_check is not None and not permission_check():
-                            raise RuntimeError(
+                            raise SpeechPermissionRevoked(
                                 "Proactive speech permission revoked during transmission"
                             )
                         if on_transmitted is not None:
