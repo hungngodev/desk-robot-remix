@@ -1131,13 +1131,14 @@ async def test_speech_adapters_fail_closed_hardening(tmp_path):
 
 
 async def test_q8_kokoro_head_speaker_playback_completed_seq_and_wrap(tmp_path, monkeypatch):
-    """KokoroHeadSpeaker confirms playback only on monotonic or wrapped seq advance."""
+    """Head-wide progress is not an utterance-correlated reminder receipt."""
     from desk_robot.conversation import KokoroHeadSpeaker
 
     monkeypatch.setenv("DESK_ROBOT_SPEECH_TOKEN", "s" * 40)
     settings = _make_settings(tmp_path)
     robot = settings.robot("robot-01")
     seq_queue: list[int] = []
+    speech_submissions: list[str] = []
 
     class SeqHead:
         async def status(self):
@@ -1157,6 +1158,7 @@ async def test_q8_kokoro_head_speaker_playback_completed_seq_and_wrap(tmp_path, 
                 "passive": body.get("passive", False),
             })
         assert request.url.path.endswith("/speak")
+        speech_submissions.append(body["text"])
         return httpx.Response(200, json={
             "device_id": body["device_id"],
             "transmitted": True,
@@ -1182,7 +1184,7 @@ async def test_q8_kokoro_head_speaker_playback_completed_seq_and_wrap(tmp_path, 
         )
         pet.voice_monitor_ready = True
         try:
-            # Case A: monotonic advance (10 -> 11) -> confirmed -> standing intent delivered.
+            # Case A: a head-wide advance is visible, but does not confirm the reminder.
             seq_queue.extend([10, 11])
             intent_ok = memory.create_standing_intent(
                 "robot-01", "observation", "blue keys", "Grab your blue keys.",
@@ -1190,11 +1192,16 @@ async def test_q8_kokoro_head_speaker_playback_completed_seq_and_wrap(tmp_path, 
             delivered = await match_and_deliver_standing_intents(
                 pet, "robot-01", "spotted blue keys",
             )
-            assert delivered == [intent_ok.id]
+            assert delivered == []
             assert speaker.last_playback_confirmed_for("robot-01") is True
-            assert memory.get_standing_intent(intent_ok.id).state == "delivered"
+            assert speaker.last_playback_receipt_for("robot-01").status == "transmitted"
+            assert memory.get_standing_intent(intent_ok.id).state == "ambiguous"
+            assert await match_and_deliver_standing_intents(
+                pet, "robot-01", "spotted blue keys",
+            ) == []
+            assert speech_submissions == ["Grab your blue keys."]
 
-            # Case B: uint32 wraparound (0xFFFFFFFF -> 0) -> confirmed.
+            # Case B: uint32 wraparound still counts as generic head progress.
             seq_queue.extend([0xFFFFFFFF, 0])
             async with speaker.session([robot]):
                 await speaker.say(robot, "Wrap check.")
