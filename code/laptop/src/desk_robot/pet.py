@@ -201,6 +201,7 @@ from .sensor_event_contract import (
     ProactiveToolReceipt,
     is_external_sound_report,
     is_finite_number,
+    is_independent_nonvisual_observation,
     touch_burst_summary,
 )
 from .side_ranging import SIDE_NAMES, SideRangeCalibration, SideRangeEvents
@@ -3833,13 +3834,7 @@ class PetController:
                     else:
                         timeline = [
                             item for item in raw
-                            if (item.get("channel") == "sensor"
-                                and (item.get("source") in {"wroom_event", "wroom_sensed_event"}
-                                     or is_external_sound_report(item)))
-                            or (item.get("channel") == "sensor_history"
-                                and item.get("source") == "wroom_event_history")
-                            or (item.get("channel") == "room_station"
-                                and item.get("shared_not_robot_eyewitness") is True)
+                            if is_independent_nonvisual_observation(item)
                         ]
                         # The hub already bounds and prioritizes these 16 cues.
                         # A second recency slice can evict its reserved fault.
