@@ -638,7 +638,7 @@ class PetController:
         heads: dict[str, Head],
         conversation: Conversation,
         memory: MemoryStore,
-        scene: SceneComparator,
+        scene: SceneComparator | None,
         *,
         interval: float = 1.2,
         speech_cooldown: float = 0.0,
@@ -1646,7 +1646,8 @@ class PetController:
         state.last_error = None
         if self._activity_task is None or self._activity_task.done():
             self._activity_task = asyncio.create_task(self._activity_loop())
-        state.task = asyncio.create_task(self._observe(robot_id, state.generation))
+        if self.scene is not None:
+            state.task = asyncio.create_task(self._observe(robot_id, state.generation))
         if callable(getattr(self.heads[robot_id], "status", None)):
             # Poll the same WROOM UART status independently from slow VLM,
             # camera capture and TTS. No second firmware or transport owner.
