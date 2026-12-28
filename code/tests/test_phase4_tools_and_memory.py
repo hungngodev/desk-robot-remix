@@ -323,7 +323,7 @@ async def test_look_revoked_mid_inference_and_express_display_status(tmp_path):
         started = asyncio.Event()
         release = asyncio.Event()
 
-        async def look(robot_id, question, *, turn_is_current):
+        async def look(robot_id, question, *, turn_is_current, retain_evidence=None):
             assert robot_id == "robot-01" and question
             assert turn_is_current()
             started.set()
@@ -378,10 +378,12 @@ async def test_direct_physical_brain_look_passes_current_voice_session_to_owner(
         checked.append(True)
         return True
 
-    async def look(robot_id, question, *, turn_is_current):
+    async def look(robot_id, question, *, turn_is_current, retain_evidence=None):
         assert robot_id == "robot-01" and question == "What is on the desk?"
         before_owner = len(checked)
         assert turn_is_current() and len(checked) == before_owner + 1
+        assert retain_evidence is not None
+        retain_evidence(lambda: True)
         originals.append("authorized")
         return {
             "answer": "There is a blue book.",
