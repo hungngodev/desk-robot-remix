@@ -12,7 +12,7 @@ Run development commands from this folder. From the repository root, use
 `uv sync --extra dev --python 3.11 --locked`, then run the local baseline with
 `uv run --no-sync pytest -q -ra`. The summary shows skip reasons; it does not
 make skipped tests fail.
-See the [firmware build guide](../docs/guides/build.md) for board-specific steps.
+See the [handbook](../docs/README.md) and [hardware reference](../docs/HARDWARE.md) for board-specific steps.
 
 ## Launch one virtual pet locally
 
@@ -48,52 +48,29 @@ From `code/`, run `uv run --no-sync pytest -q -ra tests firmware/head/tests`.
 Report missing fixtures and skipped checks. A skipped required test leaves
 that coverage unverified. Host results do not cover the firmware builds.
 
-Read the [handbook](../docs/README.md) for the build order, parts and
-[physical trial records](../docs/records/verification.md).
+Read the [handbook](../docs/README.md) for the build order, parts, [brain guide](../docs/BRAIN.md), and
+[physical trial records](../docs/records/physical-trials.csv).
 
-## Generated records
+## Verification & hardware checks
 
-After the locked setup above, run these from `code/` for read-only views.
-
-```sh
-uv run --no-sync python scripts/procurement_release.py --format first-robot-markdown
-uv run --no-sync python scripts/procurement_release.py --format pilot-cart-markdown
-uv run --no-sync python scripts/procurement_release.py --format markdown
-uv run --no-sync python scripts/procurement_release.py --format csv
-uv run --no-sync python scripts/emit_wiring_manifest.py
-```
-
-The machine plan owns component allocation. CI compares the generated shopping
-views with their tracked copies. Follow the current [verification workflow](../.github/workflows/host-verification.yml)
-for the locked dependencies, OpenCV fixture, sanitizer and firmware commands.
-
-## Updating generated shopping views
-
-After the locked setup above, run from `code/`.
-Generate both views before replacing either tracked output; a generator failure
-keeps the existing records intact.
+After the locked setup above, run these from `code/`:
 
 ```sh
-(
-set -eu
-tmp_md=''
-tmp_csv=''
-trap 'rm -f "$tmp_md" "$tmp_csv"' EXIT
-tmp_md="$(mktemp ../docs/hardware/.complete-shopping-checklist.md.XXXXXX)"
-tmp_csv="$(mktemp ../docs/hardware/.fleet-components.csv.XXXXXX)"
-uv run --no-sync python scripts/procurement_release.py --format markdown > "$tmp_md"
-uv run --no-sync python scripts/procurement_release.py --format csv > "$tmp_csv"
-if mv "$tmp_md" ../docs/hardware/complete-shopping-checklist.md &&
-   mv "$tmp_csv" ../docs/hardware/fleet-components.csv &&
-   uv run --no-sync python -m pytest tests/test_procurement_release.py; then
-    :
-else
-    printf '%s\n' 'Review both generated files; restore or regenerate the pair before committing.' >&2
-    exit 1
-fi
-)
+# Restore pinned Xiaozhi source checkouts (required for full host tests & Sense builds)
+uv run --no-sync python scripts/restore_upstreams.py
+
+# Run verification suites (python, body, wroom, sense, room, dock, or all)
+uv run --no-sync python scripts/verify_system.py --suite body --report /tmp/body-report.json
+
+# Read-only WROOM USB inspection (motors disconnected / on stand)
+uv run --no-sync python scripts/serial_bench.py --port /dev/ttyUSB0 --inspect --samples 10
+
+# Inspect selected interaction outcomes and long-term projects
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet projects robot-01
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet inspect-outcome robot-01 <outcome_id>
 ```
 
-Each replacement is atomic separately; the pair is not a transaction. A move or
-post-replacement validation failure requires reviewing both files. Preserve intended
-edits before restoring from Git, or fix the cause and rerun the complete block.
+The machine plan [full-feature-plan.json](../docs/hardware/full-feature-plan.json) and
+[wiring.md](../docs/hardware/wiring.md) own component allocation and pin/bus/power wiring.
+Follow the current [verification workflow](../.github/workflows/host-verification.yml)
+for the locked dependencies, OpenCV fixture, sanitizer, and firmware build commands.
