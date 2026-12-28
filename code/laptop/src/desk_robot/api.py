@@ -1097,7 +1097,7 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
             if not motion_enabled:
                 await coordinator().stop(robot_id)
         media_status = (
-            media.status(robot_id, vision_model=settings.vision_model)
+            media.status(robot_id, vision_model=settings.local_vision_model)
             if media is not None
             else {
                 "camera_enabled": bool(settings.camera_enabled),
