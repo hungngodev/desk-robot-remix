@@ -592,7 +592,7 @@ def build_working_context(
         if intents:
             raw["standing_intents"] = intents
     if tool_summaries:
-        raw["tool_results"] = [dict(item) for item in tool_summaries]
+        raw["tool_results"] = _strip_expired_fuel_from_summaries(host, robot_id, tool_summaries)
     if include_private is None:
         return redact_context_for_endpoint(raw, endpoint_url=endpoint_url)
     return raw
@@ -1778,44 +1778,45 @@ def _strip_expired_fuel_from_summaries(
     host: Any,
     robot_id: str,
     tool_summaries: Sequence[Mapping[str, object]],
-    evidence: Any,
 ) -> list[dict[str, object]]:
-    """Strip expired fuel_gauge fields from inspect tool summaries before model re-entry."""
-    if evidence is None:
-        return [dict(item) for item in tool_summaries]
-    receipt = getattr(evidence, "receipt", None)
-    if not isinstance(receipt, Mapping) or "fuel_age_s" not in receipt:
-        return [dict(item) for item in tool_summaries]
-    elapsed = host._observation_age_s(
-        getattr(evidence, "received_at", None),
-        getattr(evidence, "received_continuous_at", None),
-    )
-    if (
-        elapsed is not None
-        and float(getattr(evidence, "source_age_s", 0.0)) + elapsed
-        < FUEL_SAMPLE_MAX_AGE_MS / 1000
-    ):
-        return [dict(item) for item in tool_summaries]
+    """Remove only expired fuel fields from each inspect receipt at model re-entry."""
     cleaned: list[dict[str, object]] = []
     for item in tool_summaries:
         entry = dict(item)
-        data = entry.get("data")
-        if entry.get("name") == "inspect" and isinstance(data, Mapping) and "fuel_age_s" in data:
-            inner = data.get("data")
-            siblings = (
-                {k: v for k, v in inner.items() if k != "fuel_gauge"}
-                if isinstance(inner, Mapping)
-                else {}
-            )
-            if siblings:
-                updated = {k: v for k, v in data.items() if k != "fuel_age_s"}
-                updated["data"] = siblings
-                entry["data"] = updated
-            else:
-                entry["data"] = unavailable_proactive_aux(
-                    robot_id, reason="no_fresh_optional_evidence",
-                )
         cleaned.append(entry)
+        data = entry.get("data")
+        if (
+            entry.get("name") != "inspect"
+            or not isinstance(data, Mapping)
+            or "fuel_age_s" not in data
+        ):
+            continue
+        spent = data["fuel_age_s"]
+        try:
+            elapsed = host._observation_age_s(
+                data.get("received_at"), data.get("received_continuous_at"),
+            )
+        except OSError:
+            elapsed = None
+        if (
+            elapsed is not None and is_valid_clock_sample(spent)
+            and spent + elapsed < FUEL_SAMPLE_MAX_AGE_MS / 1000
+        ):
+            continue
+        inner = data.get("data")
+        siblings = (
+            {k: v for k, v in inner.items() if k != "fuel_gauge"}
+            if isinstance(inner, Mapping)
+            else {}
+        )
+        if siblings:
+            updated = {k: v for k, v in data.items() if k != "fuel_age_s"}
+            updated["data"] = siblings
+            entry["data"] = updated
+        else:
+            entry["data"] = unavailable_proactive_aux(
+                robot_id, reason="no_fresh_optional_evidence",
+            )
     return cleaned
 
 
@@ -2145,9 +2146,6 @@ async def run_brain_turn(
                 if refreshed is not None:
                     interaction_override = refreshed
                     evidence.refresh_fuel = None
-            summaries = _strip_expired_fuel_from_summaries(
-                host, robot_id, tool_summaries, evidence,
-            )
             return build_working_context(
                 host,
                 robot_id,
@@ -2156,7 +2154,7 @@ async def run_brain_turn(
                 active_target=active_turn.active_target,
                 is_directed=active_turn.is_directed,
                 turn_generation=start_gen,
-                tool_summaries=summaries,
+                tool_summaries=tool_summaries,
                 proactive=proactive,
                 interaction_override=interaction_override,
                 local_time_override=turn_local_time,
