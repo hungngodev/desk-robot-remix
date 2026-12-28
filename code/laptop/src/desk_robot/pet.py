@@ -1887,11 +1887,15 @@ class PetController:
         self._clear_deferred_speech(state)
         self._cancel_face_cue(state)
         head = self.heads.get(robot_id)
-        if head is not None and getattr(head, "provenance_source", None) == "virtual":
+        if (
+            self.settings.mode == "simulation"
+            and head is not None
+            and getattr(head, "provenance_source", None) == "virtual"
+        ):
             face_fn = getattr(head, "face_event", None)
             if callable(face_fn):
                 try:
-                    await face_fn("face_listening")
+                    await asyncio.wait_for(face_fn("face_listening"), timeout=0.05)
                 except Exception:
                     pass
         self._group_last_spoken = time.monotonic()
