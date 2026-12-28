@@ -2108,17 +2108,27 @@ class MemoryStore:
             if results:
                 returned_ids = [entry.event_id for entry in results]
                 marks = ",".join("?" for _ in returned_ids)
-                db.execute(
-                    f"""UPDATE memories
-                        SET last_access_at = ?,
-                            access_count = COALESCE(access_count, 1) + 1
-                        WHERE event_id IN ({marks})
-                          AND NOT EXISTS (
-                            SELECT 1 FROM deleted_episode_ids d
-                            WHERE d.event_id = memories.event_id
-                          )""",
-                    (now, *returned_ids),
-                )
+                # Access history informs later ranking but must not delay this recall.
+                # This connection is dedicated to this call; leave normal read waits intact.
+                db.execute("PRAGMA busy_timeout=0")
+                try:
+                    with db:
+                        db.execute(
+                            f"""UPDATE memories
+                                SET last_access_at = ?,
+                                    access_count = COALESCE(access_count, 1) + 1
+                                WHERE event_id IN ({marks})
+                                  AND NOT EXISTS (
+                                    SELECT 1 FROM deleted_episode_ids d
+                                    WHERE d.event_id = memories.event_id
+                                  )""",
+                            (now, *returned_ids),
+                        )
+                except sqlite3.OperationalError as error:
+                    # The transaction context also rolls back a contended commit.
+                    code = getattr(error, "sqlite_errorcode", 0) & 0xFF
+                    if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                        raise
         return results
 
     def reserve_core_fact_mutation(
