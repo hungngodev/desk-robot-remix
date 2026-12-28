@@ -58,6 +58,7 @@ from .sensor_event_contract import (
     TOUCH_EVENT_KINDS,
     is_int_in_range,
 )
+from .simulator import LocalVirtualSpeaker
 from .sleep_clock import continuous_monotonic, is_valid_clock_sample
 from .transport import HeadError
 from .vision import SceneChange
@@ -2108,11 +2109,14 @@ async def run_brain_turn(
         interaction_override: Any = None
         evidence = proactive.evidence if proactive is not None else None
 
-        # The native speaker has a separate final pre-submit admission hook.
-        # Other speakers keep the existing continuous visual permission check.
-        native_visual_admission = (
-            proactive is None and host.settings.mode == "hardware"
-            and isinstance(host.conversation.speaker, KokoroHeadSpeaker)
+        speaker = host.conversation.speaker
+        browser_speech = (
+            host.settings.mode == "simulation" and isinstance(speaker, LocalVirtualSpeaker)
+        )
+        # Age guards admission; an already handed-off clip remains subject to consent.
+        visual_admission = proactive is None and (
+            browser_speech
+            or (host.settings.mode == "hardware" and isinstance(speaker, KokoroHeadSpeaker))
         )
 
         def _reply_owner_current() -> bool:
@@ -2218,7 +2222,7 @@ async def run_brain_turn(
         def _visual_silence(*, submitted: bool = False) -> BrainDecision:
             current_rows: tuple[dict[str, object], ...] = ()
             if (
-                native_visual_admission and _reply_owner_current()
+                visual_admission and _reply_owner_current()
                 and _vision_current(require_freshness=False)
             ):
                 # Other reads can be acknowledged without reissuing their data.
@@ -2244,7 +2248,7 @@ async def run_brain_turn(
                 available_tools = _round_available_tools(allow_tools)
                 # Working context can spend the remaining Look lifetime in SQLite.
                 if (
-                    native_visual_admission and (look_summaries or pending_looks)
+                    visual_admission and (look_summaries or pending_looks)
                     and not _turn_permitted()
                 ):
                     return None
@@ -2411,7 +2415,7 @@ async def run_brain_turn(
                 allow_tools=(round_idx + 1) < max_tool_rounds,
             )
             if decision is None:
-                if native_visual_admission and not _vision_current():
+                if visual_admission and not _vision_current():
                     return _visual_silence()
                 return _silence(state.last_initiative_suppression or "expired", action="tool")
             if turn_state.generation != start_gen:
@@ -2665,7 +2669,7 @@ async def run_brain_turn(
                     return False
                 return (
                     not host._closed
-                    and _vision_current(require_freshness=not native_visual_admission)
+                    and _vision_current(require_freshness=not visual_admission)
                     and host.conversation.stop_generation == stop_gen
                     and not host_stopped(host, robot_id)
                     and not host._quiet_hours_active()
@@ -2673,7 +2677,7 @@ async def run_brain_turn(
                     and (active_turn.is_directed or not host.is_quiet(robot_id))
                 )
 
-            if still_valid() and (not native_visual_admission or _vision_current()):
+            if still_valid() and (not visual_admission or _vision_current()):
                 try:
                     sent = await conversation.say_proactive(
                         robot,
@@ -2681,15 +2685,19 @@ async def run_brain_turn(
                         permission_check=still_valid,
                         admission_check=(
                             _vision_current
-                            if native_visual_admission and (look_summaries or pending_looks)
+                            if visual_admission and (look_summaries or pending_looks)
                             else None
                         ),
                         deliberate=active_turn.is_directed,
                     )
                 except SpeechPermissionRevoked:
-                    if not owner_revoked or conversation.speaker_stop_unconfirmed:
+                    if conversation.speaker_stop_unconfirmed:
                         raise
-                    return _silence("interrupted", action=decision.action)
+                    if owner_revoked:
+                        return _silence("interrupted", action=decision.action)
+                    if browser_speech and not _vision_current(require_freshness=False):
+                        return _visual_silence()
+                    raise
                 outcome_label = "spoken" if sent else "suppressed"
             else:
                 outcome_label = "suppressed"
@@ -2701,7 +2709,7 @@ async def run_brain_turn(
             _append_conversation_history(host, robot_id, role="user", text=active_turn.text)
             if outcome_label == "spoken" and speak_text:
                 _append_conversation_history(host, robot_id, role="assistant", text=speak_text)
-        if native_visual_admission and not _vision_current():
+        if visual_admission and not _vision_current():
             return _visual_silence(submitted=outcome_label == "spoken")
         final_target = (
             decision.active_target
