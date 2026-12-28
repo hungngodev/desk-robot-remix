@@ -6,6 +6,8 @@ camera, microphone, quiet-hour, budget, or cutoff permissions.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import sqlite3
 import uuid
 from collections.abc import Callable
@@ -129,6 +131,39 @@ class ConstraintsUpdateRequest(BaseModel):
         default=None, gt=0.0, le=3600.0, allow_inf_nan=False,
     )
     note: str = Field(default="constraints_update", max_length=200)
+
+
+class PermissionsUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    camera_enabled: bool | None = None
+    mic_enabled: bool | None = None
+    motion_enabled: bool | None = None
+
+
+class MediaSourceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source: Literal["none", "virtual_desk", "webcam"]
+
+
+class MediaFrameRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source: Literal["virtual_desk", "webcam"]
+    jpeg_base64: str = Field(min_length=4, max_length=3_000_000)
+    expected_epoch: int | None = Field(default=None, strict=True, ge=1)
+
+
+class MediaAudioRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    format: Literal["pcm16", "wav"] = "pcm16"
+    sample_rate: int = Field(strict=True, ge=8000, le=48000)
+    channels: int = Field(default=1, strict=True, ge=1, le=2)
+    data_base64: str = Field(min_length=4, max_length=1_500_000)
+
+
+class MediaFaultRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    capability: Literal["mic", "camera", "vision_model", "speech"]
+    reason: str | None = Field(default=None, max_length=120)
 
 
 def _serialize_behavior(profile: BehaviorProfile) -> dict[str, object]:
@@ -479,12 +514,10 @@ def register_pet_routes(
         run_turn = getattr(pet, "run_brain_turn", None)
         if pet is None or not callable(run_turn):
             raise HTTPException(503, "Pet brain controller unavailable")
-        turn_states = getattr(pet, "turn_states", {})
-        current_gen = turn_states[robot_id].generation if robot_id in turn_states else 0
         turn_event_id = request.event_id or f"turn_{uuid.uuid4().hex[:12]}"
         turn = InteractionTurn(
             robot_id=robot_id,
-            turn_generation=current_gen,
+            turn_generation=0,
             role=request.role,
             text=request.text,
             priority=request.priority,
@@ -514,6 +547,7 @@ def register_pet_routes(
                 {"call_id": c.call_id, "name": c.name, "arguments": dict(c.arguments)}
                 for c in decision.tool_calls
             ],
+            "tool_results": [dict(item) for item in decision.tool_results],
             "motor_authorized": False,
         }
 
@@ -579,6 +613,7 @@ def register_pet_routes(
                 {"call_id": c.call_id, "name": c.name, "arguments": dict(c.arguments)}
                 for c in decision.tool_calls
             ],
+            "tool_results": [dict(item) for item in decision.tool_results],
             "motor_authorized": False,
             "pickup_authorized": False,
         }
@@ -770,3 +805,161 @@ def register_pet_routes(
             "local_only": True,
             "motor_authorized": False,
         }
+
+    def _media_status(active_runtime: object, active_settings: Settings, robot_id: str) -> dict:
+        media = getattr(active_runtime, "virtual_media", None)
+        if media is not None:
+            return media.status(robot_id, vision_model=active_settings.vision_model)
+        return {
+            "camera_enabled": bool(active_settings.camera_enabled),
+            "camera_capture_active": False,
+            "camera_available": bool(active_settings.voice_vision_tools_enabled),
+            "mic_enabled": bool(active_settings.mic_enabled),
+            "mic_available": bool(active_settings.mic_enabled),
+            "vision_available": bool(active_settings.vision_model.strip()),
+            "speech_available": True,
+            "typed_chat_available": True,
+            "face_available": True,
+            "source": "none",
+            "source_epoch": 0,
+        }
+
+    @app.get("/v1/pet/{robot_id}/permissions", dependencies=[Depends(op_dep)])
+    async def get_pet_permissions(robot_id: str):
+        active_runtime, active_settings, memory = _resolve_runtime_and_settings(
+            app, runtime, settings,
+        )
+        robot = _require_robot(active_settings, memory, robot_id)
+        pet = getattr(active_runtime, "pet", None)
+        return {
+            "robot_id": robot_id,
+            "camera_enabled": bool(active_settings.camera_enabled),
+            "mic_enabled": bool(active_settings.mic_enabled),
+            "motion_enabled": bool(robot.motion_enabled) if robot is not None else False,
+            "motion_resets_on_restart": True,
+            "quiet": bool(pet.is_quiet(robot_id)) if pet is not None else False,
+            "media": _media_status(active_runtime, active_settings, robot_id),
+        }
+
+    @app.post("/v1/pet/{robot_id}/permissions", dependencies=[Depends(op_dep)])
+    async def update_pet_permissions(robot_id: str, request: PermissionsUpdateRequest):
+        active_runtime, active_settings, memory = _resolve_runtime_and_settings(
+            app, runtime, settings,
+        )
+        robot = _require_robot(active_settings, memory, robot_id)
+        media = getattr(active_runtime, "virtual_media", None)
+        if request.camera_enabled is not None:
+            active_settings.camera_enabled = request.camera_enabled
+            active_settings.voice_vision_tools_enabled = request.camera_enabled
+            if media is not None:
+                media.set_camera_enabled(robot_id, request.camera_enabled)
+        if request.mic_enabled is not None:
+            active_settings.mic_enabled = request.mic_enabled
+            if media is not None:
+                media.set_mic_enabled(robot_id, request.mic_enabled)
+        if request.motion_enabled is not None and robot is not None:
+            robot.motion_enabled = request.motion_enabled
+            if not request.motion_enabled:
+                coord = getattr(active_runtime, "coordinator", None)
+                if coord is not None and callable(getattr(coord, "stop", None)):
+                    await coord.stop(robot_id)
+        pet = getattr(active_runtime, "pet", None)
+        return {
+            "robot_id": robot_id,
+            "camera_enabled": bool(active_settings.camera_enabled),
+            "mic_enabled": bool(active_settings.mic_enabled),
+            "motion_enabled": bool(robot.motion_enabled) if robot is not None else False,
+            "motion_resets_on_restart": True,
+            "quiet": bool(pet.is_quiet(robot_id)) if pet is not None else False,
+            "media": _media_status(active_runtime, active_settings, robot_id),
+        }
+
+    @app.post("/v1/pet/{robot_id}/media/source", dependencies=[Depends(op_dep)])
+    async def set_pet_media_source(robot_id: str, request: MediaSourceRequest):
+        active_runtime, active_settings, memory = _resolve_runtime_and_settings(
+            app, runtime, settings,
+        )
+        _require_robot(active_settings, memory, robot_id)
+        media = getattr(active_runtime, "virtual_media", None)
+        if media is None:
+            raise HTTPException(503, "Virtual media hub unavailable")
+        return media.set_source(robot_id, request.source)
+
+    @app.post("/v1/pet/{robot_id}/media/frame", dependencies=[Depends(op_dep)])
+    async def ingest_pet_media_frame(robot_id: str, request: MediaFrameRequest):
+        active_runtime, active_settings, memory = _resolve_runtime_and_settings(
+            app, runtime, settings,
+        )
+        _require_robot(active_settings, memory, robot_id)
+        media = getattr(active_runtime, "virtual_media", None)
+        if media is None:
+            raise HTTPException(503, "Virtual media hub unavailable")
+        try:
+            raw = base64.b64decode(request.jpeg_base64, validate=True)
+            frame = media.ingest_frame(
+                robot_id, raw, source=request.source, expected_epoch=request.expected_epoch,
+            )
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except (binascii.Error, ValueError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {
+            "accepted": True,
+            "source": frame.source,
+            "source_epoch": frame.source_epoch,
+            "width": frame.width,
+            "height": frame.height,
+            "can_locate_on_virtual_desk": media.can_locate_on_virtual_desk(robot_id, frame),
+        }
+
+    @app.post("/v1/pet/{robot_id}/media/audio", dependencies=[Depends(op_dep)])
+    async def ingest_pet_media_audio(robot_id: str, request: MediaAudioRequest):
+        active_runtime, active_settings, memory = _resolve_runtime_and_settings(
+            app, runtime, settings,
+        )
+        _require_robot(active_settings, memory, robot_id)
+        media = getattr(active_runtime, "virtual_media", None)
+        if media is None:
+            raise HTTPException(503, "Virtual media hub unavailable")
+        try:
+            raw = base64.b64decode(request.data_base64, validate=True)
+            receipt = media.ingest_audio_chunk(
+                robot_id,
+                raw,
+                sample_rate=request.sample_rate,
+                channels=request.channels,
+                fmt=request.format,
+            )
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except (binascii.Error, ValueError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if receipt.speech_detected:
+            pet = getattr(active_runtime, "pet", None)
+            if pet is not None and callable(getattr(pet, "interrupt", None)):
+                await pet.interrupt(robot_id)
+            coord = getattr(active_runtime, "coordinator", None)
+            head = coord.heads.get(robot_id) if coord is not None else None
+            face_fn = getattr(head, "face_event", None) if head is not None else None
+            if callable(face_fn):
+                await face_fn("face_listening")
+        return {
+            "accepted": True,
+            "sample_rate": receipt.sample_rate,
+            "num_samples": receipt.num_samples,
+            "rms": round(receipt.rms, 2),
+            "speech_detected": receipt.speech_detected,
+        }
+
+    @app.post("/v1/pet/{robot_id}/media/fault", dependencies=[Depends(op_dep)])
+    async def set_pet_media_fault(robot_id: str, request: MediaFaultRequest):
+        active_runtime, active_settings, memory = _resolve_runtime_and_settings(
+            app, runtime, settings,
+        )
+        _require_robot(active_settings, memory, robot_id)
+        media = getattr(active_runtime, "virtual_media", None)
+        if media is None:
+            raise HTTPException(503, "Virtual media hub unavailable")
+        if request.reason is None:
+            return media.clear_fault(robot_id, request.capability)
+        return media.report_fault(robot_id, request.capability, request.reason)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import threading
 import time
 from contextlib import contextmanager
@@ -22,6 +23,7 @@ from .operations import bounded_head_reply as _bounded_head_reply
 from .pet import PetController
 from .room_station import RoomObservation, RoomSerialFeed, fresh_room_summary
 from .simulator import (
+    LocalVirtualSpeaker,
     SimulatedChat,
     SimulatedHead,
     SimulatedScene,
@@ -32,6 +34,7 @@ from .sleep_clock import continuous_monotonic, validate_elapsed_with_sleep
 from .soil_calibration import SoilCalibration
 from .spatial_runtime import SpatialRuntime
 from .transport import HttpHead
+from .virtual_media import VirtualMediaHub
 from .vision import OllamaScene, YoloWorldVision
 
 _MONITOR_STOP_TIMEOUT_S = 0.35
@@ -85,20 +88,32 @@ class Runtime:
     tool_scheduler: AsyncToolScheduler | None = None
 
     @classmethod
-    async def create(cls, settings: Settings) -> Runtime:
+    async def create(
+        cls,
+        settings: Settings,
+        *,
+        heads: dict | None = None,
+        chat=None,
+        speaker=None,
+        scene=None,
+        vision=None,
+    ) -> Runtime:
         """Initialize durable memory off-loop before constructing async owners."""
         memory = await asyncio.to_thread(
             MemoryStore, settings.memory_dir, [r.id for r in settings.robots],
         )
-        return cls(settings, memory=memory)
+        return cls(
+            settings,
+            memory=memory,
+            heads=heads,
+            chat=chat,
+            speaker=speaker,
+            scene=scene,
+            vision=vision,
+        )
 
-    def __init__(self, settings: Settings, *, memory: MemoryStore | None = None):
-        self.settings = settings
-        # This shared client carries head, voice and model credentials.
-        # Ambient system proxies must not intercept private Mac/LAN traffic.
-        self.client = httpx.AsyncClient(trust_env=False)
-        self._camera_permission_tasks: set[asyncio.Task] = set()
-        self._camera_revoke_unconfirmed: set[str] = set()
+    @staticmethod
+    def _build_heads(settings: Settings, client: httpx.AsyncClient) -> dict:
         if settings.mode == "simulation":
             def _sim_head(robot) -> SimulatedHead:
                 if robot.calibration is None:
@@ -117,34 +132,92 @@ class Runtime:
                     lift_up=cal.lift_up,
                 )
 
-            heads = {r.id: _sim_head(r) for r in settings.robots}
-            vision, chat, speaker = SimulationVision(), SimulatedChat(), SimulatedSpeaker()
-            scene = SimulatedScene()
-        else:
-            heads = {
-                r.id: HttpHead(
-                    r, self.client, strict_capture=True, require_body_protocol=True,
-                    camera_grant=lambda: (
-                        settings.camera_consent_generation, settings.voice_vision_tools_enabled,
-                    ),
-                )
-                for r in settings.robots
-            }
-            vision = YoloWorldVision(
-                settings.vision_weights,
-                expected_sha256=getattr(settings, "vision_weights_sha256", None),
+            return {r.id: _sim_head(r) for r in settings.robots}
+        return {
+            r.id: HttpHead(
+                r, client, strict_capture=True, require_body_protocol=True,
+                camera_grant=lambda: (
+                    settings.camera_consent_generation, settings.voice_vision_tools_enabled,
+                ),
             )
-            chat = OllamaChat(settings, self.client)
-            speaker = KokoroHeadSpeaker(
+            for r in settings.robots
+        }
+
+    @staticmethod
+    def _build_chat(settings: Settings, client: httpx.AsyncClient):
+        choice = settings.chat_backend
+        if choice == "local_model" or (
+            choice == "auto" and (settings.mode == "hardware" or settings.virtual_interactive)
+        ):
+            return OllamaChat(settings, client)
+        return SimulatedChat()
+
+    @staticmethod
+    def _build_speaker(settings: Settings, client: httpx.AsyncClient, heads: dict):
+        choice = settings.speaker_backend
+        if choice == "kokoro" or (choice == "auto" and settings.mode == "hardware"):
+            return KokoroHeadSpeaker(
                 settings,
-                self.client,
+                client,
                 require_head_drain_receipt=True,
                 heads=heads,
                 playback_confirm_timeout_s=1.5,
             )
-            scene = OllamaScene(
-                self.client, url=settings.model_endpoint_url, model=settings.vision_model,
+        if choice == "virtual" or (
+            choice == "auto" and settings.mode == "simulation" and settings.virtual_interactive
+        ):
+            return LocalVirtualSpeaker(settings, client)
+        return SimulatedSpeaker()
+
+    @staticmethod
+    def _build_scene(settings: Settings, client: httpx.AsyncClient):
+        choice = settings.scene_backend
+        if choice == "local_vlm" or (
+            choice == "auto"
+            and (
+                settings.mode == "hardware"
+                or (settings.virtual_interactive and bool(settings.vision_model.strip()))
             )
+        ):
+            return OllamaScene(
+                client, url=settings.model_endpoint_url, model=settings.vision_model,
+            )
+        return SimulatedScene()
+
+    @staticmethod
+    def _build_vision(settings: Settings):
+        choice = settings.vision_backend
+        if choice == "yolo" or (choice == "auto" and settings.mode == "hardware"):
+            return YoloWorldVision(
+                settings.vision_weights,
+                expected_sha256=getattr(settings, "vision_weights_sha256", None),
+            )
+        return SimulationVision()
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        memory: MemoryStore | None = None,
+        heads: dict | None = None,
+        chat=None,
+        speaker=None,
+        scene=None,
+        vision=None,
+    ):
+        self.settings = settings
+        # This shared client carries head, voice and model credentials.
+        # Ambient system proxies must not intercept private Mac/LAN traffic.
+        self.client = httpx.AsyncClient(trust_env=False)
+        self._camera_permission_tasks: set[asyncio.Task] = set()
+        self._camera_revoke_unconfirmed: set[str] = set()
+        heads = heads if heads is not None else self._build_heads(settings, self.client)
+        vision = vision if vision is not None else self._build_vision(settings)
+        chat = chat if chat is not None else self._build_chat(settings, self.client)
+        speaker = (
+            speaker if speaker is not None else self._build_speaker(settings, self.client, heads)
+        )
+        scene = scene if scene is not None else self._build_scene(settings, self.client)
         self.memory = (
             memory if memory is not None
             else MemoryStore(settings.memory_dir, [r.id for r in settings.robots])
@@ -191,6 +264,14 @@ class Runtime:
             lambda: self._voice_turn_generations
         )
         self.pet.attention = self.attention
+        self.virtual_media: VirtualMediaHub | None = None
+        if settings.mode == "simulation":
+            self.virtual_media = VirtualMediaHub(
+                [r.id for r in settings.robots],
+                camera_enabled=settings.camera_enabled,
+                mic_enabled=settings.mic_enabled,
+            )
+            self.pet.virtual_media = self.virtual_media
         self.multimodal: MultimodalOrchestrator | None = None
         if settings.mode == "hardware":
             # One lock serves background visual comparison and user question
@@ -239,6 +320,7 @@ class Runtime:
         self._voice_stop_attempt = 0
         self._voice_stop_unconfirmed = False
         self._voice_speech_active: set[str] = set()
+        self._virtual_started: bool = False
 
     def _on_room_observation(
         self, observation: RoomObservation, *, epoch: int | None = None,
@@ -473,11 +555,56 @@ class Runtime:
         if callable(requester):
             await requester(robot_id, initial_low=initial_low)
 
+    def _on_optional_voice_done(self, task: asyncio.Task) -> None:
+        if self._closed:
+            return
+        cause = None if task.cancelled() else task.exception()
+        if cause is not None:
+            logging.getLogger(__name__).warning(
+                "Optional virtual voice listener stopped (%s); typed chat continues",
+                type(cause).__name__,
+            )
+
+    def _start_virtual_interactive(self) -> None:
+        """Start the single virtual interactive pet loop without touching hardware."""
+        if self._virtual_started:
+            return
+        self._virtual_started = True
+        self.pet.set_voice_monitor_ready(True)
+        has_bridge_token = bool(os.environ.get(self.settings.speech_bridge_token_env, "").strip())
+        if (
+            any(robot.device_id for robot in self.settings.robots)
+            and has_bridge_token
+            and self._voice_task is None
+        ):
+            self.voice_events = VoiceEventListener(
+                self.client,
+                url=self.settings.speech_bridge_url,
+                token=secret(self.settings.speech_bridge_token_env),
+                robot_ids={robot.id for robot in self.settings.robots},
+                on_interrupt=self._on_voice_interrupt,
+                on_global_interrupt=self._on_voice_global,
+                on_monitor_ready=self._on_voice_monitor_ready,
+                on_speech_snapshot=self._on_voice_snapshot,
+                on_voice_generations=self._on_voice_generations,
+                require_snapshot=True,
+                require_turn_generations=True,
+            )
+            self._voice_task = asyncio.create_task(self.voice_events.run())
+            self._voice_task.add_done_callback(self._on_optional_voice_done)
+        if self.settings.pet_autostart_enabled:
+            for robot in self.settings.robots:
+                self.pet.start(robot.id)
+
     async def start(self):
         """Bridge Xiaozhi's real voice interruption into Mac speech cancellation."""
         if self._closed:
             raise RuntimeError("Closed runtime cannot restart voice listeners")
-        if self.settings.mode != "hardware" or self._voice_task is not None:
+        if self.settings.mode == "simulation":
+            if self.settings.virtual_interactive:
+                self._start_virtual_interactive()
+            return
+        if self._voice_task is not None:
             return
         if any(getattr(robot, "dock_calibration", None) is not None
                for robot in self.settings.robots):
@@ -1178,6 +1305,7 @@ class Runtime:
 
     def _begin_shutdown(self) -> asyncio.Task:
         self._closed = True
+        self._virtual_started = False
         self._voice_turn_generations = None
         self._clear_ephemeral_heard()
         task = self._close_task

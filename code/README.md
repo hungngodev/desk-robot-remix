@@ -14,6 +14,22 @@ Run development commands from this folder. From the repository root, use
 make skipped tests fail.
 See the [firmware build guide](../docs/guides/build.md) for board-specific steps.
 
+## Launch one virtual pet locally
+
+Run the single local virtual pet (`robot-01`, Pip) with no physical hardware,
+Motion defaulting **off** on startup, and 100% local defaults (`config/virtual-pet.toml`):
+
+```sh
+uv run --no-sync desk-robot launch
+```
+
+Useful options:
+- `--check-only` — probe local model/speech readiness, auto-create missing `0600` credentials, and print status JSON without starting the server.
+- `--port <port>` — bind to another loopback port if `8765` is busy.
+- `--memory-dir <path>` — isolate virtual replay data from your owner profile.
+- `--no-browser` — start the server without opening the `/ui` view automatically.
+- `--start-ollama` — optionally start local `ollama serve` if unreachable (only session-started processes stop on exit).
+
 ## Host test coverage
 
 The baseline collects the same test directories as the **Python and head host

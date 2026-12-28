@@ -1,0 +1,708 @@
+"""Offline self-contained local face & owner controls view served at /ui.
+
+Zero external CDNs, zero operator tokens in browser HTML/JS/cookies, and strict
+session cookie + loopback Origin/Referer + CSRF checks on every /ui/api/* call.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import html
+import secrets
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Literal
+from urllib.parse import urlparse
+
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from .api_ingress import require_configured_robot
+from .brain_arbiter import PRIORITY_HUMAN_SPEECH
+from .config import Settings
+from .expression_policy import derive_expression_style
+from .proactive_brain import InteractionTurn
+
+UI_SESSION_COOKIE = "desk_robot_ui_session"
+UI_CSRF_HEADER = "x-desk-robot-ui-csrf"
+_DEFAULT_UI_SESSION_TTL_S = 1800.0
+_DEFAULT_LAUNCH_NONCE_TTL_S = 60.0
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]", "testserver"})
+
+
+@dataclass
+class _UISession:
+    session_id: str
+    csrf_token: str
+    expires_at: float
+
+
+class _UISessionStore:
+    def __init__(self, ttl_provider: Callable[[], float]) -> None:
+        self._ttl_provider = ttl_provider
+        self._sessions: dict[str, _UISession] = {}
+        self._launch_nonces: dict[str, float] = {}
+
+    def _prune(self, now: float) -> None:
+        for sid in [k for k, v in self._sessions.items() if v.expires_at <= now]:
+            self._sessions.pop(sid, None)
+        for nonce in [k for k, exp in self._launch_nonces.items() if exp <= now]:
+            self._launch_nonces.pop(nonce, None)
+
+    def mint_launch_nonce(self) -> str:
+        now = time.monotonic()
+        self._prune(now)
+        nonce = secrets.token_urlsafe(24)
+        self._launch_nonces[nonce] = now + _DEFAULT_LAUNCH_NONCE_TTL_S
+        return nonce
+
+    def consume_launch_nonce(self, nonce: str | None) -> bool:
+        if not nonce or not isinstance(nonce, str):
+            return False
+        now = time.monotonic()
+        self._prune(now)
+        exp = self._launch_nonces.pop(nonce, None)
+        return exp is not None and exp > now
+
+    def create(self) -> _UISession:
+        now = time.monotonic()
+        self._prune(now)
+        ttl = max(0.05, float(self._ttl_provider()))
+        session = _UISession(
+            session_id=secrets.token_urlsafe(24),
+            csrf_token=secrets.token_urlsafe(24),
+            expires_at=now + ttl,
+        )
+        self._sessions[session.session_id] = session
+        return session
+
+    def get(self, session_id: str | None) -> _UISession | None:
+        if not session_id or not isinstance(session_id, str):
+            return None
+        now = time.monotonic()
+        self._prune(now)
+        session = self._sessions.get(session_id)
+        if session is None or session.expires_at <= now:
+            self._sessions.pop(session_id, None)
+            return None
+        return session
+
+
+def _is_loopback_origin(value: str | None) -> bool:
+    if not value:
+        return True
+    try:
+        parsed = urlparse(value)
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").rstrip(".").casefold()
+    return parsed.scheme in ("http", "https") and host in _LOOPBACK_HOSTS
+
+
+def _require_loopback_request(request: Request) -> None:
+    origin = request.headers.get("origin")
+    if origin is not None and not _is_loopback_origin(origin):
+        raise HTTPException(403, "Cross-origin UI request forbidden")
+    referer = request.headers.get("referer")
+    if origin is None and referer is not None and not _is_loopback_origin(referer):
+        raise HTTPException(403, "Cross-origin UI referer forbidden")
+
+
+def _require_valid_session(
+    request: Request, store: _UISessionStore, *, require_csrf: bool,
+) -> _UISession:
+    _require_loopback_request(request)
+    sid = request.cookies.get(UI_SESSION_COOKIE)
+    session = store.get(sid)
+    if session is None:
+        raise HTTPException(403, "Valid local UI session required")
+    if require_csrf:
+        supplied = request.headers.get(UI_CSRF_HEADER, "")
+        if not supplied or not secrets.compare_digest(supplied, session.csrf_token):
+            raise HTTPException(403, "Missing or invalid UI CSRF token")
+    return session
+
+
+class _UITurnPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    text: str = Field(min_length=1, max_length=800)
+    event_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,96}$")
+
+
+class _UIPermissionsPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    camera_enabled: bool | None = None
+    mic_enabled: bool | None = None
+    motion_enabled: bool | None = None
+
+
+class _UIQuietPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    quiet: bool
+
+
+class _UIMediaSourcePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source: Literal["none", "virtual_desk", "webcam"]
+
+
+class _UIMediaFramePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source: Literal["virtual_desk", "webcam"]
+    jpeg_base64: str = Field(min_length=4, max_length=3_000_000)
+    expected_epoch: int | None = Field(default=None, strict=True, ge=1)
+
+
+class _UIMediaAudioPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    format: Literal["pcm16", "wav"] = "pcm16"
+    sample_rate: int = Field(strict=True, ge=8000, le=48000)
+    channels: int = Field(default=1, strict=True, ge=1, le=2)
+    data_base64: str = Field(min_length=4, max_length=1_500_000)
+
+
+def _render_ui_html(robot_id: str, robot_name: str, csrf_token: str) -> str:
+    safe_id = html.escape(robot_id, quote=True)
+    safe_name = html.escape(robot_name, quote=True)
+    safe_csrf = html.escape(csrf_token, quote=True)
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="desk-robot-csrf" content="{safe_csrf}">
+<meta name="desk-robot-id" content="{safe_id}">
+<title>{safe_name} — Local Virtual Pet</title>
+<style>
+  :root {{ color-scheme: dark; --bg:#0d1117; --panel:#161b22; --line:#30363d;
+           --fg:#e6edf3; --muted:#8b949e; --ok:#3fb950; --warn:#d29922; --stop:#f85149; }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin:0; font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+          background:var(--bg); color:var(--fg); padding:20px; max-width:920px; margin:auto; }}
+  header {{ display:flex; align-items:center; justify-content:space-between; margin-bottom:16px; }}
+  h1 {{ font-size:20px; margin:0; }}
+  .grid {{ display:grid; grid-template-columns:1fr 1fr; gap:14px; }}
+  @media (max-width:700px) {{ .grid {{ grid-template-columns:1fr; }} }}
+  .card {{ background:var(--panel); border:1px solid var(--line);
+           border-radius:10px; padding:14px; }}
+  .face-wrap {{ display:flex; flex-direction:column; align-items:center; gap:8px; }}
+  svg.oled {{ width:260px; height:128px; background:#020408; border:2px solid #263041;
+              border-radius:12px; }}
+  .eye {{ fill:#6ef7c8; transition:all .14s ease; }}
+  .led-dot {{ width:12px; height:12px; border-radius:50%;
+              background:#30363d; display:inline-block; }}
+  .row {{ display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-top:8px; }}
+  button {{ background:#21262d; color:var(--fg); border:1px solid var(--line);
+            border-radius:8px; padding:6px 12px; cursor:pointer; font:inherit; }}
+  button:hover {{ background:#30363d; }}
+  button.stop {{ background:var(--stop); border-color:var(--stop); color:#fff; font-weight:700;
+                 padding:8px 18px; }}
+  button.active {{ border-color:var(--ok); color:var(--ok); }}
+  input[type=text], select {{ background:#0d1117; color:var(--fg); border:1px solid var(--line);
+                              border-radius:8px; padding:7px 10px; font:inherit; }}
+  input[type=text] {{ flex:1; }}
+  .pill {{ font-size:12px; padding:2px 8px; border-radius:999px; border:1px solid var(--line);
+           color:var(--muted); }}
+  .pill.on {{ color:var(--ok); border-color:var(--ok); }}
+  .pill.off {{ color:var(--warn); border-color:var(--warn); }}
+  #log {{ max-height:220px; overflow:auto; margin-top:10px;
+          display:flex; flex-direction:column; gap:6px; }}
+  .msg {{ padding:8px 10px; border-radius:8px; background:#0d1117; border:1px solid var(--line); }}
+  .meta {{ font-size:12px; color:var(--muted); }}
+  input[type=range] {{ width:100%; }}
+</style>
+</head>
+<body>
+<header>
+  <div><h1>{safe_name} <span class="meta">({safe_id} · local virtual pet)</span></h1>
+       <div class="meta">Motion resets OFF on restart · Zero cloud APIs ·
+       Zero operator token in browser</div></div>
+  <button id="stopBtn" class="stop" type="button">STOP</button>
+</header>
+
+<div class="grid">
+  <section class="card face-wrap">
+    <svg class="oled" viewBox="0 0 260 128" aria-label="Virtual OLED Face">
+      <rect id="eyeL" class="eye" x="58" y="42" width="46" height="44" rx="14"></rect>
+      <rect id="eyeR" class="eye" x="156" y="42" width="46" height="44" rx="14"></rect>
+    </svg>
+    <div class="row">
+      <span id="faceLabel" class="pill">face: neutral</span>
+      <span id="targetLabel" class="pill">target: none</span>
+      <span id="jobLabel" class="pill">job: idle</span>
+      <span class="led-dot" id="previewLed" title="Preview accent LED"></span>
+    </div>
+  </section>
+
+  <section class="card">
+    <strong>Owner Controls &amp; Permissions</strong>
+    <div class="row">
+      <button id="camBtn" type="button">Camera</button>
+      <button id="micBtn" type="button">Mic</button>
+      <button id="motionBtn" type="button">Motion</button>
+      <button id="quietBtn" type="button">Quiet</button>
+    </div>
+    <div class="row">
+      <label class="meta" for="sourceSel">Input source:</label>
+      <select id="sourceSel">
+        <option value="virtual_desk">virtual_desk</option>
+        <option value="webcam">webcam</option>
+        <option value="none">none</option>
+      </select>
+    </div>
+    <div class="row" id="indicators"></div>
+    <div class="row">
+      <button id="browserMicBtn" type="button">Start Browser Mic</button>
+      <button id="browserCamBtn" type="button">Send Webcam Frame</button>
+      <video id="webcamPreview" autoplay muted playsinline
+             style="display:none;width:120px;border-radius:6px"></video>
+    </div>
+  </section>
+</div>
+
+<section class="card" style="margin-top:14px">
+  <strong>Conversation</strong>
+  <form id="turnForm" class="row">
+    <input id="turnInput" type="text"
+           placeholder="Say something to {safe_name}..."
+           maxlength="800" autocomplete="off">
+    <button type="submit">Send</button>
+  </form>
+  <div id="log"></div>
+</section>
+
+<section class="card" style="margin-top:14px">
+  <strong>Cue Preview (Side-effect Free)</strong>
+  <div class="meta">Local synthetic trace: glance → blink → LED fade → settle /
+    interrupt → listening. Never moves motors or writes memory.</div>
+  <div class="row">
+    <button id="playPreview" type="button">Play</button>
+    <button id="pausePreview" type="button">Pause</button>
+    <button id="interruptPreview" type="button">Interrupt</button>
+    <span id="previewPhase" class="pill">phase: rest (0%)</span>
+  </div>
+  <input id="scrubPreview" type="range" min="0" max="100" value="0">
+</section>
+
+<script>
+(() => {{
+  const csrf = document.querySelector('meta[name="desk-robot-csrf"]').content;
+  const robotId = document.querySelector('meta[name="desk-robot-id"]').content;
+  const apiBase = `/ui/api/pet/${{encodeURIComponent(robotId)}}`;
+  const eyeL = document.getElementById('eyeL');
+  const eyeR = document.getElementById('eyeR');
+  const led = document.getElementById('previewLed');
+  let curState = {{}};
+  let previewTimer = null;
+  let previewPct = 0;
+
+  function setEyes(mood, dx = 0, blink = false) {{
+    const h = blink ? 6 : mood === 'happy' ? 30 : mood === 'surprised' ? 56
+      : mood === 'quiet' || mood === 'sleeping' ? 10 : mood === 'thinking' ? 32 : 44;
+    const y = 64 - h / 2;
+    const color = mood === 'stopped' ? '#f85149'
+      : mood === 'listening' ? '#58a6ff'
+      : mood === 'thinking' ? '#d29922' : '#6ef7c8';
+    eyeL.setAttribute('x', String(58 + dx)); eyeR.setAttribute('x', String(156 + dx));
+    eyeL.setAttribute('y', String(y)); eyeR.setAttribute('y', String(y));
+    eyeL.setAttribute('height', String(h)); eyeR.setAttribute('height', String(h));
+    eyeL.style.fill = color; eyeR.style.fill = color;
+  }}
+
+  async function postJson(path, body) {{
+    const res = await fetch(`${{apiBase}}${{path}}`, {{
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {{ 'Content-Type': 'application/json', 'X-Desk-Robot-UI-CSRF': csrf }},
+      body: JSON.stringify(body || {{}}),
+    }});
+    if (!res.ok) throw new Error(`HTTP ${{res.status}}`);
+    return res.json();
+  }}
+
+  function renderState(st) {{
+    curState = st || {{}};
+    setEyes(st.face || 'neutral');
+    document.getElementById('faceLabel').textContent = `face: ${{st.face || 'neutral'}}`;
+    document.getElementById('targetLabel').textContent = `target: ${{st.active_target || 'none'}}`;
+    document.getElementById('jobLabel').textContent = `job: ${{st.job_state || 'idle'}}`;
+    const m = st.media || {{}};
+    document.getElementById('sourceSel').value = m.source || 'none';
+    const pills = [
+      ['cam', m.camera_enabled, m.camera_capture_active ? 'capturing' : 'idle'],
+      ['mic', m.mic_enabled, m.mic_available ? 'ready' : 'off'],
+      ['motion', st.motion_enabled, st.motion_enabled ? 'on' : 'off'],
+      ['quiet', st.quiet, st.quiet ? 'quiet' : 'open'],
+      ['vision', m.vision_available, m.vision_available ? 'ready' : 'off'],
+    ];
+    document.getElementById('indicators').innerHTML = pills.map(
+      ([k, on, txt]) => `<span class="pill ${{on ? 'on' : 'off'}}">${{k}}: ${{txt}}</span>`
+    ).join('');
+  }}
+
+  async function refresh() {{
+    const res = await fetch(`${{apiBase}}/state`, {{ credentials: 'same-origin' }});
+    if (res.ok) renderState(await res.json());
+  }}
+
+  function addLog(who, text, meta) {{
+    const div = document.createElement('div');
+    div.className = 'msg';
+    const esc = text.replace(/</g, '&lt;');
+    const tail = meta ? `<div class="meta">${{meta}}</div>` : '';
+    div.innerHTML = `<strong>${{who}}:</strong> ` + esc + tail;
+    const log = document.getElementById('log');
+    log.prepend(div);
+  }}
+
+  document.getElementById('turnForm').addEventListener('submit', async (ev) => {{
+    ev.preventDefault();
+    const input = document.getElementById('turnInput');
+    const text = input.value.trim();
+    if (!text) return;
+    input.value = '';
+    const eventId = `ui_${{Date.now()}}_${{Math.random().toString(16).slice(2, 8)}}`;
+    addLog('You', text, `event_id: ${{eventId}}`);
+    try {{
+      const out = await postJson('/turn', {{ text, event_id: eventId }});
+      const meta = `action=${{out.action}} target=${{out.active_target || 'none'}}`;
+      addLog('{safe_name}', out.text || `(${{out.action}})`, meta);
+      await refresh();
+    }} catch (err) {{
+      addLog('System', String(err.message), 'turn failed');
+    }}
+  }});
+
+  document.getElementById('camBtn').addEventListener('click', () => {{
+    const next = !(curState.media && curState.media.camera_enabled);
+    postJson('/permissions', {{ camera_enabled: next }}).then(refresh);
+  }});
+  document.getElementById('micBtn').addEventListener('click', () => {{
+    const next = !(curState.media && curState.media.mic_enabled);
+    postJson('/permissions', {{ mic_enabled: next }}).then(refresh);
+  }});
+  document.getElementById('motionBtn').addEventListener('click', () =>
+    postJson('/permissions', {{ motion_enabled: !curState.motion_enabled }}).then(refresh));
+  document.getElementById('quietBtn').addEventListener('click', () =>
+    postJson('/quiet', {{ quiet: !curState.quiet }}).then(refresh));
+  document.getElementById('stopBtn').addEventListener('click', () =>
+    postJson('/stop', {{}}).then(refresh));
+  document.getElementById('sourceSel').addEventListener('change', (ev) =>
+    postJson('/media/source', {{ source: ev.target.value }}).then(refresh));
+
+  function applyPreview(pct) {{
+    previewPct = Math.max(0, Math.min(100, pct));
+    document.getElementById('scrubPreview').value = String(previewPct);
+    let label = 'rest', dx = 0, blink = false, mood = 'neutral', glow = 0;
+    if (previewPct < 25) {{ label = 'glance'; dx = Math.round((previewPct / 25) * 14); }}
+    else if (previewPct < 45) {{
+      label = 'blink'; dx = 14; blink = previewPct >= 30 && previewPct <= 40;
+    }} else if (previewPct < 80) {{
+      label = 'led_fade'; dx = 8; mood = 'happy'; glow = 1 - (previewPct - 45) / 35;
+    }} else {{ label = 'settle'; }}
+    setEyes(mood, dx, blink);
+    led.style.background = glow > 0 ? `rgba(110,247,200,${{glow.toFixed(2)}})` : '#30363d';
+    document.getElementById('previewPhase').textContent = `phase: ${{label}} (${{previewPct}}%)`;
+  }}
+
+  document.getElementById('scrubPreview').addEventListener('input', (ev) =>
+    applyPreview(Number(ev.target.value)));
+  document.getElementById('playPreview').addEventListener('click', () => {{
+    if (previewTimer) return;
+    previewTimer = setInterval(() => {{
+      if (previewPct >= 100) {{ clearInterval(previewTimer); previewTimer = null; return; }}
+      applyPreview(previewPct + 5);
+    }}, 80);
+  }});
+  document.getElementById('pausePreview').addEventListener('click', () => {{
+    if (previewTimer) {{ clearInterval(previewTimer); previewTimer = null; }}
+  }});
+  document.getElementById('interruptPreview').addEventListener('click', () => {{
+    if (previewTimer) {{ clearInterval(previewTimer); previewTimer = null; }}
+    setEyes('listening', 0, false);
+    led.style.background = '#58a6ff';
+    document.getElementById('previewPhase').textContent = 'phase: listening (interrupted)';
+  }});
+
+  document.getElementById('browserMicBtn').addEventListener('click', async () => {{
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+    const stream = await navigator.mediaDevices.getUserMedia({{ audio: true, video: false }});
+    const ctx = new AudioContext({{ sampleRate: 16000 }});
+    const src = ctx.createMediaStreamSource(stream);
+    const proc = ctx.createScriptProcessor(1024, 1, 1);
+    proc.onaudioprocess = async (e) => {{
+      const ch = e.inputBuffer.getChannelData(0);
+      const pcm = new Int16Array(ch.length);
+      for (let i = 0; i < ch.length; i++) {{
+        pcm[i] = Math.max(-32768, Math.min(32767, ch[i] * 32767));
+      }}
+      const bytes = new Uint8Array(pcm.buffer);
+      let bin = ''; for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      try {{
+        await postJson('/media/audio', {{
+          format: 'pcm16', sample_rate: 16000, channels: 1, data_base64: btoa(bin)
+        }});
+      }} catch (_) {{ /* mic muted or session expired */ }}
+    }};
+    src.connect(proc); proc.connect(ctx.destination);
+    document.getElementById('browserMicBtn').textContent = 'Browser Mic Active';
+  }});
+
+  document.getElementById('browserCamBtn').addEventListener('click', async () => {{
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+    const stream = await navigator.mediaDevices.getUserMedia({{ video: true, audio: false }});
+    const video = document.getElementById('webcamPreview');
+    video.srcObject = stream; video.style.display = 'block';
+    const canvas = document.createElement('canvas');
+    canvas.width = 320; canvas.height = 240;
+    canvas.getContext('2d').drawImage(video, 0, 0, 320, 240);
+    const b64 = canvas.toDataURL('image/jpeg', 0.8).split(',')[1];
+    await postJson('/media/frame', {{ source: 'webcam', jpeg_base64: b64 }});
+    await refresh();
+  }});
+
+  refresh();
+}})();
+</script>
+</body>
+</html>
+"""
+
+
+def register_virtual_ui_routes(
+    app: FastAPI,
+    settings: Settings,
+    *,
+    operator,
+    stop_pet_and_audio,
+    apply_permissions,
+) -> None:
+    """Mount the offline local face/controls view and CSRF/session-scoped /ui/api/* routes."""
+    store = _UISessionStore(
+        lambda: getattr(app.state, "ui_session_ttl_s", _DEFAULT_UI_SESSION_TTL_S),
+    )
+    app.state.ui_session_store = store
+
+    def _primary_robot():
+        return settings.robots[0]
+
+    def _state_payload(robot_id: str) -> dict[str, object]:
+        rt = app.state.runtime
+        robot = settings.robot(robot_id)
+        head = rt.coordinator.heads.get(robot_id)
+        pet = rt.pet
+        ts = pet.turn_states.get(robot_id)
+        jobs = [j for j in rt.coordinator.jobs.values() if j.robot_id == robot_id]
+        latest_job = jobs[-1] if jobs else None
+        media = getattr(rt, "virtual_media", None)
+        media_status = (
+            media.status(robot_id, vision_model=settings.vision_model)
+            if media is not None
+            else {
+                "camera_enabled": settings.camera_enabled,
+                "camera_capture_active": False,
+                "camera_available": False,
+                "mic_enabled": settings.mic_enabled,
+                "mic_available": False,
+                "vision_available": bool(settings.vision_model.strip()),
+                "speech_available": True,
+                "typed_chat_available": True,
+                "face_available": True,
+                "source": "none",
+                "source_epoch": 0,
+            }
+        )
+        profile = rt.memory.get_effective_behavior(robot_id, robot.persona)
+        return {
+            "robot_id": robot_id,
+            "name": robot.name,
+            "face": getattr(head, "current_face", "neutral"),
+            "active_target": ts.active_target if ts is not None else None,
+            "turn_generation": ts.generation if ts is not None else 0,
+            "job_state": latest_job.state if latest_job is not None else "idle",
+            "job_id": latest_job.id if latest_job is not None else None,
+            "motion_enabled": bool(robot.motion_enabled),
+            "motion_resets_on_restart": True,
+            "quiet": bool(pet.is_quiet(robot_id)),
+            "expression_style": derive_expression_style(profile.character).as_dict(),
+            "media": media_status,
+            "local_only": True,
+        }
+
+    if settings.mode == "simulation" or settings.virtual_interactive:
+        @app.get("/")
+        async def root_redirect():
+            return RedirectResponse(url="/ui", status_code=307)
+
+    @app.post("/v1/ui/session", dependencies=[Depends(operator)])
+    async def mint_ui_launch_session():
+        nonce = store.mint_launch_nonce()
+        return {"launch_path": f"/ui?launch={nonce}", "expires_in_s": _DEFAULT_LAUNCH_NONCE_TTL_S}
+
+    @app.get("/ui", response_class=HTMLResponse)
+    async def virtual_ui(request: Request, launch: str | None = None):
+        _require_loopback_request(request)
+        existing = store.get(request.cookies.get(UI_SESSION_COOKIE))
+        if existing is None:
+            if settings.mode == "hardware" and not store.consume_launch_nonce(launch):
+                raise HTTPException(403, "Operator launch token required for hardware UI")
+            session = store.create()
+            set_cookie = True
+        else:
+            session = existing
+            set_cookie = False
+        robot = _primary_robot()
+        resp = HTMLResponse(
+            _render_ui_html(robot.id, robot.name, session.csrf_token),
+            headers={"Cache-Control": "no-store"},
+        )
+        if set_cookie:
+            resp.set_cookie(
+                UI_SESSION_COOKIE,
+                session.session_id,
+                httponly=True,
+                samesite="strict",
+                path="/ui",
+            )
+        return resp
+
+    @app.get("/ui/api/pet/{robot_id}/state")
+    async def ui_pet_state(robot_id: str, request: Request):
+        _require_valid_session(request, store, require_csrf=False)
+        require_configured_robot(settings, robot_id)
+        return JSONResponse(_state_payload(robot_id), headers={"Cache-Control": "no-store"})
+
+    @app.post("/ui/api/pet/{robot_id}/turn")
+    async def ui_pet_turn(robot_id: str, request: Request, payload: _UITurnPayload):
+        _require_valid_session(request, store, require_csrf=True)
+        require_configured_robot(settings, robot_id)
+        rt = app.state.runtime
+        event_id = payload.event_id or f"ui_{uuid.uuid4().hex[:12]}"
+        turn = InteractionTurn(
+            robot_id=robot_id,
+            turn_generation=0,
+            role="human",
+            text=payload.text,
+            priority=PRIORITY_HUMAN_SPEECH,
+            is_directed=True,
+            source_event_id=event_id,
+        )
+        decision = await rt.pet.run_brain_turn(robot_id, turn)
+        return {
+            "robot_id": robot_id,
+            "event_id": event_id,
+            "action": decision.action,
+            "text": decision.text,
+            "mood": decision.mood,
+            "active_target": decision.active_target,
+            "turn_generation": decision.turn_generation,
+            "tool_results": [dict(item) for item in decision.tool_results],
+            "motor_authorized": False,
+        }
+
+    @app.post("/ui/api/pet/{robot_id}/permissions")
+    async def ui_pet_permissions(
+        robot_id: str, request: Request, payload: _UIPermissionsPayload,
+    ):
+        _require_valid_session(request, store, require_csrf=True)
+        require_configured_robot(settings, robot_id)
+        return await apply_permissions(
+            robot_id,
+            camera_enabled=payload.camera_enabled,
+            mic_enabled=payload.mic_enabled,
+            motion_enabled=payload.motion_enabled,
+        )
+
+    @app.post("/ui/api/pet/{robot_id}/quiet")
+    async def ui_pet_quiet(robot_id: str, request: Request, payload: _UIQuietPayload):
+        _require_valid_session(request, store, require_csrf=True)
+        require_configured_robot(settings, robot_id)
+        if payload.quiet:
+            _, res = await stop_pet_and_audio(robot_id, quiet=True, explicit_recovery=True)
+            return res
+        return await app.state.runtime.pet.set_quiet(robot_id, False)
+
+    @app.post("/ui/api/pet/{robot_id}/stop")
+    async def ui_pet_stop(robot_id: str, request: Request):
+        _require_valid_session(request, store, require_csrf=True)
+        require_configured_robot(settings, robot_id)
+        ack, _ = await stop_pet_and_audio(robot_id, quiet=False, explicit_recovery=True)
+        return ack
+
+    @app.post("/ui/api/pet/{robot_id}/media/source")
+    async def ui_media_source(
+        robot_id: str, request: Request, payload: _UIMediaSourcePayload,
+    ):
+        _require_valid_session(request, store, require_csrf=True)
+        require_configured_robot(settings, robot_id)
+        media = getattr(app.state.runtime, "virtual_media", None)
+        if media is None:
+            raise HTTPException(503, "Virtual media hub unavailable")
+        return media.set_source(robot_id, payload.source)
+
+    @app.post("/ui/api/pet/{robot_id}/media/frame")
+    async def ui_media_frame(
+        robot_id: str, request: Request, payload: _UIMediaFramePayload,
+    ):
+        _require_valid_session(request, store, require_csrf=True)
+        require_configured_robot(settings, robot_id)
+        media = getattr(app.state.runtime, "virtual_media", None)
+        if media is None:
+            raise HTTPException(503, "Virtual media hub unavailable")
+        try:
+            raw = base64.b64decode(payload.jpeg_base64, validate=True)
+            frame = media.ingest_frame(
+                robot_id, raw, source=payload.source, expected_epoch=payload.expected_epoch,
+            )
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except (binascii.Error, ValueError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {
+            "accepted": True,
+            "source": frame.source,
+            "source_epoch": frame.source_epoch,
+            "width": frame.width,
+            "height": frame.height,
+            "can_locate_on_virtual_desk": media.can_locate_on_virtual_desk(robot_id, frame),
+        }
+
+    @app.post("/ui/api/pet/{robot_id}/media/audio")
+    async def ui_media_audio(
+        robot_id: str, request: Request, payload: _UIMediaAudioPayload,
+    ):
+        _require_valid_session(request, store, require_csrf=True)
+        require_configured_robot(settings, robot_id)
+        media = getattr(app.state.runtime, "virtual_media", None)
+        if media is None:
+            raise HTTPException(503, "Virtual media hub unavailable")
+        try:
+            raw = base64.b64decode(payload.data_base64, validate=True)
+            receipt = media.ingest_audio_chunk(
+                robot_id,
+                raw,
+                sample_rate=payload.sample_rate,
+                channels=payload.channels,
+                fmt=payload.format,
+            )
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except (binascii.Error, ValueError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if receipt.speech_detected:
+            await app.state.runtime.pet.interrupt(robot_id)
+            head = app.state.runtime.coordinator.heads.get(robot_id)
+            face_fn = getattr(head, "face_event", None)
+            if callable(face_fn):
+                await face_fn("face_listening")
+        return {
+            "accepted": True,
+            "sample_rate": receipt.sample_rate,
+            "num_samples": receipt.num_samples,
+            "rms": round(receipt.rms, 2),
+            "speech_detected": receipt.speech_detected,
+        }

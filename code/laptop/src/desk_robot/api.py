@@ -47,6 +47,7 @@ from .api_readonly_planner import (
 )
 from .api_robot_status import register_robot_status_routes
 from .api_spatial_pose import register_spatial_pose_route
+from .api_virtual_ui import register_virtual_ui_routes
 from .brain_context import latest_pickup_job
 from .config import Settings, api_credentials, secret
 from .controller import OperationError
@@ -1070,5 +1071,54 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
         authorize=authorize,
         requested_tool_context=requested_tool_context,
         current_tool_context=current_tool_context,
+    )
+
+    async def apply_permissions(
+        robot_id: str,
+        *,
+        camera_enabled: bool | None = None,
+        mic_enabled: bool | None = None,
+        motion_enabled: bool | None = None,
+    ) -> dict[str, object]:
+        active_rt = app.state.runtime
+        robot = settings.robot(robot_id)
+        media = getattr(active_rt, "virtual_media", None)
+        if camera_enabled is not None:
+            settings.camera_enabled = camera_enabled
+            settings.voice_vision_tools_enabled = camera_enabled
+            if media is not None:
+                media.set_camera_enabled(robot_id, camera_enabled)
+        if mic_enabled is not None:
+            settings.mic_enabled = mic_enabled
+            if media is not None:
+                media.set_mic_enabled(robot_id, mic_enabled)
+        if motion_enabled is not None:
+            robot.motion_enabled = motion_enabled
+            if not motion_enabled:
+                await coordinator().stop(robot_id)
+        media_status = (
+            media.status(robot_id, vision_model=settings.vision_model)
+            if media is not None
+            else {
+                "camera_enabled": bool(settings.camera_enabled),
+                "mic_enabled": bool(settings.mic_enabled),
+            }
+        )
+        return {
+            "robot_id": robot_id,
+            "camera_enabled": bool(settings.camera_enabled),
+            "mic_enabled": bool(settings.mic_enabled),
+            "motion_enabled": bool(robot.motion_enabled),
+            "motion_resets_on_restart": True,
+            "quiet": bool(active_rt.pet.is_quiet(robot_id)),
+            "media": media_status,
+        }
+
+    register_virtual_ui_routes(
+        app,
+        settings,
+        operator=operator,
+        stop_pet_and_audio=stop_pet_and_audio,
+        apply_permissions=apply_permissions,
     )
     return app

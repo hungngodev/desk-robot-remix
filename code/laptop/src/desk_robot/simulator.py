@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from io import BytesIO
 
+import httpx
 import numpy as np
 from PIL import Image, ImageDraw
 
 from .command_framing import drive_arguments, expected_ack, validate_command
+from .config import Settings, is_local_endpoint
 from .proactive_brain import ACTIVE_TOOLS, BrainDecision, ToolCall
 from .transport import HeadError
 from .vision import Detection, SceneChange
@@ -72,6 +74,9 @@ class SimulatedHead:
         self.fail_status = False
         self.show_target = True
         self.expression_style: dict[str, object] | None = None
+        self.provenance_source: str = "virtual"
+        self.current_face: str = "neutral"
+        self.face_events: list[tuple[str, float]] = []
         self._body_replay: dict | None = None
         # Synthetic floor classifications, not calibrated VL53L0X measurements.
         self._floor_safe = [True] * 4
@@ -265,6 +270,26 @@ class SimulatedHead:
         self.expression_style = payload
         return {"ok": True, "robot_id": self.id, "expression_style": dict(payload)}
 
+    _FACE_EVENT_MOODS = {
+        "face_happy": "happy",
+        "face_thinking": "thinking",
+        "face_surprised": "surprised",
+        "face_neutral": "neutral",
+        "face_listening": "listening",
+        "face_speaking": "speaking",
+        "face_sleeping": "sleeping",
+        "face_quiet": "quiet",
+        "face_stopped": "stopped",
+    }
+
+    async def face_event(self, event: str) -> dict[str, object]:
+        if type(event) is not str or not event.strip():
+            raise ValueError("face_event requires a non-empty event name")
+        clean = event.strip()[:48]
+        self.current_face = self._FACE_EVENT_MOODS.get(clean, clean.removeprefix("face_"))
+        _append_bounded(self.face_events, (clean, time.monotonic()), self._max_history)
+        return {"ok": True, "robot_id": self.id, "event": clean, "face": self.current_face}
+
 
 class SimulationVision:
     async def detect(self, jpeg, label):
@@ -314,6 +339,108 @@ class SimulatedSpeaker:
         _append_bounded(self.spoken, (robot.id, text), self._max_history)
         self.last_playback_confirmed = self._confirm_playback
         self._last_playback_confirmed[robot.id] = self._confirm_playback
+
+
+class LocalVirtualSpeaker:
+    """Local-only virtual speaker optionally synthesizing via local Kokoro HTTP."""
+
+    supports_permission_checks = True
+
+    def __init__(
+        self,
+        settings: Settings,
+        client: httpx.AsyncClient | None = None,
+        *,
+        max_history: int | None = DEFAULT_MAX_SIMULATOR_HISTORY,
+        synth_timeout_s: float = 2.5,
+    ):
+        self.settings = settings
+        self.client = client
+        self._max_history = _validate_max_history(max_history)
+        self._synth_timeout_s = max(0.1, float(synth_timeout_s))
+        self._last_playback_confirmed: dict[str, bool] = {}
+        self.spoken: list[dict[str, object]] = []
+        self.active_robot: str | None = None
+        self.audio_available: bool = False
+        self._interrupted: set[str] = set()
+
+    def last_playback_confirmed_for(self, robot_id: str) -> bool:
+        return self._last_playback_confirmed.get(robot_id, False) is True
+
+    @asynccontextmanager
+    async def session(self, robots, *, passive: bool = False):
+        _ = (robots, passive)
+        yield
+
+    async def interrupt(self, robot) -> None:
+        rid = robot.id if hasattr(robot, "id") else str(robot)
+        self._interrupted.add(rid)
+        self._last_playback_confirmed[rid] = False
+        if self.active_robot == rid:
+            self.active_robot = None
+
+    async def _try_local_kokoro(self, robot, text: str) -> bool:
+        url = self.settings.kokoro_url.strip().rstrip("/")
+        if self.client is None or not is_local_endpoint(url):
+            self.audio_available = False
+            return False
+        try:
+            resp = await self.client.post(
+                f"{url}/v1/audio/speech",
+                json={
+                    "model": "kokoro",
+                    "voice": getattr(robot, "voice", "af_heart"),
+                    "input": text,
+                    "response_format": "wav",
+                },
+                timeout=self._synth_timeout_s,
+            )
+            ok = resp.status_code == 200 and bool(resp.content)
+            self.audio_available = ok
+            return ok
+        except (httpx.HTTPError, TimeoutError, OSError):
+            self.audio_available = False
+            return False
+
+    async def say(
+        self,
+        robot,
+        text: str,
+        *,
+        permission_check: Callable[[], bool] | None = None,
+        on_transmitted: Callable[[], None] | None = None,
+        claim_deadline: object = None,
+    ) -> None:
+        _ = claim_deadline
+        rid = robot.id
+        self._interrupted.discard(rid)
+        self._last_playback_confirmed[rid] = False
+        if permission_check is not None and not permission_check():
+            raise RuntimeError("Virtual speech permission revoked")
+        self.active_robot = rid
+        try:
+            synthesized = await self._try_local_kokoro(robot, text)
+            if rid in self._interrupted or (
+                permission_check is not None and not permission_check()
+            ):
+                self._last_playback_confirmed[rid] = False
+                return
+            if callable(on_transmitted):
+                on_transmitted()
+            _append_bounded(
+                self.spoken,
+                {
+                    "robot_id": rid,
+                    "text": text,
+                    "audio_synthesized": synthesized,
+                    "at": time.monotonic(),
+                },
+                self._max_history,
+            )
+            self._last_playback_confirmed[rid] = True
+        finally:
+            if self.active_robot == rid:
+                self.active_robot = None
 
 
 class SimulatedChat:

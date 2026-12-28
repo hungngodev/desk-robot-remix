@@ -326,6 +326,7 @@ class BrainDecision:
     tool_calls: tuple[ToolCall, ...] = ()
     active_target: str | None = None
     turn_generation: int = 0
+    tool_results: tuple[dict[str, object], ...] = ()
 
 
 def redact_context_for_endpoint(
@@ -414,6 +415,11 @@ class TurnState:
         """Release the active-turn priority lock once `generation` exits."""
         if self._active_turn_gen == generation:
             self._active_turn_priority = None
+
+    def set_active_target(self, generation: int, target: str | None) -> None:
+        """Update active target only if `generation` is still current."""
+        if self._generation == generation:
+            self._active_target = target
 
     def on_stop(self) -> TurnGeneration:
         """PRIORITY_STOP (0): cancel all in-flight work immediately."""

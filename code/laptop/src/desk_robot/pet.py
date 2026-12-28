@@ -775,6 +775,8 @@ class PetController:
         self._cooldown_latest_seq: int = 0
         self._cooldown_written_seq: int = 0
         self._stored_change_event_ids: OrderedDict[tuple[str, int], str] = OrderedDict()
+        self._completed_turns: dict[str, dict[str, Any]] = {}
+        self._inflight_turns: dict[tuple[str, str], asyncio.Future[Any]] = {}
         self._closed = False
         self._cooldown_persisted_known = False
         self._restore_fleet_cooldowns()
@@ -5108,6 +5110,7 @@ class PetController:
 
     async def close(self) -> None:
         self._closed = True
+        self._inflight_turns.clear()
         for robot_id, state in self.states.items():
             self._cancel_pending_bids(robot_id, reason="closed")
             state.recent_optional_transmissions.clear()
