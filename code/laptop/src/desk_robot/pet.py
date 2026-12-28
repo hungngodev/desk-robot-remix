@@ -1434,9 +1434,10 @@ class PetController:
             "aux_sensor_reads": state.aux_reads,
             "qualified_handling_events": state.handling_events,
             "last_aux_interaction": state.last_aux_kind,
-            "dock_seated": state.dock_seated,
-            "dock_input_good": state.dock_input_good,
-            "dock_charge_indicated": state.dock_charge_indicated,
+            # Without an observer these cached pins are unknown; the safety latch is separate.
+            "dock_seated": state.dock_seated if state.enabled else None,
+            "dock_input_good": state.dock_input_good if state.enabled else None,
+            "dock_charge_indicated": state.dock_charge_indicated if state.enabled else None,
             "dock_motion_inhibited": self.is_dock_charging_inhibited(robot_id),
             "charging_verified": False,
             "aux_sensors_physically_qualified": False,
