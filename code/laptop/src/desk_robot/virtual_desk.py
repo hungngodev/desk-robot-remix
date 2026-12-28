@@ -22,7 +22,7 @@ from PIL import Image, ImageDraw
 from .command_framing import drive_arguments, expected_ack, validate_command
 from .object_detector import DetectorFrame
 from .spatial_capture import VerifiedStationaryCapture, capture_stationary_frame
-from .spatial_pose import PoseFence, decode_pose
+from .spatial_pose import PoseFence
 from .transport import HeadError
 from .vision import Detection
 
@@ -923,17 +923,21 @@ class VirtualDeskHead:
         """Capture and verify a frame through production `spatial_capture`."""
         before_raw = await self.pose()
         before_s = self.world.clock.now_s
-        before = decode_pose(before_raw, self.id, before_s)
+        before = fence.observe(before_raw, before_s, request_started_at=before_s)
         prev_cam = (self.world.head_boot, self._camera_seq, self._last_camera_us)
+        # Advance past optical lag window so before pose strictly precedes earliest image time.
+        self.world.clock.advance_ms(90)
         if replay_previous_jpeg and self._last_camera_jpeg is not None:
             jpeg = self._last_camera_jpeg
         else:
             jpeg = await self.snapshot()
         cam_us = self._last_camera_us
-        self.world.clock.advance_ms(5)
+        cam_received_s = self.world.clock.now_s
+        # Advance past body lag window so after pose strictly bounds latest image time.
+        self.world.clock.advance_ms(130)
         after_raw = await self.pose()
         after_s = self.world.clock.now_s
-        after = decode_pose(after_raw, self.id, after_s)
+        after = fence.observe(after_raw, after_s, request_started_at=after_s)
         frame = DetectorFrame(
             robot_id=self.id,
             session_id=session_id,
@@ -958,7 +962,7 @@ class VirtualDeskHead:
             after=after,
             previous_camera=prev_cam,
             camera=(self.world.head_boot, self._camera_seq, cam_us),
-            camera_received_at=after_s,
+            camera_received_at=cam_received_s,
             stream_generation_before=1,
             stream_generation_after=1,
             motion_epoch_before=self.world.world_epoch,
