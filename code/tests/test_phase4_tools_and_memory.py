@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import math
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,6 +17,7 @@ from desk_robot.brain_arbiter import PRIORITY_HUMAN_SPEECH
 from desk_robot.config import RobotConfig, Settings
 from desk_robot.conversation import Conversation
 from desk_robot.memory import MemoryStore, ProjectRevisionConflict
+from desk_robot.multimodal import MultimodalOrchestrator
 from desk_robot.pet import PetController
 from desk_robot.pet_brain import (
     _load_local_active_ideas,
@@ -25,6 +27,7 @@ from desk_robot.pet_brain import (
 from desk_robot.proactive_brain import (
     ACTIVE_TOOLS,
     PRIVATE_CONTEXT_KEYS,
+    BrainDecision,
     InteractionTurn,
     ToolCall,
     active_tool_inventory,
@@ -670,5 +673,122 @@ async def test_approach_max_steps_bounds_and_unavailable_planner(tmp_path):
         assert ok_12[0].status == "queued"
         assert ok_12[0].data["pickup_authorized"] is False
         assert nav_calls[-1]["max_steps"] == 12
+    finally:
+        await pet.close()
+
+
+@pytest.mark.parametrize(
+    "retire", ["none", "regrant", "disconnect", "interrupt", "reboot", "mute", "expiry"],
+)
+async def test_physical_look_bridges_trigger_and_camera_owner_across_tool_rounds(
+    tmp_path, retire, monkeypatch,
+):
+    settings, _, heads, spk, _, pet = _make_pet(tmp_path, mode="hardware")
+    settings.vision_model = "local-vision"
+    settings.mic_enabled = retire != "mute"
+    rid = "robot-01"
+    calls, seen = [], []
+
+    class Vision:
+        async def answer(self, question, images):
+            seen.append(images)
+            return "The red shape moved"
+
+    class Brain:
+        async def decide(self, context, tools, *, turn_generation):
+            calls.append(context)
+            if len(calls) == 1:
+                return BrainDecision(
+                    action="tool", turn_generation=turn_generation,
+                    tool_calls=(
+                        ToolCall("v1", "look", {"question": "What changed?"}, turn_generation),
+                        ToolCall("b1", "inspect", {"target": "status"}, turn_generation),
+                    ),
+                )
+            if retire == "regrant":
+                settings.voice_vision_tools_enabled = False
+                settings.voice_vision_tools_enabled = True
+            elif retire == "disconnect":
+                mm.hub.discard_video(rid)
+            elif retire == "reboot":
+                heads[rid]._last_camera = ("new-boot", 1)
+            elif retire == "expiry":
+                monkeypatch.setattr("desk_robot.multimodal.continuous_monotonic",
+                                    lambda: after.received_continuous_at + 7.0)
+            elif retire == "interrupt":
+                pet.turn_states[rid].on_human_speech_onset()
+            return BrainDecision(action="speak", text="The red shape moved",
+                                 turn_generation=turn_generation)
+
+    pet.scene = Vision()
+    mm = MultimodalOrchestrator(settings, heads, pet.scene, asyncio.Lock())
+    pet.multimodal = mm
+    try:
+        first = await heads[rid].snapshot()
+        heads[rid].lifted = True
+        second = await heads[rid].snapshot()
+        assert first != second
+        now = time.monotonic()
+        before = mm.hub.offer(rid, first, now - 0.2, source="sensor")
+        after = mm.hub.offer(rid, second, now, source="sensor")
+        mm.hub.notify(rid, "touch_tap", now)
+        mm.hub.notify(rid, "sound_clap", now)
+        mm.hub.notify("robot-02", "whistle", now)
+        turn = InteractionTurn(rid, 0, "human", "What changed?", is_directed=True)
+        reply = await pet.run_brain_turn(rid, turn, chat=Brain(), evaluate_only=True)
+        assert [len(images) for images in seen] == [2]
+        assert seen == [[before.jpeg, after.jpeg]]
+        assert len(calls) == 2
+        results = {item["call_id"]: item for item in calls[-1]["tool_results"]}
+        assert results["b1"]["ok"], results["b1"]
+        assert results["b1"]["name"] == "inspect"
+        result = results["v1"]["data"]
+        assert result["description"] == "The red shape moved"
+        assert result["frames_used"] == 2
+        assert result["verified_motion"] is False
+        for ctx in calls:
+            expected = {"touch_tap"} if retire == "mute" else {"touch_tap", "sound_clap"}
+            assert {cue["kind"] for cue in ctx["recent_sensor_events"]} == expected
+            assert "jpeg" not in json.dumps(ctx).lower()
+        if retire in ("none", "mute"):
+            assert reply.text == "The red shape moved"
+        else:
+            assert reply.action == "silence" and not spk.spoken
+    finally:
+        await mm.close()
+        await pet.close()
+
+
+@pytest.mark.parametrize("delay", [0.0, 0.5])
+async def test_direct_inspect_rechecks_battery_after_reasoning(tmp_path, delay, monkeypatch):
+    _, _, heads, _, _, pet = _make_pet(tmp_path, mode="hardware")
+    rid = "robot-01"
+
+    async def aux_status():
+        return {
+            "robot_id": rid, "force": {"boot_id": 7},
+            "proximity": {"boot_id": 7, "valid": False},
+            "power": {"fuel_valid": True, "fuel_seq": 3, "fuel_age_ms": 15,
+                      "soc_centi": 6400, "cell_mv": 3880},
+        }
+
+    class Brain:
+        async def decide(self, context, tools, *, turn_generation):
+            if "tool_results" not in context:
+                call = ToolCall("battery", "inspect", {"target": "aux_status"}, turn_generation)
+                return BrainDecision(action="tool", tool_calls=(call,),
+                                     turn_generation=turn_generation)
+            receipt = context["tool_results"][0]["data"]
+            assert receipt["data"]["fuel_gauge"]["soc_centi"] == 6400
+            monkeypatch.setattr("desk_robot.pet.continuous_monotonic",
+                                lambda: receipt["received_continuous_at"] + delay)
+            return BrainDecision(action="speak", text="My battery reads 64 percent right now.",
+                                 turn_generation=turn_generation)
+
+    monkeypatch.setattr(heads[rid], "aux_status", aux_status, raising=False)
+    try:
+        turn = InteractionTurn(rid, 0, "human", "How is your battery?", is_directed=True)
+        reply = await pet.run_brain_turn(rid, turn, chat=Brain(), evaluate_only=True)
+        assert reply.action == ("silence" if delay else "speak")
     finally:
         await pet.close()

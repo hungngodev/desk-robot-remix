@@ -89,6 +89,7 @@ PRIVATE_CONTEXT_KEYS: frozenset[str] = frozenset({
     "mac_context",
     "mac_attention_advisory",
     "interaction_cues",
+    "recent_sensor_events",
     "recent_user_actions",
     "active_projects",
     "projects",

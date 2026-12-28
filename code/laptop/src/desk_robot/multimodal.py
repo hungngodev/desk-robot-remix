@@ -18,7 +18,7 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import aclosing
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from io import BytesIO
 from typing import TYPE_CHECKING
 
@@ -3229,6 +3229,7 @@ class MultimodalOrchestrator:
         self, robot_id: str, question: str, current_turn: Callable[[], bool],
         camera_consent_generation: int | None, metrics: dict,
         *, voice_turn_generation: int | None = None,
+        on_validated: Callable[[Callable[[], bool]], None] | None = None,
     ) -> dict:
         chosen = await self._select_look_frames(robot_id, question, current_turn)
         # Camera-only loss preserves the human turn but invalidates its frames.
@@ -3248,6 +3249,21 @@ class MultimodalOrchestrator:
         completed_at, completed_cont = self._validate_look_completion(
             robot_id, chosen, current_turn, camera_consent_generation, camera_generation,
         )
+        if on_validated is not None:
+            # Carry only the receipt across model rounds, never the image.
+            frames = [replace(frame, jpeg=b"") for frame in chosen]
+            scope = self._camera_scope(
+                robot_id, consent_generation=camera_consent_generation,
+                include_connection=True, include_turn=True,
+            )
+
+            def still_current() -> bool:
+                self._sync_camera_boot(robot_id)
+                return self._camera_scope_current(robot_id, scope) and self._look_frames_fresh(
+                    frames, time.monotonic(),
+                )
+
+            on_validated(still_current)
         return self._publish_look(
             robot_id, answer, chosen, completed_at, metrics,
             completed_continuous_at=completed_cont,
@@ -3260,6 +3276,7 @@ class MultimodalOrchestrator:
         self, robot_id: str, question: str, *,
         turn_is_current: Callable[[], bool] | None = None,
         voice_turn_generation: int | None = None,
+        on_validated: Callable[[Callable[[], bool]], None] | None = None,
     ) -> dict:
         # A delayed signed request must not claim the current question slot
         # or cancel a newer look, even before the Mac processes its next VAD.
@@ -3283,7 +3300,7 @@ class MultimodalOrchestrator:
         try:
             return await self._run_look(
                 robot_id, question, current_turn, camera_consent_generation, metrics,
-                voice_turn_generation=voice_turn_generation,
+                voice_turn_generation=voice_turn_generation, on_validated=on_validated,
             )
         except Exception:
             metrics["visual_errors"] += 1

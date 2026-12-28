@@ -565,6 +565,15 @@ def build_working_context(
     if local_model:
         if recent_history and proactive is None:
             raw["conversation_history"] = recent_history
+        hub = getattr(host.multimodal, "hub", None)
+        if hub is not None and callable(getattr(hub, "recent_events", None)):
+            events = [
+                cue for cue in hub.recent_events(robot_id, time.monotonic())
+                if host.settings.mic_enabled
+                or (cue["kind"] != "human_voice" and cue["kind"] not in SOUND_EVENT_KINDS)
+            ]
+            if events:
+                raw["recent_sensor_events"] = events
         raw["preferences"] = list(prefs)
         mac_attention = getattr(host, "mac_attention", {}).get(robot_id)
         if mac_attention is not None:
@@ -943,13 +952,28 @@ def build_active_tool_registry(
     async def handle_look(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
         turn_gen = turn.turn_generation
         source_epoch = None
+        grant = host.settings.camera_consent_generation
+        camera_check = None
+        mm = host.multimodal
+        received, continuous = time.monotonic(), continuous_monotonic()
+        age_limit = host.max_observation_age
 
         def _look_permitted() -> bool:
             if (
                 host.settings.mode == "hardware"
-                and not host.settings.voice_vision_tools_enabled
+                and (not host.settings.voice_vision_tools_enabled
+                     or host.settings.camera_consent_generation != grant)
             ):
                 return False
+            if host.multimodal is not mm:
+                return False
+            if camera_check is not None:
+                if not camera_check():
+                    return False
+            else:
+                elapsed = host._observation_age_s(received, continuous)
+                if elapsed is None or elapsed >= age_limit:
+                    return False
             vm = getattr(host, "virtual_media", None)
             if vm is not None:
                 vst = vm.status(
@@ -1013,6 +1037,9 @@ def build_active_tool_registry(
                     "reason": "no_current_frame",
                 }
             if vframe is not None:
+                age_limit -= max(0.0, received - vframe.received_at)
+                if not _look_permitted():
+                    raise RuntimeError("camera_frame_expired_or_revoked")
                 result = {
                     "source": vframe.source,
                     "source_epoch": vframe.source_epoch,
@@ -1042,85 +1069,47 @@ def build_active_tool_registry(
                         result["description"] = description.strip()[:400]
                 if not _look_permitted() or virtual_media.latest_frame(robot_id) is not vframe:
                     raise RuntimeError("camera_consent_revoked_or_superseded")
+                if state_bag is not None:
+                    state_bag.setdefault("visual_checks", []).append(_look_permitted)
                 return result
-        jpeg_bytes: bytes | None = None
-        source = "unavailable"
-        received_at: float | None = None
-        mm = host.multimodal
-        if mm is not None:
-            hub = getattr(mm, "hub", None)
-            frames = getattr(hub, "frames", {}).get(robot_id, ()) if hub is not None else ()
-            if frames:
-                latest = frames[-1]
-                source = "multimodal_hub"
-                received_at = float(getattr(latest, "received_at", 0.0))
-                raw_jpeg = getattr(latest, "jpeg", None)
-                if isinstance(raw_jpeg, (bytes, bytearray)) and raw_jpeg:
-                    jpeg_bytes = bytes(raw_jpeg)
-        if jpeg_bytes is None:
-            head = host.heads.get(robot_id)
-            snapshot_fn = getattr(head, "snapshot", None) if head is not None else None
-            if callable(snapshot_fn):
-                raw_snap = await snapshot_fn()
-                if not _look_permitted():
-                    raise RuntimeError("camera_consent_revoked_or_superseded")
-                if isinstance(raw_snap, (bytes, bytearray)) and raw_snap:
-                    jpeg_bytes = bytes(raw_snap)
-                    source = "head_snapshot"
-        if jpeg_bytes is None and source == "unavailable":
-            raise RuntimeError("camera_unavailable")
 
-        description: str | None = None
-        vlm_source: str | None = None
-        scene = getattr(host, "scene", None)
-        answer_fn = getattr(scene, "answer", None) if scene is not None else None
-        if callable(answer_fn) and jpeg_bytes is not None:
-            try:
-                ans = await answer_fn(question, [jpeg_bytes])
-                if not _look_permitted():
-                    raise RuntimeError("camera_consent_revoked_or_superseded")
-                if isinstance(ans, str) and ans.strip():
-                    description = ans.strip()[:400]
-                    vlm_source = "scene_answer"
-            except (ValueError, OSError, TimeoutError, asyncio.TimeoutError):
-                description = None
-            except RuntimeError as exc:
-                if "camera_consent_revoked_or_superseded" in str(exc):
-                    raise
-                description = None
-        if description is None and mm is not None and callable(getattr(mm, "look", None)):
-            try:
-                looked = await mm.look(robot_id, question)
-                if not _look_permitted():
-                    raise RuntimeError("camera_consent_revoked_or_superseded")
-                if isinstance(looked, Mapping):
-                    text = looked.get("answer") or looked.get("description")
-                    if isinstance(text, str) and text.strip():
-                        description = text.strip()[:400]
-                        vlm_source = "multimodal_look"
-            except (ValueError, OSError, TimeoutError, asyncio.TimeoutError):
-                description = None
-            except RuntimeError as exc:
-                if "camera_consent_revoked_or_superseded" in str(exc):
-                    raise
-                description = None
+        if mm is not None:
+            def keep_receipt(check):
+                nonlocal camera_check
+                camera_check = check
+
+            looked = await mm.look(
+                robot_id, question, turn_is_current=_look_permitted, on_validated=keep_receipt,
+            )
+            result = {
+                "source": looked["source"], "target": focus or None,
+                "description": looked["answer"], "vlm_source": "multimodal_look",
+                "frames_used": looked["frames_used"],
+                "oldest_frame_age_ms": looked["oldest_frame_age_ms"],
+                "latest_frame_age_ms": looked["latest_frame_age_ms"],
+                "captured": True, "verified_motion": False,
+            }
+        else:
+            # Head-only simulation fixtures have no streaming camera owner.
+            jpeg = await host.heads[robot_id].snapshot()
+            if not _look_permitted():
+                raise RuntimeError("camera_consent_revoked_or_superseded")
+            if not isinstance(jpeg, (bytes, bytearray)) or not jpeg:
+                raise RuntimeError("camera_unavailable")
+            result = {
+                "source": "head_snapshot", "target": focus or None, "captured": True,
+                "bytes": len(jpeg), "verified_motion": False, "vlm_available": False,
+            }
+            answer = getattr(host.scene, "answer", None)
+            if callable(answer):
+                description = await answer(question, [bytes(jpeg)])
+                if isinstance(description, str) and description.strip():
+                    result.update(description=description.strip()[:400],
+                                  vlm_source="scene_answer", vlm_available=True)
         if not _look_permitted():
             raise RuntimeError("camera_consent_revoked_or_superseded")
-
-        result: dict[str, object] = {
-            "source": source,
-            "target": focus or None,
-            "captured": jpeg_bytes is not None or received_at is not None,
-            "bytes": len(jpeg_bytes) if jpeg_bytes is not None else 0,
-            "verified_motion": False,
-        }
-        if received_at is not None:
-            result["received_at"] = received_at
-        if description is not None:
-            result["description"] = description
-            result["vlm_source"] = vlm_source
-        else:
-            result["vlm_available"] = False
+        if state_bag is not None:
+            state_bag.setdefault("visual_checks", []).append(_look_permitted)
         return result
 
     async def handle_inspect(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
@@ -1774,33 +1763,23 @@ def record_feedback_learning(
             pass
 
 
-def _strip_expired_fuel_from_summaries(
-    host: Any,
-    robot_id: str,
-    tool_summaries: Sequence[Mapping[str, object]],
-    evidence: Any,
-) -> list[dict[str, object]]:
-    """Strip expired fuel_gauge fields from inspect tool summaries before model re-entry."""
-    if evidence is None:
-        return [dict(item) for item in tool_summaries]
-    receipt = getattr(evidence, "receipt", None)
+def _fuel_expired(host: Any, receipt: object) -> bool:
     if not isinstance(receipt, Mapping) or "fuel_age_s" not in receipt:
-        return [dict(item) for item in tool_summaries]
+        return False
     elapsed = host._observation_age_s(
-        getattr(evidence, "received_at", None),
-        getattr(evidence, "received_continuous_at", None),
+        receipt.get("received_at"), receipt.get("received_continuous_at"),
     )
-    if (
-        elapsed is not None
-        and float(getattr(evidence, "source_age_s", 0.0)) + elapsed
-        < FUEL_SAMPLE_MAX_AGE_MS / 1000
-    ):
-        return [dict(item) for item in tool_summaries]
+    return elapsed is None or receipt["fuel_age_s"] + elapsed >= FUEL_SAMPLE_MAX_AGE_MS / 1000
+
+
+def _strip_expired_fuel_from_summaries(
+    host: Any, robot_id: str, tool_summaries: Sequence[Mapping[str, object]],
+) -> list[dict[str, object]]:
     cleaned: list[dict[str, object]] = []
     for item in tool_summaries:
         entry = dict(item)
         data = entry.get("data")
-        if entry.get("name") == "inspect" and isinstance(data, Mapping) and "fuel_age_s" in data:
+        if entry.get("name") == "inspect" and _fuel_expired(host, data):
             inner = data.get("data")
             siblings = (
                 {k: v for k, v in inner.items() if k != "fuel_gauge"}
@@ -2115,8 +2094,11 @@ async def run_brain_turn(
         interaction_override: Any = None
         evidence = proactive.evidence if proactive is not None else None
 
+        def _vision_current() -> bool:
+            return all(check() for check in state_bag.get("visual_checks", ()))
+
         def _turn_permitted() -> bool:
-            if turn_state.generation != start_gen:
+            if turn_state.generation != start_gen or not _vision_current():
                 return False
             if session_valid is not None and not session_valid():
                 return False
@@ -2146,7 +2128,7 @@ async def run_brain_turn(
                     interaction_override = refreshed
                     evidence.refresh_fuel = None
             summaries = _strip_expired_fuel_from_summaries(
-                host, robot_id, tool_summaries, evidence,
+                host, robot_id, tool_summaries,
             )
             return build_working_context(
                 host,
@@ -2187,6 +2169,8 @@ async def run_brain_turn(
 
         async def _invoke_decide(*, allow_tools: bool = True) -> BrainDecision | None:
             if proactive is None:
+                if not _turn_permitted():
+                    return None
                 return await decide_fn(
                     _build_context(),
                     _round_available_tools(allow_tools),
@@ -2333,7 +2317,7 @@ async def run_brain_turn(
                 }
                 hide_data = res.local_only or (
                     not local_model
-                    and res.name in {"recall", "remind", "idea"}
+                    and res.name in {"recall", "remind", "idea", "look"}
                 )
                 if res.error:
                     entry["error"] = "local_tool_error" if hide_data else res.error
@@ -2355,6 +2339,9 @@ async def run_brain_turn(
                 return _silence(state.last_initiative_suppression or "expired", action="tool")
             if turn_state.generation != start_gen:
                 return _silence("cancelled_barge_in", action="tool")
+
+            if not _vision_current():
+                return _silence("visual_evidence_retired", action="tool")
 
         if proactive is not None and not _model_context_permitted():
             if decision.action == "speak" and not evaluate_only:
@@ -2402,21 +2389,8 @@ async def run_brain_turn(
             speak_text = speak_text[:max_chars]
 
         latest_receipt = state_bag.get("latest_hardware_receipt")
-        if (
-            isinstance(latest_receipt, Mapping)
-            and "fuel_age_s" in latest_receipt
-            and evidence is not None
-        ):
-            elapsed = host._observation_age_s(
-                getattr(evidence, "received_at", None),
-                getattr(evidence, "received_continuous_at", None),
-            )
-            if (
-                elapsed is None
-                or float(getattr(evidence, "source_age_s", 0.0)) + elapsed
-                >= FUEL_SAMPLE_MAX_AGE_MS / 1000
-            ):
-                latest_receipt = None
+        if _fuel_expired(host, latest_receipt):
+            latest_receipt = None
         if decision.action == "speak" and speak_text:
             if proactive_battery_claim_violates_receipt(speak_text, latest_receipt):
                 if proactive is not None:
@@ -2514,6 +2488,7 @@ async def run_brain_turn(
                     and turn_state.generation == start_gen
                     and proactive.permitted()
                     and evidence.sources_current()
+                    and _vision_current()
                 )
 
             def still_current() -> bool:
@@ -2608,6 +2583,7 @@ async def run_brain_turn(
                 return (
                     not host._closed
                     and turn_state.generation == start_gen
+                    and _vision_current()
                     and host.conversation.stop_generation == stop_gen
                     and not host_stopped(host, robot_id)
                     and (session_valid is None or session_valid())
