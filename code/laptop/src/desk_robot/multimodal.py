@@ -3229,6 +3229,7 @@ class MultimodalOrchestrator:
         self, robot_id: str, question: str, current_turn: Callable[[], bool],
         camera_consent_generation: int | None, metrics: dict,
         *, voice_turn_generation: int | None = None,
+        retain_evidence: Callable[[Callable[[], bool]], None] | None = None,
     ) -> dict:
         chosen = await self._select_look_frames(robot_id, question, current_turn)
         # Camera-only loss preserves the human turn but invalidates its frames.
@@ -3248,6 +3249,35 @@ class MultimodalOrchestrator:
         completed_at, completed_cont = self._validate_look_completion(
             robot_id, chosen, current_turn, camera_consent_generation, camera_generation,
         )
+        if retain_evidence is not None and answer != "I can't tell from my camera right now.":
+            scope = self._camera_scope(
+                robot_id, consent_generation=camera_consent_generation,
+                include_connection=True, include_turn=True,
+            )
+            # A retried event retains receipt clocks, never the selected JPEGs.
+            stamps = tuple((f.received_at, f.received_continuous_at) for f in chosen)
+
+            valid = True
+
+            def current() -> bool:
+                nonlocal valid
+                if not valid:
+                    return False
+                self._sync_camera_boot(robot_id)
+                try:
+                    now, cont = time.monotonic(), continuous_monotonic()
+                except OSError:
+                    valid = False
+                    return False
+                valid = self._camera_scope_current(robot_id, scope) and all(
+                    receipt_age_is_current(
+                        received_at=at, received_continuous_at=at_cont,
+                        now=now, now_continuous=cont, max_age=_VISUAL_FRAME_MAX_AGE_S,
+                    ) for at, at_cont in stamps
+                )
+                return valid
+
+            retain_evidence(current)
         return self._publish_look(
             robot_id, answer, chosen, completed_at, metrics,
             completed_continuous_at=completed_cont,
@@ -3260,6 +3290,7 @@ class MultimodalOrchestrator:
         self, robot_id: str, question: str, *,
         turn_is_current: Callable[[], bool] | None = None,
         voice_turn_generation: int | None = None,
+        retain_evidence: Callable[[Callable[[], bool]], None] | None = None,
     ) -> dict:
         # A delayed signed request must not claim the current question slot
         # or cancel a newer look, even before the Mac processes its next VAD.
@@ -3283,7 +3314,7 @@ class MultimodalOrchestrator:
         try:
             return await self._run_look(
                 robot_id, question, current_turn, camera_consent_generation, metrics,
-                voice_turn_generation=voice_turn_generation,
+                voice_turn_generation=voice_turn_generation, retain_evidence=retain_evidence,
             )
         except Exception:
             metrics["visual_errors"] += 1
