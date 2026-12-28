@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
+import pytest
 from desk_robot.api import create_app
 from desk_robot.api_native_omni_routes import (
     is_privacy_revocation_utterance,
@@ -120,9 +121,13 @@ def _make_pet(
 # --- 1. Privacy fence + Q21 local recall ---
 
 
-async def test_remote_endpoint_privacy_fence_and_q21_local_recall_no_history_leak(tmp_path):
-    """Remote endpoint never sees private keys or Q21 local recall replies on later turns."""
-    remote_url = "https://remote.example.invalid"
+@pytest.mark.parametrize(
+    "remote_url", ["https://remote.example.invalid", "http://fixture.local:11434"],
+)
+async def test_remote_endpoint_privacy_fence_and_q21_local_recall_no_history_leak(
+    tmp_path, remote_url,
+):
+    """Non-loopback endpoints never see private context or Q21 local recall replies."""
     seen_payloads: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
