@@ -977,7 +977,7 @@ def build_active_tool_registry(
         virtual_media = getattr(host, "virtual_media", None)
         if virtual_media is not None:
             vstatus = virtual_media.status(
-                robot_id, vision_model=getattr(host.settings, "vision_model", ""),
+                robot_id, vision_model=host.settings.local_vision_model,
             )
             if not vstatus["camera_enabled"] or not vstatus["camera_available"]:
                 return {
