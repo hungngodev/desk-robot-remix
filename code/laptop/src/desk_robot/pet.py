@@ -2145,7 +2145,9 @@ class PetController:
             return recorded
         schedule = getattr(self.multimodal, "sensor_event", None)
         target = schedule if callable(schedule) else self.multimodal.hub.notify
-        if detail is not None:
+        if kind in SOUND_EVENT_KINDS and received_continuous_at is not None:
+            target(robot_id, kind, received_at, received_continuous_at=received_continuous_at)
+        elif detail is not None:
             try:
                 target(robot_id, kind, received_at, detail=detail)
             except TypeError:
