@@ -137,6 +137,32 @@ Deleting an older shared memory that backs a reminder excludes disputed evidence
 
 Every await preserves `robot_id`, `turn_generation`, `consent_revision`, and `call_id`. Read-only tools (`look`, `inspect`, `recall`) run concurrently; write tools execute serially and stop immediately if `turn_generation` advances.
 
+### What Pip can tell from a tap, a sound and two images
+
+Suppose you tap Pip, clap and ask “What changed?” The [decision loop](../code/laptop/src/desk_robot/pet_brain.py) can request `look` and `inspect` together. Each result has its own call ID. The model can distinguish a comparison of two frames from a single observation and check the body before it answers.
+
+```mermaid
+flowchart LR
+    A["WROOM event / voice onset / reported sound"] --> H["One pet's recent events"]
+    C["Head camera"] --> V["Camera owner selects fresh frames"]
+    V --> L["Local vision answer, frame count and ages"]
+    B["Body status / AUX / pickup"] --> I["Read-only inspect result"]
+    H --> P["Next local decision"]
+    L --> P
+    I --> P
+    P --> R{"Still current?"}
+    R -->|yes| O["Reply, expression or another tool"]
+    R -->|interrupted or retired| X["Drop obsolete answer"]
+```
+
+- The [camera and event service](../code/laptop/src/desk_robot/multimodal.py) supplies up to six recent events from the last eight seconds. A tap, a voice onset and an externally reported clap have different sources. Muting removes voice and sound cues from this context. A clap report says nothing about who made the sound. The model gets event summaries and visual descriptions. The JPEGs go to the vision provider.
+- Camera checks continue after the vision call. On reboot, connection loss, grant change, interruption or expiry of the oldest selected frame, Pip discards the stale answer. Frame times measure receipt on the Mac. They do not establish exact exposure time or prove a sound caused a movement.
+- The body read has its own source and lifetime. For example, a fuel sample includes sensor and transport delay, with a 500 ms freshness limit. A slow second decision can invalidate the percentage. Neither a picture nor a successful status read proves travel, pickup or charging.
+- The [virtual desk](../code/laptop/src/desk_robot/virtual_desk.py) supplies rendered pixels. Move or hide the keys to change what the detector can see. A webcam view cannot localize objects on that synthetic desk. Changing bodies retires previous observations, speech and movement while keeping the pet's saved projects.
+- The [browser](../code/laptop/src/desk_robot/api_virtual_ui.py) uses on-device speech recognition when available. Use text if the browser lacks that capability. Local synthesis produces a clip. The session playing it must acknowledge completion. A missing or interrupted acknowledgment cannot establish delivery or prove anyone heard it.
+
+Run [the tool regressions](../code/tests/test_phase4_tools_and_memory.py) to reproduce the camera and body cases. [The session suite](../code/tests/test_phase7_virtual_sessions.py) exercises the virtual desk, interruption, review revocation, body swap and playback failures.
+
 ## Barge-in, Priority Ladder & Playback Receipts
 
 ```text

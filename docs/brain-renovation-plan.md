@@ -10,6 +10,40 @@ Build one pet that can follow a changing conversation while it sees, thinks, mov
 
 **Start here** — [One pet across bodies](#what-stays-the-same-when-the-body-changes) · [Review an interaction](#reviewing-a-selected-interaction) · [Pip’s projects](#interests-and-projects) · [A week with Pip](#a-week-with-one-pet) · [Try the storyboard](./pip-storyboard.html) · [Current gaps](#what-needs-work-on-this-revision) · [How to choose what to reuse](#how-to-choose-what-to-reuse) · [Branch comparison](#starting-point) · [Open PRs](#open-prs-to-check-before-coding) · [65 implementation steps](#implementation-and-testing-roadmap) · [First launch](#first-run-after-the-launch-work-lands) · [15 session tests](#whole-session-scenarios) · [Local verification](#local-verification-and-ci)
 
+## Implementation checkpoint
+
+The [current signal flow](./BRAIN.md#what-pip-can-tell-from-a-tap-a-sound-and-two-images) describes how a tool answer reaches Pip. [Launch one virtual pet](#first-run-after-the-launch-work-lands) or [run the deterministic suites](#local-verification-and-ci). The original review below is a historical comparison. Its open PR list and proposed interfaces describe that earlier revision.
+
+| What to exercise | Executable examples | What the examples leave open |
+| --- | --- | --- |
+| Startup, interruption, agency and Quiet | [S01–S04](../code/tests/test_phase7_virtual_sessions.py) and [voice decisions](../code/tests/test_phase3_voice_and_initiative.py) | Natural timing, personality and barge-in with a real local model, microphone and speaker |
+| Private recall, delivery, forgetting, protocol and concurrent tools | [S05–S08](../code/tests/test_phase7_virtual_sessions.py) and [tool calls](../code/tests/test_phase4_tools_and_memory.py) | Real provider tool choice, uncertain spoken delivery, authentic timing of fitted sensors |
+| Finding, moving, handling and docking | [S09–S12](../code/tests/test_phase7_virtual_sessions.py) and [desk and handoff](../code/tests/test_phase5_virtual_desk_and_handoff.py) | Detector benchmarks, measured traction, grip, braking and charging |
+| Missing sensors, identity and recovery | [S13–S15](../code/tests/test_phase7_virtual_sessions.py) and [interfaces](../code/tests/test_phase6_device_interfaces_and_docs.py) | A real body swap, device loss under load and extended local-model runs |
+
+Each scenario has an automated example. Several examples exercise a component in isolation. Use the detailed scenario table below to compare actual results before claiming full-session coverage.
+
+<details>
+<summary>Open issue map at the review of d36145ab · 78 issues</summary>
+
+GitHub owns the live status. These groups locate the remaining work and the evidence to look for. The [physical trial record](./records/physical-trials.csv) is for measurements on an identified unit. No issue closes solely because the virtual suite passes.
+
+| Owner | Issues | Next evidence |
+| --- | --- | --- |
+| Body firmware | [#1407](https://github.com/hungngodev/desk-robot-remix/issues/1407) [#1137](https://github.com/hungngodev/desk-robot-remix/issues/1137) | Demonstrate both actuator paths in the production build, a separate disconnected DC test and safe defaults. Compiling both branches leaves the output decision fixed at build time. |
+| Drive and localization | [#633](https://github.com/hungngodev/desk-robot-remix/issues/633) [#565](https://github.com/hungngodev/desk-robot-remix/issues/565) [#745](https://github.com/hungngodev/desk-robot-remix/issues/745) [#1099](https://github.com/hungngodev/desk-robot-remix/issues/1099) [#179](https://github.com/hungngodev/desk-robot-remix/issues/179) [#187](https://github.com/hungngodev/desk-robot-remix/issues/187) [#186](https://github.com/hungngodev/desk-robot-remix/issues/186) [#190](https://github.com/hungngodev/desk-robot-remix/issues/190) [#171](https://github.com/hungngodev/desk-robot-remix/issues/171) | Bound curvature error in software. Measure wheel dimensions, reset isolation, cutoff, bumper response, optical interference, pickup, stopping and return on a fitted unit. |
+| Camera and perception | [#795](https://github.com/hungngodev/desk-robot-remix/issues/795) [#512](https://github.com/hungngodev/desk-robot-remix/issues/512) [#180](https://github.com/hungngodev/desk-robot-remix/issues/180) [#170](https://github.com/hungngodev/desk-robot-remix/issues/170) [#119](https://github.com/hungngodev/desk-robot-remix/issues/119) [#32](https://github.com/hungngodev/desk-robot-remix/issues/32) [#24](https://github.com/hungngodev/desk-robot-remix/issues/24) | Pin the detector and dataset and compare false positives. Record the installed sensor, optics, intrinsics, stream stability and exposure timing. |
+| Head and sound | [#513](https://github.com/hungngodev/desk-robot-remix/issues/513) [#507](https://github.com/hungngodev/desk-robot-remix/issues/507) [#499](https://github.com/hungngodev/desk-robot-remix/issues/499) [#491](https://github.com/hungngodev/desk-robot-remix/issues/491) [#220](https://github.com/hungngodev/desk-robot-remix/issues/220) [#185](https://github.com/hungngodev/desk-robot-remix/issues/185) [#184](https://github.com/hungngodev/desk-robot-remix/issues/184) [#177](https://github.com/hungngodev/desk-robot-remix/issues/177) [#47](https://github.com/hungngodev/desk-robot-remix/issues/47) | Confirm parts and power under load. Measure fitted speaker, mic, echo and interruption with the native session active. |
+| Touch and accessories | [#1096](https://github.com/hungngodev/desk-robot-remix/issues/1096) [#627](https://github.com/hungngodev/desk-robot-remix/issues/627) [#622](https://github.com/hungngodev/desk-robot-remix/issues/622) [#521](https://github.com/hungngodev/desk-robot-remix/issues/521) [#519](https://github.com/hungngodev/desk-robot-remix/issues/519) [#188](https://github.com/hungngodev/desk-robot-remix/issues/188) [#162](https://github.com/hungngodev/desk-robot-remix/issues/162) [#150](https://github.com/hungngodev/desk-robot-remix/issues/150) | Check wiring and recovery guidance, timeout and disconnected states. Verify fitted touch, display and haptic behavior and the sensor claims against the selected modules. |
+| Handling | [#1102](https://github.com/hungngodev/desk-robot-remix/issues/1102) [#1097](https://github.com/hungngodev/desk-robot-remix/issues/1097) [#524](https://github.com/hungngodev/desk-robot-remix/issues/524) [#522](https://github.com/hungngodev/desk-robot-remix/issues/522) [#189](https://github.com/hungngodev/desk-robot-remix/issues/189) [#176](https://github.com/hungngodev/desk-robot-remix/issues/176) [#172](https://github.com/hungngodev/desk-robot-remix/issues/172) | Verify divider faults, servo signals, loss of hold, jaw force, clearance and loaded endpoints. Record key and candy separately. |
+| Energy | [#1104](https://github.com/hungngodev/desk-robot-remix/issues/1104) [#1062](https://github.com/hungngodev/desk-robot-remix/issues/1062) [#527](https://github.com/hungngodev/desk-robot-remix/issues/527) [#487](https://github.com/hungngodev/desk-robot-remix/issues/487) [#182](https://github.com/hungngodev/desk-robot-remix/issues/182) [#157](https://github.com/hungngodev/desk-robot-remix/issues/157) [#156](https://github.com/hungngodev/desk-robot-remix/issues/156) [#94](https://github.com/hungngodev/desk-robot-remix/issues/94) [#72](https://github.com/hungngodev/desk-robot-remix/issues/72) [#25](https://github.com/hungngodev/desk-robot-remix/issues/25) | Match the pack, thermistor, charger, switch, capacitance and shunt. Measure temperatures, pack voltage, SoC and signed current through faults. |
+| Dock | [#1098](https://github.com/hungngodev/desk-robot-remix/issues/1098) [#556](https://github.com/hungngodev/desk-robot-remix/issues/556) [#490](https://github.com/hungngodev/desk-robot-remix/issues/490) [#191](https://github.com/hungngodev/desk-robot-remix/issues/191) [#181](https://github.com/hungngodev/desk-robot-remix/issues/181) [#169](https://github.com/hungngodev/desk-robot-remix/issues/169) | Check fit, contact mechanics and switch levels. Prove tag placement, IR and alignment before electrical charging trials. |
+| Station | [#1089](https://github.com/hungngodev/desk-robot-remix/issues/1089) [#1000](https://github.com/hungngodev/desk-robot-remix/issues/1000) [#840](https://github.com/hungngodev/desk-robot-remix/issues/840) [#563](https://github.com/hungngodev/desk-robot-remix/issues/563) [#531](https://github.com/hungngodev/desk-robot-remix/issues/531) [#529](https://github.com/hungngodev/desk-robot-remix/issues/529) [#200](https://github.com/hungngodev/desk-robot-remix/issues/200) | Check air and optical paths, radar radio state, USB power and partial-power behavior. Trace a fresh sample through the physical transport. |
+| Parts and assembly | [#297](https://github.com/hungngodev/desk-robot-remix/issues/297) [#192](https://github.com/hungngodev/desk-robot-remix/issues/192) [#183](https://github.com/hungngodev/desk-robot-remix/issues/183) [#178](https://github.com/hungngodev/desk-robot-remix/issues/178) [#175](https://github.com/hungngodev/desk-robot-remix/issues/175) [#174](https://github.com/hungngodev/desk-robot-remix/issues/174) [#145](https://github.com/hungngodev/desk-robot-remix/issues/145) [#131](https://github.com/hungngodev/desk-robot-remix/issues/131) [#83](https://github.com/hungngodev/desk-robot-remix/issues/83) [#46](https://github.com/hungngodev/desk-robot-remix/issues/46) [#19](https://github.com/hungngodev/desk-robot-remix/issues/19) | Verify part provenance and actual quantities, total delivered cost, print pack, mux and sensor fit, battery restraint and a complete build against one unit ID. |
+| Later expansion | [#194](https://github.com/hungngodev/desk-robot-remix/issues/194) [#193](https://github.com/hungngodev/desk-robot-remix/issues/193) | Qualify the first unit before measuring five stationary pets. Keep per-pet behavior independent. |
+
+</details>
+
 ## Starting point
 
 **Reviewed baseline.** [PR #2081](https://github.com/hungngodev/desk-robot-remix/pull/2081) was reviewed at [488b60b6](https://github.com/hungngodev/desk-robot-remix/commit/488b60b6a253931cb8c94e721d18bdb1dbf8df34). [a19ced55](https://github.com/hungngodev/desk-robot-remix/commit/a19ced5548b144b04e2a3f3eba5cc304fe8d13e9) integrated the default branch. [Compared with f19bb403](https://github.com/hungngodev/desk-robot-remix/compare/f19bb403f5484b05ba328a25cd17a41a56e1f887...488b60b6a253931cb8c94e721d18bdb1dbf8df34), the PR was 38 commits ahead and zero behind. All six [checks](https://github.com/hungngodev/desk-robot-remix/pull/2081/checks) passed, including [five host and firmware jobs](https://github.com/hungngodev/desk-robot-remix/actions/runs/52180074437).
@@ -1471,29 +1505,20 @@ uv run --no-sync pytest -q -ra tests/test_integration_contracts.py \
 
 ## First run after the launch work lands
 
-The filenames and commands in this section describe a proposed interface. The existing CLI already has `serve`, `pet turn` and `pet history`. The single-pet preset and the complete interactive launch still need implementation.
-
-From a fresh checkout, setup should identify the required local model, pinned speech dependencies and missing assets. Do not ask the owner to modify source or populate a database. Keep real speech dependencies in their existing environment. Never print a credential in setup output.
+From the repository root, start with the bundled single-pet preset. The readiness check can create missing local secrets. Keep them private.
 
 ```sh
 cd code
 uv sync --extra dev --python 3.11 --locked
-uv run --no-sync desk-robot --config config/virtual-pet.toml serve
+uv run --no-sync desk-robot launch --check-only
+uv run --no-sync desk-robot launch
 ```
 
-The proposed preset should open one local face with Mic, Camera, Motion, Quiet and STOP visible. If the model is absent, show the missing model name and local recovery step. A running page alone is not a passing conversation.
+Check the reported model and speech endpoints. A reachable endpoint still needs the selected model and voice installed. With Ollama already installed, `launch --start-ollama` can start its server. No cloud fallback is selected. Motion starts off.
 
-From a second terminal in `code/`, use these diagnostics before testing the microphone. Provide a known scene first. Do not supply a target override.
+In the browser, select the virtual desk and enable its camera. Ask about the keys. Use **Move Keys** or **Hide Keys**, ask again and interrupt during playback. Try turning off the camera while it looks. Expect the old observation to be discarded. Switch bodies and check that a saved project survives while movement remains off. Use typed turns when on-device recognition is unavailable. Repeat with a real microphone, local inference and audible playback before drawing conclusions about response time.
 
-```sh
-uv run --no-sync desk-robot --config config/virtual-pet.toml pet turn robot-01 "Where are my keys?"
-uv run --no-sync desk-robot --config config/virtual-pet.toml pet turn robot-01 "I mean the red ones."
-uv run --no-sync desk-robot --config config/virtual-pet.toml pet history robot-01
-```
-
-Then close the terminal input path and repeat aloud. Interrupt before the first answer finishes. Compare what the pet displayed and actually played with the two recorded turn outcomes. Confirm that a correction can refer to the last subject and a new topic can replace it.
-
-## Whole-session scenarios
+## Whole-session scenarios## Whole-session scenarios
 
 Start each scenario from a known state. Use the actual application, routes, memory and scheduler. Inject synthetic stimuli only at the boundary being tested. The evaluator can see world truth and order events. The brain receives only available evidence. Save fixture IDs, seed, model settings and relative event order without private content.
 
@@ -1533,9 +1558,9 @@ A privacy disclosure, unauthorized actuation, missed STOP, silent duplicate dura
 
 ## Local verification and CI
 
-The current verification runner accepts `python`, `body`, `wroom`, `sense`, `room`, `dock` and `all`. Extend it with a proposed `virtual` suite for S01–S15 using deterministic media and a test model. Keep the real-model and microphone evaluation separate from that command. A report path must be fresh, outside the checkout and under a real directory.
+Run `virtual` for phases 1–7, including deterministic S01–S15 examples. The broader `all` workflow needs firmware toolchains and other pinned prerequisites. Run real-model and microphone evaluations separately. Use fresh report paths outside the checkout.
 
-From `code/`, after installing the pinned prerequisites, use the following commands. The virtual suite command needs the new suite from 7.1. Keep each generated directory private.
+From `code/`, run the following checks after installing the dependencies.
 
 ```sh
 (
