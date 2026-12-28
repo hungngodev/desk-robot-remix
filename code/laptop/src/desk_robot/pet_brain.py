@@ -1471,128 +1471,133 @@ async def run_brain_turn(
         start_gen = turn_state.generation
         active_target = turn.active_target or turn_state.active_target
     else:
-        snap = turn_state.advance(
+        snap = turn_state.try_advance(
             priority=turn.priority,
             active_target=turn.active_target,
             preserve_target=True,
         )
+        if snap is None:
+            return BrainDecision(
+                action="silence",
+                active_target=turn_state.active_target,
+                turn_generation=turn_state.generation,
+            )
         start_gen = snap.value
         active_target = snap.active_target
-    active_turn = InteractionTurn(
-        robot_id=robot_id,
-        turn_generation=start_gen,
-        role=turn.role,
-        text=turn.text,
-        priority=turn.priority,
-        active_target=active_target,
-        is_directed=turn.is_directed,
-    )
-    synced_constraints = getattr(host, "_synced_constraints", None)
-    _character, _prefs, _habits, behavior_rev = host._load_effective_behavior(robot_id)
-    if (
-        isinstance(synced_constraints, dict)
-        and robot_id in synced_constraints
-        and (
-            getattr(host.settings, "mode", None) != "hardware"
-            or getattr(host.settings, "voice_memory_tools_enabled", False)
-        )
-    ):
-        constraints = synced_constraints[robot_id]
-    else:
-        constraints = load_behavior_constraints(host, robot_id)
-    endpoint_url = host.settings.model_endpoint_url
-    local_model = is_local_endpoint(endpoint_url)
-    if (
-        local_model
-        and getattr(host.settings, "mac_attention_enabled", False)
-        and callable(getattr(host, "refresh_mac_attention", None))
-    ):
-        await host.refresh_mac_attention()
-
-    # Q21: When endpoint is remote and the user clearly asks about saved local
-    # memory, answer strictly from local SQLite without touching the remote API.
-    if (
-        proactive is None
-        and not local_model
-        and active_turn.is_directed
-        and _looks_like_memory_recall(active_turn.text)
-    ):
-        try:
-            local_data = await _execute_local_recall(
-                host, robot_id, {"op": "search"}, active_turn,
-            )
-            reply_text = _synthesize_local_recall_reply(local_data)
-        except Exception as exc:
-            reply_text = f"Local memory is unavailable right now ({type(exc).__name__})."
-        max_chars = getattr(constraints, "max_utterance_chars", None)
-        if type(max_chars) is int and max_chars > 0:
-            reply_text = reply_text[:max_chars]
-        stop_gen = host.conversation.stop_generation
-
-        def still_valid_local() -> bool:
-            return (
-                not host._closed
-                and turn_state.generation == start_gen
-                and host.conversation.stop_generation == stop_gen
-                and not host_stopped(host, robot_id)
-            )
-
-        sent = False
-        if not evaluate_only and still_valid_local():
-            sent = await host.conversation.say_proactive(
-                robot,
-                reply_text,
-                permission_check=still_valid_local,
-                deliberate=True,
-            )
-        record_brief_outcome(
-            host, robot_id, turn=active_turn, action="speak",
-            outcome="local_recall_spoken" if sent else "local_recall_suppressed",
-            revision=behavior_rev,
-        )
-        return BrainDecision(
-            action="speak",
-            text=reply_text,
-            mood="neutral",
-            active_target=active_turn.active_target,
-            turn_generation=start_gen,
-        )
-
-    active_chat = chat if chat is not None else host.conversation.chat
-    decide_fn = getattr(active_chat, "decide", None)
-    if not callable(decide_fn):
-        raise RuntimeError("Active chat adapter does not implement decide()")
-
-    try:
-        turn_local_time: str | None = mac_local_hhmm()
-    except (OSError, OverflowError, ValueError):
-        turn_local_time = None
-
     bid_id: str | None = None
-    if proactive is not None and proactive.non_focus_exempt and not evaluate_only:
-        bid_id = host._next_bid_id(robot_id, proactive.generation, proactive.change.kind)
-        bid_issued_at = time.monotonic()
-        host.proactive_bids.record_bid(
-            bid_id=bid_id,
-            robot_id=robot_id,
-            category=proactive.change.kind,
-            generation=proactive.generation,
-            response_seeking=False,
-            delivery_confirmed=False,
-            voice_monitored=bool(host.voice_monitor_ready),
-            user_present=host._user_present_for_bid(
-                robot_id, change=proactive.change, now=bid_issued_at,
-            ),
-            issued_at=bid_issued_at,
-        )
-        host._bid_fences[bid_id] = (
-            proactive.camera_derived,
-            proactive.grants.camera_grant,
-            host.conversation.stop_generation,
-        )
-
     transmitted = False
     try:
+        active_turn = InteractionTurn(
+            robot_id=robot_id,
+            turn_generation=start_gen,
+            role=turn.role,
+            text=turn.text,
+            priority=turn.priority,
+            active_target=active_target,
+            is_directed=turn.is_directed,
+        )
+        synced_constraints = getattr(host, "_synced_constraints", None)
+        _character, _prefs, _habits, behavior_rev = host._load_effective_behavior(robot_id)
+        if (
+            isinstance(synced_constraints, dict)
+            and robot_id in synced_constraints
+            and (
+                getattr(host.settings, "mode", None) != "hardware"
+                or getattr(host.settings, "voice_memory_tools_enabled", False)
+            )
+        ):
+            constraints = synced_constraints[robot_id]
+        else:
+            constraints = load_behavior_constraints(host, robot_id)
+        endpoint_url = host.settings.model_endpoint_url
+        local_model = is_local_endpoint(endpoint_url)
+        if (
+            local_model
+            and getattr(host.settings, "mac_attention_enabled", False)
+            and callable(getattr(host, "refresh_mac_attention", None))
+        ):
+            await host.refresh_mac_attention()
+
+        # Q21: When endpoint is remote and the user clearly asks about saved local
+        # memory, answer strictly from local SQLite without touching the remote API.
+        if (
+            proactive is None
+            and not local_model
+            and active_turn.is_directed
+            and _looks_like_memory_recall(active_turn.text)
+        ):
+            try:
+                local_data = await _execute_local_recall(
+                    host, robot_id, {"op": "search"}, active_turn,
+                )
+                reply_text = _synthesize_local_recall_reply(local_data)
+            except Exception as exc:
+                reply_text = f"Local memory is unavailable right now ({type(exc).__name__})."
+            max_chars = getattr(constraints, "max_utterance_chars", None)
+            if type(max_chars) is int and max_chars > 0:
+                reply_text = reply_text[:max_chars]
+            stop_gen = host.conversation.stop_generation
+
+            def still_valid_local() -> bool:
+                return (
+                    not host._closed
+                    and turn_state.generation == start_gen
+                    and host.conversation.stop_generation == stop_gen
+                    and not host_stopped(host, robot_id)
+                )
+
+            sent = False
+            if not evaluate_only and still_valid_local():
+                sent = await host.conversation.say_proactive(
+                    robot,
+                    reply_text,
+                    permission_check=still_valid_local,
+                    deliberate=True,
+                )
+            record_brief_outcome(
+                host, robot_id, turn=active_turn, action="speak",
+                outcome="local_recall_spoken" if sent else "local_recall_suppressed",
+                revision=behavior_rev,
+            )
+            return BrainDecision(
+                action="speak",
+                text=reply_text,
+                mood="neutral",
+                active_target=active_turn.active_target,
+                turn_generation=start_gen,
+            )
+
+        active_chat = chat if chat is not None else host.conversation.chat
+        decide_fn = getattr(active_chat, "decide", None)
+        if not callable(decide_fn):
+            raise RuntimeError("Active chat adapter does not implement decide()")
+
+        try:
+            turn_local_time: str | None = mac_local_hhmm()
+        except (OSError, OverflowError, ValueError):
+            turn_local_time = None
+
+        if proactive is not None and proactive.non_focus_exempt and not evaluate_only:
+            bid_id = host._next_bid_id(robot_id, proactive.generation, proactive.change.kind)
+            bid_issued_at = time.monotonic()
+            host.proactive_bids.record_bid(
+                bid_id=bid_id,
+                robot_id=robot_id,
+                category=proactive.change.kind,
+                generation=proactive.generation,
+                response_seeking=False,
+                delivery_confirmed=False,
+                voice_monitored=bool(host.voice_monitor_ready),
+                user_present=host._user_present_for_bid(
+                    robot_id, change=proactive.change, now=bid_issued_at,
+                ),
+                issued_at=bid_issued_at,
+            )
+            host._bid_fences[bid_id] = (
+                proactive.camera_derived,
+                proactive.grants.camera_grant,
+                host.conversation.stop_generation,
+            )
         state_bag: dict[str, Any] = {
             "latest_hardware_receipt": None,
             "last_inspect_receipt": None,
@@ -2051,7 +2056,7 @@ async def run_brain_turn(
                 ),
             ):
                 transmitted = True
-                if bid_id is not None and host._speaker_confirmed_playback():
+                if bid_id is not None and host._speaker_confirmed_playback(robot_id):
                     host.proactive_bids.confirm_delivery(bid_id)
                 await host._record_transmitted_proactive_speech(
                     robot_id,
@@ -2135,6 +2140,7 @@ async def run_brain_turn(
         )
         return resolved
     finally:
+        turn_state.finish(start_gen)
         if bid_id is not None and not transmitted:
             host.proactive_bids.cancel_neutral(bid_id, reason="not_transmitted")
             host._bid_fences.pop(bid_id, None)
@@ -2251,8 +2257,12 @@ async def match_and_deliver_standing_intents(
             )
             continue
         if sent:
-            speaker_confirmed = bool(
-                getattr(host.conversation.speaker, "last_playback_confirmed", False)
+            speaker = host.conversation.speaker
+            per_robot = getattr(speaker, "last_playback_confirmed_for", None)
+            speaker_confirmed = (
+                per_robot(robot_id) is True
+                if callable(per_robot)
+                else bool(getattr(speaker, "last_playback_confirmed", False))
             )
             if speaker_confirmed:
                 host.memory.mark_standing_intent_delivered(

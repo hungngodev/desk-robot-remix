@@ -1259,9 +1259,14 @@ class PetController:
     def _is_response_seeking_text(text: str) -> bool:
         return "?" in text
 
-    def _speaker_confirmed_playback(self) -> bool:
+    def _speaker_confirmed_playback(self, robot_id: str | None = None) -> bool:
         # Queued/sent audio packets never prove the user heard the bid.
-        return getattr(self.conversation.speaker, "last_playback_confirmed", False) is True
+        speaker = self.conversation.speaker
+        if robot_id is not None:
+            per_robot = getattr(speaker, "last_playback_confirmed_for", None)
+            if callable(per_robot):
+                return per_robot(robot_id) is True
+        return getattr(speaker, "last_playback_confirmed", False) is True
 
     def _user_present_for_bid(
         self, robot_id: str, *, change: SceneChange, now: float,

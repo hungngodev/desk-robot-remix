@@ -140,7 +140,7 @@ class Runtime:
                 self.client,
                 require_head_drain_receipt=True,
                 heads=heads,
-                playback_confirm_timeout_s=0.25,
+                playback_confirm_timeout_s=1.5,
             )
             scene = OllamaScene(
                 self.client, url=settings.model_endpoint_url, model=settings.vision_model,

@@ -296,7 +296,11 @@ class SimulatedSpeaker:
         self._max_history = _validate_max_history(max_history)
         self._confirm_playback = bool(confirm_playback)
         self.last_playback_confirmed = False
+        self._last_playback_confirmed: dict[str, bool] = {}
         self.spoken = []
+
+    def last_playback_confirmed_for(self, robot_id: str) -> bool:
+        return self._last_playback_confirmed.get(robot_id, self.last_playback_confirmed) is True
 
     @asynccontextmanager
     async def session(self, robots):
@@ -304,10 +308,12 @@ class SimulatedSpeaker:
 
     async def say(self, robot, text, *, permission_check=None):
         self.last_playback_confirmed = False
+        self._last_playback_confirmed[robot.id] = False
         if permission_check is not None and not permission_check():
             raise RuntimeError("Simulated speech permission revoked")
         _append_bounded(self.spoken, (robot.id, text), self._max_history)
         self.last_playback_confirmed = self._confirm_playback
+        self._last_playback_confirmed[robot.id] = self._confirm_playback
 
 
 class SimulatedChat:
