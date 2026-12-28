@@ -62,7 +62,7 @@ def _exercise_pet_routes(client, store, robot_id, headers):
         cue="stale", now=now - 8 * 86_400,
     )
     store.record_outcome(
-        robot_id, event_id="evt_recent", chosen_action="speak", outcome="ok",
+        robot_id, event_id="evt_recent", chosen_action="speak", outcome="spoken",
         cue="fresh", now=now - 60,
     )
     with pytest.raises(ValueError, match="raw media"):
