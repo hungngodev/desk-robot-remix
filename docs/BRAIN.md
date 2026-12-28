@@ -79,7 +79,7 @@ For model endpoints other than this machine’s loopback addresses, `redact_cont
 - **Blocked keys (`PRIVATE_CONTEXT_KEYS`):** `mac_attention_advisory`, `preferences`, `habits`, `ideas`, `memories`, `standing_intents`, `memory_recall`, `historical_context`, `reminders`, `operator_curated_preferences`, `mac_context`, `interaction_cues`.
 - **Q21 local recall on remote endpoints:** when a turn invokes `recall` (or asks about saved local memory) while using a non-loopback endpoint, retrieval runs strictly on local SQLite and returns the grounded local answer directly without forwarding recalled memory text, tool traces, or spoken readbacks into subsequent remote turns.
 - **No silent switching:** if the configured endpoint is unreachable, due reminders remain pending and the pet stays honest (`provider unavailable`). Never fall back to another endpoint.
-- **Background camera stays local:** no passive media streaming.
+- **Camera inference stays on loopback:** explicit Look and background scene comparison require a loopback model endpoint. A LAN or other non-loopback endpoint can still handle text, but never receives camera frames.
 
 ## Memory, Standing-Intent CAS & Linked Forgetting
 
