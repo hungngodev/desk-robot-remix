@@ -389,9 +389,10 @@ def _render_ui_html(robot_id: str, robot_name: str, csrf_token: str) -> str:
     document.getElementById('jobLabel').textContent = `job: ${{st.job_state || 'idle'}}`;
     const m = st.media || {{}};
     document.getElementById('sourceSel').value = m.source || 'none';
+    const micOpen = micReady(m);
     const pills = [
       ['cam', m.camera_enabled, m.camera_capture_active ? 'capturing' : 'idle'],
-      ['mic', m.mic_enabled, m.mic_available ? 'ready' : 'off'],
+      ['mic', micOpen, micOpen ? 'ready' : 'off'],
       ['motion', st.motion_enabled, st.motion_enabled ? 'on' : 'off'],
       ['quiet', st.quiet, st.quiet ? 'quiet' : 'open'],
       ['vision', m.vision_available, m.vision_available ? 'ready' : 'off'],
@@ -405,6 +406,14 @@ def _render_ui_html(robot_id: str, robot_name: str, csrf_token: str) -> str:
   const video = document.getElementById('webcamPreview');
   let recognition = null, camera = null, playing = null;
   let cameraRequest = 0, refreshId = 0, turnId = 0;
+  // After a local mute, only a successful explicit enable can reopen capture.
+  let micAdmission = 'initial';
+
+  function micReady(media) {{
+    const epoch = media?.mic_epoch;
+    return media?.mic_available === true && Number.isSafeInteger(epoch) && epoch > 0
+      && (micAdmission === 'initial' || micAdmission === epoch);
+  }}
 
   function stopMic() {{
     const old = recognition;
@@ -466,12 +475,14 @@ def _render_ui_html(robot_id: str, robot_name: str, csrf_token: str) -> str:
     if (!res.ok) {{ stopMedia(); throw new Error('Reopen the pet to reconnect.'); }}
     const state = await res.json();
     if (id !== refreshId) return;
-    if (!state.media.mic_available) stopMic();
+    if (micAdmission !== 'changing' && !state.media.mic_enabled) micAdmission = 'closed';
+    if (!micReady(state.media) || state.media.mic_epoch !== curState.media?.mic_epoch) stopMic();
     if (!state.media.camera_available || state.media.source !== 'webcam') stopCamera();
     if (playing && playing.key !== state.playback_key) stopAudio();
     if (!playing && state.playback_key) playOnce(state.playback_key);
     if (!previewTimer) renderState(state);
     else curState = state;
+    return state;
   }}
 
   function addLog(who, text, meta) {{
@@ -513,7 +524,7 @@ def _render_ui_html(robot_id: str, robot_name: str, csrf_token: str) -> str:
   micButton.onclick = () => {{
     if (recognition) {{ stopMic(); return; }}
     const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!curState.media?.mic_available) return addLog('System', 'Enable Mic first.', '');
+    if (!micReady(curState.media)) return addLog('System', 'Enable Mic first.', '');
     if (!Speech || !('processLocally' in Speech.prototype)) {{
       return addLog('System', 'On-device speech recognition unavailable. Type instead.', '');
     }}
@@ -591,10 +602,26 @@ def _render_ui_html(robot_id: str, robot_name: str, csrf_token: str) -> str:
     const next = !(curState.media && curState.media.camera_enabled);
     postJson('/permissions', {{ camera_enabled: next }}).then(refresh);
   }});
-  document.getElementById('micBtn').addEventListener('click', () => {{
+  document.getElementById('micBtn').addEventListener('click', async () => {{
+    if (micAdmission === 'changing' || !curState.media) return;
+    const next = micAdmission === 'closed' || !curState.media.mic_enabled
+      || (Number.isSafeInteger(micAdmission) && micAdmission !== curState.media.mic_epoch);
+    micAdmission = 'changing';
     stopMic();
-    const next = !(curState.media && curState.media.mic_enabled);
-    postJson('/permissions', {{ mic_enabled: next }}).then(refresh);
+    if (!previewTimer) renderState(curState);
+    try {{
+      const {{ media }} = await postJson('/permissions', {{ mic_enabled: next }});
+      const current = (await refresh())?.media;
+      const epoch = media?.mic_epoch;
+      micAdmission = next && media?.mic_enabled === true && Number.isSafeInteger(epoch)
+        && epoch > 0 && current?.mic_epoch === epoch && current.mic_available
+        ? epoch : 'closed';
+    }} catch (err) {{
+      micAdmission = 'closed';
+      stopMic();
+      addLog('System', String(err.message), 'Mic permission not confirmed');
+    }}
+    if (!previewTimer) renderState(curState);
   }});
   document.getElementById('motionBtn').addEventListener('click', () =>
     postJson('/permissions', {{ motion_enabled: !curState.motion_enabled }}).then(refresh));
