@@ -645,6 +645,12 @@ class ActiveToolRegistry:
     def available(self) -> tuple[ActiveToolName, ...]:
         return tuple(name for name in ACTIVE_TOOLS if name in self._handlers)
 
+    def read_only_view(self) -> ActiveToolRegistry:
+        return ActiveToolRegistry({
+            name: handler for name, handler in self._handlers.items()
+            if name in READ_ONLY_ACTIVE_TOOLS
+        })
+
     async def _run_one(
         self,
         call: ToolCall,
