@@ -888,6 +888,40 @@ def build_active_tool_registry(
                 if focus
                 else "Briefly describe what is currently visible."
             )
+        virtual_media = getattr(host, "virtual_media", None)
+        if virtual_media is not None:
+            vstatus = virtual_media.status(
+                robot_id, vision_model=getattr(host.settings, "vision_model", ""),
+            )
+            if not vstatus["camera_enabled"] or not vstatus["camera_available"]:
+                return {
+                    "source": "none",
+                    "target": focus or None,
+                    "captured": False,
+                    "reason": "camera_disabled_or_unavailable",
+                    "can_locate_on_virtual_desk": False,
+                    "verified_motion": False,
+                }
+            vframe = virtual_media.latest_frame(robot_id)
+            if vframe is not None:
+                return {
+                    "source": vframe.source,
+                    "source_epoch": vframe.source_epoch,
+                    "target": focus or None,
+                    "captured": True,
+                    "bytes": len(vframe.jpeg_bytes),
+                    "width": vframe.width,
+                    "height": vframe.height,
+                    "received_at": vframe.received_at,
+                    "can_locate_on_virtual_desk": virtual_media.can_locate_on_virtual_desk(
+                        robot_id, vframe,
+                    ),
+                    "vision_model_configured": bool(
+                        str(getattr(host.settings, "vision_model", "")).strip()
+                    ),
+                    "vlm_available": bool(vstatus["vision_available"]),
+                    "verified_motion": False,
+                }
         jpeg_bytes: bytes | None = None
         source = "unavailable"
         received_at: float | None = None

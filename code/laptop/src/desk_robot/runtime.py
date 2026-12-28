@@ -34,6 +34,7 @@ from .sleep_clock import continuous_monotonic, validate_elapsed_with_sleep
 from .soil_calibration import SoilCalibration
 from .spatial_runtime import SpatialRuntime
 from .transport import HttpHead
+from .virtual_media import VirtualMediaHub
 from .vision import OllamaScene, YoloWorldVision
 
 _MONITOR_STOP_TIMEOUT_S = 0.35
@@ -263,6 +264,14 @@ class Runtime:
             lambda: self._voice_turn_generations
         )
         self.pet.attention = self.attention
+        self.virtual_media: VirtualMediaHub | None = None
+        if settings.mode == "simulation":
+            self.virtual_media = VirtualMediaHub(
+                [r.id for r in settings.robots],
+                camera_enabled=settings.camera_enabled,
+                mic_enabled=settings.mic_enabled,
+            )
+            self.pet.virtual_media = self.virtual_media
         self.multimodal: MultimodalOrchestrator | None = None
         if settings.mode == "hardware":
             # One lock serves background visual comparison and user question
