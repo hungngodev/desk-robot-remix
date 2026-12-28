@@ -155,6 +155,12 @@ class VirtualMediaHub:
             st.mic_enabled = enabled
         return self.status(robot_id)
 
+    def desk_epoch(self, robot_id: str) -> int | None:
+        st = self._state(robot_id)
+        if st.source == "virtual_desk" and st.camera_enabled and st.faults["camera"] is None:
+            return st.source_epoch
+        return None
+
     def set_source(self, robot_id: str, source: MediaSource) -> dict[str, object]:
         if type(source) is not str or source not in _VALID_MEDIA_SOURCES:
             raise ValueError("Invalid media source")
@@ -172,6 +178,8 @@ class VirtualMediaHub:
             raise ValueError("Invalid media capability")
         clean_reason = str(reason or "fault").strip()[:120] or "fault"
         st = self._state(robot_id)
+        if capability == "mic":
+            st.mic_epoch += 1
         st.faults[capability] = clean_reason
         if capability == "camera":
             st.source_epoch += 1
@@ -207,7 +215,7 @@ class VirtualMediaHub:
             type(expected_epoch) is not int or expected_epoch != st.source_epoch
         ):
             raise ValueError("Stale media source epoch")
-        if st.source != "none" and source != st.source:
+        if source != st.source:
             raise ValueError("Frame source does not match active media source")
         width, height = _validate_jpeg(jpeg_bytes)
         frame = VirtualFrame(

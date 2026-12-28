@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from io import BytesIO
@@ -24,7 +24,7 @@ from .object_detector import DetectorFrame
 from .spatial_capture import VerifiedStationaryCapture, capture_stationary_frame
 from .spatial_pose import PoseFence
 from .transport import HeadError
-from .vision import Detection
+from .vision import Detection, SceneChange
 
 ObjectShape = Literal["key", "tape", "block", "candy"]
 BODY_IDLE_WATCHDOG_MS = 500
@@ -618,12 +618,32 @@ class HonestDeskVision:
         words = set(label.lower().split()) - {"a", "an", "the", "my", "wrapped"}
         if not words or words - _SHAPE_ALIASES.keys() - _COLOR_RANGES.keys():
             return []
-        if len(words & _COLOR_RANGES.keys()) > 1:
+        if len(words & _COLOR_RANGES.keys()) > 1 or len({
+            _SHAPE_ALIASES[w] for w in words if w in _SHAPE_ALIASES
+        }) > 1:
             return []
+        return [
+            Detection(label, 0.92, box)
+            for color, shape, box in self._blobs(jpeg, want_color)
+            if want_shape is None or shape == want_shape
+        ]
+
+    async def compare(self, before: bytes, after: bytes) -> SceneChange | None:
+        if before == after:
+            return None
+        previous, current = set(self._blobs(before)), set(self._blobs(after))
+        changed = sorted({color for color, _, _ in previous ^ current})
+        if not changed:
+            return None
+        return SceneChange("object", f"Visible shapes changed ({', '.join(changed)})", 0.92)
+
+    @staticmethod
+    def _blobs(
+        jpeg: bytes, want_color: str | None = None,
+    ) -> Iterator[tuple[str, ObjectShape, tuple[float, float, float, float]]]:
         with Image.open(BytesIO(jpeg)) as src, src.convert("RGB") as rgb:
             pixels = np.array(rgb)
         colors = [want_color] if want_color is not None else list(_COLOR_RANGES.keys())
-        hits: list[Detection] = []
         for cname in colors:
             (rlo, rhi), (glo, ghi), (blo, bhi) = _COLOR_RANGES[cname]
             mask = (
@@ -633,12 +653,7 @@ class HonestDeskVision:
             )
             for x0, y0, x1, y1, area in _connected_blobs(mask):
                 detected_shape = _classify_blob(mask, x0, y0, x1, y1, area)
-                if want_shape is not None and detected_shape != want_shape:
-                    continue
-                hits.append(
-                    Detection(label, 0.92, (float(x0), float(y0), float(x1), float(y1)))
-                )
-        return hits
+                yield cname, detected_shape, (float(x0), float(y0), float(x1), float(y1))
 
 
 class VirtualDeskHead:

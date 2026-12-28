@@ -193,6 +193,7 @@ from .sleep_clock import (
     validate_elapsed_with_sleep,
 )
 from .transport import Head, HeadError
+from .virtual_media import VirtualMediaHub
 from .vision import SceneChange, VisualChangeGate
 from .vision_admission import VisionCallAdmission
 
@@ -724,6 +725,7 @@ class PetController:
         # inference task to cancel. Generation fences queued VLM waiters too.
         self._vision_preemption_epoch = 0
         self._direct_vision_requests = 0
+        self.virtual_media: VirtualMediaHub | None = None
         self.multimodal: Any = None  # Hardware runtime attaches the ONE camera hub.
         # Read the EXISTING operator Coordinator job table, never a second
         # planner or motion controller. Runtime sets the shared dict.
@@ -2699,15 +2701,17 @@ class PetController:
 
     def _sync_visual_generation(self, robot_id: str) -> int | None:
         """Prevent pre-reconnect pixels from anchoring a new visual scene."""
-        if self.multimodal is None:
+        if self.settings.virtual_interactive and self.virtual_media is not None:
+            hub_generation = self.virtual_media.desk_epoch(robot_id)
+        elif self.multimodal is not None:
+            if self.settings.mode == "hardware":
+                # Retire old frames before the next consent polling tick.
+                check_grant = getattr(self.multimodal, "_camera_grant_valid", None)
+                if callable(check_grant):
+                    check_grant(robot_id, self.settings.camera_consent_generation)
+            hub_generation = self.multimodal.hub._generation[robot_id]
+        else:
             return None
-        if self.settings.mode == "hardware":
-            # The observer must retire the old JPEGs without waiting for
-            # the camera supervisor's next consent polling tick.
-            check_grant = getattr(self.multimodal, "_camera_grant_valid", None)
-            if callable(check_grant):
-                check_grant(robot_id, self.settings.camera_consent_generation)
-        hub_generation = self.multimodal.hub._generation[robot_id]
         state = self.states[robot_id]
         if state.last_hub_generation != hub_generation:
             state.gate.reset()
@@ -3032,6 +3036,8 @@ class PetController:
     ) -> bool:
         if generation is None:
             return True  # No hub-backed camera evidence (e.g. simulation).
+        if self.settings.virtual_interactive and self.virtual_media is not None:
+            return self.virtual_media.desk_epoch(robot_id) == generation
         hub = getattr(self.multimodal, "hub", None)
         return getattr(hub, "_generation", {}).get(robot_id) == generation
 

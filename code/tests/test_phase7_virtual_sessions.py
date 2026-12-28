@@ -946,6 +946,10 @@ async def test_s15_recovery_repeatability_and_verify_system_contract(tmp_path):
         "virtual-sessions",
         "virtual-lint",
     ]
+    for _, command, *_ in verify_system.steps("virtual", tmp_path):
+        assert all(f"tests/{file.name}" in command for file in Path(__file__).parent.glob(
+            "test_phase[1-7]_*.py"
+        ))
     assert len(verify_system.steps("all", tmp_path)) == 20
 
 
@@ -1097,7 +1101,55 @@ async def test_visible_objects_come_from_the_interactive_desks_camera(tmp_path, 
         })
         assert response.status_code == 200
         assert (await look())["detected"] is False
-        assert await vision.detect(await head.snapshot(), "blue keys") == []
+        hidden = await head.snapshot()
+        assert await vision.detect(hidden, "blue keys") == []
+        assert await rt.pet.scene.compare(pixels, pixels) is None
+        change = await rt.pet.scene.compare(pixels, hidden)
+        assert change and "blue" in change.description and "red" not in change.description
         await client.post("/ui/api/pet/robot-01/media/source", headers=hdr,
                           json={"source": "none"})
         assert (await look())["captured"] is False
+
+
+async def test_camera_switch_retires_observations_and_stops_background_desk_reads(
+    tmp_path, monkeypatch,
+):
+    from desk_robot import pet_camera
+
+    _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    async with _open_app(create_app(settings)) as (rt, _):
+        rid = "robot-01"
+        pet, media = rt.pet, rt.virtual_media
+        head = rt.coordinator.heads[rid]
+        jpeg = await head.snapshot()
+        old = pet._sync_visual_generation(rid)
+        media.set_source(rid, "none")
+        with pytest.raises(ValueError, match="source"):
+            media.ingest_frame(rid, jpeg, source="webcam")
+        observed = []
+
+        async def capture():
+            observed.append(media.status(rid)["source"])
+            return jpeg
+
+        state = pet.states[rid]
+
+        async def finish_cycle(_):
+            state.enabled = False
+
+        monkeypatch.setattr(head, "snapshot", capture)
+        monkeypatch.setattr(pet_camera, "asyncio", SimpleNamespace(
+            sleep=finish_cycle, CancelledError=asyncio.CancelledError,
+        ))
+        for source in ("none", "webcam", "virtual_desk"):
+            media.set_source(rid, source)
+            state.enabled = True
+            await pet._observe(rid, state.generation)
+        assert observed == ["virtual_desk"]
+        assert not pet._camera_generation_current(rid, old)
+        media.set_camera_enabled(rid, False)
+        state.enabled = True
+        await pet._observe(rid, state.generation)
+        assert observed == ["virtual_desk"]

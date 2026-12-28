@@ -189,7 +189,7 @@ class Runtime:
             return OllamaScene(
                 client, url=settings.model_endpoint_url, model=settings.vision_model,
             )
-        return SimulatedScene()
+        return HonestDeskVision() if settings.virtual_interactive else SimulatedScene()
 
     @staticmethod
     def _build_vision(settings: Settings):

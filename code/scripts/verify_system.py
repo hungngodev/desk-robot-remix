@@ -93,17 +93,21 @@ def steps(suite: str, build: Path) -> list[tuple[str, list[str], Path, int]]:
             for num in range(1, 6)
         ]
     if suite == "virtual":
+        phases = [
+            "tests/test_phase1_brain_reconciliation.py",
+            "tests/test_phase2_virtual_pet.py",
+            "tests/test_phase3_voice_and_initiative.py",
+            "tests/test_phase4_tools_and_memory.py",
+            "tests/test_phase5_virtual_desk_and_handoff.py",
+            "tests/test_phase6_device_interfaces_and_docs.py",
+            "tests/test_phase7_virtual_sessions.py",
+        ]
         jobs += [
             (
                 "virtual-sessions",
                 [
                     sys.executable, "-m", "pytest", "-q", "-ra",
-                    "tests/test_phase7_virtual_sessions.py",
-                    "tests/test_phase2_virtual_pet.py",
-                    "tests/test_phase3_voice_and_initiative.py",
-                    "tests/test_phase4_tools_and_memory.py",
-                    "tests/test_phase5_virtual_desk_and_handoff.py",
-                    "tests/test_phase6_device_interfaces_and_docs.py",
+                    *phases,
                 ],
                 CODE,
                 300,
@@ -113,7 +117,7 @@ def steps(suite: str, build: Path) -> list[tuple[str, list[str], Path, int]]:
                 [
                     sys.executable, "-m", "ruff", "check", "--no-cache",
                     "laptop/src",
-                    "tests/test_phase7_virtual_sessions.py",
+                    *phases,
                     "scripts/verify_system.py",
                 ],
                 CODE,

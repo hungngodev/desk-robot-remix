@@ -189,7 +189,12 @@ async def observe_camera_loop(
                 )
 
             admitted_quiet_revision = state.quiet_revision
-            if (scheduled_quiet or (host.settings.mode == "hardware"
+            desk_inactive = (
+                host.settings.virtual_interactive
+                and getattr(host, "virtual_media", None) is not None
+                and hub_generation is None
+            )
+            if (desk_inactive or scheduled_quiet or (host.settings.mode == "hardware"
                     and not host.settings.voice_vision_tools_enabled)):
                 state.gate.reset()
                 state.last_scene_frame_at = None
