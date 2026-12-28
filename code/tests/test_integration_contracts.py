@@ -708,32 +708,6 @@ def test_legacy_esp32dev_firmware_is_actuator_inert_without_full_safety():
 
 
 
-
-
-
-def test_dc_output_helpers_follow_the_cutoff_build_guard():
-    """Diagnostic and cutoff-disabled DC builds omit unused drive helpers."""
-    main = (ROOT / "code/firmware/body/src/main.cpp").read_text()
-    guard = (
-        "#if !DESK_ROBOT_STEPPER && "
-        "DESK_ROBOT_FULL_SENSORS && DESK_ROBOT_DC_HARDWARE_CUTOFF_QUALIFIED"
-    )
-    assert (
-        guard
-        + "\ndesk_robot::DcDutyRamp left_duty_ramp;\n"
-        + "desk_robot::DcDutyRamp right_duty_ramp;\n"
-        + "int applied_left = 0;\nint applied_right = 0;\n#endif"
-    ) in main
-    assert guard + "\nvoid write_motor_pair(" in main
-    assert "#elif DESK_ROBOT_STEPPER\nvoid write_stepper(" in main
-    outputs = main.split("void apply_outputs() {", 1)[1]
-    cutoff = "#if DESK_ROBOT_FULL_SENSORS && !DESK_ROBOT_DC_HARDWARE_CUTOFF_QUALIFIED"
-    off, on = outputs.split(cutoff, 1)[1].split("#else", 1)
-    assert "zero_motor_pwm();" in off
-    assert "write_motor_pair(" not in off
-    assert "write_motor_pair(" in on.split("#endif", 1)[0]
-
-
 def _validate_decision_log_eight_tof_consistency(text: str) -> None:
     d03 = text.split("| D03 ", 1)[1].split("\n| D04 ", 1)[0]
     d04 = text.split("| D04 ", 1)[1].split("\n| D05 ", 1)[0]

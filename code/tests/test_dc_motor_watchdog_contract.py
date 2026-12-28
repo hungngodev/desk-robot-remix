@@ -121,9 +121,6 @@ def test_default_full_dc_wheels_stay_disabled_until_external_cutoff_qualified():
     assert "-DDESK_ROBOT_DC_HARDWARE_CUTOFF_QUALIFIED=0" in ini
     assert "#define DESK_ROBOT_DC_HARDWARE_CUTOFF_QUALIFIED 0" in firmware
     assert "!DESK_ROBOT_DC_HARDWARE_CUTOFF_QUALIFIED" in firmware
-    assert "zero_motor_pwm();" in firmware.split(
-        "#if DESK_ROBOT_FULL_SENSORS && !DESK_ROBOT_DC_HARDWARE_CUTOFF_QUALIFIED", 1
-    )[1].split("#else", 1)[0]
     assert "control.inhibit_unqualified_motor_cutoff();" in firmware
     assert "dc.inhibit_unqualified_motor_cutoff();" in test_source
     # Bench only: preserve the historical DC fixture for disconnected tests.
@@ -318,7 +315,7 @@ def test_drivetrain_compile_guard_matrix():
 @pytest.mark.parametrize(("stepper", "full", "qualified"), [
     (0, 0, 0), (0, 1, 0), (0, 1, 1), (1, 1, 0), (1, 1, 1),
 ])
-def test_drivetrain_output_code_excluded_from_inert_profiles(stepper, full, qualified):
+def test_full_profiles_compile_output_code_independently_of_cutoff(stepper, full, qualified):
     """Preprocess real firmware branches; this is not a target firmware build."""
     compiler = shutil.which("c++")
     if compiler is None:
@@ -342,10 +339,10 @@ def test_drivetrain_output_code_excluded_from_inert_profiles(stepper, full, qual
         timeout=10,
     )
     output = result.stdout
-    assert ("void write_motor_pair(" in output) == bool(not stepper and full and qualified)
+    assert ("void write_motor_pair(" in output) == bool(not stepper and full)
     assert ("unsigned servo_duty(" in output) == bool(full)
     assert ("ledcAttachPin(body_pins::kLiftServo" in output) == bool(full)
-    assert ("left_stepper.update(" in output) == bool(stepper and qualified)
+    assert ("left_stepper.update(" in output) == bool(stepper)
     assert ("void write_stepper(" in output) == bool(stepper)
     if stepper and not qualified:
         assert "write_stepper(body_pins::kLeftStepperPins, 0);" in output

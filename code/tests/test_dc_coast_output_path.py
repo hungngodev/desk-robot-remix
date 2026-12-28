@@ -13,7 +13,8 @@ def _function(source, signature):
     return signature + source.split(signature, 1)[1].split("\n}", 1)[0] + "\n}\n"
 
 
-def test_watchdog_trip_coasts_both_bridges_without_releasing_servo(tmp_path):
+@pytest.mark.parametrize("qualified", [0, 1])
+def test_watchdog_trip_coasts_both_bridges_without_releasing_servo(tmp_path, qualified):
     compiler = shutil.which("g++")
     if compiler is None:
         pytest.skip("g++ unavailable")
@@ -26,7 +27,6 @@ def test_watchdog_trip_coasts_both_bridges_without_releasing_servo(tmp_path):
 #include <cstdint>
 #define DESK_ROBOT_FULL_SENSORS 1
 #define DESK_ROBOT_STEPPER 0
-#define DESK_ROBOT_DC_HARDWARE_CUTOFF_QUALIFIED 1
 #define DESK_ROBOT_ENABLE_DC_WATCHDOG 1
 constexpr int LOW = 0, HIGH = 1, OUTPUT = 1;
 namespace body_pins {
@@ -100,6 +100,10 @@ int main() {
             control.state_.left = left;
             control.state_.right = right;
             apply_outputs();
+            if (!DESK_ROBOT_DC_HARDWARE_CUTOFF_QUALIFIED) {
+                assert((duties == std::array<unsigned, 6>{0, 0, 0, 0, 123, 234}));
+                continue;
+            }
             assert(duties[0] == (left > 0 ? 255U : 0U));
             assert(duties[1] == (left < 0 ? 255U : 0U));
             assert(duties[2] == (right > 0 ? 255U : 0U));
@@ -122,7 +126,8 @@ int main() {
         [compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror",
          "-fsanitize=address,undefined", *no_pie, "-x", "c++", "-",
          "-o", str(binary)],
-        input=harness, text=True, check=True, capture_output=True, timeout=30,
+        input=f"#define DESK_ROBOT_DC_HARDWARE_CUTOFF_QUALIFIED {qualified}\n" + harness,
+        text=True, check=True, capture_output=True, timeout=30,
     )
     subprocess.run([str(binary)], check=True, capture_output=True, timeout=5)
 

@@ -123,7 +123,7 @@ desk_robot::BodyControl control(
 #if defined(DESK_ROBOT_ENABLE_DC_WATCHDOG) && DESK_ROBOT_ENABLE_DC_WATCHDOG
 desk_robot::MotorHeartbeat motor_heartbeat;
 #endif
-#if DESK_ROBOT_STEPPER && DESK_ROBOT_STEPPER_HARDWARE_CUTOFF_QUALIFIED
+#if DESK_ROBOT_STEPPER
 desk_robot::StepperDrive left_stepper;
 desk_robot::StepperDrive right_stepper;
 #endif
@@ -395,7 +395,7 @@ bool grip_pwm_attached = false;
 int applied_lift = -1;
 int applied_grip = -1;
 #endif
-#if !DESK_ROBOT_STEPPER && DESK_ROBOT_FULL_SENSORS && DESK_ROBOT_DC_HARDWARE_CUTOFF_QUALIFIED
+#if !DESK_ROBOT_STEPPER && DESK_ROBOT_FULL_SENSORS
 desk_robot::DcDutyRamp left_duty_ramp;
 desk_robot::DcDutyRamp right_duty_ramp;
 int applied_left = 0;
@@ -419,7 +419,7 @@ void zero_motor_pwm() {
 #endif
 }
 
-#if !DESK_ROBOT_STEPPER && DESK_ROBOT_FULL_SENSORS && DESK_ROBOT_DC_HARDWARE_CUTOFF_QUALIFIED
+#if !DESK_ROBOT_STEPPER && DESK_ROBOT_FULL_SENSORS
 void write_motor_pair(int forward_channel, int reverse_channel, int percent) {
   // Zero inactive side first; neither direction is driven during a reversal.
   const unsigned duty = static_cast<unsigned>(abs(percent) * 255 / 100);
@@ -511,7 +511,7 @@ void apply_outputs() {
       applied_lift = -1;
       applied_grip = -1;
     }
-#if !DESK_ROBOT_STEPPER && DESK_ROBOT_DC_HARDWARE_CUTOFF_QUALIFIED
+#if !DESK_ROBOT_STEPPER
     left_duty_ramp.reset();
     right_duty_ramp.reset();
     applied_left = 0;
@@ -521,43 +521,39 @@ void apply_outputs() {
   }
   const auto& state = control.state();
 #if DESK_ROBOT_STEPPER
-#if !DESK_ROBOT_STEPPER_HARDWARE_CUTOFF_QUALIFIED
-  // This is the default release-safe state: no coil may be energized when
-  // there is no independently timed and physically qualified motor cutoff.
-  // A software watchdog is not a substitute if the WROOM CPU stalls.
-  control.force_disarm();
-  write_stepper(body_pins::kLeftStepperPins, 0);
-  write_stepper(body_pins::kRightStepperPins, 0);
-#else
-  write_stepper(body_pins::kLeftStepperPins,
-                left_stepper.update(micros(), state.left, state.armed));
-  left_stepper.record_commit(micros());
-  write_stepper(body_pins::kRightStepperPins,
-                right_stepper.update(micros(), state.right, state.armed));
-  right_stepper.record_commit(micros());
-#endif
-#else
-#if DESK_ROBOT_FULL_SENSORS && !DESK_ROBOT_DC_HARDWARE_CUTOFF_QUALIFIED
-  // A CPU heartbeat alone does NOT certify its external one-shot and nSLEEP.
-  // Keep every DRV8833 bridge input LOW until the physical cutoff is proven.
-  zero_motor_pwm();
-#else
-  if ((applied_left > 0 && state.left < 0) ||
-      (applied_left < 0 && state.left > 0) ||
-      (applied_right > 0 && state.right < 0) ||
-      (applied_right < 0 && state.right > 0)) {
-    zero_motor_pwm();
-    // Both wheels coast before a polarity change. Restart the duty ramp
-    // rather than applying the opposite PWM after a blocking delay.
-    left_duty_ramp.reset();
-    right_duty_ramp.reset();
+  // Keep both sides type-checked on the target, even with wheel power inhibited.
+  if (!DESK_ROBOT_STEPPER_HARDWARE_CUTOFF_QUALIFIED) {
+    control.force_disarm();
+    write_stepper(body_pins::kLeftStepperPins, 0);
+    write_stepper(body_pins::kRightStepperPins, 0);
+  } else {
+    write_stepper(body_pins::kLeftStepperPins,
+                  left_stepper.update(micros(), state.left, state.armed));
+    left_stepper.record_commit(micros());
+    write_stepper(body_pins::kRightStepperPins,
+                  right_stepper.update(micros(), state.right, state.armed));
+    right_stepper.record_commit(micros());
   }
-  const auto now_us = micros();
-  applied_left = left_duty_ramp.update(now_us, state.left, state.armed);
-  applied_right = right_duty_ramp.update(now_us, state.right, state.armed);
-  write_motor_pair(body_pins::kMotorChannels[0], body_pins::kMotorChannels[1], applied_left);
-  write_motor_pair(body_pins::kMotorChannels[2], body_pins::kMotorChannels[3], applied_right);
-#endif
+#else
+  if (!DESK_ROBOT_DC_HARDWARE_CUTOFF_QUALIFIED) {
+    zero_motor_pwm();
+  } else {
+    if ((applied_left > 0 && state.left < 0) ||
+        (applied_left < 0 && state.left > 0) ||
+        (applied_right > 0 && state.right < 0) ||
+        (applied_right < 0 && state.right > 0)) {
+      zero_motor_pwm();
+      // Both wheels coast before a polarity change. Restart the duty ramp
+      // rather than applying the opposite PWM after a blocking delay.
+      left_duty_ramp.reset();
+      right_duty_ramp.reset();
+    }
+    const auto now_us = micros();
+    applied_left = left_duty_ramp.update(now_us, state.left, state.armed);
+    applied_right = right_duty_ramp.update(now_us, state.right, state.armed);
+    write_motor_pair(body_pins::kMotorChannels[0], body_pins::kMotorChannels[1], applied_left);
+    write_motor_pair(body_pins::kMotorChannels[2], body_pins::kMotorChannels[3], applied_right);
+  }
 #endif
   if ((!state.servos_attached || !state.lift_attached) && lift_pwm_attached) {
     digitalWrite(body_pins::kLiftServo, LOW);  // preload before switching away from LEDC
