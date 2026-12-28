@@ -171,6 +171,78 @@ class PassiveBudgetSimulatedSpeaker(SimulatedSpeaker):
         yield
 
 
+@pytest.mark.parametrize("expire", ["planner", "speaker_queue", "after_reply", "clock_error"])
+async def test_direct_look_remains_grounded_through_reply_and_retry(settings, monkeypatch, expire):
+    from desk_robot import multimodal
+    from desk_robot.sleep_clock import continuous_monotonic
+
+    rid, offset = "robot-01", 0
+    settings.mode = "hardware"
+    settings.vision_model = "inert-vision"
+    settings.voice_vision_tools_enabled = True
+    def read_continuous():
+        if offset is None:
+            raise OSError("clock unavailable")
+        return continuous_monotonic() + offset
+
+    monkeypatch.setattr(multimodal, "continuous_monotonic", read_continuous)
+
+    class Scene:
+        async def answer(self, question, images):
+            assert images
+            return "A red key."
+
+    class Chat:
+        rounds = 0
+
+        async def decide(self, context, tools, *, turn_generation):
+            nonlocal offset
+            self.rounds += 1
+            if self.rounds == 1:
+                return BrainDecision(action="tool", tool_calls=(
+                    ToolCall("camera", "look", {"question": "What is on my desk?"}, turn_generation),
+                ), turn_generation=turn_generation)
+            assert context["tool_results"][0]["data"]["description"] == "A red key."
+            if expire == "planner":
+                offset = 7
+            return BrainDecision(action="speak", text="A red key.", turn_generation=turn_generation)
+
+    class Speaker(PassiveBudgetSimulatedSpeaker):
+        @asynccontextmanager
+        async def session(self, robots, *, passive=False):
+            nonlocal offset
+            async with super().session(robots, passive=passive):
+                if expire in {"speaker_queue", "clock_error"}:
+                    offset = 7 if expire == "speaker_queue" else None
+                yield
+
+    chat, scene, speaker = Chat(), Scene(), Speaker()
+    heads = {rid: StaticCamera()}
+    memory = MemoryStore(settings.memory_dir, [rid])
+    pet = PetController(settings, heads, Conversation(settings, chat, speaker), memory, scene)
+    mm = multimodal.MultimodalOrchestrator(settings, heads, scene, asyncio.Lock())
+    pet.multimodal = mm
+    turn = InteractionTurn(rid, 0, "human", "What is on my desk?", is_directed=True,
+                           source_event_id="direct-look-retry")
+    try:
+        mm.hub.offer(rid, RED, time.monotonic(), source="voice_question")
+        result = await pet.run_brain_turn(rid, turn)
+        if expire == "after_reply":
+            assert result.action == "speak" and result.text == "A red key."
+            assert (await pet.run_brain_turn(rid, turn)) == result
+        else:
+            assert result.action == "silence" and not result.text and not result.tool_results
+        # Recover the failed clock before the original frame expires.
+        offset = 0 if expire == "clock_error" else 7
+        replay = await pet.run_brain_turn(rid, turn)
+        assert replay.action == "silence" and not replay.text and not replay.tool_results
+        assert chat.rounds == 2
+        assert speaker.spoken == ([(rid, "A red key.")] if expire == "after_reply" else [])
+    finally:
+        await mm.close()
+        await pet.close()
+
+
 async def wait_for(predicate, timeout=2):
     async with asyncio.timeout(timeout):
         while not predicate():
