@@ -24,6 +24,7 @@ from .brain_arbiter import (
     proactive_unverified_action_claim,
 )
 from .config import is_local_endpoint, mac_local_hhmm
+from .conversation import SpeechPermissionRevoked
 from .expression_policy import ExpressionStyle, model_mood_event
 from .memory import (
     ProjectRevisionConflict,
@@ -58,7 +59,7 @@ from .sensor_event_contract import (
 )
 from .sleep_clock import continuous_monotonic, is_valid_clock_sample
 from .transport import HeadError
-from .vision import SceneChange
+from .vision import OllamaScene, SceneChange
 
 logger = logging.getLogger(__name__)
 _EVENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
@@ -929,6 +930,14 @@ def _synthesize_local_recall_reply(data: Mapping[str, object]) -> str:
     return " ".join(parts) if parts else "I checked local memory and found nothing matching."
 
 
+def _virtual_frame_source_current(
+    status: Mapping[str, object], source: object, epoch: object,
+) -> bool:
+    return bool(status["camera_available"]) and (
+        status["source"] == source and status["source_epoch"] == epoch
+    )
+
+
 def build_active_tool_registry(
     host: Any,
     robot_id: str,
@@ -942,19 +951,25 @@ def build_active_tool_registry(
 
     async def handle_look(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
         turn_gen = turn.turn_generation
+        virtual_media = getattr(host, "virtual_media", None)
+        vision_model = getattr(host.settings, "vision_model", "")
+        vframe = None
 
-        def _look_permitted() -> bool:
+        def _look_permitted(*, require_vision: bool = False) -> bool:
             if (
                 host.settings.mode == "hardware"
                 and not host.settings.voice_vision_tools_enabled
             ):
                 return False
-            vm = getattr(host, "virtual_media", None)
-            if vm is not None:
-                vst = vm.status(
-                    robot_id, vision_model=getattr(host.settings, "vision_model", ""),
-                )
-                if not vst["camera_enabled"]:
+            if virtual_media is not None:
+                vst = virtual_media.status(robot_id, vision_model=vision_model)
+                if not vst["camera_enabled"] or (
+                    vframe is not None and (
+                        not _virtual_frame_source_current(vst, vframe.source, vframe.source_epoch)
+                    )
+                ):
+                    return False
+                if require_vision and not vst["vision_available"]:
                     return False
             ts = getattr(host, "turn_states", {}).get(robot_id)
             if ts is not None and ts.generation != turn_gen:
@@ -974,11 +989,8 @@ def build_active_tool_registry(
                 if focus
                 else "Briefly describe what is currently visible."
             )
-        virtual_media = getattr(host, "virtual_media", None)
         if virtual_media is not None:
-            vstatus = virtual_media.status(
-                robot_id, vision_model=getattr(host.settings, "vision_model", ""),
-            )
+            vstatus = virtual_media.status(robot_id, vision_model=vision_model)
             if not vstatus["camera_enabled"] or not vstatus["camera_available"]:
                 return {
                     "source": "none",
@@ -989,30 +1001,15 @@ def build_active_tool_registry(
                     "verified_motion": False,
                 }
             vframe = virtual_media.latest_frame(robot_id)
-            if vframe is not None:
-                return {
-                    "source": vframe.source,
-                    "source_epoch": vframe.source_epoch,
-                    "target": focus or None,
-                    "captured": True,
-                    "bytes": len(vframe.jpeg_bytes),
-                    "width": vframe.width,
-                    "height": vframe.height,
-                    "received_at": vframe.received_at,
-                    "can_locate_on_virtual_desk": virtual_media.can_locate_on_virtual_desk(
-                        robot_id, vframe,
-                    ),
-                    "vision_model_configured": bool(
-                        str(getattr(host.settings, "vision_model", "")).strip()
-                    ),
-                    "vlm_available": bool(vstatus["vision_available"]),
-                    "verified_motion": False,
-                }
         jpeg_bytes: bytes | None = None
         source = "unavailable"
         received_at: float | None = None
+        if vframe is not None:
+            jpeg_bytes = vframe.jpeg_bytes
+            source = vframe.source
+            received_at = vframe.received_at
         mm = host.multimodal
-        if mm is not None:
+        if jpeg_bytes is None and mm is not None:
             hub = getattr(mm, "hub", None)
             frames = getattr(hub, "frames", {}).get(robot_id, ()) if hub is not None else ()
             if frames:
@@ -1039,21 +1036,45 @@ def build_active_tool_registry(
         vlm_source: str | None = None
         scene = getattr(host, "scene", None)
         answer_fn = getattr(scene, "answer", None) if scene is not None else None
-        if callable(answer_fn) and jpeg_bytes is not None:
+
+        def _virtual_answer_permitted() -> bool:
+            return is_local_endpoint(endpoint_url) and _look_permitted(require_vision=True)
+
+        if (
+            callable(answer_fn)
+            and jpeg_bytes is not None
+            and (vframe is None or _virtual_answer_permitted())
+        ):
             try:
-                ans = await answer_fn(question, [jpeg_bytes])
+                if vframe is not None and isinstance(scene, OllamaScene):
+                    ans = await scene.answer(
+                        question, [jpeg_bytes], admit=_virtual_answer_permitted,
+                    )
+                else:
+                    ans = await answer_fn(question, [jpeg_bytes])
                 if not _look_permitted():
                     raise RuntimeError("camera_consent_revoked_or_superseded")
-                if isinstance(ans, str) and ans.strip():
+                if (
+                    isinstance(ans, str) and ans.strip()
+                    and (vframe is None or _virtual_answer_permitted())
+                ):
                     description = ans.strip()[:400]
                     vlm_source = "scene_answer"
+                    if vframe is not None and state_bag is not None:
+                        state_bag.setdefault("virtual_look_checks", []).append(_look_permitted)
             except (ValueError, OSError, TimeoutError, asyncio.TimeoutError):
                 description = None
             except RuntimeError as exc:
                 if "camera_consent_revoked_or_superseded" in str(exc):
                     raise
                 description = None
-        if description is None and mm is not None and callable(getattr(mm, "look", None)):
+        # A failed analysis must not silently switch away from the selected virtual source.
+        if (
+            vframe is None
+            and description is None
+            and mm is not None
+            and callable(getattr(mm, "look", None))
+        ):
             try:
                 looked = await mm.look(robot_id, question)
                 if not _look_permitted():
@@ -1081,11 +1102,21 @@ def build_active_tool_registry(
         }
         if received_at is not None:
             result["received_at"] = received_at
+        if vframe is not None:
+            result.update(
+                source_epoch=vframe.source_epoch,
+                width=vframe.width,
+                height=vframe.height,
+                can_locate_on_virtual_desk=virtual_media.can_locate_on_virtual_desk(
+                    robot_id, vframe,
+                ),
+                vision_model_configured=bool(str(vision_model).strip()),
+            )
         if description is not None:
             result["description"] = description
             result["vlm_source"] = vlm_source
-        else:
-            result["vlm_available"] = False
+        if vframe is not None or description is None:
+            result["vlm_available"] = description is not None
         return result
 
     async def handle_inspect(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
@@ -1894,11 +1925,32 @@ async def run_brain_turn(
     inflight_key = (robot_id, explicit_event_id) if explicit_event_id is not None else None
     if explicit_event_id is not None and proactive is None and not evaluate_only:
         cached = completed_map.get(robot_id, {}).get(explicit_event_id)
+        if cached is None:
+            existing_future = inflight_map.get(inflight_key) if inflight_key is not None else None
+            if existing_future is not None and not existing_future.done():
+                cached = await asyncio.shield(existing_future)
         if cached is not None:
+            virtual_media = getattr(host, "virtual_media", None)
+            for summary in cached.tool_results:
+                data = summary.get("data")
+                if (
+                    summary.get("name") == "look"
+                    and isinstance(data, Mapping)
+                    and data.get("source") in ("virtual_desk", "webcam")
+                    and data.get("description")
+                    and (
+                        virtual_media is None or not _virtual_frame_source_current(
+                            virtual_media.status(robot_id), data.get("source"),
+                            data.get("source_epoch"),
+                        )
+                    )
+                ):
+                    return BrainDecision(
+                        action="silence",
+                        active_target=turn_state.active_target,
+                        turn_generation=turn_state.generation,
+                    )
             return cached
-        existing_future = inflight_map.get(inflight_key) if inflight_key is not None else None
-        if existing_future is not None and not existing_future.done():
-            return await asyncio.shield(existing_future)
 
     inherit_target = (
         turn.active_target is not None
@@ -2089,8 +2141,11 @@ async def run_brain_turn(
                 return not host._closed and not host_stopped(host, robot_id)
             return proactive.permitted() and _plan_current()
 
+        def _virtual_looks_current() -> bool:
+            return all(check() for check in state_bag.get("virtual_look_checks", ()))
+
         def _model_context_permitted() -> bool:
-            if not _turn_permitted():
+            if not _turn_permitted() or not _virtual_looks_current():
                 return False
             return evidence is None or bool(evidence.permitted())
 
@@ -2150,7 +2205,19 @@ async def run_brain_turn(
                 turn_generation=turn_state.generation,
             )
 
+        def _complete(resolved: BrainDecision) -> BrainDecision:
+            if explicit_event_id is not None and proactive is None and not evaluate_only:
+                robot_cache = completed_map.setdefault(robot_id, {})
+                robot_cache[explicit_event_id] = resolved
+                while len(robot_cache) > _MAX_COMPLETED_TURNS_PER_ROBOT:
+                    robot_cache.pop(next(iter(robot_cache)))
+            if owned_future is not None and not owned_future.done():
+                owned_future.set_result(resolved)
+            return resolved
+
         async def _invoke_decide(*, allow_tools: bool = True) -> BrainDecision | None:
+            if not _virtual_looks_current():
+                return None
             if proactive is None:
                 return await decide_fn(
                     _build_context(),
@@ -2165,7 +2232,9 @@ async def run_brain_turn(
                 if not _turn_permitted():
                     declined_turn = True
                     return None
-                if evidence is not None and not evidence.permitted():
+                if not _virtual_looks_current() or (
+                    evidence is not None and not evidence.permitted()
+                ):
                     declined_evidence = True
                     return None
                 return await decide_fn(
@@ -2245,6 +2314,8 @@ async def run_brain_turn(
                 raise
             if turn_state.generation != start_gen:
                 return _silence("cancelled_barge_in", action="tool")
+            if not _virtual_looks_current():
+                return _complete(_silence("tool_result_superseded", action="tool"))
             if proactive is not None and not _model_context_permitted():
                 state.suppressed += 1
                 state.last_initiative_suppression = "tool_result_superseded"
@@ -2316,6 +2387,8 @@ async def run_brain_turn(
             decision = await _invoke_decide(
                 allow_tools=(round_idx + 1) < max_tool_rounds,
             )
+            if not _virtual_looks_current():
+                return _complete(_silence("tool_result_superseded", action="tool"))
             if decision is None:
                 return _silence(state.last_initiative_suppression or "expired", action="tool")
             if turn_state.generation != start_gen:
@@ -2479,6 +2552,7 @@ async def run_brain_turn(
                     and turn_state.generation == start_gen
                     and proactive.permitted()
                     and evidence.sources_current()
+                    and _virtual_looks_current()
                 )
 
             def still_current() -> bool:
@@ -2539,6 +2613,8 @@ async def run_brain_turn(
                     permitted=still_current,
                     transmission_permitted=current_context,
                 )
+            if not _virtual_looks_current():
+                return _silence("tool_result_superseded")
             resolved = BrainDecision(
                 action="speak" if transmitted else "silence",
                 text=clean if transmitted and clean is not None else "",
@@ -2576,23 +2652,32 @@ async def run_brain_turn(
                     and host.conversation.stop_generation == stop_gen
                     and not host_stopped(host, robot_id)
                     and (session_valid is None or session_valid())
+                    and _virtual_looks_current()
                     and not host._quiet_hours_active()
                     and not host._timed_quiet_active(robot_id)
                     and (active_turn.is_directed or not host.is_quiet(robot_id))
                 )
 
             if still_valid():
-                sent = await host.conversation.say_proactive(
-                    robot,
-                    speak_text,
-                    permission_check=still_valid,
-                    deliberate=active_turn.is_directed,
-                )
+                try:
+                    sent = await host.conversation.say_proactive(
+                        robot,
+                        speak_text,
+                        permission_check=still_valid,
+                        deliberate=active_turn.is_directed,
+                    )
+                except SpeechPermissionRevoked:
+                    if _virtual_looks_current():
+                        raise
+                    # Conversation owns interruption; retire the reply, not the playback receipt.
+                    return _complete(_silence("tool_result_superseded"))
                 outcome_label = "spoken" if sent else "suppressed"
             else:
                 outcome_label = "suppressed"
         elif executed_tools:
             outcome_label = "tool_only"
+        if not _virtual_looks_current():
+            return _complete(_silence("tool_result_superseded"))
         if active_turn.is_directed and not evaluate_only:
             _append_conversation_history(host, robot_id, role="user", text=active_turn.text)
             if outcome_label == "spoken" and speak_text:
@@ -2616,14 +2701,7 @@ async def run_brain_turn(
             host, robot_id, turn=active_turn, action=resolved.action,
             outcome=outcome_label, revision=behavior_rev,
         )
-        if explicit_event_id is not None and proactive is None and not evaluate_only:
-            robot_cache = completed_map.setdefault(robot_id, {})
-            robot_cache[explicit_event_id] = resolved
-            while len(robot_cache) > _MAX_COMPLETED_TURNS_PER_ROBOT:
-                robot_cache.pop(next(iter(robot_cache)))
-        if owned_future is not None and not owned_future.done():
-            owned_future.set_result(resolved)
-        return resolved
+        return _complete(resolved)
     except BaseException as exc:
         if owned_future is not None and not owned_future.done():
             owned_future.set_exception(exc)
