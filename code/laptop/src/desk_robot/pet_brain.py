@@ -1989,7 +1989,12 @@ async def run_brain_turn(
             source_event_id=turn_event_id,
             device_session_id=turn.device_session_id,
         )
-        if active_turn.role == "human" and not evaluate_only:
+        # The physical Sense owns its listening face via local VAD. Only the
+        # simulator accepts this host-only cue.
+        if (
+            active_turn.role == "human" and not evaluate_only
+            and host.settings.mode == "simulation"
+        ):
             cue = host._head_face_event(robot_id)
             if cue is not None:
                 try:
