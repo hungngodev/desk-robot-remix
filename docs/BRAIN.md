@@ -89,9 +89,11 @@ Each pet owns one SQLite file (`FTS5` + `BM25` + ACT-R Petrov O(1) decay, single
 | --- | --- | --- |
 | **Curated facts & episodes** | Until edited/deleted | Tagged `witnessed` vs secondhand report, source robot, event ID, revision, privacy class. Whole-label matching preserves numbered locations (`drawer 1` vs `drawer 10`). Negation preserved on preferences. |
 | **Standing intents / reminders** | Until delivered, canceled, or explicit deadline | Saved immediately on clear spoken request; acknowledged after commit. Survive restart. Unverified later edits/cancellations require Mac confirmation (Q10). Bystander presence shows neutral cue (Q11). |
-| **Short-lived ideas** | Expiring TTL | Created spontaneously, revisited on heartbeat, dismissed/expired cleanly. Creates no obligation or motion authority. |
+| **Long-term projects (`pet_projects`)** | Until completed or forgotten | Optimistic CAS `revision` CRUD surviving past the 7-day outcome retention window; linked-forgotten by `source_event_id`. |
+| **Short-lived ideas** | Expiring TTL (`reconsider_at`) | Created spontaneously, ranked due-first on heartbeat reconsideration, dismissed/expired cleanly. Creates no obligation or motion authority. |
 | **Timing habits** | Resettable separately from character | Learned across days, visible in `show`/`habits`, never promoted to permanent rules without asking. Silence alone proves nothing. |
-| **Outcome history** | **7 days** (`604800 s`) | Brief cue + chosen action + outcome + event ID + settings revision only. Zero raw audio, images, or transcripts. |
+| **Outcome history** | **7 days** (`604800 s`) | Brief cue + chosen action + outcome + event ID + settings revision only (`attach_outcome_feedback` supports single-outcome `outcome_id`). Zero raw audio, images, or transcripts. |
+| **Scoped review selections** | Until revoked, expired, or forgotten | Read-only `/v1/review/{selection_id}` exposing only the chosen outcome and revision (`fictional_only` for remote inference); purged on `/forget`. |
 
 ### Standing-intent atomic CAS state machine
 
@@ -115,6 +117,7 @@ armed (deadline_at <= now)  ──expire_due_intents──────▶ expire
 1. Deletes matching rows from `short_lived_ideas` (`source_event_id IN (...)`).
 2. Removes matching rows from `standing_intents` (`source_event_id IN (...)`).
 3. Clears `cue = ''` and `feedback = NULL` in `interaction_outcomes` (`event_id IN (...)`).
+4. Deletes matching rows from `pet_projects` (`source_event_id IN (...)`), records tombstones blocking delayed stale writes across restarts, and purges any scoped review selections referencing forgotten episodes/outcomes.
 
 Deleting an older shared memory that backs a reminder excludes disputed evidence immediately and pauses the reminder pending Mac confirmation (Q24).
 
@@ -153,13 +156,16 @@ P3  Initiative / heartbeat    -> ambient ideas, observations, activity reconside
 
 All commands match `code/laptop/src/desk_robot/cli.py` **verbatim** (`desk-robot pet <subcommand> <robot> ...`, optional `--json`, backed by the authenticated Mac operator API; never edit SQLite directly):
 
-### Current CLI commands (implemented in `cli.py`)
+### CLI commands (implemented in `cli.py`)
 
 ```sh
+desk-robot launch [--check-only] [--port <port>] [--memory-dir <path>] [--no-browser] [--start-ollama]
 desk-robot pet list
 desk-robot pet show <robot>
 desk-robot pet history <robot> --since-days 2
-desk-robot pet feedback <robot> <event_id> <text>
+desk-robot pet feedback <robot> <event_id> <text> [--outcome-id <outcome_id>]
+desk-robot pet inspect-outcome <robot> <outcome_id>
+desk-robot pet projects <robot>
 desk-robot pet edit <robot> --expected-revision <rev> [--character <text>] [--preference <pref> ...] [--note <text>] [--dry-run]
 desk-robot pet apply <robot> <file>
 desk-robot pet undo <robot> <target_revision>
@@ -168,11 +174,6 @@ desk-robot pet reminders <robot> [--state <state> ...]
 desk-robot pet reminders <robot> --add --trigger-kind <kind> --trigger-query <query> --message <msg> [--deadline-at <ts>] [--max-deliveries <n>]
 desk-robot pet reminders <robot> --cancel <intent_id>
 desk-robot pet turn <robot> <text> [--target <target>] [--role human|observation|initiative] [--undirected]
-```
-
-### Wave 2 CLI subcommands (`reno/w2-brain-unify`)
-
-```sh
 desk-robot pet context <robot>
 desk-robot pet ideas <robot>
 desk-robot pet habits <robot>
@@ -181,9 +182,10 @@ desk-robot pet attention <robot> [--idle-seconds <s>] [--app-switch-count <n>] [
 desk-robot pet constraints <robot> [--backoff-enabled true|false] [--dedup-window-s <s>] [--max-utterance-chars <n>] [--activity-interval-s <s>]
 ```
 
-### Mac Operator & Tool API routes (`api_pet_routes.py`)
+### Mac Operator, Review, Virtual UI & Tool API routes (`api_pet_routes.py`, `api_virtual_ui.py`)
 
-- Operator (`DESK_ROBOT_API_TOKEN`): `GET /v1/pets`, `GET /v1/pet/{id}/profile`, `GET /v1/pet/{id}/outcomes`, `POST /v1/pet/{id}/feedback`, `POST /v1/pet/{id}/behavior`, `POST /v1/pet/{id}/behavior/undo`, `POST /v1/pet/{id}/habits/reset`, `GET/POST /v1/pet/{id}/reminders`, `DELETE /v1/pet/{id}/reminders/{intent_id}`, `POST /v1/pet/{id}/turn`, `POST /v1/pet/{id}/forget`, `POST /v1/pet/{id}/attention`, `GET /v1/pet/{id}/context`, `GET/POST/DELETE /v1/pet/{id}/ideas`, `GET/POST /v1/pet/{id}/habits`, `GET/POST /v1/pet/{id}/constraints`
+- Operator (`DESK_ROBOT_API_TOKEN`): `GET /v1/pets`, `GET /v1/pet/{id}/profile`, `GET /v1/pet/{id}/outcomes`, `GET /v1/pet/{id}/outcomes/{outcome_id}`, `POST /v1/pet/{id}/feedback`, `POST /v1/pet/{id}/behavior`, `POST /v1/pet/{id}/behavior/undo`, `POST /v1/pet/{id}/habits/reset`, `GET/POST /v1/pet/{id}/reminders`, `DELETE /v1/pet/{id}/reminders/{intent_id}`, `POST /v1/pet/{id}/turn`, `POST /v1/pet/{id}/forget`, `POST /v1/pet/{id}/attention`, `GET /v1/pet/{id}/context`, `GET/POST/DELETE /v1/pet/{id}/ideas`, `GET /v1/pet/{id}/projects`, `POST /v1/pet/{id}/projects/{project_id}`, `GET/POST /v1/pet/{id}/habits`, `GET/POST /v1/pet/{id}/constraints`, `POST /v1/pet/{id}/review-selection`, `DELETE /v1/pet/{id}/review-selection/{selection_id}`, `GET /v1/review/{selection_id}` (read-only scoped review, purged on `/forget`)
+- Virtual UI (CSRF-protected loopback session): `GET /ui`, `GET /ui/api/pet/{id}/state`, `POST /ui/api/pet/{id}/turn`, `POST /ui/api/pet/{id}/permissions`, `POST /ui/api/pet/{id}/quiet`, `POST /ui/api/pet/{id}/stop`, `GET /ui/api/pet/{id}/desk`, `POST /ui/api/pet/{id}/desk/action`
 - Signed voice-turn bridge (`DESK_ROBOT_TOOL_TOKEN` + HMAC `DESK_ROBOT_SPEECH_TOKEN` receipt, rejects operator token): `POST /v1/pet/{robot_id}/voice-turn` (`motor_authorized=False`, `pickup_authorized=False`)
 - Head firmware routes: `GET /api/status` (includes `playback_completed_seq`), `GET/POST /api/expression_style` (NVS `dr_expr`)
 

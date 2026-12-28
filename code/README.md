@@ -59,8 +59,11 @@ After the locked setup above, run these from `code/`:
 # Restore pinned Xiaozhi source checkouts (required for full host tests & Sense builds)
 uv run --no-sync python scripts/restore_upstreams.py
 
-# Run verification suites (python, body, wroom, sense, room, dock, or all)
+# Run verification suites (python, body, wroom, sense, room, dock, virtual, or all)
 uv run --no-sync python scripts/verify_system.py --suite body --report /tmp/body-report.json
+
+# Run deterministic hardware-free whole-session virtual replay (S01–S15 + Phases 2–6)
+uv run --no-sync python scripts/verify_system.py --suite virtual --report "$(cd "$(mktemp -d)" && pwd -P)/virtual-report.json"
 
 # Read-only WROOM USB inspection (motors disconnected / on stand)
 uv run --no-sync python scripts/serial_bench.py --port /dev/ttyUSB0 --inspect --samples 10
