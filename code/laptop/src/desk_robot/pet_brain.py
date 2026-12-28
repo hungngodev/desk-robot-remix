@@ -38,6 +38,7 @@ from .pet_proactive import (
 )
 from .pet_proactive import build_proactive_history as _proactive_build_history
 from .proactive_brain import (
+    READ_ONLY_ACTIVE_TOOLS,
     ActiveToolRegistry,
     BrainDecision,
     InteractionTurn,
@@ -2146,7 +2147,7 @@ async def run_brain_turn(
                 skip_expire_ideas=bool(proactive is not None and proactive.scheduled_activity),
             )
 
-        executed_tools = False
+        executed_tools: set[str] = set()
 
         def _silence(outcome: str, *, action: str = "silence") -> BrainDecision:
             idle_noop = (
@@ -2236,7 +2237,7 @@ async def run_brain_turn(
                 if proactive.scheduled_activity:
                     state.last_activity_decision = "defer"
                 return _silence("tool_candidate_superseded", action="tool")
-            executed_tools = True
+            executed_tools.update(call.name for call in decision.tool_calls)
             motion_ready = approach_motion_ready(host, robot_id)
             state_bag["head_unreachable_seen"] = False
             try:
@@ -2629,7 +2630,13 @@ async def run_brain_turn(
         )
         if explicit_event_id is not None and proactive is None and not evaluate_only:
             robot_cache = completed_map.setdefault(robot_id, {})
-            robot_cache[explicit_event_id] = resolved
+            # A retry can acknowledge a finished read, but cannot renew its
+            # camera grant, sensor lifetime or access to a forgotten memory.
+            robot_cache[explicit_event_id] = (
+                BrainDecision(action="silence", turn_generation=start_gen)
+                if executed_tools & READ_ONLY_ACTIVE_TOOLS
+                else resolved
+            )
             while len(robot_cache) > _MAX_COMPLETED_TURNS_PER_ROBOT:
                 robot_cache.pop(next(iter(robot_cache)))
         if owned_future is not None and not owned_future.done():

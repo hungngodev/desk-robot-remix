@@ -678,12 +678,20 @@ async def test_approach_max_steps_bounds_and_unavailable_planner(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "retire", ["none", "regrant", "disconnect", "interrupt", "reboot", "mute", "expiry"],
+    "retire", ["none", "regrant", "disconnect", "interrupt", "reboot", "mute", "expiry", "retry"],
 )
 async def test_physical_look_bridges_trigger_and_camera_owner_across_tool_rounds(
     tmp_path, retire, monkeypatch,
 ):
-    settings, _, heads, spk, _, pet = _make_pet(tmp_path, mode="hardware")
+    class Speaker(SimulatedSpeaker):
+        supports_passive_speech_budget = True
+
+        def session(self, robots, *, passive=False):
+            return super().session(robots)
+
+    settings, _, heads, spk, _, pet = _make_pet(
+        tmp_path, mode="hardware", speaker=Speaker(confirm_playback=True),
+    )
     settings.vision_model = "local-vision"
     settings.mic_enabled = retire != "mute"
     rid = "robot-01"
@@ -734,8 +742,16 @@ async def test_physical_look_bridges_trigger_and_camera_owner_across_tool_rounds
         mm.hub.notify(rid, "touch_tap", now)
         mm.hub.notify(rid, "sound_clap", now)
         mm.hub.notify("robot-02", "whistle", now)
-        turn = InteractionTurn(rid, 0, "human", "What changed?", is_directed=True)
-        reply = await pet.run_brain_turn(rid, turn, chat=Brain(), evaluate_only=True)
+        turn = InteractionTurn(
+            rid, 0, "human", "What changed?", is_directed=True, source_event_id="desk_scene_1",
+        )
+        reply = await pet.run_brain_turn(rid, turn, chat=Brain())
+        if retire == "retry":
+            assert reply.text == "The red shape moved"
+            settings.voice_vision_tools_enabled = False
+            retried = await pet.run_brain_turn(rid, turn, chat=Brain())
+            assert retried.action == "silence"
+            assert not retried.text and not retried.tool_results
         assert [len(images) for images in seen] == [2]
         assert seen == [[before.jpeg, after.jpeg]]
         assert len(calls) == 2
@@ -750,7 +766,8 @@ async def test_physical_look_bridges_trigger_and_camera_owner_across_tool_rounds
             expected = {"touch_tap"} if retire == "mute" else {"touch_tap", "sound_clap"}
             assert {cue["kind"] for cue in ctx["recent_sensor_events"]} == expected
             assert "jpeg" not in json.dumps(ctx).lower()
-        if retire in ("none", "mute"):
+        if retire in ("none", "mute", "retry"):
+            assert spk.spoken == [(rid, "The red shape moved")]
             assert reply.text == "The red shape moved"
         else:
             assert reply.action == "silence" and not spk.spoken

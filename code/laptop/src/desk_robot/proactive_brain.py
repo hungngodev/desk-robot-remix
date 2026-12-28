@@ -74,7 +74,7 @@ ACTIVE_TOOLS: tuple[ActiveToolName, ...] = (
     "idea",
     "approach",
 )
-_READ_ONLY_ACTIVE_TOOLS: frozenset[str] = frozenset({"look", "inspect", "recall"})
+READ_ONLY_ACTIVE_TOOLS: frozenset[str] = frozenset({"look", "inspect", "recall"})
 PRIVATE_CONTEXT_KEYS: frozenset[str] = frozenset({
     "memories",
     "memory_recall",
@@ -474,7 +474,7 @@ def active_tool_inventory() -> list[dict[str, object]]:
     return [
         {
             "name": name,
-            "read_only": name in _READ_ONLY_ACTIVE_TOOLS,
+            "read_only": name in READ_ONLY_ACTIVE_TOOLS,
             "privacy_scope": privacy_scopes[name],
             "description": TOOL_SCHEMAS[name]["description"],
             "parameters": TOOL_SCHEMAS[name]["parameters"],
@@ -780,8 +780,8 @@ class ActiveToolRegistry:
                     turn_generation=turn_state.generation,
                 )
             )
-        reads = [c for c in bound if c.name in _READ_ONLY_ACTIVE_TOOLS]
-        writes = [c for c in bound if c.name not in _READ_ONLY_ACTIVE_TOOLS]
+        reads = [c for c in bound if c.name in READ_ONLY_ACTIVE_TOOLS]
+        writes = [c for c in bound if c.name not in READ_ONLY_ACTIVE_TOOLS]
         if reads:
             tasks = []
             for call in reads:
