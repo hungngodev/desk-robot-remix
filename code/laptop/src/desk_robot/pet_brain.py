@@ -1974,6 +1974,16 @@ async def run_brain_turn(
     bid_id: str | None = None
     transmitted = False
     try:
+        def _settle(resolved: BrainDecision) -> BrainDecision:
+            if explicit_event_id is not None and proactive is None and not evaluate_only:
+                robot_cache = completed_map.setdefault(robot_id, {})
+                robot_cache[explicit_event_id] = resolved
+                while len(robot_cache) > _MAX_COMPLETED_TURNS_PER_ROBOT:
+                    robot_cache.pop(next(iter(robot_cache)))
+            if owned_future is not None and not owned_future.done():
+                owned_future.set_result(resolved)
+            return resolved
+
         turn_event_id = (
             explicit_event_id
             or (_valid_event_id(proactive.exclude_event_id) if proactive is not None else None)
@@ -2027,39 +2037,64 @@ async def run_brain_turn(
             and active_turn.is_directed
             and _looks_like_memory_recall(active_turn.text)
         ):
+            conversation = host.conversation
+            stop_gen = conversation.stop_generation
+            memory_current = host._extended_tool_permission(robot_id, "memory_recall")
+            private_reply = False
+
+            def still_valid_local() -> bool:
+                pending_mutation = conversation._has_pending_memory_mutations
+                return (
+                    not host._closed
+                    and turn_state.generation == start_gen
+                    and host.conversation is conversation
+                    and conversation.stop_generation == stop_gen
+                    and not host_stopped(host, robot_id)
+                    and (session_valid is None or session_valid())
+                    and (
+                        not private_reply
+                        or (
+                            (memory_current is None or memory_current())
+                            and (pending_mutation is None or not pending_mutation(robot_id))
+                        )
+                    )
+                )
+
             try:
                 local_data = await _execute_local_recall(
                     host, robot_id, {"op": "search"}, active_turn,
                 )
                 reply_text = _synthesize_local_recall_reply(local_data)
+                private_reply = True
             except Exception as exc:
                 reply_text = f"Local memory is unavailable right now ({type(exc).__name__})."
             max_chars = getattr(constraints, "max_utterance_chars", None)
             if type(max_chars) is int and max_chars > 0:
                 reply_text = reply_text[:max_chars]
-            stop_gen = host.conversation.stop_generation
-
-            def still_valid_local() -> bool:
-                return (
-                    not host._closed
-                    and turn_state.generation == start_gen
-                    and host.conversation.stop_generation == stop_gen
-                    and not host_stopped(host, robot_id)
-                )
 
             sent = False
             if not evaluate_only and still_valid_local():
-                sent = await host.conversation.say_proactive(
-                    robot,
-                    reply_text,
-                    permission_check=still_valid_local,
-                    deliberate=True,
-                )
+                try:
+                    sent = await host.conversation.say_proactive(
+                        robot,
+                        reply_text,
+                        permission_check=still_valid_local,
+                        deliberate=True,
+                    )
+                except RuntimeError:
+                    if still_valid_local():
+                        raise
+            current = still_valid_local()
             record_brief_outcome(
-                host, robot_id, turn=active_turn, action="speak",
+                host, robot_id, turn=active_turn, action="speak" if current else "silence",
                 outcome="local_recall_spoken" if sent else "local_recall_suppressed",
                 revision=behavior_rev,
             )
+            # Retries may cross device sessions or memory revisions. Only the
+            # current origin receives the private text, not the shared cache.
+            replay = _settle(BrainDecision(action="silence", turn_generation=start_gen))
+            if not current:
+                return replay
             return BrainDecision(
                 action="speak",
                 text=reply_text,
@@ -2166,16 +2201,6 @@ async def run_brain_turn(
             )
 
         executed_tools = False
-
-        def _settle(resolved: BrainDecision) -> BrainDecision:
-            if explicit_event_id is not None and proactive is None and not evaluate_only:
-                robot_cache = completed_map.setdefault(robot_id, {})
-                robot_cache[explicit_event_id] = resolved
-                while len(robot_cache) > _MAX_COMPLETED_TURNS_PER_ROBOT:
-                    robot_cache.pop(next(iter(robot_cache)))
-            if owned_future is not None and not owned_future.done():
-                owned_future.set_result(resolved)
-            return resolved
 
         def _silence(outcome: str, *, action: str = "silence") -> BrainDecision:
             idle_noop = (
