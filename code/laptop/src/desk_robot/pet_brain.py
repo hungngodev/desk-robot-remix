@@ -15,8 +15,10 @@ import time
 import unicodedata
 import uuid
 from collections.abc import Callable, Coroutine, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
+
+import httpx
 
 from .brain_arbiter import (
     PRIORITY_STOP,
@@ -42,6 +44,7 @@ from .proactive_brain import (
     BrainDecision,
     InteractionTurn,
     ToolCall,
+    ToolResult,
     proactive_memory_recall_receipt,
     proactive_pickup_status_receipt,
     proactive_spatial_recall_receipt,
@@ -929,6 +932,38 @@ def _synthesize_local_recall_reply(data: Mapping[str, object]) -> str:
     return " ".join(parts) if parts else "I checked local memory and found nothing matching."
 
 
+def _completed_tool_effect(result: ToolResult) -> bool:
+    fields = {
+        "approach": ("dispatched",),
+        "express": ("sent", "style_sent"),
+        "idea": ("saved", "updated", "created", "retired", "revisited"),
+        "remind": ("created", "updated", "canceled"),
+    }.get(result.name, ())
+    return result.ok and any(result.data.get(field) is True for field in fields)
+
+
+def _recall_reply_permission(
+    host: Any, robot_id: str, *, memory: bool, spatial: bool = False,
+) -> Callable[[bool], bool]:
+    conversation = host.conversation
+    stop_gen = conversation.stop_generation
+    memory_current = host._extended_tool_permission(robot_id, "memory_recall") if memory else None
+    spatial_current = (
+        host._extended_tool_permission(robot_id, "spatial_recall") if spatial else None
+    )
+
+    def current(has_sightings: bool) -> bool:
+        pending_mutation = conversation._has_pending_memory_mutations
+        return (
+            host.conversation is conversation
+            and conversation.stop_generation == stop_gen
+            and (memory_current is None or memory_current())
+            and (not memory or pending_mutation is None or not pending_mutation(robot_id))
+            and (not has_sightings or (spatial_current is not None and spatial_current()))
+        )
+
+    return current
+
 def build_active_tool_registry(
     host: Any,
     robot_id: str,
@@ -1219,9 +1254,18 @@ def build_active_tool_registry(
                         evidence.tool_permissions.append(spatial_check)
         if not is_local_endpoint(endpoint_url):
             # Q21: Never forward recalled local memory text to a remote endpoint.
+            retain = (state_bag or {}).get("local_recall_permissions")
+            grant = None
+            if retain is not None and proactive is None and turn.is_directed:
+                grant = _recall_reply_permission(
+                    host, robot_id, memory=include_memory, spatial=include_spatial,
+                )
             local_data = await _execute_local_recall(
                 host, robot_id, call.arguments, turn, exclude_event_id=exclude_id,
             )
+            if grant is not None:
+                has_sightings = bool(local_data.get("sightings"))
+                retain[call.call_id] = lambda: grant(has_sightings)
             return {
                 "local_only": True,
                 "privacy_fenced": True,
@@ -1974,14 +2018,21 @@ async def run_brain_turn(
     bid_id: str | None = None
     transmitted = False
     try:
-        def _settle(resolved: BrainDecision) -> BrainDecision:
+        def _settle(
+            resolved: BrainDecision,
+            *,
+            failure: Exception | asyncio.CancelledError | None = None,
+        ) -> BrainDecision:
             if explicit_event_id is not None and proactive is None and not evaluate_only:
                 robot_cache = completed_map.setdefault(robot_id, {})
                 robot_cache[explicit_event_id] = resolved
                 while len(robot_cache) > _MAX_COMPLETED_TURNS_PER_ROBOT:
                     robot_cache.pop(next(iter(robot_cache)))
             if owned_future is not None and not owned_future.done():
-                owned_future.set_result(resolved)
+                if failure is None:
+                    owned_future.set_result(resolved)
+                else:
+                    owned_future.set_exception(failure)
             return resolved
 
         turn_event_id = (
@@ -2039,11 +2090,10 @@ async def run_brain_turn(
         ):
             conversation = host.conversation
             stop_gen = conversation.stop_generation
-            memory_current = host._extended_tool_permission(robot_id, "memory_recall")
+            private_current = _recall_reply_permission(host, robot_id, memory=True)
             private_reply = False
 
             def still_valid_local() -> bool:
-                pending_mutation = conversation._has_pending_memory_mutations
                 return (
                     not host._closed
                     and turn_state.generation == start_gen
@@ -2051,13 +2101,7 @@ async def run_brain_turn(
                     and conversation.stop_generation == stop_gen
                     and not host_stopped(host, robot_id)
                     and (session_valid is None or session_valid())
-                    and (
-                        not private_reply
-                        or (
-                            (memory_current is None or memory_current())
-                            and (pending_mutation is None or not pending_mutation(robot_id))
-                        )
-                    )
+                    and (not private_reply or private_current(False))
                 )
 
             try:
@@ -2140,6 +2184,8 @@ async def run_brain_turn(
             "head_unreachable_seen": False,
             "expressed_face": False,
         }
+        local_recall_permissions: dict[str, Callable[[], bool]] = {}
+        state_bag["local_recall_permissions"] = local_recall_permissions
         builder = getattr(host, "_build_active_tool_registry", None)
         if callable(builder):
             registry = builder(robot_id, proactive=proactive, state_bag=state_bag)
@@ -2159,6 +2205,11 @@ async def run_brain_turn(
             if proactive is None:
                 return not host._closed and not host_stopped(host, robot_id)
             return proactive.permitted() and _plan_current()
+
+        local_reply_grant: Callable[[], bool] | None = None
+
+        def _local_reply_current() -> bool:
+            return local_reply_grant is None or (_turn_permitted() and local_reply_grant())
 
         def _model_context_permitted() -> bool:
             if not _turn_permitted():
@@ -2201,6 +2252,7 @@ async def run_brain_turn(
             )
 
         executed_tools = False
+        completed_sibling_effect = False
 
         def _silence(outcome: str, *, action: str = "silence") -> BrainDecision:
             idle_noop = (
@@ -2342,8 +2394,8 @@ async def run_brain_turn(
                     state.suppressed += 1
                     state.last_initiative_suppression = "read_only_tool_unavailable"
                     return _silence("read_only_tool_unavailable", action="tool")
-            # Q21: If a remote endpoint turn invoked recall, synthesize and return
-            # locally so recalled memories never transit the remote endpoint.
+            # Q21: A selected private recall is answered here, not by the remote planner.
+            local_recall = None
             if not local_model:
                 local_recall = next(
                     (r for r in results if r.name == "recall" and r.data.get("local_reply")),
@@ -2358,8 +2410,13 @@ async def run_brain_turn(
                         active_target=active_turn.active_target,
                         turn_generation=start_gen,
                     )
-                    break
+                    if not active_turn.is_directed or proactive is not None:
+                        break
+                    local_reply_grant = local_recall_permissions.get(
+                        local_recall.call_id, lambda: False,
+                    )
             for res in results:
+                completed_sibling_effect = completed_sibling_effect or _completed_tool_effect(res)
                 entry: dict[str, object] = {
                     "call_id": res.call_id,
                     "name": res.name,
@@ -2385,6 +2442,8 @@ async def run_brain_turn(
                             "historical, not a current observation."
                         )
                 tool_summaries.append(entry)
+            if local_recall is not None:
+                break
             decision = await _invoke_decide(
                 allow_tools=(round_idx + 1) < max_tool_rounds,
             )
@@ -2629,43 +2688,85 @@ async def run_brain_turn(
             )
             return resolved
 
+        local_reply_error: Exception | asyncio.CancelledError | None = None
+
+        def _capture_reply_cancellation(exc: asyncio.CancelledError) -> None:
+            nonlocal local_reply_error
+            if local_reply_grant is None or not completed_sibling_effect:
+                raise exc
+            local_reply_error = exc
+
         if decision.mood and decision.mood != "none":
             cue = host._head_face_event(robot_id)
             event = model_mood_event(decision.mood)
             if cue is not None and event is not None:
                 try:
                     await cue(event)
+                except asyncio.CancelledError as exc:
+                    _capture_reply_cancellation(exc)
                 except (HeadError, OSError, TimeoutError, asyncio.TimeoutError):
                     pass
         outcome_label = "silence"
-        if decision.action == "speak" and speak_text and not evaluate_only:
+        if (
+            decision.action == "speak" and speak_text
+            and not evaluate_only and local_reply_error is None
+        ):
             stop_gen = host.conversation.stop_generation
+            local_reply_revoked = False
 
             def still_valid() -> bool:
-                return (
+                nonlocal local_reply_revoked
+                owned = (
                     not host._closed
                     and turn_state.generation == start_gen
                     and host.conversation.stop_generation == stop_gen
                     and not host_stopped(host, robot_id)
                     and (session_valid is None or session_valid())
+                    and (local_reply_grant is None or local_reply_grant())
+                )
+                if not owned and local_reply_grant is not None:
+                    local_reply_revoked = True
+                return (
+                    owned
                     and not host._quiet_hours_active()
                     and not host._timed_quiet_active(robot_id)
                     and (active_turn.is_directed or not host.is_quiet(robot_id))
                 )
 
+            async def await_speech(speech: Coroutine[Any, Any, bool]) -> bool:
+                nonlocal local_reply_error
+                try:
+                    return await speech
+                except asyncio.CancelledError as exc:
+                    _capture_reply_cancellation(exc)
+                    return False
+                except (RuntimeError, httpx.HTTPError) as exc:
+                    if local_reply_grant is None:
+                        raise
+                    if not (local_reply_revoked and isinstance(exc, RuntimeError)):
+                        if not completed_sibling_effect:
+                            raise
+                        local_reply_error = exc
+                    return False
+
             if still_valid():
-                sent = await host.conversation.say_proactive(
+                sent = await await_speech(host.conversation.say_proactive(
                     robot,
                     speak_text,
                     permission_check=still_valid,
                     deliberate=active_turn.is_directed,
-                )
+                ))
                 outcome_label = "spoken" if sent else "suppressed"
             else:
                 outcome_label = "suppressed"
         elif executed_tools:
             outcome_label = "tool_only"
-        if active_turn.is_directed and not evaluate_only:
+        if local_reply_error is not None:
+            outcome_label = (
+                "speech_cancelled" if isinstance(local_reply_error, asyncio.CancelledError)
+                else "speech_failed"
+            )
+        if active_turn.is_directed and not evaluate_only and local_reply_grant is None:
             _append_conversation_history(host, robot_id, role="user", text=active_turn.text)
             if outcome_label == "spoken" and speak_text:
                 _append_conversation_history(host, robot_id, role="assistant", text=speak_text)
@@ -2688,6 +2789,16 @@ async def run_brain_turn(
             host, robot_id, turn=active_turn, action=resolved.action,
             outcome=outcome_label, revision=behavior_rev,
         )
+        if local_reply_grant is not None:
+            # Keep safe receipts in replay. An already completed effect must not run
+            # again after a failed or cancelled reply; current waiters still get the failure.
+            replay = _settle(
+                replace(resolved, action="silence", text="", mood="none", active_target=None),
+                failure=local_reply_error,
+            )
+            if local_reply_error is not None:
+                raise local_reply_error
+            return resolved if _local_reply_current() else replay
         return _settle(resolved)
     except BaseException as exc:
         if owned_future is not None and not owned_future.done():
