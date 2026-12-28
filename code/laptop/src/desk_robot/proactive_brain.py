@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -89,6 +90,8 @@ PRIVATE_CONTEXT_KEYS: frozenset[str] = frozenset({
     "mac_attention_advisory",
     "interaction_cues",
     "recent_user_actions",
+    "active_projects",
+    "projects",
 })
 PRIVATE_HISTORY_MARKERS: tuple[str, ...] = (
     "opt-in private past memory",
@@ -225,13 +228,24 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
         },
     },
     "idea": {
-        "description": "Save, revisit, or retire a short-lived local idea or thought.",
+        "description": (
+            "Save, revisit, or retire a short-lived local idea, or promote/update/"
+            "pause/retire a long-lived project."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
                 "op": {
                     "type": "string",
-                    "enum": ["save", "revisit", "retire"],
+                    "enum": [
+                        "save",
+                        "revisit",
+                        "retire",
+                        "promote_project",
+                        "update_project",
+                        "pause_project",
+                        "retire_project",
+                    ],
                     "default": "save",
                 },
                 "idea_id": {"type": ["string", "null"], "maxLength": 96},
@@ -242,6 +256,13 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
                     "maxItems": 8,
                 },
                 "extend_ttl_s": {"type": ["number", "null"], "minimum": 60, "maximum": 86400},
+                "reconsider_at": {"type": ["number", "null"], "minimum": 0},
+                "ttl_s": {"type": ["number", "null"], "minimum": 60, "maximum": 604800},
+                "project_id": {"type": ["string", "null"], "maxLength": 96},
+                "title": {"type": ["string", "null"], "maxLength": 120},
+                "last_verified_step": {"type": ["string", "null"], "maxLength": 240},
+                "next_experiment": {"type": ["string", "null"], "maxLength": 240},
+                "expected_revision": {"type": ["integer", "null"], "minimum": 0},
             },
             "additionalProperties": False,
         },
@@ -302,6 +323,9 @@ class ToolCall:
             raise ValueError(f"Unsupported active tool: {self.name!r}")
 
 
+ToolResultStatus = Literal["observed", "queued", "refused", "failed", "canceled"]
+
+
 @dataclass(frozen=True, slots=True)
 class ToolResult:
     """Generation-tagged tool output; stale generations must be discarded."""
@@ -316,6 +340,146 @@ class ToolResult:
     verified_motion: bool = False
     verified_charging: bool = False
     pickup_authorized: bool = False
+    status: ToolResultStatus = "observed"
+
+
+def _validate_schema_value(key: str, value: object, spec: Mapping[str, object]) -> None:
+    raw_type = spec.get("type")
+    allowed_types = (
+        tuple(raw_type) if isinstance(raw_type, list) else ((raw_type,) if raw_type else ())
+    )
+    if value is None:
+        if "null" in allowed_types:
+            return
+        raise ValueError(f"{key} must not be null")
+    if allowed_types:
+        ok_type = False
+        for expected in allowed_types:
+            if expected == "string" and type(value) is str:
+                ok_type = True
+            elif expected == "boolean" and type(value) is bool:
+                ok_type = True
+            elif expected == "integer" and type(value) is int:
+                ok_type = True
+            elif expected == "number" and type(value) in (int, float):
+                ok_type = True
+            elif expected == "array" and isinstance(value, list):
+                ok_type = True
+            elif expected == "object" and isinstance(value, Mapping):
+                ok_type = True
+        if not ok_type:
+            raise ValueError(f"{key} has invalid type")
+    if type(value) in (int, float):
+        if not math.isfinite(float(value)):
+            raise ValueError(f"{key} must be finite")
+        if "minimum" in spec and float(value) < float(spec["minimum"]):  # type: ignore[arg-type]
+            raise ValueError(f"{key} below minimum")
+        if "maximum" in spec and float(value) > float(spec["maximum"]):  # type: ignore[arg-type]
+            raise ValueError(f"{key} above maximum")
+    if type(value) is str and "maxLength" in spec and len(value) > int(spec["maxLength"]):  # type: ignore[arg-type]
+        raise ValueError(f"{key} exceeds maxLength")
+    if "enum" in spec and value not in spec["enum"]:  # type: ignore[operator]
+        raise ValueError(f"{key} not in allowed enum values")
+    if isinstance(value, list):
+        if "maxItems" in spec and len(value) > int(spec["maxItems"]):  # type: ignore[arg-type]
+            raise ValueError(f"{key} exceeds maxItems")
+        item_spec = spec.get("items")
+        if isinstance(item_spec, Mapping):
+            for idx, item in enumerate(value):
+                _validate_schema_value(f"{key}[{idx}]", item, item_spec)
+    if isinstance(value, Mapping) and isinstance(spec.get("properties"), Mapping):
+        nested_props: Mapping[str, object] = spec["properties"]  # type: ignore[assignment]
+        if spec.get("additionalProperties") is False:
+            extra = set(value.keys()) - set(nested_props.keys())
+            if extra:
+                raise ValueError(f"{key} has unexpected properties: {sorted(extra)}")
+        for nkey, nval in value.items():
+            nspec = nested_props.get(nkey)
+            if isinstance(nspec, Mapping):
+                _validate_schema_value(f"{key}.{nkey}", nval, nspec)
+
+
+def _require_nonblank(args: Mapping[str, object], key: str, label: str) -> None:
+    val = args.get(key)
+    if type(val) is not str or not val.strip():
+        raise ValueError(f"{label} requires non-empty {key}")
+
+
+def validate_tool_arguments(
+    name: ActiveToolName, arguments: Mapping[str, object],
+) -> dict[str, object]:
+    """Validate tool arguments against TOOL_SCHEMAS and per-operation requirements."""
+    if name not in TOOL_SCHEMAS:
+        raise ValueError(f"Unsupported active tool: {name!r}")
+    if not isinstance(arguments, Mapping):
+        raise ValueError("arguments must be an object")
+    schema: Mapping[str, object] = TOOL_SCHEMAS[name]["parameters"]  # type: ignore[assignment]
+    props: Mapping[str, object] = schema["properties"]  # type: ignore[assignment]
+    if schema.get("additionalProperties") is False:
+        extra = set(arguments.keys()) - set(props.keys())
+        if extra:
+            raise ValueError(f"Unexpected properties: {sorted(extra)}")
+    for req_key in schema.get("required", ()):  # type: ignore[union-attr]
+        if req_key not in arguments or arguments[req_key] is None:
+            raise ValueError(f"Missing required field: {req_key}")
+    cleaned = dict(arguments)
+    for key, value in cleaned.items():
+        field_spec = props.get(key)
+        if isinstance(field_spec, Mapping):
+            _validate_schema_value(key, value, field_spec)
+    if name == "recall":
+        op = str(cleaned.get("op") if cleaned.get("op") is not None else "search")
+        if op == "read":
+            ev_ids = cleaned.get("event_ids")
+            if (
+                not isinstance(ev_ids, list)
+                or not ev_ids
+                or not all(type(eid) is str and eid.strip() for eid in ev_ids)
+            ):
+                raise ValueError("recall op='read' requires non-empty event_ids")
+    elif name == "remind":
+        op = str(cleaned.get("op") if cleaned.get("op") is not None else "create")
+        if op == "create":
+            _require_nonblank(cleaned, "trigger_query", "remind op='create'")
+            _require_nonblank(cleaned, "message", "remind op='create'")
+        elif op in ("update", "cancel"):
+            _require_nonblank(cleaned, "intent_id", f"remind op='{op}'")
+    elif name == "idea":
+        op = str(cleaned.get("op") if cleaned.get("op") is not None else "save")
+        if op == "save":
+            _require_nonblank(cleaned, "summary", "idea op='save'")
+        elif op in ("revisit", "retire"):
+            _require_nonblank(cleaned, "idea_id", f"idea op='{op}'")
+        elif op == "promote_project":
+            _require_nonblank(cleaned, "title", "idea op='promote_project'")
+        elif op in ("update_project", "pause_project", "retire_project"):
+            _require_nonblank(cleaned, "project_id", f"idea op='{op}'")
+    elif name == "approach":
+        _require_nonblank(cleaned, "target", "approach")
+    return cleaned
+
+
+def active_tool_inventory() -> list[dict[str, object]]:
+    """Derive the canonical 7-tool inventory directly from ACTIVE_TOOLS and TOOL_SCHEMAS."""
+    privacy_scopes: dict[ActiveToolName, str] = {
+        "look": "camera_consent",
+        "inspect": "local_telemetry",
+        "recall": "private_local_memory",
+        "express": "display_only",
+        "remind": "private_local_memory",
+        "idea": "private_local_memory",
+        "approach": "motion_authority",
+    }
+    return [
+        {
+            "name": name,
+            "read_only": name in _READ_ONLY_ACTIVE_TOOLS,
+            "privacy_scope": privacy_scopes[name],
+            "description": TOOL_SCHEMAS[name]["description"],
+            "parameters": TOOL_SCHEMAS[name]["parameters"],
+        }
+        for name in ACTIVE_TOOLS
+    ]
 
 
 @dataclass(frozen=True, slots=True)
@@ -496,6 +660,7 @@ class ActiveToolRegistry:
                 turn_generation=call.turn_generation,
                 ok=False,
                 error="remind_requires_directed_user_request",
+                status="refused",
             )
         if call.name == "approach" and not motion_ready:
             return ToolResult(
@@ -505,8 +670,27 @@ class ActiveToolRegistry:
                 ok=False,
                 error="approach_requires_active_motion_and_pose",
                 pickup_authorized=False,
+                status="refused",
             )
         local_only = call.name == "recall" and not is_local_endpoint(endpoint_url)
+        try:
+            validated_args = validate_tool_arguments(call.name, call.arguments)
+        except ValueError as exc:
+            return ToolResult(
+                call_id=call.call_id,
+                name=call.name,
+                turn_generation=call.turn_generation,
+                ok=False,
+                error=f"invalid_arguments:{exc}"[:160],
+                local_only=local_only,
+                status="refused",
+            )
+        call = ToolCall(
+            call_id=call.call_id,
+            name=call.name,
+            arguments=validated_args,
+            turn_generation=call.turn_generation,
+        )
         handler = self._handlers.get(call.name)
         if handler is None:
             return ToolResult(
@@ -516,24 +700,37 @@ class ActiveToolRegistry:
                 ok=False,
                 error=f"tool_unavailable:{call.name}",
                 local_only=local_only,
+                status="failed",
             )
         try:
             payload = await handler(call, turn)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            err_msg = str(exc)[:160]
+            err_status: ToolResultStatus = (
+                "canceled" if "superseded" in err_msg else "failed"
+            )
             return ToolResult(
                 call_id=call.call_id,
                 name=call.name,
                 turn_generation=call.turn_generation,
                 ok=False,
-                error=str(exc)[:160],
+                error=err_msg,
                 local_only=local_only,
+                status=err_status,
             )
         data = dict(payload) if isinstance(payload, Mapping) else {}
+        result_status: ToolResultStatus = "observed"
         if call.name == "approach":
             # Navigation proposals NEVER authorize pickup or grasping.
             data["pickup_authorized"] = False
+            if data.get("dispatched") is True:
+                result_status = "queued"
+            elif data.get("proposal") is False:
+                result_status = "refused"
+        elif data.get("requires_mac_confirmation") is True or data.get("status") == "rejected":
+            result_status = "refused"
         return ToolResult(
             call_id=call.call_id,
             name=call.name,
@@ -544,6 +741,7 @@ class ActiveToolRegistry:
             verified_motion=False,
             verified_charging=False,
             pickup_authorized=False,
+            status=result_status,
         )
 
     async def execute_batch(
@@ -556,18 +754,33 @@ class ActiveToolRegistry:
         motion_ready: bool = False,
     ) -> tuple[ToolResult, ...]:
         """Run read-only tools concurrently; discard any result from a stale generation."""
-        bound = [
-            ToolCall(
-                call_id=c.call_id,
-                name=c.name,
-                arguments=c.arguments,
-                turn_generation=turn_state.generation,
+        results: list[ToolResult] = []
+        bound: list[ToolCall] = []
+        seen_call_ids: set[str] = set()
+        for c in calls:
+            if c.call_id in seen_call_ids:
+                results.append(
+                    ToolResult(
+                        call_id=c.call_id,
+                        name=c.name,
+                        turn_generation=turn_state.generation,
+                        ok=False,
+                        error="duplicate_call_id",
+                        status="refused",
+                    )
+                )
+                continue
+            seen_call_ids.add(c.call_id)
+            bound.append(
+                ToolCall(
+                    call_id=c.call_id,
+                    name=c.name,
+                    arguments=c.arguments,
+                    turn_generation=turn_state.generation,
+                )
             )
-            for c in calls
-        ]
         reads = [c for c in bound if c.name in _READ_ONLY_ACTIVE_TOOLS]
         writes = [c for c in bound if c.name not in _READ_ONLY_ACTIVE_TOOLS]
-        results: list[ToolResult] = []
         if reads:
             tasks = []
             for call in reads:

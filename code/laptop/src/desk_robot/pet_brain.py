@@ -881,6 +881,26 @@ def build_active_tool_registry(
     state = host.states[robot_id]
 
     async def handle_look(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
+        turn_gen = turn.turn_generation
+
+        def _look_permitted() -> bool:
+            if (
+                host.settings.mode == "hardware"
+                and not host.settings.voice_vision_tools_enabled
+            ):
+                return False
+            vm = getattr(host, "virtual_media", None)
+            if vm is not None:
+                vst = vm.status(
+                    robot_id, vision_model=getattr(host.settings, "vision_model", ""),
+                )
+                if not vst["camera_enabled"]:
+                    return False
+            ts = getattr(host, "turn_states", {}).get(robot_id)
+            if ts is not None and ts.generation != turn_gen:
+                return False
+            return True
+
         if (
             host.settings.mode == "hardware"
             and not host.settings.voice_vision_tools_enabled
@@ -947,6 +967,8 @@ def build_active_tool_registry(
             snapshot_fn = getattr(head, "snapshot", None) if head is not None else None
             if callable(snapshot_fn):
                 raw_snap = await snapshot_fn()
+                if not _look_permitted():
+                    raise RuntimeError("camera_consent_revoked_or_superseded")
                 if isinstance(raw_snap, (bytes, bytearray)) and raw_snap:
                     jpeg_bytes = bytes(raw_snap)
                     source = "head_snapshot"
@@ -960,21 +982,35 @@ def build_active_tool_registry(
         if callable(answer_fn) and jpeg_bytes is not None:
             try:
                 ans = await answer_fn(question, [jpeg_bytes])
+                if not _look_permitted():
+                    raise RuntimeError("camera_consent_revoked_or_superseded")
                 if isinstance(ans, str) and ans.strip():
                     description = ans.strip()[:400]
                     vlm_source = "scene_answer"
-            except (ValueError, RuntimeError, OSError, TimeoutError, asyncio.TimeoutError):
+            except (ValueError, OSError, TimeoutError, asyncio.TimeoutError):
+                description = None
+            except RuntimeError as exc:
+                if "camera_consent_revoked_or_superseded" in str(exc):
+                    raise
                 description = None
         if description is None and mm is not None and callable(getattr(mm, "look", None)):
             try:
                 looked = await mm.look(robot_id, question)
+                if not _look_permitted():
+                    raise RuntimeError("camera_consent_revoked_or_superseded")
                 if isinstance(looked, Mapping):
                     text = looked.get("answer") or looked.get("description")
                     if isinstance(text, str) and text.strip():
                         description = text.strip()[:400]
                         vlm_source = "multimodal_look"
-            except (ValueError, RuntimeError, OSError, TimeoutError, asyncio.TimeoutError):
+            except (ValueError, OSError, TimeoutError, asyncio.TimeoutError):
                 description = None
+            except RuntimeError as exc:
+                if "camera_consent_revoked_or_superseded" in str(exc):
+                    raise
+                description = None
+        if not _look_permitted():
+            raise RuntimeError("camera_consent_revoked_or_superseded")
 
         result: dict[str, object] = {
             "source": source,
@@ -1120,6 +1156,19 @@ def build_active_tool_registry(
     async def handle_express(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
         mood = str(call.arguments.get("mood") or "neutral").strip().casefold()
         event = model_mood_event(mood) or "mood:neutral"
+        ts = getattr(host, "turn_states", {}).get(robot_id)
+        if (ts is not None and ts.generation != turn.turn_generation) or host_stopped(
+            host, robot_id,
+        ):
+            return {
+                "mood": mood,
+                "sent": False,
+                "displayed": False,
+                "status": "rejected",
+                "event": event,
+                "style_sent": False,
+                "reason": "superseded_or_stopped",
+            }
         cue = host._head_face_event(robot_id)
         face_sent = False
         face_reason: str | None = None
@@ -1156,6 +1205,8 @@ def build_active_tool_registry(
         out: dict[str, object] = {
             "mood": mood,
             "sent": face_sent,
+            "displayed": face_sent,
+            "status": "displayed" if face_sent else "rejected",
             "event": event,
             "style_sent": style_sent,
         }
@@ -1275,10 +1326,10 @@ def build_active_tool_registry(
                     else getattr(existing, "scope", "private")
                 ),
             }
-        trigger_query = str(
-            call.arguments.get("trigger_query") or turn.active_target or ""
-        ).strip()
+        trigger_query = str(call.arguments.get("trigger_query") or "").strip()
         message = str(call.arguments.get("message") or "").strip()
+        if not trigger_query or not message:
+            raise ValueError("remind op='create' requires non-empty trigger_query and message")
         trigger_kind = str(call.arguments.get("trigger_kind") or "observation").strip()
         deadline_raw = call.arguments.get("deadline_at")
         deadline_at = (
@@ -1345,7 +1396,9 @@ def build_active_tool_registry(
                 "idea_id": idea_id,
                 "state": revisited.state if revisited is not None else None,
             }
-        summary = str(call.arguments.get("summary") or turn.text).strip()[:240]
+        summary = str(call.arguments.get("summary") or "").strip()[:240]
+        if not summary:
+            raise ValueError("idea op='save' requires non-empty summary")
         saved = host.memory.save_idea(
             robot_id,
             summary,
@@ -2068,6 +2121,7 @@ async def run_brain_turn(
                     "call_id": res.call_id,
                     "name": res.name,
                     "ok": res.ok,
+                    "status": res.status,
                     "pickup_authorized": False,
                     "verified_motion": False,
                 }
