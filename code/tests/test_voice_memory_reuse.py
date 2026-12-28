@@ -548,7 +548,7 @@ def test_voice_context_samples_volatile_cues_after_final_sqlite_read(
         api_memory_routes, "time", SimpleNamespace(monotonic=lambda: clock[0]),
     )
     hub = CameraFrameHub(["robot-01"])
-    hub.event_history["robot-01"].append(("touch", started))
+    hub.notify("robot-01", "touch", started)
     hub.remember_tool("robot-01", "pickup_status", "Pickup status unavailable", started)
 
     class Memory:
