@@ -24,6 +24,7 @@ from .brain_arbiter import (
     proactive_unverified_action_claim,
 )
 from .config import is_local_endpoint, mac_local_hhmm
+from .conversation import SpeechPermissionRevoked
 from .expression_policy import ExpressionStyle, model_mood_event
 from .memory import (
     ProjectRevisionConflict,
@@ -1825,6 +1826,7 @@ async def run_brain_turn(
     turn_state = host.turn_states[robot_id]
     if turn.priority == PRIORITY_STOP or host_stopped(host, robot_id):
         snap = turn_state.on_stop()
+        turn_state.finish(snap.value)
         return BrainDecision(
             action="silence", active_target=snap.active_target, turn_generation=snap.value,
         )
@@ -2149,6 +2151,22 @@ async def run_brain_turn(
 
         executed_tools: set[str] = set()
 
+        def _settle(resolved: BrainDecision) -> BrainDecision:
+            if explicit_event_id is not None and proactive is None and not evaluate_only:
+                robot_cache = completed_map.setdefault(robot_id, {})
+                # A retry can acknowledge a finished read, but cannot renew its
+                # camera grant, sensor lifetime or access to a forgotten memory.
+                robot_cache[explicit_event_id] = (
+                    BrainDecision(action="silence", turn_generation=resolved.turn_generation)
+                    if executed_tools & READ_ONLY_ACTIVE_TOOLS
+                    else resolved
+                )
+                while len(robot_cache) > _MAX_COMPLETED_TURNS_PER_ROBOT:
+                    robot_cache.pop(next(iter(robot_cache)))
+            if owned_future is not None and not owned_future.done():
+                owned_future.set_result(resolved)
+            return resolved
+
         def _silence(outcome: str, *, action: str = "silence") -> BrainDecision:
             idle_noop = (
                 proactive is not None
@@ -2162,11 +2180,11 @@ async def run_brain_turn(
                     host, robot_id, turn=active_turn, action=action,
                     outcome=outcome, revision=behavior_rev,
                 )
-            return BrainDecision(
+            return _settle(BrainDecision(
                 action="silence",
                 active_target=turn_state.active_target,
                 turn_generation=turn_state.generation,
-            )
+            ))
 
         async def _invoke_decide(*, allow_tools: bool = True) -> BrainDecision | None:
             if proactive is None:
@@ -2577,34 +2595,51 @@ async def run_brain_turn(
                 except (HeadError, OSError, TimeoutError, asyncio.TimeoutError):
                     pass
         outcome_label = "silence"
+        def _reply_owner_current() -> bool:
+            return (
+                turn_state.generation == start_gen
+                and (session_valid is None or session_valid())
+            )
+
         if decision.action == "speak" and speak_text and not evaluate_only:
-            stop_gen = host.conversation.stop_generation
+            conversation = host.conversation
+            stop_gen = conversation.stop_generation
+            owner_revoked = False
 
             def still_valid() -> bool:
+                nonlocal owner_revoked
+                if not _reply_owner_current():
+                    owner_revoked = True
+                    return False
                 return (
                     not host._closed
-                    and turn_state.generation == start_gen
                     and _vision_current()
                     and host.conversation.stop_generation == stop_gen
                     and not host_stopped(host, robot_id)
-                    and (session_valid is None or session_valid())
                     and not host._quiet_hours_active()
                     and not host._timed_quiet_active(robot_id)
                     and (active_turn.is_directed or not host.is_quiet(robot_id))
                 )
 
             if still_valid():
-                sent = await host.conversation.say_proactive(
-                    robot,
-                    speak_text,
-                    permission_check=still_valid,
-                    deliberate=active_turn.is_directed,
-                )
+                try:
+                    sent = await conversation.say_proactive(
+                        robot,
+                        speak_text,
+                        permission_check=still_valid,
+                        deliberate=active_turn.is_directed,
+                    )
+                except SpeechPermissionRevoked:
+                    if not owner_revoked or conversation.speaker_stop_unconfirmed:
+                        raise
+                    return _silence("interrupted", action=decision.action)
                 outcome_label = "spoken" if sent else "suppressed"
             else:
                 outcome_label = "suppressed"
         elif executed_tools:
             outcome_label = "tool_only"
+        if not _reply_owner_current():
+            return _silence("interrupted", action=decision.action)
         if active_turn.is_directed and not evaluate_only:
             _append_conversation_history(host, robot_id, role="user", text=active_turn.text)
             if outcome_label == "spoken" and speak_text:
@@ -2628,20 +2663,7 @@ async def run_brain_turn(
             host, robot_id, turn=active_turn, action=resolved.action,
             outcome=outcome_label, revision=behavior_rev,
         )
-        if explicit_event_id is not None and proactive is None and not evaluate_only:
-            robot_cache = completed_map.setdefault(robot_id, {})
-            # A retry can acknowledge a finished read, but cannot renew its
-            # camera grant, sensor lifetime or access to a forgotten memory.
-            robot_cache[explicit_event_id] = (
-                BrainDecision(action="silence", turn_generation=start_gen)
-                if executed_tools & READ_ONLY_ACTIVE_TOOLS
-                else resolved
-            )
-            while len(robot_cache) > _MAX_COMPLETED_TURNS_PER_ROBOT:
-                robot_cache.pop(next(iter(robot_cache)))
-        if owned_future is not None and not owned_future.done():
-            owned_future.set_result(resolved)
-        return resolved
+        return _settle(resolved)
     except BaseException as exc:
         if owned_future is not None and not owned_future.done():
             owned_future.set_exception(exc)
