@@ -16,6 +16,7 @@ from desk_robot.brain_arbiter import PRIORITY_HUMAN_SPEECH
 from desk_robot.config import RobotConfig, Settings
 from desk_robot.conversation import Conversation
 from desk_robot.memory import MemoryStore, ProjectRevisionConflict
+from desk_robot.multimodal import CameraFrameHub
 from desk_robot.pet import PetController
 from desk_robot.pet_brain import (
     _load_local_active_ideas,
@@ -25,6 +26,7 @@ from desk_robot.pet_brain import (
 from desk_robot.proactive_brain import (
     ACTIVE_TOOLS,
     PRIVATE_CONTEXT_KEYS,
+    BrainDecision,
     InteractionTurn,
     ToolCall,
     active_tool_inventory,
@@ -321,13 +323,14 @@ async def test_look_revoked_mid_inference_and_express_display_status(tmp_path):
         started = asyncio.Event()
         release = asyncio.Event()
 
-        class SlowSnapHead(SimulatedHead):
-            async def snapshot(self):
-                started.set()
-                await release.wait()
-                return b"\xff\xd8\xff\xe0"
+        async def look(robot_id, question, *, turn_is_current):
+            assert robot_id == "robot-01" and question
+            assert turn_is_current()
+            started.set()
+            await release.wait()
+            return {"answer": "A blue book."}
 
-        pet.heads["robot-01"] = SlowSnapHead("robot-01")
+        pet.multimodal = SimpleNamespace(look=look, hub=CameraFrameHub(list(pet.states)))
         pet.turn_states["robot-01"].on_human_speech_onset()
         reg = pet._build_active_tool_registry("robot-01")
         turn = InteractionTurn("robot-01", 1, "human", "look now", is_directed=True)
@@ -335,7 +338,7 @@ async def test_look_revoked_mid_inference_and_express_display_status(tmp_path):
         task = asyncio.create_task(
             reg.execute_batch([ToolCall("lk1", "look", {}, 1)], turn, pet.turn_states["robot-01"])
         )
-        await started.wait()
+        await asyncio.wait_for(started.wait(), timeout=5)
         settings.voice_vision_tools_enabled = False
         release.set()
         res = await task
@@ -352,6 +355,49 @@ async def test_look_revoked_mid_inference_and_express_display_status(tmp_path):
         )
         assert exp_res[0].status == "refused"
         assert exp_res[0].data["displayed"] is False
+    finally:
+        await pet.close()
+
+
+async def test_direct_physical_brain_look_passes_current_voice_session_to_owner(tmp_path):
+    settings, _, _, _, _, pet = _make_pet(tmp_path, mode="hardware")
+    checked = []
+    originals = []
+
+    class Planner:
+        async def decide(self, context, tools, *, turn_generation):
+            if context.get("tool_results"):
+                return BrainDecision(action="silence")
+            return BrainDecision(action="tool", tool_calls=(
+                ToolCall(
+                    "direct-look", "look", {"question": "What is on the desk?"}, turn_generation,
+                ),
+            ))
+
+    def session_valid():
+        checked.append(True)
+        return True
+
+    async def look(robot_id, question, *, turn_is_current):
+        assert robot_id == "robot-01" and question == "What is on the desk?"
+        before_owner = len(checked)
+        assert turn_is_current() and len(checked) == before_owner + 1
+        originals.append("authorized")
+        return {
+            "answer": "There is a blue book.",
+            "source": "authenticated_xiao_camera_and_local_vlm",
+            "frames_used": 1,
+            "oldest_frame_age_ms": 0,
+        }
+
+    pet.multimodal = SimpleNamespace(look=look, hub=CameraFrameHub(list(pet.states)))
+    turn = InteractionTurn("robot-01", 0, "human", "What is on the desk?", is_directed=True)
+    try:
+        decision = await pet.run_brain_turn(
+            "robot-01", turn, chat=Planner(), session_valid=session_valid,
+        )
+        assert originals == ["authorized"]
+        assert decision.tool_results[0]["data"]["description"] == "There is a blue book."
     finally:
         await pet.close()
 
