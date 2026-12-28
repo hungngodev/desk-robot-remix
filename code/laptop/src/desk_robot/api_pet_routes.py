@@ -1064,14 +1064,14 @@ def register_pet_routes(
     def _media_status(active_runtime: object, active_settings: Settings, robot_id: str) -> dict:
         media = getattr(active_runtime, "virtual_media", None)
         if media is not None:
-            return media.status(robot_id, vision_model=active_settings.vision_model)
+            return media.status(robot_id, vision_model=active_settings.local_vision_model)
         return {
             "camera_enabled": bool(active_settings.camera_enabled),
             "camera_capture_active": False,
             "camera_available": bool(active_settings.voice_vision_tools_enabled),
             "mic_enabled": bool(active_settings.mic_enabled),
             "mic_available": bool(active_settings.mic_enabled),
-            "vision_available": bool(active_settings.vision_model.strip()),
+            "vision_available": bool(active_settings.local_vision_model.strip()),
             "speech_available": True,
             "typed_chat_available": True,
             "face_available": True,
