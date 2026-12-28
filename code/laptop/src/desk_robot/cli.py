@@ -977,15 +977,15 @@ def _check_port_available(host: str, port: int) -> None:
             ) from exc
 
 
-def _probe_local_http(url: str, *, timeout_s: float = 1.5) -> bool:
+def _probe_local_http(url: str, *, timeout_s: float = 1.5) -> int | None:
+    """Report HTTP status only, not configured model or voice readiness."""
     if not is_local_endpoint(url):
-        return False
+        return None
     try:
         with httpx.Client(trust_env=False, timeout=timeout_s) as client:
-            resp = client.get(url)
-            return 200 <= resp.status_code < 500
+            return client.get(url).status_code
     except (httpx.HTTPError, OSError, TimeoutError):
-        return False
+        return None
 
 
 def _terminate_managed_procs(procs: list[subprocess.Popen]) -> None:
@@ -1025,11 +1025,10 @@ def _launch_virtual_pet(
             if settings.model_api_format == "ollama"
             else f"{model_url}/v1/models"
         )
-        model_status = (
-            "already_running" if _probe_local_http(model_probe_url) else "unavailable"
-        )
+        model_http = _probe_local_http(model_probe_url)
+        model_status = f"http_{model_http}" if model_http else "unavailable"
         if (
-            model_status == "unavailable"
+            (not model_http or model_http >= 500)
             and args.start_ollama
             and is_local_endpoint(model_url)
             and settings.model_api_format == "ollama"
@@ -1044,7 +1043,8 @@ def _launch_virtual_pet(
                 managed_procs.append(proc)
                 model_status = "started_by_session"
         kokoro_probe = f"{settings.kokoro_url.rstrip('/')}/v1/audio/voices"
-        speech_status = "available" if _probe_local_http(kokoro_probe) else "unavailable"
+        speech_http = _probe_local_http(kokoro_probe)
+        speech_status = f"http_{speech_http}" if speech_http else "unavailable"
         report: dict[str, object] = {
             "mode": settings.mode,
             "virtual_interactive": bool(settings.virtual_interactive),
