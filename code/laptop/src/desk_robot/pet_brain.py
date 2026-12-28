@@ -483,14 +483,21 @@ def build_working_context(
             getattr(rstate, "grid", None) is not None
             and getattr(getattr(rstate, "grid", None), "anchored", False)
         )
-        observations["recent_sightings"] = [
-            {
-                "label": str(getattr(ev, "label", ""))[:64],
-                "source": str(getattr(ev, "source", "unknown"))[:32],
-            }
-            for ev in tuple(getattr(rstate, "observations", ()))[-5:]
-            if getattr(ev, "label", None)
-        ]
+        if local_model and host.settings.camera_enabled:
+            try:
+                receipt = proactive_spatial_recall_receipt(
+                    host, robot_id,
+                    captured_since_us=int(host.settings.camera_consent_started_at * 1_000_000),
+                )
+            except RuntimeError:
+                pass  # Optional spatial context must not block an ordinary turn.
+            else:
+                sightings = receipt["data"]["spatial_recall"]["sightings"]
+                if isinstance(sightings, list):
+                    observations["recent_sightings"] = [
+                        {"label": str(row["label"])[:64], "source": "camera_seen"}
+                        for row in sightings
+                    ]
     attention = getattr(host, "attention", None)
     continuity: dict[str, object] | None = None
     if attention is not None:
