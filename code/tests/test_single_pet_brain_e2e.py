@@ -508,8 +508,8 @@ async def test_live_pet_controller_red_keys_barge_in_tool_cancel_and_bounded_app
     cancelled_tool = asyncio.Event()
     orig_build = pet._build_active_tool_registry
 
-    def _wrapped_registry(robot_id: str) -> ActiveToolRegistry:
-        reg = orig_build(robot_id)
+    def _wrapped_registry(robot_id: str, **kwargs) -> ActiveToolRegistry:
+        reg = orig_build(robot_id, **kwargs)
 
         async def _slow_recall(call: ToolCall, turn: InteractionTurn):
             started_recall.set()

@@ -22,12 +22,16 @@ def source_function(name: str):
     installer = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(installer)
     root = ROOT / "upstream/xiaozhi-esp32-server/main/xiaozhi-server"
-    handler = "receiveAudioHandle" if name == "startToChat" else "intentHandler"
-    path = f"core/handle/{handler}.py"
+    path = {
+        "chat": "core/connection.py",
+        "_merge_tool_calls": "core/connection.py",
+        "startToChat": "core/handle/receiveAudioHandle.py",
+    }.get(name, "core/handle/intentHandler.py")
     source = installer.files(root)[path]
     module = ast.parse(source)
     target = next(
-        node for node in module.body if isinstance(node, ast.AsyncFunctionDef)
+        node for node in ast.walk(module)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         and node.name == name
     )
     return compile(ast.Module(body=[target], type_ignores=[]), str(root / path), "exec")
@@ -185,6 +189,84 @@ async def test_pinned_intent_rechecks_owner_after_slow_detection(
         generation = None if phase == "nonrobot" else 4
         assert received == ([generation] if intent else [])
         assert (conn.sentence_id != "newer") is bool(intent)
+
+
+@pytest.mark.parametrize(("parts", "shape"), [
+    (("content",), "tuple"),
+    (("The ", "content", " is ready."), "tuple"),
+    (("Nội dung: ", "content", "."), "tuple"),
+    (("con", "tent"), "tuple"),
+    (("Chào bạn.",), "tuple"),
+    (("content",), "mapping"),
+    ((), "tool"),
+    ((), "malformed"),
+])
+def test_pinned_chat_routes_text_chunks_and_structured_tools_separately(monkeypatch, parts, shape):
+    bridge = ModuleType("desk_robot_bridge")
+    bridge.legacy_model_messages = lambda *_: []
+    monkeypatch.setitem(sys.modules, "desk_robot_bridge", bridge)
+    queued, saved, dialogue, tool_results = [], [], [], []
+    tool_call = SimpleNamespace(
+        index=0, id="fixture", function=SimpleNamespace(name="fixture_read", arguments="{}"),
+    )
+    if shape == "mapping":
+        responses = [{"content": parts[0], "tool_calls": None}]
+    elif shape == "tool":
+        responses = [(None, [tool_call])]
+    elif shape == "malformed":
+        responses = [("unpaired",)]
+    else:
+        responses = [(part, None) for part in parts]
+
+    async def run_tool(_conn, request):
+        assert request["name"] == "fixture_read"
+        return SimpleNamespace(result="fixture result")
+
+    def submit(awaitable, _loop):
+        return SimpleNamespace(result=lambda *, timeout: asyncio.run(awaitable))
+
+    log = SimpleNamespace(bind=lambda **_: SimpleNamespace(
+        info=lambda *_: None, debug=lambda *_: None, error=lambda *_: None,
+    ))
+    namespace = {
+        "TAG": "test", "uuid": uuid,
+        "asyncio": SimpleNamespace(run_coroutine_threadsafe=submit),
+        "Message": SimpleNamespace, "TTSMessageDTO": SimpleNamespace,
+        "SentenceType": SimpleNamespace(FIRST="first", MIDDLE="middle", LAST="last"),
+        "ContentType": SimpleNamespace(ACTION="action", TEXT="text"),
+        "DIRECT_ANSWER_TOOL": {},
+        "get_system_error_response": lambda _: "Please try again.",
+        "enqueue_tool_report": lambda *_, **__: None,
+        "json": json,
+    }
+    for name in ("chat", "_merge_tool_calls"):
+        exec(source_function(name), namespace)
+    conn = SimpleNamespace(
+        logger=log, dialogue=SimpleNamespace(put=dialogue.append),
+        tts=SimpleNamespace(tts_text_queue=SimpleNamespace(put=queued.append),
+                            store_tts_text=lambda _, text: saved.append(text)),
+        intent_type="function_call",
+        llm=SimpleNamespace(response_with_functions=lambda *_, **__: iter(responses)),
+        func_handler=SimpleNamespace(get_functions=lambda: [], handle_llm_function_call=run_tool),
+        memory=None, current_speaker=None, session_id="fixture", config={},
+        client_abort=False, features={"emoji": False}, loop=None,
+        _handle_function_result=lambda results, **_: tool_results.extend(results),
+    )
+    conn._merge_tool_calls = lambda *args: namespace["_merge_tool_calls"](conn, *args)
+    outcome = namespace["chat"](conn, "An ordinary question.")
+    assert [x.sentence_type for x in queued if x.content_type == "action"] == ["first", "last"]
+    emitted = [x.content_detail for x in queued if x.content_type == "text"]
+    assistants = [x.content for x in dialogue if x.role == "assistant"]
+    if shape == "tool":
+        [(receipt, request)] = tool_results
+        assert (request["id"], receipt.result) == ("fixture", "fixture result")
+        assert not emitted and not assistants
+    elif shape == "malformed":
+        assert outcome is None and emitted == ["Please try again."]
+        assert not assistants and not tool_results
+    else:
+        assert outcome is True and emitted == list(parts)
+        assert saved == assistants == ["".join(parts)] and not tool_results
 
 
 @pytest.mark.parametrize("reconnect", [False, True])

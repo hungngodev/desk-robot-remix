@@ -371,6 +371,8 @@ class Settings(BaseModel):
         return normalized
 
     def model_post_init(self, __context: object) -> None:
+        if self.mode == "simulation" and "memory_dir" not in self.model_fields_set:
+            object.__setattr__(self, "memory_dir", Path("../data/private/simulation-memory"))
         # A boot-time live grant also needs a local monotonic admission fence.
         if self.voice_vision_tools_enabled:
             self._camera_consent_started_at = time.monotonic()

@@ -478,6 +478,7 @@ def validate_proactive_candidate_before_tts(
     now_wall: float,
     evidence: Any | None = None,
     dedup_window_s: float = 0.0,
+    max_utterance_chars: int | None = None,
 ) -> str | None:
     """Apply final conciseness, dedup, battery-claim, consent, and VAD gates before TTS."""
     if (offered_at < state.quiet_changed_at
@@ -500,7 +501,12 @@ def validate_proactive_candidate_before_tts(
         state.suppressed += 1
         state.last_initiative_suppression = "camera_source_replaced"
         return None
-    if not isinstance(text, str) or not 1 <= len(text.strip()) <= 280:
+    max_chars = (
+        max_utterance_chars
+        if type(max_utterance_chars) is int and max_utterance_chars > 0
+        else 400
+    )
+    if not isinstance(text, str) or not 1 <= len(text.strip()) <= max_chars:
         state.suppressed += 1
         state.last_initiative_suppression = "model_reply_not_concise"
         return None

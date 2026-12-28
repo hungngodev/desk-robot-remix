@@ -283,6 +283,7 @@ class InteractionTurn:
     priority: int = PRIORITY_HUMAN_SPEECH
     active_target: str | None = None
     is_directed: bool = False
+    source_event_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -351,6 +352,8 @@ class TurnState:
         self._generation = 0
         self._active_target: str | None = None
         self._priority: int = PRIORITY_INITIATIVE
+        self._active_turn_priority: int | None = None
+        self._active_turn_gen: int = 0
         self._inflight: dict[str, asyncio.Task[ToolResult]] = {}
 
     @property
@@ -382,12 +385,35 @@ class TurnState:
         """Increment generation, cancel obsolete in-flight calls, optionally keep target."""
         self._generation += 1
         self._priority = priority
+        self._active_turn_priority = priority
+        self._active_turn_gen = self._generation
         if active_target is not None:
             self._active_target = active_target
         elif not preserve_target:
             self._active_target = None
         self.cancel_inflight()
         return self.snapshot()
+
+    def try_advance(
+        self,
+        *,
+        priority: int,
+        active_target: str | None = None,
+        preserve_target: bool = True,
+    ) -> TurnGeneration | None:
+        """Advance only if no higher-priority turn is currently active."""
+        if self._active_turn_priority is not None and priority > self._active_turn_priority:
+            return None
+        return self.advance(
+            priority=priority,
+            active_target=active_target,
+            preserve_target=preserve_target,
+        )
+
+    def finish(self, generation: int) -> None:
+        """Release the active-turn priority lock once `generation` exits."""
+        if self._active_turn_gen == generation:
+            self._active_turn_priority = None
 
     def on_stop(self) -> TurnGeneration:
         """PRIORITY_STOP (0): cancel all in-flight work immediately."""

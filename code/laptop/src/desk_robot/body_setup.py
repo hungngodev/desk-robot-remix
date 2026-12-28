@@ -14,6 +14,7 @@ from .handling import ACC_COUNTS_PER_G, raw_mpu6050, trial_low_g_counter
 from .serial_device import require_local_serial_device
 
 USB_REPLY_CAPACITY = 1920
+_CALIBRATION_BOUNDS_ERROR = "Local calibration arguments outside firmware bounds"
 _BOOT_ERR_PREFIXES = (
     "ERR sensor_init ",
     "ERR required_max17048_missing_motor_locked",
@@ -66,6 +67,10 @@ class DirectionalClearanceLimits:
     freshness_ms: int = 120
 
 
+def _valid_jaw_force_limits(sign: object, delta: object) -> bool:
+    return type(sign) is int and sign in (-1, 1) and type(delta) is int and 1 <= delta <= 30000
+
+
 def _valid_cal_args(op: str, ints: list[int]) -> bool:
     if op == "calimu" and len(ints) == 3:
         return all(-32768 <= x <= 32767 for x in ints)
@@ -87,8 +92,7 @@ def _valid_cal_args(op: str, ints: list[int]) -> bool:
         limit = base + sign * delta
         return (
             -32767 <= base <= 32766
-            and sign in (-1, 1)
-            and 1 <= delta <= 30000
+            and _valid_jaw_force_limits(sign, delta)
             and -32767 <= limit <= 32766
         )
     if op == "caldir" and len(ints) == 4:
@@ -107,7 +111,7 @@ def _local_setup_ack(command: str) -> str:
         raise ValueError("Invalid local calibration arguments")
     args = [int(x) for x in values]
     if not _valid_cal_args(op, args):
-        raise ValueError("Local calibration arguments outside firmware bounds")
+        raise ValueError(_CALIBRATION_BOUNDS_ERROR)
     if op == "calfloor":
         return f"OK calfloor channel={args[0]}"
     return f"OK {op}"
@@ -323,10 +327,21 @@ def _measure_open_jaw_baseline_adc(port, *, pause=time.sleep) -> int:
     raise ValueError("Four fresh open jaw ADC samples were not received")
 
 
+def _jaw_position_command(limits: JawLimits) -> str:
+    command = f"caljaw {limits.open_deg} {limits.closed_deg}"
+    _local_setup_ack(command)
+    return command
+
+
+def _jaw_force_command(limits: JawLimits, baseline: int) -> str:
+    command = f"caljawforce {baseline} {limits.force_sign} {limits.max_delta_adc}"
+    _local_setup_ack(command)
+    return command
+
+
 def configure_jaw(port, limits: JawLimits, *, pause=time.sleep) -> dict:
     """Commit jaw endstops and open ADC baseline/force thresholds to WROOM NVS."""
-    position_command = f"caljaw {limits.open_deg} {limits.closed_deg}"
-    _local_setup_ack(position_command)
+    position_command = _jaw_position_command(limits)
     transact_serial(port, "disarm")
     _require_disarmed_detached(port)
     baseline = (
@@ -334,8 +349,7 @@ def configure_jaw(port, limits: JawLimits, *, pause=time.sleep) -> dict:
         if limits.baseline_adc is not None
         else _measure_open_jaw_baseline_adc(port, pause=pause)
     )
-    force_command = f"caljawforce {baseline} {limits.force_sign} {limits.max_delta_adc}"
-    _local_setup_ack(force_command)  # Validate both replacements before clearing saved limits.
+    force_command = _jaw_force_command(limits, baseline)
     for command in ("caljawreset", position_command, force_command, "caljawcommit"):
         transact_serial(port, command)
     return {
@@ -451,8 +465,16 @@ def run_setup(
         if lift_limits is None:
             raise ValueError("Lift setup requires measured --lift-min and --lift-max degrees")
         _local_setup_ack(f"callift {lift_limits.min_deg} {lift_limits.max_deg}")
-    if stage in {"jaw", "all"} and jaw_limits is None:
-        raise ValueError("Jaw setup requires --jaw-open, --jaw-closed, --jaw-sign, --jaw-max-delta")
+    if stage in {"jaw", "all"}:
+        if jaw_limits is None:
+            raise ValueError(
+                "Jaw setup requires --jaw-open, --jaw-closed, --jaw-sign, --jaw-max-delta"
+            )
+        _jaw_position_command(jaw_limits)
+        if jaw_limits.baseline_adc is not None:
+            _jaw_force_command(jaw_limits, jaw_limits.baseline_adc)
+        elif not _valid_jaw_force_limits(jaw_limits.force_sign, jaw_limits.max_delta_adc):
+            raise ValueError(_CALIBRATION_BOUNDS_ERROR)
     prompt = (
         "Place the empty robot upright on a flat support, clear its actuators, "
         f"and press Enter to run local USB setup ({stage}): "

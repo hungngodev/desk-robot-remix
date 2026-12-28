@@ -48,6 +48,19 @@ def is_external_sound_report(item: dict) -> bool:
             and type(kind) is str and kind in SOUND_EVENT_KINDS)
 
 
+def is_independent_nonvisual_observation(item: dict) -> bool:
+    """Classify timeline observations independent of live media consent."""
+    return (
+        (item.get("channel") == "sensor"
+         and (item.get("source") in {"wroom_event", "wroom_sensed_event"}
+              or is_external_sound_report(item)))
+        or (item.get("channel") == "sensor_history"
+            and item.get("source") == "wroom_event_history")
+        or (item.get("channel") == "room_station"
+            and item.get("shared_not_robot_eyewitness") is True)
+    )
+
+
 def touch_burst_representative(current: str, incoming: str) -> str:
     """Choose the highest-salience touch kind within a coalesced burst."""
     if _TOUCH_KIND_PRIORITY.get(incoming, -1) >= _TOUCH_KIND_PRIORITY.get(current, -1):

@@ -1442,6 +1442,52 @@ def test_pet_api_requires_operator_enable_but_allows_authenticated_stop(fleet, t
         assert client.post("/v1/pet/missing/start", headers=operator).status_code == 409
 
 
+@pytest.mark.parametrize("disconnect", [False, True])
+@pytest.mark.parametrize("seated", [False, True])
+async def test_pet_api_dock_pins_unknown_when_observation_stops(fleet, tokens, disconnect, seated):
+    from desk_robot.pet_aux import _observe_dock
+    from desk_robot.transport import HeadError
+
+    robot = fleet.robots[0]
+
+    async def status():
+        raise HeadError("Body unavailable")
+
+    async def close():
+        pass
+
+    pet = PetController(fleet, {robot.id: SimpleNamespace(status=status)}, None, None, None)
+    state = pet.states[robot.id]
+    state.enabled = True
+    _observe_dock(state, {
+        "present": True, "valid": True, "charging_verified": False, "seq": 1, "age_ms": 0,
+        "left_seated": seated, "right_seated": seated,
+        "input_good": seated, "charge_indicated": seated,
+    }, 1, 0, None)
+    runtime = SimpleNamespace(
+        pet=pet, coordinator=SimpleNamespace(robot=fleet.robot), close=close,
+    )
+    app = create_app(fleet, runtime=runtime)
+    path = f"/v1/pet/{robot.id}"
+    headers = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
+    pins = ("dock_seated", "dock_input_good", "dock_charge_indicated")
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", headers=headers,
+    ) as client:
+        live = (await client.get(path)).raise_for_status().json()
+        assert live["enabled"] and [live[key] for key in pins] == [seated] * 3
+        if disconnect:
+            await pet._poll_touch(robot.id, state.generation)
+        else:
+            await pet.pause(robot.id)
+        stopped = (await client.get(path)).raise_for_status().json()
+        assert not stopped["enabled"]
+        assert [stopped[key] for key in pins] == [None] * 3
+        assert stopped["dock_motion_inhibited"] is seated
+        assert stopped["charging_verified"] is False
+        assert state.dock_guard.inhibited is seated
+
+
 def test_operator_quiet_survives_restart_without_restoring_activity(fleet, tokens, monkeypatch):
     headers = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
     path = "/v1/pet/robot-01"

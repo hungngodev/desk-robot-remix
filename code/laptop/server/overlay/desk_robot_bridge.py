@@ -1253,15 +1253,27 @@ def wav_audio(encoded):
     audio = base64.b64decode(encoded, validate=True)
     if len(audio) > 4_000_000:
         raise ValueError("WAV payload exceeds limit")
-    with wave.open(BytesIO(audio), "rb") as wav:
-        duration = wav.getnframes() / wav.getframerate()
-        if (
-            not 0 < duration <= 30
-            or wav.getnchannels() not in (1, 2)
-            or not (8000 <= wav.getframerate() <= 48000)
-            or wav.getsampwidth() != 2
-        ):
-            raise ValueError("Expected 16-bit mono/stereo PCM WAV up to 30 seconds")
+    try:
+        with wave.open(BytesIO(audio), "rb") as wav:
+            frames, channels, rate = wav.getnframes(), wav.getnchannels(), wav.getframerate()
+            if (
+                not 8000 <= rate <= 48000
+                or not 0 < frames / rate <= 30
+                or channels not in (1, 2)
+                or wav.getsampwidth() != 2
+            ):
+                raise ValueError("Expected 16-bit mono/stereo PCM WAV up to 30 seconds")
+            # Check the actual PCM extent without copying the full audio again.
+            wav.setpos(frames - 1)
+            try:
+                tail = wav.readframes(2)
+            except RuntimeError:
+                # wave's internal RIFF seek rejects positions past the declared container.
+                tail = b""
+            if len(tail) != channels * 2:
+                raise ValueError("Truncated or misaligned WAV PCM")
+    except EOFError as exc:
+        raise ValueError("Incomplete WAV header") from exc
     return audio
 
 

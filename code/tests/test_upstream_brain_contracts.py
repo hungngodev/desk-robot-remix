@@ -345,12 +345,13 @@ async def test_all_six_active_tools_real_contracts(tmp_path):
             return (SimpleNamespace(status="planned", reason=None), None, None)
 
     class FakeCoordinator:
-        def navigate(self, robot_id, *, label, session_id, turn_id):
+        def navigate(self, robot_id, *, label, session_id, turn_id, max_steps=None):
             nav_calls.append({
                 "robot_id": robot_id,
                 "label": label,
                 "session_id": session_id,
                 "turn_id": turn_id,
+                "max_steps": max_steps,
             })
             return SimpleNamespace(id="job-nav-1", state="queued")
 
@@ -1190,14 +1191,14 @@ async def test_q8_kokoro_head_speaker_playback_completed_seq_and_wrap(tmp_path, 
                 pet, "robot-01", "spotted blue keys",
             )
             assert delivered == [intent_ok.id]
-            assert speaker.last_playback_confirmed is True
+            assert speaker.last_playback_confirmed_for("robot-01") is True
             assert memory.get_standing_intent(intent_ok.id).state == "delivered"
 
             # Case B: uint32 wraparound (0xFFFFFFFF -> 0) -> confirmed.
             seq_queue.extend([0xFFFFFFFF, 0])
             async with speaker.session([robot]):
                 await speaker.say(robot, "Wrap check.")
-            assert speaker.last_playback_confirmed is True
+            assert speaker.last_playback_confirmed_for("robot-01") is True
 
             # Case C: unchanged seq (11 -> 11) -> NOT confirmed -> standing intent ambiguous.
             seq_queue.extend([11, 11])
@@ -1208,7 +1209,7 @@ async def test_q8_kokoro_head_speaker_playback_completed_seq_and_wrap(tmp_path, 
                 pet, "robot-01", "spotted red mug",
             )
             assert delivered_amb == []
-            assert speaker.last_playback_confirmed is False
+            assert speaker.last_playback_confirmed_for("robot-01") is False
             assert memory.get_standing_intent(intent_amb.id).state == "ambiguous"
         finally:
             await pet.close()

@@ -28,7 +28,7 @@ from .json_strict import is_finite_number
 from .memory import Memory, MemoryStore, MemoryWriteSealed
 from .memory_worker import MemoryAdmissionController, MemoryWriteBackpressure
 from .private_files import read_private_text, replace_private_text
-from .sensor_event_contract import is_external_sound_report
+from .sensor_event_contract import is_independent_nonvisual_observation
 from .sleep_clock import (
     continuous_monotonic,
     is_valid_clock_sample,
@@ -972,19 +972,6 @@ class Conversation:
                 # never authority to abort an otherwise valid group dialogue.
                 record_failure(exc)
 
-    @staticmethod
-    def _group_independent_nonvisual(item: dict) -> bool:
-        # Body, external sound and shared room reports are independent of camera consent.
-        return (
-            (item.get("channel") == "sensor"
-             and (item.get("source") in {"wroom_event", "wroom_sensed_event"}
-                  or is_external_sound_report(item)))
-            or (item.get("channel") == "sensor_history"
-                and item.get("source") == "wroom_event_history")
-            or (item.get("channel") == "room_station"
-                and item.get("shared_not_robot_eyewitness") is True)
-        )
-
     def _group_media_timeline(
         self, robot_id: str, remaining: int, consent: GroupContextConsent,
     ) -> list[dict]:
@@ -1040,11 +1027,11 @@ class Conversation:
             timeline = consent.filter_camera_items(raw, robot_id=robot_id)
             # Record admission only after filtering pre-regrant visual evidence.
             if (self.settings.mode == "hardware"
-                    and any(not self._group_independent_nonvisual(item) for item in timeline)):
+                    and any(not is_independent_nonvisual_observation(item) for item in timeline)):
                 consent.admit_camera()
         else:
             # Keep the hub's reserved fault; the composer owns the text budget.
-            timeline = [item for item in raw if self._group_independent_nonvisual(item)]
+            timeline = [item for item in raw if is_independent_nonvisual_observation(item)]
         room_check = None
         if not self.settings.room_station_context_enabled:
             timeline = [item for item in timeline if item.get("channel") != "room_station"]

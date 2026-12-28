@@ -27,6 +27,7 @@ from .proactive_brain import (
     ToolCall,
     redact_context_for_endpoint,
 )
+from .sensor_event_contract import uint32_is_newer
 from .sleep_clock import continuous_clock_supported, is_valid_clock_sample
 from .streamed_ollama import (
     OllamaStreamProviderError,
@@ -120,6 +121,10 @@ def validate_head_drain_receipt(
 
 class OllamaPlannerResponseError(RuntimeError):
     """Ollama did not return a bounded read-only planner message."""
+
+
+class ModelDecisionError(RuntimeError):
+    """Model endpoint returned an invalid or unavailable decision response."""
 
 
 class OllamaChat:
@@ -296,11 +301,11 @@ class OllamaChat:
         if raw_calls is None:
             return ()
         if not isinstance(raw_calls, list):
-            raise RuntimeError("Invalid model decision tool_calls")
+            raise ModelDecisionError("Invalid model decision tool_calls")
         calls: list[ToolCall] = []
         for item in raw_calls[:4]:
             if not isinstance(item, Mapping):
-                raise RuntimeError("Invalid model decision tool_calls")
+                raise ModelDecisionError("Invalid model decision tool_calls")
             fn = item.get("function")
             if isinstance(fn, Mapping):
                 name = fn.get("name")
@@ -309,7 +314,7 @@ class OllamaChat:
                 name = item.get("name")
                 raw_args = item.get("arguments", {})
             if type(name) is not str or name not in allowed:
-                raise RuntimeError("Invalid model decision tool_calls")
+                raise ModelDecisionError("Invalid model decision tool_calls")
             if raw_args is None:
                 args: dict[str, object] = {}
             elif isinstance(raw_args, str):
@@ -324,14 +329,14 @@ class OllamaChat:
                             object_pairs_hook=unique_json_pairs,
                         )
                     except (ValueError, RecursionError) as exc:
-                        raise RuntimeError("Invalid model decision tool_calls") from exc
+                        raise ModelDecisionError("Invalid model decision tool_calls") from exc
                     if not isinstance(decoded, Mapping):
-                        raise RuntimeError("Invalid model decision tool_calls")
+                        raise ModelDecisionError("Invalid model decision tool_calls")
                     args = dict(decoded)
             elif isinstance(raw_args, Mapping):
                 args = dict(raw_args)
             else:
-                raise RuntimeError("Invalid model decision tool_calls")
+                raise ModelDecisionError("Invalid model decision tool_calls")
             raw_id = item.get("id")
             call_id = (
                 raw_id.strip()[:64]
@@ -460,13 +465,15 @@ class OllamaChat:
             max_tokens=512,
             temperature=0.4,
             timeout=30,
+            error_cls=ModelDecisionError,
+            error_message="Invalid model decision response",
         )
         raw_tool_calls = raw_msg.get("tool_calls")
         if raw_tool_calls is not None and not isinstance(raw_tool_calls, list):
-            raise RuntimeError("Invalid model decision tool_calls")
+            raise ModelDecisionError("Invalid model decision tool_calls")
         raw_content_obj = raw_msg.get("content")
         if raw_content_obj is not None and not isinstance(raw_content_obj, str):
-            raise RuntimeError("Invalid model decision message content")
+            raise ModelDecisionError("Invalid model decision message content")
         raw_content = (raw_content_obj or "").strip()
         native_calls = self._parse_native_tool_calls(
             raw_tool_calls, allowed, turn_generation,
@@ -481,7 +488,7 @@ class OllamaChat:
                 turn_generation=turn_generation,
             )
         if raw_content_obj is None:
-            raise RuntimeError("Invalid model decision message content")
+            raise ModelDecisionError("Invalid model decision message content")
         if not raw_content:
             return BrainDecision(
                 action="silence",
@@ -503,21 +510,21 @@ class OllamaChat:
                     active_target=None,
                     turn_generation=turn_generation,
                 )
-            raise RuntimeError("Malformed model decision JSON") from exc
+            raise ModelDecisionError("Malformed model decision JSON") from exc
         if not isinstance(parsed, Mapping):
-            raise RuntimeError("Invalid model decision envelope")
+            raise ModelDecisionError("Invalid model decision envelope")
         action = parsed.get("action", "silence")
         if type(action) is not str or action not in action_enum:
-            raise RuntimeError("Invalid model decision action")
+            raise ModelDecisionError("Invalid model decision action")
         parsed_calls = parsed.get("tool_calls")
         if parsed_calls is not None and not isinstance(parsed_calls, list):
-            raise RuntimeError("Invalid model decision tool_calls")
+            raise ModelDecisionError("Invalid model decision tool_calls")
         calls = self._parse_native_tool_calls(
             parsed_calls or [], allowed, turn_generation,
         )
         raw_target = parsed.get("active_target")
         if raw_target is not None and not isinstance(raw_target, str):
-            raise RuntimeError("Invalid model decision active_target")
+            raise ModelDecisionError("Invalid model decision active_target")
         target = (
             raw_target.strip()[:80]
             if isinstance(raw_target, str) and raw_target.strip()
@@ -527,11 +534,11 @@ class OllamaChat:
         if raw_mood is not None and (
             type(raw_mood) is not str or raw_mood not in _PROACTIVE_MOODS
         ):
-            raise RuntimeError("Invalid model decision mood")
+            raise ModelDecisionError("Invalid model decision mood")
         mood = raw_mood if isinstance(raw_mood, str) else "none"
         raw_text = parsed.get("text", "")
         if raw_text is not None and not isinstance(raw_text, str):
-            raise RuntimeError("Invalid model decision text")
+            raise ModelDecisionError("Invalid model decision text")
         text = (raw_text or "").strip()[:400]
         if action == "tool" and not calls:
             action = "speak" if text else "silence"
@@ -646,12 +653,16 @@ class KokoroHeadSpeaker:
         self._heads: Mapping[str, object] = heads or {}
         self._playback_confirm_timeout_s = float(playback_confirm_timeout_s)
         self._playback_poll_interval_s = float(playback_poll_interval_s)
-        self.last_playback_confirmed = False
+        self._last_playback_confirmed: dict[str, bool] = {}
         self._uncertain_lease_retirement: str | None = None
         self._lease_context: ContextVar[str | None] = ContextVar(
             f"xiaozhi_lease_{id(self)}",
             default=None,
         )
+
+    def last_playback_confirmed_for(self, robot_id: str) -> bool:
+        """Return whether the most recent say() for `robot_id` confirmed playback."""
+        return self._last_playback_confirmed.get(robot_id, False) is True
 
     @property
     def lease_retirement_uncertain(self) -> bool:
@@ -659,11 +670,10 @@ class KokoroHeadSpeaker:
 
     @staticmethod
     def _playback_seq_advanced(before: int, after: int) -> bool:
-        delta = (after - before) & 0xFFFFFFFF
-        return 0 < delta <= 0x7FFFFFFF
+        return uint32_is_newer(after, before)
 
-    async def _read_playback_completed_seq(self, robot_id: str) -> int | None:
-        """Read head-owned monotonic playback_completed_seq from authenticated /api/status."""
+    async def _read_playback_state(self, robot_id: str) -> tuple[int, int | None] | None:
+        """Read head-owned playback_completed_seq and optional boot ID from /api/status."""
         head = self._heads.get(robot_id)
         status_fn = getattr(head, "status", None) if head is not None else None
         if not callable(status_fn):
@@ -677,25 +687,43 @@ class KokoroHeadSpeaker:
         if not isinstance(status, Mapping):
             return None
         seq = status.get("playback_completed_seq")
-        if type(seq) is int and 0 <= seq <= 0xFFFFFFFF:
-            return seq
-        return None
+        if type(seq) is not int or not 0 <= seq <= 0xFFFFFFFF:
+            return None
+        raw_boot = status.get("head_boot")
+        if raw_boot is None:
+            raw_boot = status.get("boot_id")
+        boot_id = raw_boot if type(raw_boot) is int else None
+        return seq, boot_id
 
     async def _confirm_playback_seq(
         self,
         robot_id: str,
         before_seq: int,
         *,
+        before_boot: int | None = None,
         permission_check: Callable[[], bool] | None = None,
     ) -> bool:
-        """Verify monotonic playback_completed_seq advance on the head (Q8, fail-closed)."""
+        """Verify monotonic playback_completed_seq advance on the same head boot (Q8)."""
         deadline = time.monotonic() + self._playback_confirm_timeout_s
         while True:
             if permission_check is not None and not permission_check():
                 return False
-            after_seq = await self._read_playback_completed_seq(robot_id)
-            if after_seq is not None and self._playback_seq_advanced(before_seq, after_seq):
-                return True
+            remaining = deadline - time.monotonic()
+            read_timeout = max(0.001, remaining) if self._playback_confirm_timeout_s > 0 else 0.05
+            try:
+                state = await asyncio.wait_for(
+                    self._read_playback_state(robot_id),
+                    timeout=read_timeout,
+                )
+            except asyncio.TimeoutError:
+                return False
+            if state is not None:
+                after_seq, after_boot = state
+                if before_boot != after_boot:
+                    # Boot identity changed or vanished across playback -> fail closed.
+                    return False
+                if self._playback_seq_advanced(before_seq, after_seq):
+                    return True
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
                 return False
@@ -910,8 +938,10 @@ class KokoroHeadSpeaker:
         if claim_payload is not None:
             speak_body["claim_grant"] = claim_payload
         robot_id = getattr(robot, "id", None)
-        before_seq = (
-            await self._read_playback_completed_seq(robot_id)
+        if isinstance(robot_id, str) and robot_id:
+            self._last_playback_confirmed[robot_id] = False
+        before_state = (
+            await self._read_playback_state(robot_id)
             if isinstance(robot_id, str) and robot_id
             else None
         )
@@ -920,7 +950,6 @@ class KokoroHeadSpeaker:
         # A superseded plan can yield before submission, not after it.
         if admission_check is not None and not admission_check():
             return False
-        self.last_playback_confirmed = False
         result = await self._bridge("/speak", speak_body)
         # Permission can change while the bridge is sending queued Opus.
         # The conversation owner catches this failure and requests physical
@@ -939,14 +968,19 @@ class KokoroHeadSpeaker:
             raise RuntimeError("Speech transmission receipt missing matching head identity")
         # Confirmed only when the bridge reports explicit completion or the
         # authenticated head's monotonic playback_completed_seq strictly advances.
-        if (
-            result.get("playback_confirmed") is True
-            or result.get("playback_completed") is True
-        ):
-            self.last_playback_confirmed = True
-        elif before_seq is not None and isinstance(robot_id, str) and robot_id:
-            self.last_playback_confirmed = await self._confirm_playback_seq(
-                robot_id, before_seq, permission_check=permission_check,
-            )
-        else:
-            self.last_playback_confirmed = False
+        if isinstance(robot_id, str) and robot_id:
+            if (
+                result.get("playback_confirmed") is True
+                or result.get("playback_completed") is True
+            ):
+                self._last_playback_confirmed[robot_id] = True
+            elif before_state is not None:
+                before_seq, before_boot = before_state
+                self._last_playback_confirmed[robot_id] = await self._confirm_playback_seq(
+                    robot_id,
+                    before_seq,
+                    before_boot=before_boot,
+                    permission_check=permission_check,
+                )
+            else:
+                self._last_playback_confirmed[robot_id] = False

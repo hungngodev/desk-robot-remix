@@ -2953,8 +2953,11 @@ class Coordinator:
         heading: int | None = None,
         session_id: str = "operator-session",
         turn_id: str = "operator-turn",
+        max_steps: int | None = None,
     ) -> Job:
         """Execute a bounded, revalidated route proposal through Coordinator."""
+        if max_steps is not None and (type(max_steps) is not int or max_steps < 1):
+            raise ValueError("Navigation max_steps must be a positive integer")
         self._require_navigation_qualification(robot_id)
         if self.dock_inhibited(robot_id):
             raise OperationError("Navigation refused: robot is seated or powered on dock")
@@ -3004,6 +3007,7 @@ class Coordinator:
                     target=None,
                     search=None,
                     admitted_query=admitted_query,
+                    max_steps=max_steps,
                 ),
             )
 
@@ -3053,6 +3057,7 @@ class Coordinator:
                 target=target,
                 search=search,
                 admitted_query=admitted_query,
+                max_steps=max_steps,
             ),
         )
 
@@ -3075,6 +3080,7 @@ class Coordinator:
         target: ObjectTarget | None = None,
         search: ObjectSearchResult | None = None,
         admitted_query=None,
+        max_steps: int | None = None,
     ) -> dict:
         from .object_detector import DEFAULT_FRAME_FRESH_US, DetectorFrame
         from .route_planner import revalidate_route_step
@@ -3297,6 +3303,7 @@ class Coordinator:
                 await _verify_step_authority(route.cells[0], route.cells[0])
             else:
                 prev_cell = route.cells[0]
+                steps_taken = 0
                 for next_cell in route.cells[1:]:
                     await self._health_for_job(job, require_front_clearance=True)
                     voice_block = self.voice_blocks_motion()
@@ -3341,6 +3348,23 @@ class Coordinator:
                     await _bounded_pulse_stop(head, job.robot_id)
                     job.events.append(f"nav step {next_cell} heading={cur_heading}")
                     prev_cell = next_cell
+                    steps_taken += 1
+                    if (
+                        max_steps is not None
+                        and steps_taken >= max_steps
+                        and prev_cell != route.cells[-1]
+                    ):
+                        return {
+                            "status": "step_budget_reached",
+                            "arrived": False,
+                            "steps_taken": steps_taken,
+                            "max_steps": max_steps,
+                            "final_cell": prev_cell,
+                            "final_heading": cur_heading,
+                            "motor_authorized": False,
+                            "charging_authorized": False,
+                            "physical_acceptance_pass": False,
+                        }
 
                 if route.final_heading is not None and route.final_heading != cur_heading:
                     raise OperationError("Navigation halted: unplanned final turn")

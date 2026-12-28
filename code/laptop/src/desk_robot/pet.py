@@ -183,6 +183,7 @@ from .sensor_event_contract import (
     ProactiveToolReceipt,
     is_external_sound_report,
     is_finite_number,
+    is_independent_nonvisual_observation,
     touch_burst_summary,
 )
 from .side_ranging import SideRangeCalibration, SideRangeEvents
@@ -1258,9 +1259,14 @@ class PetController:
     def _is_response_seeking_text(text: str) -> bool:
         return "?" in text
 
-    def _speaker_confirmed_playback(self) -> bool:
+    def _speaker_confirmed_playback(self, robot_id: str | None = None) -> bool:
         # Queued/sent audio packets never prove the user heard the bid.
-        return getattr(self.conversation.speaker, "last_playback_confirmed", False) is True
+        speaker = self.conversation.speaker
+        if robot_id is not None:
+            per_robot = getattr(speaker, "last_playback_confirmed_for", None)
+            if callable(per_robot):
+                return per_robot(robot_id) is True
+        return getattr(speaker, "last_playback_confirmed", False) is True
 
     def _user_present_for_bid(
         self, robot_id: str, *, change: SceneChange, now: float,
@@ -1521,9 +1527,10 @@ class PetController:
             "aux_sensor_reads": state.aux_reads,
             "qualified_handling_events": state.handling_events,
             "last_aux_interaction": state.last_aux_kind,
-            "dock_seated": state.dock_seated,
-            "dock_input_good": state.dock_input_good,
-            "dock_charge_indicated": state.dock_charge_indicated,
+            # Without an observer these cached pins are unknown; the safety latch is separate.
+            "dock_seated": state.dock_seated if state.enabled else None,
+            "dock_input_good": state.dock_input_good if state.enabled else None,
+            "dock_charge_indicated": state.dock_charge_indicated if state.enabled else None,
             "dock_motion_inhibited": self.is_dock_charging_inhibited(robot_id),
             "charging_verified": False,
             "aux_sensors_physically_qualified": False,
@@ -1567,7 +1574,7 @@ class PetController:
                 for task in self._owned_tasks
             )
         ):
-            raise RuntimeError("Previous pet task still shutting down")
+            raise OperationError("Previous pet task still shutting down")
         state.generation += 1
         state.gate = VisualChangeGate()  # never promote a pre-reconnect frame
         state.receptivity_snapshot = None
@@ -3818,13 +3825,7 @@ class PetController:
                     else:
                         timeline = [
                             item for item in raw
-                            if (item.get("channel") == "sensor"
-                                and (item.get("source") in {"wroom_event", "wroom_sensed_event"}
-                                     or is_external_sound_report(item)))
-                            or (item.get("channel") == "sensor_history"
-                                and item.get("source") == "wroom_event_history")
-                            or (item.get("channel") == "room_station"
-                                and item.get("shared_not_robot_eyewitness") is True)
+                            if is_independent_nonvisual_observation(item)
                         ]
                         # The hub already bounds and prioritizes these 16 cues.
                         # A second recency slice can evict its reserved fault.
@@ -4217,10 +4218,15 @@ class PetController:
         )
 
     def _maybe_schedule_standing_intent_match(
-        self, robot_id: str, cue_text: str, *, event_id: str | None = None,
+        self,
+        robot_id: str,
+        cue_text: str,
+        *,
+        event_id: str | None = None,
+        cue_source: str | None = None,
     ) -> None:
         _pet_brain.maybe_schedule_standing_intent_match(
-            self, robot_id, cue_text, event_id=event_id,
+            self, robot_id, cue_text, event_id=event_id, cue_source=cue_source,
         )
 
     async def _match_and_deliver_standing_intents(
@@ -4229,10 +4235,11 @@ class PetController:
         cue_text: str,
         *,
         event_id: str | None = None,
+        cue_source: str | None = None,
         now: float | None = None,
     ) -> list[str]:
         return await _pet_brain.match_and_deliver_standing_intents(
-            self, robot_id, cue_text, event_id=event_id, now=now,
+            self, robot_id, cue_text, event_id=event_id, cue_source=cue_source, now=now,
         )
 
     async def check_ambiguous_standing_intents(
@@ -4510,6 +4517,7 @@ class PetController:
             now_wall=time.time(),
             evidence=evidence,
             dedup_window_s=dedup_window_s,
+            max_utterance_chars=getattr(constraints, "max_utterance_chars", None),
         )
 
     async def _record_transmitted_proactive_speech(
