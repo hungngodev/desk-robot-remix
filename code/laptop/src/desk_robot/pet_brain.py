@@ -943,11 +943,15 @@ def build_active_tool_registry(
     async def handle_look(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
         turn_gen = turn.turn_generation
         source_epoch = None
+        session_valid = (state_bag or {}).get("physical_look_session_valid")
 
         def _look_permitted() -> bool:
             if (
                 host.settings.mode == "hardware"
-                and not host.settings.voice_vision_tools_enabled
+                and (
+                    not host.settings.voice_vision_tools_enabled
+                    or (session_valid is not None and not session_valid())
+                )
             ):
                 return False
             vm = getattr(host, "virtual_media", None)
@@ -977,6 +981,26 @@ def build_active_tool_registry(
                 if focus
                 else "Briefly describe what is currently visible."
             )
+        if host.settings.mode == "hardware" and turn.is_directed:
+            # The camera owner binds the JPEG, question, grant and freshness.
+            look = getattr(host.multimodal, "look", None)
+            if not callable(look):
+                raise RuntimeError("camera_unavailable")
+            receipt = await look(robot_id, question, turn_is_current=_look_permitted)
+            if not _look_permitted():
+                raise RuntimeError("camera_consent_revoked_or_superseded")
+            answer = receipt["answer"]
+            if answer == "I can't tell from my camera right now.":
+                raise RuntimeError("observation_unavailable")
+            return {
+                "source": receipt["source"],
+                "target": focus or None,
+                "captured": True,
+                "description": answer,
+                "frames_used": receipt["frames_used"],
+                "oldest_frame_age_ms": receipt["oldest_frame_age_ms"],
+                "verified_motion": False,
+            }
         virtual_media = getattr(host, "virtual_media", None)
         if virtual_media is not None:
             vstatus = virtual_media.status(
@@ -2103,6 +2127,7 @@ async def run_brain_turn(
             "last_inspect_receipt": None,
             "head_unreachable_seen": False,
             "expressed_face": False,
+            "physical_look_session_valid": session_valid,
         }
         builder = getattr(host, "_build_active_tool_registry", None)
         if callable(builder):
