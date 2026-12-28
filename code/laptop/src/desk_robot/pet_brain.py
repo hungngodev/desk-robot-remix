@@ -1563,6 +1563,7 @@ async def run_brain_turn(
     max_tool_rounds: int = 2,
     proactive: ProactiveTurnContext | None = None,
     evaluate_only: bool = False,
+    session_valid: Callable[[], bool] | None = None,
 ) -> BrainDecision:
     """Execute one unified TurnState + 7-tool ActiveToolRegistry + chat.decide() turn.
 
@@ -1581,6 +1582,12 @@ async def run_brain_turn(
         snap = turn_state.on_stop()
         return BrainDecision(
             action="silence", active_target=snap.active_target, turn_generation=snap.value,
+        )
+    if session_valid is not None and not session_valid():
+        return BrainDecision(
+            action="silence",
+            active_target=turn_state.active_target,
+            turn_generation=turn_state.generation,
         )
     if not turn.is_directed and (
         host.is_quiet(robot_id)
@@ -1715,6 +1722,7 @@ async def run_brain_turn(
             active_target=active_target,
             is_directed=turn.is_directed,
             source_event_id=turn_event_id,
+            device_session_id=turn.device_session_id,
         )
         synced_constraints = getattr(host, "_synced_constraints", None)
         _character, _prefs, _habits, behavior_rev = host._load_effective_behavior(robot_id)
@@ -1837,6 +1845,8 @@ async def run_brain_turn(
 
         def _turn_permitted() -> bool:
             if turn_state.generation != start_gen:
+                return False
+            if session_valid is not None and not session_valid():
                 return False
             if proactive is None:
                 return not host._closed and not host_stopped(host, robot_id)
@@ -2327,6 +2337,7 @@ async def run_brain_turn(
                     and turn_state.generation == start_gen
                     and host.conversation.stop_generation == stop_gen
                     and not host_stopped(host, robot_id)
+                    and (session_valid is None or session_valid())
                     and not host._quiet_hours_active()
                     and not host._timed_quiet_active(robot_id)
                     and (active_turn.is_directed or not host.is_quiet(robot_id))

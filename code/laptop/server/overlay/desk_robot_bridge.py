@@ -2193,10 +2193,11 @@ async def forward_unified_turn(
     device_id: str,
     voice_turn_generation: int,
     active_target: str | None = None,
+    event_id: str | None = None,
     base_url: str | None = None,
     tool_token: str | None = None,
     signing_token: str | None = None,
-    timeout_s: float = 15.0,
+    timeout_s: float = 35.0,
     current_check: Callable[[], bool] | None = None,
 ) -> dict[str, object] | None:
     """Forward a registered voice turn to Mac POST /v1/pet/{robot_id}/voice-turn.
@@ -2248,9 +2249,17 @@ async def forward_unified_turn(
         if isinstance(active_target, str) and active_target.strip()
         else None
     )
+    if event_id is not None:
+        if not isinstance(event_id, str) or re.fullmatch(r"[A-Za-z0-9_-]{1,96}", event_id) is None:
+            raise ValueError("Invalid event_id for unified brain turn")
+        resolved_event_id = event_id
+    else:
+        dev_hash = hashlib.sha256(device_id.strip().encode("utf-8")).hexdigest()[:8]
+        resolved_event_id = f"vx_{dev_hash}_{voice_turn_generation}"
     payload: dict[str, object] = {
         "text": text.strip(),
         "active_target": clean_target,
+        "event_id": resolved_event_id,
     }
     raw_body = json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     body_sha256 = hashlib.sha256(raw_body).hexdigest()

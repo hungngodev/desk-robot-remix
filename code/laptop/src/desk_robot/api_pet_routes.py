@@ -571,15 +571,36 @@ def register_pet_routes(
         run_turn = getattr(pet, "run_brain_turn", None)
         if pet is None or not callable(run_turn):
             raise HTTPException(503, "Pet brain controller unavailable")
+        turn_event_id = request.event_id or f"turn_{uuid.uuid4().hex[:12]}"
+        completed_for_robot = getattr(pet, "_completed_turns", {}).get(robot_id, {})
+        inflight_map = getattr(pet, "_inflight_turns", {})
+        is_retry = (
+            turn_event_id in completed_for_robot
+            or (robot_id, turn_event_id) in inflight_map
+        )
         turn_states = getattr(pet, "turn_states", {})
-        if robot_id in turn_states:
+        if not is_retry and robot_id in turn_states:
             snap = turn_states[robot_id].on_human_speech_onset()
             turn_gen = snap.value
             active_target = request.active_target or snap.active_target
         else:
             turn_gen = 0
             active_target = request.active_target
-        turn_event_id = request.event_id or f"turn_{uuid.uuid4().hex[:12]}"
+        owner_dev = getattr(owner, "device_id", "")
+        owner_gen = getattr(owner, "generation", "")
+        device_session_id = (
+            f"{owner_dev}:{owner_gen}" if owner_dev != "" or owner_gen != "" else None
+        )
+
+        def _session_still_valid() -> bool:
+            try:
+                current_tool_context(
+                    owner, robot_id, "Voice brain turn superseded during execution",
+                )
+            except HTTPException:
+                return False
+            return True
+
         turn = InteractionTurn(
             robot_id=robot_id,
             turn_generation=turn_gen,
@@ -589,9 +610,10 @@ def register_pet_routes(
             active_target=active_target,
             is_directed=True,
             source_event_id=turn_event_id,
+            device_session_id=device_session_id,
         )
         try:
-            decision = await run_turn(robot_id, turn)
+            decision = await run_turn(robot_id, turn, session_valid=_session_still_valid)
         except KeyError as exc:
             raise HTTPException(404, "Robot not found") from exc
         except ValueError as exc:

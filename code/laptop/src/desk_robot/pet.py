@@ -4195,6 +4195,7 @@ class PetController:
         max_tool_rounds: int = 2,
         proactive: _pet_brain.ProactiveTurnContext | None = None,
         evaluate_only: bool = False,
+        session_valid: Callable[[], bool] | None = None,
     ) -> BrainDecision:
         return await _pet_brain.run_brain_turn(
             self,
@@ -4204,6 +4205,7 @@ class PetController:
             max_tool_rounds=max_tool_rounds,
             proactive=proactive,
             evaluate_only=evaluate_only,
+            session_valid=session_valid,
         )
 
     def _record_brief_outcome(
