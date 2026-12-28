@@ -1724,6 +1724,13 @@ async def run_brain_turn(
             source_event_id=turn_event_id,
             device_session_id=turn.device_session_id,
         )
+        if active_turn.role == "human" and not evaluate_only:
+            cue = host._head_face_event(robot_id)
+            if cue is not None:
+                try:
+                    await cue("face_listening")
+                except (HeadError, OSError, TimeoutError, asyncio.TimeoutError):
+                    pass
         synced_constraints = getattr(host, "_synced_constraints", None)
         _character, _prefs, _habits, behavior_rev = host._load_effective_behavior(robot_id)
         if (
@@ -2515,6 +2522,7 @@ async def match_and_deliver_standing_intents(
                 claimed.message,
                 permission_check=lambda d=claimed.deadline_at: not _blocked(d),
                 deliberate=False,
+                utterance_id=attempt_id,
             )
         except asyncio.CancelledError:
             host.memory.mark_standing_intent_ambiguous(
@@ -2528,12 +2536,20 @@ async def match_and_deliver_standing_intents(
             continue
         if sent:
             speaker = host.conversation.speaker
-            per_robot = getattr(speaker, "last_playback_confirmed_for", None)
-            speaker_confirmed = (
-                per_robot(robot_id) is True
-                if callable(per_robot)
-                else bool(getattr(speaker, "last_playback_confirmed", False))
-            )
+            if getattr(speaker, "supports_utterance_correlation", False) is True:
+                speaker_confirmed = (
+                    speaker.last_playback_confirmed_for(
+                        robot_id, utterance_id=attempt_id,
+                    )
+                    is True
+                )
+            else:
+                per_robot = getattr(speaker, "last_playback_confirmed_for", None)
+                speaker_confirmed = (
+                    per_robot(robot_id) is True
+                    if callable(per_robot)
+                    else bool(getattr(speaker, "last_playback_confirmed", False))
+                )
             if speaker_confirmed:
                 host.memory.mark_standing_intent_delivered(
                     intent.id, attempt_id, now=_current_ts(),

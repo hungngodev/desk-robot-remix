@@ -1883,6 +1883,14 @@ class PetController:
             turn_state.on_human_speech_onset()
         self._clear_deferred_speech(state)
         self._cancel_face_cue(state)
+        head = self.heads.get(robot_id)
+        if head is not None and getattr(head, "provenance_source", None) == "virtual":
+            face_fn = getattr(head, "face_event", None)
+            if callable(face_fn):
+                try:
+                    await face_fn("face_listening")
+                except Exception:
+                    pass
         self._group_last_spoken = time.monotonic()
         self._group_last_spoken_prior_elapsed = 0.0
         # Priority inversion would let an old 45-second background VLM call

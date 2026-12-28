@@ -11,7 +11,8 @@ import uuid
 from collections.abc import Mapping, Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from typing import Callable
+from dataclasses import dataclass
+from typing import Callable, Literal
 
 import httpx
 
@@ -36,6 +37,22 @@ from .streamed_ollama import (
 )
 
 _PROACTIVE_MOODS = ("none", *MODEL_MOODS)
+PlaybackStatus = Literal["admitted", "transmitted", "completed", "aborted", "uncertain"]
+
+
+@dataclass(frozen=True, slots=True)
+class PlaybackReceipt:
+    """Utterance-correlated playback outcome; never asserts user acknowledgment."""
+
+    utterance_id: str
+    robot_id: str
+    device_id: str
+    boot_id: int | None
+    before_seq: int | None
+    after_seq: int | None
+    status: PlaybackStatus
+    confirmed: bool
+    user_acknowledged: bool = False
 _MAX_SPEECH_CLAIM_AGE_S = 60.0
 _ALLOWED_CLAIM_KEYS = frozenset({
     "claim_kind",
@@ -628,6 +645,7 @@ class KokoroHeadSpeaker:
     supports_permission_checks = True
     supports_passive_speech_budget = True
     supports_claim_deadlines = True
+    supports_utterance_correlation = True
 
     def __init__(
         self,
@@ -654,14 +672,29 @@ class KokoroHeadSpeaker:
         self._playback_confirm_timeout_s = float(playback_confirm_timeout_s)
         self._playback_poll_interval_s = float(playback_poll_interval_s)
         self._last_playback_confirmed: dict[str, bool] = {}
+        self._last_playback_receipt: dict[str, PlaybackReceipt] = {}
+        self._active_utterance: dict[str, str] = {}
         self._uncertain_lease_retirement: str | None = None
         self._lease_context: ContextVar[str | None] = ContextVar(
             f"xiaozhi_lease_{id(self)}",
             default=None,
         )
 
-    def last_playback_confirmed_for(self, robot_id: str) -> bool:
-        """Return whether the most recent say() for `robot_id` confirmed playback."""
+    def last_playback_receipt_for(self, robot_id: str) -> PlaybackReceipt | None:
+        return self._last_playback_receipt.get(robot_id)
+
+    def last_playback_confirmed_for(
+        self, robot_id: str, *, utterance_id: str | None = None,
+    ) -> bool:
+        """Return whether playback confirmed for `robot_id` (and exact `utterance_id`)."""
+        if utterance_id is not None:
+            receipt = self._last_playback_receipt.get(robot_id)
+            return (
+                receipt is not None
+                and receipt.utterance_id == utterance_id
+                and receipt.status == "completed"
+                and receipt.confirmed is True
+            )
         return self._last_playback_confirmed.get(robot_id, False) is True
 
     @property
@@ -866,6 +899,22 @@ class KokoroHeadSpeaker:
             raise RuntimeError("Xiaozhi STOP request unconfirmed")
         if self.supports_head_drain_receipt:
             validate_head_drain_receipt(robot, receipt, None)
+        rid = getattr(robot, "id", None)
+        if isinstance(rid, str) and rid:
+            self._last_playback_confirmed[rid] = False
+            active_utt = self._active_utterance.get(rid)
+            if active_utt is not None:
+                prev = self._last_playback_receipt.get(rid)
+                self._last_playback_receipt[rid] = PlaybackReceipt(
+                    utterance_id=active_utt,
+                    robot_id=rid,
+                    device_id=robot.device_id,
+                    boot_id=prev.boot_id if prev is not None else None,
+                    before_seq=prev.before_seq if prev is not None else None,
+                    after_seq=None,
+                    status="aborted",
+                    confirmed=False,
+                )
         return receipt
 
     async def interrupt(self, robot: RobotConfig):
@@ -894,6 +943,7 @@ class KokoroHeadSpeaker:
         permission_check: Callable[[], bool] | None = None,
         claim_deadline: dict[str, object] | None = None,
         admission_check: Callable[[], bool] | None = None,
+        utterance_id: str | None = None,
     ):
         lease_id = self._lease_context.get()
         if lease_id is None:
@@ -938,8 +988,24 @@ class KokoroHeadSpeaker:
         if claim_payload is not None:
             speak_body["claim_grant"] = claim_payload
         robot_id = getattr(robot, "id", None)
+        utt_id = (
+            utterance_id
+            if isinstance(utterance_id, str) and utterance_id
+            else f"utt_{uuid.uuid4().hex[:12]}"
+        )
         if isinstance(robot_id, str) and robot_id:
+            self._active_utterance[robot_id] = utt_id
             self._last_playback_confirmed[robot_id] = False
+            self._last_playback_receipt[robot_id] = PlaybackReceipt(
+                utterance_id=utt_id,
+                robot_id=robot_id,
+                device_id=robot.device_id,
+                boot_id=None,
+                before_seq=None,
+                after_seq=None,
+                status="admitted",
+                confirmed=False,
+            )
         before_state = (
             await self._read_playback_state(robot_id)
             if isinstance(robot_id, str) and robot_id
@@ -969,18 +1035,42 @@ class KokoroHeadSpeaker:
         # Confirmed only when the bridge reports explicit completion or the
         # authenticated head's monotonic playback_completed_seq strictly advances.
         if isinstance(robot_id, str) and robot_id:
+            before_seq = before_state[0] if before_state is not None else None
+            before_boot = before_state[1] if before_state is not None else None
+            if self._active_utterance.get(robot_id) == utt_id:
+                self._last_playback_receipt[robot_id] = PlaybackReceipt(
+                    utterance_id=utt_id,
+                    robot_id=robot_id,
+                    device_id=robot.device_id,
+                    boot_id=before_boot,
+                    before_seq=before_seq,
+                    after_seq=None,
+                    status="transmitted",
+                    confirmed=False,
+                )
             if (
                 result.get("playback_confirmed") is True
                 or result.get("playback_completed") is True
             ):
-                self._last_playback_confirmed[robot_id] = True
+                confirmed = True
             elif before_state is not None:
-                before_seq, before_boot = before_state
-                self._last_playback_confirmed[robot_id] = await self._confirm_playback_seq(
+                confirmed = await self._confirm_playback_seq(
                     robot_id,
-                    before_seq,
-                    before_boot=before_boot,
+                    before_state[0],
+                    before_boot=before_state[1],
                     permission_check=permission_check,
                 )
             else:
-                self._last_playback_confirmed[robot_id] = False
+                confirmed = False
+            if self._active_utterance.get(robot_id) == utt_id:
+                self._last_playback_confirmed[robot_id] = confirmed
+                self._last_playback_receipt[robot_id] = PlaybackReceipt(
+                    utterance_id=utt_id,
+                    robot_id=robot_id,
+                    device_id=robot.device_id,
+                    boot_id=before_boot,
+                    before_seq=before_seq,
+                    after_seq=None,
+                    status="completed" if confirmed else "uncertain",
+                    confirmed=confirmed,
+                )
