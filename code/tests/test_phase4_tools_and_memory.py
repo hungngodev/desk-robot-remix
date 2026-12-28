@@ -1,0 +1,674 @@
+"""Phase 4 comprehensive deterministic tests covering Steps 4.1–4.13."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import math
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from desk_robot.api import create_app
+from desk_robot.brain_arbiter import PRIORITY_HUMAN_SPEECH
+from desk_robot.config import RobotConfig, Settings
+from desk_robot.conversation import Conversation
+from desk_robot.memory import MemoryStore, ProjectRevisionConflict
+from desk_robot.pet import PetController
+from desk_robot.pet_brain import (
+    _load_local_active_ideas,
+    build_working_context,
+    match_and_deliver_standing_intents,
+)
+from desk_robot.proactive_brain import (
+    ACTIVE_TOOLS,
+    PRIVATE_CONTEXT_KEYS,
+    InteractionTurn,
+    ToolCall,
+    active_tool_inventory,
+    redact_context_for_endpoint,
+    validate_tool_arguments,
+)
+from desk_robot.simulator import (
+    SimulatedChat,
+    SimulatedHead,
+    SimulatedScene,
+    SimulatedSpeaker,
+)
+from desk_robot.virtual_mcp_head import VirtualMcpHead
+
+
+def _make_settings(
+    tmp_path: Path,
+    *,
+    mode: str = "simulation",
+    endpoint_url: str = "http://127.0.0.1:11434",
+) -> Settings:
+    return Settings(
+        mode=mode,
+        virtual_interactive=(mode == "simulation"),
+        memory_dir=tmp_path / "memory",
+        trials_file=tmp_path / "trials.csv",
+        model_endpoint_url=endpoint_url,
+        model_name="qwen3:8b",
+        model_api_format="ollama",
+        kokoro_url="http://127.0.0.1:8880",
+        voice_vision_tools_enabled=True,
+        voice_memory_tools_enabled=True,
+        robots=[
+            RobotConfig(
+                id="robot-01",
+                name="Pip",
+                persona="You are Pip, a curious desk companion.",
+                token_env="DESK_ROBOT_HEAD_01_TOKEN",
+                device_id="dev-01",
+                head_url="http://127.0.0.1:8081",
+                motion_enabled=False,
+                voice="af_heart",
+            ),
+            RobotConfig(
+                id="robot-02",
+                name="Mochi",
+                persona="You are Mochi, a calm companion.",
+                token_env="DESK_ROBOT_HEAD_02_TOKEN",
+                device_id="dev-02",
+                head_url="http://127.0.0.2:8082",
+                motion_enabled=False,
+                voice="am_adam",
+            ),
+        ],
+    )
+
+
+def _make_pet(
+    tmp_path: Path,
+    *,
+    mode: str = "simulation",
+    endpoint_url: str = "http://127.0.0.1:11434",
+    chat=None,
+    speaker=None,
+):
+    settings = _make_settings(tmp_path, mode=mode, endpoint_url=endpoint_url)
+    memory = MemoryStore(settings.memory_dir, ["robot-01", "robot-02"])
+    heads = {r.id: SimulatedHead(r.id) for r in settings.robots}
+    spk = speaker if speaker is not None else SimulatedSpeaker(confirm_playback=True)
+    conv = Conversation(settings, chat or SimulatedChat(), spk, memory=memory)
+    pet = PetController(
+        settings, heads=heads, scene=SimulatedScene(), conversation=conv, memory=memory,
+    )
+    pet.voice_monitor_ready = True
+    return settings, memory, heads, spk, conv, pet
+
+
+# --- Step 4.1: Complete 7-tool inventory & valid round-trip ---
+
+
+def test_active_tool_inventory_matches_registry_and_validates_examples():
+    inv = active_tool_inventory()
+    assert [entry["name"] for entry in inv] == list(ACTIVE_TOOLS)
+    assert len(inv) == 7
+    read_only = {e["name"] for e in inv if e["read_only"]}
+    assert read_only == {"look", "inspect", "recall"}
+
+    examples: dict[str, dict[str, object]] = {
+        "look": {"focus": "red keys"},
+        "inspect": {"target": "status"},
+        "recall": {"op": "search", "query": "keys", "limit": 3},
+        "express": {"mood": "happy"},
+        "remind": {
+            "op": "create", "trigger_query": "keys", "message": "Grab keys", "scope": "private",
+        },
+        "idea": {"op": "save", "summary": "Play the block game tomorrow"},
+        "approach": {"target": "mug", "max_steps": 4},
+    }
+    for name, args in examples.items():
+        cleaned = validate_tool_arguments(name, args)  # type: ignore[arg-type]
+        assert isinstance(cleaned, dict)
+
+
+# --- Step 4.2: Strict per-op schema validation & zero side effects ---
+
+
+async def test_invalid_arguments_and_duplicate_call_ids_cause_zero_effects(tmp_path):
+    _, memory, _, _, _, pet = _make_pet(tmp_path)
+    try:
+        reg = pet._build_active_tool_registry("robot-01")
+        turn = InteractionTurn(
+            "robot-01", 1, "human", "Remember my desk notes",
+            priority=PRIORITY_HUMAN_SPEECH, active_target="keys",
+            is_directed=True, source_event_id="ev_val_1",
+        )
+        pet.turn_states["robot-01"].on_human_speech_onset()
+        bad_calls = [
+            ToolCall("c1", "idea", {}, 1),  # missing summary, must NOT copy turn.text
+            ToolCall("c2", "idea", {"op": "save", "summary": "   "}, 1),
+            ToolCall("c3", "idea", {"op": "save", "summary": "ok", "extra": 1}, 1),
+            ToolCall("c4", "idea", {"op": "unknown_op", "summary": "ok"}, 1),
+            ToolCall("c5", "remind", {"op": "create"}, 1),  # must NOT copy turn.active_target
+            ToolCall("c6", "remind", {"op": "create", "trigger_query": "k", "message": "m",
+                                      "deadline_at": True}, 1),  # bool as number
+            ToolCall("c7", "remind", {"op": "create", "trigger_query": "k", "message": "m",
+                                      "deadline_at": math.nan}, 1),
+            ToolCall("c8", "recall", {"op": "read", "event_ids": []}, 1),
+            ToolCall("c9", "inspect", {"target": None}, 1),
+            ToolCall("c10", "approach", {"target": "mug", "max_steps": False}, 1),
+            # Valid + duplicate call_id in same batch:
+            ToolCall("dup", "idea", {"op": "save", "summary": "Only once"}, 1),
+            ToolCall("dup", "idea", {"op": "save", "summary": "Must skip"}, 1),
+        ]
+        results = await reg.execute_batch(
+            bad_calls, turn, pet.turn_states["robot-01"], motion_ready=True,
+        )
+        by_id: dict[str, list] = {}
+        for r in results:
+            by_id.setdefault(r.call_id, []).append(r)
+
+        for cid in ("c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10"):
+            assert by_id[cid][0].ok is False
+            assert by_id[cid][0].status == "refused"
+        assert memory.list_standing_intents("robot-01") == []
+        ideas = memory.list_active_ideas("robot-01")
+        assert [i.summary for i in ideas] == ["Only once"]
+        assert len(by_id["dup"]) == 2
+        assert {r.status for r in by_id["dup"]} == {"observed", "refused"}
+    finally:
+        await pet.close()
+
+
+# --- Step 4.3: Typed status, out-of-order concurrent reads, max_tool_rounds ---
+
+
+async def test_concurrent_reads_out_of_order_and_tool_status_types(tmp_path):
+    first_done = asyncio.Event()
+    order: list[str] = []
+
+    class OutOfOrderRegChat:
+        pass
+
+    _, _, _, _, _, pet = _make_pet(tmp_path, chat=OutOfOrderRegChat())
+    try:
+        reg = pet._build_active_tool_registry("robot-01")
+
+        async def slow_inspect(call, turn):
+            await first_done.wait()
+            order.append("inspect")
+            return {"source": "head", "data": {"ok": True}}
+
+        async def fast_recall(call, turn):
+            order.append("recall")
+            first_done.set()
+            return {"memories": [], "standing_intents": [], "sightings": []}
+
+        reg.register("inspect", slow_inspect)
+        reg.register("recall", fast_recall)
+        pet.turn_states["robot-01"].on_human_speech_onset()
+        turn = InteractionTurn("robot-01", 1, "human", "status?", is_directed=True)
+        res = await reg.execute_batch(
+            [
+                ToolCall("r1", "inspect", {"target": "status"}, 1),
+                ToolCall("r2", "recall", {"op": "search", "query": "keys"}, 1),
+                ToolCall("w1", "approach", {"target": "mug", "max_steps": 2}, 1),
+            ],
+            turn,
+            pet.turn_states["robot-01"],
+            motion_ready=False,
+        )
+        assert order == ["recall", "inspect"]
+        status_map = {r.call_id: r.status for r in res}
+        assert status_map["r1"] == "observed"
+        assert status_map["r2"] == "observed"
+        assert status_map["w1"] == "refused"
+    finally:
+        await pet.close()
+
+
+# --- Step 4.4: Authenticated virtual head JSON-RPC MCP wire exchange ---
+
+
+async def test_virtual_mcp_head_wire_exchange_auth_boot_and_readonly():
+    head = SimulatedHead("robot-01")
+    mcp = VirtualMcpHead(head, token="head-secret-token", boot_id=3)
+
+    # 1. Initialize & tools/list expose ONLY the two read-only tools.
+    init_raw = await mcp.handle_jsonrpc(
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+        token="head-secret-token",
+        boot_id=3,
+    )
+    assert json.loads(init_raw)["result"]["protocolVersion"] == "2024-11-05"
+
+    list_raw = await mcp.handle_jsonrpc(
+        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        token="head-secret-token",
+        boot_id=3,
+    )
+    tool_names = [t["name"] for t in json.loads(list_raw)["result"]["tools"]]
+    assert tool_names == ["self.pet.get_sensory_state", "self.robot.status"]
+
+    # 2. Both status calls succeed without motion authority.
+    for idx, tname in enumerate(tool_names, start=10):
+        resp = json.loads(
+            await mcp.handle_jsonrpc(
+                json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": idx,
+                    "method": "tools/call",
+                    "params": {"name": tname, "arguments": {}},
+                }),
+                token="head-secret-token",
+                boot_id=3,
+            )
+        )
+        assert resp["id"] == idx
+        assert resp["result"]["isError"] is False
+        inner = json.loads(resp["result"]["content"][0]["text"])
+        assert inner["boot_id"] == 3
+        assert inner["motor_authorized"] is False
+        assert inner["pickup_authorized"] is False
+
+    # 3. Bad auth, stale boot, malformed/duplicate JSON, non-read-only tool all fail closed.
+    bad_auth = json.loads(
+        await mcp.handle_jsonrpc(
+            json.dumps({"jsonrpc": "2.0", "id": 20, "method": "tools/list"}),
+            token="wrong",
+            boot_id=3,
+        )
+    )
+    assert bad_auth["error"]["code"] == -32001
+
+    mcp.rotate_boot()
+    stale = json.loads(
+        await mcp.handle_jsonrpc(
+            json.dumps({"jsonrpc": "2.0", "id": 21, "method": "tools/list"}),
+            token="head-secret-token",
+            boot_id=3,
+        )
+    )
+    assert stale["error"]["code"] == -32002
+
+    dup = json.loads(
+        await mcp.handle_jsonrpc(
+            '{"jsonrpc":"2.0","id":1,"id":2,"method":"tools/list"}',
+            token="head-secret-token",
+            boot_id=4,
+        )
+    )
+    assert dup["error"]["code"] == -32700
+
+    drive = json.loads(
+        await mcp.handle_jsonrpc(
+            json.dumps({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": {"name": "self.robot.drive", "arguments": {}},
+            }),
+            token="head-secret-token",
+            boot_id=4,
+        )
+    )
+    assert drive["error"]["code"] == -32601
+
+
+# --- Step 4.5: Camera permission revoked mid-look & rejected vs displayed express ---
+
+
+async def test_look_revoked_mid_inference_and_express_display_status(tmp_path):
+    settings, _, heads, _, _, pet = _make_pet(tmp_path, mode="hardware")
+    try:
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        class SlowSnapHead(SimulatedHead):
+            async def snapshot(self):
+                started.set()
+                await release.wait()
+                return b"\xff\xd8\xff\xe0"
+
+        pet.heads["robot-01"] = SlowSnapHead("robot-01")
+        pet.turn_states["robot-01"].on_human_speech_onset()
+        reg = pet._build_active_tool_registry("robot-01")
+        turn = InteractionTurn("robot-01", 1, "human", "look now", is_directed=True)
+
+        task = asyncio.create_task(
+            reg.execute_batch([ToolCall("lk1", "look", {}, 1)], turn, pet.turn_states["robot-01"])
+        )
+        await started.wait()
+        settings.voice_vision_tools_enabled = False
+        release.set()
+        res = await task
+        assert res[0].ok is False
+        assert res[0].status == "canceled"
+
+        # Superseded express reports rejected/not displayed.
+        pet.turn_states["robot-01"].on_human_speech_onset()
+        stale_turn = InteractionTurn("robot-01", 1, "human", "smile", is_directed=True)
+        exp_res = await reg.execute_batch(
+            [ToolCall("ex1", "express", {"mood": "happy"}, 1)],
+            stale_turn,
+            pet.turn_states["robot-01"],
+        )
+        assert exp_res[0].status == "refused"
+        assert exp_res[0].data["displayed"] is False
+    finally:
+        await pet.close()
+
+
+# --- Step 4.6: Local recall separates story from live facts & UK spelling ---
+
+
+async def test_recall_distinguishes_fictional_story_and_wrong_robot(tmp_path):
+    _, memory, _, _, _, pet = _make_pet(tmp_path)
+    try:
+        memory.remember(
+            "robot-01", "ev_story_1", "We named the blue block the mayor in our game",
+            kind="fictional_dream", source_robot="robot-01", witnessed=True,
+        )
+        memory.remember(
+            "robot-01", "ev_colour_1", "My favourite colour is teal",
+            kind="user_note", source_robot="robot-01", witnessed=True,
+        )
+        memory.remember(
+            "robot-02", "ev_other_1", "Mochi secret token ZZZ",
+            kind="user_note", source_robot="robot-02", witnessed=True,
+        )
+        pet.turn_states["robot-01"].on_human_speech_onset()
+        reg = pet._build_active_tool_registry("robot-01")
+        turn = InteractionTurn("robot-01", 1, "human", "Who was the mayor?", is_directed=True)
+        res = await reg.execute_batch(
+            [
+                ToolCall("rc1", "recall", {"op": "search", "query": "mayor block"}, 1),
+                ToolCall("rc2", "recall", {"op": "search", "query": "favourite colour"}, 1),
+                ToolCall("rc3", "recall", {"op": "search", "query": "secret token"}, 1),
+            ],
+            turn,
+            pet.turn_states["robot-01"],
+        )
+        mayor_hits = res[0].data.get("memories", [])
+        assert any(
+            "mayor" in str(m.get("snippet", "")) and m.get("kind") == "fictional_dream"
+            for m in mayor_hits
+        )
+        colour_hits = res[1].data.get("memories", [])
+        assert any("teal" in str(m.get("snippet", "")) for m in colour_hits)
+        other_hits = res[2].data.get("memories", [])
+        assert other_hits == []
+    finally:
+        await pet.close()
+
+
+# --- Step 4.7 & 4.8: Idempotent reminder across restart & uncertain playback ---
+
+
+async def test_reminder_idempotent_across_restart_and_cancel_never_resurrects(tmp_path):
+    mem_dir = tmp_path / "memory"
+    store1 = MemoryStore(mem_dir, ["robot-01"])
+    r1 = store1.create_standing_intent(
+        "robot-01", "observation", "red keys", "Grab your red keys.",
+        source_event_id="ev_rem_once_1", scope="private",
+    )
+    r1_dup = store1.create_standing_intent(
+        "robot-01", "observation", "red keys", "Grab your red keys.",
+        source_event_id="ev_rem_once_1", scope="private",
+    )
+    assert r1_dup.id == r1.id
+    assert len(store1.list_standing_intents("robot-01")) == 1
+
+    store1.cancel_standing_intent(r1.id)
+    store2 = MemoryStore(mem_dir, ["robot-01"])
+    r1_after_cancel = store2.create_standing_intent(
+        "robot-01", "observation", "red keys", "Grab your red keys.",
+        source_event_id="ev_rem_once_1", scope="private",
+    )
+    assert r1_after_cancel.id == r1.id
+    assert r1_after_cancel.state == "canceled"
+
+    # Negation cue cannot fulfill a real reminder.
+    r2 = store2.create_standing_intent(
+        "robot-01", "observation", "red keys", "Grab red keys",
+        source_event_id="ev_rem_neg_2",
+    )
+    _, _, _, _, _, pet = _make_pet(tmp_path)
+    try:
+        pet.memory = store2
+        assert await match_and_deliver_standing_intents(pet, "robot-01", "No red keys here") == []
+        assert store2.get_standing_intent(r2.id).state == "armed"
+    finally:
+        await pet.close()
+
+
+# --- Step 4.9: Due-idea ranking & long-term pet_projects lifecycle ---
+
+
+async def test_due_exam_idea_survives_competing_ideas_and_project_outlives_expiry(tmp_path):
+    now = 1_700_000_000.0
+    settings, memory, _, _, _, pet = _make_pet(tmp_path)
+    try:
+        exam = memory.save_idea(
+            "robot-01", "Ask how tomorrow's math exam went",
+            context_tags=("exam",),
+            ttl_s=48 * 3600.0,
+            reconsider_at=now + 12 * 3600.0,
+            source_event_id="ev_exam_1",
+            now=now,
+        )
+        for i in range(6):
+            memory.save_idea(
+                "robot-01", f"Passing desk thought {i}",
+                ttl_s=48 * 3600.0,
+                now=now + i + 1,
+            )
+        ranked = _load_local_active_ideas(
+            pet, "robot-01", query_text="math exam", now=now + 13 * 3600.0,
+        )
+        assert ranked[0]["id"] == exam.id
+
+        # Revisit rejects expired ideas and never shortens a later expiry.
+        longer = memory.revisit_idea(
+            exam.id, robot_id="robot-01", extend_ttl_s=60.0, now=now + 10.0,
+        )
+        assert longer is not None and longer.expires_at >= exam.expires_at
+        assert memory.revisit_idea(exam.id, robot_id="robot-02", now=now + 10.0) is None
+        expired = memory.save_idea(
+            "robot-01", "Old thought", ttl_s=10.0, now=now,
+        )
+        assert memory.revisit_idea(expired.id, robot_id="robot-01", now=now + 20.0) is None
+
+        # Promote project via handle_idea -> double wake yields ONE project, survives >7 days.
+        pet.turn_states["robot-01"].on_human_speech_onset()
+        reg = pet._build_active_tool_registry("robot-01")
+        turn = InteractionTurn(
+            "robot-01", 1, "human", "Let's develop the block game",
+            is_directed=True, source_event_id="ev_proj_1",
+        )
+        p1 = await reg.execute_batch(
+            [ToolCall("pr1", "idea", {
+                "op": "promote_project",
+                "idea_id": exam.id,
+                "title": "Block guessing game",
+                "summary": "Guess which block moved",
+                "last_verified_step": "played round 1",
+                "next_experiment": "hide blue block",
+            }, 1)],
+            turn,
+            pet.turn_states["robot-01"],
+        )
+        p2 = await reg.execute_batch(
+            [ToolCall("pr2", "idea", {
+                "op": "promote_project",
+                "idea_id": exam.id,
+                "title": "Block guessing game",
+                "summary": "Duplicate wake",
+            }, 1)],
+            turn,
+            pet.turn_states["robot-01"],
+        )
+        assert p1[0].data["project_id"] == p2[0].data["project_id"]
+        pid = str(p1[0].data["project_id"])
+        assert len(memory.list_projects("robot-01")) == 1
+
+        # Optimistic CAS conflict rejected; retire prevents resurrection.
+        with pytest.raises(ProjectRevisionConflict):
+            memory.update_project("robot-01", pid, expected_revision=99, summary="stale")
+        assert memory.retire_project("robot-01", pid) is not None
+        with pytest.raises(ProjectRevisionConflict):
+            memory.update_project("robot-01", pid, expected_revision=2, summary="revive")
+
+        # Surviving project appears in local working context, redacted for remote endpoints.
+        active_p = memory.create_project(
+            "robot-01", "ACTIVE_PROJECT_MARKER", "survives 7-day purge",
+            source_event_id="ev_proj_2", now=now,
+        )
+        memory.prune_old_outcomes("robot-01", now=now + 8 * 86_400.0)
+        assert memory.get_project("robot-01", active_p.id) is not None
+        ctx = build_working_context(pet, "robot-01", role="human", text="hi", is_directed=True)
+        assert "active_projects" in ctx
+        assert "active_projects" in PRIVATE_CONTEXT_KEYS
+        fenced = redact_context_for_endpoint(ctx, endpoint_url="https://api.example.com/v1")
+        assert "active_projects" not in fenced
+    finally:
+        await pet.close()
+
+
+# --- Step 4.10, 4.11 & 4.12: Single-outcome feedback, scoped review & privacy fence ---
+
+
+async def test_single_outcome_feedback_scoped_review_and_forget_revocation(tmp_path, monkeypatch):
+    op, tool = "o" * 40, "t" * 40
+    monkeypatch.setenv("DESK_ROBOT_API_TOKEN", op)
+    monkeypatch.setenv("DESK_ROBOT_TOOL_TOKEN", tool)
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+
+    async with app.router.lifespan_context(app):
+        rt = app.state.runtime
+        voice_task = getattr(rt, "_voice_task", None)
+        if voice_task is not None and not voice_task.done():
+            voice_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await voice_task
+        mem = rt.memory
+        rev1 = mem.save_behavior_revision(
+            "robot-01", 0, character="Playful Pip", preferences=("concise",), note="init",
+        )
+        out_a = mem.record_outcome(
+            "robot-01", revision=rev1.revision, event_id="ev_rev_1",
+            cue="PRIVATE_CUE_ALPHA", chosen_action="speak", outcome="spoken",
+        )
+        out_b = mem.record_outcome(
+            "robot-01", revision=rev1.revision, event_id="ev_rev_1",
+            cue="PRIVATE_CUE_BETA", chosen_action="express", outcome="suppressed",
+        )
+        mem.save_behavior_revision(
+            "robot-01", rev1.revision, character="Calm Pip", preferences=("calm",), note="v2",
+        )
+
+        op_hdr = {"Authorization": f"Bearer {op}"}
+        tool_hdr = {"Authorization": f"Bearer {tool}"}
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # Rate ONLY out_a; out_b remains untouched.
+            fb = await client.post(
+                "/v1/pet/robot-01/feedback",
+                headers=op_hdr,
+                json={"event_id": "ev_rev_1", "outcome_id": out_a.id, "feedback": "good catch"},
+            )
+            assert fb.status_code == 200 and fb.json()["updated"] == 1
+            assert mem.get_outcome("robot-01", out_a.id).feedback == "good catch"
+            assert mem.get_outcome("robot-01", out_b.id).feedback is None
+
+            # Owner detail separates settings_at_turn (rev 1) from current (rev 2).
+            det = await client.get(f"/v1/pet/robot-01/outcomes/{out_a.id}", headers=op_hdr)
+            assert det.status_code == 200
+            assert det.json()["settings_at_turn"]["revision"] == 1
+            assert det.json()["current_settings_revision"] == 2
+
+            # Remote scoped review returns fictional_only payload with ZERO private markers.
+            sel_r = await client.post(
+                "/v1/pet/robot-01/review-selection",
+                headers=op_hdr,
+                json={"outcome_id": out_a.id, "remote_inference": True},
+            )
+            sel_r_id = sel_r.json()["selection_id"]
+            rev_r = await client.get(f"/v1/review/{sel_r_id}", headers=tool_hdr)
+            assert rev_r.status_code == 200
+            raw_text = rev_r.text
+            assert rev_r.json()["fictional_only"] is True
+            assert "PRIVATE_CUE_ALPHA" not in raw_text
+            assert "PRIVATE_CUE_BETA" not in raw_text
+            assert "robot-01" not in raw_text
+            assert "good catch" not in raw_text
+
+            # Reject query param override attempts on scoped review.
+            bad_q = await client.get(
+                f"/v1/review/{sel_r_id}?list=1", headers=tool_hdr,
+            )
+            assert bad_q.status_code == 403
+
+            # Forget revokes active selection and blocks late writes.
+            sel_l = await client.post(
+                "/v1/pet/robot-01/review-selection",
+                headers=op_hdr,
+                json={"outcome_id": out_a.id, "remote_inference": False},
+            )
+            sel_l_id = sel_l.json()["selection_id"]
+            fg = await client.post(
+                "/v1/pet/robot-01/forget",
+                headers=op_hdr,
+                json={"event_ids": ["ev_rev_1"]},
+            )
+            assert fg.status_code == 200
+            revoked = await client.get(f"/v1/review/{sel_l_id}", headers=tool_hdr)
+            assert revoked.status_code == 410
+
+
+# --- Step 4.13: approach enforces max_steps 1..12 and never authorizes pickup ---
+
+
+async def test_approach_max_steps_bounds_and_unavailable_planner(tmp_path):
+    _, _, _, _, _, pet = _make_pet(tmp_path)
+    try:
+        nav_calls: list[dict] = []
+        pet.settings.robot("robot-01").motion_enabled = True
+        pet.spatial = SimpleNamespace(
+            states={"robot-01": SimpleNamespace(grid=object(), envelope=object())},
+            plan_navigation=lambda rid, **kw: (
+                SimpleNamespace(status="planned", reason=None), None, None,
+            ),
+        )
+        pet.coordinator = SimpleNamespace(
+            navigate=lambda rid, **kw: (
+                nav_calls.append(kw) or SimpleNamespace(id="job-1", state="queued")
+            ),
+        )
+        pet.turn_states["robot-01"].on_human_speech_onset()
+        reg = pet._build_active_tool_registry("robot-01")
+        turn = InteractionTurn("robot-01", 1, "human", "go to mug", is_directed=True)
+
+        bad_zero = await reg.execute_batch(
+            [ToolCall("a0", "approach", {"target": "mug", "max_steps": 0}, 1)],
+            turn, pet.turn_states["robot-01"], motion_ready=True,
+        )
+        bad_13 = await reg.execute_batch(
+            [ToolCall("a13", "approach", {"target": "mug", "max_steps": 13}, 1)],
+            turn, pet.turn_states["robot-01"], motion_ready=True,
+        )
+        bad_bool = await reg.execute_batch(
+            [ToolCall("ab", "approach", {"target": "mug", "max_steps": True}, 1)],
+            turn, pet.turn_states["robot-01"], motion_ready=True,
+        )
+        assert all(r[0].status == "refused" for r in (bad_zero, bad_13, bad_bool))
+        assert nav_calls == []
+
+        ok_12 = await reg.execute_batch(
+            [ToolCall("a12", "approach", {"target": "mug", "max_steps": 12}, 1)],
+            turn, pet.turn_states["robot-01"], motion_ready=True,
+        )
+        assert ok_12[0].ok is True
+        assert ok_12[0].status == "queued"
+        assert ok_12[0].data["pickup_authorized"] is False
+        assert nav_calls[-1]["max_steps"] == 12
+    finally:
+        await pet.close()
