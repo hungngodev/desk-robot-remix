@@ -2214,8 +2214,10 @@ async def run_brain_turn(
                 )
             return _settle(BrainDecision(
                 action="silence",
-                active_target=turn_state.active_target,
-                turn_generation=turn_state.generation,
+                active_target=(
+                    turn_state.active_target if turn_state.generation == start_gen else None
+                ),
+                turn_generation=start_gen,
                 tool_results=tool_results,
             ))
 
