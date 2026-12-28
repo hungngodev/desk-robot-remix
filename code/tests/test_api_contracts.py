@@ -237,6 +237,62 @@ async def test_pet_start_preserves_an_admitted_explicit_look(settings, tokens, m
                 await asyncio.gather(pending, return_exceptions=True)
 
 
+@pytest.mark.asyncio
+async def test_pet_start_reports_an_in_progress_pause_as_a_conflict(settings, tokens, monkeypatch):
+    owner = await runtime_module.Runtime.create(settings)
+    robot_id = settings.robots[0].id
+    peer_id = settings.robots[1].id
+    path = f"/v1/pet/{robot_id}"
+    entered = asyncio.Event()
+    draining = asyncio.Event()
+    release = asyncio.Event()
+
+    async def observe(selected_id, _generation):
+        if selected_id != robot_id or entered.is_set():
+            await asyncio.Future()
+            return
+        entered.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            draining.set()
+            await release.wait()
+
+    monkeypatch.setattr(owner.pet, "_observe", observe)
+    monkeypatch.setattr("desk_robot.api._PET_SHUTDOWN_TIMEOUT_S", 10)
+    monkeypatch.setattr("desk_robot.pet._PET_OBSERVER_CANCEL_TIMEOUT_S", 10)
+    app = create_app(settings, runtime=owner)
+    operator = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    tool = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+        base_url="http://test",
+        headers=operator,
+    ) as client:
+        assert (await client.post(f"{path}/start", headers=tool)).status_code == 403
+        started = await client.post(f"{path}/start")
+        assert started.status_code == 200 and started.json()["enabled"] is True
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        pause = asyncio.create_task(client.post(f"{path}/pause"))
+        try:
+            await asyncio.wait_for(draining.wait(), timeout=5)
+            old_generation = owner.pet.states[robot_id].generation
+            blocked = await client.post(f"{path}/start")
+            assert blocked.status_code == 409, blocked.text
+            assert blocked.json() == {"error": "Previous pet task still shutting down"}
+            assert owner.pet.states[robot_id].generation == old_generation
+            paused = await client.get(path)
+            assert paused.status_code == 200 and paused.json()["enabled"] is False
+            assert (await client.post(f"/v1/pet/{peer_id}/start")).status_code == 200
+        finally:
+            release.set()
+            stopped = await asyncio.wait_for(pause, timeout=5)
+        assert stopped.status_code == 200 and stopped.json()["enabled"] is False
+        resumed = await client.post(f"{path}/start")
+        assert resumed.status_code == 200 and resumed.json()["enabled"] is True
+        assert owner.pet.states[robot_id].generation == old_generation + 1
+
+
 @pytest.mark.parametrize("method", ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"])
 @pytest.mark.parametrize("authorization", [None, b"Bearer invalid-token", b"Basic operator-token"])
 def test_rejected_credentials_never_read_body_or_dispatch(method, authorization):

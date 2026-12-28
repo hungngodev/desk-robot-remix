@@ -1479,7 +1479,7 @@ class PetController:
                 for task in self._owned_tasks
             )
         ):
-            raise RuntimeError("Previous pet task still shutting down")
+            raise OperationError("Previous pet task still shutting down")
         state.generation += 1
         state.gate = VisualChangeGate()  # never promote a pre-reconnect frame
         state.receptivity_snapshot = None
