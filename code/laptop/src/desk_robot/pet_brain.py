@@ -54,9 +54,10 @@ from .sensor_event_contract import (
     PHYSICAL_INITIATIVE_KINDS,
     SOUND_EVENT_KINDS,
     TOUCH_EVENT_KINDS,
+    ExternalSoundReport,
     is_int_in_range,
 )
-from .sleep_clock import continuous_monotonic, is_valid_clock_sample
+from .sleep_clock import continuous_monotonic, is_valid_clock_sample, validate_elapsed_with_sleep
 from .transport import HeadError
 from .vision import SceneChange
 
@@ -465,14 +466,25 @@ def build_working_context(
     ]
     observations: dict[str, object] = {}
     last_change = getattr(state, "last_change", None)
-    if last_change is not None:
+    if last_change is not None and getattr(last_change, "kind", None) not in SOUND_EVENT_KINDS:
         observations["latest_change"] = {
             "kind": getattr(last_change, "kind", None),
             "description": str(getattr(last_change, "description", ""))[:200],
             "confidence": getattr(last_change, "confidence", None),
         }
-    if getattr(state, "last_event", None):
-        observations["last_event"] = str(state.last_event)[:160]
+    last_event = getattr(state, "last_event", None)
+    if isinstance(last_event, ExternalSoundReport):
+        if state.enabled and state.generation == last_event.generation:
+            age, _ = validate_elapsed_with_sleep(
+                last_event.received_at, last_event.received_continuous_at, require_continuous=True,
+            )
+            if age is not None and age <= host.max_observation_age:
+                observations[EXTERNAL_SOUND_REPORT] = {
+                    "kind": last_event.kind, "description": last_event.description,
+                    "receipt_age_s": age,
+                }
+    elif last_event:
+        observations["last_event"] = str(last_event)[:160]
     observations["battery_low"] = getattr(state, "last_battery_low", None)
     observations["dock_charging_inhibited"] = bool(host.is_dock_charging_inhibited(robot_id))
     observations["safety_fault"] = getattr(state, "last_safety_fault", None)
