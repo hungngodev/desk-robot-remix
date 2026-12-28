@@ -26,7 +26,7 @@ CODE = ROOT / "code"
 
 
 def steps(suite: str, build: Path) -> list[tuple[str, list[str], Path, int]]:
-    if suite not in ("python", "body", "wroom", "sense", "room", "dock", "all"):
+    if suite not in ("python", "body", "wroom", "sense", "room", "dock", "virtual", "all"):
         raise ValueError("Unknown verification suite")
     jobs: list[tuple[str, list[str], Path, int]] = []
     if suite in ("python", "all"):
@@ -91,6 +91,34 @@ def steps(suite: str, build: Path) -> list[tuple[str, list[str], Path, int]]:
                                 str(CODE / "firmware/dock"), "-e",
                                 f"bench_nano_dock_{num:02d}"], ROOT, 600)
             for num in range(1, 6)
+        ]
+    if suite == "virtual":
+        jobs += [
+            (
+                "virtual-sessions",
+                [
+                    sys.executable, "-m", "pytest", "-q", "-ra",
+                    "tests/test_phase7_virtual_sessions.py",
+                    "tests/test_phase2_virtual_pet.py",
+                    "tests/test_phase3_voice_and_initiative.py",
+                    "tests/test_phase4_tools_and_memory.py",
+                    "tests/test_phase5_virtual_desk_and_handoff.py",
+                    "tests/test_phase6_device_interfaces_and_docs.py",
+                ],
+                CODE,
+                300,
+            ),
+            (
+                "virtual-lint",
+                [
+                    sys.executable, "-m", "ruff", "check", "--no-cache",
+                    "laptop/src",
+                    "tests/test_phase7_virtual_sessions.py",
+                    "scripts/verify_system.py",
+                ],
+                CODE,
+                120,
+            ),
         ]
     return jobs
 
@@ -189,8 +217,9 @@ def run(name: str, argv: list[str], cwd: Path, timeout: int) -> dict:
         "elapsed_s": None, "output_tail": "",
     }
     env = {**_verification_git_env(), "PYTHONUNBUFFERED": "1"}
-    if name == "python-tests":
+    if name in ("python-tests", "virtual-sessions"):
         env.pop("PYTEST_ADDOPTS", None)
+    if name == "python-tests":
         try:
             fixture_errors = required_upstream_fixture_errors()
         except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -417,7 +446,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--suite",
-        choices=["python", "body", "wroom", "sense", "room", "dock", "all"],
+        choices=["python", "body", "wroom", "sense", "room", "dock", "virtual", "all"],
         default="body",
     )
     parser.add_argument("--report", type=Path,
