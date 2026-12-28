@@ -498,3 +498,94 @@ async def test_corrected_external_sound_keeps_edit_provenance_in_proactive_promp
         assert f"External sound report (operator edit): {corrected}" in history
         assert original not in history
         assert runtime.conversation.speaker.spoken == []
+
+
+
+@pytest.mark.parametrize(("elapsed_s", "mic_enabled", "whistle_current"), [
+    (2.0, False, True),
+    (3602.0, False, False),
+    (3602.0, True, False),
+])
+async def test_external_sound_age_before_a_new_proactive_turn(
+    settings, tokens, monkeypatch, elapsed_s, mic_enabled, whistle_current,
+):
+    import asyncio
+    import time
+    from types import SimpleNamespace
+
+    import httpx
+    from desk_robot.api import create_app
+    from desk_robot.multimodal import MultimodalOrchestrator
+    from desk_robot.proactive_brain import BrainDecision, ToolCall
+    from desk_robot.simulator import SimulatedScene
+
+    prompts = []
+
+    async def decide(context, available_tools, *, turn_generation=0):
+        prompts.append(context)
+        if context["event"]["kind"] == "sound_clap" and not context.get("tool_results"):
+            assert "inspect" in available_tools
+            return BrainDecision(action="tool", turn_generation=turn_generation, tool_calls=(
+                ToolCall("clap-status", "inspect", {"target": "status"}, turn_generation),
+            ))
+        return BrainDecision(action="silence", turn_generation=turn_generation)
+
+    app = create_app(settings)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        runtime = app.state.runtime
+        pet = runtime.pet
+        hardware_policy = settings.model_copy(update={
+            "mode": "hardware", "voice_vision_tools_enabled": False,
+            "voice_memory_tools_enabled": False, "mic_enabled": mic_enabled,
+        })
+        pet.settings = runtime.conversation.settings = hardware_policy
+        runtime.multimodal = MultimodalOrchestrator(
+            hardware_policy, {}, SimulatedScene(), asyncio.Lock(),
+        )
+        pet.multimodal = runtime.conversation.multimodal = runtime.multimodal
+        runtime.conversation.chat.decide = decide
+        robot = settings.robots[0].id
+        pet.states[robot].enabled = True
+        pet.set_voice_monitor_ready(True)
+        awake_at = time.monotonic()
+        continuous_at = awake_at + 1000
+        clock = SimpleNamespace(
+            monotonic=lambda: awake_at, time=time.time, localtime=time.localtime,
+        )
+        for module in ("api", "pet", "pet_brain", "multimodal", "sleep_clock", "attention"):
+            monkeypatch.setattr(f"desk_robot.{module}.time", clock)
+        for module in ("pet", "pet_brain", "multimodal", "sleep_clock", "attention"):
+            monkeypatch.setattr(
+                f"desk_robot.{module}.continuous_monotonic", lambda: continuous_at,
+            )
+
+        async def report(kind):
+            response = await client.post(
+                f"/v1/pet/{robot}/sound-event",
+                headers={"Authorization": f"Bearer {tokens['DESK_ROBOT_TOOL_TOKEN']}"},
+                json={"kind": kind},
+            )
+            assert response.status_code == 200 and response.json()["admitted"]
+            if pet._speech_task is not None:
+                await asyncio.wait_for(pet._speech_task, timeout=2)
+
+        await report("whistle")
+        awake_at += 2.0
+        continuous_at += elapsed_s
+        await report("sound_clap")
+
+        assert [p["event"]["kind"] for p in prompts] == ["whistle", "sound_clap", "sound_clap"]
+        assert prompts[-1]["tool_results"][0]["status"] == "observed"
+        for prompt in prompts[1:]:
+            assert prompt["event"]["source_category"] == "external_sound_report"
+            cues = prompt["interaction_cues"]
+            assert "External sound report: sound_clap" in cues
+            assert ("External sound report: whistle" in cues) is whistle_current
+            if mic_enabled:
+                kinds = [item["kind"] for item in prompt["recent_sensor_events"]]
+                assert "sound_clap" in kinds
+                assert ("whistle" in kinds) is whistle_current
+        assert not runtime.conversation.speaker.spoken
