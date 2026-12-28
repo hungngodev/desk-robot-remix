@@ -1110,6 +1110,149 @@ async def test_ui_stop_retires_a_directed_reply(tmp_path, monkeypatch, take_befo
             await asyncio.gather(*pending, return_exceptions=True)
 
 
+
+@pytest.mark.parametrize(
+    "stage", ["fresh", "before_take", "after_take", "camera_off", "source_epoch"],
+)
+async def test_ui_direct_look_expires_only_before_clip_handoff(tmp_path, monkeypatch, stage):
+    from desk_robot import pet as pet_module
+    from desk_robot import pet_brain
+
+    _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    app = create_app(settings)
+    wav = BytesIO()
+    with wave.open(wav, "wb") as audio:
+        audio.setparams((1, 2, 16000, 0, "NONE", ""))
+        audio.writeframes(bytes(320))
+
+    offset = 0.0
+    now = pet_module.continuous_monotonic
+
+    def camera_clock():
+        return now() + offset
+
+    monkeypatch.setattr(pet_module, "continuous_monotonic", camera_clock)
+    monkeypatch.setattr(pet_brain, "continuous_monotonic", camera_clock)
+    synth_ready = asyncio.Event()
+    trace = []
+    sentence = "Blue keys are visible."
+
+    def model(request):
+        payload = json.loads(request.content)
+        if request.url.path == "/api/chat":
+            context = json.loads(payload["messages"][-1]["content"])
+            if "tool_results" not in context:
+                trace.append("look")
+                return httpx.Response(200, json={"message": {"content": "", "tool_calls": [{
+                    "id": "keys", "function": {"name": "look", "arguments": {"focus": "blue keys"}},
+                }]}})
+            trace.append("answer")
+            seen, = context["tool_results"]
+            assert seen["ok"] and seen["data"]["source"] == "virtual_desk"
+            assert seen["data"]["detected"] is True
+            return httpx.Response(200, json={"message": {"content": json.dumps({
+                "action": "speak", "text": sentence, "active_target": "blue keys",
+            })}})
+        assert request.url.path == "/v1/audio/speech" and payload["input"] == sentence
+        trace.append("synthesis")
+        synth_ready.set()
+        return httpx.Response(200, content=wav.getvalue())
+
+    async with _open_app(app) as (rt, client), httpx.AsyncClient(
+        transport=httpx.MockTransport(model), trust_env=False,
+    ) as provider:
+        csrf = _csrf_from_ui((await client.get("/ui")).text)
+        headers = {"X-Desk-Robot-UI-CSRF": csrf}
+        rid = "robot-01"
+        api = f"/ui/api/pet/{rid}"
+
+        async def post(path, payload):
+            return await client.post(api + path, headers=headers, json=payload)
+
+        async def state():
+            response = await client.get(api + "/state")
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        rt.conversation.chat.client = provider
+        speaker = rt.conversation.speaker
+        speaker.client = provider
+        desk = await post("/desk/action", {"action": "reset", "scene": "red_tape_blue_keys"})
+        assert desk.status_code == 200
+        request = {"text": "What do you see near the blue keys?", "event_id": "keys-in-view"}
+        origin = asyncio.create_task(post("/turn", request))
+        try:
+            await asyncio.wait_for(synth_ready.wait(), 2)
+            prior = await state()
+            key = prior["playback_key"]
+            assert key
+            if stage != "before_take":
+                taken = await post("/playback", {"key": key})
+                assert taken.status_code == 200
+                assert base64.b64decode(taken.json()["wav"]) == wav.getvalue()
+                assert speaker.last_playback_receipt_for(rid).status == "transmitted"
+
+            if stage in {"before_take", "after_take"}:
+                offset = rt.pet.max_observation_age + 0.25
+            elif stage == "camera_off":
+                assert (await post("/permissions", {"camera_enabled": False})).status_code == 200
+            elif stage == "source_epoch":
+                for source in ("none", "virtual_desk"):
+                    response = await post("/media/source", {"source": source})
+                    assert response.status_code == 200
+
+            current = await state()
+            if stage in {"before_take", "after_take"}:
+                assert current["media"]["camera_available"]
+                assert current["media"]["source_epoch"] == prior["media"]["source_epoch"]
+            elif stage == "source_epoch":
+                assert current["media"]["camera_available"]
+                assert current["media"]["source_epoch"] > prior["media"]["source_epoch"]
+            else:
+                assert current["media"]["camera_available"] is (stage == "fresh")
+            accepted = stage in {"fresh", "after_take"}
+            assert current["playback_key"] == (key if accepted else None)
+            if stage == "before_take":
+                denied = await post("/playback", {"key": key})
+                assert denied.status_code == 409 and "wav" not in denied.json()
+
+            ack = await post("/playback", {"key": key, "played": True})
+            assert ack.status_code == (200 if accepted else 409)
+            reply = await asyncio.wait_for(origin, 2)
+            assert reply.status_code == 200, reply.text
+            body = reply.json()
+            if stage == "fresh":
+                assert body["action"] == "speak" and body["text"] == sentence
+                assert body["active_target"] == "blue keys"
+                assert body["tool_results"][0]["data"]["detected"] is True
+            else:
+                assert body["action"] == "silence" and body["text"] == ""
+                assert body["active_target"] is None and not body["tool_results"]
+            assert speaker.last_playback_confirmed_for(rid) is accepted
+            history = rt.conversation.histories.get(rid, ())
+            assert any(
+                item["role"] == "assistant" and item["content"] == sentence for item in history
+            ) is accepted
+            assert speaker.last_playback_receipt_for(rid).status == (
+                "completed" if accepted else "aborted"
+            )
+            assert (await post("/playback", {"key": key, "played": True})).status_code == 409
+            assert (await state())["playback_key"] is None
+            if stage == "camera_off":
+                assert (await post("/permissions", {"camera_enabled": True})).status_code == 200
+            retry = await asyncio.wait_for(post("/turn", request), 2)
+            assert retry.status_code == 200
+            assert retry.json()["action"] == "silence"
+            assert not retry.json()["text"] and not retry.json()["tool_results"]
+            assert trace == ["look", "answer", "synthesis"]
+        finally:
+            if not origin.done():
+                origin.cancel()
+            await asyncio.gather(origin, return_exceptions=True)
+
+
 async def test_ui_local_recognition_respects_mic_grant(tmp_path, monkeypatch):
     _set_env_tokens(monkeypatch)
     app = create_app(_make_settings(tmp_path))
