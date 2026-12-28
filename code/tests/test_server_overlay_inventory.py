@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import importlib.util
 import json
@@ -5,6 +6,8 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -113,6 +116,7 @@ def test_generated_omni_wire_matches_mac_protocol_and_manifest(installer, tmp_pa
         "core/websocket_server.py",
         "core/handle/receiveAudioHandle.py",
         "app.py",
+        "core/providers/asr/fun_local.py",
         "core/providers/tools/server_plugins/plugin_executor.py",
         "core/providers/tools/unified_tool_handler.py",
         "core/handle/intentHandler.py",
@@ -172,6 +176,7 @@ def _setup_overlay_repo(tmp_path: Path, installer, monkeypatch) -> tuple[object,
         "core/handle/receiveAudioHandle.py",
         "app.py",
         "requirements.txt",
+        "core/providers/asr/fun_local.py",
         "core/providers/tools/server_plugins/plugin_executor.py",
         "core/providers/tools/unified_tool_handler.py",
         "core/handle/intentHandler.py",
@@ -394,3 +399,78 @@ functions["verify_installed_overlay"](Path(upstream), Path(output))
     assert (output / "main/xiaozhi-server" / name).read_bytes() == payload
     marker = output / ".desk-robot-server-overlay.json"
     assert json.loads(marker.read_bytes())[name] == hashlib.sha256(payload).hexdigest()
+
+
+@pytest.mark.parametrize("outcome", ["recover", "exhaust", "cancel"])
+async def test_pinned_local_asr_retry_yields_before_second_attempt(
+    installer, monkeypatch, outcome,
+):
+    module, _ = installer
+    monkeypatch.setattr(module, "HERE", ROOT / "laptop/server")
+    root = ROOT / "upstream/xiaozhi-esp32-server/main/xiaozhi-server"
+    path = "core/providers/asr/fun_local.py"
+    source = module.files(root).get(path, (root / path).read_text(encoding="utf-8"))
+
+    auto_model = Mock(side_effect=AssertionError("Do not load the real speech model"))
+    for name, exports in {
+        "funasr": {"AutoModel": auto_model},
+        "psutil": {},
+        "config.logger": {"setup_logging": Mock()},
+        "core.providers.asr.base": {"ASRProviderBase": object},
+        "core.providers.asr.dto.dto": {"InterfaceType": object},
+        "core.providers.asr.utils": {
+            "lang_tag_filter": lambda text: {"content": text},
+        },
+    }.items():
+        monkeypatch.setitem(sys.modules, name, SimpleNamespace(**exports))
+    namespace = {"__name__": "test_pinned_asr"}
+    exec(compile(source, path, "exec"), namespace)
+
+    entered, resume = asyncio.Event(), asyncio.Event()
+    delays = []
+
+    async def backoff(delay):
+        delays.append(delay)
+        entered.set()
+        await resume.wait()
+
+    namespace["asyncio"] = SimpleNamespace(to_thread=asyncio.to_thread, sleep=backoff)
+    namespace["time"] = SimpleNamespace(
+        time=lambda: 0,
+        sleep=Mock(side_effect=AssertionError("ASR retry blocks the event loop")),
+    )
+    generate = Mock(side_effect=[
+        OSError("transient input failure"),
+        OSError("persistent input failure") if outcome == "exhaust"
+        else [{"text": "Remember the card"}],
+    ])
+    provider_type = namespace["ASRProvider"]
+    provider = provider_type.__new__(provider_type)
+    provider.model = SimpleNamespace(generate=generate)
+    provider.language = "en"
+    artifacts = SimpleNamespace(pcm_bytes=b"\x00\x00", file_path=None)
+    speech = asyncio.create_task(provider.speech_to_text([], "test-session", artifacts))
+    waiting = asyncio.create_task(entered.wait())
+    try:
+        done, _ = await asyncio.wait({speech, waiting}, return_when=asyncio.FIRST_COMPLETED)
+        if speech in done:
+            await speech  # Surface the blocking-sleep assertion on the original source.
+        assert waiting in done and not speech.done()
+        assert delays == [1] and generate.call_count == 1
+        if outcome == "cancel":
+            speech.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await speech
+            assert generate.call_count == 1
+        else:
+            resume.set()
+            result = await speech
+            assert result == (
+                ("", None) if outcome == "exhaust" else ({"content": "Remember the card"}, None)
+            )
+            assert generate.call_count == 2
+        auto_model.assert_not_called()
+    finally:
+        waiting.cancel()
+        speech.cancel()
+        await asyncio.gather(waiting, speech, return_exceptions=True)
