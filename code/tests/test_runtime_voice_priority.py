@@ -1683,6 +1683,7 @@ async def test_runtime_vad_failed_proactive_decoder_stop_blocks_successor_until_
     await asyncio.wait_for(speaker.send_started.wait(), timeout=1)
 
     owner = PetController.__new__(PetController)
+    owner.settings = settings
     owner._speech_tasks = {robot.id: speech}
     owner._speech_participants = {robot.id}
     owner.conversation = conversation
@@ -1695,7 +1696,7 @@ async def test_runtime_vad_failed_proactive_decoder_stop_blocks_successor_until_
     runtime = _runtime_for_speaker_failure(settings, conversation, Pet())
     with pytest.raises(RuntimeError, match="Unable to preempt"):
         await runtime._on_voice_interrupt(robot.id, "normal")
-    await asyncio.gather(speech, return_exceptions=True)
+    await asyncio.wait_for(asyncio.gather(speech, return_exceptions=True), timeout=2)
 
     assert conversation.speaker_stop_unconfirmed is True
     with pytest.raises(RuntimeError, match="speaker STOP unconfirmed"):
