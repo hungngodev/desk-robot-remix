@@ -29,6 +29,7 @@ from .memory import Memory, MemoryStore, MemoryWriteSealed
 from .memory_worker import MemoryAdmissionController, MemoryWriteBackpressure
 from .private_files import read_private_text, replace_private_text
 from .sensor_event_contract import is_independent_nonvisual_observation
+from .simulator import LocalVirtualSpeaker
 from .sleep_clock import (
     continuous_monotonic,
     is_valid_clock_sample,
@@ -738,7 +739,9 @@ class Conversation:
                 and getattr(self.speaker, "supports_utterance_correlation", False) is True
                 else {}
             )
-            if admission_check is not None and isinstance(self.speaker, KokoroHeadSpeaker):
+            if admission_check is not None and isinstance(
+                self.speaker, (KokoroHeadSpeaker, LocalVirtualSpeaker),
+            ):
                 sent = await self.speaker.say(
                     robot, text, permission_check=permission_check,
                     claim_deadline=claim_deadline, admission_check=admission_check,
@@ -1843,7 +1846,13 @@ class Conversation:
                         if not await self._say_with_permission(
                             robot, text, permission_check,
                             transmission_started=mark_transmission,
-                            claim_deadline=claim_deadline, admission_check=may_submit,
+                            claim_deadline=claim_deadline,
+                            admission_check=(
+                                may_submit
+                                if admission_check is not None
+                                or isinstance(self.speaker, KokoroHeadSpeaker)
+                                else None
+                            ),
                             utterance_id=utterance_id,
                         ):
                             return False
