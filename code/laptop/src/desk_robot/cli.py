@@ -225,8 +225,8 @@ async def demo(settings: Settings) -> dict[str, object]:
     runtime = await Runtime.create(settings)
     try:
         robot = participants[0]
-        await runtime.coordinator.operator_arm(robot)
         try:
+            await runtime.coordinator.operator_arm(robot)
             job = runtime.coordinator.pickup(robot, "key")
         except OperationError as exc:
             raise ValueError(str(exc)) from None
