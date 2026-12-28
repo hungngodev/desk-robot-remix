@@ -237,7 +237,7 @@ class Runtime:
             optional_workers=8, per_robot_optional_limit=4,
         )
         self.coordinator = Coordinator(settings, heads, vision)
-        self.coordinator.on_robot_stop = self.tool_scheduler.p0_preempt_robot
+        self.coordinator.on_robot_stop = self._preempt_robot_turn
         if callable(getattr(settings, "register_camera_revocation", None)):
             # Settings keeps only a weak reference. Retain the actual callback
             # object for this runtime's lifetime, including rapid OFF/ON edges.
@@ -630,6 +630,13 @@ class Runtime:
         if self.settings.pet_autostart_enabled:
             for robot in self.settings.robots:
                 self.pet.start(robot.id)
+
+    def _preempt_robot_turn(self, robot_id: str) -> None:
+        try:
+            self.tool_scheduler.p0_preempt_robot(robot_id)
+        finally:
+            turn = self.pet.turn_states[robot_id]
+            turn.finish(turn.on_stop().value)
 
     async def start(self):
         """Bridge Xiaozhi's real voice interruption into Mac speech cancellation."""
