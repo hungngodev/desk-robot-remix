@@ -2,6 +2,7 @@
 
 import importlib.util
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -167,3 +168,25 @@ def test_room_station_runner_propagates_failed_test(
     ]
     # Never run an old executable after a failed compile or start the later source.
     assert len(calls) == (11 if failure_phase == "compile" else 12)
+
+
+@pytest.mark.parametrize(("argument", "status", "diagnostic"), [
+    ("--help", 0, "Compile and run every portable room station C++ test"),
+    ("--only-bme", 2, "unrecognized arguments: --only-bme"),
+])
+def test_room_station_cli_preflights_arguments_without_compiler(
+    tmp_path, monkeypatch, argument, status, diagnostic,
+):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), argument],
+        capture_output=True, text=True, timeout=10,
+    )
+
+    assert result.returncode == status
+    if status == 0:
+        assert diagnostic in result.stdout and not result.stderr
+    else:
+        assert diagnostic in result.stderr and not result.stdout
+    assert "Sanitizer test:" not in result.stdout
+    assert "compiler is required" not in result.stderr
