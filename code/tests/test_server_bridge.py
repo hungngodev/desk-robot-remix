@@ -14,6 +14,7 @@ from queue import Queue
 from types import SimpleNamespace
 
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -2203,6 +2204,45 @@ async def test_real_events_handler_session_change_rebases_listener(
             assert await listener.poll() == 1
             assert delivered[0].bridge_session_id == "b" * 12
             assert delivered[0].source_event_at_us > 0
+
+
+async def test_unified_voice_turn_event_id_tracks_bridge_session(bridge, monkeypatch):
+    async def echo_event_id(request):
+        body = await request.json()
+        return web.json_response({"event_id": body["event_id"]})
+
+    app = web.Application()
+    app.router.add_post("/v1/pet/robot-01/voice-turn", echo_event_id)
+    generation = (1 << 63) - 1
+
+    async with TestServer(app) as server:
+        options = {
+            "base_url": str(server.make_url("/")),
+            "tool_token": "t" * 40,
+            "signing_token": "s" * 40,
+        }
+
+        async def voice_turn(device_id="mac-01", turn_generation=generation, **kwargs):
+            result = await bridge.forward_unified_turn(
+                "robot-01", "Where are my keys?", device_id=device_id,
+                voice_turn_generation=turn_generation, **options, **kwargs,
+            )
+            return result["event_id"]
+
+        monkeypatch.setattr(bridge, "BRIDGE_SESSION_ID", "a" * 12)
+        first = await voice_turn()
+        assert await voice_turn() == first
+        assert await voice_turn(turn_generation=generation - 1) != first
+        assert await voice_turn(device_id="mac-02") != first
+
+        explicit = "E_" + "x" * 94
+        assert await voice_turn(event_id=explicit) == explicit
+        # A new bridge process can start counting the same pet's turns again.
+        monkeypatch.setattr(bridge, "BRIDGE_SESSION_ID", "b" * 12)
+        restarted = await voice_turn()
+        assert restarted != first
+        assert await voice_turn() == restarted
+        assert await voice_turn(event_id=explicit) == explicit
 
 
 async def test_voice_event_turn_generations_track_each_registered_head(bridge):
