@@ -563,7 +563,7 @@ def register_virtual_ui_routes(
         latest_job = jobs[-1] if jobs else None
         media = getattr(rt, "virtual_media", None)
         media_status = (
-            media.status(robot_id, vision_model=settings.vision_model)
+            media.status(robot_id, vision_model=settings.local_vision_model)
             if media is not None
             else {
                 "camera_enabled": settings.camera_enabled,
@@ -571,7 +571,7 @@ def register_virtual_ui_routes(
                 "camera_available": False,
                 "mic_enabled": settings.mic_enabled,
                 "mic_available": False,
-                "vision_available": bool(settings.vision_model.strip()),
+                "vision_available": bool(settings.local_vision_model.strip()),
                 "speech_available": True,
                 "typed_chat_available": True,
                 "face_available": True,
@@ -861,7 +861,7 @@ def register_virtual_ui_routes(
             raise HTTPException(404, str(exc)) from exc
         media = getattr(rt, "virtual_media", None)
         if media is not None:
-            st = media.status(robot_id, vision_model=settings.vision_model)
+            st = media.status(robot_id)
             if st.get("source") == "virtual_desk" and st.get("camera_enabled"):
                 jpeg = world.render_pet_camera()
                 with contextlib.suppress(PermissionError, ValueError):
