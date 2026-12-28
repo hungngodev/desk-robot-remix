@@ -1845,6 +1845,7 @@ async def run_brain_turn(
     turn_state = host.turn_states[robot_id]
     if turn.priority == PRIORITY_STOP or host_stopped(host, robot_id):
         snap = turn_state.on_stop()
+        turn_state.finish(snap.value)
         return BrainDecision(
             action="silence", active_target=snap.active_target, turn_generation=snap.value,
         )
@@ -2166,6 +2167,16 @@ async def run_brain_turn(
 
         executed_tools = False
 
+        def _settle(resolved: BrainDecision) -> BrainDecision:
+            if explicit_event_id is not None and proactive is None and not evaluate_only:
+                robot_cache = completed_map.setdefault(robot_id, {})
+                robot_cache[explicit_event_id] = resolved
+                while len(robot_cache) > _MAX_COMPLETED_TURNS_PER_ROBOT:
+                    robot_cache.pop(next(iter(robot_cache)))
+            if owned_future is not None and not owned_future.done():
+                owned_future.set_result(resolved)
+            return resolved
+
         def _silence(outcome: str, *, action: str = "silence") -> BrainDecision:
             idle_noop = (
                 proactive is not None
@@ -2179,11 +2190,12 @@ async def run_brain_turn(
                     host, robot_id, turn=active_turn, action=action,
                     outcome=outcome, revision=behavior_rev,
                 )
-            return BrainDecision(
+            resolved = BrainDecision(
                 action="silence",
                 active_target=turn_state.active_target,
                 turn_generation=turn_state.generation,
             )
+            return _settle(resolved)
 
         async def _invoke_decide(*, allow_tools: bool = True) -> BrainDecision | None:
             if proactive is None:
@@ -2651,14 +2663,7 @@ async def run_brain_turn(
             host, robot_id, turn=active_turn, action=resolved.action,
             outcome=outcome_label, revision=behavior_rev,
         )
-        if explicit_event_id is not None and proactive is None and not evaluate_only:
-            robot_cache = completed_map.setdefault(robot_id, {})
-            robot_cache[explicit_event_id] = resolved
-            while len(robot_cache) > _MAX_COMPLETED_TURNS_PER_ROBOT:
-                robot_cache.pop(next(iter(robot_cache)))
-        if owned_future is not None and not owned_future.done():
-            owned_future.set_result(resolved)
-        return resolved
+        return _settle(resolved)
     except BaseException as exc:
         if owned_future is not None and not owned_future.done():
             owned_future.set_exception(exc)
