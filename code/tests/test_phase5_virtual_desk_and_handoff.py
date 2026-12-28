@@ -363,7 +363,7 @@ async def test_body_swap_twice_preserves_identity_and_virtual_ui_desk_routes(
 
         settings.robot("robot-01").motion_enabled = True
         s3 = mgr.swap_device(
-            "robot-01", new_head=VirtualDeskHead("robot-01", rt.desk_world),
+            "robot-01", new_head=orig.head,
             new_device_id="dev-01", provenance_source="virtual", runtime=rt,
         )
         assert mgr.is_session_current("robot-01", "body-2", s2.session_epoch) is False

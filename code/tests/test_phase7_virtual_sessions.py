@@ -1059,3 +1059,45 @@ async def test_revoke_while_settings_loading(tmp_path, monkeypatch):
         monkeypatch.setattr(routes, "_run_memory", revoke_on_read)
         res = await client.get(f"/v1/review/{token}", headers={"Authorization": f"Bearer {tool}"})
         assert res.status_code == 410 and "private" not in res.text
+
+
+async def test_visible_objects_come_from_the_interactive_desks_camera(tmp_path, monkeypatch):
+    _set_env_tokens(monkeypatch)
+    app = create_app(_make_settings(tmp_path))
+    async with _open_app(app) as (rt, client):
+        hdr = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui((await client.get("/ui")).text)}
+        path = "/ui/api/pet/robot-01/desk/action"
+        robot = "robot-01"
+        head = rt.coordinator.heads[robot]
+        vision = rt.coordinator.vision
+        response = await client.post(
+            path, headers=hdr, json={"action": "reset", "scene": "red_tape_blue_keys"},
+        )
+        assert response.status_code == 200
+        pixels = await head.snapshot()
+        assert await vision.detect(pixels, "red keys") == []
+        assert await vision.detect(pixels, "purple keys") == []
+        assert await vision.detect(pixels, "mug") == []
+        assert len(await vision.detect(pixels, "blue keys")) == 1
+
+        async def look():
+            state = rt.pet.turn_states[robot]
+            gen = state.on_human_speech_onset().value
+            turn = InteractionTurn(robot, gen, "human", "Find blue keys", is_directed=True)
+            calls = [ToolCall(f"look_{gen}", "look", {"focus": "blue keys"}, gen)]
+            result, = await rt.pet._build_active_tool_registry(robot).execute_batch(
+                calls, turn, state,
+            )
+            assert result.ok
+            return result.data
+
+        assert (await look())["detected"] is True
+        response = await client.post(path, headers=hdr, json={
+            "action": "set_occluded", "name": "blue keys", "occluded": True,
+        })
+        assert response.status_code == 200
+        assert (await look())["detected"] is False
+        assert await vision.detect(await head.snapshot(), "blue keys") == []
+        await client.post("/ui/api/pet/robot-01/media/source", headers=hdr,
+                          json={"source": "none"})
+        assert (await look())["captured"] is False

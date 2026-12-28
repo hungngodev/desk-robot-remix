@@ -146,11 +146,11 @@ async def test_runtime_decouples_virtual_adapters_and_never_touches_hardware(tmp
     assert isinstance(rt_off.conversation.speaker, SimulatedSpeaker)
     await rt_off.close()
 
-    # Interactive virtual preset attaches SimulatedHead + OllamaChat + LocalVirtualSpeaker.
+    # Interactive simulation must use the desk the owner can change.
     virt = _virtual_settings(tmp_path)
     virt.robots[0].head_url = "http://192.0.2.99:9999"  # Must NEVER be contacted!
     rt_v = Runtime(virt)
-    assert isinstance(rt_v.coordinator.heads["robot-01"], SimulatedHead)
+    assert rt_v.coordinator.heads["robot-01"].world is rt_v.world_for("robot-01")
     assert isinstance(rt_v.conversation.chat, OllamaChat)
     assert isinstance(rt_v.conversation.speaker, LocalVirtualSpeaker)
     contacted: list[str] = []

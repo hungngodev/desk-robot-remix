@@ -34,7 +34,7 @@ from .sleep_clock import continuous_monotonic, validate_elapsed_with_sleep
 from .soil_calibration import SoilCalibration
 from .spatial_runtime import SpatialRuntime
 from .transport import HttpHead
-from .virtual_desk import DeviceSessionManager, VirtualDeskWorld
+from .virtual_desk import DeviceSessionManager, HonestDeskVision, VirtualDeskHead, VirtualDeskWorld
 from .virtual_media import VirtualMediaHub
 from .vision import OllamaScene, YoloWorldVision
 
@@ -116,6 +116,12 @@ class Runtime:
     @staticmethod
     def _build_heads(settings: Settings, client: httpx.AsyncClient) -> dict:
         if settings.mode == "simulation":
+            if settings.virtual_interactive:
+                return {
+                    r.id: VirtualDeskHead(r.id, VirtualDeskWorld(), clock=time.monotonic)
+                    for r in settings.robots
+                }
+
             def _sim_head(robot) -> SimulatedHead:
                 if robot.calibration is None:
                     return SimulatedHead(robot.id)
@@ -193,6 +199,8 @@ class Runtime:
                 settings.vision_weights,
                 expected_sha256=getattr(settings, "vision_weights_sha256", None),
             )
+        if settings.virtual_interactive:
+            return HonestDeskVision()
         return SimulationVision()
 
     def __init__(
@@ -266,7 +274,6 @@ class Runtime:
         )
         self.pet.attention = self.attention
         self.virtual_media: VirtualMediaHub | None = None
-        self.desk_world: VirtualDeskWorld | None = None
         self.device_sessions: DeviceSessionManager | None = None
         if settings.mode == "simulation":
             self.virtual_media = VirtualMediaHub(
@@ -276,7 +283,6 @@ class Runtime:
             )
             self.pet.virtual_media = self.virtual_media
             if settings.virtual_interactive:
-                self.desk_world = VirtualDeskWorld()
                 self.device_sessions = DeviceSessionManager(
                     {
                         r.id: (r.device_id or r.id, "virtual", heads[r.id])
@@ -575,6 +581,13 @@ class Runtime:
                 "Optional virtual voice listener stopped (%s); typed chat continues",
                 type(cause).__name__,
             )
+
+    def world_for(self, robot_id: str) -> VirtualDeskWorld | None:
+        head = self.coordinator.heads.get(robot_id)
+        if isinstance(head, VirtualDeskHead):
+            head.sync_world()
+            return head.world
+        return None
 
     def _start_virtual_interactive(self) -> None:
         """Start the single virtual interactive pet loop without touching hardware."""

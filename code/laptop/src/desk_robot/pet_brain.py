@@ -942,6 +942,7 @@ def build_active_tool_registry(
 
     async def handle_look(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
         turn_gen = turn.turn_generation
+        source_epoch = None
 
         def _look_permitted() -> bool:
             if (
@@ -954,7 +955,9 @@ def build_active_tool_registry(
                 vst = vm.status(
                     robot_id, vision_model=getattr(host.settings, "vision_model", ""),
                 )
-                if not vst["camera_enabled"]:
+                if not vst["camera_available"] or (
+                    source_epoch is not None and vst["source_epoch"] != source_epoch
+                ):
                     return False
             ts = getattr(host, "turn_states", {}).get(robot_id)
             if ts is not None and ts.generation != turn_gen:
@@ -979,7 +982,8 @@ def build_active_tool_registry(
             vstatus = virtual_media.status(
                 robot_id, vision_model=getattr(host.settings, "vision_model", ""),
             )
-            if not vstatus["camera_enabled"] or not vstatus["camera_available"]:
+            source_epoch = vstatus["source_epoch"]
+            if not vstatus["camera_available"] or vstatus["source"] == "none":
                 return {
                     "source": "none",
                     "target": focus or None,
@@ -989,8 +993,27 @@ def build_active_tool_registry(
                     "verified_motion": False,
                 }
             vframe = virtual_media.latest_frame(robot_id)
-            if vframe is not None:
+            head = host.heads.get(robot_id)
+            if (
+                vstatus["source"] == "virtual_desk"
+                and getattr(head, "provenance_source", None) == "virtual"
+            ):
+                pixels = await head.snapshot()
+                if not _look_permitted():
+                    raise RuntimeError("camera_consent_revoked_or_superseded")
+                vframe = virtual_media.ingest_frame(
+                    robot_id, pixels, source="virtual_desk", expected_epoch=source_epoch,
+                )
+            if vframe is None and (
+                host.settings.virtual_interactive or vstatus["source"] == "webcam"
+            ):
                 return {
+                    "source": vstatus["source"], "captured": False,
+                    "can_locate_on_virtual_desk": False, "verified_motion": False,
+                    "reason": "no_current_frame",
+                }
+            if vframe is not None:
+                result = {
                     "source": vframe.source,
                     "source_epoch": vframe.source_epoch,
                     "target": focus or None,
@@ -1008,6 +1031,18 @@ def build_active_tool_registry(
                     "vlm_available": bool(vstatus["vision_available"]),
                     "verified_motion": False,
                 }
+                if vframe.source == "virtual_desk" and focus and host.settings.virtual_interactive:
+                    detections = await host.coordinator.vision.detect(vframe.jpeg_bytes, focus)
+                    result["detected"] = bool(detections)
+                    result["boxes"] = [list(d.box) for d in detections[:8]]
+                answer = getattr(host.scene, "answer", None)
+                if vstatus["vision_available"] and callable(answer):
+                    description = await answer(question, [vframe.jpeg_bytes])
+                    if isinstance(description, str):
+                        result["description"] = description.strip()[:400]
+                if not _look_permitted() or virtual_media.latest_frame(robot_id) is not vframe:
+                    raise RuntimeError("camera_consent_revoked_or_superseded")
+                return result
         jpeg_bytes: bytes | None = None
         source = "unavailable"
         received_at: float | None = None

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from io import BytesIO
@@ -615,6 +615,11 @@ class HonestDeskVision:
 
     async def detect(self, jpeg: bytes, label: str) -> list[Detection]:
         want_color, want_shape = _parse_label(label)
+        words = set(label.lower().split()) - {"a", "an", "the", "my", "wrapped"}
+        if not words or words - _SHAPE_ALIASES.keys() - _COLOR_RANGES.keys():
+            return []
+        if len(words & _COLOR_RANGES.keys()) > 1:
+            return []
         with Image.open(BytesIO(jpeg)) as src, src.convert("RGB") as rgb:
             pixels = np.array(rgb)
         colors = [want_color] if want_color is not None else list(_COLOR_RANGES.keys())
@@ -641,7 +646,11 @@ class VirtualDeskHead:
 
     provenance_source: str = "virtual"
 
-    def __init__(self, robot_id: str, world: VirtualDeskWorld) -> None:
+    def __init__(
+        self, robot_id: str, world: VirtualDeskWorld, *, clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._clock = clock
+        self._last_tick_ms = int(clock() * 1000) if clock else 0
         self.id = robot_id
         self.world = world
         self.current_face: str = "neutral"
@@ -655,11 +664,20 @@ class VirtualDeskHead:
         self._last_camera_us = 0
         self._last_camera_jpeg: bytes | None = None
 
+    def sync_world(self) -> None:
+        # Interactive sessions use elapsed time. Replays drive the same physics explicitly.
+        if self._clock:
+            now = int(self._clock() * 1000)
+            if now > self._last_tick_ms:
+                self.world.step(now - self._last_tick_ms)
+                self._last_tick_ms = now
+
     @property
     def servos_attached(self) -> bool:
         return self.world.lift_attached or self.world.grip_attached
 
     async def status(self) -> dict[str, object]:
+        self.sync_world()
         now_ms = self.world.clock.now_ms
         watchdog_ms = self.world._apply_watchdog(now_ms)
         front_mm, sides_mm = self.world.measure_ranges_mm()
@@ -717,6 +735,7 @@ class VirtualDeskHead:
         }
 
     async def pose(self) -> dict[str, object]:
+        self.sync_world()
         self._pose_seq += 1
         lifted = self.world.lifted_off_desk
         return {
@@ -736,6 +755,7 @@ class VirtualDeskHead:
         }
 
     async def aux_status(self) -> dict[str, object]:
+        self.sync_world()
         self._aux_seq += 1
         seq = self._aux_seq
         w = self.world
@@ -844,8 +864,10 @@ class VirtualDeskHead:
         return None
 
     async def command(self, command: str) -> dict[str, object]:
+        self.sync_world()
         op = validate_command(command)
         self.commands.append(command)
+        del self.commands[:-1000]
         w = self.world
         now_ms = w.clock.now_ms
         w._apply_watchdog(now_ms)
@@ -876,6 +898,7 @@ class VirtualDeskHead:
             w.last_control_ms = now_ms
         if op == "drive":
             left, right, duration = drive_arguments(command)
+            w.last_motion_ms = now_ms
             w.motor = (left, right)
             w.drive_deadline_ms = now_ms + duration
         elif op == "grip":
@@ -900,6 +923,7 @@ class VirtualDeskHead:
         return {"ok": True, "reply": expected_ack(command), "robot_id": self.id}
 
     async def snapshot(self) -> bytes:
+        self.sync_world()
         self._camera_seq += 1
         self._last_camera_us = self.world.clock.now_us
         jpeg = self.world.render_pet_camera()
@@ -978,6 +1002,7 @@ class VirtualDeskHead:
         clean = event.strip()[:48]
         self.current_face = clean.removeprefix("face_")
         self.face_events.append((clean, self.world.clock.now_s))
+        del self.face_events[:-1000]
         return {"ok": True, "robot_id": self.id, "event": clean, "face": self.current_face}
 
     async def set_expression_style(self, style: object) -> dict[str, object]:
@@ -1058,6 +1083,13 @@ class DeviceSessionManager:
         )
         self._sessions[robot_id] = session
         if runtime is not None:
+            coordinator = getattr(runtime, "coordinator", None)
+            if coordinator is not None:
+                coordinator.heads[robot_id] = new_head
+            media = getattr(runtime, "virtual_media", None)
+            if media is not None:
+                source = "virtual_desk" if provenance_source == "virtual" else "none"
+                media.set_source(robot_id, source)
             with suppress(KeyError, AttributeError):
                 runtime.settings.robot(robot_id).motion_enabled = False
             spatial = getattr(runtime, "spatial", None)

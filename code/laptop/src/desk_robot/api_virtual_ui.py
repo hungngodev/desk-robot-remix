@@ -964,7 +964,7 @@ def register_virtual_ui_routes(
         require_configured_robot(settings, robot_id)
         if settings.mode != "simulation":
             raise HTTPException(409, "Virtual desk controls unavailable in hardware mode")
-        world = getattr(app.state.runtime, "desk_world", None)
+        world = app.state.runtime.world_for(robot_id)
         if world is None:
             raise HTTPException(503, "Virtual desk unavailable")
         sessions = getattr(app.state.runtime, "device_sessions", None)
@@ -994,7 +994,7 @@ def register_virtual_ui_routes(
         if settings.mode != "simulation":
             raise HTTPException(409, "Virtual desk controls unavailable in hardware mode")
         rt = app.state.runtime
-        world = getattr(rt, "desk_world", None)
+        world = rt.world_for(robot_id)
         if world is None:
             raise HTTPException(503, "Virtual desk unavailable")
         try:
