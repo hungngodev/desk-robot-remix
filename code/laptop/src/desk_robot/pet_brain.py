@@ -23,6 +23,7 @@ from .brain_arbiter import (
     proactive_battery_claim_violates_receipt,
     proactive_unverified_action_claim,
 )
+from .brain_context import memory_provenance_label
 from .config import is_local_endpoint, mac_local_hhmm
 from .expression_policy import ExpressionStyle, model_mood_event
 from .memory import (
@@ -760,6 +761,7 @@ async def _execute_local_recall(
                 "event_id": getattr(ep, "event_id", eid),
                 "kind": getattr(ep, "kind", "unknown"),
                 "summary": getattr(ep, "summary", ""),
+                "provenance": memory_provenance_label(ep),
                 "created_at": getattr(ep, "observed_at", None),
                 "witnessed": bool(getattr(ep, "witnessed", False)),
                 "source_robot": getattr(ep, "source_robot", robot_id),
