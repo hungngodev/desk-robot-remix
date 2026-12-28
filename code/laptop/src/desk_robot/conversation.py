@@ -51,6 +51,10 @@ _STREAM_CLOSE_TIMEOUT_S = 0.4
 _GROUP_ACTIVITY_TIMEOUT_S = 300.0
 
 
+class SpeechPermissionRevoked(RuntimeError):
+    """The owning callback refused speech after the adapter returned."""
+
+
 async def _bounded_speaker_abort(
     interrupt,
     robot: RobotConfig,
@@ -757,7 +761,7 @@ class Conversation:
         else:
             await self.speaker.say(robot, text)
         if permission_check is not None and not permission_check():
-            raise RuntimeError("Speech permission revoked during transmission")
+            raise SpeechPermissionRevoked("Speech permission revoked during transmission")
         return True
 
     def _group_memory_label(self, entry: Memory) -> str:
