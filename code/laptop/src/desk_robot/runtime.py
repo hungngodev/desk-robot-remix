@@ -34,6 +34,7 @@ from .sleep_clock import continuous_monotonic, validate_elapsed_with_sleep
 from .soil_calibration import SoilCalibration
 from .spatial_runtime import SpatialRuntime
 from .transport import HttpHead
+from .virtual_desk import DeviceSessionManager, VirtualDeskWorld
 from .virtual_media import VirtualMediaHub
 from .vision import OllamaScene, YoloWorldVision
 
@@ -265,6 +266,8 @@ class Runtime:
         )
         self.pet.attention = self.attention
         self.virtual_media: VirtualMediaHub | None = None
+        self.desk_world: VirtualDeskWorld | None = None
+        self.device_sessions: DeviceSessionManager | None = None
         if settings.mode == "simulation":
             self.virtual_media = VirtualMediaHub(
                 [r.id for r in settings.robots],
@@ -272,6 +275,14 @@ class Runtime:
                 mic_enabled=settings.mic_enabled,
             )
             self.pet.virtual_media = self.virtual_media
+            if settings.virtual_interactive:
+                self.desk_world = VirtualDeskWorld()
+                self.device_sessions = DeviceSessionManager(
+                    {
+                        r.id: (r.device_id or r.id, "virtual", heads[r.id])
+                        for r in settings.robots
+                    }
+                )
         self.multimodal: MultimodalOrchestrator | None = None
         if settings.mode == "hardware":
             # One lock serves background visual comparison and user question

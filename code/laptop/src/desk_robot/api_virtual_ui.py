@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import html
 import secrets
 import time
@@ -157,6 +158,34 @@ class _UIMediaFramePayload(BaseModel):
     expected_epoch: int | None = Field(default=None, strict=True, ge=1)
 
 
+class _UIDeskActionPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    action: Literal[
+        "move_object",
+        "set_occluded",
+        "add_obstacle",
+        "remove_obstacle",
+        "set_wheel_stall",
+        "set_lifted",
+        "set_dock_state",
+        "reset",
+    ]
+    name: str | None = Field(default=None, max_length=64)
+    x_mm: float | None = Field(default=None, ge=0, le=900, allow_inf_nan=False)
+    y_mm: float | None = Field(default=None, ge=0, le=600, allow_inf_nan=False)
+    width_mm: float | None = Field(default=None, gt=0, le=500, allow_inf_nan=False)
+    height_mm: float | None = Field(default=None, gt=0, le=500, allow_inf_nan=False)
+    occluded: bool | None = None
+    stalled: bool | None = None
+    lifted: bool | None = None
+    scene: str | None = Field(default=None, max_length=48)
+    ir_active: bool | None = None
+    contact: bool | None = None
+    seated: bool | None = None
+    charging_current_ma: int | None = Field(default=None, strict=True, ge=-5000, le=5000)
+    observing: bool | None = None
+
+
 class _UIMediaAudioPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     format: Literal["pcm16", "wav"] = "pcm16"
@@ -286,6 +315,18 @@ def _render_ui_html(robot_id: str, robot_name: str, csrf_token: str) -> str:
     <span id="previewPhase" class="pill">phase: rest (0%)</span>
   </div>
   <input id="scrubPreview" type="range" min="0" max="100" value="0">
+</section>
+
+<section class="card" style="margin-top:14px">
+  <strong>Virtual Desk Controls</strong>
+  <div class="meta">Owner overhead actions only; Pip sees fixed camera pixels.</div>
+  <div class="row">
+    <button id="deskMoveKeys" type="button">Move Keys</button>
+    <button id="deskHideKeys" type="button">Hide Keys</button>
+    <button id="deskStallBtn" type="button">Stall Wheels</button>
+    <button id="deskResetBtn" type="button">Reset Desk</button>
+    <span id="deskInfo" class="pill">desk: ready</span>
+  </div>
 </section>
 
 <script>
@@ -426,6 +467,28 @@ def _render_ui_html(robot_id: str, robot_name: str, csrf_token: str) -> str:
     setEyes('listening', 0, false);
     led.style.background = '#58a6ff';
     document.getElementById('previewPhase').textContent = 'phase: listening (interrupted)';
+  }});
+
+  let keysHidden = false;
+  let wheelsStalled = false;
+  async function deskAction(body) {{
+    const r = await postJson('/desk/action', body);
+    const e = r && r.desk ? r.desk.world_epoch : '?';
+    document.getElementById('deskInfo').textContent = `desk: epoch ${{e}}`;
+  }}
+  document.getElementById('deskMoveKeys').addEventListener('click', () =>
+    deskAction({{ action: 'move_object', name: 'red keys', x_mm: 520, y_mm: 240 }}));
+  document.getElementById('deskHideKeys').addEventListener('click', () => {{
+    keysHidden = !keysHidden;
+    deskAction({{ action: 'set_occluded', name: 'red keys', occluded: keysHidden }});
+  }});
+  document.getElementById('deskStallBtn').addEventListener('click', () => {{
+    wheelsStalled = !wheelsStalled;
+    deskAction({{ action: 'set_wheel_stall', stalled: wheelsStalled }});
+  }});
+  document.getElementById('deskResetBtn').addEventListener('click', () => {{
+    keysHidden = false; wheelsStalled = false;
+    deskAction({{ action: 'reset', scene: 'default' }});
   }});
 
   document.getElementById('browserMicBtn').addEventListener('click', async () => {{
@@ -706,3 +769,101 @@ def register_virtual_ui_routes(
             "rms": round(receipt.rms, 2),
             "speech_detected": receipt.speech_detected,
         }
+
+    @app.get("/ui/api/pet/{robot_id}/desk")
+    async def ui_desk_state(robot_id: str, request: Request):
+        _require_valid_session(request, store, require_csrf=False)
+        require_configured_robot(settings, robot_id)
+        if settings.mode != "simulation":
+            raise HTTPException(409, "Virtual desk controls unavailable in hardware mode")
+        world = getattr(app.state.runtime, "desk_world", None)
+        if world is None:
+            raise HTTPException(503, "Virtual desk unavailable")
+        sessions = getattr(app.state.runtime, "device_sessions", None)
+        active = sessions.current(robot_id) if sessions is not None else None
+        return {
+            "robot_id": robot_id,
+            "desk": world.truth_snapshot(),
+            "session": (
+                {
+                    "device_id": active.device_id,
+                    "session_epoch": active.session_epoch,
+                    "provenance_source": active.provenance_source,
+                }
+                if active is not None
+                else None
+            ),
+        }
+
+    @app.post("/ui/api/pet/{robot_id}/desk/action")
+    async def ui_desk_action(
+        robot_id: str, request: Request, payload: _UIDeskActionPayload,
+    ):
+        from .virtual_desk import DeskObstacle
+
+        _require_valid_session(request, store, require_csrf=True)
+        require_configured_robot(settings, robot_id)
+        if settings.mode != "simulation":
+            raise HTTPException(409, "Virtual desk controls unavailable in hardware mode")
+        rt = app.state.runtime
+        world = getattr(rt, "desk_world", None)
+        if world is None:
+            raise HTTPException(503, "Virtual desk unavailable")
+        try:
+            act = payload.action
+            if act == "move_object":
+                if not payload.name or payload.x_mm is None or payload.y_mm is None:
+                    raise HTTPException(422, "move_object requires name, x_mm, y_mm")
+                world.move_object(payload.name, payload.x_mm, payload.y_mm)
+            elif act == "set_occluded":
+                if not payload.name or payload.occluded is None:
+                    raise HTTPException(422, "set_occluded requires name and occluded")
+                world.set_occluded(payload.name, payload.occluded)
+            elif act == "add_obstacle":
+                if (
+                    not payload.name
+                    or payload.x_mm is None
+                    or payload.y_mm is None
+                    or payload.width_mm is None
+                    or payload.height_mm is None
+                ):
+                    raise HTTPException(
+                        422, "add_obstacle requires name, x_mm, y_mm, width_mm, height_mm",
+                    )
+                world.add_obstacle(
+                    DeskObstacle(
+                        payload.name,
+                        payload.x_mm,
+                        payload.y_mm,
+                        payload.width_mm,
+                        payload.height_mm,
+                    )
+                )
+            elif act == "remove_obstacle":
+                if not payload.name:
+                    raise HTTPException(422, "remove_obstacle requires name")
+                world.remove_obstacle(payload.name)
+            elif act == "set_wheel_stall":
+                world.set_wheel_stall(bool(payload.stalled))
+            elif act == "set_lifted":
+                world.set_lifted(bool(payload.lifted))
+            elif act == "set_dock_state":
+                world.set_dock_state(
+                    ir_active=payload.ir_active,
+                    contact=payload.contact,
+                    seated=payload.seated,
+                    charging_current_ma=payload.charging_current_ma,
+                    observing=payload.observing,
+                )
+            elif act == "reset":
+                world.reset(payload.scene or "default")
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        media = getattr(rt, "virtual_media", None)
+        if media is not None:
+            st = media.status(robot_id, vision_model=settings.vision_model)
+            if st.get("source") == "virtual_desk" and st.get("camera_enabled"):
+                jpeg = world.render_pet_camera()
+                with contextlib.suppress(PermissionError, ValueError):
+                    media.ingest_frame(robot_id, jpeg, source="virtual_desk")
+        return {"ok": True, "robot_id": robot_id, "desk": world.truth_snapshot()}
