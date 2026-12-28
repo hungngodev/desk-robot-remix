@@ -15368,7 +15368,7 @@ async def test_observe_sound_event_rejects_bad_timestamps_before_mutation_and_ho
             "robot-01", "sound_clap", description="fresh", received_at=now - 0.5,
         )
         assert state.last_initiative_suppression == "observation_not_stored"
-        assert state.events == 1 and state.last_event == "fresh"
+        assert state.events == 1 and pet.state_snapshot("robot-01").last_event == "fresh"
     finally:
         state.enabled = False
         await pet.close()
