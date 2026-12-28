@@ -1027,6 +1027,89 @@ async def test_ui_real_speaker_only_confirms_current_playback(tmp_path, monkeypa
                 assert (await client.post(url, headers=hdr, json=done)).status_code == 409
 
 
+@pytest.mark.parametrize("take_before_stop", [False, True], ids=["unclaimed", "taken"])
+async def test_ui_stop_retires_a_directed_reply(tmp_path, monkeypatch, take_before_stop):
+    _set_env_tokens(monkeypatch)
+    app = create_app(_make_settings(tmp_path))
+    wav_bytes = BytesIO()
+    with wave.open(wav_bytes, "wb") as audio:
+        audio.setparams((1, 2, 16000, 0, "NONE", ""))
+        audio.writeframes(bytes(320))
+    ready = asyncio.Event()
+    choices = []
+    synthesized = []
+
+    class Planner:
+        async def decide(self, context, tools, *, turn_generation=0):
+            text = context["text"]
+            choices.append(text)
+            return BrainDecision(action="speak", text=text, turn_generation=turn_generation)
+
+    async def synth(request):
+        synthesized.append(json.loads(request.content)["input"])
+        ready.set()
+        return httpx.Response(200, content=wav_bytes.getvalue())
+
+    async with _open_app(app) as (rt, client), httpx.AsyncClient(
+        transport=httpx.MockTransport(synth), trust_env=False,
+    ) as server:
+        headers = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui((await client.get("/ui")).text)}
+        robot = "robot-01"
+        api = f"/ui/api/pet/{robot}"
+        playback = api + "/playback"
+        speaker = rt.conversation.speaker
+        speaker.client = server
+        rt.conversation.chat = Planner()
+
+        async def ask(event_id, text):
+            return await client.post(
+                api + "/turn", headers=headers, json={"text": text, "event_id": event_id},
+            )
+
+        pending = [asyncio.create_task(ask("old-browser-turn", "Old reply."))]
+        try:
+            await asyncio.wait_for(ready.wait(), 2)
+            key = (await client.get(api + "/state")).json()["playback_key"]
+            assert key and speaker.last_playback_receipt_for(robot).status == "admitted"
+            if take_before_stop:
+                first_take = await client.post(playback, headers=headers, json={"key": key})
+                assert base64.b64decode(first_take.json()["wav"]) == wav_bytes.getvalue()
+                assert speaker.last_playback_receipt_for(robot).status == "transmitted"
+            assert (await client.post(api + "/stop", headers=headers)).status_code == 200
+            for payload in ({"key": key}, {"key": key, "played": True}):
+                result = await client.post(playback, headers=headers, json=payload)
+                assert result.status_code == 409 and "wav" not in result.json()
+
+            receipt = speaker.last_playback_receipt_for(robot)
+            assert receipt.status == "aborted" and not receipt.confirmed
+            origin = await asyncio.wait_for(pending[0], 2)
+            replay = await ask("old-browser-turn", "Old reply.")
+            assert origin.status_code == replay.status_code == 200
+            assert origin.json() == replay.json()
+            assert origin.json()["action"] == "silence" and not origin.json()["text"]
+
+            ready.clear()
+            pending.append(asyncio.create_task(ask("new-browser-turn", "New reply.")))
+            await asyncio.wait_for(ready.wait(), 2)
+            fresh_key = (await client.get(api + "/state")).json()["playback_key"]
+            assert fresh_key and fresh_key != key
+            taken = await client.post(playback, headers=headers, json={"key": fresh_key})
+            assert base64.b64decode(taken.json()["wav"]) == wav_bytes.getvalue()
+            acknowledged = await client.post(
+                playback, headers=headers, json={"key": fresh_key, "played": True},
+            )
+            assert acknowledged.status_code == 200
+            fresh = await asyncio.wait_for(pending[-1], 2)
+            assert fresh.status_code == 200 and fresh.json()["text"] == "New reply."
+            assert speaker.last_playback_confirmed_for(robot)
+            assert choices == synthesized == ["Old reply.", "New reply."]
+        finally:
+            for task in pending:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+
+
 async def test_ui_local_recognition_respects_mic_grant(tmp_path, monkeypatch):
     _set_env_tokens(monkeypatch)
     app = create_app(_make_settings(tmp_path))
