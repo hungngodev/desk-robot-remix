@@ -25,7 +25,11 @@ from .brain_arbiter import (
 )
 from .config import is_local_endpoint, mac_local_hhmm
 from .expression_policy import ExpressionStyle, model_mood_event
-from .memory import voice_recall_local_window, voice_recall_scope
+from .memory import (
+    ProjectRevisionConflict,
+    voice_recall_local_window,
+    voice_recall_scope,
+)
 from .pet_proactive import (
     PROACTIVE_DEFAULT_TOOLS,
     NoFreshProactiveEvidence,
@@ -310,31 +314,79 @@ def load_behavior_constraints(host: Any, robot_id: str) -> Any:
 
 
 def _load_local_active_ideas(
-    host: Any, robot_id: str, *, skip_expire: bool = False,
+    host: Any,
+    robot_id: str,
+    *,
+    query_text: str = "",
+    skip_expire: bool = False,
+    now: float | None = None,
 ) -> list[dict[str, object]]:
     memory = getattr(host, "memory", None)
     if memory is None:
         return []
+    ts = time.time() if now is None else float(now)
     expire_ideas = getattr(memory, "expire_ideas", None)
     list_ideas = getattr(memory, "list_active_ideas", None)
     if not skip_expire and callable(expire_ideas):
         try:
-            expire_ideas(robot_id)
+            expire_ideas(robot_id, now=ts)
         except Exception:
             pass
-    if callable(list_ideas):
-        try:
-            return [
-                {
-                    "id": idea.id,
-                    "summary": idea.summary[:160],
-                    "context_tags": list(getattr(idea, "context_tags", ())),
-                }
-                for idea in list_ideas(robot_id)[:5]
-            ]
-        except Exception:
-            return []
-    return []
+    if not callable(list_ideas):
+        return []
+    try:
+        items = list(list_ideas(robot_id, now=ts))
+    except Exception:
+        return []
+    q_tokens = intent_tokens(query_text)
+
+    def _sort_key(idea: Any) -> tuple[int, int, float, float]:
+        rec = getattr(idea, "reconsider_at", None)
+        due_now = 0 if (rec is not None and float(rec) <= ts) else 1
+        i_tokens = intent_tokens(str(getattr(idea, "summary", "")))
+        for tag in getattr(idea, "context_tags", ()):
+            i_tokens = i_tokens | intent_tokens(str(tag))
+        overlap = -len(q_tokens & i_tokens) if q_tokens else 0
+        upcoming = float(rec) if (rec is not None and float(rec) > ts) else float("inf")
+        newest = -float(getattr(idea, "created_at", 0.0))
+        return (due_now, overlap, upcoming, newest)
+
+    items.sort(key=_sort_key)
+    return [
+        {
+            "id": idea.id,
+            "summary": idea.summary[:160],
+            "context_tags": list(getattr(idea, "context_tags", ())),
+            "reconsider_at": getattr(idea, "reconsider_at", None),
+            "expires_at": getattr(idea, "expires_at", None),
+        }
+        for idea in items[:5]
+    ]
+
+
+def _load_local_active_projects(host: Any, robot_id: str) -> list[dict[str, object]]:
+    memory = getattr(host, "memory", None)
+    list_projects = getattr(memory, "list_projects", None) if memory is not None else None
+    if not callable(list_projects):
+        return []
+    try:
+        projects = list_projects(robot_id, states=("active", "paused"))
+    except Exception:
+        return []
+    return [
+        {
+            "id": p.id,
+            "revision": p.revision,
+            "title": p.title,
+            "summary": p.summary[:160],
+            "last_verified_step": p.last_verified_step[:160],
+            "next_experiment": p.next_experiment[:160],
+            "evidence_source": p.evidence_source,
+            "state": p.state,
+            "reconsider_at": p.reconsider_at,
+        }
+        for p in projects[:5]
+    ]
 
 
 def _load_local_active_intents(host: Any, robot_id: str) -> list[dict[str, object]]:
@@ -525,9 +577,17 @@ def build_working_context(
                 {"kind": k, "description": d}
                 for k, d, _ in list(recent_actions)[-5:]
             ]
-        ideas = _load_local_active_ideas(host, robot_id, skip_expire=skip_expire_ideas)
+        ideas = _load_local_active_ideas(
+            host,
+            robot_id,
+            query_text=f"{text} {active_target or ''}",
+            skip_expire=skip_expire_ideas,
+        )
         if ideas:
             raw["ideas"] = ideas
+        projects = _load_local_active_projects(host, robot_id)
+        if projects:
+            raw["active_projects"] = projects
         intents = _load_local_active_intents(host, robot_id)
         if intents:
             raw["standing_intents"] = intents
@@ -1362,9 +1422,16 @@ def build_active_tool_registry(
             tuple(str(t)[:32] for t in raw_tags if isinstance(t, str) and t.strip())
             if isinstance(raw_tags, (list, tuple)) else None
         )
+        reconsider_raw = call.arguments.get("reconsider_at")
+        reconsider_present = "reconsider_at" in call.arguments
+        reconsider_val = (
+            float(reconsider_raw)
+            if type(reconsider_raw) in (int, float)
+            else (None if reconsider_present else ...)
+        )
         if op in ("retire", "dismiss"):
             idea_id = str(call.arguments.get("idea_id") or "").strip()
-            dismissed = host.memory.dismiss_idea(idea_id)
+            dismissed = host.memory.dismiss_idea(idea_id, robot_id=robot_id)
             return {
                 "retired": dismissed is not None,
                 "idea_id": idea_id,
@@ -1387,25 +1454,129 @@ def build_active_tool_registry(
             )
             revisited = revisit_fn(
                 idea_id,
+                robot_id=robot_id,
                 summary=summary,
                 context_tags=tags,
                 extend_ttl_s=extend_ttl_s,
+                reconsider_at=reconsider_val,
             )
             return {
                 "revisited": revisited is not None,
                 "idea_id": idea_id,
                 "state": revisited.state if revisited is not None else None,
+                "expires_at": revisited.expires_at if revisited is not None else None,
+                "reconsider_at": revisited.reconsider_at if revisited is not None else None,
+            }
+        if op == "promote_project":
+            title = str(call.arguments.get("title") or "").strip()[:120]
+            summary = str(call.arguments.get("summary") or "").strip()[:240]
+            origin_idea = call.arguments.get("idea_id")
+            proj = host.memory.create_project(
+                robot_id,
+                title,
+                summary,
+                last_verified_step=str(call.arguments.get("last_verified_step") or "")[:240],
+                next_experiment=str(call.arguments.get("next_experiment") or "")[:240],
+                origin_idea_id=(
+                    str(origin_idea).strip()
+                    if isinstance(origin_idea, str) and origin_idea.strip()
+                    else None
+                ),
+                source_event_id=_valid_event_id(turn.source_event_id),
+                reconsider_at=(
+                    float(reconsider_raw) if type(reconsider_raw) in (int, float) else None
+                ),
+            )
+            return {
+                "created": True,
+                "project_id": proj.id,
+                "revision": proj.revision,
+                "state": proj.state,
+            }
+        if op in ("update_project", "pause_project"):
+            project_id = str(call.arguments.get("project_id") or "").strip()
+            existing = host.memory.get_project(robot_id, project_id)
+            if existing is None:
+                return {
+                    "updated": False,
+                    "project_id": project_id,
+                    "error": "project_not_found_for_robot",
+                }
+            exp_rev_raw = call.arguments.get("expected_revision")
+            exp_rev = (
+                exp_rev_raw if type(exp_rev_raw) is int else existing.revision
+            )
+            try:
+                updated = host.memory.update_project(
+                    robot_id,
+                    project_id,
+                    exp_rev,
+                    title=(
+                        str(call.arguments["title"]).strip()[:120]
+                        if isinstance(call.arguments.get("title"), str)
+                        and call.arguments["title"].strip()
+                        else None
+                    ),
+                    summary=(
+                        str(call.arguments["summary"]).strip()[:240]
+                        if isinstance(call.arguments.get("summary"), str)
+                        else None
+                    ),
+                    last_verified_step=(
+                        str(call.arguments["last_verified_step"]).strip()[:240]
+                        if isinstance(call.arguments.get("last_verified_step"), str)
+                        else None
+                    ),
+                    next_experiment=(
+                        str(call.arguments["next_experiment"]).strip()[:240]
+                        if isinstance(call.arguments.get("next_experiment"), str)
+                        else None
+                    ),
+                    state="paused" if op == "pause_project" else None,
+                    reconsider_at=reconsider_val,
+                )
+            except ProjectRevisionConflict as exc:
+                return {
+                    "updated": False,
+                    "conflict": True,
+                    "project_id": project_id,
+                    "error": str(exc),
+                }
+            return {
+                "updated": True,
+                "project_id": updated.id,
+                "revision": updated.revision,
+                "state": updated.state,
+            }
+        if op == "retire_project":
+            project_id = str(call.arguments.get("project_id") or "").strip()
+            retired = host.memory.retire_project(robot_id, project_id)
+            return {
+                "retired": retired is not None,
+                "project_id": project_id,
+                "state": retired.state if retired is not None else None,
             }
         summary = str(call.arguments.get("summary") or "").strip()[:240]
         if not summary:
             raise ValueError("idea op='save' requires non-empty summary")
+        ttl_raw = call.arguments.get("ttl_s")
+        ttl_s = float(ttl_raw) if type(ttl_raw) in (int, float) else 3600.0
         saved = host.memory.save_idea(
             robot_id,
             summary,
             context_tags=tags or (),
+            ttl_s=ttl_s,
+            reconsider_at=(
+                float(reconsider_raw) if type(reconsider_raw) in (int, float) else None
+            ),
             source_event_id=_valid_event_id(turn.source_event_id),
         )
-        return {"saved": True, "idea_id": saved.id, "state": saved.state}
+        return {
+            "saved": True,
+            "idea_id": saved.id,
+            "state": saved.state,
+            "reconsider_at": saved.reconsider_at,
+        }
 
     async def handle_approach(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
         if not approach_motion_ready(host, robot_id):
