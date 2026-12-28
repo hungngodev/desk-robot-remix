@@ -566,7 +566,7 @@ def register_pet_routes(
         active_runtime, active_settings, memory = _resolve_runtime_and_settings(
             app, runtime, settings,
         )
-        _require_robot(active_settings, memory, robot_id)
+        robot = _require_robot(active_settings, memory, robot_id)
         pet = getattr(active_runtime, "pet", None)
         run_turn = getattr(pet, "run_brain_turn", None)
         if pet is None or not callable(run_turn):
@@ -586,11 +586,15 @@ def register_pet_routes(
         else:
             turn_gen = 0
             active_target = request.active_target
-        owner_dev = getattr(owner, "device_id", "")
-        owner_gen = getattr(owner, "generation", "")
-        device_session_id = (
-            f"{owner_dev}:{owner_gen}" if owner_dev != "" or owner_gen != "" else None
-        )
+        if isinstance(owner, tuple) and len(owner) == 6:
+            dev_id = getattr(robot, "device_id", "") or robot_id
+            device_session_id = f"{dev_id}:{owner[4]}:{owner[2]}"
+        else:
+            owner_dev = getattr(owner, "device_id", "")
+            owner_gen = getattr(owner, "generation", "")
+            device_session_id = (
+                f"{owner_dev}:{owner_gen}" if owner_dev != "" or owner_gen != "" else None
+            )
 
         def _session_still_valid() -> bool:
             try:
