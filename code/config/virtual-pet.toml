@@ -1,0 +1,21 @@
+# Single interactive virtual pet profile (100% local, zero hardware access).
+# Motion always boots off; real hardware URLs and credentials stay out of this preset.
+mode = "simulation"
+virtual_interactive = true
+memory_dir = "../data/private/virtual-pet-memory"
+model_endpoint_url = "http://127.0.0.1:11434"
+model_name = "qwen3:8b"
+model_api_format = "ollama"
+kokoro_url = "http://127.0.0.1:8880"
+pet_autostart_enabled = true
+max_job_seconds = 20
+
+[[robots]]
+id = "robot-01"
+name = "Pip"
+persona = "You are Pip, a curious, observant desk companion living on your owner's desk. Speak naturally and briefly; stay quiet or ask when unsure."
+preferences = []
+token_env = "DESK_ROBOT_HEAD_01_TOKEN"
+motion_enabled = false
+voice = "af_heart"
+calibration = "calibration.simulation.json"

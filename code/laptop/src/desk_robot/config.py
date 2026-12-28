@@ -301,6 +301,11 @@ class Settings(BaseModel):
     _fleet_auto_fanout_consent_generation: int = PrivateAttr(default=0)
     robots: list[RobotConfig]
     mode: Literal["hardware", "simulation"] = "hardware"
+    virtual_interactive: StrictBool = False
+    chat_backend: Literal["auto", "simulated", "local_model"] = "auto"
+    speaker_backend: Literal["auto", "simulated", "kokoro", "virtual"] = "auto"
+    scene_backend: Literal["auto", "simulated", "local_vlm"] = "auto"
+    vision_backend: Literal["auto", "simulated", "yolo"] = "auto"
     coordinator_token_env: CredentialEnvName = "DESK_ROBOT_API_TOKEN"
     tools_token_env: CredentialEnvName = "DESK_ROBOT_TOOL_TOKEN"
     model_endpoint_url: str = DEFAULT_MODEL_ENDPOINT_URL
@@ -372,7 +377,12 @@ class Settings(BaseModel):
 
     def model_post_init(self, __context: object) -> None:
         if self.mode == "simulation" and "memory_dir" not in self.model_fields_set:
-            object.__setattr__(self, "memory_dir", Path("../data/private/simulation-memory"))
+            default_dir = (
+                "../data/private/virtual-pet-memory"
+                if self.virtual_interactive
+                else "../data/private/simulation-memory"
+            )
+            object.__setattr__(self, "memory_dir", Path(default_dir))
         # A boot-time live grant also needs a local monotonic admission fence.
         if self.voice_vision_tools_enabled:
             self._camera_consent_started_at = time.monotonic()
@@ -385,6 +395,21 @@ class Settings(BaseModel):
     def unique_ids(self):
         _require_service_url(self.model_endpoint_url, "model_endpoint_url")
         if self.mode == "hardware":
+            if (
+                self.virtual_interactive
+                or "simulated" in (
+                    self.chat_backend,
+                    self.speaker_backend,
+                    self.scene_backend,
+                    self.vision_backend,
+                )
+                or self.speaker_backend == "virtual"
+            ):
+                raise ValueError(
+                    "Hardware mode cannot enable simulated or virtual interactive overrides"
+                )
+            _require_service_url(self.kokoro_url, "kokoro_url")
+        elif self.virtual_interactive or self.speaker_backend in ("kokoro", "virtual"):
             _require_service_url(self.kokoro_url, "kokoro_url")
         if any(robot.device_id for robot in self.robots):
             _require_service_url(self.speech_bridge_url, "speech_bridge_url")

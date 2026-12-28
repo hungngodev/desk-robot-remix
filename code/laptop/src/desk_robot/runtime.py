@@ -22,6 +22,7 @@ from .operations import bounded_head_reply as _bounded_head_reply
 from .pet import PetController
 from .room_station import RoomObservation, RoomSerialFeed, fresh_room_summary
 from .simulator import (
+    LocalVirtualSpeaker,
     SimulatedChat,
     SimulatedHead,
     SimulatedScene,
@@ -85,20 +86,32 @@ class Runtime:
     tool_scheduler: AsyncToolScheduler | None = None
 
     @classmethod
-    async def create(cls, settings: Settings) -> Runtime:
+    async def create(
+        cls,
+        settings: Settings,
+        *,
+        heads: dict | None = None,
+        chat=None,
+        speaker=None,
+        scene=None,
+        vision=None,
+    ) -> Runtime:
         """Initialize durable memory off-loop before constructing async owners."""
         memory = await asyncio.to_thread(
             MemoryStore, settings.memory_dir, [r.id for r in settings.robots],
         )
-        return cls(settings, memory=memory)
+        return cls(
+            settings,
+            memory=memory,
+            heads=heads,
+            chat=chat,
+            speaker=speaker,
+            scene=scene,
+            vision=vision,
+        )
 
-    def __init__(self, settings: Settings, *, memory: MemoryStore | None = None):
-        self.settings = settings
-        # This shared client carries head, voice and model credentials.
-        # Ambient system proxies must not intercept private Mac/LAN traffic.
-        self.client = httpx.AsyncClient(trust_env=False)
-        self._camera_permission_tasks: set[asyncio.Task] = set()
-        self._camera_revoke_unconfirmed: set[str] = set()
+    @staticmethod
+    def _build_heads(settings: Settings, client: httpx.AsyncClient) -> dict:
         if settings.mode == "simulation":
             def _sim_head(robot) -> SimulatedHead:
                 if robot.calibration is None:
@@ -117,34 +130,92 @@ class Runtime:
                     lift_up=cal.lift_up,
                 )
 
-            heads = {r.id: _sim_head(r) for r in settings.robots}
-            vision, chat, speaker = SimulationVision(), SimulatedChat(), SimulatedSpeaker()
-            scene = SimulatedScene()
-        else:
-            heads = {
-                r.id: HttpHead(
-                    r, self.client, strict_capture=True, require_body_protocol=True,
-                    camera_grant=lambda: (
-                        settings.camera_consent_generation, settings.voice_vision_tools_enabled,
-                    ),
-                )
-                for r in settings.robots
-            }
-            vision = YoloWorldVision(
-                settings.vision_weights,
-                expected_sha256=getattr(settings, "vision_weights_sha256", None),
+            return {r.id: _sim_head(r) for r in settings.robots}
+        return {
+            r.id: HttpHead(
+                r, client, strict_capture=True, require_body_protocol=True,
+                camera_grant=lambda: (
+                    settings.camera_consent_generation, settings.voice_vision_tools_enabled,
+                ),
             )
-            chat = OllamaChat(settings, self.client)
-            speaker = KokoroHeadSpeaker(
+            for r in settings.robots
+        }
+
+    @staticmethod
+    def _build_chat(settings: Settings, client: httpx.AsyncClient):
+        choice = settings.chat_backend
+        if choice == "local_model" or (
+            choice == "auto" and (settings.mode == "hardware" or settings.virtual_interactive)
+        ):
+            return OllamaChat(settings, client)
+        return SimulatedChat()
+
+    @staticmethod
+    def _build_speaker(settings: Settings, client: httpx.AsyncClient, heads: dict):
+        choice = settings.speaker_backend
+        if choice == "kokoro" or (choice == "auto" and settings.mode == "hardware"):
+            return KokoroHeadSpeaker(
                 settings,
-                self.client,
+                client,
                 require_head_drain_receipt=True,
                 heads=heads,
                 playback_confirm_timeout_s=1.5,
             )
-            scene = OllamaScene(
-                self.client, url=settings.model_endpoint_url, model=settings.vision_model,
+        if choice == "virtual" or (
+            choice == "auto" and settings.mode == "simulation" and settings.virtual_interactive
+        ):
+            return LocalVirtualSpeaker(settings, client)
+        return SimulatedSpeaker()
+
+    @staticmethod
+    def _build_scene(settings: Settings, client: httpx.AsyncClient):
+        choice = settings.scene_backend
+        if choice == "local_vlm" or (
+            choice == "auto"
+            and (
+                settings.mode == "hardware"
+                or (settings.virtual_interactive and bool(settings.vision_model.strip()))
             )
+        ):
+            return OllamaScene(
+                client, url=settings.model_endpoint_url, model=settings.vision_model,
+            )
+        return SimulatedScene()
+
+    @staticmethod
+    def _build_vision(settings: Settings):
+        choice = settings.vision_backend
+        if choice == "yolo" or (choice == "auto" and settings.mode == "hardware"):
+            return YoloWorldVision(
+                settings.vision_weights,
+                expected_sha256=getattr(settings, "vision_weights_sha256", None),
+            )
+        return SimulationVision()
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        memory: MemoryStore | None = None,
+        heads: dict | None = None,
+        chat=None,
+        speaker=None,
+        scene=None,
+        vision=None,
+    ):
+        self.settings = settings
+        # This shared client carries head, voice and model credentials.
+        # Ambient system proxies must not intercept private Mac/LAN traffic.
+        self.client = httpx.AsyncClient(trust_env=False)
+        self._camera_permission_tasks: set[asyncio.Task] = set()
+        self._camera_revoke_unconfirmed: set[str] = set()
+        heads = heads if heads is not None else self._build_heads(settings, self.client)
+        vision = vision if vision is not None else self._build_vision(settings)
+        chat = chat if chat is not None else self._build_chat(settings, self.client)
+        speaker = (
+            speaker if speaker is not None else self._build_speaker(settings, self.client, heads)
+        )
+        scene = scene if scene is not None else self._build_scene(settings, self.client)
         self.memory = (
             memory if memory is not None
             else MemoryStore(settings.memory_dir, [r.id for r in settings.robots])
