@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import socket
@@ -11,13 +12,15 @@ import sys
 import wave
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
-from desk_robot import cli
+from desk_robot import cli, vision
 from desk_robot.api import create_app
 from desk_robot.config import RobotConfig, Settings, load_settings
-from desk_robot.proactive_brain import BrainDecision, ToolCall
+from desk_robot.pet_brain import build_active_tool_registry
+from desk_robot.proactive_brain import BrainDecision, InteractionTurn, ToolCall, TurnState
 from desk_robot.runtime import Runtime
 from desk_robot.simulator import (
     LocalVirtualSpeaker,
@@ -422,6 +425,246 @@ def test_virtual_media_hub_validation_fault_isolation_and_source_fencing():
     assert fst["mic_available"] is True
     assert fst["typed_chat_available"] is True
     assert fst["face_available"] is True
+
+
+@pytest.mark.parametrize(
+    ("source", "invalidate_at", "change"),
+    [
+        ("virtual_desk", None, None),
+        ("webcam", None, None),
+        ("webcam", "decode", "source"),
+        ("webcam", "decode", "consent"),
+        ("virtual_desk", "response", "source"),
+        ("virtual_desk", "response", "consent"),
+        ("webcam", None, "vision_fault"),
+        ("webcam", None, "remote_endpoint"),
+        ("webcam", None, "not_selected"),
+    ],
+)
+async def test_virtual_look_uses_only_permitted_selected_jpeg(
+    source, invalidate_at, change, monkeypatch,
+):
+    robot_id = "robot-01"
+    hub = VirtualMediaHub([robot_id])
+    hub.set_source(robot_id, "none" if change == "not_selected" else source)
+    image = Image.new("RGB", (160, 120))
+    for i in range(0, 160, 20):
+        for j in range(0, 120, 20):
+            image.paste("black" if (i + j) % 40 else "white", (i, j, i + 20, j + 20))
+    buf = BytesIO()
+    image.save(buf, format="JPEG")
+    frame = hub.ingest_frame(robot_id, buf.getvalue(), source=source)
+
+    def invalidate() -> None:
+        if change == "source":
+            hub.set_source(robot_id, "none")
+            hub.set_source(robot_id, source)
+        elif change == "consent":
+            hub.set_camera_enabled(robot_id, False)
+            hub.set_camera_enabled(robot_id, True)
+        hub.ingest_frame(robot_id, _make_jpeg(), source=source)
+
+    validate = vision.validated_camera_sizes
+
+    async def validate_then_invalidate(*args, **kwargs):
+        sizes = await validate(*args, **kwargs)
+        if invalidate_at == "decode":
+            invalidate()
+        return sizes
+
+    monkeypatch.setattr(vision, "validated_camera_sizes", validate_then_invalidate)
+    submitted = []
+    description = "The blue keys are beside the red tape."
+    question = "Where are the blue keys?"
+
+    def respond(request):
+        payload = json.loads(request.content)
+        submitted.append(payload["messages"][0])
+        if invalidate_at == "response":
+            invalidate()
+        return httpx.Response(200, json={"message": {"content": json.dumps({
+            "answer": description, "visually_supported": True, "confidence": 0.9,
+        })}})
+
+    endpoint = "http://127.0.0.1:11434"
+    if change == "vision_fault":
+        hub.report_fault(robot_id, "vision_model", "unavailable")
+    if change == "remote_endpoint":
+        endpoint = "https://example.invalid"
+
+    turn_state = TurnState()
+    turn_state.on_human_speech_onset()
+    turn = InteractionTurn(robot_id, turn_state.generation, "human", question, is_directed=True)
+    call = ToolCall("look-1", "look", {"question": question}, turn_state.generation)
+
+    async def unexpected_fallback(*args):
+        raise AssertionError("look switched away from the selected virtual camera")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond), trust_env=False) as client:
+        host = SimpleNamespace(
+            settings=SimpleNamespace(
+                mode="simulation", model_endpoint_url=endpoint, vision_model="mock-vlm",
+            ),
+            states={robot_id: object()},
+            turn_states={robot_id: turn_state},
+            virtual_media=hub,
+            multimodal=SimpleNamespace(look=unexpected_fallback),
+            heads={robot_id: SimpleNamespace(snapshot=unexpected_fallback)},
+            scene=vision.OllamaScene(client, url=endpoint, model="mock-vlm"),
+        )
+        registry = build_active_tool_registry(host, robot_id)
+        result, = await registry.execute_batch([call], turn, turn_state, endpoint_url=endpoint)
+
+    should_submit = change is None or invalidate_at == "response"
+    assert len(submitted) == int(should_submit)
+    if submitted:
+        assert question in submitted[0]["content"]
+        assert submitted[0]["images"] == [base64.b64encode(frame.jpeg_bytes).decode("ascii")]
+    if invalidate_at or change == "not_selected":
+        assert result.status == "canceled"
+        assert result.error == "camera_consent_revoked_or_superseded"
+        assert result.data == {}
+    else:
+        assert result.ok
+        assert result.data["source"] == source
+        assert result.data["source_epoch"] == frame.source_epoch
+        assert result.data["captured"] is True
+        assert result.data["can_locate_on_virtual_desk"] is (source == "virtual_desk")
+        assert result.data["vision_model_configured"] is True
+        assert result.data["vlm_available"] is (change is None)
+        assert result.data.get("description") == (description if change is None else None)
+
+
+@pytest.mark.parametrize(
+    "stage", ["planner", "speech", "retry", "synthesis", "synthesis_error", "synthesis_cancel"],
+)
+async def test_virtual_look_retires_result_when_owner_revokes_before_delivery(tmp_path, stage):
+    robot_id = "robot-01"
+    question = "Where are the blue keys?"
+    description = "The blue keys are beside the red tape."
+    entered = asyncio.Event()
+    proceed = asyncio.Event()
+    settings = _virtual_settings(tmp_path, vision_model="mock-vlm")
+    speech_http = None
+    jpeg = _make_jpeg()
+
+    class PausedAudio(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"RI"
+            entered.set()
+            await proceed.wait()
+            if stage == "synthesis_error":
+                raise RuntimeError("unrelated audio provider failure")
+            yield b"FF"
+
+    def synthesize(request):
+        assert request.url.path == "/v1/audio/speech"
+        assert json.loads(request.content)["input"] == description
+        return httpx.Response(200, stream=PausedAudio())
+
+    if stage.startswith("synthesis"):
+        speech_http = httpx.AsyncClient(transport=httpx.MockTransport(synthesize), trust_env=False)
+        speaker = LocalVirtualSpeaker(settings, speech_http)
+    else:
+        speaker = SimulatedSpeaker(confirm_playback=True)
+
+    class Chat:
+        async def decide(self, context, tools, *, turn_generation):
+            results = context.get("tool_results") or []
+            if not results:
+                return BrainDecision(
+                    action="tool", tool_calls=(
+                        ToolCall("look", "look", {"question": question}, turn_generation),
+                    ),
+                )
+            seen = results[0]["data"].get("description")
+            if stage == "planner":
+                entered.set()
+                await proceed.wait()
+            return BrainDecision(action="speak", text=seen or "I couldn't tell from that image.")
+
+    async def answer(prompt, frames):
+        assert prompt == question
+        assert frames == [jpeg]
+        return description
+
+    rt = Runtime(settings, chat=Chat(), speaker=speaker, scene=SimpleNamespace(answer=answer))
+    media = rt.virtual_media
+    media.ingest_frame(robot_id, jpeg, source="virtual_desk")
+    turn = InteractionTurn(
+        robot_id, 0, "human", question, is_directed=True, source_event_id="look-virtual",
+    )
+    lock = rt.conversation.session_lock
+    running = []
+    try:
+        if stage == "retry":
+            first = await rt.pet.run_brain_turn(robot_id, turn)
+            assert first.text == description
+            assert first.tool_results[0]["data"]["description"] == description
+            assert await rt.pet.run_brain_turn(robot_id, turn) == first
+            media.set_source(robot_id, "none")
+            decisions = [await rt.pet.run_brain_turn(robot_id, turn)]
+            assert speaker.spoken == [(robot_id, description)]
+        else:
+            say = rt.conversation.say_proactive
+
+            async def queued_speech(*args, **kwargs):
+                if stage == "speech":
+                    entered.set()
+                return await say(*args, **kwargs)
+
+            rt.conversation.say_proactive = queued_speech
+            if stage == "speech":
+                await lock.acquire()
+            running.append(asyncio.create_task(rt.pet.run_brain_turn(robot_id, turn)))
+            await asyncio.wait_for(entered.wait(), timeout=5.0)
+            joined = asyncio.Event()
+
+            async def join_turn():
+                joined.set()
+                return await rt.pet.run_brain_turn(robot_id, turn)
+
+            running.append(asyncio.create_task(join_turn()))
+            await joined.wait()
+            media.set_camera_enabled(robot_id, False)
+            media.set_camera_enabled(robot_id, True)
+            if stage == "synthesis_cancel":
+                running[0].cancel()
+            proceed.set()
+            if stage == "speech":
+                lock.release()
+            decisions = await asyncio.gather(*running, return_exceptions=True)
+            assert speaker.spoken == []
+            if stage == "synthesis":
+                receipt = speaker.last_playback_receipt_for(robot_id)
+                assert receipt.status == "aborted"
+                assert receipt.confirmed is False
+            if stage == "synthesis_error":
+                assert all(
+                    type(decision) is RuntimeError
+                    and str(decision) == "unrelated audio provider failure"
+                    for decision in decisions
+                ), decisions
+                return
+            if stage == "synthesis_cancel":
+                assert all(
+                    isinstance(decision, asyncio.CancelledError) for decision in decisions
+                ), decisions
+                return
+        for decision in decisions:
+            assert isinstance(decision, BrainDecision), decision
+            assert decision.action == "silence"
+            assert not decision.text
+            assert not decision.tool_results
+    finally:
+        proceed.set()
+        if stage == "speech" and lock.locked():
+            lock.release()
+        if running:
+            await asyncio.gather(*running, return_exceptions=True)
+        await rt.close()
+        if speech_http is not None:
+            await speech_http.aclose()
 
 
 def test_http_media_endpoints_validate_and_isolate_webcam_frame(tmp_path, monkeypatch):
