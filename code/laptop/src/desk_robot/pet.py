@@ -578,6 +578,9 @@ class PetState:
     gate: VisualChangeGate = field(default_factory=VisualChangeGate, repr=False)
     receptivity_snapshot: ReceptivitySnapshot | None = field(default=None, repr=False)
     receptivity_epoch: int = 0
+    recent_user_actions: deque[tuple[str, str, float]] = field(
+        default_factory=lambda: deque(maxlen=12), repr=False,
+    )
 
     def suppress_initiative(self, reason: str, *, legacy_reason: str | None = None) -> None:
         """Record one rejected candidate; preserve the established status contract."""
@@ -3163,6 +3166,17 @@ class PetController:
         ):
             self._event_kinds[event_key] = now
         direct_interaction = not camera_derived and change.kind in _DIRECT_INTERACTION_KINDS
+        if direct_interaction:
+            desc = change.description[:120]
+            prev_action = state.recent_user_actions[-1] if state.recent_user_actions else None
+            is_bounce = (
+                prev_action is not None
+                and prev_action[0] == change.kind
+                and prev_action[1] == desc
+                and 0.0 <= now - prev_action[2] < 0.05
+            )
+            if not is_bounce:
+                state.recent_user_actions.append((change.kind, desc, now))
         # Mac deep_focus is advisory context only; explicit TimedQuiet stays binding.
         quiet_reason = _first_veto(
             ("manual_quiet", lambda: bool(getattr(state, "quiet", False))),

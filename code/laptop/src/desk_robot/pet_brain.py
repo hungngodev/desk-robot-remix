@@ -519,6 +519,12 @@ def build_working_context(
             raw["mac_attention_advisory"] = mac_attention.as_advisory_dict()
         if habits:
             raw["habits"] = list(habits)
+        recent_actions = getattr(state, "recent_user_actions", ())
+        if recent_actions:
+            raw["recent_user_actions"] = [
+                {"kind": k, "description": d}
+                for k, d, _ in list(recent_actions)[-5:]
+            ]
         ideas = _load_local_active_ideas(host, robot_id, skip_expire=skip_expire_ideas)
         if ideas:
             raw["ideas"] = ideas

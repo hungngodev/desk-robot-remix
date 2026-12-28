@@ -88,6 +88,7 @@ PRIVATE_CONTEXT_KEYS: frozenset[str] = frozenset({
     "mac_context",
     "mac_attention_advisory",
     "interaction_cues",
+    "recent_user_actions",
 })
 PRIVATE_HISTORY_MARKERS: tuple[str, ...] = (
     "opt-in private past memory",
