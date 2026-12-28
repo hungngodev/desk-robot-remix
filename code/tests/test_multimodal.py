@@ -1094,7 +1094,7 @@ async def test_delayed_sensor_callback_keeps_receipt_age_and_cannot_resurrect_ed
         assert not visual.hub.event_history["robot-01"]
         visual.sensor_event("robot-01", "handling_tilt", now - 3)
         assert list(visual.hub.event_history["robot-01"]) == [
-            ("handling_tilt", now - 3),
+            ("handling_tilt", now - 3, None),
         ]
         timeline = visual.hub.interaction_timeline("robot-01", now)
         assert timeline[0]["age_ms"] == 3000
@@ -5227,9 +5227,9 @@ def test_timeline_retained_edges_keep_original_age_and_priority(evicted):
     hub.latest_safety_fault_detail[robot] = "cliff"
     hub.latest_direct_interaction[robot] = edges[1]
     hub.voice_started_at[robot] = stamp
-    hub.event_history[robot].extend(edges)
+    hub.event_history[robot].extend((*edge, None) for edge in edges)
     if evicted:
-        hub.event_history[robot].extend([("handling_shake", stamp + 0.25)] * 12)
+        hub.event_history[robot].extend([("handling_shake", stamp + 0.25, None)] * 12)
     timeline = hub.interaction_timeline(robot, stamp + 8, limit=16)
     retained = [item for item in timeline if item["kind"] in {kind for kind, _ in edges}]
     assert [item["kind"] for item in retained] == [kind for kind, _ in edges]
