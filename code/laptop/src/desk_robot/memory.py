@@ -2869,7 +2869,21 @@ class MemoryStore:
                     (robot_id, source_event_id),
                 ).fetchone()
                 if existing is not None:
-                    return self._intent_from_row(existing)
+                    intent = self._intent_from_row(existing)
+                    if (
+                        intent.trigger_kind != trigger_kind
+                        or intent.trigger_query != clean_query
+                        or intent.message != clean_message
+                        or intent.deadline_at != deadline_val
+                        or intent.max_deliveries != max_deliveries
+                        or intent.scope != scope
+                        or (intent_id is not None and intent.id != resolved_id)
+                    ):
+                        raise ValueError(
+                            "This request already has a different reminder. "
+                            "Ask separately to create another."
+                        )
+                    return intent
             db.execute(
                 """INSERT INTO standing_intents (
                        id, robot_id, trigger_kind, trigger_query, message, state,
