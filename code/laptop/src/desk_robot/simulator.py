@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from copy import deepcopy
@@ -15,6 +17,7 @@ from PIL import Image, ImageDraw
 from .command_framing import drive_arguments, expected_ack, validate_command
 from .config import Settings, is_local_endpoint
 from .proactive_brain import ACTIVE_TOOLS, BrainDecision, ToolCall
+from .speech_adapters import PlaybackReceipt
 from .transport import HeadError
 from .vision import Detection, SceneChange
 
@@ -76,6 +79,7 @@ class SimulatedHead:
         self.expression_style: dict[str, object] | None = None
         self.provenance_source: str = "virtual"
         self.current_face: str = "neutral"
+        self.speech_envelope: float = 0.0
         self.face_events: list[tuple[str, float]] = []
         self._body_replay: dict | None = None
         # Synthetic floor classifications, not calibrated VL53L0X measurements.
@@ -290,6 +294,13 @@ class SimulatedHead:
         _append_bounded(self.face_events, (clean, time.monotonic()), self._max_history)
         return {"ok": True, "robot_id": self.id, "event": clean, "face": self.current_face}
 
+    def set_speech_envelope(self, level: float) -> float:
+        if type(level) not in (int, float) or not math.isfinite(float(level)):
+            raise ValueError("speech_envelope must be a finite number")
+        clamped = max(0.0, min(1.0, float(level)))
+        self.speech_envelope = clamped
+        return clamped
+
 
 class SimulationVision:
     async def detect(self, jpeg, label):
@@ -311,6 +322,7 @@ class SimulatedSpeaker:
     # Test-only capability: mirrors checks at the nonblocking simulated send.
     # It does not assert any physical decoder, DMA, or loudspeaker state.
     supports_permission_checks = True
+    supports_utterance_correlation = True
 
     def __init__(
         self,
@@ -322,29 +334,69 @@ class SimulatedSpeaker:
         self._confirm_playback = bool(confirm_playback)
         self.last_playback_confirmed = False
         self._last_playback_confirmed: dict[str, bool] = {}
+        self._last_playback_receipt: dict[str, PlaybackReceipt] = {}
         self.spoken = []
 
-    def last_playback_confirmed_for(self, robot_id: str) -> bool:
+    def last_playback_receipt_for(self, robot_id: str) -> PlaybackReceipt | None:
+        return self._last_playback_receipt.get(robot_id)
+
+    def last_playback_confirmed_for(
+        self, robot_id: str, *, utterance_id: str | None = None,
+    ) -> bool:
+        if utterance_id is not None:
+            receipt = self._last_playback_receipt.get(robot_id)
+            return (
+                receipt is not None
+                and receipt.utterance_id == utterance_id
+                and receipt.status == "completed"
+                and receipt.confirmed is True
+            )
         return self._last_playback_confirmed.get(robot_id, self.last_playback_confirmed) is True
 
     @asynccontextmanager
     async def session(self, robots):
         yield
 
-    async def say(self, robot, text, *, permission_check=None):
+    async def say(self, robot, text, *, permission_check=None, utterance_id: str | None = None):
         self.last_playback_confirmed = False
         self._last_playback_confirmed[robot.id] = False
+        utt_id = (
+            utterance_id
+            if isinstance(utterance_id, str) and utterance_id
+            else f"utt_{uuid.uuid4().hex[:12]}"
+        )
         if permission_check is not None and not permission_check():
+            self._last_playback_receipt[robot.id] = PlaybackReceipt(
+                utterance_id=utt_id,
+                robot_id=robot.id,
+                device_id=getattr(robot, "device_id", "") or robot.id,
+                boot_id=None,
+                before_seq=None,
+                after_seq=None,
+                status="aborted",
+                confirmed=False,
+            )
             raise RuntimeError("Simulated speech permission revoked")
         _append_bounded(self.spoken, (robot.id, text), self._max_history)
         self.last_playback_confirmed = self._confirm_playback
         self._last_playback_confirmed[robot.id] = self._confirm_playback
+        self._last_playback_receipt[robot.id] = PlaybackReceipt(
+            utterance_id=utt_id,
+            robot_id=robot.id,
+            device_id=getattr(robot, "device_id", "") or robot.id,
+            boot_id=None,
+            before_seq=None,
+            after_seq=None,
+            status="completed" if self._confirm_playback else "uncertain",
+            confirmed=self._confirm_playback,
+        )
 
 
 class LocalVirtualSpeaker:
     """Local-only virtual speaker optionally synthesizing via local Kokoro HTTP."""
 
     supports_permission_checks = True
+    supports_utterance_correlation = True
 
     def __init__(
         self,
@@ -359,13 +411,48 @@ class LocalVirtualSpeaker:
         self._max_history = _validate_max_history(max_history)
         self._synth_timeout_s = max(0.1, float(synth_timeout_s))
         self._last_playback_confirmed: dict[str, bool] = {}
+        self._last_playback_receipt: dict[str, PlaybackReceipt] = {}
+        self._active_utterance: dict[str, str] = {}
         self.spoken: list[dict[str, object]] = []
         self.active_robot: str | None = None
         self.audio_available: bool = False
+        self.muted: bool = False
+        self.disconnected: bool = False
         self._interrupted: set[str] = set()
 
-    def last_playback_confirmed_for(self, robot_id: str) -> bool:
+    def last_playback_receipt_for(self, robot_id: str) -> PlaybackReceipt | None:
+        return self._last_playback_receipt.get(robot_id)
+
+    def last_playback_confirmed_for(
+        self, robot_id: str, *, utterance_id: str | None = None,
+    ) -> bool:
+        if utterance_id is not None:
+            receipt = self._last_playback_receipt.get(robot_id)
+            return (
+                receipt is not None
+                and receipt.utterance_id == utterance_id
+                and receipt.status == "completed"
+                and receipt.confirmed is True
+            )
         return self._last_playback_confirmed.get(robot_id, False) is True
+
+    def complete_utterance(self, robot_id: str, utterance_id: str) -> bool:
+        """Complete only if `utterance_id` is still the active utterance for `robot_id`."""
+        if self._active_utterance.get(robot_id) != utterance_id:
+            return False
+        prev = self._last_playback_receipt.get(robot_id)
+        self._last_playback_confirmed[robot_id] = True
+        self._last_playback_receipt[robot_id] = PlaybackReceipt(
+            utterance_id=utterance_id,
+            robot_id=robot_id,
+            device_id=prev.device_id if prev is not None else robot_id,
+            boot_id=None,
+            before_seq=None,
+            after_seq=None,
+            status="completed",
+            confirmed=True,
+        )
+        return True
 
     @asynccontextmanager
     async def session(self, robots, *, passive: bool = False):
@@ -376,6 +463,18 @@ class LocalVirtualSpeaker:
         rid = robot.id if hasattr(robot, "id") else str(robot)
         self._interrupted.add(rid)
         self._last_playback_confirmed[rid] = False
+        active_utt = self._active_utterance.get(rid)
+        if active_utt is not None:
+            self._last_playback_receipt[rid] = PlaybackReceipt(
+                utterance_id=active_utt,
+                robot_id=rid,
+                device_id=getattr(robot, "device_id", "") or rid,
+                boot_id=None,
+                before_seq=None,
+                after_seq=None,
+                status="aborted",
+                confirmed=False,
+            )
         if self.active_robot == rid:
             self.active_robot = None
 
@@ -410,20 +509,61 @@ class LocalVirtualSpeaker:
         permission_check: Callable[[], bool] | None = None,
         on_transmitted: Callable[[], None] | None = None,
         claim_deadline: object = None,
+        utterance_id: str | None = None,
     ) -> None:
         _ = claim_deadline
         rid = robot.id
+        dev_id = getattr(robot, "device_id", "") or rid
+        utt_id = (
+            utterance_id
+            if isinstance(utterance_id, str) and utterance_id
+            else f"utt_{uuid.uuid4().hex[:12]}"
+        )
         self._interrupted.discard(rid)
+        self._active_utterance[rid] = utt_id
         self._last_playback_confirmed[rid] = False
+        self._last_playback_receipt[rid] = PlaybackReceipt(
+            utterance_id=utt_id,
+            robot_id=rid,
+            device_id=dev_id,
+            boot_id=None,
+            before_seq=None,
+            after_seq=None,
+            status="admitted",
+            confirmed=False,
+        )
         if permission_check is not None and not permission_check():
+            self._last_playback_receipt[rid] = PlaybackReceipt(
+                utterance_id=utt_id,
+                robot_id=rid,
+                device_id=dev_id,
+                boot_id=None,
+                before_seq=None,
+                after_seq=None,
+                status="aborted",
+                confirmed=False,
+            )
             raise RuntimeError("Virtual speech permission revoked")
         self.active_robot = rid
         try:
-            synthesized = await self._try_local_kokoro(robot, text)
+            synthesized = False if (self.muted or self.disconnected) else (
+                await self._try_local_kokoro(robot, text)
+            )
             if rid in self._interrupted or (
                 permission_check is not None and not permission_check()
             ):
-                self._last_playback_confirmed[rid] = False
+                if self._active_utterance.get(rid) == utt_id:
+                    self._last_playback_confirmed[rid] = False
+                    self._last_playback_receipt[rid] = PlaybackReceipt(
+                        utterance_id=utt_id,
+                        robot_id=rid,
+                        device_id=dev_id,
+                        boot_id=None,
+                        before_seq=None,
+                        after_seq=None,
+                        status="aborted",
+                        confirmed=False,
+                    )
                 return
             if callable(on_transmitted):
                 on_transmitted()
@@ -431,13 +571,26 @@ class LocalVirtualSpeaker:
                 self.spoken,
                 {
                     "robot_id": rid,
+                    "utterance_id": utt_id,
                     "text": text,
                     "audio_synthesized": synthesized,
                     "at": time.monotonic(),
                 },
                 self._max_history,
             )
-            self._last_playback_confirmed[rid] = True
+            if self._active_utterance.get(rid) == utt_id:
+                confirmed = not (self.muted or self.disconnected)
+                self._last_playback_confirmed[rid] = confirmed
+                self._last_playback_receipt[rid] = PlaybackReceipt(
+                    utterance_id=utt_id,
+                    robot_id=rid,
+                    device_id=dev_id,
+                    boot_id=None,
+                    before_seq=None,
+                    after_seq=None,
+                    status="completed" if confirmed else "uncertain",
+                    confirmed=confirmed,
+                )
         finally:
             if self.active_robot == rid:
                 self.active_robot = None

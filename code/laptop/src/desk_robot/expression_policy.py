@@ -1,6 +1,8 @@
 """Pure admission and settlement for optional OLED cues, not an emotion model."""
 from __future__ import annotations
 
+import array
+import math
 from dataclasses import dataclass
 
 from .sleep_clock import is_valid_clock_sample
@@ -85,6 +87,42 @@ def model_mood_event(mood: object) -> str | None:
     if type(mood) is str and mood in MODEL_MOODS:
         return "mood:" + mood
     return None
+
+
+def speech_envelope_level(pcm16: bytes) -> float:
+    """Compute normalized RMS amplitude [0.0, 1.0] from mono 16-bit LE PCM bytes."""
+    if not isinstance(pcm16, (bytes, bytearray)) or not pcm16:
+        return 0.0
+    if len(pcm16) % 2 != 0:
+        raise ValueError("PCM16 payload must have an even byte length")
+    samples = array.array("h")
+    samples.frombytes(pcm16)
+    rms = math.sqrt(sum(float(s) * float(s) for s in samples) / len(samples))
+    return max(0.0, min(1.0, rms / 16384.0))
+
+
+def resolve_face_state(
+    mood: str = "neutral",
+    *,
+    resting_mood: str = "neutral",
+    speaking: bool = False,
+    listening: bool = False,
+    quiet: bool = False,
+    stopped: bool = False,
+    fault: bool = False,
+) -> str:
+    """Resolve displayed face state with strict safety/listening priority."""
+    if stopped or fault:
+        return "stopped"
+    if listening:
+        return "listening"
+    if speaking:
+        return "speaking"
+    if quiet:
+        return "quiet"
+    if mood in MODEL_MOODS:
+        return mood
+    return resting_mood if resting_mood in MODEL_MOODS else "neutral"
 
 
 @dataclass(frozen=True, slots=True)

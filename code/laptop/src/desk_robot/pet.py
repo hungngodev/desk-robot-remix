@@ -578,6 +578,9 @@ class PetState:
     gate: VisualChangeGate = field(default_factory=VisualChangeGate, repr=False)
     receptivity_snapshot: ReceptivitySnapshot | None = field(default=None, repr=False)
     receptivity_epoch: int = 0
+    recent_user_actions: deque[tuple[str, str, float]] = field(
+        default_factory=lambda: deque(maxlen=12), repr=False,
+    )
 
     def suppress_initiative(self, reason: str, *, legacy_reason: str | None = None) -> None:
         """Record one rejected candidate; preserve the established status contract."""
@@ -1883,6 +1886,18 @@ class PetController:
             turn_state.on_human_speech_onset()
         self._clear_deferred_speech(state)
         self._cancel_face_cue(state)
+        head = self.heads.get(robot_id)
+        if (
+            self.settings.mode == "simulation"
+            and head is not None
+            and getattr(head, "provenance_source", None) == "virtual"
+        ):
+            face_fn = getattr(head, "face_event", None)
+            if callable(face_fn):
+                try:
+                    await asyncio.wait_for(face_fn("face_listening"), timeout=0.05)
+                except Exception:
+                    pass
         self._group_last_spoken = time.monotonic()
         self._group_last_spoken_prior_elapsed = 0.0
         # Priority inversion would let an old 45-second background VLM call
@@ -3155,6 +3170,17 @@ class PetController:
         ):
             self._event_kinds[event_key] = now
         direct_interaction = not camera_derived and change.kind in _DIRECT_INTERACTION_KINDS
+        if direct_interaction:
+            desc = change.description[:120]
+            prev_action = state.recent_user_actions[-1] if state.recent_user_actions else None
+            is_bounce = (
+                prev_action is not None
+                and prev_action[0] == change.kind
+                and prev_action[1] == desc
+                and 0.0 <= now - prev_action[2] < 0.05
+            )
+            if not is_bounce:
+                state.recent_user_actions.append((change.kind, desc, now))
         # Mac deep_focus is advisory context only; explicit TimedQuiet stays binding.
         quiet_reason = _first_veto(
             ("manual_quiet", lambda: bool(getattr(state, "quiet", False))),
@@ -4195,6 +4221,7 @@ class PetController:
         max_tool_rounds: int = 2,
         proactive: _pet_brain.ProactiveTurnContext | None = None,
         evaluate_only: bool = False,
+        session_valid: Callable[[], bool] | None = None,
     ) -> BrainDecision:
         return await _pet_brain.run_brain_turn(
             self,
@@ -4204,6 +4231,7 @@ class PetController:
             max_tool_rounds=max_tool_rounds,
             proactive=proactive,
             evaluate_only=evaluate_only,
+            session_valid=session_valid,
         )
 
     def _record_brief_outcome(

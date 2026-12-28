@@ -876,8 +876,7 @@ async def test_standing_intent_deadline_rechecked_after_blocking_prior_send(tmp_
 
     async def _slow_say(robot, text, **kwargs):
         clock["t"] = 1006.0  # Second intent expires while first is speaking.
-        speaker.spoken.append((robot.id, text))
-        speaker.last_playback_confirmed = True
+        await speaker.say(robot, text, utterance_id=kwargs.get("utterance_id"))
         return True
 
     convo.say_proactive = _slow_say  # type: ignore[method-assign]

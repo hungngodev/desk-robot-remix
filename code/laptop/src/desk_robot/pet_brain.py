@@ -519,6 +519,12 @@ def build_working_context(
             raw["mac_attention_advisory"] = mac_attention.as_advisory_dict()
         if habits:
             raw["habits"] = list(habits)
+        recent_actions = getattr(state, "recent_user_actions", ())
+        if recent_actions:
+            raw["recent_user_actions"] = [
+                {"kind": k, "description": d}
+                for k, d, _ in list(recent_actions)[-5:]
+            ]
         ideas = _load_local_active_ideas(host, robot_id, skip_expire=skip_expire_ideas)
         if ideas:
             raw["ideas"] = ideas
@@ -1563,6 +1569,7 @@ async def run_brain_turn(
     max_tool_rounds: int = 2,
     proactive: ProactiveTurnContext | None = None,
     evaluate_only: bool = False,
+    session_valid: Callable[[], bool] | None = None,
 ) -> BrainDecision:
     """Execute one unified TurnState + 7-tool ActiveToolRegistry + chat.decide() turn.
 
@@ -1581,6 +1588,12 @@ async def run_brain_turn(
         snap = turn_state.on_stop()
         return BrainDecision(
             action="silence", active_target=snap.active_target, turn_generation=snap.value,
+        )
+    if session_valid is not None and not session_valid():
+        return BrainDecision(
+            action="silence",
+            active_target=turn_state.active_target,
+            turn_generation=turn_state.generation,
         )
     if not turn.is_directed and (
         host.is_quiet(robot_id)
@@ -1715,7 +1728,15 @@ async def run_brain_turn(
             active_target=active_target,
             is_directed=turn.is_directed,
             source_event_id=turn_event_id,
+            device_session_id=turn.device_session_id,
         )
+        if active_turn.role == "human" and not evaluate_only:
+            cue = host._head_face_event(robot_id)
+            if cue is not None:
+                try:
+                    await cue("face_listening")
+                except (HeadError, OSError, TimeoutError, asyncio.TimeoutError):
+                    pass
         synced_constraints = getattr(host, "_synced_constraints", None)
         _character, _prefs, _habits, behavior_rev = host._load_effective_behavior(robot_id)
         if (
@@ -1837,6 +1858,8 @@ async def run_brain_turn(
 
         def _turn_permitted() -> bool:
             if turn_state.generation != start_gen:
+                return False
+            if session_valid is not None and not session_valid():
                 return False
             if proactive is None:
                 return not host._closed and not host_stopped(host, robot_id)
@@ -2327,6 +2350,7 @@ async def run_brain_turn(
                     and turn_state.generation == start_gen
                     and host.conversation.stop_generation == stop_gen
                     and not host_stopped(host, robot_id)
+                    and (session_valid is None or session_valid())
                     and not host._quiet_hours_active()
                     and not host._timed_quiet_active(robot_id)
                     and (active_turn.is_directed or not host.is_quiet(robot_id))
@@ -2504,6 +2528,7 @@ async def match_and_deliver_standing_intents(
                 claimed.message,
                 permission_check=lambda d=claimed.deadline_at: not _blocked(d),
                 deliberate=False,
+                utterance_id=attempt_id,
             )
         except asyncio.CancelledError:
             host.memory.mark_standing_intent_ambiguous(
@@ -2517,12 +2542,20 @@ async def match_and_deliver_standing_intents(
             continue
         if sent:
             speaker = host.conversation.speaker
-            per_robot = getattr(speaker, "last_playback_confirmed_for", None)
-            speaker_confirmed = (
-                per_robot(robot_id) is True
-                if callable(per_robot)
-                else bool(getattr(speaker, "last_playback_confirmed", False))
-            )
+            if getattr(speaker, "supports_utterance_correlation", False) is True:
+                speaker_confirmed = (
+                    speaker.last_playback_confirmed_for(
+                        robot_id, utterance_id=attempt_id,
+                    )
+                    is True
+                )
+            else:
+                per_robot = getattr(speaker, "last_playback_confirmed_for", None)
+                speaker_confirmed = (
+                    per_robot(robot_id) is True
+                    if callable(per_robot)
+                    else bool(getattr(speaker, "last_playback_confirmed", False))
+                )
             if speaker_confirmed:
                 host.memory.mark_standing_intent_delivered(
                     intent.id, attempt_id, now=_current_ts(),
