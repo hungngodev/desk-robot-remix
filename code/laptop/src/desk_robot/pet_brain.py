@@ -24,7 +24,7 @@ from .brain_arbiter import (
     proactive_unverified_action_claim,
 )
 from .config import is_local_endpoint, mac_local_hhmm
-from .conversation import SpeechPermissionRevoked
+from .conversation import KokoroHeadSpeaker, SpeechPermissionRevoked
 from .expression_policy import ExpressionStyle, model_mood_event
 from .memory import (
     ProjectRevisionConflict,
@@ -955,12 +955,13 @@ def build_active_tool_registry(
         turn_gen = turn.turn_generation
         source_epoch = None
         grant = host.settings.camera_consent_generation
-        camera_check = None
+        camera_scope: Callable[[], bool] | None = None
+        camera_age: Callable[[], bool] | None = None
         mm = host.multimodal
         received, continuous = time.monotonic(), continuous_monotonic()
         age_limit = host.max_observation_age
 
-        def _look_permitted() -> bool:
+        def _look_scope_current() -> bool:
             if (
                 host.settings.mode == "hardware"
                 and (not host.settings.voice_vision_tools_enabled
@@ -969,13 +970,8 @@ def build_active_tool_registry(
                 return False
             if host.multimodal is not mm:
                 return False
-            if camera_check is not None:
-                if not camera_check():
-                    return False
-            else:
-                elapsed = host._observation_age_s(received, continuous)
-                if elapsed is None or elapsed >= age_limit:
-                    return False
+            if camera_scope is not None and not camera_scope():
+                return False
             vm = getattr(host, "virtual_media", None)
             if vm is not None:
                 vst = vm.status(
@@ -989,6 +985,20 @@ def build_active_tool_registry(
             if ts is not None and ts.generation != turn_gen:
                 return False
             return True
+
+        def _look_permitted() -> bool:
+            if not _look_scope_current():
+                return False
+            if camera_age is not None:
+                return camera_age()
+            elapsed = host._observation_age_s(received, continuous)
+            return elapsed is not None and elapsed < age_limit
+
+        def _remember_visual_check() -> None:
+            if state_bag is not None:
+                state_bag.setdefault("visual_checks", {})[call.call_id] = (
+                    _look_scope_current, _look_permitted,
+                )
 
         if (
             host.settings.mode == "hardware"
@@ -1071,14 +1081,13 @@ def build_active_tool_registry(
                         result["description"] = description.strip()[:400]
                 if not _look_permitted() or virtual_media.latest_frame(robot_id) is not vframe:
                     raise RuntimeError("camera_consent_revoked_or_superseded")
-                if state_bag is not None:
-                    state_bag.setdefault("visual_checks", []).append(_look_permitted)
+                _remember_visual_check()
                 return result
 
         if mm is not None:
-            def keep_receipt(check):
-                nonlocal camera_check
-                camera_check = check
+            def keep_receipt(scope: Callable[[], bool], age: Callable[[], bool]) -> None:
+                nonlocal camera_scope, camera_age
+                camera_scope, camera_age = scope, age
 
             looked = await mm.look(
                 robot_id, question, turn_is_current=_look_permitted, on_validated=keep_receipt,
@@ -1110,8 +1119,7 @@ def build_active_tool_registry(
                                   vlm_source="scene_answer", vlm_available=True)
         if not _look_permitted():
             raise RuntimeError("camera_consent_revoked_or_superseded")
-        if state_bag is not None:
-            state_bag.setdefault("visual_checks", []).append(_look_permitted)
+        _remember_visual_check()
         return result
 
     async def handle_inspect(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
@@ -2080,7 +2088,10 @@ async def run_brain_turn(
                 proactive.grants.camera_grant,
                 host.conversation.stop_generation,
             )
+        pending_looks: dict[str, tuple[Callable[[], bool], Callable[[], bool]]] = {}
+        look_summaries: dict[int, tuple[Callable[[], bool], Callable[[], bool]]] = {}
         state_bag: dict[str, Any] = {
+            "visual_checks": pending_looks,
             "latest_hardware_receipt": None,
             "last_inspect_receipt": None,
             "head_unreachable_seen": False,
@@ -2097,13 +2108,27 @@ async def run_brain_turn(
         interaction_override: Any = None
         evidence = proactive.evidence if proactive is not None else None
 
-        def _vision_current() -> bool:
-            return all(check() for check in state_bag.get("visual_checks", ()))
+        # The native speaker has a separate final pre-submit admission hook.
+        # Other speakers keep the existing continuous visual permission check.
+        native_visual_admission = (
+            proactive is None and host.settings.mode == "hardware"
+            and isinstance(host.conversation.speaker, KokoroHeadSpeaker)
+        )
+
+        def _reply_owner_current() -> bool:
+            return (
+                turn_state.generation == start_gen
+                and (session_valid is None or session_valid())
+            )
+
+        def _vision_current(*, require_freshness: bool = True) -> bool:
+            return all(
+                (fresh if require_freshness else scope)()
+                for scope, fresh in (*look_summaries.values(), *pending_looks.values())
+            )
 
         def _turn_permitted() -> bool:
-            if turn_state.generation != start_gen or not _vision_current():
-                return False
-            if session_valid is not None and not session_valid():
+            if not _reply_owner_current() or not _vision_current():
                 return False
             if proactive is None:
                 return not host._closed and not host_stopped(host, robot_id)
@@ -2167,7 +2192,10 @@ async def run_brain_turn(
                 owned_future.set_result(resolved)
             return resolved
 
-        def _silence(outcome: str, *, action: str = "silence") -> BrainDecision:
+        def _silence(
+            outcome: str, *, action: str = "silence",
+            tool_results: tuple[dict[str, object], ...] = (),
+        ) -> BrainDecision:
             idle_noop = (
                 proactive is not None
                 and proactive.scheduled_activity
@@ -2184,17 +2212,43 @@ async def run_brain_turn(
                 action="silence",
                 active_target=turn_state.active_target,
                 turn_generation=turn_state.generation,
+                tool_results=tool_results,
             ))
+
+        def _visual_silence(*, submitted: bool = False) -> BrainDecision:
+            current_rows: tuple[dict[str, object], ...] = ()
+            if (
+                native_visual_admission and _reply_owner_current()
+                and _vision_current(require_freshness=False)
+            ):
+                # Other reads can be acknowledged without reissuing their data.
+                current_rows = tuple(
+                    {key: value for key, value in row.items()
+                     if key not in {"data", "error", "advisory"}}
+                    if row["name"] in READ_ONLY_ACTIVE_TOOLS and row["name"] != "look"
+                    else row
+                    for index, row in enumerate(tool_summaries)
+                    if index not in look_summaries or look_summaries[index][1]()
+                )
+            return _silence(
+                "spoken" if submitted else "visual_evidence_retired",
+                action="speak" if submitted else "tool",
+                tool_results=current_rows,
+            )
 
         async def _invoke_decide(*, allow_tools: bool = True) -> BrainDecision | None:
             if proactive is None:
                 if not _turn_permitted():
                     return None
-                return await decide_fn(
-                    _build_context(),
-                    _round_available_tools(allow_tools),
-                    turn_generation=start_gen,
-                )
+                context = _build_context()
+                available_tools = _round_available_tools(allow_tools)
+                # Working context can spend the remaining Look lifetime in SQLite.
+                if (
+                    native_visual_admission and (look_summaries or pending_looks)
+                    and not _turn_permitted()
+                ):
+                    return None
+                return await decide_fn(context, available_tools, turn_generation=start_gen)
             declined_turn = False
             declined_evidence = False
 
@@ -2350,17 +2404,21 @@ async def run_brain_turn(
                             "The optional AUX check was unavailable. Earlier recall is "
                             "historical, not a current observation."
                         )
+                if res.ok and res.name == "look" and res.call_id in pending_looks:
+                    look_summaries[len(tool_summaries)] = pending_looks.pop(res.call_id)
                 tool_summaries.append(entry)
             decision = await _invoke_decide(
                 allow_tools=(round_idx + 1) < max_tool_rounds,
             )
             if decision is None:
+                if native_visual_admission and not _vision_current():
+                    return _visual_silence()
                 return _silence(state.last_initiative_suppression or "expired", action="tool")
             if turn_state.generation != start_gen:
                 return _silence("cancelled_barge_in", action="tool")
 
             if not _vision_current():
-                return _silence("visual_evidence_retired", action="tool")
+                return _visual_silence()
 
         if proactive is not None and not _model_context_permitted():
             if decision.action == "speak" and not evaluate_only:
@@ -2595,12 +2653,6 @@ async def run_brain_turn(
                 except (HeadError, OSError, TimeoutError, asyncio.TimeoutError):
                     pass
         outcome_label = "silence"
-        def _reply_owner_current() -> bool:
-            return (
-                turn_state.generation == start_gen
-                and (session_valid is None or session_valid())
-            )
-
         if decision.action == "speak" and speak_text and not evaluate_only:
             conversation = host.conversation
             stop_gen = conversation.stop_generation
@@ -2613,7 +2665,7 @@ async def run_brain_turn(
                     return False
                 return (
                     not host._closed
-                    and _vision_current()
+                    and _vision_current(require_freshness=not native_visual_admission)
                     and host.conversation.stop_generation == stop_gen
                     and not host_stopped(host, robot_id)
                     and not host._quiet_hours_active()
@@ -2621,12 +2673,17 @@ async def run_brain_turn(
                     and (active_turn.is_directed or not host.is_quiet(robot_id))
                 )
 
-            if still_valid():
+            if still_valid() and (not native_visual_admission or _vision_current()):
                 try:
                     sent = await conversation.say_proactive(
                         robot,
                         speak_text,
                         permission_check=still_valid,
+                        admission_check=(
+                            _vision_current
+                            if native_visual_admission and (look_summaries or pending_looks)
+                            else None
+                        ),
                         deliberate=active_turn.is_directed,
                     )
                 except SpeechPermissionRevoked:
@@ -2644,6 +2701,8 @@ async def run_brain_turn(
             _append_conversation_history(host, robot_id, role="user", text=active_turn.text)
             if outcome_label == "spoken" and speak_text:
                 _append_conversation_history(host, robot_id, role="assistant", text=speak_text)
+        if native_visual_admission and not _vision_current():
+            return _visual_silence(submitted=outcome_label == "spoken")
         final_target = (
             decision.active_target
             if decision.active_target is not None
