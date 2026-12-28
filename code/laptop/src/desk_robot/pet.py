@@ -4233,7 +4233,7 @@ class PetController:
         evaluate_only: bool = False,
         session_valid: Callable[[], bool] | None = None,
     ) -> BrainDecision:
-        return await _pet_brain.run_brain_turn(
+        settled = await _pet_brain.run_brain_turn(
             self,
             robot_id,
             turn,
@@ -4243,6 +4243,7 @@ class PetController:
             evaluate_only=evaluate_only,
             session_valid=session_valid,
         )
+        return settled.for_delivery()
 
     def _record_brief_outcome(
         self,
