@@ -2091,6 +2091,8 @@ async def run_brain_turn(
             registry = build_active_tool_registry(
                 host, robot_id, proactive=proactive, state_bag=state_bag,
             )
+        if evaluate_only:
+            registry = registry.read_only_view()
         tool_summaries: list[dict[str, object]] = []
         interaction_override: Any = None
         evidence = proactive.evidence if proactive is not None else None
