@@ -14867,9 +14867,48 @@ async def test_wave6c_voice_omni_regressions(native, monkeypatch):
             text, robot_name="Pip", fleet_names=("Pip", "Dot"),
         ) == ((), False, None)
 
-    # #1258: unit conversion follow-ups never dispatch camera look.
-    for text in ("What is that in Fahrenheit?", "What's it in Celsius?"):
-        assert intents.native_readonly_request(text, robot_name="Pip") is None
+    # #1258: convert a value already discussed, not a newly acquired one.
+    async def inert_interrupt():
+        return ()
+
+    for text, routes in (
+        ("What is that in Fahrenheit?", ()),
+        ("What's it in Celsius?", ()),
+        ("What is that temperature in Fahrenheit?", ()),
+        ("Hey Pip, could you tell me what is that temperature in Fahrenheit?", ()),
+        ("What is the current temperature in Fahrenheit?", ("aux-status",)),
+        ("What is this temperature in Fahrenheit from your thermometer right now?",
+         ("aux-status",)),
+        ("What is that temperature in Fahrenheit? Check your battery level.",
+         ("power-status",)),
+        ("What is that on my desk?", ("look",)),
+    ):
+        conn, _ = connection()
+        bridge.connections["mac-01"] = conn
+        session = module.NativeOmniSession(
+            conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+            model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+        )
+        session.connected = True
+        session._live_transcript_enabled = True
+        session._robot_name = "Pip"
+        session._fleet_pet_names = ("Pip", "Dot")
+        monkeypatch.setattr(session, "_interrupt_wire_and_flush", inert_interrupt)
+        monkeypatch.setattr(session, "_schedule_remote_cancel", lambda events: None)
+        session._tool_reply_pending["prior-reading"] = (
+            0, "What is your temperature?", "The last reading was 20 degrees Celsius.", "",
+        )
+        session._tool_audio_sent("prior-reading", 0)
+        session._advance_human_turn()
+        assert "20 degrees Celsius" in session._tool_dialogue_context(module.time.monotonic())
+        session._pending_audio_commits.append((
+            session._input_generation, session._readonly_turn, module.time.monotonic_ns() // 1000,
+        ))
+        session._bind_native_audio_commit({"item_id": "convert-01", "event": {"turn_id": 1}})
+        await session._receive_asr({"item_id": "convert-01", "transcript": text})
+        assert session._last_human_transcript == text
+        assert tuple(entry[0] for entry in session._readonly_queue._queue) == routes, text
+        assert (session._tool_speech_turn is not None) == bool(routes)
 
     # #371: terminal and mid-utterance withdrawal/replacement.
     assert intents.withdraws_readonly_request("look at the key, actually wait") is True
