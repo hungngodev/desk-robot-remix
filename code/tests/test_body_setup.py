@@ -531,3 +531,62 @@ def test_sync_boot_ready_ignores_known_boot_diagnostics_and_times_out(monkeypatc
     silent = BootPort()
     with pytest.raises(TimeoutError, match="readiness timed out"):
         body_setup._sync_boot_ready(silent, timeout_s=0.3)
+
+
+@pytest.mark.parametrize(("stage", "open_deg", "closed_deg", "baseline", "delta", "valid"), [
+    ("all", 60, 60, None, 1500, False),
+    ("all", 65, 105, 32765, 1500, False),
+    ("all", 65, 105, None, 30001, False),
+    ("jaw", 60, 60, None, 1500, False),
+    ("all", 65, 105, 1420, 1500, True),
+    ("all", 65, 105, None, 1500, True),
+    ("jaw", 65, 105, None, 1500, True),
+])
+def test_setup_cli_prevalidates_supplied_jaw_arguments(
+    monkeypatch, capsys, stage, open_deg, closed_deg, baseline, delta, valid,
+):
+    from contextlib import nullcontext
+
+    from desk_robot import body_setup, cli
+
+    port = SetupPort()
+    port.reset_input_buffer = lambda: None
+    opened, prompts = [], []
+    monkeypatch.setattr(body_setup, "require_local_serial_device", lambda _: None)
+    monkeypatch.setattr(
+        body_setup, "_open_local_serial", lambda name: opened.append(name) or nullcontext(port),
+    )
+    monkeypatch.setattr("builtins.input", lambda prompt: prompts.append(prompt) or "")
+    args = [
+        "desk-robot", "setup", "--port", "/dev/cu.fake", "--stage", stage,
+        "--jaw-open", str(open_deg), "--jaw-closed", str(closed_deg),
+        "--jaw-sign", "1", "--jaw-max-delta", str(delta),
+    ]
+    if stage == "all":
+        args += ["--lift-min", "72", "--lift-max", "114"]
+    if baseline is not None:
+        args += ["--jaw-baseline", str(baseline)]
+    monkeypatch.setattr("sys.argv", args)
+
+    if not valid:
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+        assert exc.value.code == 1
+        out, err = capsys.readouterr()
+        assert not out and err == "Local calibration arguments outside firmware bounds\n"
+        assert opened == prompts == port.writes == []
+        return
+
+    cli.main()
+    out, err = capsys.readouterr()
+    assert not err and len(prompts) == len(opened) == 1
+    report = json.loads(out)
+    assert report["stage"] == stage
+    jaw = report["jaw"] if stage == "all" else report
+    assert jaw["baseline_adc"] == 1420 and jaw["saved"] is True
+    commits = [command for command in port.writes if command.endswith("commit")]
+    assert commits == (
+        ["calimucommit", "calcommit", "calliftcommit", "caljawcommit"]
+        if stage == "all" else ["caljawcommit"]
+    )
+    assert port.writes.count("aux") == (4 if baseline is None else 0)
