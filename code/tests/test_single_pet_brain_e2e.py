@@ -718,8 +718,8 @@ async def test_live_standing_intent_cas_delivery_once_and_no_retrigger(tmp_path)
 
 
 @pytest.mark.asyncio
-async def test_remind_cross_pet_cancel_rejected_and_bool_deadline_ignored(tmp_path):
-    """Pet A cannot cancel Pet B's standing intent, and bool deadline_at is ignored."""
+async def test_remind_cross_pet_cancel_rejected_and_bool_deadline_refused(tmp_path):
+    """Pet A cannot cancel Pet B's standing intent, and bool deadline_at is refused."""
     from desk_robot.pet import PetController
     from desk_robot.simulator import SimulatedHead, SimulatedScene
 
@@ -768,8 +768,10 @@ async def test_remind_cross_pet_cancel_rejected_and_bool_deadline_ignored(tmp_pa
         pet.turn_states["robot-01"],
         endpoint_url=DEFAULT_MODEL_ENDPOINT_URL,
     )
-    created_id = res_create[0].data["intent_id"]
-    assert store.get_standing_intent(created_id).deadline_at is None
+    assert res_create[0].ok is False
+    assert res_create[0].status == "refused"
+    assert "invalid_arguments" in (res_create[0].error or "")
+    assert store.list_standing_intents("robot-01") == []
 
 
 @pytest.mark.asyncio

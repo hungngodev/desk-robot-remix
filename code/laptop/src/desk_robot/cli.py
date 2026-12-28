@@ -337,11 +337,24 @@ async def _request_pet(client: httpx.AsyncClient, args: argparse.Namespace) -> o
                 timeout=8,
             )
         elif cmd == "feedback":
+            fb_body: dict[str, object] = {
+                "event_id": args.event_id,
+                "feedback": args.feedback,
+            }
+            if args.outcome_id is not None:
+                fb_body["outcome_id"] = args.outcome_id
             result = await client.post(
                 f"/v1/pet/{robot}/feedback",
-                json={"event_id": args.event_id, "feedback": args.feedback},
+                json=fb_body,
                 timeout=8,
             )
+        elif cmd == "inspect-outcome":
+            outcome_id = _require_path_id(args.outcome_id, "outcome ID", _PATH_INTENT_ID)
+            result = await client.get(
+                f"/v1/pet/{robot}/outcomes/{outcome_id}", timeout=8,
+            )
+        elif cmd == "projects":
+            result = await client.get(f"/v1/pet/{robot}/projects", timeout=8)
         elif cmd == "edit":
             character = args.character
             if character is None:
@@ -579,6 +592,17 @@ def _add_pet_subparser(sub: argparse._SubParsersAction) -> None:
     feedback.add_argument("robot")
     feedback.add_argument("event_id")
     feedback.add_argument("feedback")
+    feedback.add_argument("--outcome-id", default=None)
+    inspect_out = pet_sub.add_parser(
+        "inspect-outcome", parents=[json_parent],
+        help="Inspect one selected outcome and its behavior revision",
+    )
+    inspect_out.add_argument("robot")
+    inspect_out.add_argument("outcome_id")
+    projects_cmd = pet_sub.add_parser(
+        "projects", parents=[json_parent], help="List long-term projects for a pet",
+    )
+    projects_cmd.add_argument("robot")
     edit = pet_sub.add_parser(
         "edit", parents=[json_parent],
         help="Update or dry-run a reversible behavior revision",

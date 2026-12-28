@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 from desk_robot.memory import MemoryStore, petrov_base_level_activation
 
 
@@ -169,7 +170,7 @@ def test_actr_petrov_ranking_numbered_locations_tombstone_and_linked_forgetting(
     assert [m.event_id for m in d1] == ["evt_d1"]
     assert [m.event_id for m in d10] == ["evt_d10"]
 
-    # Tombstone blocks late replay of a forgotten event_id.
+    # Tombstone blocks late replay and linked writes for a forgotten event_id.
     assert store.forget_episode("robot-01", "evt_d1") is True
     assert store.remember(
         "robot-01", "evt_d1", "Late replayed drawer 1 cable",
@@ -177,28 +178,50 @@ def test_actr_petrov_ranking_numbered_locations_tombstone_and_linked_forgetting(
         observed_at=now,
     ) is False
     assert store.get_episode("robot-01", "evt_d1") is None
+    with pytest.raises(ValueError, match="forgotten"):
+        store.save_idea("robot-01", "Late idea", source_event_id="evt_d1", now=now)
+    with pytest.raises(ValueError, match="forgotten"):
+        store.create_standing_intent(
+            "robot-01", "reminder", "cable", "Late reminder",
+            source_event_id="evt_d1", now=now,
+        )
+    with pytest.raises(ValueError, match="forgotten"):
+        store.record_outcome(
+            "robot-01", event_id="evt_d1", chosen_action="recall", outcome="answered",
+            cue="late cue", now=now,
+        )
 
-    # Linked forgetting purges ideas, standing intents, and outcome cues/feedback.
+    # Linked forgetting purges ideas, standing intents, projects, and outcome cues/feedback.
     store.save_idea(
-        "robot-01", "Follow up on drawer 1", source_event_id="evt_d1", now=now,
+        "robot-01", "Follow up on drawer 1", source_event_id="evt_linked_1", now=now,
     )
     store.create_standing_intent(
         "robot-01", "reminder", "cable", "Check drawer 1 cable",
-        source_event_id="evt_d1", now=now,
+        source_event_id="evt_linked_1", now=now,
+    )
+    store.create_project(
+        "robot-01", "Cable game", "Track drawer cables",
+        source_event_id="evt_linked_1", now=now,
     )
     store.record_outcome(
         "robot-01",
-        event_id="evt_d1",
+        event_id="evt_linked_1",
         chosen_action="recall",
         outcome="answered",
         cue="drawer 1 cable",
         now=now,
     )
-    store.attach_outcome_feedback("robot-01", "evt_d1", "wrong drawer")
-    purged = store.forget_linked_context("robot-01", event_ids=("evt_d1",))
-    assert purged == {"ideas_deleted": 1, "intents_removed": 1, "outcomes_cleared": 1}
+    store.attach_outcome_feedback("robot-01", "evt_linked_1", "wrong drawer")
+    purged = store.forget_linked_context("robot-01", event_ids=("evt_linked_1",))
+    assert purged == {
+        "ideas_deleted": 1,
+        "intents_removed": 1,
+        "projects_deleted": 1,
+        "outcomes_cleared": 1,
+    }
     assert store.list_active_ideas("robot-01", now=now) == []
     assert store.list_standing_intents("robot-01") == []
+    assert store.list_projects("robot-01") == []
     outcomes = store.list_outcomes("robot-01", since_days=7.0, now=now)
     assert len(outcomes) == 1
     assert outcomes[0].cue == ""

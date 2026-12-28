@@ -8,7 +8,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import secrets
 import sqlite3
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict
@@ -28,6 +30,7 @@ from .memory import (
     BehaviorProfile,
     BehaviorRevisionConflict,
     PetIdea,
+    ProjectRevisionConflict,
     StandingIntent,
     StandingIntentState,
 )
@@ -43,10 +46,35 @@ _VALID_INTENT_STATES = frozenset({
 })
 
 
+_NON_LEARNING_OUTCOMES = frozenset({
+    "suppressed", "silence", "failed", "interrupted", "aborted", "canceled",
+})
+_MAX_REVIEW_SELECTIONS = 64
+
+
 class FeedbackRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     event_id: str = Field(pattern=_EVENT_ID_PATTERN)
     feedback: str = Field(min_length=1, max_length=240)
+    outcome_id: str | None = Field(default=None, pattern=_EVENT_ID_PATTERN)
+
+
+class ProjectUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    expected_revision: int = Field(strict=True, ge=0)
+    title: str | None = Field(default=None, min_length=1, max_length=120)
+    summary: str | None = Field(default=None, max_length=240)
+    last_verified_step: str | None = Field(default=None, max_length=240)
+    next_experiment: str | None = Field(default=None, max_length=240)
+    evidence_source: str | None = Field(default=None, min_length=1, max_length=64)
+    state: Literal["active", "paused", "retired"] | None = None
+    reconsider_at: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+
+class ReviewSelectionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    outcome_id: str = Field(pattern=_EVENT_ID_PATTERN)
+    remote_inference: bool = False
 
 
 class BehaviorUpdateRequest(BaseModel):
@@ -327,6 +355,10 @@ def register_pet_routes(
             memory.list_standing_intents, robot_id, states=("armed", "claimed", "ambiguous"),
         )
         active_ideas = await _run_memory(memory.list_active_ideas, robot_id)
+        list_projects = getattr(memory, "list_projects", None)
+        active_projects = (
+            await _run_memory(list_projects, robot_id) if callable(list_projects) else []
+        )
         return {
             "robot_id": robot_id,
             "name": getattr(robot, "name", robot_id) if robot is not None else robot_id,
@@ -337,8 +369,183 @@ def register_pet_routes(
             "learned_habits": [asdict(habit) for habit in habits],
             "active_standing_intents": [_serialize_intent(item) for item in active_intents],
             "active_ideas": [_serialize_idea(item) for item in active_ideas],
+            "active_projects": [asdict(item) for item in active_projects],
             "expression_style": derive_expression_style(profile.character).as_dict(),
             "capabilities": _capabilities_summary(robot),
+        }
+
+    def _review_selections() -> dict[str, dict[str, object]]:
+        store = getattr(app.state, "review_selections", None)
+        if not isinstance(store, dict):
+            store = {}
+            app.state.review_selections = store
+        return store
+
+    @app.get("/v1/pet/{robot_id}/projects", dependencies=[Depends(op_dep)])
+    async def pet_projects(robot_id: str):
+        _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
+        _require_robot(active_settings, memory, robot_id)
+        projects = await _run_memory(memory.list_projects, robot_id)
+        return {
+            "robot_id": robot_id,
+            "projects": [asdict(item) for item in projects],
+            "local_only": True,
+            "motor_authorized": False,
+        }
+
+    @app.post("/v1/pet/{robot_id}/projects/{project_id}", dependencies=[Depends(op_dep)])
+    async def update_pet_project(
+        robot_id: str, project_id: str, request: ProjectUpdateRequest,
+    ):
+        _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
+        _require_robot(active_settings, memory, robot_id)
+        reconsider_arg: object = (
+            request.reconsider_at
+            if "reconsider_at" in request.model_fields_set
+            else ...
+        )
+        try:
+            updated = await _run_memory(
+                memory.update_project,
+                robot_id,
+                project_id,
+                request.expected_revision,
+                title=request.title,
+                summary=request.summary,
+                last_verified_step=request.last_verified_step,
+                next_experiment=request.next_experiment,
+                evidence_source=request.evidence_source,
+                state=request.state,
+                reconsider_at=reconsider_arg,
+            )
+        except KeyError as exc:
+            raise HTTPException(404, "Project not found") from exc
+        except ProjectRevisionConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {**asdict(updated), "local_only": True, "motor_authorized": False}
+
+    @app.get("/v1/pet/{robot_id}/outcomes/{outcome_id}", dependencies=[Depends(op_dep)])
+    async def pet_outcome_detail(robot_id: str, outcome_id: str):
+        _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
+        robot = _require_robot(active_settings, memory, robot_id)
+        try:
+            outcome = await _run_memory(memory.get_outcome, robot_id, outcome_id)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if outcome is None:
+            raise HTTPException(404, "Outcome not found")
+        rev_profile = await _run_memory(
+            memory.get_behavior_revision, robot_id, outcome.revision,
+        )
+        current_profile = await _run_memory(
+            memory.get_effective_behavior, robot_id, _default_character(robot),
+        )
+        return {
+            "robot_id": robot_id,
+            "outcome": asdict(outcome),
+            "settings_at_turn": (
+                _serialize_behavior(rev_profile) if rev_profile is not None else "unknown"
+            ),
+            "current_settings_revision": current_profile.revision,
+            "local_only": True,
+            "motor_authorized": False,
+        }
+
+    @app.post("/v1/pet/{robot_id}/review-selection", dependencies=[Depends(op_dep)])
+    async def create_review_selection(robot_id: str, request: ReviewSelectionRequest):
+        _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
+        _require_robot(active_settings, memory, robot_id)
+        try:
+            outcome = await _run_memory(memory.get_outcome, robot_id, request.outcome_id)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if outcome is None:
+            raise HTTPException(404, "Outcome not found")
+        store = _review_selections()
+        while len(store) >= _MAX_REVIEW_SELECTIONS:
+            store.pop(next(iter(store)))
+        selection_id = f"rev_{secrets.token_hex(8)}"
+        store[selection_id] = {
+            "robot_id": robot_id,
+            "outcome_id": outcome.id,
+            "event_id": outcome.event_id,
+            "remote_inference": bool(request.remote_inference),
+        }
+        return {
+            "selection_id": selection_id,
+            "robot_id": robot_id,
+            "outcome_id": outcome.id,
+            "fictional_only": bool(request.remote_inference),
+            "read_only": True,
+        }
+
+    @app.delete(
+        "/v1/pet/{robot_id}/review-selection/{selection_id}",
+        dependencies=[Depends(op_dep)],
+    )
+    async def revoke_review_selection(robot_id: str, selection_id: str):
+        _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
+        _require_robot(active_settings, memory, robot_id)
+        store = _review_selections()
+        entry = store.get(selection_id)
+        if entry is None or entry.get("robot_id") != robot_id:
+            raise HTTPException(404, "Review selection not found")
+        store.pop(selection_id, None)
+        return {"selection_id": selection_id, "revoked": True}
+
+    @app.get("/v1/review/{selection_id}", dependencies=[Depends(auth_dep)])
+    async def read_scoped_review(selection_id: str, http_request: Request):
+        if http_request.query_params:
+            raise HTTPException(403, "Scoped review forbids listing or parameter overrides")
+        _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
+        store = _review_selections()
+        entry = store.get(selection_id)
+        if entry is None:
+            raise HTTPException(410, "Review selection revoked or unknown")
+        sel_robot = str(entry["robot_id"])
+        sel_outcome = str(entry["outcome_id"])
+        remote_inference = bool(entry["remote_inference"])
+        robot = _require_robot(active_settings, memory, sel_robot)
+        outcome = await _run_memory(memory.get_outcome, sel_robot, sel_outcome)
+        # Recheck revocation after the async read so mid-read revoke returns nothing.
+        if store.get(selection_id) is not entry:
+            raise HTTPException(410, "Review selection revoked during read")
+        if outcome is None:
+            store.pop(selection_id, None)
+            raise HTTPException(410, "Selected outcome forgotten or expired")
+        if remote_inference:
+            return {
+                "selection_id": selection_id,
+                "fictional_only": True,
+                "read_only": True,
+                "replay": {
+                    "cue": "fictional_cue",
+                    "chosen_action": outcome.chosen_action,
+                    "outcome": outcome.outcome,
+                    "relative_age_s": round(max(0.0, time.time() - outcome.created_at), 1),
+                    "has_feedback": outcome.feedback is not None,
+                },
+            }
+        rev_profile = await _run_memory(
+            memory.get_behavior_revision, sel_robot, outcome.revision,
+        )
+        if store.get(selection_id) is not entry:
+            raise HTTPException(410, "Review selection revoked during read")
+        current_profile = await _run_memory(
+            memory.get_effective_behavior, sel_robot, _default_character(robot),
+        )
+        return {
+            "selection_id": selection_id,
+            "robot_id": sel_robot,
+            "fictional_only": False,
+            "read_only": True,
+            "outcome": asdict(outcome),
+            "settings_at_turn": (
+                _serialize_behavior(rev_profile) if rev_profile is not None else "unknown"
+            ),
+            "current_settings_revision": current_profile.revision,
         }
 
     @app.get("/v1/pet/{robot_id}/outcomes", dependencies=[Depends(op_dep)])
@@ -374,10 +581,21 @@ def register_pet_routes(
                 robot_id,
                 request.event_id,
                 request.feedback,
+                outcome_id=request.outcome_id,
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-        if updated:
+        should_learn = bool(updated)
+        if should_learn and request.outcome_id is not None:
+            selected_outcome = await _run_memory(
+                memory.get_outcome, robot_id, request.outcome_id,
+            )
+            if (
+                selected_outcome is None
+                or selected_outcome.outcome in _NON_LEARNING_OUTCOMES
+            ):
+                should_learn = False
+        if should_learn:
             record_feedback_learning(
                 active_runtime.pet if getattr(active_runtime, "pet", None) is not None
                 else active_runtime,
@@ -388,6 +606,7 @@ def register_pet_routes(
         return {
             "robot_id": robot_id,
             "event_id": request.event_id,
+            "outcome_id": request.outcome_id,
             "updated": updated,
             "rules_mutated": False,
             "motor_authorized": False,
@@ -656,6 +875,16 @@ def register_pet_routes(
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
+        forgotten_ids = set(request.event_ids)
+        store = _review_selections()
+        for sel_id in tuple(store.keys()):
+            entry = store.get(sel_id)
+            if (
+                entry is not None
+                and entry.get("robot_id") == robot_id
+                and entry.get("event_id") in forgotten_ids
+            ):
+                store.pop(sel_id, None)
         return {"robot_id": robot_id, **counts, "local_only": True, "motor_authorized": False}
 
     @app.post("/v1/pet/{robot_id}/attention", dependencies=[Depends(op_dep)])
