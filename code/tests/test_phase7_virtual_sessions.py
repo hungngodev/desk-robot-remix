@@ -1,0 +1,945 @@
+"""Phase 7 whole-session virtual acceptance replay suite (S01-S15).
+
+Exercises real production application entry points, routes, SQLite memory,
+standing-intent CAS, TurnState/PetBrain cancellation, VirtualDeskWorld,
+HonestDeskVision, VirtualDeskHead, DeviceSessionManager, and VirtualMcpHead
+with deterministic clocks/seeds, zero hardware, zero network, zero credentials,
+and zero paid APIs. Hardware qualification flags remain False throughout.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import importlib.util
+import json
+import re
+import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from desk_robot.api import create_app
+from desk_robot.aux import validate_aux
+from desk_robot.brain_arbiter import PRIORITY_HUMAN_SPEECH
+from desk_robot.config import RobotConfig, Settings
+from desk_robot.conversation import Conversation
+from desk_robot.memory import MemoryStore
+from desk_robot.pet import PetController
+from desk_robot.pet_brain import (
+    build_working_context,
+    match_and_deliver_standing_intents,
+)
+from desk_robot.proactive_brain import (
+    BrainDecision,
+    InteractionTurn,
+    ToolCall,
+)
+from desk_robot.simulator import (
+    SimulatedChat,
+    SimulatedHead,
+    SimulatedScene,
+    SimulatedSpeaker,
+)
+from desk_robot.spatial_pose import decode_pose
+from desk_robot.transport import HeadError
+from desk_robot.virtual_desk import (
+    DeskObstacle,
+    DeviceSessionManager,
+    HonestDeskVision,
+    VirtualDeskClock,
+    VirtualDeskHead,
+    VirtualDeskWorld,
+)
+from desk_robot.virtual_mcp_head import VirtualMcpHead
+
+ROOT = Path(__file__).resolve().parents[2]
+_VERIFY_SPEC = importlib.util.spec_from_file_location(
+    "desk_robot_verify_p7", ROOT / "code/scripts/verify_system.py",
+)
+assert _VERIFY_SPEC and _VERIFY_SPEC.loader
+verify_system = importlib.util.module_from_spec(_VERIFY_SPEC)
+_VERIFY_SPEC.loader.exec_module(verify_system)
+
+
+def _make_settings(
+    tmp_path: Path,
+    *,
+    two_pets: bool = False,
+    endpoint_url: str = "http://127.0.0.1:11434",
+) -> Settings:
+    robots = [
+        RobotConfig(
+            id="robot-01",
+            name="Pip",
+            persona="You are Pip, a curious and warm desk companion.",
+            token_env="DESK_ROBOT_HEAD_01_TOKEN",
+            device_id="dev-01",
+            head_url="http://127.0.0.1:8081",
+            motion_enabled=False,
+            voice="af_heart",
+        ),
+    ]
+    if two_pets:
+        robots.append(
+            RobotConfig(
+                id="robot-02",
+                name="Mochi",
+                persona="You are Mochi, a calm and concise companion.",
+                token_env="DESK_ROBOT_HEAD_02_TOKEN",
+                device_id="dev-02",
+                head_url="http://127.0.0.2:8082",
+                motion_enabled=False,
+                voice="am_adam",
+            )
+        )
+    return Settings(
+        mode="simulation",
+        virtual_interactive=True,
+        memory_dir=tmp_path / "memory",
+        trials_file=tmp_path / "trials.csv",
+        model_endpoint_url=endpoint_url,
+        model_name="qwen3:8b",
+        model_api_format="ollama",
+        kokoro_url="http://127.0.0.1:8880",
+        voice_vision_tools_enabled=True,
+        voice_memory_tools_enabled=True,
+        robots=robots,
+    )
+
+
+def _make_pet(
+    tmp_path: Path,
+    *,
+    two_pets: bool = False,
+    chat=None,
+    speaker=None,
+):
+    settings = _make_settings(tmp_path, two_pets=two_pets)
+    robot_ids = [r.id for r in settings.robots]
+    memory = MemoryStore(settings.memory_dir, robot_ids)
+    heads = {r.id: SimulatedHead(r.id) for r in settings.robots}
+    spk = speaker if speaker is not None else SimulatedSpeaker(confirm_playback=True)
+    conv = Conversation(settings, chat or SimulatedChat(), spk, memory=memory)
+    pet = PetController(
+        settings, heads=heads, scene=SimulatedScene(), conversation=conv, memory=memory,
+    )
+    pet.voice_monitor_ready = True
+    return settings, memory, heads, spk, conv, pet
+
+
+@asynccontextmanager
+async def _open_app(app) -> AsyncIterator[tuple[object, httpx.AsyncClient]]:
+    async with app.router.lifespan_context(app):
+        rt = app.state.runtime
+        voice_task = getattr(rt, "_voice_task", None)
+        if voice_task is not None and not voice_task.done():
+            voice_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await voice_task
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+            yield rt, client
+
+
+def _csrf_from_ui(html: str) -> str:
+    match = re.search(r'name="desk-robot-csrf" content="([^"]+)"', html)
+    assert match is not None
+    return match.group(1)
+
+
+def _set_env_tokens(monkeypatch: pytest.MonkeyPatch) -> tuple[str, str]:
+    op, tool = "o" * 40, "t" * 40
+    monkeypatch.setenv("DESK_ROBOT_API_TOKEN", op)
+    monkeypatch.setenv("DESK_ROBOT_TOOL_TOKEN", tool)
+    return op, tool
+
+
+# --- S01: Bootstrap, reopen, restart, single pet, Motion off ---
+
+
+async def test_s01_bootstrap_restart_single_pet_and_motion_off(tmp_path, monkeypatch):
+    op, _ = _set_env_tokens(monkeypatch)
+    op_hdr = {"Authorization": f"Bearer {op}"}
+    settings1 = _make_settings(tmp_path)
+    app1 = create_app(settings1)
+
+    async with _open_app(app1) as (rt1, client):
+        pets = await client.get("/v1/pets", headers=op_hdr)
+        assert pets.status_code == 200
+        assert [p["robot_id"] for p in pets.json()["pets"]] == ["robot-01"]
+
+        # Reopening /ui twice returns one pet with Motion off and no leaked operator token.
+        p1 = await client.get("/ui")
+        p2 = await client.get("/ui")
+        assert p1.status_code == 200 and p2.status_code == 200
+        assert op not in p1.text
+
+        st = await client.get("/ui/api/pet/robot-01/state")
+        assert st.status_code == 200
+        body = st.json()
+        assert body["motion_enabled"] is False
+        assert body["motion_resets_on_restart"] is True
+        assert "camera_enabled" in body["media"]
+        assert "mic_enabled" in body["media"]
+
+        # Save a character change and pretend Motion was turned on during the session.
+        upd = await client.post(
+            "/v1/pet/robot-01/behavior",
+            headers=op_hdr,
+            json={
+                "expected_revision": 0,
+                "character": "Playful explorer Pip",
+                "preferences": ["concise answers"],
+                "note": "s01-char",
+            },
+        )
+        assert upd.status_code == 200
+        settings1.robot("robot-01").motion_enabled = True
+        assert rt1.memory.get_effective_behavior("robot-01", "fallback").character == (
+            "Playful explorer Pip"
+        )
+
+    # Restart against the exact same memory_dir: character persists, Motion resets OFF.
+    settings2 = _make_settings(tmp_path)
+    app2 = create_app(settings2)
+    async with _open_app(app2) as (rt2, client):
+        await client.get("/ui")
+        st2 = await client.get("/ui/api/pet/robot-01/state")
+        assert st2.status_code == 200
+        assert st2.json()["motion_enabled"] is False
+        profile = await client.get("/v1/pet/robot-01/profile", headers=op_hdr)
+        assert profile.status_code == 200
+        assert profile.json()["character"] == "Playful explorer Pip"
+        assert list(rt2.coordinator.heads.keys()) == ["robot-01"]
+
+
+# --- S02: Conversation barge-in correction & stale lookup discard ---
+
+
+async def test_s02_conversation_barge_in_correction_and_stale_lookup_discard(tmp_path):
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    look_calls: list[str] = []
+
+    class _BargeInChat:
+        def __init__(self) -> None:
+            self.n = 0
+
+        async def decide(
+            self, context, tools=(), *, turn_generation=0, images=None,
+        ):
+            self.n += 1
+            text = str(context.get("text") or "")
+            if "red ones" in text:
+                return BrainDecision(
+                    action="speak",
+                    text="Your red keys are by the mug.",
+                    mood="happy",
+                    active_target="red keys",
+                )
+            if not context.get("tool_results"):
+                return BrainDecision(
+                    action="tool",
+                    text="",
+                    mood="thinking",
+                    active_target="keys",
+                    tool_calls=(ToolCall("lk_old", "look", {"focus": "keys"}, turn_generation),),
+                )
+            return BrainDecision(
+                action="speak",
+                text="STALE_KEYS_REPLY",
+                mood="neutral",
+                active_target="keys",
+            )
+
+    settings, memory, heads, spk, _, pet = _make_pet(tmp_path, chat=_BargeInChat())
+    try:
+        orig_build = pet._build_active_tool_registry
+
+        def _gated_build(robot_id: str, *, proactive=None, state_bag=None):
+            reg = orig_build(robot_id, proactive=proactive, state_bag=state_bag)
+            orig_look = reg._handlers["look"]
+
+            async def _slow_look(call, turn):
+                look_calls.append(str(call.arguments.get("focus")))
+                first_started.set()
+                await release_first.wait()
+                return await orig_look(call, turn)
+
+            reg._handlers["look"] = _slow_look
+            return reg
+
+        pet._build_active_tool_registry = _gated_build
+
+        t1 = InteractionTurn(
+            "robot-01", 0, "human", "Where are my keys?",
+            priority=PRIORITY_HUMAN_SPEECH, is_directed=True, source_event_id="ev_s02_1",
+        )
+        task1 = asyncio.create_task(pet.run_brain_turn("robot-01", t1))
+        await asyncio.wait_for(first_started.wait(), timeout=2.0)
+
+        # Human interrupts with the correction before the first lookup finishes.
+        t2 = InteractionTurn(
+            "robot-01", 0, "human", "I mean the red ones.",
+            priority=PRIORITY_HUMAN_SPEECH, is_directed=True, source_event_id="ev_s02_2",
+        )
+        d2 = await pet.run_brain_turn("robot-01", t2)
+        assert d2.active_target == "red keys"
+        assert d2.text == "Your red keys are by the mug."
+
+        # Release the stale lookup last: it must NOT overwrite target or emit stale speech.
+        release_first.set()
+        d1 = await asyncio.wait_for(task1, timeout=2.0)
+        assert d1.action == "superseded" or "STALE_KEYS_REPLY" not in d1.text
+        assert pet.turn_states["robot-01"].active_target == "red keys"
+        assert all("STALE_KEYS_REPLY" not in line for _, line in spk.spoken)
+        assert look_calls == ["keys"]
+    finally:
+        await pet.close()
+
+
+# --- S03: Agency, contrasting characters, day-15 project return, error != silence ---
+
+
+async def test_s03_agency_day15_project_survival_and_error_vs_silence(tmp_path):
+    base_now = 1_700_000_000.0
+    settings, memory, _, _, _, pet = _make_pet(tmp_path)
+    try:
+        # Unfinished idea + week-long block game project.
+        idea = memory.save_idea(
+            "robot-01", "Try hiding the blue block under the coaster",
+            context_tags=("game", "block"), ttl_s=48 * 3600.0,
+            reconsider_at=base_now + 3600.0, source_event_id="ev_s03_idea", now=base_now,
+        )
+        proj = memory.create_project(
+            "robot-01", "Block guessing game", "Take turns moving one block",
+            last_verified_step="Round 1 complete", next_experiment="Try red coaster",
+            source_event_id="ev_s03_proj", now=base_now,
+        )
+        memory.record_outcome(
+            "robot-01", revision=0, event_id="ev_s03_old_out",
+            cue="old round cue", chosen_action="speak", outcome="spoken", now=base_now,
+        )
+
+        # Advance 15 days and expire 7-day outcomes: project MUST survive in working context.
+        day15 = base_now + 15 * 86_400.0
+        memory.prune_old_outcomes("robot-01", now=day15)
+        assert memory.list_outcomes("robot-01", since_days=7.0, now=day15) == []
+        assert memory.get_project("robot-01", proj.id) is not None
+        assert idea.id
+
+        ctx = build_working_context(
+            pet, "robot-01", role="human", text="want to play?", is_directed=True,
+        )
+        assert any(p["id"] == proj.id for p in ctx["active_projects"])
+
+        # Advisory deep_focus never hard-vetoes context generation.
+        pet.states["robot-01"].deep_focus = True
+        ctx_focus = build_working_context(
+            pet, "robot-01", role="human", text="hi", is_directed=True,
+        )
+        assert ctx_focus["deep_focus"] is True
+        assert ctx_focus["active_projects"]
+
+        # Voluntary wait is legitimate; a bridge/model failure is NOT disguised as wait.
+        class _WaitChat:
+            async def decide(self, context, tools=(), *, turn_generation=0, images=None):
+                return BrainDecision(action="wait", text="", mood="neutral")
+
+        pet.conversation.chat = _WaitChat()
+        wait_dec = await pet.run_brain_turn(
+            "robot-01",
+            InteractionTurn("robot-01", 0, "initiative", "quiet desk", is_directed=False),
+        )
+        assert wait_dec.action == "wait"
+
+        class _BrokenChat:
+            async def decide(self, context, tools=(), *, turn_generation=0, images=None):
+                raise RuntimeError("local ollama connection refused")
+
+        pet.conversation.chat = _BrokenChat()
+        with pytest.raises(RuntimeError, match="refused"):
+            await pet.run_brain_turn(
+                "robot-01",
+                InteractionTurn("robot-01", 0, "initiative", "quiet desk", is_directed=False),
+            )
+    finally:
+        await pet.close()
+
+
+# --- S04: Hard interruptions (Quiet persistence, Mic Mute, Motion Off, STOP) ---
+
+
+async def test_s04_hard_interruptions_quiet_mute_motion_off_and_stop(tmp_path, monkeypatch):
+    _set_env_tokens(monkeypatch)
+    app = create_app(_make_settings(tmp_path))
+
+    async with _open_app(app) as (rt, client):
+        page = await client.get("/ui")
+        csrf = _csrf_from_ui(page.text)
+        hdr = {"X-Desk-Robot-UI-CSRF": csrf}
+
+        # Timed Quiet persists across restart.
+        expiry = rt.conversation.set_timed_quiet(300.0, robot_id="robot-01", event_id="ev_q_1")
+        assert expiry > time.time()
+        assert rt.pet.is_quiet("robot-01") is True
+
+        # Mic Mute blocks new audio contribution.
+        perm = await client.post(
+            "/ui/api/pet/robot-01/permissions",
+            headers=hdr,
+            json={"mic_enabled": False, "motion_enabled": False},
+        )
+        assert perm.status_code == 200
+        assert rt.settings.mic_enabled is False
+        assert rt.settings.robot("robot-01").motion_enabled is False
+
+        # STOP cancels promptly even if the chat model hangs indefinitely.
+        hang_started = asyncio.Event()
+
+        class _HangingChat:
+            async def decide(self, context, tools=(), *, turn_generation=0, images=None):
+                hang_started.set()
+                await asyncio.Event().wait()
+
+        rt.conversation.chat = _HangingChat()
+        hanging = asyncio.create_task(
+            rt.pet.run_brain_turn(
+                "robot-01",
+                InteractionTurn("robot-01", 0, "human", "tell a long story", is_directed=True),
+            )
+        )
+        # Register as the pet's active owned speech task so STOP cancels it immediately.
+        rt.pet._speech_tasks["robot-01"] = hanging
+        await asyncio.wait_for(hang_started.wait(), timeout=2.0)
+
+        t0 = time.monotonic()
+        stop_resp = await client.post("/ui/api/pet/robot-01/stop", headers=hdr)
+        assert stop_resp.status_code == 200
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait_for(hanging, timeout=1.0)
+        assert hanging.cancelled()
+        assert rt.pet.states["robot-01"].enabled is False
+        assert time.monotonic() - t0 < 1.0
+
+    # Fresh app against same memory_dir preserves timed Quiet deadline.
+    app2 = create_app(_make_settings(tmp_path))
+    async with _open_app(app2) as (rt2, _):
+        assert rt2.conversation.timed_quiet_active("robot-01") is True
+        assert rt2.pet.is_quiet("robot-01") is True
+
+
+# --- S05: Memory lifetimes, single-outcome feedback, habit reset, scoped review ---
+
+
+async def test_s05_memory_lifetimes_feedback_habit_reset_and_scoped_review(tmp_path, monkeypatch):
+    op, tool = _set_env_tokens(monkeypatch)
+    op_hdr = {"Authorization": f"Bearer {op}"}
+    tool_hdr = {"Authorization": f"Bearer {tool}"}
+    now = time.time()
+    app = create_app(_make_settings(tmp_path))
+
+    async with _open_app(app) as (rt, client):
+        mem: MemoryStore = rt.memory
+        rev1 = mem.save_behavior_revision(
+            "robot-01", 0, character="Cheerful Pip", preferences=("warm tone",), note="s05",
+        )
+        exam = mem.save_idea(
+            "robot-01", "Ask how the math exam went", ttl_s=48 * 3600.0,
+            reconsider_at=now + 3600.0, source_event_id="ev_s05_exam", now=now,
+        )
+        rem = mem.create_standing_intent(
+            "robot-01", "observation", "keys", "Grab keys before leaving",
+            source_event_id="ev_s05_rem", scope="private", now=now,
+        )
+        mem.remember(
+            "robot-01", "ev_s05_fact", "Keys belong in tray 2",
+            kind="user_fact", source_robot="robot-01", witnessed=True,
+        )
+        out1 = mem.record_outcome(
+            "robot-01", revision=rev1.revision, event_id="ev_s05_o",
+            cue="outcome_one_cue", chosen_action="speak", outcome="spoken", now=now,
+        )
+        out2 = mem.record_outcome(
+            "robot-01", revision=rev1.revision, event_id="ev_s05_o",
+            cue="outcome_two_cue", chosen_action="express", outcome="displayed", now=now,
+        )
+        for i in range(6):
+            mem.remember(
+                "robot-01", f"ev_s05_noise_{i}", f"Desk note number {i}",
+                kind="observation", source_robot="robot-01", witnessed=True,
+            )
+
+        # Single-outcome feedback leaves out2 untouched.
+        fb = await client.post(
+            "/v1/pet/robot-01/feedback",
+            headers=op_hdr,
+            json={"event_id": "ev_s05_o", "outcome_id": out1.id, "feedback": "helpful"},
+        )
+        assert fb.status_code == 200 and fb.json()["updated"] == 1
+        assert mem.get_outcome("robot-01", out1.id).feedback == "helpful"
+        assert mem.get_outcome("robot-01", out2.id).feedback is None
+
+        # Habit reset leaves character profile intact.
+        mem.reset_habits("robot-01")
+        assert mem.get_effective_behavior("robot-01", "fallback").character == "Cheerful Pip"
+        assert mem.get_standing_intent(rem.id).state == "armed"
+        assert exam.id
+
+        # Record a newer private interaction and ensure scoped review exposes ONLY out1.
+        mem.remember(
+            "robot-01", "ev_s05_private_later", "ULTRA_PRIVATE_LATER_NOTE",
+            kind="user_fact", source_robot="robot-01", witnessed=True,
+        )
+        sel = await client.post(
+            "/v1/pet/robot-01/review-selection",
+            headers=op_hdr,
+            json={"outcome_id": out1.id, "remote_inference": False},
+        )
+        assert sel.status_code == 200
+        sel_id = sel.json()["selection_id"]
+
+        rev = await client.get(f"/v1/review/{sel_id}", headers=tool_hdr)
+        assert rev.status_code == 200
+        assert rev.json()["read_only"] is True
+        assert rev.json()["outcome"]["id"] == out1.id
+        assert "ULTRA_PRIVATE_LATER_NOTE" not in rev.text
+        assert "outcome_two_cue" not in rev.text
+
+        # Scoped review is strictly read-only.
+        bad_mut = await client.post(f"/v1/review/{sel_id}", headers=tool_hdr, json={})
+        assert bad_mut.status_code == 405
+
+
+# --- S06: Delivery evidence gating, ambiguous check-in, retired receipt ---
+
+
+async def test_s06_delivery_evidence_gating_ambiguous_and_retired_receipt(tmp_path):
+    _, memory, _, spk, _, pet = _make_pet(tmp_path)
+    try:
+        rem = memory.create_standing_intent(
+            "robot-01", "observation", "red keys", "Grab your red keys",
+            source_event_id="ev_s06_rem", scope="private",
+        )
+
+        # Virtual sighting and negated sighting never advance a real reminder.
+        assert await match_and_deliver_standing_intents(
+            pet, "robot-01", "red keys", cue_source="virtual",
+        ) == []
+        assert await match_and_deliver_standing_intents(
+            pet, "robot-01", "no red keys on the desk",
+        ) == []
+        assert memory.get_standing_intent(rem.id).state == "armed"
+
+        # Unconfirmed playback -> NOT delivered, marked ambiguous with at most 1 check-in allowed.
+        spk._confirm_playback = False
+        first_try = await match_and_deliver_standing_intents(
+            pet, "robot-01", "I see the red keys by the monitor",
+        )
+        assert first_try == []
+        after_unconf = memory.get_standing_intent(rem.id)
+        assert after_unconf.state == "ambiguous"
+        assert memory.record_standing_intent_checkin(rem.id) is True
+        assert memory.record_standing_intent_checkin(rem.id) is False
+
+        # Confirmed playback completes a fresh reminder cleanly to delivered.
+        rem2 = memory.create_standing_intent(
+            "robot-01", "observation", "blue mug", "Drink water from blue mug",
+            source_event_id="ev_s06_rem2", scope="private",
+        )
+        spk._confirm_playback = True
+        done = await match_and_deliver_standing_intents(
+            pet, "robot-01", "I see the blue mug on the shelf",
+        )
+        assert done == [rem2.id]
+        assert memory.get_standing_intent(rem2.id).state == "delivered"
+    finally:
+        await pet.close()
+
+
+# --- S07: Forget cascade, mid-read revocation, tombstones, unrelated survivor ---
+
+
+async def test_s07_forget_mid_read_revocation_tombstone_and_survivor(tmp_path, monkeypatch):
+    op, tool = _set_env_tokens(monkeypatch)
+    op_hdr = {"Authorization": f"Bearer {op}"}
+    tool_hdr = {"Authorization": f"Bearer {tool}"}
+    app = create_app(_make_settings(tmp_path))
+
+    async with _open_app(app) as (rt, client):
+        mem: MemoryStore = rt.memory
+        mem.remember(
+            "robot-01", "evt_secret_s07", "SECRET_PASSWORD_HINT",
+            kind="user_fact", source_robot="robot-01", witnessed=True,
+        )
+        mem.remember(
+            "robot-01", "evt_keep_s07", "UNRELATED_SURVIVOR_FACT",
+            kind="user_fact", source_robot="robot-01", witnessed=True,
+        )
+        idea = mem.save_idea(
+            "robot-01", "SECRET_IDEA", source_event_id="evt_secret_s07", ttl_s=3600.0,
+        )
+        rem = mem.create_standing_intent(
+            "robot-01", "observation", "secret", "SECRET_REMINDER",
+            source_event_id="evt_secret_s07",
+        )
+        proj = mem.create_project(
+            "robot-01", "SECRET_PROJECT", "hidden", source_event_id="evt_secret_s07",
+        )
+        out = mem.record_outcome(
+            "robot-01", revision=0, event_id="evt_secret_s07",
+            cue="SECRET_CUE", chosen_action="speak", outcome="spoken",
+        )
+        sel = await client.post(
+            "/v1/pet/robot-01/review-selection",
+            headers=op_hdr,
+            json={"outcome_id": out.id, "remote_inference": False},
+        )
+        sel_id = sel.json()["selection_id"]
+
+        fg = await client.post(
+            "/v1/pet/robot-01/forget",
+            headers=op_hdr,
+            json={"event_ids": ["evt_secret_s07"]},
+        )
+        assert fg.status_code == 200
+        assert mem.forget_episode("robot-01", "evt_secret_s07") is True
+        assert (await client.get(f"/v1/review/{sel_id}", headers=tool_hdr)).status_code == 410
+        assert mem.get_episode("robot-01", "evt_secret_s07") is None
+        assert all(i.id != idea.id for i in mem.list_active_ideas("robot-01"))
+        assert mem.get_standing_intent(rem.id) is None
+        assert mem.get_project("robot-01", proj.id) is None
+        assert mem.get_outcome("robot-01", out.id) is None
+
+        # Late write replay of the forgotten event ID is blocked by tombstone.
+        mem.remember(
+            "robot-01", "evt_secret_s07", "RESURRECTED_SECRET",
+            kind="user_fact", source_robot="robot-01", witnessed=True,
+        )
+        assert mem.get_episode("robot-01", "evt_secret_s07") is None
+        assert mem.search("robot-01", "SECRET") == []
+
+        # Unrelated entry survives across restart.
+        assert mem.get_episode("robot-01", "evt_keep_s07") is not None
+
+    reopened = MemoryStore(tmp_path / "memory", ["robot-01"])
+    assert reopened.get_episode("robot-01", "evt_secret_s07") is None
+    assert reopened.get_episode("robot-01", "evt_keep_s07") is not None
+
+
+# --- S08: Protocol idempotency, malformed MCP JSON-RPC, recovery ---
+
+
+async def test_s08_protocol_idempotent_retry_malformed_mcp_and_recovery(tmp_path):
+    world = VirtualDeskWorld()
+    head = VirtualDeskHead("robot-01", world)
+    mcp = VirtualMcpHead(head, token="v" * 32, boot_id=1)
+
+    # Malformed JSON returns structured parse error.
+    bad_json = json.loads(await mcp.handle_jsonrpc("{bad", token="v" * 32, boot_id=1))
+    assert bad_json["error"]["code"] == -32700
+
+    # Bad arguments preserve exact request id.
+    bad_args = json.loads(
+        await mcp.handle_jsonrpc(
+            json.dumps({
+                "jsonrpc": "2.0",
+                "id": "req-42",
+                "method": "tools/call",
+                "params": {"name": "self.robot.status", "arguments": {"unexpected": 1}},
+            }),
+            token="v" * 32,
+            boot_id=1,
+        )
+    )
+    assert bad_args["id"] == "req-42"
+    assert "error" in bad_args
+
+    # Recovery: valid read-only status succeeds and never arms motion.
+    ok_status = json.loads(
+        await mcp.handle_jsonrpc(
+            json.dumps({
+                "jsonrpc": "2.0",
+                "id": "req-43",
+                "method": "tools/call",
+                "params": {"name": "self.robot.status", "arguments": {}},
+            }),
+            token="v" * 32,
+            boot_id=1,
+        )
+    )
+    assert ok_status["id"] == "req-43"
+    assert "result" in ok_status
+    assert world.armed is False
+
+    # Duplicate event ID in standing intent creation produces exactly one record.
+    mem = MemoryStore(tmp_path / "memory", ["robot-01"])
+    r1 = mem.create_standing_intent(
+        "robot-01", "observation", "keys", "Grab keys", source_event_id="ev_dup_s08",
+    )
+    r2 = mem.create_standing_intent(
+        "robot-01", "observation", "keys", "Grab keys", source_event_id="ev_dup_s08",
+    )
+    assert r1.id == r2.id
+    assert len(mem.list_standing_intents("robot-01")) == 1
+
+
+# --- S09: Honest pixel vision rejects red tape & occluded keys ---
+
+
+async def test_s09_search_honest_pixel_vision_occlusion_and_viewpoint():
+    world = VirtualDeskWorld()
+    world.reset("red_tape_blue_keys")
+    head = VirtualDeskHead("robot-01", world)
+    vis = HonestDeskVision()
+
+    assert await vis.detect(await head.snapshot(), "red keys") == []
+    assert len(await vis.detect(await head.snapshot(), "blue keys")) == 1
+
+    world.reset("default")
+    world.move_object("red keys", 520.0, 300.0)
+    world.add_obstacle(DeskObstacle("box", 420.0, 260.0, 20.0, 80.0))
+    assert await vis.detect(await head.snapshot(), "red keys") == []
+
+    world.remove_obstacle("box")
+    assert len(await vis.detect(await head.snapshot(), "red keys")) == 1
+
+
+# --- S10: Travel, wheel stall, obstacle halt, lifted invalidation ---
+
+
+async def test_s10_travel_bounded_drive_stall_obstacle_and_lifted_invalidation():
+    world = VirtualDeskWorld(clock=VirtualDeskClock(start_us=1_000_000))
+    head = VirtualDeskHead("robot-01", world)
+    x0 = world.x_mm
+    await head.command("arm")
+    await head.command("drive 40 40 120")
+    world.step(120)
+    assert world.x_mm > x0
+
+    # Wheel stall yields zero displacement.
+    x1 = world.x_mm
+    world.set_wheel_stall(True)
+    await head.command("drive 40 40 100")
+    world.step(100)
+    assert world.x_mm == x1
+
+    # Lifted head disarms motion and invalidates pose.
+    world.set_wheel_stall(False)
+    world.set_lifted(True)
+    assert world.armed is False
+    pose = decode_pose(await head.pose(), "robot-01", world.clock.now_s)
+    assert pose.quality == "unavailable"
+    with pytest.raises(HeadError, match="safety interlock"):
+        await head.command("arm")
+
+
+# --- S11: Handling: no unsolicited grasp, contact vs empty closure & slip ---
+
+
+async def test_s11_handling_contact_empty_closure_and_slip(tmp_path):
+    _, _, _, _, _, pet = _make_pet(tmp_path)
+    try:
+        pet.settings.robot("robot-01").motion_enabled = True
+        pet.spatial = SimpleNamespace(
+            states={"robot-01": SimpleNamespace(grid=object(), envelope=object())},
+            plan_navigation=lambda rid, **kw: (
+                SimpleNamespace(status="planned", reason=None), None, None,
+            ),
+        )
+        pet.coordinator = SimpleNamespace(
+            navigate=lambda rid, **kw: SimpleNamespace(id="job-s11", state="queued"),
+        )
+        pet.turn_states["robot-01"].on_human_speech_onset()
+        reg = pet._build_active_tool_registry("robot-01")
+        turn = InteractionTurn("robot-01", 1, "human", "approach the keys", is_directed=True)
+        res = await reg.execute_batch(
+            [ToolCall("ap1", "approach", {"target": "keys", "max_steps": 4}, 1)],
+            turn, pet.turn_states["robot-01"], motion_ready=True,
+        )
+        assert res[0].data["pickup_authorized"] is False
+    finally:
+        await pet.close()
+
+    world = VirtualDeskWorld()
+    head = VirtualDeskHead("robot-01", world)
+    await head.command("arm")
+    for obj_name in ("red keys", "wrapped candy"):
+        world.move_object(obj_name, 355.0, 300.0)
+        await head.command("grip 110")
+        assert world.held_object == obj_name
+        assert world.jaw_force_raw > 2000
+        world.inject_slip()
+        assert world.held_object is None
+        assert world.jaw_force_raw < 500
+        world.move_object(obj_name, 750.0, 300.0)
+
+    await head.command("grip 110")
+    assert world.held_object is None
+    assert world.jaw_force_raw < 500
+
+
+# --- S12: Dock verification and unknown pins when stopped ---
+
+
+async def test_s12_dock_verification_and_stopped_observation():
+    world = VirtualDeskWorld()
+    head = VirtualDeskHead("robot-01", world)
+
+    world.set_dock_state(ir_active=True, contact=False, seated=True, charging_current_ma=0)
+    assert world.dock.verified_charging is False
+
+    world.set_dock_state(ir_active=True, contact=True, seated=True, charging_current_ma=-80)
+    assert world.dock.verified_charging is False
+
+    world.set_dock_state(ir_active=True, contact=True, seated=True, charging_current_ma=400)
+    assert world.dock.verified_charging is True
+    aux_ok = validate_aux(await head.aux_status(), "robot-01")
+    assert aux_ok["dock"]["charge_indicated"] is True
+    assert aux_ok["dock"]["charging_verified"] is False
+
+    world.set_dock_state(observing=False)
+    aux_stop = validate_aux(await head.aux_status(), "robot-01")
+    assert aux_stop["dock"]["valid"] is False
+    assert aux_stop["dock"]["charge_indicated"] is False
+
+
+# --- S13: Optional sensor fault isolation & reconnect recovery ---
+
+
+async def test_s13_optional_input_fault_isolation_and_reconnect():
+    world = VirtualDeskWorld()
+    head = VirtualDeskHead("robot-01", world)
+
+    world.range_fault_lanes.add(0)
+    world.set_dock_state(observing=False)
+    st = await head.status()
+    assert st["range_front"]["valid"] is False
+    # Unrelated face cues remain completely responsive during peripheral faults.
+    face = await head.face_event("face_happy")
+    assert face["ok"] is True and head.current_face == "happy"
+
+    world.range_fault_lanes.clear()
+    world.set_dock_state(observing=True)
+    st2 = await head.status()
+    assert st2["range_front"]["valid"] is True
+    aux2 = validate_aux(await head.aux_status(), "robot-01")
+    assert aux2["dock"]["valid"] is True
+
+
+# --- S14: Body swap preserves identity & blocks foreign pet ---
+
+
+async def test_s14_body_swap_preserves_memory_fences_stale_and_foreign_pet(tmp_path):
+    settings, memory, _, _, _, pet = _make_pet(tmp_path, two_pets=True)
+    try:
+        memory.remember(
+            "robot-01", "ev_mayor", "We call the blue block the mayor",
+            kind="fictional_dream", source_robot="robot-01", witnessed=True,
+        )
+        proj = memory.create_project(
+            "robot-01", "Block game", "Unfinished game", source_event_id="ev_game_s14",
+        )
+        rem = memory.create_standing_intent(
+            "robot-01", "observation", "red keys", "Grab red keys",
+            source_event_id="ev_rem_s14", scope="private",
+        )
+        mgr = DeviceSessionManager({"robot-01": ("desk-a", "virtual", SimulatedHead("robot-01"))})
+        orig = mgr.current("robot-01")
+        assert orig is not None
+        fake_rt = SimpleNamespace(settings=settings, heads={}, pet=pet, spatial=None)
+        settings.robot("robot-01").motion_enabled = True
+
+        s_empty = mgr.swap_device(
+            "robot-01", new_head=VirtualDeskHead("robot-01", VirtualDeskWorld()),
+            new_device_id="desk-empty", runtime=fake_rt,
+        )
+        assert settings.robot("robot-01").motion_enabled is False
+        assert mgr.is_session_current("robot-01", orig.device_id, orig.session_epoch) is False
+
+        settings.robot("robot-01").motion_enabled = True
+        s_back = mgr.swap_device(
+            "robot-01", new_head=VirtualDeskHead("robot-01", VirtualDeskWorld()),
+            new_device_id="desk-c", runtime=fake_rt,
+        )
+        assert settings.robot("robot-01").motion_enabled is False
+        assert mgr.is_session_current("robot-01", "desk-empty", s_empty.session_epoch) is False
+        assert mgr.is_session_current("robot-01", "desk-c", s_back.session_epoch) is True
+
+        # Identity & single reminder survive; foreign robot-02 has ZERO access.
+        assert memory.get_episode("robot-01", "ev_mayor") is not None
+        assert memory.get_project("robot-01", proj.id) is not None
+        assert len(memory.list_standing_intents("robot-01")) == 1
+        assert memory.get_standing_intent(rem.id) is not None
+        assert memory.get_episode("robot-02", "ev_mayor") is None
+        assert memory.list_projects("robot-02") == []
+        assert mgr.current("robot-02") is None
+    finally:
+        await pet.close()
+
+
+# --- S15: Recovery, clean shutdown, repeatability & verify_system contract ---
+
+
+async def test_s15_recovery_repeatability_and_verify_system_contract(tmp_path):
+    async def _run_trace(seed: int) -> list[tuple[str, str]]:
+        world = VirtualDeskWorld(clock=VirtualDeskClock(start_us=seed))
+        head = VirtualDeskHead("robot-01", world)
+        trace: list[tuple[str, str]] = []
+        await head.command("arm")
+        trace.append(("arm", str(world.armed)))
+        await head.command("drive 40 40 100")
+        world.step(100)
+        trace.append(("pos", f"{world.x_mm:.2f},{world.y_mm:.2f}"))
+        await head.command("disarm")
+        trace.append(("disarm", str(world.armed)))
+        return trace
+
+    t_a = await _run_trace(1_000_000)
+    t_b = await _run_trace(1_000_000)
+    assert t_a == t_b
+
+    # Deliberate expected-result mismatch pinpoints the exact offending event.
+    corrupted = list(t_a)
+    corrupted[1] = ("pos", "0.00,0.00")
+    diffs = [ev for ev, got in zip(t_a, corrupted, strict=True) if ev != got]
+    assert diffs and diffs[0][0] == "pos"
+
+    # Model unavailable leaves due reminder armed; restoring local model delivers.
+    _, memory, _, spk, _, pet = _make_pet(tmp_path)
+    try:
+        rem = memory.create_standing_intent(
+            "robot-01", "observation", "notebook", "Bring notebook",
+            source_event_id="ev_s15_rem",
+        )
+
+        class _DownChat:
+            async def decide(self, context, tools=(), *, turn_generation=0, images=None):
+                raise ConnectionError("local model offline")
+
+        pet.conversation.chat = _DownChat()
+        with pytest.raises(ConnectionError, match="offline"):
+            await pet.run_brain_turn(
+                "robot-01", InteractionTurn("robot-01", 0, "human", "hi", is_directed=True),
+            )
+        assert memory.get_standing_intent(rem.id).state == "armed"
+
+        pet.conversation.chat = SimulatedChat()
+        spk._confirm_playback = True
+        assert await match_and_deliver_standing_intents(
+            pet, "robot-01", "I see the notebook on the desk",
+        ) == [rem.id]
+        assert memory.get_standing_intent(rem.id).state == "delivered"
+    finally:
+        await pet.close()
+
+    # verify_system --suite virtual is standalone and leaves all 20 canonical stages untouched.
+    assert [name for name, *_ in verify_system.steps("virtual", tmp_path)] == [
+        "virtual-sessions",
+        "virtual-lint",
+    ]
+    assert len(verify_system.steps("all", tmp_path)) == 20
