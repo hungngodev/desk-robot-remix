@@ -519,6 +519,11 @@ class Settings(BaseModel):
             api_key_env=self.model_api_key_env,
         )
 
+    @property
+    def local_vision_model(self) -> str:
+        """The named vision model is usable only at a local endpoint."""
+        return self.vision_model if self.model_endpoint.is_local else ""
+
     def credential_env_names(self) -> tuple[str, ...]:
         extra = (self.model_api_key_env,) if self.model_api_key_env is not None else ()
         return (
