@@ -27,6 +27,7 @@ from .brain_arbiter import PRIORITY_HUMAN_SPEECH
 from .config import Settings
 from .expression_policy import derive_expression_style
 from .proactive_brain import InteractionTurn
+from .simulator import LocalVirtualSpeaker
 
 UI_SESSION_COOKIE = "desk_robot_ui_session"
 UI_CSRF_HEADER = "x-desk-robot-ui-csrf"
@@ -128,7 +129,20 @@ def _require_valid_session(
     return session
 
 
+class _UIPlayback(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    key: str = Field(pattern=r"^[0-9a-f]{32}$")
+    played: bool | None = None
+
+
+class _UIListen(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    mic_epoch: int = Field(ge=1)
+
+
 class _UITurnPayload(BaseModel):
+    mic_epoch: int | None = Field(default=None, strict=True, ge=1)
+    voice_generation: int | None = Field(default=None, strict=True, ge=1)
     model_config = ConfigDict(extra="forbid")
     text: str = Field(min_length=1, max_length=800)
     event_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,96}$")
@@ -385,55 +399,216 @@ def _render_ui_html(robot_id: str, robot_name: str, csrf_token: str) -> str:
     ).join('');
   }}
 
+  const micButton = document.getElementById('browserMicBtn');
+  const video = document.getElementById('webcamPreview');
+  let recognition = null, camera = null, playing = null;
+  let cameraRequest = 0, refreshId = 0, turnId = 0;
+
+  function stopMic() {{
+    const old = recognition;
+    recognition = null;
+    if (old) old.abort();
+    micButton.textContent = 'Start Browser Mic';
+  }}
+
+  function stopCamera() {{
+    cameraRequest++;
+    if (camera) camera.getTracks().forEach(t => t.stop());
+    camera = video.srcObject = null;
+    video.style.display = 'none';
+  }}
+
+  function stopAudio() {{
+    const old = playing;
+    playing = null;
+    if (old && old.audio) {{
+      old.audio.pause();
+      old.audio.removeAttribute('src');
+      old.audio.load();
+    }}
+  }}
+
+  function stopMedia() {{
+    stopMic();
+    stopCamera();
+    stopAudio();
+    turnId++;
+  }}
+
+  function playOnce(key) {{
+    const clip = {{ key }};
+    playing = clip;
+    async function finish(played) {{
+      if (clip !== playing || clip.done) return;
+      clip.done = true;
+      try {{ await postJson('/playback', {{ key, played }}); }}
+      catch {{ addLog('Pip', 'Playback was interrupted.', ''); }}
+    }}
+    postJson('/playback', {{ key }}).then(async data => {{
+      if (playing !== clip) return;
+      const audio = new Audio('data:audio/wav;base64,' + data.wav);
+      clip.audio = audio;
+      audio.onended = () => finish(true);
+      audio.onerror = () => finish(false);
+      try {{ await audio.play(); }}
+      catch {{
+        addLog('Pip', 'Audio unavailable. Allow local playback in this tab.', '');
+        await finish(false);
+      }}
+    }}).catch(() => {{ /* Another tab took the clip or it was cancelled. */ }});
+  }}
+
   async function refresh() {{
-    const res = await fetch(`${{apiBase}}/state`, {{ credentials: 'same-origin' }});
-    if (res.ok) renderState(await res.json());
+    const id = ++refreshId;
+    const res = await fetch(apiBase + '/state', {{ credentials: 'same-origin' }});
+    if (!res.ok) {{ stopMedia(); throw new Error('Reopen the pet to reconnect.'); }}
+    const state = await res.json();
+    if (id !== refreshId) return;
+    if (!state.media.mic_available) stopMic();
+    if (!state.media.camera_available || state.media.source !== 'webcam') stopCamera();
+    if (playing && playing.key !== state.playback_key) stopAudio();
+    if (!playing && state.playback_key) playOnce(state.playback_key);
+    if (!previewTimer) renderState(state);
+    else curState = state;
   }}
 
   function addLog(who, text, meta) {{
     const div = document.createElement('div');
     div.className = 'msg';
-    const esc = text.replace(/</g, '&lt;');
-    const tail = meta ? `<div class="meta">${{meta}}</div>` : '';
-    div.innerHTML = `<strong>${{who}}:</strong> ` + esc + tail;
+    const label = document.createElement('strong');
+    label.textContent = who + ': ';
+    const detail = document.createElement('div');
+    detail.className = 'meta';
+    detail.textContent = meta;
+    div.append(label, text, detail);
     const log = document.getElementById('log');
     log.prepend(div);
+    if (log.childElementCount > 80) log.lastChild.remove();
   }}
 
-  document.getElementById('turnForm').addEventListener('submit', async (ev) => {{
+  async function submitTurn(text, voice = {{}}) {{
+    const current = ++turnId;
+    stopAudio();
+    const eventId = 'ui_' + crypto.randomUUID();
+    addLog('You', text, '');
+    try {{
+      const out = await postJson('/turn', {{ text, event_id: eventId, ...voice }});
+      if (current !== turnId) return;
+      addLog(curState.name || 'Pip', out.text || '(' + out.action + ')', out.active_target || '');
+      await refresh();
+    }} catch (err) {{
+      if (current === turnId) addLog('System', String(err.message), 'turn failed');
+    }}
+  }}
+
+  document.getElementById('turnForm').addEventListener('submit', ev => {{
     ev.preventDefault();
     const input = document.getElementById('turnInput');
     const text = input.value.trim();
-    if (!text) return;
-    input.value = '';
-    const eventId = `ui_${{Date.now()}}_${{Math.random().toString(16).slice(2, 8)}}`;
-    addLog('You', text, `event_id: ${{eventId}}`);
-    try {{
-      const out = await postJson('/turn', {{ text, event_id: eventId }});
-      const meta = `action=${{out.action}} target=${{out.active_target || 'none'}}`;
-      addLog('{safe_name}', out.text || `(${{out.action}})`, meta);
-      await refresh();
-    }} catch (err) {{
-      addLog('System', String(err.message), 'turn failed');
-    }}
+    if (text) {{ input.value = ''; submitTurn(text); }}
   }});
 
+  micButton.onclick = () => {{
+    if (recognition) {{ stopMic(); return; }}
+    const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!curState.media?.mic_available) return addLog('System', 'Enable Mic first.', '');
+    if (!Speech || !('processLocally' in Speech.prototype)) {{
+      return addLog('System', 'On-device speech recognition unavailable. Type instead.', '');
+    }}
+    const mic = new Speech();
+    const epoch = curState.media.mic_epoch;
+    mic.processLocally = true;
+    mic.lang = navigator.language;
+    mic.continuous = true;
+    recognition = mic;
+    let onset;
+    function begin() {{
+      stopAudio();
+      turnId++;
+      return postJson('/listen', {{ mic_epoch: epoch }}).catch(() => null);
+    }}
+    mic.onspeechstart = () => {{ if (recognition === mic) onset = begin(); }};
+    mic.onresult = async e => {{
+      if (recognition !== mic) return;
+      const words = Array.from(e.results).slice(e.resultIndex)
+        .filter(r => r.isFinal).map(r => r[0].transcript).join(' ').trim();
+      if (!words) return;
+      const started = onset || begin();
+      onset = null;
+      const receipt = await started;
+      if (receipt && recognition === mic) submitTurn(words, receipt);
+    }};
+    mic.onerror = e => {{
+      if (recognition !== mic) return;
+      stopMic();
+      addLog('System', 'Local speech unavailable. Check the offline language pack.', e.error);
+    }};
+    mic.onend = () => {{ if (recognition === mic) stopMic(); }};
+    try {{
+      mic.start();
+      micButton.textContent = 'Stop Browser Mic';
+    }} catch (err) {{ stopMic(); addLog('System', err.message, ''); }}
+  }};
+
+  document.getElementById('browserCamBtn').onclick = async () => {{
+    if (!curState.media?.camera_available || curState.media.source !== 'webcam') {{
+      return addLog('System', 'Enable Camera and select webcam first.', '');
+    }}
+    stopCamera();
+    const id = cameraRequest, epoch = curState.media.source_epoch;
+    try {{
+      const stream = await navigator.mediaDevices.getUserMedia({{ video: true, audio: false }});
+      if (id !== cameraRequest) {{ stream.getTracks().forEach(t => t.stop()); return; }}
+      camera = video.srcObject = stream;
+      video.style.display = 'block';
+      await video.play();
+      if (id !== cameraRequest) return;
+      const canvas = document.createElement('canvas');
+      canvas.width = 320; canvas.height = 240;
+      canvas.getContext('2d').drawImage(video, 0, 0, 320, 240);
+      const jpeg = canvas.toDataURL('image/jpeg', 0.8).split(',')[1];
+      stopCamera();
+      await postJson('/media/frame', {{
+        source: 'webcam', jpeg_base64: jpeg, expected_epoch: epoch
+      }});
+    }} catch (err) {{
+      if (id === cameraRequest) stopCamera();
+      addLog('System', err.message, 'camera');
+    }}
+  }};
+
+  async function poll() {{
+    try {{ await refresh(); }}
+    catch (err) {{ stopMedia(); addLog('System', err.message, ''); return; }}
+    window.setTimeout(poll, 300);
+  }}
+  window.addEventListener('pagehide', stopMedia);
+  poll();
   document.getElementById('camBtn').addEventListener('click', () => {{
+    stopCamera();
     const next = !(curState.media && curState.media.camera_enabled);
     postJson('/permissions', {{ camera_enabled: next }}).then(refresh);
   }});
   document.getElementById('micBtn').addEventListener('click', () => {{
+    stopMic();
     const next = !(curState.media && curState.media.mic_enabled);
     postJson('/permissions', {{ mic_enabled: next }}).then(refresh);
   }});
   document.getElementById('motionBtn').addEventListener('click', () =>
     postJson('/permissions', {{ motion_enabled: !curState.motion_enabled }}).then(refresh));
-  document.getElementById('quietBtn').addEventListener('click', () =>
-    postJson('/quiet', {{ quiet: !curState.quiet }}).then(refresh));
-  document.getElementById('stopBtn').addEventListener('click', () =>
-    postJson('/stop', {{}}).then(refresh));
-  document.getElementById('sourceSel').addEventListener('change', (ev) =>
-    postJson('/media/source', {{ source: ev.target.value }}).then(refresh));
+  document.getElementById('quietBtn').onclick = () => {{
+    stopAudio();
+    postJson('/quiet', {{ quiet: !curState.quiet }}).then(refresh);
+  }};
+  document.getElementById('stopBtn').onclick = () => {{
+    stopAudio();
+    turnId++;
+    postJson('/stop', {{}}).then(refresh);
+  }};
+  document.getElementById('sourceSel').onchange = ev => {{
+    stopCamera();
+    postJson('/media/source', {{ source: ev.target.value }}).then(refresh);
+  }};
 
   function applyPreview(pct) {{
     previewPct = Math.max(0, Math.min(100, pct));
@@ -491,44 +666,6 @@ def _render_ui_html(robot_id: str, robot_name: str, csrf_token: str) -> str:
     deskAction({{ action: 'reset', scene: 'default' }});
   }});
 
-  document.getElementById('browserMicBtn').addEventListener('click', async () => {{
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
-    const stream = await navigator.mediaDevices.getUserMedia({{ audio: true, video: false }});
-    const ctx = new AudioContext({{ sampleRate: 16000 }});
-    const src = ctx.createMediaStreamSource(stream);
-    const proc = ctx.createScriptProcessor(1024, 1, 1);
-    proc.onaudioprocess = async (e) => {{
-      const ch = e.inputBuffer.getChannelData(0);
-      const pcm = new Int16Array(ch.length);
-      for (let i = 0; i < ch.length; i++) {{
-        pcm[i] = Math.max(-32768, Math.min(32767, ch[i] * 32767));
-      }}
-      const bytes = new Uint8Array(pcm.buffer);
-      let bin = ''; for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-      try {{
-        await postJson('/media/audio', {{
-          format: 'pcm16', sample_rate: 16000, channels: 1, data_base64: btoa(bin)
-        }});
-      }} catch (_) {{ /* mic muted or session expired */ }}
-    }};
-    src.connect(proc); proc.connect(ctx.destination);
-    document.getElementById('browserMicBtn').textContent = 'Browser Mic Active';
-  }});
-
-  document.getElementById('browserCamBtn').addEventListener('click', async () => {{
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
-    const stream = await navigator.mediaDevices.getUserMedia({{ video: true, audio: false }});
-    const video = document.getElementById('webcamPreview');
-    video.srcObject = stream; video.style.display = 'block';
-    const canvas = document.createElement('canvas');
-    canvas.width = 320; canvas.height = 240;
-    canvas.getContext('2d').drawImage(video, 0, 0, 320, 240);
-    const b64 = canvas.toDataURL('image/jpeg', 0.8).split(',')[1];
-    await postJson('/media/frame', {{ source: 'webcam', jpeg_base64: b64 }});
-    await refresh();
-  }});
-
-  refresh();
 }})();
 </script>
 </body>
@@ -579,6 +716,7 @@ def register_virtual_ui_routes(
                 "source_epoch": 0,
             }
         )
+        speaker = rt.conversation.speaker
         profile = rt.memory.get_effective_behavior(robot_id, robot.persona)
         return {
             "robot_id": robot_id,
@@ -593,6 +731,9 @@ def register_virtual_ui_routes(
             "quiet": bool(pet.is_quiet(robot_id)),
             "expression_style": derive_expression_style(profile.character).as_dict(),
             "media": media_status,
+            "playback_key": (
+                speaker.playback_key(robot_id) if isinstance(speaker, LocalVirtualSpeaker) else None
+            ),
             "local_only": True,
         }
 
@@ -639,22 +780,69 @@ def register_virtual_ui_routes(
         require_configured_robot(settings, robot_id)
         return JSONResponse(_state_payload(robot_id), headers={"Cache-Control": "no-store"})
 
+    @app.post("/ui/api/pet/{robot_id}/playback")
+    async def ui_playback(robot_id: str, request: Request, payload: _UIPlayback):
+        session = _require_valid_session(request, store, require_csrf=True)
+        require_configured_robot(settings, robot_id)
+        speaker = app.state.runtime.conversation.speaker
+        if not isinstance(speaker, LocalVirtualSpeaker):
+            raise HTTPException(409, "No virtual speaker")
+        if payload.played is None:
+            audio = speaker.take_audio(robot_id, payload.key, session.session_id)
+            if audio:
+                return JSONResponse(
+                    {"wav": base64.b64encode(audio).decode("ascii")},
+                    headers={"Cache-Control": "no-store"},
+                )
+        elif speaker.finish_playback(robot_id, payload.key, session.session_id, payload.played):
+            return {"accepted": True}
+        raise HTTPException(409, "Clip unavailable or no longer current")
+
+    def _mic_current(robot_id: str, epoch: int) -> bool:
+        media = app.state.runtime.virtual_media
+        if not settings.virtual_interactive or media is None:
+            return False
+        status = media.status(robot_id)
+        return bool(status["mic_available"] and epoch == status["mic_epoch"])
+
+    @app.post("/ui/api/pet/{robot_id}/listen")
+    async def ui_listen(robot_id: str, request: Request, payload: _UIListen):
+        _require_valid_session(request, store, require_csrf=True)
+        require_configured_robot(settings, robot_id)
+        if not _mic_current(robot_id, payload.mic_epoch):
+            raise HTTPException(403, "Microphone disabled or changed")
+        rt = app.state.runtime
+        await rt.pet.interrupt(robot_id)
+        return {
+            "mic_epoch": payload.mic_epoch,
+            "voice_generation": rt.pet.turn_states[robot_id].generation,
+        }
+
     @app.post("/ui/api/pet/{robot_id}/turn")
     async def ui_pet_turn(robot_id: str, request: Request, payload: _UITurnPayload):
         _require_valid_session(request, store, require_csrf=True)
         require_configured_robot(settings, robot_id)
         rt = app.state.runtime
+        epoch, generation = payload.mic_epoch, payload.voice_generation
+        if epoch is not None or generation is not None:
+            if epoch is None or generation is None or not _mic_current(robot_id, epoch):
+                raise HTTPException(403, "Microphone disabled or changed")
+            if rt.pet.turn_states[robot_id].generation != generation:
+                raise HTTPException(409, "Speech superseded")
         event_id = payload.event_id or f"ui_{uuid.uuid4().hex[:12]}"
         turn = InteractionTurn(
             robot_id=robot_id,
-            turn_generation=0,
+            turn_generation=generation or 0,
             role="human",
             text=payload.text,
             priority=PRIORITY_HUMAN_SPEECH,
             is_directed=True,
             source_event_id=event_id,
         )
-        decision = await rt.pet.run_brain_turn(robot_id, turn)
+        decision = await rt.pet.run_brain_turn(
+            robot_id, turn,
+            session_valid=(lambda: _mic_current(robot_id, epoch)) if epoch is not None else None,
+        )
         return {
             "robot_id": robot_id,
             "event_id": event_id,

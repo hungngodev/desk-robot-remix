@@ -337,25 +337,18 @@ async def test_ollama_stream_segments_safe_boundaries_and_truncation():
 # --- Step 3.6: Utterance-correlated PlaybackReceipt ---
 
 
-async def test_local_virtual_speaker_utterance_correlation_and_muted_uncertain(tmp_path):
+async def test_local_virtual_speaker_utterance_correlation_and_muted_decline(tmp_path):
     settings = _make_settings(tmp_path)
     robot = settings.robots[0]
     spk = LocalVirtualSpeaker(settings, client=None)
     async with spk.session([robot]):
-        await spk.say(robot, "First", utterance_id="utt_A")
-        assert spk.last_playback_confirmed_for("robot-01", utterance_id="utt_A") is True
-        await spk.say(robot, "Second", utterance_id="utt_B")
-        assert spk.complete_utterance("robot-01", "utt_A") is False
-        assert spk.last_playback_confirmed_for("robot-01", utterance_id="utt_A") is False
-        assert spk.last_playback_confirmed_for("robot-01", utterance_id="utt_B") is True
-
+        assert not await spk.say(robot, "First", utterance_id="utt_A")
+        assert not spk.last_playback_confirmed_for("robot-01", utterance_id="utt_A")
+        assert not spk.finish_playback("robot-01", "utt_A", "session", True)
         spk.muted = True
-        await spk.say(robot, "Muted", utterance_id="utt_C")
+        assert not await spk.say(robot, "Muted", utterance_id="utt_C")
         receipt = spk.last_playback_receipt_for("robot-01")
-        assert receipt is not None
-        assert receipt.status == "uncertain"
-        assert receipt.confirmed is False
-        assert spk.last_playback_confirmed_for("robot-01", utterance_id="utt_C") is False
+        assert receipt and receipt.status == "aborted" and not receipt.confirmed
 
 
 async def test_kokoro_interrupt_marks_active_utterance_aborted(tmp_path, monkeypatch):

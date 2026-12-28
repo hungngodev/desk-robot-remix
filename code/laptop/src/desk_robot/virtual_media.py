@@ -61,6 +61,7 @@ class _RobotMediaState:
     camera_enabled: bool
     mic_enabled: bool
     source: MediaSource
+    mic_epoch: int = 1
     source_epoch: int = 1
     capture_active: bool = False
     latest_frame: VirtualFrame | None = None
@@ -149,7 +150,9 @@ class VirtualMediaHub:
         if type(enabled) is not bool:
             raise ValueError("mic_enabled must be a boolean")
         st = self._state(robot_id)
-        st.mic_enabled = enabled
+        if st.mic_enabled != enabled:
+            st.mic_epoch += 1
+            st.mic_enabled = enabled
         return self.status(robot_id)
 
     def set_source(self, robot_id: str, source: MediaSource) -> dict[str, object]:
@@ -305,6 +308,7 @@ class VirtualMediaHub:
             ),
             "camera_available": st.camera_enabled and st.faults["camera"] is None,
             "mic_enabled": st.mic_enabled,
+            "mic_epoch": st.mic_epoch,
             "mic_available": st.mic_enabled and st.faults["mic"] is None,
             "vision_available": bool(str(vision_model).strip()) and (
                 st.faults["vision_model"] is None

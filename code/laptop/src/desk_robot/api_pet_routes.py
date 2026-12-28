@@ -522,8 +522,16 @@ def register_pet_routes(
                 "read_only": True,
                 "replay": {
                     "cue": "fictional_cue",
-                    "chosen_action": outcome.chosen_action,
-                    "outcome": outcome.outcome,
+                    "chosen_action": (
+                        outcome.chosen_action
+                        if outcome.chosen_action in {"speak", "express", "silence", "tool"}
+                        else "other"
+                    ),
+                    "outcome": (
+                        outcome.outcome
+                        if outcome.outcome in {"spoken", "suppressed", "displayed", "interrupted"}
+                        else "other"
+                    ),
                     "relative_age_s": round(max(0.0, time.time() - outcome.created_at), 1),
                     "has_feedback": outcome.feedback is not None,
                 },
@@ -536,6 +544,11 @@ def register_pet_routes(
         current_profile = await _run_memory(
             memory.get_effective_behavior, sel_robot, _default_character(robot),
         )
+        # Settings reads can race revocation, forgetting or the retention deadline.
+        latest = await _run_memory(memory.get_outcome, sel_robot, sel_outcome)
+        if store.get(selection_id) is not entry or latest != outcome:
+            store.pop(selection_id, None)
+            raise HTTPException(410, "Review selection changed during read")
         return {
             "selection_id": selection_id,
             "robot_id": sel_robot,

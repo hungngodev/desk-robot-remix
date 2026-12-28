@@ -10,13 +10,16 @@ and zero paid APIs. Hardware qualification flags remain False throughout.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import importlib.util
 import json
 import re
 import time
+import wave
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -39,6 +42,7 @@ from desk_robot.proactive_brain import (
     ToolCall,
 )
 from desk_robot.simulator import (
+    LocalVirtualSpeaker,
     SimulatedChat,
     SimulatedHead,
     SimulatedScene,
@@ -943,3 +947,115 @@ async def test_s15_recovery_repeatability_and_verify_system_contract(tmp_path):
         "virtual-lint",
     ]
     assert len(verify_system.steps("all", tmp_path)) == 20
+
+
+async def test_failed_virtual_synthesis_preserves_pending_reminder(tmp_path):
+    def down(request):
+        return httpx.Response(503)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(down)) as client:
+        speaker = LocalVirtualSpeaker(_make_settings(tmp_path), client)
+        _, memory, _, _, _, pet = _make_pet(tmp_path, speaker=speaker)
+        try:
+            reminder = memory.create_standing_intent(
+                "robot-01", "observation", "notebook", "Grab notebook",
+                source_event_id="ev_unavailable",
+            )
+            assert await match_and_deliver_standing_intents(
+                pet, "robot-01", "I see the notebook",
+            ) == []
+            assert memory.get_standing_intent(reminder.id).state == "armed"
+            assert not speaker.last_playback_confirmed_for("robot-01")
+        finally:
+            await pet.close()
+
+
+async def test_ui_real_speaker_only_confirms_current_playback(tmp_path, monkeypatch):
+    _set_env_tokens(monkeypatch)
+    app = create_app(_make_settings(tmp_path))
+    wav_bytes = BytesIO()
+    with wave.open(wav_bytes, "wb") as audio:
+        audio.setparams((1, 2, 16000, 0, "NONE", ""))
+        audio.writeframes(bytes(320))
+
+    async with _open_app(app) as (rt, client):
+        page = await client.get("/ui")
+        hdr = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui(page.text)}
+        api = "/ui/api/pet/robot-01"
+        speaker = rt.conversation.speaker
+        ready = asyncio.Event()
+
+        async def synth(request):
+            ready.set()
+            return httpx.Response(200, content=wav_bytes.getvalue())
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(synth)) as server:
+            speaker.client = server
+            robot = rt.settings.robot("robot-01")
+            for interrupt in (True, False):
+                ready.clear()
+                say = asyncio.create_task(speaker.say(robot, "Test"))
+                await ready.wait()
+                key = (await client.get(api + "/state")).json()["playback_key"]
+                assert key and not speaker.last_playback_confirmed_for(robot.id)
+                url = api + "/playback"
+                done = {"key": key, "played": True}
+                assert (await client.post(url, headers=hdr, json=done)).status_code == 409
+                take = await client.post(url, headers=hdr, json={"key": key})
+                assert base64.b64decode(take.json()["wav"]) == wav_bytes.getvalue()
+                assert not speaker.last_playback_confirmed_for(robot.id)
+                if interrupt:
+                    await speaker.interrupt(robot)
+                ack = await client.post(url, headers=hdr, json=done)
+                assert ack.status_code == (409 if interrupt else 200)
+                await say
+                assert speaker.last_playback_confirmed_for(robot.id) is not interrupt
+                assert (await client.post(url, headers=hdr, json=done)).status_code == 409
+
+
+async def test_ui_local_recognition_respects_mic_grant(tmp_path, monkeypatch):
+    _set_env_tokens(monkeypatch)
+    app = create_app(_make_settings(tmp_path))
+    async with _open_app(app) as (rt, client):
+        rt.conversation.chat = SimulatedChat()
+        rt.conversation.speaker = SimulatedSpeaker()
+        hdr = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui((await client.get("/ui")).text)}
+        api = "/ui/api/pet/robot-01"
+        await client.post(api + "/permissions", headers=hdr, json={"mic_enabled": True})
+        epoch = (await client.get(api + "/state")).json()["media"]["mic_epoch"]
+        onset = await client.post(api + "/listen", headers=hdr, json={"mic_epoch": epoch})
+        assert onset.status_code == 200
+        payload = {"text": "Hello Pip", **onset.json()}
+        turn = await client.post(api + "/turn", headers=hdr, json=payload)
+        assert turn.status_code == 200 and turn.json()["text"]
+        for enabled in (False, True):
+            await client.post(api + "/permissions", headers=hdr, json={"mic_enabled": enabled})
+            late = await client.post(api + "/turn", headers=hdr, json=payload)
+            assert late.status_code == 403
+
+
+async def test_revoke_while_settings_loading(tmp_path, monkeypatch):
+    from desk_robot import api_pet_routes as routes
+
+    op, tool = _set_env_tokens(monkeypatch)
+    hdr = {"Authorization": f"Bearer {op}"}
+    app = create_app(_make_settings(tmp_path))
+    async with _open_app(app) as (rt, client):
+        record = rt.memory.record_outcome(
+            "robot-01", revision=0, cue="private", chosen_action="speak", outcome="spoken",
+        )
+        url = "/v1/pet/robot-01/review-selection"
+        selected = await client.post(url, headers=hdr, json={"outcome_id": record.id})
+        token = selected.json()["selection_id"]
+        original = routes._run_memory
+
+        async def revoke_on_read(fn, *args, **kwargs):
+            result = await original(fn, *args, **kwargs)
+            if fn == rt.memory.get_effective_behavior:
+                revoked = await client.delete(f"{url}/{token}", headers=hdr)
+                assert revoked.status_code == 200
+            return result
+
+        monkeypatch.setattr(routes, "_run_memory", revoke_on_read)
+        res = await client.get(f"/v1/review/{token}", headers={"Authorization": f"Bearer {tool}"})
+        assert res.status_code == 410 and "private" not in res.text

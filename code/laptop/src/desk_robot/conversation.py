@@ -740,21 +740,20 @@ class Conversation:
                     claim_deadline=claim_deadline, admission_check=admission_check,
                     **utt_kwargs,
                 )
-                if sent is False:  # Definitive pre-bridge decline, not a failed send.
-                    if drain_gen.get(robot.id) == reservation:
-                        drain_gen[robot.id] = reservation - 1
-                    return False
             elif claim_deadline is not None and deadline_aware:
-                await self.speaker.say(
+                sent = await self.speaker.say(
                     robot, text, permission_check=permission_check,
                     claim_deadline=claim_deadline,
                     **utt_kwargs,
                 )
             else:
-                await self.speaker.say(
-                    robot, text, permission_check=permission_check,
-                    **utt_kwargs,
+                sent = await self.speaker.say(
+                    robot, text, permission_check=permission_check, **utt_kwargs,
                 )
+            if sent is False:
+                if drain_gen.get(robot.id) == reservation:
+                    drain_gen[robot.id] = reservation - 1
+                return False
         else:
             await self.speaker.say(robot, text)
         if permission_check is not None and not permission_check():

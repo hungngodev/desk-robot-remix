@@ -174,11 +174,11 @@ async def test_runtime_decouples_virtual_adapters_and_never_touches_hardware(tmp
         assert face["face"] == "happy"
         assert head.current_face == "happy"
 
-        # Kokoro down degrades cleanly without blocking speech confirmation.
+        # A failed synthesis never counts as audible playback.
         async with rt_v.conversation.speaker.session([virt.robots[0]]):
             await rt_v.conversation.speaker.say(virt.robots[0], "Still speaking text")
         assert rt_v.conversation.speaker.audio_available is False
-        assert rt_v.conversation.speaker.last_playback_confirmed_for("robot-01") is True
+        assert not rt_v.conversation.speaker.last_playback_confirmed_for("robot-01")
         assert all("192.0.2.99" not in url for url in contacted)
     finally:
         await rt_v.close()
