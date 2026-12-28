@@ -1852,11 +1852,15 @@ class NativeOmniSession:
         data = self._native_output_words.pop(response_id, None)
         if self.closed or generation != self._generation:
             return
-        spoken = (data.get("spoken") or data.get("text", "")) if data else ""
-        text = " ".join(spoken[:280].split())
+        quote_limit = 280
+        spoken = data.get("spoken", "") if data else ""
+        # No spoken words is different from an incomplete transcript.
+        if data and len(spoken) <= quote_limit and not spoken.strip():
+            spoken = data.get("text", "")
+        text = " ".join(spoken[:quote_limit].split())
         question = self._last_human_transcript if direct_reply and text else ""
         self._tool_dialogue.append((
-            time.monotonic(), question, text if len(spoken) <= 280 else "", "",
+            time.monotonic(), question, text if len(spoken) <= quote_limit else "", "",
         ))
         if text:
             self._queue_sent_text(response_id, text[:200])
