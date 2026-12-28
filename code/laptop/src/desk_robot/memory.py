@@ -3806,7 +3806,8 @@ class MemoryStore:
         *,
         outcome_id: str | None = None,
         now: float | None = None,
-    ) -> int:
+    ) -> tuple[str, str] | None:
+        """Annotate one retained outcome and return its ID and outcome label."""
         self._require_robot(robot_id)
         if type(event_id) is not str or not _EVENT_ID.fullmatch(event_id):
             raise ValueError("Invalid outcome event_id")
@@ -3815,22 +3816,27 @@ class MemoryStore:
         clean_feedback = self._validate_brief_text(
             feedback, _MAX_FEEDBACK_LEN, "outcome feedback",
         )
-        _ = self._coerce_now(now)
+        cutoff = self._coerce_now(now) - _OUTCOME_RETENTION_S
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
-            if outcome_id is not None:
-                return db.execute(
-                    """UPDATE interaction_outcomes
-                          SET feedback=?
-                        WHERE robot_id=? AND id=? AND event_id=?""",
-                    (clean_feedback, robot_id, outcome_id, event_id),
-                ).rowcount
-            return db.execute(
-                """UPDATE interaction_outcomes
-                      SET feedback=?
-                    WHERE robot_id=? AND event_id=?""",
-                (clean_feedback, robot_id, event_id),
-            ).rowcount
+            rows = db.execute(
+                """SELECT id, outcome FROM interaction_outcomes
+                    WHERE robot_id=? AND event_id=? AND created_at >= ?
+                      AND (? IS NULL OR id=?)
+                      AND NOT EXISTS (SELECT 1 FROM deleted_episode_ids WHERE event_id=?)
+                    LIMIT 2""",
+                (robot_id, event_id, cutoff, outcome_id, outcome_id, event_id),
+            ).fetchall()
+            if len(rows) > 1:
+                raise ValueError("Multiple outcomes match this event; specify outcome_id")
+            if not rows:
+                return None
+            selected_id, outcome = rows[0]
+            db.execute(
+                "UPDATE interaction_outcomes SET feedback=? WHERE robot_id=? AND id=?",
+                (clean_feedback, robot_id, selected_id),
+            )
+        return str(selected_id), str(outcome)
 
     # --- Visible, Resettable Learned Habits ---
 
