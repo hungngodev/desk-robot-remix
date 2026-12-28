@@ -11,7 +11,6 @@ from __future__ import annotations
 import math
 import uuid
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import suppress
 from dataclasses import dataclass, field
 from io import BytesIO
 from typing import Any, Literal
@@ -1086,6 +1085,8 @@ class DeviceSessionManager:
         runtime: Any = None,
     ) -> ActiveDeviceSession:
         """Retire prior session authority, require fresh Motion tap, preserve memory."""
+        if getattr(new_head, "id", robot_id) != robot_id:
+            raise ValueError("Body belongs to a different pet")
         prev = self._sessions.get(robot_id)
         next_epoch = (prev.session_epoch + 1) if prev is not None else 1
         dev_id = new_device_id or f"dev-{uuid.uuid4().hex[:8]}"
@@ -1096,27 +1097,20 @@ class DeviceSessionManager:
             provenance_source=provenance_source,
             head=new_head,
         )
-        self._sessions[robot_id] = session
         if runtime is not None:
-            coordinator = getattr(runtime, "coordinator", None)
-            if coordinator is not None:
-                coordinator.heads[robot_id] = new_head
+            runtime.settings.robot(robot_id).motion_enabled = False
+            spatial = getattr(runtime, "spatial", None)
+            if spatial is not None:
+                spatial.invalidate_robot(robot_id, reason="device_handoff")
             media = getattr(runtime, "virtual_media", None)
             if media is not None:
-                source = "virtual_desk" if provenance_source == "virtual" else "none"
-                media.set_source(robot_id, source)
-            with suppress(KeyError, AttributeError):
-                runtime.settings.robot(robot_id).motion_enabled = False
-            spatial = getattr(runtime, "spatial", None)
-            inv_fn = getattr(spatial, "invalidate_robot", None) if spatial is not None else None
-            if callable(inv_fn):
-                with suppress(Exception):
-                    inv_fn(robot_id, reason="device_handoff")
-            heads_map = getattr(runtime, "heads", None)
-            if isinstance(heads_map, dict):
-                heads_map[robot_id] = new_head
-            pet = getattr(runtime, "pet", None)
-            pet_heads = getattr(pet, "heads", None) if pet is not None else None
-            if isinstance(pet_heads, dict):
-                pet_heads[robot_id] = new_head
+                media.retire_device(robot_id)
+            pet = runtime.pet
+            turn = pet.turn_states[robot_id]
+            turn.finish(turn.on_stop().value)
+            for owner in (runtime, getattr(runtime, "coordinator", None), pet):
+                heads = getattr(owner, "heads", None)
+                if isinstance(heads, dict):
+                    heads[robot_id] = new_head
+        self._sessions[robot_id] = session
         return session

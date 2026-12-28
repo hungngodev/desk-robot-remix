@@ -996,7 +996,8 @@ async def test_ui_real_speaker_only_confirms_current_playback(tmp_path, monkeypa
         async with httpx.AsyncClient(transport=httpx.MockTransport(synth)) as server:
             speaker.client = server
             robot = rt.settings.robot("robot-01")
-            for interrupt in (True, False):
+            for path in ("listen", "quiet", "stop", None):
+                interrupt = path is not None
                 ready.clear()
                 say = asyncio.create_task(speaker.say(robot, "Test"))
                 await ready.wait()
@@ -1008,8 +1009,17 @@ async def test_ui_real_speaker_only_confirms_current_playback(tmp_path, monkeypa
                 take = await client.post(url, headers=hdr, json={"key": key})
                 assert base64.b64decode(take.json()["wav"]) == wav_bytes.getvalue()
                 assert not speaker.last_playback_confirmed_for(robot.id)
-                if interrupt:
-                    await speaker.interrupt(robot)
+                if path:
+                    payload = {}
+                    if path == "listen":
+                        media = (await client.get(api + "/state")).json()["media"]
+                        payload = {"mic_epoch": media["mic_epoch"]}
+                    elif path == "quiet":
+                        payload = {"quiet": True}
+                    stop = await client.post(api + "/" + path, headers=hdr, json=payload)
+                    assert stop.status_code == 200
+                    if path == "quiet":
+                        await client.post(api + "/quiet", headers=hdr, json={"quiet": False})
                 ack = await client.post(url, headers=hdr, json=done)
                 assert ack.status_code == (409 if interrupt else 200)
                 await say
@@ -1153,3 +1163,34 @@ async def test_camera_switch_retires_observations_and_stops_background_desk_read
         state.enabled = True
         await pet._observe(rid, state.generation)
         assert observed == ["virtual_desk"]
+
+
+async def test_change_virtual_body_retires_pose_turn_audio_and_motion(tmp_path, monkeypatch):
+    _set_env_tokens(monkeypatch)
+    app = create_app(_make_settings(tmp_path))
+    rid = "robot-01"
+    api = "/ui/api/pet/" + rid
+    async with _open_app(app) as (rt, client):
+        headers = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui((await client.get("/ui")).text)}
+        old = rt.device_sessions.current(rid)
+        robot = rt.settings.robot(rid)
+        robot.motion_enabled = True
+        await old.head.command("arm")
+        await old.head.command("drive 40 40 100")
+        turn = rt.pet.turn_states[rid]
+        old_gen = turn.generation
+        old_mic = rt.virtual_media.status(rid)["mic_epoch"]
+        old_epoch = rt.virtual_media.desk_epoch(rid)
+        project = rt.memory.create_project(rid, "Play", "One step", source_event_id="game")
+        res = await client.post(api + "/desk/action", headers=headers, json={"action": "swap_body"})
+        assert res.status_code == 200, res.text
+        new = rt.device_sessions.current(rid)
+        assert new.session_epoch > old.session_epoch and new.device_id != old.device_id
+        assert new.head is rt.pet.heads[rid] is rt.coordinator.heads[rid]
+        assert rt.world_for(rid) is new.head.world
+        assert not robot.motion_enabled and not new.head.world.armed
+        assert not old.head.world.armed and old.head.world.motor == (0, 0)
+        assert turn.generation > old_gen
+        assert rt.virtual_media.status(rid)["mic_epoch"] > old_mic
+        assert not rt.pet._camera_generation_current(rid, old_epoch)
+        assert rt.memory.get_project(rid, project.id) is not None

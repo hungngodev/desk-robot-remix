@@ -549,12 +549,14 @@ class LocalVirtualSpeaker:
                 permission_check,
             )
             self._pending[rid] = clip
+            # No browser has received the clip until a session claims it.
+            await asyncio.wait({clip.finished}, timeout=3)
+            if clip.owner is None:
+                return False
             try:
                 played = await asyncio.wait_for(clip.finished, timeout=65)
             except TimeoutError:
                 played = False
-            if clip.owner is None:
-                return False
             if on_transmitted:
                 on_transmitted()
             if played and (not permission_check or permission_check()):

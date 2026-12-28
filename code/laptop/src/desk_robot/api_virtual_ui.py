@@ -182,6 +182,7 @@ class _UIDeskActionPayload(BaseModel):
         "set_wheel_stall",
         "set_lifted",
         "set_dock_state",
+        "swap_body",
         "reset",
     ]
     name: str | None = Field(default=None, max_length=64)
@@ -339,6 +340,7 @@ def _render_ui_html(robot_id: str, robot_name: str, csrf_token: str) -> str:
     <button id="deskHideKeys" type="button">Hide Keys</button>
     <button id="deskStallBtn" type="button">Stall Wheels</button>
     <button id="deskResetBtn" type="button">Reset Desk</button>
+    <button id="swapBodyBtn" type="button">Switch virtual body</button>
     <span id="deskInfo" class="pill">desk: ready</span>
   </div>
 </section>
@@ -661,6 +663,16 @@ def _render_ui_html(robot_id: str, robot_name: str, csrf_token: str) -> str:
     wheelsStalled = !wheelsStalled;
     deskAction({{ action: 'set_wheel_stall', stalled: wheelsStalled }});
   }});
+  document.getElementById('swapBodyBtn').onclick = async () => {{
+    stopMedia();
+    turnId++;
+    try {{
+      await deskAction({{ action: 'swap_body' }});
+      keysHidden = wheelsStalled = false;
+      await refresh();
+      addLog('System', 'Switched virtual body. Motion is off.', '');
+    }} catch (err) {{ addLog('System', err.message, ''); }}
+  }};
   document.getElementById('deskResetBtn').addEventListener('click', () => {{
     keysHidden = false; wheelsStalled = false;
     deskAction({{ action: 'reset', scene: 'default' }});
@@ -1043,6 +1055,17 @@ def register_virtual_ui_routes(
                     charging_current_ma=payload.charging_current_ma,
                     observing=payload.observing,
                 )
+            elif act == "swap_body":
+                state = rt.pet.states[robot_id]
+                was_active, generation = state.enabled, state.generation
+                settings.robot(robot_id).motion_enabled = False
+                await stop_pet_and_audio(robot_id, quiet=False, explicit_recovery=True)
+                if rt.world_for(robot_id) is not world:
+                    raise HTTPException(409, "Virtual body already changed")
+                await rt.coordinator.heads[robot_id].command("disarm")
+                world = rt.replace_virtual_body(robot_id)
+                if was_active and state.generation == generation + 1 and not state.pause_inflight:
+                    rt.pet.start(robot_id)
             elif act == "reset":
                 world.reset(payload.scene or "default")
         except KeyError as exc:

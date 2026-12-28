@@ -589,6 +589,17 @@ class Runtime:
             return head.world
         return None
 
+    def replace_virtual_body(self, robot_id: str) -> VirtualDeskWorld:
+        if self.device_sessions is None or self.world_for(robot_id) is None:
+            raise ValueError("No interactive virtual body")
+        world = VirtualDeskWorld()
+        self.device_sessions.swap_device(
+            robot_id,
+            new_head=VirtualDeskHead(robot_id, world, clock=time.monotonic),
+            runtime=self,
+        )
+        return world
+
     def _start_virtual_interactive(self) -> None:
         """Start the single virtual interactive pet loop without touching hardware."""
         if self._virtual_started:

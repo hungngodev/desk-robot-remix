@@ -155,6 +155,11 @@ class VirtualMediaHub:
             st.mic_enabled = enabled
         return self.status(robot_id)
 
+    def retire_device(self, robot_id: str) -> None:
+        st = self._state(robot_id)
+        st.mic_epoch += 1
+        self.set_source(robot_id, st.source)
+
     def desk_epoch(self, robot_id: str) -> int | None:
         st = self._state(robot_id)
         if st.source == "virtual_desk" and st.camera_enabled and st.faults["camera"] is None:
