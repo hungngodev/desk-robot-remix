@@ -3967,17 +3967,23 @@ def test_native_long_natural_asr_uses_only_explicit_final_readonly_question(nati
     ) == ()  # Over 2400 ASR characters must not enter any tool.
 
 
-@pytest.mark.parametrize("spoken", [
-    "Is there a way to charge the battery on the desk?",
-    "How do I replace my battery?",
-    "What is the best way to charge my battery?",
-    "How can I see what the camera captures?",
-    "Could you tell me how to fix the sensor?",
-    "How does your battery work?",
-    "How do the temperature sensors function?",
+@pytest.mark.parametrize(("spoken", "route"), [
+    ("Is there a way to charge the battery on the desk?", None),
+    ("How do I replace my battery?", None),
+    ("What is the best way to charge my battery?", None),
+    ("What's the best way to store a spare battery?", None),
+    ("What’s the best way to store a spare battery?", None),
+    ("Hey Pip, could you tell me what’s the best way to store a spare battery?", None),
+    ("How can I see what the camera captures?", None),
+    ("Could you tell me how to fix the sensor?", None),
+    ("How does your battery work?", None),
+    ("How do the temperature sensors function?", None),
+    ("What's your battery status?", "power-status"),
+    ("What’s your battery status?", "power-status"),
+    ("What’s the best way to store a spare battery? Check your temperature.", "aux-status"),
 ])
-def test_native_howto_does_not_fall_through_to_semantic_tool_planner(
-    native, spoken,
+async def test_native_howto_keeps_ordinary_reply_unless_a_read_was_requested(
+    native, monkeypatch, spoken, route,
 ):
     module, bridge = native
     conn, _ = connection()
@@ -3986,10 +3992,28 @@ def test_native_howto_does_not_fall_through_to_semantic_tool_planner(
         conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
         model="openbmb/MiniCPM-o-4_5", token="p" * 32,
     )
+    session.connected = True
+    session._robot_name = "Pip"
+    session._fleet_pet_names = ("Pip", "Dot")
     session._live_transcript_enabled = True
-    session._queue_readonly_tool({"item_id": "howto-01", "transcript": spoken})
+
+    async def inert_interrupt():
+        return ()
+
+    monkeypatch.setattr(session, "_interrupt_wire_and_flush", inert_interrupt)
+    monkeypatch.setattr(session, "_schedule_remote_cancel", lambda events: None)
+    session._pending_audio_commits.append((0, 0, module.time.monotonic_ns() // 1000))
+    session._bind_native_audio_commit({"item_id": "howto-01", "event": {"turn_id": 1}})
+    await session._receive_asr({"item_id": "howto-01", "transcript": spoken})
+
+    assert session._last_human_transcript == spoken
+    if route is None:
+        assert session._tool_speech_turn is None
+        assert session._readonly_requests == set()
+    else:
+        assert session._readonly_queue.get_nowait()[0] == route
+        assert session._tool_speech_turn == (session._generation, session._readonly_turn)
     assert session._readonly_queue.empty()
-    assert session._readonly_requests == set()
 
 
 def test_native_compound_asr_queues_distinct_tools_once_per_real_audio_item(native):
