@@ -15,7 +15,7 @@ import time
 import unicodedata
 import uuid
 from collections.abc import Callable, Coroutine, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from .brain_arbiter import (
@@ -2105,6 +2105,7 @@ async def run_brain_turn(
             registry = build_active_tool_registry(
                 host, robot_id, proactive=proactive, state_bag=state_bag,
             )
+        planning_target = active_turn.active_target
         tool_summaries: list[dict[str, object]] = []
         interaction_override: Any = None
         evidence = proactive.evidence if proactive is not None else None
@@ -2167,7 +2168,7 @@ async def run_brain_turn(
                 robot_id,
                 role=active_turn.role,
                 text=active_turn.text,
-                active_target=active_turn.active_target,
+                active_target=planning_target,
                 is_directed=active_turn.is_directed,
                 turn_generation=start_gen,
                 tool_summaries=summaries,
@@ -2315,12 +2316,33 @@ async def run_brain_turn(
                 if proactive.scheduled_activity:
                     state.last_activity_decision = "defer"
                 return _silence("tool_candidate_superseded", action="tool")
-            executed_tools.update(call.name for call in decision.tool_calls)
+            if (
+                local_model
+                and proactive is None
+                and not evaluate_only
+                and active_turn.role == "human"
+                and active_turn.is_directed
+                and decision.active_target is not None
+            ):
+                planning_target = decision.active_target
+            round_calls = decision.tool_calls
+            if planning_target != active_turn.active_target:
+                # Only an untargeted Look inherits the corrected conversation target.
+                round_calls = tuple(
+                    replace(call, arguments={**call.arguments, "focus": planning_target})
+                    if call.name == "look" and all(
+                        value is None or (isinstance(value, str) and not value.strip())
+                        for value in (call.arguments.get("focus"), call.arguments.get("question"))
+                    )
+                    else call
+                    for call in round_calls
+                )
+            executed_tools.update(call.name for call in round_calls)
             motion_ready = approach_motion_ready(host, robot_id)
             state_bag["head_unreachable_seen"] = False
             try:
                 results = await registry.execute_batch(
-                    decision.tool_calls,
+                    round_calls,
                     active_turn,
                     turn_state,
                     endpoint_url=endpoint_url,
@@ -2716,7 +2738,7 @@ async def run_brain_turn(
         final_target = (
             decision.active_target
             if decision.active_target is not None
-            else active_turn.active_target
+            else planning_target
         )
         turn_state.set_active_target(start_gen, final_target)
         resolved = BrainDecision(
