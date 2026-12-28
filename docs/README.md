@@ -35,7 +35,7 @@ uv run --no-sync ruff check laptop/src laptop/server/overlay laptop/server/*.py 
 - **LLM / VLM:** Ollama at `http://127.0.0.1:11434` (configured via `model_endpoint_url` / `model_api_format = "ollama" | "openai"`).
 - **STT:** FunASR or local Whisper.
 - **TTS:** Kokoro local synthesis.
-- **CLI:** `uv run --no-sync desk-robot --config config/local.toml pet list` (self-tuning commands in [BRAIN.md](BRAIN.md#cli--api-self-tuning)).
+- **CLI:** `uv run --no-sync desk-robot launch` (single virtual pet, `/ui` face & desk controls, Motion off) or `uv run --no-sync desk-robot --config config/local.toml pet list` (self-tuning, `pet projects`, `pet inspect-outcome` in [BRAIN.md](BRAIN.md#cli--api-self-tuning)).
 - **Startup defaults:** `motion_enabled=False` (Q7 `L190553`), `pet_autostart_enabled=True`, `fleet_text_auto_fanout_enabled=False` (Q41), `mac_attention_enabled=False` (Q15).
 
 ### Firmware builds (from repo root)
