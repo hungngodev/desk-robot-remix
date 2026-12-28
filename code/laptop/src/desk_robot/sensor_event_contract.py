@@ -7,12 +7,20 @@ pet controller has already accepted. No third audio, VLM or motor owner.
 """
 from __future__ import annotations
 
-from typing import Literal, NotRequired, TypedDict, TypeGuard
+from typing import Literal, NamedTuple, NotRequired, TypedDict, TypeGuard
 
 from .json_strict import is_finite_number as is_finite_number
 
 SOUND_EVENT_KINDS = frozenset({"sound_clap", "whistle"})
 EXTERNAL_SOUND_REPORT = "external_sound_report"
+
+
+class ExternalSoundReport(NamedTuple):
+    kind: str
+    description: str
+    received_at: float
+    received_continuous_at: float | None
+    generation: int
 
 PHYSICAL_INITIATIVE_KINDS = frozenset({
     "touch", "touch_tap", "touch_double", "touch_hold", "petting_zone",
