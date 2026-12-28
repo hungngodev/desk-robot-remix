@@ -41,6 +41,7 @@ from desk_robot.proactive_brain import (
     InteractionTurn,
     ToolCall,
 )
+from desk_robot.runtime import Runtime
 from desk_robot.simulator import (
     LocalVirtualSpeaker,
     SimulatedChat,
@@ -49,6 +50,7 @@ from desk_robot.simulator import (
     SimulatedSpeaker,
 )
 from desk_robot.spatial_pose import decode_pose
+from desk_robot.speech_adapters import OllamaChat
 from desk_robot.transport import HeadError
 from desk_robot.virtual_desk import (
     DeskObstacle,
@@ -1350,6 +1352,116 @@ async def test_visible_objects_come_from_the_interactive_desks_camera(tmp_path, 
         await client.post("/ui/api/pet/robot-01/media/source", headers=hdr,
                           json={"source": "none"})
         assert (await look())["captured"] is False
+
+
+@pytest.mark.parametrize("case", ["implicit", "comparative", "explicit_question"])
+async def test_ui_look_uses_corrected_target_in_same_turn(tmp_path, monkeypatch, case):
+    _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path)
+    settings.vision_model = "test-local-vision"
+    speaker = SimulatedSpeaker(confirm_playback=True)
+    explicit_question = "Do you see the red keys by the keyboard?"
+    prompt = {
+        "implicit": "Not the red keys, the blue ones. Do you see them?",
+        "comparative": "Check the red keys first, then the blue ones instead.",
+        "explicit_question": "I'm interested in the blue keys, but first check the red keys.",
+    }[case]
+    contexts: list[dict] = []
+    questions: list[str] = []
+
+    class Scene(SimulatedScene):
+        async def answer(self, question, frames):
+            questions.append(question)
+            return {
+                explicit_question: "I don't see the red keys by the keyboard.",
+                "Briefly describe what you see near red keys.": "I don't see the red keys.",
+                "Briefly describe what you see near blue keys.": "I see the blue keys.",
+            }[question]
+
+    def model(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        context = json.loads(body["messages"][-1]["content"])
+        if context["text"] == "Let's talk about the red keys.":
+            decision = {
+                "action": "speak", "text": "Red keys, got it.",
+                "active_target": "red keys", "tool_calls": [],
+            }
+        else:
+            assert context["text"] == prompt
+            contexts.append(context)
+            reads = context.get("tool_results", [])
+            if not reads:
+                args = {
+                    "implicit": {},
+                    "comparative": {"focus": "red keys"},
+                    "explicit_question": {"question": explicit_question},
+                }[case]
+                calls = [{"name": "look", "arguments": args}]
+                if case == "explicit_question":
+                    calls.append({"name": "approach", "arguments": {"target": "desk lamp"}})
+                decision = {
+                    "action": "tool", "text": "", "active_target": "blue keys",
+                    "tool_calls": calls,
+                }
+            elif case == "comparative" and len(reads) == 1:
+                return httpx.Response(200, json={"message": {
+                    "content": "",
+                    "tool_calls": [{"function": {
+                        "name": "look", "arguments": {"focus": None, "question": " \t "},
+                    }}],
+                }})
+            else:
+                evidence = [row["data"] for row in reads if row["name"] == "look"][-1]
+                decision = {
+                    "action": "speak", "text": evidence["description"],
+                    "active_target": None, "tool_calls": [],
+                }
+        decision["mood"] = "none"
+        return httpx.Response(200, json={"message": {"content": json.dumps(decision)}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as local:
+        runtime = await Runtime.create(
+            settings, chat=OllamaChat(settings, local), speaker=speaker, scene=Scene(),
+        )
+        app = create_app(settings, runtime=runtime)
+        async with _open_app(app) as (_, client):
+            headers = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui((await client.get("/ui")).text)}
+            path = "/ui/api/pet/robot-01"
+            reset = await client.post(
+                path + "/desk/action", headers=headers,
+                json={"action": "reset", "scene": "red_tape_blue_keys"},
+            )
+            assert reset.status_code == 200
+            prior = await client.post(
+                path + "/turn", headers=headers,
+                json={"event_id": "discuss_keys", "text": "Let's talk about the red keys."},
+            )
+            assert prior.status_code == 200 and prior.json()["active_target"] == "red keys"
+            response = await client.post(
+                path + "/turn", headers=headers, json={"event_id": "correct_keys", "text": prompt},
+            )
+            assert response.status_code == 200, response.text
+            result = response.json()
+            reads = [item["data"] for item in result["tool_results"] if item["name"] == "look"]
+            expected = [("blue keys", True)]
+            if case == "comparative":
+                expected.insert(0, ("red keys", False))
+            elif case == "explicit_question":
+                expected = [("red keys", False)]
+                assert questions == [explicit_question]
+                (approach,) = [row for row in result["tool_results"] if row["name"] == "approach"]
+                assert not approach["ok"] and "active_motion_and_pose" in approach["error"]
+                assert result["motor_authorized"] is False
+            observed = [(read["target"], read["detected"]) for read in reads]
+            assert observed == expected, observed
+            assert all(read["source"] == "virtual_desk" for read in reads)
+            targets = [c["active_target"] for c in contexts]
+            assert targets == ["red keys"] + ["blue keys"] * len(reads)
+            assert result["turn_generation"] == prior.json()["turn_generation"] + 1
+            assert result["text"] == speaker.spoken[-1][1] == reads[-1]["description"]
+            assert result["active_target"] == "blue keys"
+            state = (await client.get(path + "/state")).json()
+            assert state["active_target"] == "blue keys" and state["motion_enabled"] is False
 
 
 async def test_camera_switch_retires_observations_and_stops_background_desk_reads(
