@@ -285,6 +285,7 @@ async def test_s02_conversation_barge_in_correction_and_stale_lookup_discard(tmp
         )
         task1 = asyncio.create_task(pet.run_brain_turn("robot-01", t1))
         await asyncio.wait_for(first_started.wait(), timeout=2.0)
+        first_generation = pet.turn_states["robot-01"].generation
 
         # Human interrupts with the correction before the first lookup finishes.
         t2 = InteractionTurn(
@@ -298,7 +299,11 @@ async def test_s02_conversation_barge_in_correction_and_stale_lookup_discard(tmp
         # Release the stale lookup last: it must NOT overwrite target or emit stale speech.
         release_first.set()
         d1 = await asyncio.wait_for(task1, timeout=2.0)
-        assert d1.action == "superseded" or "STALE_KEYS_REPLY" not in d1.text
+        assert d1.action == "silence" and not d1.text and not d1.tool_results
+        assert d1.turn_generation == first_generation < d2.turn_generation
+        assert d1.active_target is None
+        replay = await pet.run_brain_turn("robot-01", t1)
+        assert replay == d1
         assert pet.turn_states["robot-01"].active_target == "red keys"
         assert all("STALE_KEYS_REPLY" not in line for _, line in spk.spoken)
         assert look_calls == ["keys"]
