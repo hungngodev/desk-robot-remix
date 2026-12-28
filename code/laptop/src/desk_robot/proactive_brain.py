@@ -493,6 +493,19 @@ class BrainDecision:
     active_target: str | None = None
     turn_generation: int = 0
     tool_results: tuple[dict[str, object], ...] = ()
+    # Runtime-only receipt checks: neither camera media nor model-provided arguments.
+    look_checks: tuple[tuple[int, Callable[[], bool]], ...] = field(
+        default=(), repr=False, compare=False,
+    )
+
+    def for_delivery(self) -> BrainDecision:
+        expired = {index for index, current in self.look_checks if not current()}
+        if not expired:
+            return self
+        return BrainDecision(
+            action="silence", turn_generation=self.turn_generation,
+            tool_results=tuple(row for i, row in enumerate(self.tool_results) if i not in expired),
+        )
 
 
 def redact_context_for_endpoint(
