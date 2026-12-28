@@ -75,7 +75,8 @@ def _cut(buffer: str, target: int, first_speech: int | None) -> tuple[str, str] 
         for end in range(
             min(len(buffer) - 1, start + target), max(first_speech, start + target // 2), -1,
         ):
-            if (buffer[end] == " " and not buffer[end - 1].isspace()
+            if ((buffer[end] in " \n" or buffer.startswith("\r\n", end))
+                    and not buffer[end - 1].isspace()
                     and not _NAME_ABBREVIATIONS.search(buffer, 0, end)):
                 return buffer[:end], buffer[end:]
     return None

@@ -805,7 +805,17 @@ def match_curated_fact(core: list[CoreFact], query: str | None) -> CoreFact | No
             score = (1, len(v_info & q_info), -idx)
         if score is not None and (best is None or score > best[0]):
             best = (score, fact)
-    return best[1] if best is not None else None
+    if best is not None:
+        return best[1]
+    # Alias only an entire notebook label, not part of an object or speaker query.
+    label = " ".join(folded.rstrip(" ?!.,").split())
+    wrapper = _VOICE_RECALL_PREFIX.match(label)
+    if wrapper and wrapper.lastgroup is not None:
+        return None
+    label = label[wrapper.end():] if wrapper else label
+    if label.removeprefix("my ") in {"favorite colour", "favourite colour"}:
+        return next((fact for fact in core if fact.slot == "favorite_color"), None)
+    return None
 
 
 def _filter_speech_rows(

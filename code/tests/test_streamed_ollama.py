@@ -153,6 +153,39 @@ async def test_run_on_split_keeps_title_with_name_and_repeated_separator():
     assert join_spoken_segments(parts) == text
 
 
+@pytest.mark.parametrize(("separator", "early"), [
+    (" ", True), ("\n", True), ("\r\n", True), ("\r", False),
+    ("\t", False), ("\u00a0", False), ("\u202f", False),
+])
+async def test_run_on_soft_break_preserves_original_separator(separator, early):
+    first = "先把常用的小东西收在桌面的右手边这样容易找到"
+    second = "再把今天需要处理的事情写在纸上"
+    terminal_read = False
+
+    async def frames():
+        nonlocal terminal_read
+        for part in (first, *separator, second):
+            yield json.dumps({"message": {"content": part}, "done": False})
+        terminal_read = True
+        yield '{"done":true,"done_reason":"stop"}'
+
+    stream = ollama_speech_segments(frames(), target=30)
+    parts = [await anext(stream)]
+    assert terminal_read == (not early)
+    parts.extend([part async for part in stream])
+    original = first + separator + second
+    assert parts == ([first, second] if early else [original])
+    assert join_spoken_segments(parts) == original
+
+
+async def test_short_multiline_reply_stays_one_segment():
+    text = "- Chào bạn\r\n- Hẹn mai"
+    frames = [{"message": {"content": text}}, {"done": True}]
+    assert [part async for part in ollama_speech_segments(chunks(frames), target=30)] == [
+        text,
+    ]
+
+
 async def test_streamed_peer_turn_uses_one_existing_speech_session(settings):
     class Chat:
         async def stream_reply(self, history):

@@ -241,15 +241,16 @@ def build_spoken_payload(
 
 
 def classify_spoken_response(data: object, *, robot_id: str) -> str:
-    """Return one of: fail_identity, delivered, drop."""
+    """Return one of: fail_identity, delivered, ok (no context added), drop."""
     if not isinstance(data, dict) or data.get("robot_id") != robot_id:
         return "fail_identity"
     if (
         data.get("source") == "native_model_text_opus_sent_playback_unverified"
         and data.get("retained_on_disk") is False
         and data.get("audio_playback_verified") is False
+        and type(data.get("ephemeral_context_added")) is bool
     ):
-        return "delivered"
+        return "delivered" if data["ephemeral_context_added"] else "ok"
     return "drop"
 
 

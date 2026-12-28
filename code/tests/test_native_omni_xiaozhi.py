@@ -3977,17 +3977,23 @@ def test_native_long_natural_asr_uses_only_explicit_final_readonly_question(nati
     ) == ()  # Over 2400 ASR characters must not enter any tool.
 
 
-@pytest.mark.parametrize("spoken", [
-    "Is there a way to charge the battery on the desk?",
-    "How do I replace my battery?",
-    "What is the best way to charge my battery?",
-    "How can I see what the camera captures?",
-    "Could you tell me how to fix the sensor?",
-    "How does your battery work?",
-    "How do the temperature sensors function?",
+@pytest.mark.parametrize(("spoken", "route"), [
+    ("Is there a way to charge the battery on the desk?", None),
+    ("How do I replace my battery?", None),
+    ("What is the best way to charge my battery?", None),
+    ("What's the best way to store a spare battery?", None),
+    ("What’s the best way to store a spare battery?", None),
+    ("Hey Pip, could you tell me what’s the best way to store a spare battery?", None),
+    ("How can I see what the camera captures?", None),
+    ("Could you tell me how to fix the sensor?", None),
+    ("How does your battery work?", None),
+    ("How do the temperature sensors function?", None),
+    ("What's your battery status?", "power-status"),
+    ("What’s your battery status?", "power-status"),
+    ("What’s the best way to store a spare battery? Check your temperature.", "aux-status"),
 ])
-def test_native_howto_does_not_fall_through_to_semantic_tool_planner(
-    native, spoken,
+async def test_native_howto_keeps_ordinary_reply_unless_a_read_was_requested(
+    native, monkeypatch, spoken, route,
 ):
     module, bridge = native
     conn, _ = connection()
@@ -3996,10 +4002,28 @@ def test_native_howto_does_not_fall_through_to_semantic_tool_planner(
         conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
         model="openbmb/MiniCPM-o-4_5", token="p" * 32,
     )
+    session.connected = True
+    session._robot_name = "Pip"
+    session._fleet_pet_names = ("Pip", "Dot")
     session._live_transcript_enabled = True
-    session._queue_readonly_tool({"item_id": "howto-01", "transcript": spoken})
+
+    async def inert_interrupt():
+        return ()
+
+    monkeypatch.setattr(session, "_interrupt_wire_and_flush", inert_interrupt)
+    monkeypatch.setattr(session, "_schedule_remote_cancel", lambda events: None)
+    session._pending_audio_commits.append((0, 0, module.time.monotonic_ns() // 1000))
+    session._bind_native_audio_commit({"item_id": "howto-01", "event": {"turn_id": 1}})
+    await session._receive_asr({"item_id": "howto-01", "transcript": spoken})
+
+    assert session._last_human_transcript == spoken
+    if route is None:
+        assert session._tool_speech_turn is None
+        assert session._readonly_requests == set()
+    else:
+        assert session._readonly_queue.get_nowait()[0] == route
+        assert session._tool_speech_turn == (session._generation, session._readonly_turn)
     assert session._readonly_queue.empty()
-    assert session._readonly_requests == set()
 
 
 def test_native_compound_asr_queues_distinct_tools_once_per_real_audio_item(native):
@@ -5045,9 +5069,15 @@ async def test_native_completed_head_audio_enqueues_only_source_labeled_sent_tex
     assert session._spoken_queue.empty() and len(session._tool_dialogue) == 2
 
 
-@pytest.mark.parametrize("status", [200, 403])
+@pytest.mark.parametrize(("status", "added", "outcome"), [
+    (200, {"ephemeral_context_added": True}, "delivered"),
+    (200, {"ephemeral_context_added": False}, "ok"),
+    (200, {"ephemeral_context_added": 1}, "drop"),
+    (200, {}, "drop"),
+    (403, {}, "revoked"),
+])
 async def test_native_sent_speech_worker_uses_same_authenticated_mac_context(
-    native, status,
+    native, status, added, outcome,
 ):
     module, bridge = native
     conn, _ = connection()
@@ -5058,12 +5088,14 @@ async def test_native_sent_speech_worker_uses_same_authenticated_mac_context(
     )
     session._live_transcript_enabled = True
     requests = []
+    completed = asyncio.Event()
 
     class Reply:
         async def __aenter__(self):
             return self
 
         async def __aexit__(self, *_):
+            completed.set()
             return False
 
         async def json(self):
@@ -5072,7 +5104,7 @@ async def test_native_sent_speech_worker_uses_same_authenticated_mac_context(
                 "source": "native_model_text_opus_sent_playback_unverified",
                 "retained_on_disk": False,
                 "audio_playback_verified": False,
-                "ephemeral_context_added": True,
+                **added,
             }
 
     class Mac:
@@ -5085,10 +5117,7 @@ async def test_native_sent_speech_worker_uses_same_authenticated_mac_context(
     session._queue_sent_text("response_01", "A friendly greeting")
     worker = asyncio.create_task(session._persist_spoken(Mac()))
     try:
-        async with asyncio.timeout(1):
-            while not requests or (status == 200 and
-                    session.native_spoken_context_delivered == 0):
-                await asyncio.sleep(.01)
+        await asyncio.wait_for(completed.wait(), timeout=1)
         url, headers, body = requests[0]
         assert url.endswith("/v1/pet/robot-01/omni-spoken")
         assert headers == {"Authorization": "Bearer " + "p" * 32}
@@ -5096,8 +5125,21 @@ async def test_native_sent_speech_worker_uses_same_authenticated_mac_context(
         assert body["event_id"].startswith("omni_sent_")
         assert type(body["sent_at_us"]) is int
         if status == 200:
-            assert session.native_spoken_context_delivered == 1
-            assert not session.closed
+            assert session.native_spoken_context_delivered == (outcome == "delivered")
+            assert session.native_spoken_context_dropped == (outcome == "drop")
+            assert session._context_wakeup.is_set() is (outcome == "delivered")
+            assert len(requests) == 1 and not session.closed
+            if outcome == "ok":
+                completed.clear()
+                added = {"ephemeral_context_added": True}
+                session._queue_sent_text("response_02", "A fresh reply")
+                await asyncio.wait_for(completed.wait(), timeout=1)
+                assert [request[2]["model_text"] for request in requests] == [
+                    "A friendly greeting", "A fresh reply",
+                ]
+                assert session.native_spoken_context_delivered == 1
+                assert session.native_spoken_context_dropped == 0
+                assert session._context_wakeup.is_set()
         else:
             await asyncio.wait_for(worker, timeout=1)
             assert session.closed
@@ -6480,17 +6522,22 @@ def test_previous_exchanges_fit_as_complete_fields(native_sensor_speech):
     assert "playback unverified" in answer_only and answer_only.endswith(history[-1][2])
 
 
-@pytest.mark.parametrize(("spoken", "delta_width"), [
-    ("", 1),
-    ("Hello from the robot.", 5),
-    ("A" * 278 + "12", 279),  # 280 characters is a complete bounded quote.
-    ("A" * 279 + "12", 280),
-    ("A" * 279 + "12", 281),
-    ("B" * 800 + "34", 280),
-    ("B" * 800 + "34", 802),
+@pytest.mark.parametrize(("spoken", "delta_width", "uses_text_estimate"), [
+    ("", 1, False),
+    ("", 1, True),
+    (" \t\u00a0", 1, True),
+    (" " * 280, 140, True),
+    (" " * 281, 140, False),  # A capped transcript is not known to be blank.
+    ("Hello from the robot.", 5, False),
+    ("   Hello from the robot.", 1, False),
+    ("A" * 278 + "12", 279, False),  # 280 characters is a complete bounded quote.
+    ("A" * 279 + "12", 280, False),
+    ("A" * 279 + "12", 281, False),
+    ("B" * 800 + "34", 280, False),
+    ("B" * 800 + "34", 802, False),
 ])
 async def test_native_duplex_speech_text_enters_dialogue_only_after_opus_stop(
-    native, monkeypatch, spoken, delta_width,
+    native, monkeypatch, spoken, delta_width, uses_text_estimate,
 ):
     """Real upstream text events + audio delivery give next turn continuity."""
     module, bridge = native
@@ -6524,26 +6571,23 @@ async def test_native_duplex_speech_text_enters_dialogue_only_after_opus_stop(
     session._send_device_opus = send_opus
 
     pcm = base64.b64encode(bytes(4800)).decode()
+    written = "Chào bạn." if spoken or uses_text_estimate else ""
+    estimated = written if uses_text_estimate else " ".join(spoken[:280].split())
     events = [
         {"type": "response.created", "response_id": "native_1",
          "response": {"id": "native_1",
                       "metadata": {"duplex_event": {"epoch": 0}}}},
-        {"type": "response.output_text.delta", "response_id": "native_1",
-         "delta": "Model text guess"},
         *[
             {"type": "response.output_audio_transcript.delta",
              "response_id": "native_1", "delta": spoken[start:start + delta_width]}
             for start in range(0, len(spoken), delta_width)
         ],
+        {"type": "response.output_text.delta", "response_id": "native_1", "delta": written},
         {"type": "response.output_audio.delta", "response_id": "native_1",
          "format": "pcm16", "sample_rate_hz": 24000,
          "delta": pcm, "metadata": {"epoch": 0}},
         {"type": "response.done", "response_id": "native_1"},
     ]
-    if not spoken:
-        events = [event for event in events if event["type"] not in {
-            "response.output_text.delta", "response.output_audio_transcript.delta",
-        }]
     class ModelSocket:
         def __aiter__(self):
             async def incoming():
@@ -6567,15 +6611,16 @@ async def test_native_duplex_speech_text_enters_dialogue_only_after_opus_stop(
         assert states == ["start", "stop"]
         assert packets
         message = session._tool_dialogue_context(module.time.monotonic())
-        assert ("Tell me something interesting" in message) is bool(spoken)
-        if 0 < len(spoken) <= 280:
-            assert message.endswith(spoken)
+        assert ("Tell me something interesting" in message) is bool(estimated)
+        if estimated and (uses_text_estimate or len(spoken) <= 280):
+            assert "playback unverified" in message and message.endswith(estimated)
         else:
             assert "no matching spoken transcript" in message
             assert session._tool_dialogue[-1][2] == ""
-        assert "Model text guess" not in message
-        if spoken:
-            assert session._spoken_queue.get_nowait()[1] == spoken[:200]
+        if not uses_text_estimate and written:
+            assert written not in message
+        if estimated:
+            assert session._spoken_queue.get_nowait()[1] == estimated[:200]
         assert session._spoken_queue.empty()
     finally:
         session.closed = True
@@ -14836,9 +14881,48 @@ async def test_wave6c_voice_omni_regressions(native, monkeypatch):
             text, robot_name="Pip", fleet_names=("Pip", "Dot"),
         ) == ((), False, None)
 
-    # #1258: unit conversion follow-ups never dispatch camera look.
-    for text in ("What is that in Fahrenheit?", "What's it in Celsius?"):
-        assert intents.native_readonly_request(text, robot_name="Pip") is None
+    # #1258: convert a value already discussed, not a newly acquired one.
+    async def inert_interrupt():
+        return ()
+
+    for text, routes in (
+        ("What is that in Fahrenheit?", ()),
+        ("What's it in Celsius?", ()),
+        ("What is that temperature in Fahrenheit?", ()),
+        ("Hey Pip, could you tell me what is that temperature in Fahrenheit?", ()),
+        ("What is the current temperature in Fahrenheit?", ("aux-status",)),
+        ("What is this temperature in Fahrenheit from your thermometer right now?",
+         ("aux-status",)),
+        ("What is that temperature in Fahrenheit? Check your battery level.",
+         ("power-status",)),
+        ("What is that on my desk?", ("look",)),
+    ):
+        conn, _ = connection()
+        bridge.connections["mac-01"] = conn
+        session = module.NativeOmniSession(
+            conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+            model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+        )
+        session.connected = True
+        session._live_transcript_enabled = True
+        session._robot_name = "Pip"
+        session._fleet_pet_names = ("Pip", "Dot")
+        monkeypatch.setattr(session, "_interrupt_wire_and_flush", inert_interrupt)
+        monkeypatch.setattr(session, "_schedule_remote_cancel", lambda events: None)
+        session._tool_reply_pending["prior-reading"] = (
+            0, "What is your temperature?", "The last reading was 20 degrees Celsius.", "",
+        )
+        session._tool_audio_sent("prior-reading", 0)
+        session._advance_human_turn()
+        assert "20 degrees Celsius" in session._tool_dialogue_context(module.time.monotonic())
+        session._pending_audio_commits.append((
+            session._input_generation, session._readonly_turn, module.time.monotonic_ns() // 1000,
+        ))
+        session._bind_native_audio_commit({"item_id": "convert-01", "event": {"turn_id": 1}})
+        await session._receive_asr({"item_id": "convert-01", "transcript": text})
+        assert session._last_human_transcript == text
+        assert tuple(entry[0] for entry in session._readonly_queue._queue) == routes, text
+        assert (session._tool_speech_turn is not None) == bool(routes)
 
     # #371: terminal and mid-utterance withdrawal/replacement.
     assert intents.withdraws_readonly_request("look at the key, actually wait") is True
