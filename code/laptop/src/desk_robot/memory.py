@@ -2016,17 +2016,23 @@ class MemoryStore:
         """
         if type(event_id) is not str or not _EVENT_ID.fullmatch(event_id):
             raise ValueError("Invalid memory event ID")
+        with self._connect(robot_id) as db:
+            return self._witnessed_episode_revision_tx(db, robot_id, event_id)
+
+    @staticmethod
+    def _witnessed_episode_revision_tx(
+        db: sqlite3.Connection, robot_id: str, event_id: str,
+    ) -> tuple[str, int] | None:
         excluded_kinds = (*FICTIONAL_MEMORY_KINDS, *PEER_MEMORY_KINDS)
         marks = ",".join("?" for _ in excluded_kinds)
-        with self._connect(robot_id) as db:
-            row = db.execute(
-                f"""SELECT m.summary, COALESCE(e.generation,0)
-                   FROM memories AS m
-                   LEFT JOIN episode_mutations AS e ON e.event_id=m.event_id
-                   WHERE m.event_id=? AND m.source_robot=? AND m.witnessed=1
-                   AND m.kind NOT IN ({marks})""",
-                (event_id, robot_id, *excluded_kinds),
-            ).fetchone()
+        row = db.execute(
+            f"""SELECT m.summary, COALESCE(e.generation,0)
+               FROM memories AS m
+               LEFT JOIN episode_mutations AS e ON e.event_id=m.event_id
+               WHERE m.event_id=? AND m.source_robot=? AND m.witnessed=1
+               AND m.kind NOT IN ({marks})""",
+            (event_id, robot_id, *excluded_kinds),
+        ).fetchone()
         return (str(row[0]), int(row[1])) if row is not None else None
 
     def get_camera_provenance(
@@ -3078,11 +3084,20 @@ class MemoryStore:
         intent_id: str,
         sql: str,
         params: tuple[object, ...],
+        *,
+        source: tuple[str, str] | None = None,
     ) -> StandingIntent | None:
         self._require_robot(robot_id)
         self._validate_entity_id(intent_id, "standing intent ID")
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
+            if source is not None:
+                event_id, summary = source
+                # The automatic producer admitted one newly inserted event.
+                # An edit, even away and back to the same text, advances its
+                # generation. Never adopt a later revision as that observation.
+                if self._witnessed_episode_revision_tx(db, robot_id, event_id) != (summary, 0):
+                    return None
             cursor = db.execute(sql, params)
             if cursor.rowcount != 1:
                 return None
@@ -3093,9 +3108,10 @@ class MemoryStore:
         return self._intent_from_row(row) if row is not None else None
 
     def claim_standing_intent(
-        self, intent: StandingIntent, attempt_id: str, *, now: float | None = None,
+        self, intent: StandingIntent, attempt_id: str, *,
+        source: tuple[str, str], now: float | None = None,
     ) -> StandingIntent | None:
-        """Claim only the armed revision that actually matched this cue."""
+        """Claim an exact armed revision using its newly retained eyewitness source."""
         self._validate_entity_id(attempt_id, "attempt ID")
         ts = self._coerce_now(now)
         return self._cas_standing_intent(
@@ -3106,6 +3122,7 @@ class MemoryStore:
                   AND attempt_id IS NULL AND delivery_count < max_deliveries
                   AND (deadline_at IS NULL OR deadline_at > ?)""",
             (attempt_id, ts, intent.robot_id, intent.id, intent.revision, ts),
+            source=source,
         )
 
     def release_standing_intent_claim(
