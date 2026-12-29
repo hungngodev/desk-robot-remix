@@ -163,7 +163,8 @@ _EXTERNAL_MODULES = {
     "laptop/server/overlay/desk_robot_bridge.py": {"core", "desk_robot_omni_wire", "plugins_func"},
     "laptop/server/overlay/desk_robot_omni_mac.py": {"desk_robot_omni_wire"},
     "laptop/server/overlay/desk_robot_native_omni.py": {
-        "audioop", "desk_robot_omni_wire", "opuslib_next", "plugins_func",
+        "audioop", "desk_robot_omni_wire", "desk_robot_spoken_requests",
+        "opuslib_next", "plugins_func",
     },
     "laptop/server/overlay/desk_robot_tools.py": {"desk_robot_omni_wire", "plugins_func"},
     "laptop/server/overlay/desk_robot_voice_intents.py": {
