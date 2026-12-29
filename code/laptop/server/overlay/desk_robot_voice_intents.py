@@ -744,12 +744,16 @@ def native_readonly_requests(
     )[0]
 
 
-def aux_pressure_only(question: str) -> bool:
+def aux_pressure_only(
+    question: str, *, robot_name: str | None, fleet_names: tuple[str, ...],
+) -> bool:
     """Omit incidental climate only for a complete explicit pressure-only read."""
-    if native_readonly_request(question) != ("aux-status", {}):
+    if native_readonly_request(
+        question, robot_name=robot_name, fleet_names=fleet_names,
+    ) != ("aux-status", {}):
         return False
     spoken = _addressed_request_text(
-        " ".join(question.split()), robot_name=None, fleet_names=(),
+        " ".join(question.split()), robot_name=robot_name, fleet_names=fleet_names,
     )
     if spoken is None:
         return False
@@ -765,14 +769,18 @@ def aux_pressure_only(question: str) -> bool:
     ) is not None
 
 
-def aux_apds_requested(question: str) -> bool:
+def aux_apds_requested(
+    question: str, *, robot_name: str | None, fleet_names: tuple[str, ...],
+) -> bool:
     """Raw optical diagnostics are offered only for an actual APDS or broad AUX read."""
     for sentence in re.split(r"(?<=[.!?])\s+", question.strip()):
-        for clause, request in _extract_clause_candidates(sentence):
+        for clause, request in _extract_clause_candidates(
+            sentence, robot_name=robot_name, fleet_names=fleet_names,
+        ):
             if request is None or request[0] != "aux-status":
                 continue
             spoken = _addressed_request_text(
-                " ".join(clause.split()), robot_name=None, fleet_names=(),
+                " ".join(clause.split()), robot_name=robot_name, fleet_names=fleet_names,
             )
             if spoken is None:
                 continue

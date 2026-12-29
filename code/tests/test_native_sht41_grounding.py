@@ -553,6 +553,10 @@ async def test_native_signed_sht41_freshness(tmp_path, monkeypatch, native, stag
     [
         ("What is the current pressure?", True),
         ("Read your BMP280 pressure", True),
+        ("Hey Nori read your BMP280 pressure", True),
+        ("Hey Nori, read your BMP280 pressure", True),
+        ("Hey Nori read your BMP280 pressure and humidity", False),
+        ("Hey Mochi read your BMP280 pressure", False),
         ("Could you read the current pressure please?", True),
         ("Check the pressure, not the battery", True),
         ("What is the current pressure and how warm is it?", False),
@@ -565,4 +569,6 @@ async def test_native_signed_sht41_freshness(tmp_path, monkeypatch, native, stag
 def test_pressure_projection_requires_a_complete_affirmative_read(native, question, pressure_only):
     from desk_robot_voice_intents import aux_pressure_only
 
-    assert aux_pressure_only(question) is pressure_only
+    assert aux_pressure_only(
+        question, robot_name="Nori", fleet_names=("Nori", "Mochi"),
+    ) is pressure_only

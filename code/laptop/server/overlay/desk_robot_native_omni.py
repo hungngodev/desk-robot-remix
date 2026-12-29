@@ -1900,8 +1900,8 @@ class NativeOmniSession:
         now_cont = continuous_monotonic()
         return any(not deadline.fresh(now_mono, now_cont) for deadline in deadlines)
 
-    @staticmethod
     def _fresh_facts_for_speech(
+        self,
         facts: list[dict],
         sample_times: dict[int, SampleEntry],
         *, question: str,
@@ -1909,6 +1909,7 @@ class NativeOmniSession:
         return filter_fresh_facts_for_speech(
             facts, sample_times, question=question,
             now_mono=time.monotonic(), now_cont=continuous_monotonic(),
+            robot_name=self._robot_name, fleet_names=self._fleet_pet_names,
         )
 
     async def _speak_tool_results(

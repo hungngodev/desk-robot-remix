@@ -222,10 +222,16 @@ def filter_fresh_facts_for_speech(
     now_mono: float,
     now_cont: float | None,
     question: str,
+    robot_name: str | None,
+    fleet_names: tuple[str, ...],
 ) -> tuple[list[dict], list[SampleDeadline]]:
-    """Project original timed readings without refreshing their acquisition age."""
-    pressure_only = aux_pressure_only(question)
-    apds_requested = aux_apds_requested(question)
+    """Project original timed readings for the actual admitted pet and question."""
+    pressure_only = aux_pressure_only(
+        question, robot_name=robot_name, fleet_names=fleet_names,
+    )
+    apds_requested = aux_apds_requested(
+        question, robot_name=robot_name, fleet_names=fleet_names,
+    )
     fresh_deadlines: list[SampleDeadline] = []
     filtered: list[dict] = []
     for fact in facts:
