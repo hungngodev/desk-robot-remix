@@ -14474,7 +14474,7 @@ async def test_silent_touch_face_releases_peer_speech_floor(fleet, tmp_path, ret
 
 
 @pytest.mark.parametrize(("case", "sent"), [
-    ("silence", 0), ("quiet", 0), ("current", 2), ("peer_edit", 2),
+    ("silence", 0), ("preview_mutation", 0), ("quiet", 0), ("current", 2), ("peer_edit", 2),
     ("memory_off", 0), ("memory_regrant", 0), ("source_edit", 0),
     ("map_reset", 0), ("map_reset_during_reply", 1),
 ])
@@ -14503,13 +14503,22 @@ async def test_social_event_proactive_decision_silence_and_permission_revocation
             if case == "quiet":
                 await pet.set_quiet(source, True)
             elif self.decisions == 1:
+                calls = [ToolCall("c1", "recall", {"scope": "spatial"}, turn_generation)]
+                if case == "preview_mutation":
+                    self.advertised = set(available_tools)
+                    # A planner may return an unadvertised tool alongside a valid read.
+                    calls.append(ToolCall(
+                        "c2", "idea", {"op": "save", "summary": "Arrange the paper stars."},
+                        turn_generation,
+                    ))
                 return BrainDecision(
-                    action="tool",
-                    tool_calls=(
-                        ToolCall("c1", "recall", {"scope": "spatial"}, turn_generation),
-                    ),
-                    turn_generation=turn_generation,
+                    action="tool", tool_calls=tuple(calls), turn_generation=turn_generation,
                 )
+            if case == "preview_mutation":
+                recall, idea = context["tool_results"]
+                assert recall["name"] == "recall" and recall["ok"]
+                assert idea["name"] == "idea" and not idea["ok"]
+                return BrainDecision(action="silence", turn_generation=turn_generation)
             return BrainDecision(
                 action="speak", text="Want to play?", turn_generation=turn_generation,
             )
@@ -14554,12 +14563,16 @@ async def test_social_event_proactive_decision_silence_and_permission_revocation
         assert chat.replies == (2 if sent else 0)
         assert [rid for rid, _ in speaker.spoken] == [source, peer][:sent]
         assert pet._social_round == int(bool(sent))
-        if case == "silence":
+        if case in {"silence", "preview_mutation"}:
             assert pet.states[source].last_initiative_suppression == "model_chose_silence"
+        if case == "preview_mutation":
+            assert "recall" in chat.advertised
+            assert chat.advertised <= {"look", "inspect", "recall"}
+            assert memory.list_active_ideas(source) == []
         if case == "quiet":
             assert pet.is_quiet(source)
         assert interrupted == ([source] if sent == 1 else [])
-        if case not in {"quiet", "silence"} and sent < 2:
+        if case not in {"quiet", "silence", "preview_mutation"} and sent < 2:
             assert "Group conversation consent revoked" in (pet.states[source].last_error or "")
         else:
             assert pet.states[source].last_error is None
@@ -15368,7 +15381,7 @@ async def test_observe_sound_event_rejects_bad_timestamps_before_mutation_and_ho
             "robot-01", "sound_clap", description="fresh", received_at=now - 0.5,
         )
         assert state.last_initiative_suppression == "observation_not_stored"
-        assert state.events == 1 and state.last_event == "fresh"
+        assert state.events == 1 and pet.state_snapshot("robot-01").last_event == "fresh"
     finally:
         state.enabled = False
         await pet.close()

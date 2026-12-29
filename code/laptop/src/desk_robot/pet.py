@@ -179,6 +179,7 @@ from .sensor_event_contract import (
     SOUND_EVENT_KINDS,
     TOUCH_BURST_WINDOW_S,
     TOUCH_EVENT_KINDS,
+    ExternalSoundReport,
     ProactiveToolData,
     ProactiveToolReceipt,
     is_external_sound_report,
@@ -481,7 +482,7 @@ class PetState:
     last_activity_decision: str | None = None
     personality_wait_anchor: float | None = None
     stale_camera_events: int = 0
-    last_event: str | None = None
+    last_event: str | ExternalSoundReport | None = None
     last_change: SceneChange | None = field(default=None, repr=False)
     last_scene_frame_at: float | None = None  # latest processed Mac receipt, this robot only
     camera_writes: dict[str, bool] = field(default_factory=dict, repr=False)
@@ -582,6 +583,12 @@ class PetState:
     recent_user_actions: deque[tuple[str, str, float]] = field(
         default_factory=lambda: deque(maxlen=12), repr=False,
     )
+
+    @property
+    def last_event_text(self) -> str | None:
+        if isinstance(self.last_event, ExternalSoundReport):
+            return self.last_event.description
+        return self.last_event
 
     def suppress_initiative(self, reason: str, *, legacy_reason: str | None = None) -> None:
         """Record one rejected candidate; preserve the established status contract."""
@@ -1211,7 +1218,7 @@ class PetController:
             stale_camera_events=state.stale_camera_events,
             last_safety_fault=state.last_safety_fault,
             safety_fault_events=state.safety_fault_events,
-            last_event=state.last_event,
+            last_event=state.last_event_text,
             aux_reads=state.aux_reads,
             handling_events=state.handling_events,
             last_aux_kind=state.last_aux_kind,
@@ -1530,7 +1537,7 @@ class PetController:
             "stale_camera_events_dropped": state.stale_camera_events,
             "local_safety_fault_events": state.safety_fault_events,
             "last_local_safety_fault": state.last_safety_fault,
-            "last_event": state.last_event,
+            "last_event": state.last_event_text,
             "aux_sensor_reads": state.aux_reads,
             "qualified_handling_events": state.handling_events,
             "last_aux_interaction": state.last_aux_kind,
@@ -1860,7 +1867,7 @@ class PetController:
             robot_id, kind, received_at=stamp, received_continuous_at=stamp_cont,
         )
         state.events += 1
-        state.last_event = desc
+        state.last_event = ExternalSoundReport(kind, desc, stamp, stamp_cont, generation)
         change = SceneChange(kind, desc, 1.0)
         stored = await self._store_observation(robot_id, change)
         if self._closed or not state.enabled or state.generation != generation:
