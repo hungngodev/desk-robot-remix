@@ -1061,7 +1061,22 @@ class HonestDeskVision:
         changed = sorted({color for color, _, _ in previous ^ current})
         if not changed:
             return None
-        return SceneChange("object", f"Visible shapes changed ({', '.join(changed)})", 0.92)
+        summary = f"Visible shapes changed ({', '.join(changed)})"
+        additions = current - previous
+        if len(additions) == 1 and not previous - current:
+            (color, shape, _), = additions
+            if not any((c, s) == (color, shape) for c, s, _ in previous):
+                subject = f"{color} {shape}"
+                return SceneChange(
+                    "object", f"{summary}. Newly visible {subject}.", 0.92, "discovery", subject,
+                )
+        if len(changed) == 1:
+            # Removal is still a change of shape, never a fresh sighting of the object.
+            subject = f"{changed[0]} shapes"
+            return SceneChange(
+                "object", f"Visible {subject} changed.", 0.92, "shape_change", subject,
+            )
+        return SceneChange("object", summary, 0.92)
 
     @staticmethod
     def _blobs(

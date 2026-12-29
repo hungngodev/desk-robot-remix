@@ -280,7 +280,10 @@ async def persist_observation_eyewitness(
             confidence=change.confidence,
             camera_provenance=camera_provenance,
             cue_source=cue_source,
-            discovery_subject=change.subject if change.sighting == "discovery" else None,
+            discovery_subject=change.subject if (
+                change.sighting == "discovery"
+                or (cue_source == "virtual" and change.sighting == "shape_change")
+            ) else None,
         )
         if (inserted and (not current_visual_epoch()
                 or not camera_receipt_current()

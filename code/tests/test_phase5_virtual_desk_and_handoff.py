@@ -137,19 +137,37 @@ async def test_honest_desk_vision_red_tape_blue_keys_occlusion_and_spectator():
     assert await vis.detect(await h.snapshot(), "red keys") == []
 
 
+async def test_discovery_requires_one_new_visible_subject():
+    world = VirtualDeskWorld()
+    vision = HonestDeskVision()
+    world.set_occluded("red keys", True)
+    hidden = world.render_pet_camera()
+    world.set_occluded("red keys", False)
+    seen = world.render_pet_camera()
+    change = await vision.compare(hidden, seen)
+    assert (change.sighting, change.subject) == ("discovery", "red key")
+    removed = await vision.compare(seen, hidden)
+    assert (removed.sighting, removed.subject) == ("shape_change", "red shapes")
+    world.move_object("red keys", 400, 300)
+    moved = world.render_pet_camera()
+    assert (await vision.compare(seen, moved)).subject == "red shapes"
+    world.set_occluded("blue keys", True)
+    assert (await vision.compare(hidden, world.render_pet_camera())).subject is None
+
+
 @pytest.mark.parametrize(
-    ("trigger_kind", "external_report", "typed_request"),
+    ("trigger_kind", "query", "typed_request"),
     [
-        ("observation", False, False),
-        ("virtual", False, False),
-        ("observation", False, True),
-        ("observation", True, False),
+        ("observation", "red shapes", False),
+        ("virtual", "red shapes", False),
+        ("virtual", "red keys", False),
+        ("observation", "red shapes", True),
+        ("observation", "nearby clap", False),
     ],
-    ids=["real-reminder", "virtual-reminder", "typed-real-reminder", "external-report"],
 )
 @pytest.mark.parametrize("backend", ["desk", "mujoco"])
 async def test_actual_virtual_desk_sighting_qualifies_only_virtual_reminder(
-    tmp_path, monkeypatch, trigger_kind, external_report, typed_request, backend,
+    tmp_path, monkeypatch, trigger_kind, query, typed_request, backend,
 ):
     """A real request survives virtual pixels; an explicit external report is independent."""
     import asyncio
@@ -174,7 +192,7 @@ async def test_actual_virtual_desk_sighting_qualifies_only_virtual_reminder(
     rid = cfg.robots[0].id
     path, ui = f"/v1/pet/{rid}", f"/ui/api/pet/{rid}"
     message = "Requested reminder. Pack the bag."
-    query = "nearby clap" if external_report else "red shapes"
+    external_report = query == "nearby clap"
     request = "Remind me to pack the bag when I see the actual red shapes."
     payload = {"trigger_kind": trigger_kind, "trigger_query": query, "message": message}
 

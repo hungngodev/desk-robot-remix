@@ -567,7 +567,9 @@ class SceneChange:
     kind: str
     description: str
     confidence: float
-    sighting: Literal["discovery", "demonstration", "depiction", "ambiguous"] | None = None
+    sighting: Literal[
+        "discovery", "demonstration", "depiction", "ambiguous", "shape_change",
+    ] | None = None
     subject: str | None = None
 
 

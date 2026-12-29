@@ -132,7 +132,7 @@ def _reminder_evidence(
     normalized = unicodedata.normalize("NFC", summary).casefold().replace("\u2019", "'")
     if not kinds or _NEGATED_CUE_RE.search(normalized):
         return None
-    if source == "head" and camera:
+    if camera:
         # A comparison can describe a single newly visible thing. Other
         # objects mentioned in the caption and inferred owners are unverified.
         if (
@@ -142,7 +142,14 @@ def _reminder_evidence(
             or not intent_tokens(discovery_subject).issubset(intent_tokens(summary))
         ):
             return None
-        summary = discovery_subject
+        terms = intent_tokens(discovery_subject)
+        if source == "virtual":
+            # The simulator renders one key for its “keys” object. Keep
+            # shape-change queries while excluding unrelated caption terms.
+            terms |= intent_tokens(summary) & {"shapes", "changed"}
+            if "key" in terms:
+                terms |= {"keys"}
+        return _ReminderEvidence(frozenset(kinds), terms)
     return _ReminderEvidence(frozenset(kinds), intent_tokens(summary))
 
 
@@ -2051,7 +2058,7 @@ class MemoryStore:
                 return None
             reminder_source = _reminder_source(cue_source)
             if (
-                reminder_source != "head" or camera_provenance is None
+                reminder_source not in ("head", "virtual") or camera_provenance is None
                 or type(discovery_subject) is not str or len(discovery_subject) > 120
                 or discovery_subject not in summary.strip()
             ):
