@@ -26,7 +26,7 @@ Compact log of durable architecture, product, and hardware decisions.
 | Q5 | Save clear spoken reminders immediately; brief ack after commit; edit/cancel by voice or Mac. |
 | Q6 | Uncertain identity prompts a question; reminder stays open until established & delivered. |
 | Q7 | Shared request delivered once across eligible pets; witness attributed; personal histories separate. (**Startup rule Q7 `L190553`:** `motion_enabled=False` fresh-tap invariant on boot.) |
-| Q8 | Uncertain playback (`sent` without `playback_completed_seq` advance -> `KokoroHeadSpeaker.last_playback_confirmed=False`; bridge `/speak` always keeps `physical_playback_verified=False`) stays `ambiguous`; **at most one** discreet check-in allowed; never blindly repeat. |
+| Q8 | Keep delivery `ambiguous` until playback can be attributed to the reminder attempt. The bridge reports `physical_playback_verified=False` and `playback_completed_seq` is head-wide. Allow **at most one** discreet check-in without repeating the reminder. |
 | Q9 | Timing habits adapt across days; visible/resettable separately from character; ask before making permanent rules. |
 | Q10 | Ordinary creation & same-turn corrections accepted; later unverified edits/cancels need Mac confirmation. |
 | Q11 | Suspected bystander → neutral cue on head; details on Mac or explicit private request. |

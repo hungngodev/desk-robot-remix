@@ -613,7 +613,7 @@
 
             <!-- Right: Privacy Fence -->
             <rect class="zone ok" x="424" y="16" width="442" height="206"/>
-            <text class="zone-label ok" x="438" y="36">LOOPBACK TRUST ZONE (127.0.0.1 / localhost / ::1 / *.local)</text>
+            <text class="zone-label ok" x="438" y="36">LOOPBACK TRUST ZONE (127.0.0.1 / localhost / ::1)</text>
 
             <g class="node tone-ok" data-node="priv-local" tabindex="0" role="button" aria-label="Local endpoint zone">
               <rect class="box" x="440" y="54" width="410" height="84"/>
@@ -917,7 +917,7 @@
     "loop-speaker": {
       kicker: "Live Loop · Audio & Log",
       title: "MAX98357A + Outcome Log",
-      body: "Per-device speaker_lock_for(device_id) isolates audio across pets while strictly serializing one head. KokoroHeadSpeaker snapshots and polls playback_completed_seq (handling uint32 wrap) to confirm physical playback separately from transmission.",
+      body: "Per-device speaker_lock_for(device_id) isolates audio across pets while strictly serializing one head. KokoroHeadSpeaker snapshots and polls playback_completed_seq (handling uint32 wrap) to detect head-wide playback progress. Only a matching utterance receipt can confirm an individual reminder.",
       source: "speech_adapters.py::KokoroHeadSpeaker · desk_robot_bridge.py · desk_robot_sense.cc",
       contract: "playback_completed_seq in /api/status · 7-day outcome TTL",
       safety: "Unconfirmed delivery becomes ambiguous (never blind repeat); bridge /speak stays physical_playback_verified=False",
@@ -1070,7 +1070,7 @@
     "priv-local": {
       kicker: "Privacy Zone · Loopback",
       title: "Local Loopback Endpoint",
-      body: "is_local_endpoint() allows only localhost, 127.0.0.1, ::1, or *.local. Local Ollama receives working context for full single-pet continuity.",
+      body: "is_local_endpoint() allows only localhost, 127.0.0.1 and ::1. LAN names ending in .local receive the same privacy filtering as other remote destinations.",
       source: "config.py::is_local_endpoint",
       contract: "DEFAULT_MODEL_ENDPOINT_URL (loopback port 11434)",
       safety: "No raw audio/image archives saved by default",

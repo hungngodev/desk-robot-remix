@@ -108,8 +108,8 @@ armed | claimed | ambiguous ──cancel_standing_intent──▶ canceled
 armed (deadline_at <= now)  ──expire_due_intents──────▶ expired
 ```
 
-- When speaker playback is confirmed (`sent and last_playback_confirmed`), mark `delivered`.
-- When bytes were transmitted without confirmation (`sent and not last_playback_confirmed`), or interrupted/cancelled mid-delivery, mark `ambiguous` so Q8 allows **at most one** discreet check-in (`"Did you catch my earlier reminder?"`).
+- Mark a reminder `delivered` when its speaker confirms the matching attempt. The virtual browser ties this to the claimed clip and playback completion.
+- A bridge transmission or head-wide playback counter alone leaves a physical reminder `ambiguous`. Interruption during delivery also leaves it ambiguous. Allow **at most one** discreet check-in (“Did you catch my earlier reminder?”).
 
 ### Linked forgetting cascade
 
