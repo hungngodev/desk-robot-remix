@@ -32,6 +32,7 @@ async def test_onboard_sensor_fusion_and_body_handoff(tmp_path):
         world.range_fault_lanes.add(0)
         assert not (await head.status())["range_front"]["valid"]
         world.yaw_mrad = math.pi * 1000
+        world.step(60)
         assert (await head.status())["side_ranges"]["mm"][2] == 115
         world.x_mm = 40
         assert world.measure_floor_safe() == [False, False, True, True]
@@ -58,7 +59,7 @@ async def test_restart_keeps_game_without_previous_authority_or_live_evidence(tm
         desk.obstacles["cup"] = DeskObstacle("cup", 451, 146, 65, 65)
         desk.armed = True
         desk.motor = (55, 55)
-        desk.dock.seated = True
+        desk.set_dock_state(seated=True)
         if swap:
             runtime.replace_virtual_body("pip")
     finally:

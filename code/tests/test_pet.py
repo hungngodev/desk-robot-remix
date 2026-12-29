@@ -7589,9 +7589,13 @@ async def test_optional_tap_after_own_group_line_without_private_retrieval(
 
 
 async def test_spontaneous_model_response_expires_before_old_event_is_spoken(
-    fleet, tmp_path,
+    fleet, tmp_path, monkeypatch,
 ):
     entered, release = asyncio.Event(), asyncio.Event()
+    age = 0.0
+    monkeypatch.setattr(
+        PetController, "_observation_age_s", staticmethod(lambda *args, **kwargs: age),
+    )
 
     class DelayedChat:
         async def decide(self, context, available_tools, *, turn_generation=0):
@@ -7608,7 +7612,7 @@ async def test_spontaneous_model_response_expires_before_old_event_is_spoken(
     conversation = Conversation(fleet, DelayedChat(), speaker, memory=memory)
     pet = PetController(
         fleet, {}, conversation, memory, KeyScene(),
-        max_observation_age=0.02, speech_cooldown=0,
+        max_observation_age=10.0, speech_cooldown=0,
     )
     state = pet.states["robot-01"]
     state.enabled, state.generation = True, 25
@@ -7618,7 +7622,7 @@ async def test_spontaneous_model_response_expires_before_old_event_is_spoken(
             25,
         )
         await asyncio.wait_for(entered.wait(), timeout=2)
-        await asyncio.sleep(0.04)
+        age = pet.max_observation_age
         release.set()
         await wait_for(lambda: pet._speech_task is None)
         assert state.spoken == 0

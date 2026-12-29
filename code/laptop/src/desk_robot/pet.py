@@ -4465,10 +4465,12 @@ class PetController:
             if admission.active():
                 return None
             task = admission.start(admitted)
-            return await _bounded_head_reply(
+            answer = await _bounded_head_reply(
                 task, seconds=remaining,
                 timeout_message="Proactive decision deadline expired",
             )
+            # A queued completion can win the race with the timeout after Mac sleep.
+            return answer if remaining_time() > 0 else None
         except TimeoutError:
             return None
 
