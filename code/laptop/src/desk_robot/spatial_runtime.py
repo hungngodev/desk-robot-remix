@@ -14,7 +14,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from .config import Settings
 from .memory import MemoryStore
@@ -38,6 +38,9 @@ from .spatial_memory import SpatialEvidence, SpatialMemory, SpatialSighting
 from .spatial_pose import PoseError, PoseFence, PoseReceipt
 from .spatial_projection import FloorProjectionCalibration, ProjectedFloorPoint
 from .vision import Vision
+
+if TYPE_CHECKING:
+    from .virtual_spatial import VirtualSurvey
 
 DEFAULT_MAX_TARGET_SEARCH_ATTEMPTS = 3
 DEFAULT_TARGET_SEARCH_COOLDOWN_US = 30_000_000
@@ -70,7 +73,7 @@ class RobotSpatialState:
     invalidated_reason: str | None = "unanchored"
     sleep_offset_s: float | None = None
     transport_generation: int | None = None
-    virtual_survey_us: int | None = None
+    virtual_survey: VirtualSurvey | None = None
     surveying: bool = False
     virtual_source_current: Callable[[], bool] | None = None
 
@@ -357,9 +360,9 @@ class SpatialRuntime:
 
     def state(self, robot_id: str) -> RobotSpatialState:
         state = self.states[robot_id]
-        if state.virtual_survey_us is not None:
+        if (survey := state.virtual_survey) is not None:
             if (state.grid is None
-                    or not 0 <= self.now_us() - state.virtual_survey_us < state.grid.ttl_us):
+                    or not 0 <= self.now_us() - survey.received_us < state.grid.ttl_us):
                 self.invalidate_robot(robot_id, reason="virtual_survey_expired")
             elif state.virtual_source_current is None or not state.virtual_source_current():
                 self.invalidate_robot(robot_id, reason="virtual_source_changed")
@@ -385,10 +388,9 @@ class SpatialRuntime:
         generation = stream(robot_id, head)
         if generation is None:
             return
-        if (state.virtual_survey_us is not None
-                and 0 <= self.now_us() - state.virtual_survey_us < 1_500_000):
-            return
-        if state.virtual_survey_us is not None:
+        if state.virtual_survey is not None:
+            if 0 <= self.now_us() - state.virtual_survey.received_us < 1_500_000:
+                return
             self.invalidate_robot(robot_id, reason="virtual_resurvey")
         epoch = state.epoch
         grant = self.settings.camera_consent_generation
@@ -412,10 +414,10 @@ class SpatialRuntime:
             if not current():
                 return
             calibration.verify_ready(robot_id=robot_id)
-            received_us = await survey(self, head, calibration, generation, current)
-            if received_us is None or state.map_to_odom is None:
+            result = await survey(self, head, calibration, generation, current)
+            if result is None or state.map_to_odom is None:
                 return
-            state.virtual_survey_us = received_us
+            state.virtual_survey = result
             state.virtual_source_current = source_current
             survey_epoch = state.epoch
 
@@ -443,11 +445,11 @@ class SpatialRuntime:
         state.epoch += 1
         state.invalidated_reason = reason
         state.pose_fence.invalidate(reason)
-        if state.virtual_survey_us is not None or state.surveying:
+        if state.virtual_survey is not None or state.surveying:
             # The actual head retains its replay fence. Do not revoke its next
             # qualified bracket when replacing the old, already invalid grid.
             state.pose_fence = PoseFence(robot_id)
-            state.virtual_survey_us = None
+            state.virtual_survey = None
             state.virtual_source_current = None
             state.floor_projection = None
         state.last_navigation_pose = None
@@ -1439,9 +1441,14 @@ class SpatialRuntime:
         }
         if state.grid is None:
             return {**base, "initialized": False}
-        if state.virtual_survey_us is not None:
+        if (survey := state.virtual_survey) is not None:
             base.update(
                 source="virtual_local_depth", dock_localized=False,
+                forward_step_coverage={
+                    "required_cells": survey.required_cells,
+                    "downward_ray_cells": survey.downward_ray_cells,
+                    "synthetic_floor_cells": survey.synthetic_floor_cells,
+                },
                 blocked_reason=None if state.viewpoints else "no_supported_forward_step",
             )
         snap = state.grid.snapshot(now_us=current_us)

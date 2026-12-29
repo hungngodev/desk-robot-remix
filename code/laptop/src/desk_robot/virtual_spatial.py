@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import math
 import time
+from dataclasses import dataclass
 from io import BytesIO
 from typing import TYPE_CHECKING, Callable
 
@@ -17,7 +18,7 @@ from PIL import Image
 from .calibration import Calibration
 from .dock_vision import DockCameraCalibration
 from .object_search import SearchViewpoint
-from .route_planner import SafetyEnvelope
+from .route_planner import SafetyEnvelope, clearance_rows
 from .spatial_bracket import validate_stationary_bracket
 from .spatial_capture import _valid_lane_reading, ingest_live_range_frame
 from .spatial_frames import PlanarTransform, map_odom_transform
@@ -53,6 +54,14 @@ _RADIUS = math.ceil(math.hypot(
 _ENVELOPE = SafetyEnvelope(_RADIUS, 1, 2, _RADIUS, geometry_qualified=True)
 _CENTER = 16
 _WIDTH = 2 * _CENTER + 1
+
+
+@dataclass(frozen=True, slots=True)
+class VirtualSurvey:
+    received_us: int
+    required_cells: int
+    downward_ray_cells: int
+    synthetic_floor_cells: int
 
 
 class VirtualDepthGrid(SpatialGrid):
@@ -114,7 +123,7 @@ def _healthy(body: dict, robot_id: str) -> bool:
 async def survey(
     runtime: SpatialRuntime, head: VirtualDeskHead, calibration: Calibration,
     stream_generation: int, current: Callable[[], bool],
-) -> int | None:
+) -> VirtualSurvey | None:
     robot_id = head.id
     state = runtime.state(robot_id)
     projection = _projection(calibration)
@@ -167,7 +176,7 @@ async def survey(
     )
     # A new local origin cannot inherit a different survey's cells or sightings.
     anchor = f"virtual-local-{after.body_boot}-{after.origin}-{after.seq}"
-    runtime.bind_qualified_grid(
+    grid = runtime.bind_qualified_grid(
         robot_id, body_boot=after.body_boot, origin_id=str(after.origin), anchor_id=anchor,
         calibration_id=CALIBRATION, camera_boot=camera[0], width=_WIDTH, height=_WIDTH,
         envelope=_ENVELOPE, ttl_us=5_000_000, anchored=True, map_to_odom=transform,
@@ -181,11 +190,14 @@ async def survey(
         for (dx, dy), mm in zip(DEPTH_PIXELS, depth.depth_mm, strict=True)
         if type(mm) is int and mm == FLOOR_TOF_HEIGHT_MM
     )
+    synthetic_floor = ()
     for lane, kind in VirtualDepthGrid._extra_channels:
         runtime.record_range_batch(robot_id, RangeCellBatch(
             robot_id, after.body_boot, state.origin_id, state.epoch, CALIBRATION,
             lane, before.seq, depth.sample_us, depth.received_us, kind, clear, True,
         ))
+        if kind == "floor_supported":
+            synthetic_floor = clear
     ingest_live_range_frame(
         runtime, robot_id=robot_id, body_status=body, body_boot=after.body_boot,
         sequence=after.seq, sample_us=after.sample_us, received_us=runtime.now_us(),
@@ -213,4 +225,19 @@ async def survey(
         except ProjectionError:
             continue
         runtime.record_object_sighting(robot_id, sighting, stationary_bracket=bracket)
-    return depth.received_us
+    # This fresh local map is aligned with the stationary body. Count the
+    # planner's full swept squares, even where the raster had no return.
+    # A valid downward point touches a cell but cannot certify its area.
+    required = {
+        (x + dx, y + dy)
+        for x, y in ((_CENTER, _CENTER), goal)
+        for dy, reach in clearance_rows(_ENVELOPE.clearance_mm, CELL_MM)
+        for dx in range(-reach, reach + 1)
+    }
+    rays = {
+        grid.cell_at_mm(center + dx, center + dy) for dx, dy in head.world.floor_sites_mm()
+    }
+    return VirtualSurvey(
+        depth.received_us, len(required), len(required & rays),
+        len(required.intersection(synthetic_floor)),
+    )

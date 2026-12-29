@@ -64,6 +64,10 @@ class SafetyEnvelope:
     swept_turn_radius_mm: int
     geometry_qualified: bool  # true for explicit simulation OR measured physical geometry
 
+    @property
+    def clearance_mm(self) -> int:
+        return self.footprint_radius_mm + self.localization_error_mm + self.stopping_margin_mm
+
 
 @dataclass(frozen=True)
 class RouteResult:
@@ -84,6 +88,22 @@ class RouteResult:
     map_observed_at_us: int = 0
     valid_until_us: int = 0
     final_heading: int | None = None
+
+
+def clearance_rows(clearance_mm: int, cell_mm: int) -> tuple[tuple[int, int], ...]:
+    """Return each touched row's offset and inclusive half-width in cells."""
+    reach = math.ceil(clearance_mm / cell_mm + 0.5)
+    rows = []
+    for dy in range(-reach, reach + 1):
+        for dx in range(reach, -1, -1):
+            distance = math.hypot(
+                max(0, dx - 0.5) * cell_mm,
+                max(0, abs(dy) - 0.5) * cell_mm,
+            )
+            if distance <= clearance_mm:
+                rows.append((dy, dx))
+                break
+    return tuple(rows)
 
 
 def _valid_cell(point: object) -> bool:
@@ -173,8 +193,7 @@ def plan_route(
             or envelope.swept_turn_radius_mm < envelope.footprint_radius_mm):
         return refuse("unqualified_clearance")
 
-    radius = (envelope.footprint_radius_mm + envelope.localization_error_mm
-              + envelope.stopping_margin_mm)
+    radius = envelope.clearance_mm
     turn_radius = (envelope.swept_turn_radius_mm + envelope.localization_error_mm
                    + envelope.stopping_margin_mm)
     # Bounds apply to inflated radii, not just each independently valid input.
@@ -219,28 +238,14 @@ def plan_route(
             return "deadline_or_map_expired"
         return None
 
-    @lru_cache(maxsize=2)
-    def clearance_rows(clearance_mm: int) -> tuple[tuple[int, int], ...]:
-        # Disk/square intersections form contiguous, symmetric spans per row.
-        # Compute the geometry once per radius, not once per visited cell.
-        reach = math.ceil(clearance_mm / grid.cell_mm + 0.5)
-        rows = []
-        for dy in range(-reach, reach + 1):
-            for dx in range(reach, -1, -1):
-                distance = math.hypot(
-                    max(0, dx - 0.5) * grid.cell_mm,
-                    max(0, abs(dy) - 0.5) * grid.cell_mm,
-                )
-                if distance <= clearance_mm:
-                    rows.append((dy, dx))
-                    break
-        return tuple(rows)
+    # Compute each radius once per request, within the current liveness checks.
+    rows_for_radius = lru_cache(maxsize=2)(clearance_rows)
 
     @lru_cache(maxsize=8192)
     def clear(x: int, y: int, clearance_mm: int) -> bool:
         # Every touched square must be safe, including tangencies. Off-map
         # remains unknown support. Count contiguous row spans in the tuple.
-        for dy, dx in clearance_rows(clearance_mm):
+        for dy, dx in rows_for_radius(clearance_mm, grid.cell_mm):
             cy = y + dy
             if not 0 <= cy < grid.height or x - dx < 0 or x + dx >= grid.width:
                 return False

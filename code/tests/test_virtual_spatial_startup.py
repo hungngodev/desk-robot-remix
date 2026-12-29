@@ -189,14 +189,32 @@ async def test_lost_evidence_never_yields_free_floor(tmp_path, backend):
 
 
 @pytest.mark.parametrize("backend", ["desk", "mujoco"])
-async def test_supported_floor_cannot_be_inferred_from_clear_rays(tmp_path, backend):
+async def test_supported_floor_cannot_be_inferred_from_clear_rays(tmp_path, backend, clock):
     rt = await launch(tmp_path, backend)
     try:
         head = rt.coordinator.heads[ROBOT]
-        head.world.width_mm = 430
-        assert all(head.world.measure_floor_safe())
         await rt.apply_owner_permissions(ROBOT, camera_enabled=True, motion_enabled=True)
+        before = await head.status()
         summary = rt.spatial.grid_summary(ROBOT)
+        assert summary["viewpoints"] == 1
+        assert summary["forward_step_coverage"] == {
+            "required_cells": 86, "downward_ray_cells": 4, "synthetic_floor_cells": 86,
+        }
+
+        # Seven squares at the new leading edge now lack whole-cell support.
+        head.world.width_mm = 430
+        clock.now += 1.6
+        await rt.spatial.observe_virtual_desk(ROBOT, head)
+        after = await head.status()
+        assert before["ranges"]["mm"][:4] == after["ranges"]["mm"][:4] == [35] * 4
+        if backend == "mujoco":
+            # Even all eight point channels cannot distinguish these desks.
+            for group in ("ranges", "side_ranges"):
+                assert before[group]["mm"] == after[group]["mm"]
+        summary = rt.spatial.grid_summary(ROBOT)
+        assert summary["forward_step_coverage"] == {
+            "required_cells": 86, "downward_ray_cells": 4, "synthetic_floor_cells": 79,
+        }
         assert summary["source"] == "virtual_local_depth" and not summary["dock_localized"]
         assert summary["blocked_reason"] == "no_supported_forward_step"
         assert not summary["physical_acceptance_pass"] and not summary["motor_authorized"]
@@ -206,6 +224,29 @@ async def test_supported_floor_cannot_be_inferred_from_clear_rays(tmp_path, back
             ROBOT, start=start, heading=heading, goal=(start[0] + 1, start[1]),
         )
         assert route.status == "rejected"
+    finally:
+        await rt.close()
+
+
+@pytest.mark.parametrize("backend", ["desk", "mujoco"])
+async def test_point_sensors_alone_never_supply_whole_cells(tmp_path, backend, monkeypatch):
+    rt = await launch(tmp_path, backend)
+    try:
+        head = rt.coordinator.heads[ROBOT]
+        # Keep the real survey and its pose/camera bracket. Withhold only the
+        # synthetic instrument's floor and clearance batches from the map.
+        monkeypatch.setattr(virtual_spatial.VirtualDepthGrid, "_extra_channels", frozenset())
+        await rt.apply_owner_permissions(ROBOT, camera_enabled=True, motion_enabled=True)
+        assert virtual_spatial._healthy(await head.status(), ROBOT)
+        state = rt.spatial.state(ROBOT)
+        start, heading = rt.spatial.localized_pose_cell_heading(ROBOT, state.last_navigation_pose)
+        route, _, _ = rt.spatial.plan_navigation(
+            ROBOT, start=start, heading=heading, goal=(start[0] + 1, start[1]),
+        )
+        summary = rt.spatial.grid_summary(ROBOT)
+        assert summary["forward_step_coverage"]["synthetic_floor_cells"] == 0
+        assert summary["cell_counts"].get("safe", 0) == 0
+        assert route.reason == "unsafe_start" and not state.viewpoints and not head.commands
     finally:
         await rt.close()
 
@@ -220,7 +261,9 @@ async def test_survey_retires_with_source_origin_boot_and_stop(tmp_path, clock):
         await rt.spatial.observe_virtual_desk(ROBOT, head)
         assert first_epoch == state.epoch
         clock.now += 5.1
-        assert rt.spatial.grid_summary(ROBOT)["cell_counts"].get("safe", 0) == 0
+        expired = rt.spatial.grid_summary(ROBOT)
+        assert expired["cell_counts"].get("safe", 0) == 0
+        assert "forward_step_coverage" not in expired
         await rt.spatial.observe_virtual_desk(ROBOT, head)
         assert state.epoch > first_epoch and state.viewpoints
         rt.virtual_media.set_source(ROBOT, "none")
