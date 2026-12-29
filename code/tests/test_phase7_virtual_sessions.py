@@ -1024,6 +1024,84 @@ async def test_s15_recovery_repeatability_and_verify_system_contract(tmp_path):
     assert len(verify_system.steps("all", tmp_path)) == 20
 
 
+@pytest.mark.parametrize("failure", ["transport", "http", "malformed"])
+async def test_s15_ui_reports_model_unavailable_and_recovers(tmp_path, monkeypatch, failure):
+    op, _ = _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    speaker = SimulatedSpeaker()
+    calls = []
+    mode = failure
+
+    async def model(request):
+        payload = json.loads(request.content)
+        calls.append((request.url, payload["model"]))
+        assert str(request.url) == settings.model_endpoint_url + "/api/chat"
+        assert payload["model"] == settings.model_name
+        if mode == "transport":
+            raise httpx.ConnectError("synthetic private backend diagnostic", request=request)
+        if mode == "http":
+            return httpx.Response(503, text="synthetic private backend diagnostic")
+        if mode == "malformed":
+            return httpx.Response(200, json={
+                "message": {"content": {"unexpected": "synthetic private backend diagnostic"}},
+            })
+        decision = {"action": "silence"} if mode == "silence" else {
+            "action": "speak", "text": "The same model is back.",
+        }
+        return httpx.Response(200, json={"message": {"content": json.dumps(decision)}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as local:
+        runtime = await Runtime.create(
+            settings, chat=OllamaChat(settings, local), speaker=speaker,
+        )
+        app = create_app(settings, runtime=runtime)
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://127.0.0.1", trust_env=False,
+        ) as client:
+            page = await client.get("/ui")
+            headers = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui(page.text)}
+            api = "/ui/api/pet/robot-01"
+            before = (await client.get(api + "/state")).json()
+
+            async def ask(event_id):
+                return await client.post(api + "/turn", headers=headers, json={
+                    "event_id": event_id, "text": "Hello Pip",
+                })
+
+            refused = await client.post(api + "/turn", json={"text": "Hello"})
+            assert refused.status_code == 403
+            assert calls == []
+            failed = await ask("ui_down")
+            direct = await client.post(
+                "/v1/pet/robot-01/turn", headers={"Authorization": f"Bearer {op}"},
+                json={"event_id": "operator_down", "text": "Hello Pip"},
+            )
+            assert direct.status_code == 503
+            assert direct.json() == {"detail": "Model backend unavailable"}
+            assert speaker.spoken == []
+            after_failure = (await client.get(api + "/state")).json()
+            assert after_failure["motion_enabled"] is before["motion_enabled"] is False
+            for key in ("camera_enabled", "source_epoch", "mic_enabled", "mic_epoch"):
+                assert after_failure["media"][key] == before["media"][key]
+
+            mode = "silence"
+            silence = await ask("valid_silence")
+            assert silence.status_code == 200
+            assert silence.json()["action"] == "silence"
+            assert speaker.spoken == []
+
+            mode = "healthy"
+            recovered = await ask("ui_recovered")
+            assert recovered.status_code == 200
+            assert recovered.json()["text"] == "The same model is back."
+            assert speaker.spoken == [("robot-01", "The same model is back.")]
+            assert len(calls) == 4
+            assert failed.status_code == 503, failed.text
+            assert failed.json() == direct.json()
+
+
 async def test_failed_virtual_synthesis_preserves_pending_reminder(tmp_path):
     def down(request):
         return httpx.Response(503)
