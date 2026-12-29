@@ -703,6 +703,208 @@ def test_http_media_endpoints_validate_and_isolate_webcam_frame(tmp_path, monkey
         assert ok.json()["can_locate_on_virtual_desk"] is False
 
 
+@pytest.mark.parametrize(
+    ("stage", "disruption"),
+    [
+        ("detector", "none"), ("detector", "reset"),
+        ("planner", "none"), ("planner", "reset"), ("planner", "same_reset"),
+        ("planner", "body_swap"), ("planner", "stop"), ("planner", "webcam_reset"),
+    ],
+)
+async def test_virtual_desk_reset_retires_only_pre_reset_desk_look(
+    tmp_path, monkeypatch, stage, disruption,
+):
+    _set_tokens(monkeypatch)
+    webcam = disruption == "webcam_reset"
+    settings = _virtual_settings(tmp_path, vision_model="fixture-vision" if webcam else "")
+    settings.pet_autostart_enabled = False
+    ready, release = asyncio.Event(), asyncio.Event()
+    rounds, detector_hits, vlm_calls = [], [], []
+
+    async def model(request):
+        assert request.url.path == "/api/chat"
+        message = json.loads(request.content)["messages"][-1]
+        if "images" in message:
+            assert webcam
+            vlm_calls.append(len(message["images"]))
+            return httpx.Response(200, json={"message": {"content": json.dumps({
+                "answer": "A red object is visible in the webcam frame.",
+                "visually_supported": True, "confidence": 0.95,
+            })}})
+        context = json.loads(message["content"])
+        if not rounds:
+            rounds.append([])
+            return httpx.Response(200, json={"message": {"content": "", "tool_calls": [{
+                "id": "reset-look", "function": {"name": "look", "arguments": {
+                    "focus": "red keys", "question": "What can you see?",
+                }},
+            }]}})
+        results = context.get("tool_results", [])
+        rounds.append(results)
+        if stage == "planner" and len(rounds) == 2:
+            ready.set()
+            await release.wait()
+        hit = any(row["ok"] and row["data"].get("detected") for row in results)
+        sentence = (
+            "The webcam shows a red object." if webcam and results and results[0]["ok"]
+            else "The red keys are visible." if hit else "I cannot confirm the red keys."
+        )
+        return httpx.Response(200, json={"message": {"content": json.dumps({
+            "action": "speak", "text": sentence, "active_target": "red keys",
+        })}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as provider:
+        rt = Runtime(
+            settings, chat=OllamaChat(settings, provider), speaker=SimulatedSpeaker(),
+            scene=vision.OllamaScene(
+                provider, url=settings.model_endpoint_url, model=settings.vision_model,
+            ) if webcam else None,
+        )
+        app = create_app(settings, runtime=rt)
+        rid = "robot-01"
+        api = f"/ui/api/pet/{rid}"
+        detect = rt.coordinator.vision.detect
+
+        async def detect_with_delay(jpeg, focus):
+            hits = await detect(jpeg, focus)
+            detector_hits.append(bool(hits))
+            if stage == "detector" and len(detector_hits) == 1:
+                ready.set()
+                await release.wait()
+            return hits
+
+        monkeypatch.setattr(rt.coordinator.vision, "detect", detect_with_delay)
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://127.0.0.1", trust_env=False,
+            ) as client,
+        ):
+            page = await client.get("/ui")
+            assert page.status_code == 200
+            csrf = page.text.split('name="desk-robot-csrf" content="')[1].split('"')[0]
+            headers = {"X-Desk-Robot-UI-CSRF": csrf}
+
+            async def post(path, payload):
+                response = await client.post(api + path, headers=headers, json=payload)
+                assert response.status_code == 200, response.text
+                return response.json()
+
+            async def media_state():
+                response = await client.get(api + "/state")
+                assert response.status_code == 200, response.text
+                return response.json()["media"]
+
+            if webcam:
+                media = await post("/media/source", {"source": "webcam"})
+                # Use rendered pixels as a synthetic webcam fixture, never a real webcam.
+                jpeg = rt.world_for(rid).render_pet_camera()
+                await post("/media/frame", {
+                    "source": "webcam", "jpeg_base64": base64.b64encode(jpeg).decode("ascii"),
+                    "expected_epoch": media["source_epoch"],
+                })
+
+            pending = asyncio.create_task(post("/turn", {
+                "text": "Where are the red keys?", "event_id": "before-desk-reset",
+            }))
+            try:
+                try:
+                    await asyncio.wait_for(ready.wait(), 2)
+                    before = await media_state()
+                    before_frame = rt.virtual_media.latest_frame(rid)
+                    if not webcam:
+                        assert detector_hits == [True]
+                    if disruption in {"reset", "same_reset", "webcam_reset"}:
+                        same_scene = disruption == "same_reset"
+                        result = await post("/desk/action", {
+                            "action": "reset",
+                            "scene": "default" if same_scene else "red_tape_blue_keys",
+                        })
+                        assert ("red keys" in result["desk"]["objects"]) is same_scene
+                    elif disruption == "body_swap":
+                        await post("/desk/action", {"action": "swap_body"})
+                    elif disruption == "stop":
+                        await post("/stop", {})
+                    after = await media_state()
+                finally:
+                    release.set()
+                reply = await asyncio.wait_for(pending, 2)
+            finally:
+                if not pending.done():
+                    pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+
+            resets_desk = disruption in {"reset", "same_reset"}
+            if webcam:
+                assert vlm_calls == [1] and rt.virtual_media.latest_frame(rid) is before_frame
+                look, = reply["tool_results"]
+                assert look["ok"] and look["data"]["source"] == "webcam"
+                assert look["data"]["can_locate_on_virtual_desk"] is False
+                assert reply["text"] == "The webcam shows a red object."
+            elif disruption == "none":
+                assert reply["text"] == "The red keys are visible."
+                assert reply["tool_results"][0]["data"]["detected"] is True
+            elif stage == "detector":
+                look, = rounds[1]
+                assert look["status"] == "canceled" and not look["data"]
+                assert reply["text"] == "I cannot confirm the red keys."
+            else:
+                # The old frame was already admitted before reset/STOP. The
+                # later answer must retire, not claim that the model never saw it.
+                look, = rounds[1]
+                assert look["ok"] and look["data"]["detected"] is True
+                assert reply["action"] == "silence"
+                assert not reply["text"] and not reply["tool_results"]
+
+            expected_epoch = before["source_epoch"] + int(resets_desk or disruption == "body_swap")
+            assert after["source_epoch"] == expected_epoch
+            assert after["mic_epoch"] == before["mic_epoch"] + int(disruption == "body_swap")
+            assert after["camera_enabled"] == before["camera_enabled"]
+            assert after["mic_enabled"] == before["mic_enabled"]
+
+            if resets_desk:
+                assert rt.virtual_media.latest_frame(rid) is not before_frame
+                rounds.clear()
+                fresh = await post("/turn", {
+                    "text": "Look at the red keys now.", "event_id": "after-desk-reset",
+                })
+                assert fresh["tool_results"][0]["data"]["detected"] is (disruption == "same_reset")
+
+
+async def test_virtual_desk_reset_preserves_disabled_camera(tmp_path, monkeypatch):
+    _set_tokens(monkeypatch)
+    settings = _virtual_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    rt = Runtime(settings, chat=SimulatedChat(), speaker=SimulatedSpeaker())
+    app = create_app(settings, runtime=rt)
+    rid = "robot-01"
+    api = f"/ui/api/pet/{rid}"
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1", trust_env=False,
+        ) as client,
+    ):
+        page = await client.get("/ui")
+        assert page.status_code == 200
+        csrf = page.text.split('name="desk-robot-csrf" content="')[1].split('"')[0]
+        headers = {"X-Desk-Robot-UI-CSRF": csrf}
+        disabled = await client.post(
+            api + "/permissions", headers=headers, json={"camera_enabled": False},
+        )
+        assert disabled.status_code == 200
+        before = disabled.json()["media"]
+        reset = await client.post(api + "/desk/action", headers=headers, json={"action": "reset"})
+        assert reset.status_code == 200
+        after = (await client.get(api + "/state")).json()["media"]
+        assert after["source_epoch"] == before["source_epoch"] + 1
+        assert not after["camera_enabled"] and not after["camera_capture_active"]
+        assert rt.virtual_media.latest_frame(rid) is None
+        assert after["mic_epoch"] == before["mic_epoch"]
+        assert after["mic_enabled"] == before["mic_enabled"]
+
+
 # --- Step 2.7: One-command desk-robot launch & scoped teardown ---
 
 
