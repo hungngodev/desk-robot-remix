@@ -412,11 +412,15 @@ def _render_ui_html(
     ).join('');
   }}
 
+  const cameraControl = document.getElementById('camBtn');
+  const micControl = document.getElementById('micBtn');
+  const micControlLabel = micControl.textContent;
   const micButton = document.getElementById('browserMicBtn');
   const browserMic = !micButton.hidden;
   const video = document.getElementById('webcamPreview');
   let recognition = null, camera = null, playing = null;
   let cameraRequest = 0, refreshId = 0, turnId = 0;
+  let cameraPermissionRequest = 0, cameraRetry = null, micRetry = null;
   // After a local mute, only a successful explicit enable can reopen capture.
   let micAdmission = 'initial';
 
@@ -608,32 +612,52 @@ def _render_ui_html(
   }}
   window.addEventListener('pagehide', stopMedia);
   poll();
-  document.getElementById('camBtn').addEventListener('click', () => {{
+  cameraControl.addEventListener('click', async () => {{
+    if (!curState.media) return;
+    const request = ++cameraPermissionRequest;
     stopCamera();
-    const next = !(curState.media && curState.media.camera_enabled);
-    postJson('/permissions', {{ camera_enabled: next }}).then(refresh);
+    const next = cameraRetry ?? !curState.media.camera_enabled;
+    try {{
+      const {{ media }} = await postJson('/permissions', {{ camera_enabled: next }});
+      if (media?.camera_enabled !== next) throw new Error('Camera choice not confirmed');
+      await refresh();
+      if (request !== cameraPermissionRequest) return;
+      cameraRetry = null;
+      cameraControl.textContent = 'Camera';
+    }} catch (err) {{
+      if (request !== cameraPermissionRequest) return;
+      cameraRetry = next;
+      cameraControl.textContent = `Retry saving Camera ${{next ? 'ON' : 'OFF'}}`;
+      addLog('System', 'Camera change not confirmed. Retry before restarting.',
+        String(err.message));
+    }}
   }});
-  document.getElementById('micBtn').addEventListener('click', async () => {{
+  micControl.addEventListener('click', async () => {{
     if (micAdmission === 'changing' || !curState.media) return;
-    const next = !curState.media.mic_enabled || (browserMic && (
+    const next = micRetry ?? (!curState.media.mic_enabled || (browserMic && (
       micAdmission === 'closed'
       || (Number.isSafeInteger(micAdmission) && micAdmission !== curState.media.mic_epoch)
-    ));
+    )));
     micAdmission = 'changing';
     stopMic();
     if (!previewTimer) renderState(curState);
     try {{
       const {{ media }} = await postJson('/permissions', {{ mic_enabled: next }});
+      if (media?.mic_enabled !== next) throw new Error('Mic choice not confirmed');
       const current = (await refresh())?.media;
       const epoch = media?.mic_epoch;
       micAdmission = browserMic && next && media?.mic_enabled === true
         && Number.isSafeInteger(epoch) && epoch > 0
         && current?.mic_epoch === epoch && current.mic_available
         ? epoch : 'closed';
+      micRetry = null;
+      micControl.textContent = micControlLabel;
     }} catch (err) {{
       micAdmission = 'closed';
       stopMic();
-      addLog('System', String(err.message), 'Mic permission not confirmed');
+      micRetry = next;
+      micControl.textContent = `Retry saving ${{micControlLabel}} ${{next ? 'ON' : 'OFF'}}`;
+      addLog('System', 'Mic change not confirmed. Retry before restarting.', String(err.message));
     }}
     if (!previewTimer) renderState(curState);
   }});
