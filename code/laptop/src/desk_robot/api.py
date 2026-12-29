@@ -53,7 +53,7 @@ from .config import Settings, api_credentials, secret
 from .controller import OperationError
 from .conversation import Conversation, conversation_turns
 from .operations import bounded_head_reply as _bounded_head_reply
-from .realtime_omni_protocol import tool_receipt_message, valid_bridge_session_id
+from .realtime_omni_protocol import PickupColor, tool_receipt_message, valid_bridge_session_id
 from .runtime import InputPermissionSaveError, Runtime, audio_permission_fields
 from .streamed_ollama import OllamaStreamProviderError
 from .transport import HeadError
@@ -81,6 +81,13 @@ class VisionQuestion(BaseModel):
 class PickupRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     target: Literal["key", "candy"]
+    color: PickupColor | None = None
+
+    @model_validator(mode="after")
+    def require_explicit_color(self):
+        if "color" in self.model_fields_set and self.color is None:
+            raise ValueError("Omit color for a category request")
+        return self
 
 
 class QuietRequest(BaseModel):
@@ -594,16 +601,18 @@ def create_app(
     ):
         await require_runtime_ready(http_request)
         coord = coordinator()
+        selection = request.model_dump(exclude_unset=True)
         if defer_on_voice and coord.voice_blocks_motion():
+            coord.require_pickup_color(request.color)
             return coord.defer_motion(
                 robot_id, "pickup",
-                submit_fn=lambda: coord.pickup(robot_id, request.target),
+                submit_fn=lambda: coord.pickup(robot_id, **selection),
             ).data()
         pickup_async = getattr(coord, "pickup_async", None)
         job = (
-            await pickup_async(robot_id, request.target)
+            await pickup_async(robot_id, **selection)
             if callable(pickup_async)
-            else coord.pickup(robot_id, request.target)
+            else coord.pickup(robot_id, **selection)
         )
         return job.data()
 

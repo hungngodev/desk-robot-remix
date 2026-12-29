@@ -432,6 +432,7 @@ def test_cli_credentials_follow_selected_config(monkeypatch, tmp_path, capsys, e
         (["look", "robot-01"], "question"),
         (["move", "robot-01"], "command"),
         (["pickup", "robot-01", "cup"], "invalid choice"),
+        (["pickup", "robot-01", "key", "purple"], "invalid choice"),
         (["chat", "robot-01", "--turns", "0"], "invalid choice"),
         (["chat", "robot-01", "--turns", "11"], "invalid choice"),
         (["chat", "robot-01", "--turns", "nan"], "invalid int value"),
@@ -524,6 +525,28 @@ async def test_simulation_cli_refuses_unconfirmed_server(monkeypatch, state, act
     with pytest.raises(ValueError, match="ready simulation server"):
         await request(args, config)
     assert calls == [("GET", "/v1/health")]
+
+
+@pytest.mark.parametrize("colors", [[], ["red"]])
+async def test_simulation_cli_preserves_pickup_selection(monkeypatch, tokens, colors):
+    from desk_robot import cli
+
+    def respond(req):
+        if req.url.path == "/v1/health":
+            return httpx.Response(200, json={"mode": "simulation", "runtime_ready": True})
+        assert req.method == "POST" and req.url.path == "/v1/robots/robot-01/pickup"
+        assert json.loads(req.content) == (
+            {"target": "key", "color": "red"} if colors else {"target": "key"}
+        )
+        return httpx.Response(202, json={"id": "one"})
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original(
+        transport=httpx.MockTransport(respond), **kwargs,
+    ))
+    config = SimpleNamespace(mode="simulation", coordinator_token_env="DESK_ROBOT_API_TOKEN")
+    args = cli._build_parser().parse_args(["pickup", "robot-01", "key", *colors])
+    assert await request(args, config) == {"id": "one"}
 
 
 @pytest.mark.asyncio

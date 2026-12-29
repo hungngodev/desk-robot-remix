@@ -49,6 +49,7 @@ from .operations import OperationError, dispatch_job_command, require_active_ope
 from .operations import bounded_head_reply as _bounded_head_reply
 from .operations import bounded_pulse_stop as _bounded_pulse_stop
 from .operations import require_command_receipt as _require_command_receipt
+from .realtime_omni_protocol import PICKUP_COLORS, PickupColor
 from .sensor_event_contract import (
     fuel_sample_is_fresh,
     is_finite_number,
@@ -2420,6 +2421,15 @@ class Coordinator:
             terminal_seat_state="approach_complete_unseated",
         )
 
+    def require_pickup_color(self, color: PickupColor | None) -> None:
+        """Reject unsupported selections before admission or voice deferral."""
+        if color is None:
+            return
+        if color not in PICKUP_COLORS:
+            raise OperationError("Unsupported pickup color")
+        if self.settings.mode != "simulation" or not self.settings.virtual_interactive:
+            raise OperationError("Color pickup requires an interactive simulation")
+
     def _load_pickup_calibration(self, robot_id: str, target: str) -> Calibration:
         robot = self.robot(robot_id)
         if target not in {"key", "candy"}:
@@ -2439,8 +2449,11 @@ class Coordinator:
         calibration.verify_ready(robot_id=robot_id)
         return calibration
 
-    def _submit_pickup(self, robot_id: str, target: str, calibration: Calibration) -> Job:
+    def _submit_pickup(
+        self, robot_id: str, target: str, calibration: Calibration, color: PickupColor | None,
+    ) -> Job:
         robot = self.robot(robot_id)
+        self.require_pickup_color(color)
         if not robot.motion_enabled:
             raise OperationError("Pickup requires motion_enabled=true and measured calibration")
         if self.dock_inhibited(robot_id):
@@ -2470,19 +2483,23 @@ class Coordinator:
         return self._submit(
             robot_id, "pickup",
             lambda job: self._pickup(
-                job, target, calibration, camera_grant=camera_grant,
+                job, target, calibration, color=color, camera_grant=camera_grant,
             ),
             requires_servos=True,
         )
 
-    def pickup(self, robot_id: str, target: str) -> Job:
+    def pickup(
+        self, robot_id: str, target: str, *, color: PickupColor | None = None,
+    ) -> Job:
         calibration = self._load_pickup_calibration(robot_id, target)
-        return self._submit_pickup(robot_id, target, calibration)
+        return self._submit_pickup(robot_id, target, calibration, color)
 
-    async def pickup_async(self, robot_id: str, target: str) -> Job:
+    async def pickup_async(
+        self, robot_id: str, target: str, *, color: PickupColor | None = None,
+    ) -> Job:
         """Load and verify durable calibration off the event loop before pickup admission."""
         calibration = await asyncio.to_thread(self._load_pickup_calibration, robot_id, target)
-        return self._submit_pickup(robot_id, target, calibration)
+        return self._submit_pickup(robot_id, target, calibration, color)
 
     async def _observe(
         self, robot_id: str, target: str, c: Calibration,
@@ -2543,7 +2560,7 @@ class Coordinator:
 
     async def _pickup(
         self, job: Job, target: str, c: Calibration,
-        *, camera_grant: int | None = None,
+        *, color: PickupColor | None = None, camera_grant: int | None = None,
     ) -> dict:
         head = self.heads[job.robot_id]
         # The pickup compares multiple views across the grasp, lift and placement.
@@ -2555,13 +2572,16 @@ class Coordinator:
             raise OperationError("Real pickup requires measured positive floor clearance")
         last_live_frame_at = float("-inf")
 
-        observed_label: str | None = None
+        # A requested cue must be independently visible on every frame.
+        # The detector's query label alone is just a copy of the request.
+        query = f"{color} {target}" if color else target
+        observed_label = query if color else None
 
         async def observe() -> tuple[Detection, float]:
             nonlocal last_live_frame_at, observed_label
             require_camera()
             result = await self._observe(
-                job.robot_id, target, c, after=last_live_frame_at,
+                job.robot_id, query, c, after=last_live_frame_at,
                 camera_grant=camera_grant,
             )
             require_camera()
@@ -2600,18 +2620,39 @@ class Coordinator:
                 if not 0 <= time.monotonic() - last_live_frame_at <= 2.0:
                     raise OperationError("Pickup visual evidence expired after health check")
 
+        interactive = self.settings.mode == "simulation" and self.settings.virtual_interactive
+        last_ground: tuple[float, float] | None = None
+
+        def tracked_ground(
+            detection: Detection, tolerance_mm: float = c.alignment_tolerance_mm,
+        ) -> tuple[float, float]:
+            # One virtual pulse moves a fraction of a millimeter. A larger
+            # jump than the calibrated tolerance breaks association, even
+            # if the same color reappears. Compare only table-plane views.
+            nonlocal last_ground
+            point = c.ground(detection.center)
+            if interactive and last_ground is not None and max(
+                abs(point[i] - last_ground[i]) for i in (0, 1)
+            ) > tolerance_mm:
+                raise OperationError("Pickup unverified: target moved between ground observations")
+            last_ground = point
+            return point
+
         body = await self._health_for_job(job)
         self._require_camera_motion_grant(camera_grant)
-        if not self._directional_clearance_ready(job.robot_id, body):
+        guarded = not self._directional_clearance_ready(job.robot_id, body)
+        if guarded or color is not None:
             precheck, _ = await observe()
-            pre_point = c.ground(precheck.center)
+            pre_point = tracked_ground(precheck)
             if not c.within(pre_point):
                 raise OperationError("Target outside calibrated work area")
             pre_dx = pre_point[0] - c.grip_ground_mm[0]
             pre_dy = pre_point[1] - c.grip_ground_mm[1]
-            if (abs(pre_dx) > c.alignment_tolerance_mm
-                    or (pre_dy < -c.alignment_tolerance_mm and c.forward_sign == 1)
-                    or (pre_dy > c.alignment_tolerance_mm and c.forward_sign == -1)):
+            if guarded and (
+                abs(pre_dx) > c.alignment_tolerance_mm
+                or (pre_dy < -c.alignment_tolerance_mm and c.forward_sign == 1)
+                or (pre_dy > c.alignment_tolerance_mm and c.forward_sign == -1)
+            ):
                 raise OperationError(
                     "Pickup refused: guarded WROOM profile prohibits differential turn or reverse"
                 )
@@ -2664,7 +2705,6 @@ class Coordinator:
             c.servo_settle_seconds, health=lambda: self._health_for_job(job),
         )
         fence_observation()
-        interactive = self.settings.mode == "simulation" and self.settings.virtual_interactive
         # At 20% from rest the virtual stepper advances six half-steps in
         # 180 ms, under the 200 ms moving watchdog even without KEEPALIVE.
         pulse_ms = 180 if interactive else 100
@@ -2678,7 +2718,9 @@ class Coordinator:
         for attempt in range(observation_limit):
             await self._health_for_job(job)
             detection, visual_received_at = await observe()
-            point = c.ground(detection.center)
+            # Repositioning the jaws can partially uncover the ring. Allow
+            # the same box-center bias as at withdrawal, then tighten again.
+            point = tracked_ground(detection, c.alignment_tolerance_mm * (1 if attempt else 2))
             if not c.within(point):
                 raise OperationError("Target outside calibrated work area")
             dx, dy = point[0] - c.grip_ground_mm[0], point[1] - c.grip_ground_mm[1]
@@ -2788,9 +2830,15 @@ class Coordinator:
         await self._health_for_job(job)
         await check_hold()
         if observed_label is not None:
-            # The object can change between alignment and jaw closure.
+            # Contact can come from a different object while the requested
+            # target is still visible elsewhere in the image.
             fence_observation()
-            await observe()
+            closed, _ = await observe()
+            if interactive:
+                cx, cy = tracked_ground(closed)
+                if (not c.within((cx, cy)) or abs(cx - c.grip_ground_mm[0]) > lateral_mm
+                        or abs(cy - c.grip_ground_mm[1]) > c.alignment_tolerance_mm):
+                    raise OperationError("Pickup unverified: target left calibrated jaw area")
             await self._health_for_job(job)
             await check_hold()
         self._require_camera_motion_grant(camera_grant)
@@ -2870,7 +2918,7 @@ class Coordinator:
         lowered, _ = await observe()
         await check_hold()
         require_camera()
-        lowered_ground = c.ground(lowered.center)
+        lowered_ground = tracked_ground(lowered)
         if (
             not c.within(lowered_ground)
             or max(abs(lowered_ground[i] - c.grip_ground_mm[i]) for i in (0, 1))
@@ -2912,6 +2960,8 @@ class Coordinator:
                 fence_observation()
             await self._health_for_job(job)
             placed, _ = await observe()
+            # With the empty jaws raised, a partly occluded ring can
+            # shift the box center. Compare the two withdrawal views below.
             ground = c.ground(placed.center)
             if (
                 not c.within(ground)
@@ -2938,6 +2988,7 @@ class Coordinator:
             ),
             "physical_acceptance_pass": False,
             "target": target,
+            **({"color": color} if color else {}),
             "note": (
                 "Image evidence is experimental; no physical 10 mm lift "
                 "or loaded object acceptance is claimed"

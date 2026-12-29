@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from desk_robot.realtime_omni_protocol import PICKUP_COLORS
 
 SOURCE = Path(__file__).resolve().parents[1] / "laptop/server/overlay/desk_robot_tools.py"
 
@@ -37,6 +38,7 @@ def _handler():
             self.result = result
 
     scope = {
+        "PICKUP_COLORS": PICKUP_COLORS,
         "call": call,
         "ActionResponse": ActionResponse,
         "Action": SimpleNamespace(REQLLM="request_llm"),
@@ -62,6 +64,7 @@ def test_malformed_pickup_targets_do_not_reach_mac(target):
 @pytest.mark.parametrize("extra", [
     {"angle": 90}, {"pwm": 1500}, {"command": "grip 90"},
     {"grip_open": 60}, {"grip_closed": 120}, {"permit": True},
+    {"color": "red", "permit": True}, {"color": ["red"]}, {"color": "purple"}, {"color": None},
 ])
 def test_pickup_rejects_raw_actuator_overrides(extra):
     handler, calls = _handler()
@@ -128,6 +131,10 @@ def test_real_registry_binds_desk_robot_pickup_schema_and_runtime_guards(monkeyp
     assert params["additionalProperties"] is False
     assert params["properties"]["target"] == {"type": "string", "enum": ["key", "candy"]}
 
+    assert params["properties"]["color"] == {
+        "type": "string", "enum": ["red", "blue", "green", "yellow"],
+    }
+
     async def fake_call(*args):
         bridge_calls.append(args)
         return {"robot_id": "pet1", "id": "job1"}
@@ -149,3 +156,12 @@ def test_real_registry_binds_desk_robot_pickup_schema_and_runtime_guards(monkeyp
     assert valid.action == register_mod.Action.REQLLM
     assert json.loads(valid.result) == {"robot_id": "pet1", "id": "job1"}
     assert bridge_calls == [(conn, "pickup", {"target": "key"})]
+    asyncio.run(item.func(conn, target="key", color="blue"))
+    assert bridge_calls[-1] == (conn, "pickup", {"target": "key", "color": "blue"})
+    receipt = {
+        "id": "job1", "kind": "pickup", "state": "succeeded",
+        "result": {"target": "key", "color": "blue"},
+    }
+    assert tools_mod._valid_route_receipt("latest-pickup", receipt)
+    receipt["result"]["color"] = "arbitrary text"
+    assert not tools_mod._valid_route_receipt("latest-pickup", receipt)

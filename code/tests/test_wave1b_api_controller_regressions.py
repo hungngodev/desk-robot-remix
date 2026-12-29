@@ -40,6 +40,13 @@ async def test_1259_deferred_motion_receipt_tracks_dispatch_discard_and_failure(
         ).status_code == 200
         coord.set_voice_state(active_robots={"robot-02"})
 
+        # The scripted camera has no color evidence. Refuse the unsupported
+        # selection before consuming this permit or queuing a later preflight.
+        unsupported = await client.post(
+            "/v1/robots/robot-01/pickup?defer_on_voice=true",
+            headers=tool, json={"target": "key", "color": "red"},
+        )
+        assert unsupported.status_code == 409 and "robot-01" in coord.permits
         receipt = await client.post(
             "/v1/robots/robot-01/pickup?defer_on_voice=true",
             headers=tool,

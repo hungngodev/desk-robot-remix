@@ -20,6 +20,7 @@ except ModuleNotFoundError:
 
 try:
     from desk_robot_omni_wire import (
+        PICKUP_COLORS,
         coordinator_base_url,
         tool_receipt_headers,
         valid_bridge_session_id,
@@ -27,6 +28,7 @@ try:
     )
 except ModuleNotFoundError:
     from desk_robot.realtime_omni_protocol import (
+        PICKUP_COLORS,
         coordinator_base_url,
         tool_receipt_headers,
         valid_bridge_session_id,
@@ -77,7 +79,8 @@ def _valid_tool_payload(route, payload):
     if not isinstance(payload, dict):
         return False
     if route == "pickup":
-        return (payload.keys() == {"target"}
+        return (payload.keys() in ({"target"}, {"target", "color"})
+                and ("color" not in payload or payload["color"] in PICKUP_COLORS)
                 and isinstance(payload["target"], str)
                 and payload["target"] in {"key", "candy"})
     if route in {"look", "plan-readonly"}:
@@ -301,8 +304,14 @@ def _valid_pickup_job(result: dict) -> bool:
             or type(result.get("state")) is not str
             or result["state"] not in {"queued", "running", "succeeded", "failed", "cancelled"}):
         return False
-    if result.get("result") is not None and not isinstance(result["result"], dict):
-        return False
+    details = result.get("result")
+    if details is not None:
+        if not isinstance(details, dict):
+            return False
+        if "color" in details and (
+            details["color"] not in PICKUP_COLORS or details.get("target") not in ("key", "candy")
+        ):
+            return False
     if result.get("error") is not None and not isinstance(result["error"], str):
         return False
     if "events" in result and (
@@ -649,9 +658,11 @@ def description(name, text, properties=None, required=None):
     description(
         "desk_robot_pickup",
         "Request one experimental camera-guided pickup. "
-        "A human must first enable one job for this robot. "
+        "Include color when the person specifies it. Color requires the interactive simulator. "
+        "Never retry without a requested color. A human must first enable one job for this robot. "
         "The result is only an accepted job ID; check the job before claiming a pickup.",
-        {"target": {"type": "string", "enum": ["key", "candy"]}},
+        {"target": {"type": "string", "enum": ["key", "candy"]},
+         "color": {"type": "string", "enum": list(PICKUP_COLORS)}},
         ["target"],
     ),
     ToolType.IOT_CTL,

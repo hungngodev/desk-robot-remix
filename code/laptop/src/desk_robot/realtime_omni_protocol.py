@@ -23,7 +23,12 @@ import time
 import unicodedata
 from collections import deque
 from dataclasses import dataclass
+from typing import Literal, get_args
 from urllib.parse import urlsplit
+
+# Shared by the Mac API, registered tools and grounded job replies.
+PickupColor = Literal["red", "blue", "green", "yellow"]
+PICKUP_COLORS = get_args(PickupColor)
 
 DEFAULT_COORDINATOR_URL = "http://127.0.0.1:8765"
 MAX_IMAGE_BYTES = 1_000_000

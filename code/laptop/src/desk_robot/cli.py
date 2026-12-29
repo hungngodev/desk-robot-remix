@@ -35,6 +35,7 @@ from .config import (
 from .conversation import conversation_turns
 from .operations import OperationError
 from .private_files import parse_private_env
+from .realtime_omni_protocol import PICKUP_COLORS
 from .runtime import Runtime
 from .serial_device import require_local_serial_device
 from .startup import (
@@ -560,13 +561,13 @@ async def request(args: argparse.Namespace, settings: Settings) -> object:
                 json={"robot_ids": args.robots, "topic": args.topic, "utterances": turns},
             )
         else:
-            payload = (
-                {"command": args.command}
-                if args.action == "move"
-                else {"target": args.target}
-                if args.action == "pickup"
-                else {}
-            )
+            payload = {}
+            if args.action == "move":
+                payload["command"] = args.command
+            elif args.action == "pickup":
+                payload["target"] = args.target
+                if args.color is not None:
+                    payload["color"] = args.color
             result = await client.post(f"/v1/robots/{args.robot}/{args.action}", json=payload)
         result.raise_for_status()
         return result.json()
@@ -790,6 +791,8 @@ def _build_parser() -> argparse.ArgumentParser:
             part.add_argument("command", help='One bounded command, e.g. "drive 15 15 100"')
         if action == "pickup":
             part.add_argument("target", choices=["key", "candy"])
+            part.add_argument("color", nargs="?", choices=PICKUP_COLORS,
+                              help="Requested color in the interactive simulator")
     for action in ("look", "situation", "vision", "power"):
         part = sub.add_parser(action, help=(
             "Ask the real XIAO camera and local vision model"

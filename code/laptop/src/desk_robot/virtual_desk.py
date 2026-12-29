@@ -1025,6 +1025,15 @@ def _classify_blob(
     if center_empty and 0.7 <= aspect <= 1.4:
         return "tape"
     if aspect >= 1.65:
+        # A foreshortened wrapper can be as wide as a lifted key. Its
+        # diamond fills the middle and tapers at both ends. A shaft
+        # between the key's ring and teeth has the opposite profile.
+        blob = mask[y0:y1, x0:x1]
+        quarter = max(1, bw // 4)
+        middle = blob[:, quarter:-quarter].mean()
+        ends = max(blob[:, :quarter].mean(), blob[:, -quarter:].mean())
+        if middle > ends + 0.25:
+            return "candy"
         return "key"
     if fill_ratio >= 0.78 and 0.75 <= aspect <= 1.33:
         return "block"

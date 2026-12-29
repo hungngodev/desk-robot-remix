@@ -322,6 +322,18 @@ async def test_real_pickup_rejects_sub_three_second_hold(settings, tmp_path):
         await c.close()
 
 
+@pytest.mark.parametrize("mode", ["simulation", "hardware"])
+async def test_color_cannot_downgrade_to_category_on_unsupported_camera(settings, mode):
+    settings.mode = mode
+    c, head = make(settings)
+    try:
+        with pytest.raises(OperationError, match="interactive"):
+            await c.pickup_async("robot-01", "key", color="red")
+        assert not head.commands and not c.jobs
+    finally:
+        await c.close()
+
+
 @pytest.mark.parametrize("target", ["key", "candy", "coin", "card"])
 async def test_pickup_refuses_unqualified_floor_clearance_before_motion(settings, tmp_path, target):
     import json

@@ -17,9 +17,9 @@ from types import MappingProxyType
 from typing import NamedTuple
 
 try:
-    from desk_robot.realtime_omni_protocol import MAX_PET_NAME_INPUT, pet_name_key
+    from desk_robot.realtime_omni_protocol import MAX_PET_NAME_INPUT, PICKUP_COLORS, pet_name_key
 except ModuleNotFoundError:
-    from desk_robot_omni_wire import MAX_PET_NAME_INPUT, pet_name_key
+    from desk_robot_omni_wire import MAX_PET_NAME_INPUT, PICKUP_COLORS, pet_name_key
 
 
 # Catch an address before the comma after its name can detach a request.
@@ -1158,6 +1158,11 @@ def _ground_latest_pickup(result: dict) -> dict | None:
         supported = ("key", "candy")
         if target not in supported or result.get("target", target) != target:
             target = "unknown"
+        elif "color" in details:
+            if details["color"] in PICKUP_COLORS:
+                fact["color"] = details["color"]
+            else:
+                target = "unknown"
         fact["target"] = target
         fact["unconfirmed_targets"] = [name for name in supported if name != target]
     return fact

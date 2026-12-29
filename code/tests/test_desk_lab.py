@@ -491,3 +491,134 @@ async def test_virtual_floor_mount_respects_body_wire_interval(monkeypatch, heig
     if not supported:
         assert status["safety"]["fault"] == "floor_out_of_range"
         assert not any(world.measure_local_depth())
+
+
+@pytest.mark.parametrize("backend", ["desk", "mujoco"])
+@pytest.mark.parametrize("case", [
+    "red", "blue", "duplicate", "missing", "echo",
+    "preposition", "pulse", "grip", "hold", "release",
+])
+async def test_pickup_binds_requested_color_across_jaw_motion(
+    tmp_path, monkeypatch, tokens, backend, case,
+):
+    from types import SimpleNamespace
+
+    import httpx
+
+    pet, head, coordinator = _interactive_pickup(tmp_path, monkeypatch, backend)
+    world = head.world
+    world.objects = {name: world.objects[name] for name in ("red keys", "blue keys")}
+    color = "blue" if case == "blue" else "red"
+    chosen = f"{color} keys"
+    other, = world.objects.keys() - {chosen}
+    start_y = 306 if case in {"red", "preposition", "pulse"} else 300
+    world.move_object(chosen, 380, start_y)
+    world.move_object(other, 480, 335)
+    if case == "echo":
+        from dataclasses import replace
+
+        detect = coordinator.vision.detect
+
+        async def echo_only(jpeg, label):
+            return [replace(d, observed_label=None) for d in await detect(jpeg, label)]
+
+        coordinator.vision.detect = echo_only
+    if case == "duplicate":
+        world.objects[other].color_rgb = world.objects[chosen].color_rgb
+    if case == "missing":
+        world.objects[chosen].color_rgb = world.objects[other].color_rgb
+    command = head.command
+    loads = []
+
+    async def intervene(action):
+        if ((case == "pulse" and action.startswith("drive "))
+                or (case == "preposition" and action == "lift 60")):
+            # Six mm cannot be explained by one subpixel correction.
+            world.move_object(chosen, 380, 300)
+        if case == "grip" and action == "grip 110":
+            # The requested key is still visible. A different key makes contact.
+            world.move_object(chosen, 480, 335)
+            world.move_object(other, 380, 300)
+        releasing = action == "grip 60" and world.held_object is not None
+        result = await command(action)
+        if action == "grip 110":
+            loads.append(world.held_object)
+        if (case == "hold" and action == "lift 110") or (case == "release" and releasing):
+            world.objects[chosen].color_rgb = world.objects[other].color_rgb
+        return result
+
+    head.command = intervene
+    app = create_app(coordinator.settings, runtime=SimpleNamespace(
+        coordinator=coordinator, close=coordinator.close,
+    ))
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost",
+        headers={"Authorization": f"Bearer {tokens['DESK_ROBOT_TOOL_TOKEN']}"},
+    ) as client:
+        pet.motion_enabled = True
+        uri = f"/v1/robots/{pet.id}/pickup"
+        request = {"target": "key", "color": color}
+        assert (await client.post(uri, json=request)).status_code == 409
+        await coordinator.operator_arm(pet.id)
+        for invalid in ("purple", None, ["red"], "red or blue"):
+            assert (await client.post(uri, json={**request, "color": invalid})).status_code == 422
+        assert len(await coordinator.vision.detect(await head.snapshot(), "key")) == 2
+        if case == "blue":
+            # Deferral must keep the cue across the new preflight.
+            coordinator.set_voice_state(active_robots={pet.id})
+            accepted = await client.post(f"{uri}?defer_on_voice=true", json=request)
+            assert accepted.status_code == 202 and accepted.json()["job_id"] is None
+            coordinator.set_voice_state(active_robots=set())
+            dispatched = await coordinator.dispatch_next_deferred()
+            assert dispatched is not None
+            job_id = dispatched.id
+        else:
+            accepted = await client.post(uri, json=request)
+            assert accepted.status_code == 202, accepted.text
+            job_id = accepted.json()["id"]
+        await coordinator.tasks[job_id]
+        assert pet.id not in coordinator.permits
+        job = (await client.get(f"/v1/robots/{pet.id}/jobs/latest-pickup")).json()
+        assert job["id"] == job_id and head.commands[-1] == "halt"
+        if case in {"red", "blue"}:
+            assert job["state"] == "succeeded", job
+            assert job["result"]["color"] == color and job["result"]["target"] == "key"
+            assert job["result"]["placed_visually_verified"]
+            assert job["result"]["physical_acceptance_pass"] is False
+            assert loads == [chosen] and world.held_object is None
+            assert world.objects[other].x_mm == 480
+            assert world.objects[chosen].y_mm == pytest.approx(start_y)
+        else:
+            assert job["state"] == "failed" and job["result"] is None, job
+            if case in {"missing", "duplicate", "echo"}:
+                assert not loads and "grip 60" not in head.commands
+            elif case in {"preposition", "pulse"}:
+                assert not loads and "moved" in job["error"]
+            elif case == "grip":
+                assert loads == [other] and "lift 110" not in head.commands
+            elif case == "hold":
+                assert loads == [chosen] and head.commands.count("grip 60") == 1
+            else:
+                assert loads == [chosen] and world.held_object is None
+
+
+@pytest.mark.parametrize("target", ["key", "candy"])
+async def test_foreshortened_blue_wrapper_cannot_stand_in_for_a_key(tmp_path, monkeypatch, target):
+    pet, head, app = _interactive_pickup(tmp_path, monkeypatch, "mujoco")
+    world = head.world
+    wrapper = world.objects["wrapped candy"]
+    wrapper.color_rgb = (25, 55, 235)
+    world.objects = {wrapper.name: wrapper}
+    world.move_object(wrapper.name, 379.55, 300)
+    try:
+        pet.motion_enabled = True
+        await app.operator_arm(pet.id)
+        job = app.pickup(pet.id, target, color="blue")
+        await app.tasks[job.id]
+        if target == "key":
+            assert job.state == "failed" and "grip 110" not in head.commands
+        else:
+            assert job.state == "succeeded", (job.events, job.error)
+            assert job.result["placed_visually_verified"] and world.held_object is None
+    finally:
+        await app.close()
