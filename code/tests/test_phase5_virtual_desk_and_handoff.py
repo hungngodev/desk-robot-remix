@@ -135,6 +135,143 @@ async def test_honest_desk_vision_red_tape_blue_keys_occlusion_and_spectator():
     assert await vis.detect(await h.snapshot(), "red keys") == []
 
 
+@pytest.mark.parametrize(
+    ("trigger_kind", "external_report", "typed_request"),
+    [
+        ("observation", False, False),
+        ("virtual", False, False),
+        ("observation", False, True),
+        ("observation", True, False),
+    ],
+    ids=["real-reminder", "virtual-reminder", "typed-real-reminder", "external-report"],
+)
+async def test_actual_virtual_desk_sighting_qualifies_only_virtual_reminder(
+    tmp_path, monkeypatch, trigger_kind, external_report, typed_request,
+):
+    """A real request survives virtual pixels; an explicit external report is independent."""
+    import asyncio
+
+    from desk_robot.config import load_settings
+    from desk_robot.proactive_brain import BrainDecision, ToolCall
+    from desk_robot.runtime import Runtime
+    from desk_robot.simulator import SimulatedSpeaker
+
+    op = "o" * 40
+    monkeypatch.setenv("DESK_ROBOT_API_TOKEN", op)
+    monkeypatch.setenv("DESK_ROBOT_TOOL_TOKEN", "t" * 40)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    cfg = load_settings(
+        Path(__file__).resolve().parents[1] / "config/virtual-pet.toml",
+        overrides={"memory_dir": tmp_path / "memory"},
+    )
+    cfg.pet_autostart_enabled = False
+    rid = cfg.robots[0].id
+    path, ui = f"/v1/pet/{rid}", f"/ui/api/pet/{rid}"
+    message = "Requested reminder. Pack the bag."
+    query = "nearby clap" if external_report else "red shapes"
+    request = "Remind me to pack the bag when I see the actual red shapes."
+    payload = {"trigger_kind": trigger_kind, "trigger_query": query, "message": message}
+
+    class Planner:
+        async def decide(self, context, tools, *, turn_generation=0):
+            if typed_request and context.get("text") == request and not context.get("tool_results"):
+                assert "remind" in tools
+                return BrainDecision(
+                    action="tool",
+                    tool_calls=(ToolCall(
+                        "save-reminder", "remind", {"op": "create", **payload}, turn_generation,
+                    ),),
+                    turn_generation=turn_generation,
+                )
+            return BrainDecision(action="silence", turn_generation=turn_generation)
+
+    speaker = SimulatedSpeaker(confirm_playback=True)
+    runtime = await Runtime.create(cfg, chat=Planner(), speaker=speaker)
+    assert isinstance(runtime.pet.scene, HonestDeskVision)
+    head = runtime.coordinator.heads[rid]
+    assert isinstance(head, VirtualDeskHead)
+    app = create_app(cfg, runtime=runtime)
+
+    async def wait_until(predicate):
+        async with asyncio.timeout(8):
+            while not predicate():
+                await asyncio.sleep(0.03)
+
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app), base_url="http://127.0.0.1",
+        headers={"Authorization": f"Bearer {op}"}, trust_env=False,
+    ) as client:
+        page = (await client.get("/ui")).raise_for_status()
+        csrf_match = re.search(r'name="desk-robot-csrf" content="([^"]+)"', page.text)
+        assert csrf_match is not None
+        csrf = {"X-Desk-Robot-UI-CSRF": csrf_match.group(1)}
+
+        async def action(payload):
+            return (await client.post(
+                ui + "/desk/action", headers=csrf, json=payload,
+            )).raise_for_status().json()
+
+        desk = (await client.get(ui + "/desk")).raise_for_status().json()
+        assert desk["session"]["provenance_source"] == "virtual"
+        if not external_report:
+            await action({"action": "set_occluded", "name": "red keys", "occluded": True})
+            await action({"action": "move_object", "name": "red keys", "x_mm": 355, "y_mm": 300})
+        if typed_request:
+            turn = (await client.post(
+                ui + "/turn", headers=csrf, json={"text": request, "event_id": "source-request"},
+            )).raise_for_status().json()
+            assert any(r["name"] == "remind" and r["ok"] for r in turn["tool_results"])
+        else:
+            (await client.post(path + "/reminders", json=payload)).raise_for_status()
+        reminders = (await client.get(path + "/reminders")).raise_for_status().json()["reminders"]
+        assert len(reminders) == 1
+        saved = reminders[0]
+        assert saved["trigger_kind"] == trigger_kind and saved["state"] == "armed"
+
+        assert (await client.post(path + "/start")).raise_for_status().json()["enabled"]
+        state = runtime.pet.states[rid]
+        await wait_until(lambda: (
+            state.last_safety_fault == "none" and state.last_safety_ready is True
+        ))
+        await wait_until(lambda: state.gate._baseline is not None)
+
+        if external_report:
+            (await client.post(path + "/sound-event", json={
+                "kind": "sound_clap", "description": "Operator reports one nearby clap.",
+            })).raise_for_status()
+        else:
+            # The real pixel-only detector confirms appearance, not a guessed label
+            # or a direct invocation of the standing intent matcher.
+            assert not await runtime.coordinator.vision.detect(await head.snapshot(), "red keys")
+            await action({"action": "set_occluded", "name": "red keys", "occluded": False})
+            assert await runtime.coordinator.vision.detect(await head.snapshot(), "red keys")
+            # Wait for the actual admission owner, not just a memory row
+            # that may become visible before its producer resumes.
+            await wait_until(lambda: (
+                state.last_change is not None and state.last_change.kind == "object"
+                and "red" in state.last_change.description
+            ))
+        await wait_until(lambda: all(
+            task.done() or meta[1] != "standing_intent"
+            for task, meta in runtime.pet._owned_task_meta.items()
+        ))
+        reminders = (await client.get(path + "/reminders")).raise_for_status().json()["reminders"]
+        assert len(reminders) == 1 and reminders[0]["id"] == saved["id"]
+        row = reminders[0]
+        records = (await client.get(path + "/memories")).raise_for_status().json()["records"]
+        assert any(
+            (item["kind"] == "sound_clap" and "nearby clap" in item["summary"])
+            if external_report else (item["kind"] == "object" and "red" in item["summary"])
+            for item in records
+        )
+        delivered = trigger_kind == "virtual" or external_report
+        assert (row["state"], row["delivery_count"]) == (
+            ("delivered", 1) if delivered else ("armed", 0)
+        )
+        assert speaker.spoken.count((rid, message)) == int(delivered)
+        assert runtime.coordinator.has_motion_authority(rid) is False
+
+
 # --- Step 5.3: Floor cliff, ranges, canonical v2 pose & aux validation ---
 
 
