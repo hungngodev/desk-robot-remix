@@ -348,3 +348,167 @@ async def test_failed_turn_never_replays_completed_cancel_or_idea(settings, toke
             assert [idea.summary for idea in rt.memory.list_active_ideas(_ROBOT)] == (
                 ["Sort the buttons."] if effect == "idea" else []
             )
+
+
+@pytest.mark.parametrize("boundary", ["after_commit", "before_commit", "read_only"])
+async def test_caller_cancel_at_tool_result_boundary_keeps_only_completed_effect(
+    settings, tokens, monkeypatch, boundary
+):
+    settings.pet_autostart_enabled = False
+    app = create_app(settings)
+    headers = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
+    base = f"/v1/pet/{_ROBOT}"
+    old_text = "List the reminder." if boundary == "read_only" else "Change it to Pack notebook."
+    old = {"event_id": "cancel-at-tool-return", "text": old_text}
+    correction = {"event_id": "new-correction", "text": "Change it to Pack laptop."}
+    planning, second_waiter, begin_tool = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    trace, cancel_trace, completed = [], [], []
+    active = True
+    origin = duplicate = None
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://test",
+            headers=headers, trust_env=False,
+        ) as client,
+    ):
+        rt = app.state.runtime
+        seed = await client.post(f"{base}/reminders", json=_CHARGER)
+        assert seed.status_code == 200, seed.text
+        intent_id = seed.json()["id"]
+        mem = rt.memory
+        loop = asyncio.get_running_loop()
+        real_update = mem.update_standing_intent
+        real_list = pet_brain._load_local_active_intents
+        real_turn = rt.pet.run_brain_turn
+        callers = 0
+
+        def cancel_origin():
+            cancel_trace.append((origin.cancel(), origin.cancelling()))
+
+        def record_child_return():
+            assert asyncio.current_task() is not origin
+            completed.append(rt.pet.turn_states[_ROBOT].generation)
+            # Actual HTTP caller cancellation arrives before the child's
+            # completed result await resumes, without changing turn generation.
+            loop.call_soon(cancel_origin)
+
+        def observe_update(*args, **kwargs):
+            updated = real_update(*args, **kwargs)
+            if active and boundary == "after_commit" and updated is not None:
+                assert updated.message == "Pack notebook."
+                assert mem.get_standing_intent(intent_id) == updated
+                record_child_return()
+            return updated
+
+        def observe_list(*args, **kwargs):
+            records = real_list(*args, **kwargs)
+            if (
+                active and boundary == "read_only" and not completed
+                and trace == [(old_text, False)]
+            ):
+                assert records
+                record_child_return()
+            return records
+
+        async def observe_turn(robot, turn, **kwargs):
+            nonlocal callers
+            if active and turn.source_event_id == old["event_id"]:
+                callers += 1
+                if callers == 2:
+                    second_waiter.set()
+            return await real_turn(robot, turn, **kwargs)
+
+        monkeypatch.setattr(mem, "update_standing_intent", observe_update)
+        monkeypatch.setattr(pet_brain, "_load_local_active_intents", observe_list)
+        monkeypatch.setattr(rt.pet, "run_brain_turn", observe_turn)
+
+        async def model(request):
+            assert request.url.host == "127.0.0.1" and request.url.path == "/api/chat"
+            context = json.loads(json.loads(request.content)["messages"][-1]["content"])
+            text, results = context["text"], context.get("tool_results", [])
+            trace.append((text, bool(results)))
+            if active:
+                if len(trace) > 1:
+                    return httpx.Response(503, json={"error": "Synthetic local model unavailable"})
+                planning.set()
+                await begin_tool.wait()
+            if not results:
+                args = ({"op": "list"} if boundary == "read_only" else {
+                    "op": "update", "intent_id": intent_id,
+                    "message": "Pack notebook." if text == old_text else "Pack laptop.",
+                })
+                decision = {"action": "tool", "text": "",
+                            "tool_calls": [{"name": "remind", "arguments": args}]}
+            else:
+                assert results[-1]["ok"], results
+                decision = {"action": "silence", "text": "", "tool_calls": []}
+            return httpx.Response(200, json={"message": {"content": json.dumps(decision)}})
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(model), trust_env=False,
+        ) as provider:
+            rt.conversation.chat = OllamaChat(settings, provider)
+            origin = asyncio.create_task(client.post(f"{base}/turn", json=old))
+            try:
+                await asyncio.wait_for(planning.wait(), 3)
+                duplicate = asyncio.create_task(client.post(f"{base}/turn", json=old))
+                await asyncio.wait_for(second_waiter.wait(), 3)
+                if boundary == "before_commit":
+                    cancel_origin()
+                else:
+                    begin_tool.set()
+                outcomes = await asyncio.wait_for(
+                    asyncio.gather(origin, duplicate, return_exceptions=True), 3,
+                )
+                assert all(isinstance(item, asyncio.CancelledError) for item in outcomes), (
+                    outcomes, trace, cancel_trace,
+                )
+                assert origin.cancelled() and duplicate.cancelled()
+                assert trace == [(old_text, False)] and cancel_trace == [(True, 1)]
+                if boundary == "before_commit":
+                    assert not completed
+                else:
+                    assert completed == [rt.pet.turn_states[_ROBOT].generation]
+            finally:
+                begin_tool.set()
+                await asyncio.gather(
+                    *[task for task in (origin, duplicate) if task is not None],
+                    return_exceptions=True,
+                )
+
+            row = mem.get_standing_intent(intent_id)
+            expected = "Pack notebook." if boundary == "after_commit" else _CHARGER["message"]
+            assert row.message == expected
+            active = False
+            if boundary == "after_commit":
+                newer = await client.post(f"{base}/turn", json=correction)
+                assert newer.status_code == 200
+                assert mem.get_standing_intent(intent_id).message == "Pack laptop."
+                prior = len(trace)
+                retry = await client.post(f"{base}/turn", json=old)
+                assert retry.status_code == 503
+                assert retry.json()["detail"] == "Pet brain turn unavailable"
+                assert len(trace) == prior
+                assert mem.get_standing_intent(intent_id).message == "Pack laptop."
+            else:
+                retry = await client.post(f"{base}/turn", json=old)
+                assert retry.status_code == 200, retry.text
+                assert trace == [(old_text, False), (old_text, False), (old_text, True)]
+                result = mem.get_standing_intent(intent_id)
+                expected = "Pack notebook." if boundary == "before_commit" else _CHARGER["message"]
+                assert result.message == expected
+                if boundary == "before_commit":
+                    # A request owner with an already caught cancellation count
+                    # must not be mistaken for a newly canceled active tool await.
+                    async def fresh_after_caught_cancel():
+                        task = asyncio.current_task()
+                        task.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await asyncio.sleep(0)
+                        assert task.cancelling() == 1
+                        return await client.post(f"{base}/turn", json=correction)
+
+                    fresh = await asyncio.create_task(fresh_after_caught_cancel())
+                    assert fresh.status_code == 200, fresh.text
+                    assert mem.get_standing_intent(intent_id).message == "Pack laptop."
