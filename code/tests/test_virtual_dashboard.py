@@ -55,7 +55,11 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
     createElement: () => ({children: [], append(...items) { this.children.push(...items); }}),
     querySelector: s => ({content: s.includes('csrf') ? 'csrf' : 'robot-01'}),
   },
-  setInterval(callback) { assert.equal(advancePreview, undefined); advancePreview = callback; return 1; },
+  setInterval(callback) {
+    assert.equal(advancePreview, undefined);
+    advancePreview = callback;
+    return 1;
+  },
   clearInterval() { advancePreview = undefined; },
   navigator: {language: 'en-US'},
   window: {
