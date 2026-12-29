@@ -28,6 +28,22 @@ flowchart TD
   X["STOP / local fault"] -->|P0 inhibit| W
 ```
 
+## What a complete pet must demonstrate
+
+Pip is one individual with one local decision loop. Its physical body is the product. The virtual desk gives developers repeatable inputs, rendered views and a way to compare intended actions with observed results. The following are acceptance scenarios. A working helper or a passing fixture covers only its own part of a scenario.
+
+| Interaction | Required outcome | Control case |
+|---|---|---|
+| A quiet desk | Character, experience and context can prompt an original thought, a game, a glance, a tool call or no reaction. Focus is advice. | Five minutes of requested silence blocks playback. Private reflection may continue. An explicitly paused project stays paused. |
+| “The red ones” during a lookup | Yield immediately, preserve the subject, inspect the corrected target and retire obsolete results. Retain the first syllable. | A late tool response, old connection or revoked grant cannot resume speech. STOP takes priority even when another output fails. |
+| A tap, sound, person and two views | Attribute observations to a pet, source, time and turn. Let Pip choose how to respond. Keep the eyes responsive offline. | Disabling real capture leaves simulated sight available. A demonstration in the real camera cannot silently satisfy an unrelated search. |
+| “Ask me when you see my keys” | Save a clear request immediately. Keep an uncertain sighting open. Allow edits, cancellation and a discreet private cue. | No implied ownership from a similar object. No duplicate delivery after uncertain playback. Model outage leaves the reminder pending. |
+| A project revisited next week | Remember a compact intention and useful outcomes. Reconsider from fresh evidence. Keep habits visible and resettable separately from the character. | No learned permissions. Forgetting removes linked material within the requested scope. Preserve private facts locally and keep brief outcome history separate. |
+| “Put the key beside the mug” | One request covers searching, approaching, handling, carrying, placing and verifying that object. Update the user from observation. | Independent curiosity can lead to an approach, never an unsolicited pickup. Lost localization, a stall or slip invalidates the corresponding success claim. |
+| Change bodies or restart | Preserve identity, preferences and meaningful memories. Restore Camera and Mic independently. Start with Motion off. | Discard old jobs, sensor samples, map anchors and actuator permissions. A virtual measurement cannot qualify physical hardware. |
+
+**Where the proof currently ends.** The interactive navigation tests supply a qualified grid and localization transform. They vary wheel stall and elapsed time on both backends. A fresh launch must still establish that map from observations, recover after pickup and demonstrate the whole manipulation sequence. A tool receipt proves queue admission only. A movement claim needs a measured pose, an object claim needs a fresh sighting, and a playback claim needs the output device’s acknowledgment.
+
 ## Distilled open-source patterns
 
 | Source pattern | How we apply it |
@@ -136,7 +152,7 @@ Deleting an older shared memory that backs a reminder excludes disputed evidence
 | `express` | Write (serial) | Send `/api/face` mood cue and optionally push compact `ExpressionStyle` via `POST /api/expression_style` (NVS `dr_expr`; head owns offline blink/listening/gaze). |
 | `remind` | Write (serial) | Full CRUD (`create`/`update`/`cancel`/`list`) for standing intents (`scope: private|shared`, directed requests only; Q10 Mac confirmation for unverified later edits/cancels; Q11 neutral cue for bystander). |
 | `idea` | Write (serial) | `save`/`revisit`/`retire` short-lived privacy-scoped ideas (zero obligation or motion authority). |
-| `approach` | Write (serial) | Calls `spatial.plan_navigation()` and bounded `Coordinator.navigate()` only when `motion_enabled=True`, pose anchored, and route clear. Always enforces `pickup_authorized=False` and `verified_motion=False`; STOP/fault/moved object preempts immediately. |
+| `approach` | Write (serial) | The tool passes the target and step budget to `Coordinator.navigate()` once. The coordinator owns localization, planning, movement and cancellation. A queued job retains `pickup_authorized=False` and `verified_motion=False`. |
 
 Every await preserves `robot_id`, `turn_generation`, `consent_revision`, and `call_id`. Read-only tools (`look`, `inspect`, `recall`) run concurrently; write tools execute serially and stop immediately if `turn_generation` advances.
 

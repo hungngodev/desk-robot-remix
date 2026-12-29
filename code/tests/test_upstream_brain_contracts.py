@@ -345,8 +345,8 @@ async def test_ollama_chat_decide_system_prompt_tools_plaintext_and_remote_redac
         assert "SECRET_DIALOGUE" not in remote_wire
 
 
-async def test_all_six_active_tools_real_contracts(tmp_path):
-    """Verify look(VLM), recall(2-step), express(style+face), remind(CRUD), idea, approach."""
+async def test_all_seven_active_tools_real_contracts(tmp_path):
+    """Exercise all seven brain handlers, including queued and refused motion."""
     vlm_calls: list[tuple[str, list[bytes]]] = []
 
     class FakeScene:
@@ -362,11 +362,15 @@ async def test_all_six_active_tools_real_contracts(tmp_path):
                 "robot-01": SimpleNamespace(grid=object(), envelope=object()),
             }
 
-        def plan_navigation(self, robot_id, *, label, session_id, turn_id):
-            return (SimpleNamespace(status="planned", reason=None), None, None)
+        def plan_navigation(self, *args, **kwargs):
+            pytest.fail("Preplanning from (0, 0) would consume a search before localization")
 
     class FakeCoordinator:
         def navigate(self, robot_id, *, label, session_id, turn_id, max_steps=None):
+            if label == "blocked":
+                from desk_robot.operations import OperationError
+
+                raise OperationError("localization unavailable")
             nav_calls.append({
                 "robot_id": robot_id,
                 "label": label,
@@ -406,6 +410,10 @@ async def test_all_six_active_tools_real_contracts(tmp_path):
             motion_ready=True,
         )
         return res
+
+    status = await _call(ToolCall("t-inspect", "inspect", {"target": "status"}))
+    assert status.ok and status.data["data"]
+    assert not status.verified_motion and not status.verified_charging
 
     # 1. look calls VLM with real JPEG bytes
     look_res = await _call(
@@ -525,7 +533,14 @@ async def test_all_six_active_tools_real_contracts(tmp_path):
     app_res = await _call(ToolCall("t-app", "approach", {"target": "mug"}))
     assert app_res.ok and app_res.data["pickup_authorized"] is False
     assert app_res.data["dispatched"] is True
+    assert app_res.data["job_state"] == "queued"
+    assert app_res.data["verified_motion"] is False
     assert len(nav_calls) == 1 and nav_calls[0]["label"] == "mug"
+
+    rejected = await _call(ToolCall("t-denied", "approach", {"target": "blocked"}))
+    assert rejected.status == "refused"
+    assert rejected.data["dispatch_error"] == "localization unavailable"
+    assert not rejected.data["dispatched"] and not rejected.verified_motion
 
     # STOP preempts approach immediately
     stop_res = await pet.run_brain_turn(

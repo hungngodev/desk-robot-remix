@@ -38,6 +38,7 @@ from .memory import (
     StandingIntent,
 )
 from .memory_worker import DIRECTED_TERMINAL_SOURCE, MemoryWriteBackpressure
+from .operations import OperationError
 from .pet_proactive import (
     NoFreshProactiveEvidence,
     UnreachableProactiveAux,
@@ -1670,60 +1671,33 @@ def build_active_tool_registry(
         else:
             raise ValueError("approach max_steps must be an integer in 1..12")
         target = str(call.arguments.get("target") or turn.active_target or "").strip()[:80]
-        spatial = getattr(host, "spatial", None)
-        plan_fn = getattr(spatial, "plan_navigation", None) if spatial is not None else None
-        if not callable(plan_fn):
-            out_unavail: dict[str, object] = {
-                "target": target or None,
-                "proposal": False,
-                "reason": "spatial_planner_unavailable",
-                "pickup_authorized": False,
-                "verified_motion": False,
-            }
-            if max_steps is not None:
-                out_unavail["max_steps"] = max_steps
-            return out_unavail
-        route_res, _obj_target, _search_res = plan_fn(
-            robot_id,
-            label=target or None,
-            session_id=f"brain-{robot_id}",
-            turn_id=f"turn-{turn.turn_generation}",
-        )
-        route_status = getattr(route_res, "status", "unknown")
-        route_reason = getattr(route_res, "reason", None)
+        coordinator = getattr(host, "coordinator", None)
+        navigate = getattr(coordinator, "navigate", None)
         out: dict[str, object] = {
             "target": target or None,
-            "proposal": True,
-            "route_status": route_status,
-            "route_reason": route_reason,
             "pickup_authorized": False,
             "verified_motion": False,
+            "proposal": False,
+            "dispatched": False,
         }
         if max_steps is not None:
             out["max_steps"] = max_steps
-        coordinator = getattr(host, "coordinator", None)
-        navigate_fn = getattr(coordinator, "navigate", None) if coordinator is not None else None
-        if (
-            route_status == "planned"
-            and callable(navigate_fn)
-            and approach_motion_ready(host, robot_id, motion_generation=motion_generation)
-            and not host_stopped(host, robot_id)
-            and state.last_safety_fault is None
-        ):
-            try:
-                job = navigate_fn(
-                    robot_id,
-                    label=target or None,
-                    session_id=f"brain-{robot_id}",
-                    turn_id=f"turn-{turn.turn_generation}",
-                    max_steps=max_steps,
-                )
-                out["dispatched"] = True
-                out["job_id"] = getattr(job, "id", None)
-                out["job_state"] = getattr(job, "state", None)
-            except Exception as exc:
-                out["dispatched"] = False
-                out["dispatch_error"] = str(exc)[:160]
+        if not target or not callable(navigate):
+            out["reason"] = "missing_target" if not target else "spatial_planner_unavailable"
+            return out
+        # Only the coordinator can establish the live start pose and spend a search attempt.
+        try:
+            job = navigate(
+                robot_id,
+                label=target,
+                session_id=f"brain-{robot_id}",
+                turn_id=f"turn-{turn.turn_generation}",
+                max_steps=max_steps,
+            )
+        except (OperationError, ValueError) as exc:
+            out["dispatch_error"] = str(exc)[:160]
+            return out
+        out.update(proposal=True, dispatched=True, job_id=job.id, job_state=job.state)
         return out
 
     return ActiveToolRegistry({

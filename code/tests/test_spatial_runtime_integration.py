@@ -2577,3 +2577,71 @@ async def test_spatial_host_suspend_clears_clock_reference_and_rejects_stale_que
         assert rt.spatial.state("robot-01").invalidated_reason == "host_suspend"
     finally:
         await rt.close()
+
+
+@pytest.mark.parametrize("backend", ["desk", "mujoco"])
+@pytest.mark.parametrize(
+    "localized,stalled,elapsed_ms",
+    [(False, True, 50), (False, False, 50), (True, True, 50),
+     (True, False, 50), (True, False, 33), (True, False, 72)],
+)
+async def test_virtual_waypoint_requires_measured_travel(
+    settings, tmp_path, monkeypatch, backend, localized, stalled, elapsed_ms,
+):
+    from desk_robot import controller
+    from desk_robot.runtime import Runtime
+    from desk_robot.spatial_frames import PlanarTransform
+
+    if backend == "mujoco":
+        pytest.importorskip("mujoco")
+    settings.memory_dir = tmp_path / "memory"
+    settings.virtual_interactive = True
+    settings.virtual_world = backend
+    settings.pet_autostart_enabled = False
+    settings.robots = [settings.robot("robot-01")]
+    rt = await Runtime.create(settings)
+    try:
+        robot_id = "robot-01"
+        await rt.apply_owner_permissions(robot_id, camera_enabled=True, motion_enabled=True)
+        head = rt.coordinator.heads[robot_id]
+        head._clock = None
+        world = head.world
+        world.set_wheel_stall(stalled)
+        world.x_mm = world.y_mm = 310
+        transform = PlanarTransform("map", "odom", -260, -260, 0) if localized else None
+        _seed_safe_grid(rt.spatial, robot_id, world, map_to_odom=transform)
+        await head.pose_status()
+        world.step(1)
+
+        class Clock:
+            def __getattr__(self, name):
+                return getattr(asyncio, name)
+
+            async def sleep(self, delay):
+                if delay == 0.05:
+                    world.step(elapsed_ms)
+                else:
+                    await asyncio.Event().wait()
+
+        monkeypatch.setattr(controller, "asyncio", Clock())
+        await rt.coordinator.operator_arm(robot_id)
+        if not localized:
+            with pytest.raises(OperationError, match="localization"):
+                rt.coordinator.navigate(robot_id, goal=(3, 2), start=(2, 2), heading=0)
+            assert not any(c.startswith("drive ") for c in head.commands)
+            return
+        job = rt.coordinator.navigate(robot_id, goal=(3, 2), start=(2, 2), heading=0)
+        await rt.coordinator.tasks[job.id]
+        drives = [c for c in head.commands if c.startswith("drive ")]
+        assert not any(world.motor)
+        if stalled:
+            assert job.state == "failed" and "progress" in job.error
+            assert len(drives) == 1
+            assert world.x_mm == 310
+        else:
+            assert job.state == "succeeded", job.error
+            assert job.result["arrived"] and job.result["final_cell"] == (3, 2)
+            assert 320 <= world.x_mm < 340
+            assert len(drives) > 1
+    finally:
+        await rt.close()

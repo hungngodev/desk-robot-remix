@@ -1469,7 +1469,8 @@ async def test_preseal_motion_generation_survives_only_original_grant(
             assert all(rid == RID and kw['max_steps'] == 1 for rid, kw in nav)
             if boundary == 'peer_read':
                 assert old_receipt['ok'] and old_receipt['status'] == 'queued'
-                assert len(old_nav) == len(old_plans) == 1 and len(nav) == 2
+                assert len(old_nav) == 1 and len(nav) == 2
+                assert not old_plans and not plan
             else:
                 assert not old_receipt['ok']
                 assert (

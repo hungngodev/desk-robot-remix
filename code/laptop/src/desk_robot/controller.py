@@ -2951,7 +2951,9 @@ class Coordinator:
                 raise OperationError("Object navigation requires private memory consent")
             memory_grant = self.settings.voice_memory_consent_generation
         st = spatial.state(robot_id)
-        if self.settings.mode == "hardware" and st.map_to_odom is None:
+        if (self.settings.mode == "hardware" or self.settings.virtual_interactive) and (
+            st.map_to_odom is None
+        ):
             raise OperationError("Navigation refused: map-to-odom localization unqualified")
         if label is None and goal is None:
             raise OperationError("Navigation refused: missing_goal_or_target")
@@ -3075,6 +3077,8 @@ class Coordinator:
         forward_sign = robot.dock_forward_sign if robot.dock_forward_sign in (-1, 1) else 1
         step_vectors = self._STEP_VECTORS
         cur_heading = initial_heading
+        measured_sim = self.settings.mode == "simulation" and self.settings.virtual_interactive
+        receipt = None
 
         async def _observe_live_pose():
             pose_reader = getattr(head, "pose_status", None)
@@ -3225,12 +3229,25 @@ class Coordinator:
             ):
                 raise OperationError("Navigation halted: route clearance or validity lost")
 
+        def _check_dispatch(start_cell, goal_cell):
+            _check_step_authority(start_cell, goal_cell)
+            st = spatial.state(job.robot_id)
+            if (measured_sim or self.settings.mode == "hardware") and (
+                receipt is None or st.pose_fence.current(time.monotonic()) is not receipt
+            ):
+                spatial.invalidate_robot(job.robot_id, reason="pose_receipt_expired")
+                raise OperationError("Navigation halted: pose receipt expired")
+            if self.voice_blocks_motion() is not None:
+                raise OperationError("Navigation halted: voice preempted motion")
+
         async def _verify_step_authority(start_cell: tuple[int, int],
                                          goal_cell: tuple[int, int]) -> None:
+            nonlocal receipt
             _check_step_authority(start_cell, goal_cell)
-            receipt = await _observe_live_pose()
+            if not measured_sim or receipt is None:
+                receipt = await _observe_live_pose()
             st_pose = spatial.state(job.robot_id)
-            if self.settings.mode == "hardware" or st_pose.map_to_odom is not None:
+            if measured_sim or self.settings.mode == "hardware" or st_pose.map_to_odom is not None:
                 if receipt is None:
                     spatial.invalidate_robot(job.robot_id, reason="pose_transport_lost")
                     raise OperationError("Navigation halted: live pose unavailable")
@@ -3249,14 +3266,58 @@ class Coordinator:
             await self._health_for_job(
                 job, require_front_clearance=start_cell != goal_cell,
             )
-            _check_step_authority(start_cell, goal_cell)
-            if self.settings.mode == "hardware" and (
-                st_pose.pose_fence.current(time.monotonic()) is not receipt
-            ):
-                spatial.invalidate_robot(job.robot_id, reason="pose_receipt_expired")
-                raise OperationError("Navigation halted: pose receipt expired")
-            if self.voice_blocks_motion() is not None:
-                raise OperationError("Navigation halted: voice preempted motion")
+            _check_dispatch(start_cell, goal_cell)
+
+        async def _move_edge(command, start, end, *, turn_to=None):
+            from .spatial_frames import odom_base_transform, wrap_yaw_rad
+            from .spatial_grid import CELL_MM
+
+            nonlocal receipt
+            # One acknowledgement covers one pulse. The route keeps its original deadline.
+            def dispatch():
+                _check_dispatch(start, end)
+
+            for _ in range(80 if turn_to is not None else 12):
+                await self._motion_command(job, command, dispatch_check=dispatch)
+                await asyncio.sleep(0.05)
+                await _bounded_pulse_stop(head, job.robot_id)
+                if not measured_sim:
+                    return
+                before = receipt
+                receipt = await _observe_live_pose()
+                await self._health_for_job(job, require_front_clearance=True)
+                dispatch()
+                state = spatial.state(job.robot_id)
+                transform = state.map_to_odom
+                if transform is None:
+                    raise OperationError("Navigation halted: localization lost")
+                old = transform.compose(odom_base_transform(before))
+                new = transform.compose(odom_base_transform(receipt))
+                cell = state.grid.cell_at_mm(new.x_mm, new.y_mm)
+                if turn_to is not None:
+                    target = turn_to * math.pi / 2
+                    remaining = abs(wrap_yaw_rad(target - new.yaw_rad))
+                    if cell != start or remaining >= abs(wrap_yaw_rad(target - old.yaw_rad)):
+                        break
+                    if remaining <= 0.025:
+                        return
+                else:
+                    dx, dy = end[0] - start[0], end[1] - start[1]
+                    progress = dx * (new.x_mm - old.x_mm) + dy * (new.y_mm - old.y_mm)
+                    drift = wrap_yaw_rad(new.yaw_rad - cur_heading * math.pi / 2)
+                    if cell not in (start, end) or progress <= 0 or abs(drift) > math.pi / 6:
+                        break
+                    if cell == end:
+                        # Rounded odometry can cross a boundary before the wheels do.
+                        cx, cy = (end[0] + 0.5) * CELL_MM, (end[1] + 0.5) * CELL_MM
+                        offset = dx * (new.x_mm - cx) + dy * (new.y_mm - cy)
+                        margin = max(1, state.envelope.localization_error_mm)
+                        if abs(offset) <= CELL_MM / 2 - margin:
+                            return
+                        if offset > 0:
+                            break
+            spatial.invalidate_robot(job.robot_id, reason="pose_odometry_divergence")
+            raise OperationError("Navigation halted: no verified progress along the route")
 
         def _turn_once(target_heading: int) -> str:
             if not self._directional_clearance_ready(job.robot_id):
@@ -3304,9 +3365,7 @@ class Coordinator:
                         raise OperationError("Navigation halted: non-adjacent route cell")
                     if desired_heading != cur_heading:
                         cmd = _turn_once(desired_heading)
-                        await self._motion_command(job, cmd)
-                        await asyncio.sleep(0.05)
-                        await _bounded_pulse_stop(head, job.robot_id)
+                        await _move_edge(cmd, prev_cell, next_cell, turn_to=desired_heading)
                         cur_heading = desired_heading
                         await self._health_for_job(
                             job, require_front_clearance=True
@@ -3321,11 +3380,9 @@ class Coordinator:
                                 "physical_acceptance_pass": False,
                             }
                         await _verify_step_authority(prev_cell, next_cell)
-                    await self._motion_command(
-                        job, f"drive {20 * forward_sign} {20 * forward_sign} 100"
+                    await _move_edge(
+                        f"drive {20 * forward_sign} {20 * forward_sign} 100", prev_cell, next_cell,
                     )
-                    await asyncio.sleep(0.05)
-                    await _bounded_pulse_stop(head, job.robot_id)
                     job.events.append(f"nav step {next_cell} heading={cur_heading}")
                     prev_cell = next_cell
                     steps_taken += 1
@@ -3334,6 +3391,7 @@ class Coordinator:
                         and steps_taken >= max_steps
                         and prev_cell != route.cells[-1]
                     ):
+                        await _verify_step_authority(prev_cell, prev_cell)
                         return {
                             "status": "step_budget_reached",
                             "arrived": False,
