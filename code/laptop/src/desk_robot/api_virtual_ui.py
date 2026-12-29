@@ -1117,6 +1117,9 @@ def register_virtual_ui_routes(
         media = getattr(rt, "virtual_media", None)
         if media is not None:
             st = media.status(robot_id)
+            if act == "reset" and st.get("source") == "virtual_desk":
+                # An explicit world reset retires evidence from the old virtual scene.
+                st = media.set_source(robot_id, "virtual_desk")
             if st.get("source") == "virtual_desk" and st.get("camera_enabled"):
                 jpeg = world.render_pet_camera()
                 with contextlib.suppress(PermissionError, ValueError):
