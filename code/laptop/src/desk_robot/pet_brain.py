@@ -922,6 +922,14 @@ def _synthesize_local_recall_reply(data: Mapping[str, object]) -> str:
     intents = data.get("standing_intents") or []
     sightings = data.get("sightings") or []
     parts: list[str] = []
+    memory_recall = data.get("memory_recall")
+    selected = (
+        memory_recall.get("selected_core_fact") if isinstance(memory_recall, Mapping) else None
+    )
+    if isinstance(selected, Mapping):
+        value = selected.get("value")
+        if isinstance(value, str) and value.strip():
+            parts.append(f"From your saved information: {value.strip()}")
     if isinstance(memories, list) and memories:
         first = memories[0]
         snippet = str(first.get("snippet") or first.get("summary") or "").strip()
