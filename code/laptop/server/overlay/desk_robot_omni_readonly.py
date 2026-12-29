@@ -18,7 +18,9 @@ from desk_robot_voice_intents import (
     _advice_only_request,
     _valid_intent_payload,
     _with_aux_availability,
+    aux_apds_requested,
     aux_check_excluding_power,
+    aux_pressure_only,
     elapsed_with_sleep,
     fuel_sample_fresh,
     join_look_questions,
@@ -49,6 +51,7 @@ class SampleDeadline:
 
 SampleEntry = tuple[dict, SampleDeadline]
 _AMBIENT_FIELDS = frozenset({"sht41", "bmp280"})
+_APDS_FIELDS = ("apds9960_proximity", "apds9960_gesture")
 
 _VISUAL_FOLLOWUP_START = re.compile(
     r"^(?:and |but )?(?:what (?:about|colou?r|shape|size)|"
@@ -218,9 +221,11 @@ def filter_fresh_facts_for_speech(
     *,
     now_mono: float,
     now_cont: float | None,
-    pressure_only: bool = False,
+    question: str,
 ) -> tuple[list[dict], list[SampleDeadline]]:
     """Project original timed readings without refreshing their acquisition age."""
+    pressure_only = aux_pressure_only(question)
+    apds_requested = aux_apds_requested(question)
     fresh_deadlines: list[SampleDeadline] = []
     filtered: list[dict] = []
     for fact in facts:
@@ -249,6 +254,14 @@ def filter_fresh_facts_for_speech(
             if not fresh:
                 fact["bmp280"] = {"available": False}
                 _with_aux_availability(fact)
+        if fact.get("source") == _AUX_SOURCE:
+            # A later accepted same-route clause can add APDS after the
+            # original read. Select only now, never renew either sample.
+            for key in _APDS_FIELDS:
+                if apds_requested:
+                    fact.setdefault(key, {"available": False})
+                else:
+                    fact.pop(key, None)
         raw_keys = RAW_AUX_MAX_AGE_S.keys() & fact.keys()
         for key in raw_keys:
             reading = fact[key]
@@ -256,7 +269,9 @@ def filter_fresh_facts_for_speech(
             if (sample is None or sample[0] is not reading
                     or not sample[1].fresh(now_mono, now_cont)):
                 fact[key] = {"available": False}
-        if raw_keys:
+            elif key in _APDS_FIELDS:
+                fresh_deadlines.append(sample[1])
+        if raw_keys or fact.get("source") == _AUX_SOURCE:
             _with_aux_availability(fact)
         filtered.append(fact)
     return filtered, fresh_deadlines
@@ -463,9 +478,9 @@ def build_grounded_readonly_fact(
             sample_entries.append((bmp, SampleDeadline(0, started_mono, started_cont, remaining)))
         elif "bmp280" in result or _PRESSURE_HINT.search(question):
             fact["bmp280"] = {"available": False}
-        readings = requested_raw_aux_readings(question, result)
-        for key, reading in readings.items():
-            fact[key] = reading
+        fact.update(requested_raw_aux_readings(question, result))
+        for key in RAW_AUX_MAX_AGE_S:
+            reading = fact.get(key, {})
             if "source_age_ms" in reading:
                 sample_entries.append(
                     (reading, SampleDeadline(
