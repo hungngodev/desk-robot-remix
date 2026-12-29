@@ -277,6 +277,7 @@ class Runtime:
         self.pet.attention = self.attention
         self.virtual_media: VirtualMediaHub | None = None
         self.device_sessions: DeviceSessionManager | None = None
+        self._suspended_virtual_games: dict[str, VirtualDeskWorld] = {}
         if settings.mode == "simulation":
             self.virtual_media = VirtualMediaHub(
                 [r.id for r in settings.robots],
@@ -592,14 +593,28 @@ class Runtime:
         return None
 
     def replace_virtual_body(self, robot_id: str) -> VirtualDeskWorld:
-        if self.device_sessions is None or self.world_for(robot_id) is None:
+        active = self.world_for(robot_id)
+        if self.device_sessions is None or active is None:
             raise ValueError("No interactive virtual body")
-        world = VirtualDeskWorld()
+        saved = self._suspended_virtual_games.get(robot_id)
+        if saved is None:
+            suspended = active.copy_scene_for_body()
+            world = VirtualDeskWorld()
+            world.objects.clear()
+        else:
+            suspended = None
+            world = saved.copy_scene_for_body()
+        # Each activation has a fresh head and world, even when resuming a game.
+        # A retired head must never mutate the scene the current body observes.
         self.device_sessions.swap_device(
             robot_id,
             new_head=VirtualDeskHead(robot_id, world, clock=time.monotonic),
             runtime=self,
         )
+        if suspended is not None:
+            self._suspended_virtual_games[robot_id] = suspended
+        else:
+            self._suspended_virtual_games.pop(robot_id, None)
         return world
 
     def _start_virtual_interactive(self) -> None:
