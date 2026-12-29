@@ -44,6 +44,7 @@ flowchart TD
 | Setting / model | Default | Rule |
 | --- | --- | --- |
 | `motion_enabled` | `False` | **Fresh-tap startup invariant (Q7 `L190553` — user-confirmed safety rule):** motors always boot disarmed after restart/reboot/reconnect. Rearm never auto-resumes motion. |
+| `camera_enabled` / `mic_enabled` | `True` (config defaults) | For the single interactive virtual pet, successful owner choices persist independently in the pet's private settings and are restored before media starts. TOML is not rewritten; an unset choice uses its config default. Motion is never saved as part of these choices. |
 | `pet_autostart_enabled` | `True` | Head/Mac pet brain loop starts automatically when runtime prerequisites and consents are present (never arms motion). |
 | `fleet_text_auto_fanout_enabled` | `False` | **Q41 private by default:** memories stay private to the owning pet unless explicit attributed sharing is opted in (`witnessed=False` for secondhand reports). |
 | `mac_attention_enabled` | `False` | **Q15 opt-in only:** when opted in on loopback endpoints, `PetController.refresh_mac_attention()` collects Mac HID idle time and Focus status only via `mac_attention.py` (preserving fresh `/v1/pet/{id}/attention` manual overrides for 300 s; zero app names, titles, keystrokes, or screen text; clean no-op on Linux). |
