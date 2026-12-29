@@ -8,7 +8,7 @@ Listings are dated price observations. Recheck stock, exact options, seller mini
 
 [Source plan](full-feature-plan.json) · [Stock and payment evidence](https://github.com/hungngodev/desk-robot-remix/blob/7323a2e477a59699e3b51a78c74e65644c2b40bc/docs/hardware/fleet-inventory.json) · [Assembly holds and cheaper alternatives](../HARDWARE.md#first-unit-shopping)
 
-From `code/`, run `uv run --no-sync python scripts/pip_cart.py` to regenerate. Add `--checkout-template` for a private JSON worksheet. Once the open rows are resolved, match each seller’s SKU, order quantity and line total to the plan, then enter ISO dates and all charges as USD strings (including `0.00`). Exclude already listed receipts from `other_prior_usd`. Use `--checkout /private/path.json` locally. Keep addresses and receipts out of Git.
+From `code/`, run `uv run --no-sync python scripts/pip_cart.py` to regenerate. Use `--checkout-template` to regenerate the private JSON worksheet. For pack listings, `order_quantity` counts packs. Multiply by `units_per_order` to check the number of pieces. Once the open rows are resolved, match each seller’s SKU, pack size, order quantity and line total to the plan, then enter ISO dates and all charges as USD strings (including `0.00`). Exclude already listed receipts from `other_prior_usd`. Use `--checkout /private/path.json` locally. Keep addresses and receipts out of Git.
 
 ## Compare checkout totals
 

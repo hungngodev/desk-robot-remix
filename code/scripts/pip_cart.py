@@ -18,12 +18,13 @@ class Line:
     name: str
     scope: str
     need: int
-    order: int
+    order: int  # Physical pieces, including any surplus from a pack or seller minimum.
     cost: Decimal | None
     paid: Decimal = Decimal(0)
     evidence: str = ""
     seller: str = ""
     sku: str = ""
+    units_per_order: int = 1
 
 
 def _count(role, value, minimum=1):
@@ -38,7 +39,8 @@ def _usd(role, value):
     return Decimal(value)
 
 
-def _listing(role, offer, missing):
+def _listing(line, offer, missing):
+    role = line.role
     quote = offer["quote"]
     identity = {k: offer[k] for k in ("vendor", "sku", "product_url")}
     if any(not v or "adafruit" in v.lower() for v in identity.values()):
@@ -54,15 +56,14 @@ def _listing(role, offer, missing):
         size = _count(role, quote["units_per_package"])
         price = _usd(role, quote["package_price_usd"])
         lots = (missing + size - 1) // size
-        units = lots * size
         label = f"{lots} × {size}-pack @ ${price}"
     elif basis == "piece" and "package_price_usd" not in quote:
         minimum = _count(role, quote.get("minimum_order_units", 1))
         step = _count(role, quote.get("order_increment", 1))
-        units = ((max(missing, minimum) + step - 1) // step) * step
-        lots = units
+        size = 1
+        lots = ((max(missing, minimum) + step - 1) // step) * step
         price = _usd(role, quote["unit_price_usd"])
-        label = f"{units} × ${price}"
+        label = f"{lots} × ${price}"
     else:
         raise ValueError(f"{role}: unsupported price basis")
     cost = (lots * price).quantize(Decimal("0.01"), ROUND_HALF_UP)
@@ -70,7 +71,10 @@ def _listing(role, offer, missing):
     if "price_url" in quote:
         label = f"[{label}]({quote['price_url']})"
     seller = url.hostname.removeprefix("www.")
-    return units, cost, f"{link} · {label} · {observed}", seller
+    return replace(
+        line, order=lots * size, units_per_order=size, cost=cost,
+        evidence=f"{link} · {label} · {observed}", seller=seller, sku=offer["sku"],
+    )
 
 
 def _line(item, scope, need, offer):
@@ -91,36 +95,50 @@ def _line(item, scope, need, offer):
     if "quote" not in offer:
         action = offer.get("quote_gap", "Quote needed")
         return Line(role, name, scope, need, 0, None, paid, action)
-    order, cost, source, seller = _listing(role, offer, missing)
-    return Line(role, name, scope, need, order, cost, paid, source, seller, offer["sku"])
+    return _listing(Line(role, name, scope, need, 0, None, paid), offer, missing)
 
 
 def _check_wiring(plan, by_role):
     """Check installed quantities before crediting stock, packs or bundled parts."""
+    remaining = set(by_role)
+
     def require(quantity, *roles):
         for role in roles:
             if role not in by_role or by_role[role].need != quantity:
                 raise ValueError(f"{role}: selected wiring requires {quantity} per unit")
+            remaining.remove(role)
 
     bus = plan["bus"]
-    require(1, "xiao_sense", "max30102", "touch_electrodes", "ads1115",
-            "fsr_divider_belly_ain0", "fsr_divider_jaw_ain1", "rgb_carrier")
+    require(1, "xiao_sense", "wroom", "oled", "imu", "head_touch", "max30102", "amp", "speaker",
+            "cap1188", "touch_electrodes", "touch_foil", "touch_insulation", "ads1115",
+            "fsr_divider_belly_ain0", "fsr_divider_jaw_ain1", "rgb", "logic_level", "rgb_adapter",
+            "rgb_carrier", "apds9960", "reed", "pir", "bmp280", "sht41", "pn532", "mcp23017")
+    require(1, "haptic_motor", "haptic_driver", "timer_ic", "timer_r", "timer_c",
+            "gate_pd", "gate_r", "flyback")
     require(2, "i2c_mux", "stepper", "uln2003", "mg90s", "fsr")
+    require(3, "as5600", "encoder_magnets")
     require(len(bus["mux_ranges"]["channels"]), "cliff_obstacle")
     # The NC bumper loop and independent dock seat inputs use the same switch
     # SKU, but each requires its own pair. Both emitter branches need drivers.
     require(2, "bumper", "dock_seat_switches", "dock_spring_contacts", "dock_contact_targets",
             "dock_ir_receivers", "dock_ir_emitter_channels", "dock_ir_transistor_channels",
             "emitter_carrier")
-    require(1, "dock_contacts", "dock_fixture", "dock_p1j_dc_harness", "assembly",
-            "room_ext_3v3_regulator", "room_power_branch_parts", "room_ventilated_enclosure")
-    require(1, "ina226", "pack_shunt", "cap_power", "switch_power", "bq24075_charger_candidate",
+    require(1, "dock_ir_beacon_controller", "dock_contacts", "dock_fixture", "dock_5v_adapter",
+            "dock_c13_mains_cord", "dock_p1j_dc_harness", "dc_jack", "assembly")
+    require(1, "scd40", "bme688", "ld2410c", "room_controller", "room_ext_3v3_regulator",
+            "room_power_branch_parts", "room_usb_c_data_cable", "room_ventilated_enclosure")
+    require(1, "ina226", "pack_shunt", "max17048", "cap_power", "sensor_3v3", "switch_power",
+            "servo_bulk", "head_block", "amp_10uf", "bq24075_charger_candidate",
             "protected_ntc_pack", "boost_5v_candidate", "amp_vin_branch_leads_connector",
-            "amp_vin_branch_protection", "amp_local_decoupling", "haptic_driver")
+            "amp_vin_branch_protection", "amp_local_decoupling")
     paths = plan["actuator_reset_bias_profiles"]["stepper"]["paths"]
     # Separate GPIO35 pull-up and haptic trigger pulldown in addition to the actuators.
     require(sum(path["per_robot_qty"] for path in paths) + 2, "bias_10k")
     require(3, "bypass_100nf")  # amplifier, one-shot and RGB buffer
+    require(0, "soil_probe", "nfc_game_props", "amg8833", "n20_motor_candidate",
+            "drv8833_driver_candidate")
+    if remaining:
+        raise ValueError(f"Unexpected cart roles: {sorted(remaining)}")
 
 
 def project(plan) -> list[Line]:
@@ -134,7 +152,7 @@ def project(plan) -> list[Line]:
         (len(parts), len(modules), len(links)) != (42, 7, 14)
         or policy["scope"] != "one_robot_one_dock_one_shared_station"
         or policy["selected_motor_variant"] != "stepper"
-        or policy["fuel_gauge_count"] != 1
+        or _count("fuel_gauge_count", policy["fuel_gauge_count"]) != 1
     ):
         raise ValueError("Reconcile the one-unit scope before changing the component count")
     all_items = parts + modules + plan["linked_subassemblies"]
@@ -236,10 +254,12 @@ def _comparison(rows, offers, subtotal, cap):
         line = lines[role]
         if not line.order:
             continue
-        _, cost, source, _ = _listing(role, offer, line.order)
-        saving = line.cost - cost
+        alternate = _listing(line, offer, line.order)
+        saving = line.cost - alternate.cost
         savings += saving
-        out.append(f"| {source} | ${cost:.2f} | ${saving:.2f} | {offer['checks']} |")
+        out.append(
+            f"| {alternate.evidence} | ${alternate.cost:.2f} | ${saving:.2f} | {offer['checks']} |"
+        )
     total = subtotal - savings
     out.extend([
         "",
@@ -255,7 +275,13 @@ def _comparison(rows, offers, subtotal, cap):
 
 def _items(rows, store):
     return {
-        line.role: [line.sku, line.order, str(line.cost)] for line in rows if line.seller == store
+        line.role: {
+            "sku": line.sku,
+            "order_quantity": line.order // line.units_per_order,
+            "units_per_order": line.units_per_order,
+            "line_total_usd": str(line.cost),
+        }
+        for line in rows if line.seller == store
     }
 
 
@@ -300,7 +326,8 @@ def _delivered_total(rows, checkout, today):
         expected = _items(rows, seller)
         items = quote.get("items")
         if (items != expected or quote.get("in_stock") is not True
-                or any(type(item[1]) is not int for item in items.values())):
+                or any(type(item[key]) is not int for item in items.values()
+                       for key in ("order_quantity", "units_per_order"))):
             raise ValueError(f"{seller}: check stock, part, quantity and line price")
         total += sum(line.cost for line in rows if line.seller == seller)
         for name in ("shipping_usd", "tax_usd", "duty_usd", "fees_usd"):
@@ -352,8 +379,10 @@ def render(plan, *, checkout=None) -> str:
         "[Assembly holds and cheaper alternatives](../HARDWARE.md#first-unit-shopping)",
         "",
         "From `code/`, run `uv run --no-sync python scripts/pip_cart.py` to regenerate. "
-        "Add `--checkout-template` for a private JSON worksheet. Once the open rows are "
-        "resolved, match each seller’s SKU, order quantity and line total to the plan, "
+        "Use `--checkout-template` to regenerate the private JSON worksheet. "
+        "For pack listings, `order_quantity` counts packs. Multiply by `units_per_order` "
+        "to check the number of pieces. Once the open rows are resolved, match each seller’s "
+        "SKU, pack size, order quantity and line total to the plan, "
         "then enter ISO dates and all charges as USD strings (including `0.00`). "
         "Exclude already listed receipts from `other_prior_usd`. "
         "Use `--checkout /private/path.json` locally. Keep addresses and receipts out of Git.",

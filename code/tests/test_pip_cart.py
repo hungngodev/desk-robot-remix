@@ -60,6 +60,24 @@ def test_recount_unknowns_and_whole_seller_minima(plan):
     assert rows["room_ext_3v3_regulator"].cost == Decimal("1.52")
 
 
+def test_checkout_uses_seller_quantities_for_packages_and_loose_pieces(plan):
+    stores = pip_cart.checkout_template(plan)["stores"]
+    assert stores["aliexpress.com"]["items"] == {
+        "cliff_obstacle": {
+            "sku": "CJVL53L0XV2", "order_quantity": 4, "units_per_order": 2,
+            "line_total_usd": "11.96",
+        },
+        "amp": {
+            "sku": "MAX98357A-BGA", "order_quantity": 1, "units_per_order": 3,
+            "line_total_usd": "2.59",
+        },
+    }
+    assert stores["lcsc.com"]["items"]["logic_level"] == {
+        "sku": "SN74AHCT1G125DBVR", "order_quantity": 5, "units_per_order": 1,
+        "line_total_usd": "0.64",
+    }
+
+
 @pytest.mark.parametrize(
     "field, value",
     [
@@ -130,6 +148,9 @@ def test_missing_payment_and_silent_scope_changes_are_invalid(plan):
 
 
 def test_reject_missing_scope_or_layering_a_second_gauge(plan):
+    plan["order_review"]["fuel_gauge_count"] = True
+    with pytest.raises(ValueError, match="fuel_gauge_count"):
+        pip_cart.project(plan)
     plan["order_review"]["fuel_gauge_count"] = 2
     with pytest.raises(ValueError, match="scope"):
         pip_cart.project(plan)
@@ -139,12 +160,40 @@ def test_reject_missing_scope_or_layering_a_second_gauge(plan):
         pip_cart.project(plan)
 
 
+@pytest.mark.parametrize("role", ["max17048", "room_usb_c_data_cable"])
+def test_reject_duplicate_or_unrecognized_support_role(plan, role):
+    station = next(p for p in plan["linked_subassemblies"] if p["id"] == "shared_room_controller")
+    children = station["order_review"]["required_subcomponents"]
+    cable = next(c for c in children if c["id"] == "room_usb_c_data_cable")
+    children.append(dict(cable, id=role))
+    with pytest.raises(ValueError, match="Duplicate"):
+        pip_cart.checkout_template(plan)
+    children[-1]["id"] = "extra_unrecognized_charge"
+    with pytest.raises(ValueError, match="extra_unrecognized_charge"):
+        pip_cart.checkout_template(plan)
+
+
 @pytest.mark.parametrize(("assembly", "component"), [
     ("dock_contacts", "dock_seat_switches"),
     ("fsr", "fsr_divider_jaw_ain1"),
     ("switch_power", "bias_10k"),
     ("shared_room_controller", "room_ext_3v3_regulator"),
     ("dock_ir_transistor_channels", "emitter_carrier"),
+    ("touch_electrodes", "touch_foil"),
+    ("touch_electrodes", "touch_insulation"),
+    ("logic_level", "rgb_adapter"),
+    ("switch_power", "servo_bulk"),
+    ("switch_power", "head_block"),
+    ("switch_power", "amp_10uf"),
+    ("haptic_driver", "timer_ic"),
+    ("haptic_driver", "timer_r"),
+    ("haptic_driver", "timer_c"),
+    ("haptic_driver", "gate_pd"),
+    ("haptic_driver", "gate_r"),
+    ("haptic_driver", "flyback"),
+    ("dock_5v_adapter", "dock_c13_mains_cord"),
+    ("dock_5v_adapter", "dc_jack"),
+    ("shared_room_controller", "room_usb_c_data_cable"),
 ])
 def test_missing_wiring_cannot_reduce_the_basket(plan, assembly, component):
     parents = plan["parts"] + plan["linked_subassemblies"]
@@ -157,8 +206,9 @@ def test_missing_wiring_cannot_reduce_the_basket(plan, assembly, component):
 
 @pytest.mark.parametrize(("role", "quantity"), [
     ("i2c_mux", 1), ("cliff_obstacle", 7), ("bumper", 1), ("mg90s", 1),
+    ("max17048", 2), ("as5600", 1), ("amp", 4),
 ])
-def test_reject_quantity_below_the_wired_requirement(plan, role, quantity):
+def test_reject_quantity_different_from_the_wired_requirement(plan, role, quantity):
     next(p for p in plan["parts"] if p["id"] == role)["per_robot"] = quantity
     with pytest.raises(ValueError, match=role):
         pip_cart.render(plan)
@@ -181,6 +231,8 @@ def test_partial_order_requires_its_paid_total_and_prices_only_the_balance(plan)
     row = next(row for row in pip_cart.project(plan) if row.role == "cliff_obstacle")
     assert row.order == 6 and row.cost == Decimal("8.97")
     assert row.paid == Decimal("2.99")
+    store = pip_cart.checkout_template(plan)["stores"]["aliexpress.com"]
+    assert store["items"]["cliff_obstacle"]["order_quantity"] == 3
     assert "$302.20 accounted for" in pip_cart.render(plan)
 
 
@@ -384,11 +436,26 @@ def test_unpriced_missing_and_stale_delivered_costs_do_not_clear(plan):
         pip_cart.render(plan, checkout=pip_cart.checkout_template(plan))
 
 
+@pytest.mark.parametrize(("key", "value"), [
+    ("order_quantity", 3), ("units_per_order", 1), ("order_quantity", True),
+    ("units_per_order", 3.0), ("sku", "wrong"), ("line_total_usd", "0.86"),
+])
+def test_delivered_quote_binds_pack_count_and_size(plan, quoted, key, value):
+    amp = next(p for p in plan["parts"] if p["id"] == "amp")
+    amp["reported_owned_total"] = 0
+    items = pip_cart.checkout_template(plan)["stores"]["aliexpress.com"]["items"]
+    quoted["stores"]["aliexpress.com"] = dict(quoted["stores"]["electropeak.com"], items=items)
+    assert "Delivered quote $" in pip_cart.render(plan, checkout=quoted)
+    items["amp"][key] = value
+    with pytest.raises(ValueError, match="aliexpress.com"):
+        pip_cart.render(plan, checkout=quoted)
+
+
 @pytest.mark.parametrize(
     "field,bad",
     [("tax_usd", None), ("fees_usd", "-0.01"), ("valid_until", "2000-01-01"),
      ("quoted_on", "9999-12-31"), ("in_stock", 1), ("items", {}),
-     ("items", {"imu": ["wrong", 1, "1.94"]})],
+        ("items", {"imu": ["SEN-03-004", 1, "1.94"]})],
 )
 def test_reject_unusable_store_quotes(plan, quoted, field, bad):
     quoted["stores"]["electropeak.com"][field] = bad
