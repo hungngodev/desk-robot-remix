@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 
 import pytest
+from desk_robot.api_memory_mutations import create_memory_mutation_owner
 from desk_robot.api_native_omni_routes import register_native_omni_routes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -42,7 +43,7 @@ def test_native_startup_rejects_permission_regrant_during_sqlite_read(
         ),
     )
     register_native_omni_routes(
-        app, settings,
+        app, settings, apply_mutation=create_memory_mutation_owner(app, settings),
         authorize=lambda: None,
         coordinator=lambda: SimpleNamespace(
             robot=lambda robot: SimpleNamespace(
