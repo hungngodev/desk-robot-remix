@@ -87,7 +87,6 @@ from desk_robot_voice_intents import (
 )
 from desk_robot_voice_intents import (
     addressed_to_other_pet,
-    aux_pressure_only,
     continuous_clock_supported,
     continuous_monotonic,
     elapsed_with_sleep,
@@ -1905,10 +1904,10 @@ class NativeOmniSession:
     def _fresh_facts_for_speech(
         facts: list[dict],
         sample_times: dict[int, SampleEntry],
-        *, pressure_only: bool = False,
+        *, question: str,
     ) -> tuple[list[dict], list[SampleDeadline]]:
         return filter_fresh_facts_for_speech(
-            facts, sample_times, pressure_only=pressure_only,
+            facts, sample_times, question=question,
             now_mono=time.monotonic(), now_cont=continuous_monotonic(),
         )
 
@@ -1951,7 +1950,7 @@ class NativeOmniSession:
             return
         # The scene check can outlive a reading. Use the original receipts, not a new clock.
         facts, fresh_sample_deadlines = self._fresh_facts_for_speech(
-            facts, sample_times, pressure_only=aux_pressure_only(transcript),
+            facts, sample_times, question=transcript,
         )
         previous_dialogue = self._tool_dialogue_context(time.monotonic())
         try:

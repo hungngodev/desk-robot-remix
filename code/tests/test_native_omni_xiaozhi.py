@@ -4566,7 +4566,7 @@ def test_native_aux_sensor_facts_are_only_bounded_typed_physical_values(native):
     assert "sht41" not in result
     assert "fuel_gauge" not in result
     assert "bmp280" not in result
-    assert "apds9960" not in result
+    assert "apds9960_proximity" not in result and "apds9960_gesture" not in result
     assert "dock_pins" not in result
     assert "nfc" not in result
     assert hostile not in json.dumps(result)
@@ -4587,7 +4587,11 @@ def test_native_aux_sensor_facts_are_only_bounded_typed_physical_values(native):
             "present": True, "chip_id": 0x58, "seq": 71, "age_ms": 200,
         },
         "force": {"boot_id": 123},
-        "proximity": {"boot_id": 123, "valid": True, "raw": 12, "gesture": 3},
+        "proximity": {
+            "boot_id": 123, "valid": True, "saturated": False, "raw": 12,
+            "seq": 10, "age_ms": 20, "gesture": 3,
+            "gesture_events": 5, "g_age_ms": 40,
+        },
         "dock": {
             "present": True, "valid": True, "charging_verified": False,
             "seq": 19, "age_ms": 85,
@@ -4598,7 +4602,14 @@ def test_native_aux_sensor_facts_are_only_bounded_typed_physical_values(native):
     })
     assert clean["sht41"]["age_ms"] == 40
     assert clean["bmp280"]["pressure_pa"] == 101325
-    assert clean["apds9960"]["gesture"] == 3
+    assert clean["apds9960_proximity"] == {
+        "raw": 12, "boot_id": 123, "seq": 10,
+        "source_age_ms": 20, "physically_qualified": False,
+    }
+    assert clean["apds9960_gesture"] == {
+        "direction": 3, "boot_id": 123, "gesture_events": 5,
+        "source_age_ms": 40, "physically_qualified": False,
+    }
     assert clean["fuel_gauge"]["reported_soc_centi"] == 5100
     assert clean["dock_pins"]["charging_verified"] is False
     for stale in (

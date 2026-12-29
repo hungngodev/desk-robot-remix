@@ -522,7 +522,7 @@ def native_readonly_request(
 def _extract_clause_candidates(
     sentence: str, *, robot_name: str | None = None,
     fleet_names: tuple[str, ...] = (),
-) -> list[tuple[str, dict] | None]:
+) -> list[tuple[str, tuple[str, dict] | None]]:
     # Split only at a new spoken request, not an object list such as
     # "look at the key and the mug and check the battery".
     boundary = (
@@ -559,7 +559,7 @@ def _extract_clause_candidates(
             if has_own_address or explicit_request is not None:
                 kept.append(clause)
         clauses = kept
-    candidates: list[tuple[str, dict] | None] = []
+    candidates: list[tuple[str, tuple[str, dict] | None]] = []
     for clause in clauses:
         parts = re.split(boundary.format("read|count"), clause, flags=re.IGNORECASE)
         if len(parts) > 1 and not re.search(r"""["“”‘]|(?<!\w)'|\bwhat did\b""", clause, re.I):
@@ -568,11 +568,11 @@ def _extract_clause_candidates(
                 for part in parts
             ]
             if all(parsed) and parsed[0][0] not in {"voice-context", "interaction-context"}:
-                candidates.extend(parsed)
+                candidates.extend(zip(parts, parsed, strict=True))
                 continue
-        candidates.append(native_readonly_request(
+        candidates.append((clause, native_readonly_request(
             clause, robot_name=robot_name, fleet_names=fleet_names,
-        ))
+        )))
     return candidates
 
 
@@ -685,7 +685,7 @@ def native_readonly_requests_with_capacity(
     sentences = [s for s in re.split(r"(?<=[.!?])\s+", transcript.strip()) if s]
     candidates: list[tuple[str, dict] | None] = []
     for sentence in sentences:
-        candidates.extend(_extract_clause_candidates(
+        candidates.extend(request for _, request in _extract_clause_candidates(
             sentence, robot_name=robot_name, fleet_names=fleet_names,
         ))
     found: list[tuple[str, dict]] = []
@@ -763,6 +763,32 @@ def aux_pressure_only(question: str) -> bool:
         rf"(?:,? not (?:the |your |my )?{_POWER_TARGET})?(?: please)?",
         spoken.strip(" ?!.,"),
     ) is not None
+
+
+def aux_apds_requested(question: str) -> bool:
+    """Raw optical diagnostics are offered only for an actual APDS or broad AUX read."""
+    for sentence in re.split(r"(?<=[.!?])\s+", question.strip()):
+        for clause, request in _extract_clause_candidates(sentence):
+            if request is None or request[0] != "aux-status":
+                continue
+            spoken = _addressed_request_text(
+                " ".join(clause.split()), robot_name=None, fleet_names=(),
+            )
+            if spoken is None:
+                continue
+            if re.search(r"\b(?:proximity|apds9960)\b", spoken):
+                return True
+            # A named pressure/humidity sensor reading is not a request for
+            # every sensor. Reuse the router's actual complete clauses.
+            if re.fullmatch(
+                r"(?:please )?(?:(?:can|could|would|will) you (?:please )?)?"
+                r"(?:check|read|show(?: me)?|tell(?: me)?|what are|what is|what's|how are) "
+                r"(?:(?:your|the|all|current|measured|accessory) )*"
+                r"sensor readings(?: (?:right now|at the moment))?(?: please)?",
+                spoken.strip(" ?!.,"),
+            ):
+                return True
+    return False
 
 
 def join_look_questions(first: dict, second: dict) -> dict[str, str] | None:
@@ -924,11 +950,12 @@ def _ground_look(result: dict) -> dict | None:
 _AUX_SOURCE = "validated_wroom_raw_aux_not_calibrated"
 RAW_AUX_MAX_AGE_S = MappingProxyType({
     "as5600_nose": 0.350, "belly_force": 0.500, "jaw_force": 0.500,
+    "apds9960_proximity": 0.350, "apds9960_gesture": 2.0,
 })
 
 
 def _with_aux_availability(fact: dict) -> dict:
-    if (any(key in fact for key in ("sht41", "apds9960", "fuel_gauge", "dock_pins", "nfc"))
+    if (any(key in fact for key in ("sht41", "fuel_gauge", "dock_pins", "nfc"))
             or "pressure_pa" in fact.get("bmp280", {})
             or any("source_age_ms" in fact.get(key, {}) for key in RAW_AUX_MAX_AGE_S)):
         fact.pop("available", None)
@@ -1026,8 +1053,9 @@ def _ground_aux_status(result: dict) -> dict | None:
         }
     bmp = result.get("bmp280")
     prox = result.get("proximity")
+    boot = _aux_boot_id(result)
     if (isinstance(bmp, dict) and bmp.get("valid") is True
-            and _aux_boot_id(result) is not None
+            and boot is not None
             and bmp.get("present") is True and _measured(bmp.get("chip_id"), 0x58, 0x58)
             and _measured(bmp.get("seq"), 1, 0xffffffff)
             and _measured(bmp.get("pressure_pa"), 30000, 120000)
@@ -1038,13 +1066,25 @@ def _ground_aux_status(result: dict) -> dict | None:
             "temp_centi": bmp["temp_centi"],
             "physically_verified": False,
         }
-    if (isinstance(prox, dict) and prox.get("valid") is True
-            and _measured(prox.get("raw"), 0, 255)
-            and _measured(prox.get("gesture"), 0, 4)):
-        observed["apds9960"] = {
-            "raw": prox["raw"], "gesture": prox["gesture"],
-            "physically_qualified": False,
-        }
+    if (boot is not None and isinstance(prox, dict) and prox.get("valid") is True
+            and prox.get("saturated") is False and _measured(prox.get("raw"), 0, 254)):
+        # PDATA and gesture FIFO do not share an acquisition clock. The
+        # source serializer writes age zero for a zero counter, not an age
+        # witness; a direction retained after counter wrap is not current.
+        if (_measured(prox.get("seq"), 1, 0xffffffff)
+                and _measured(prox.get("age_ms"), 0, 349)):
+            observed["apds9960_proximity"] = {
+                "raw": prox["raw"], "boot_id": boot, "seq": prox["seq"],
+                "source_age_ms": prox["age_ms"], "physically_qualified": False,
+            }
+        if (_measured(prox.get("gesture"), 1, 4)
+                and _measured(prox.get("gesture_events"), 1, 0xffffffff)
+                and _measured(prox.get("g_age_ms"), 0, 1999)):
+            observed["apds9960_gesture"] = {
+                "direction": prox["gesture"], "boot_id": boot,
+                "gesture_events": prox["gesture_events"],
+                "source_age_ms": prox["g_age_ms"], "physically_qualified": False,
+            }
     if (power.get("fuel_valid") is True
             and _measured(power.get("fuel_seq"), 1, 0xffffffff)
             and _measured(power.get("fuel_age_ms"), 0, 499)
