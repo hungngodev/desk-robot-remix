@@ -70,7 +70,7 @@ from .expression_policy import cooldown_pending as _cooldown_pending
 from .expression_policy import model_mood_event
 from .handling import HandlingGate
 from .mac_attention import collect_mac_attention
-from .memory import MemoryStore, MemoryWriteSealed
+from .memory import MemoryStore, MemoryWriteSealed, StandingIntent
 from .memory_worker import MemoryWriteBackpressure
 from .motion_authority import HostStopState
 from .observation_policy import receipt_age_is_current
@@ -489,6 +489,7 @@ class PetState:
     last_scene_frame_at: float | None = None  # latest processed Mac receipt, this robot only
     camera_writes: dict[str, bool] = field(default_factory=dict, repr=False)
     active_camera_id: str | None = field(default=None, repr=False)
+    standing_source_leases: dict[asyncio.Task[Any], str] = field(default_factory=dict, repr=False)
     last_person_face_cue_at: float = -math.inf  # successful visual ACK cooldown
     last_person_face_attempt_at: float = -math.inf  # bounded offline retries
     last_model_face_cue_at: float = -math.inf  # successful model mood ACK cooldown
@@ -543,6 +544,7 @@ class PetState:
     deferred_speech_candidate: tuple[
         SceneChange, int, bool, float, int, int | None, str, str | None
     ] | None = field(default=None, repr=False)
+    deferred_standing_cue: _pet_brain.StandingCue | None = field(default=None, repr=False)
     deferred_speech_social_grant: tuple[bool, int, int] | None = field(
         default=None, repr=False,
     )
@@ -1879,7 +1881,7 @@ class PetController:
             return False
         return self._consider_speech(
             robot_id, change, generation, received_at=stamp,
-            received_continuous_at=stamp_cont,
+            received_continuous_at=stamp_cont, observation_event_id=stored,
             offered_turn_gen=stamp_turn_gen,
             offered_quiet_revision=stamp_quiet_rev,
             offered_deep_focus_revision=stamp_focus_rev,
@@ -2046,9 +2048,17 @@ class PetController:
         if state.active_camera_id == event_id:
             state.active_camera_id = None
 
+    def discard_standing_episode(self, robot_id: str, event_id: str) -> None:
+        """Retire only active standing offers made from this original episode."""
+        state = self.states[robot_id]
+        for owner, source_event_id in tuple(state.standing_source_leases.items()):
+            if source_event_id == event_id:
+                del state.standing_source_leases[owner]
+
     def _clear_deferred_speech(self, state: PetState) -> None:
         """Discard coalesced busy-floor candidate without blocking pause/quiet."""
         state.deferred_speech_candidate = None
+        state.deferred_standing_cue = None
         state.deferred_speech_continuous_at = None
         state.deferred_speech_turn_gen = None
         state.deferred_speech_quiet_revision = None
@@ -2170,7 +2180,7 @@ class PetController:
             target(robot_id, kind, received_at)
         return recorded
 
-    async def _persist_body_observation(self, robot_id: str, change: SceneChange) -> bool:
+    async def _persist_body_observation(self, robot_id: str, change: SceneChange) -> str | None:
         """Isolate optional persistence failures from the remaining body events.
 
         A WROOM packet can contain a safety fault, handling and several touch
@@ -2179,13 +2189,12 @@ class PetController:
         Cancellation and unexpected programming errors still propagate.
         """
         try:
-            await self._store_observation(robot_id, change)
+            return await self._store_observation(robot_id, change)
         except (sqlite3.Error, OSError) as exc:
             self.states[robot_id].last_error = (
                 f"Body observation {change.kind}: {type(exc).__name__}"
             )
-            return False
-        return True
+            return None
 
     async def _remember_touch(
         self, robot_id: str, generation: int, kind: str, description: str,
@@ -2289,27 +2298,35 @@ class PetController:
         self, robot_id: str, generation: int, change: SceneChange, received_at: float,
         *, offer_speech: bool = True, batch: _BodyBatch | None = None,
     ) -> None:
-        if not await PetController._persist_body_observation(self, robot_id, change):
-            return
         state = self.states[robot_id]
-        if (offer_speech and (batch is None or not batch.cleanup_errors)
+        head = (batch.source_head if batch is not None and batch.source_head is not None
+                else self.heads.get(robot_id))
+        # This publisher serves touch and the body extras/CAP producer, not AUX.
+        boot_field = (
+            "last_touch_boot_id" if change.kind in TOUCH_EVENT_KINDS else "last_extra_boot_id"
+        )
+        boot = getattr(state, boot_field)
+        event_id = await PetController._persist_body_observation(self, robot_id, change)
+        if (event_id is not None and offer_speech and (batch is None or not batch.cleanup_errors)
                 and state.enabled and state.generation == generation):
-            if batch is not None:
-                self._consider_speech(
-                    robot_id, change, generation, received_at=received_at,
-                    received_continuous_at=batch.received_continuous_at,
-                    offered_turn_gen=batch.offered_turn_gen,
-                    offered_quiet_revision=batch.offered_quiet_revision,
-                    offered_deep_focus_revision=batch.offered_deep_focus_revision,
-                )
-            else:
-                self._consider_speech(robot_id, change, generation, received_at=received_at)
+            self._consider_speech(
+                robot_id, change, generation, received_at=received_at,
+                received_continuous_at=batch.received_continuous_at if batch is not None else None,
+                offered_turn_gen=batch.offered_turn_gen if batch is not None else None,
+                offered_quiet_revision=batch.offered_quiet_revision if batch is not None else None,
+                offered_deep_focus_revision=(
+                    batch.offered_deep_focus_revision if batch is not None else None
+                ),
+                observation_event_id=event_id, source_head=head,
+                body_epoch_current=lambda: getattr(state, boot_field) == boot,
+            )
 
 
     async def _poll_aux(self, robot_id: str, generation: int) -> None:
         """Poll optional accessories slowly, never interleave with safety stops."""
         state = self.states[robot_id]
-        getter = getattr(self.heads[robot_id], "aux_status", None)
+        source_head = self.heads[robot_id]
+        getter = getattr(source_head, "aux_status", None)
         if not callable(getter):
             return
         while state.enabled and state.generation == generation and not self._closed:
@@ -2354,7 +2371,7 @@ class PetController:
                     robot_id, generation, sample,
                     request_elapsed_ms=request_elapsed_s * 1000.0,
                     received_at=sample_received_at,
-                    received_continuous_at=sample_received_cont,
+                    received_continuous_at=sample_received_cont, source_head=source_head,
                 )
             except asyncio.CancelledError:
                 raise
@@ -2371,6 +2388,7 @@ class PetController:
         self, robot_id: str, generation: int, data: dict, *, request_elapsed_ms: float = 0,
         received_at: float | None = None,
         received_continuous_at: float | None = None,
+        source_head: object | None = None,
     ) -> None:
         """Record only real, fresh and optionally calibrated sensor transitions."""
         if received_at is None:
@@ -2398,6 +2416,8 @@ class PetController:
         if not result.admitted:
             return
         changes = result.changes
+        source_head = source_head if source_head is not None else self.heads.get(robot_id)
+        source_boot = state.last_aux_boot_id
         power = result.power
         fuel_boot = power.fuel_boot
         fuel_seq = power.fuel_seq
@@ -2454,6 +2474,7 @@ class PetController:
             robot_id, generation, changes, received_at,
             dock_request_initial_low if dispatch else None,
             received_continuous_at=received_continuous_at,
+            source_head=source_head, source_boot=source_boot,
         )
 
     async def _dispatch_aux_changes(
@@ -2461,11 +2482,14 @@ class PetController:
         received_at: float, dock_request_initial_low: bool | None,
         *,
         received_continuous_at: float | None = None,
+        source_head: object | None,
+        source_boot: int | None,
     ) -> None:
         if dock_request_initial_low is None:
             await self._publish_aux_changes(
                 robot_id, generation, changes, received_at,
                 received_continuous_at=received_continuous_at,
+                source_head=source_head, source_boot=source_boot,
             )
             return
         # Physical preflight starts first but must not wait for optional speech,
@@ -2478,12 +2502,15 @@ class PetController:
             tasks.create_task(self._publish_aux_changes(
                 robot_id, generation, changes, received_at,
                 received_continuous_at=received_continuous_at,
+                source_head=source_head, source_boot=source_boot,
             ))
 
     async def _publish_aux_changes(
         self, robot_id: str, generation: int, changes: list[SceneChange], received_at: float,
         *,
         received_continuous_at: float | None = None,
+        source_head: object | None,
+        source_boot: int | None,
     ) -> None:
         state = self.states[robot_id]
         turn_gen = self._fleet_human_turn_generation()
@@ -2499,13 +2526,15 @@ class PetController:
             state.events += 1
             state.last_event = change.description
             state.last_aux_kind = change.kind
-            await self._store_observation(robot_id, change)
+            event_id = await self._store_observation(robot_id, change)
             self._consider_speech(
                 robot_id, change, generation, received_at=received_at,
                 received_continuous_at=received_continuous_at,
                 offered_turn_gen=turn_gen,
                 offered_quiet_revision=quiet_rev,
                 offered_deep_focus_revision=focus_rev,
+                observation_event_id=event_id, source_head=source_head,
+                body_epoch_current=lambda: state.last_aux_boot_id == source_boot,
             )
 
     async def _poll_touch(self, robot_id: str, generation: int) -> None:
@@ -2598,6 +2627,7 @@ class PetController:
         received_at: float | None = None,
         received_continuous_at: float | None = None,
         offered_turn_gen: int | None = None,
+        source_head: object | None = None,
     ) -> None:
         if received_at is None:
             received_at = time.monotonic()
@@ -2608,7 +2638,7 @@ class PetController:
             request_elapsed_ms=request_elapsed_ms,
             received_at=received_at,
             received_continuous_at=received_continuous_at,
-            offered_turn_gen=offered_turn_gen,
+            offered_turn_gen=offered_turn_gen, source_head=source_head,
         )
 
     async def _touch_from_body(self, robot_id: str, generation: int) -> None:
@@ -2618,7 +2648,8 @@ class PetController:
         a new baseline. Typed counters are authoritative when present; legacy
         heads still report a generic touch rising edge instead.
         """
-        getter = getattr(self.heads[robot_id], "status", None)
+        source_head = self.heads[robot_id]
+        getter = getattr(source_head, "status", None)
         if getter is None:
             return
         # Capture the request start, not just response arrival. Hardware
@@ -2672,6 +2703,7 @@ class PetController:
         # Collect urgent effects for this receipt before optional storage.
         state = self.states[robot_id]
         batch = _BodyBatch(
+            source_head=source_head,
             received_continuous_at=received_cont,
             offered_quiet_revision=state.quiet_revision,
             offered_deep_focus_revision=state.deep_focus_revision,
@@ -2697,7 +2729,7 @@ class PetController:
             robot_id, generation, body, request_elapsed_ms=_body_request_elapsed_ms(),
             received_at=received_at,
             received_continuous_at=batch.received_continuous_at,
-            offered_turn_gen=batch.offered_turn_gen,
+            offered_turn_gen=batch.offered_turn_gen, source_head=source_head,
         )
 
     async def _observe_touch(
@@ -3078,6 +3110,10 @@ class PetController:
         camera_region_key: str = "",
         person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None = None,
         admitted_social_grant: tuple[bool, int, int] | None = None,
+        observation_event_id: str | None = None,
+        source_head: object | None = None,
+        body_epoch_current: Callable[[], bool] | None = None,
+        standing_cue: _pet_brain.StandingCue | None = None,
     ) -> bool:
         if camera_derived and camera_generation is None:
             hub = getattr(self.multimodal, "hub", None)
@@ -3172,17 +3208,40 @@ class PetController:
             state.low_value_speech_candidates += 1
             state.suppress_initiative("insufficient_grounded_context")
             return False
-        if change.kind != _ACTIVITY_RECONSIDERATION_KIND:
-            # Camera and body cues belong to the admitted head; external sound
-            # reports do not become virtual merely because the pet's body is.
-            cue_source = None
-            if not camera_derived and change.kind in SOUND_EVENT_KINDS:
-                cue_source = EXTERNAL_SOUND_REPORT
-            elif camera_derived or change.kind in _PHYSICAL_INITIATIVE_KINDS:
-                cue_source = getattr(self.heads.get(robot_id), "provenance_source", None)
-            self._maybe_schedule_standing_intent_match(
-                robot_id, change.description, event_id=camera_episode_id, cue_source=cue_source,
+        external_report = not camera_derived and change.kind in SOUND_EVENT_KINDS
+        if (
+            observation_event_id is not None and change.kind != _ACTIVITY_RECONSIDERATION_KIND
+            and (external_report or source_head is not None)
+        ):
+            # Preserve the producer's original acquired head and camera grant;
+            # external report provenance is independent of the pet's body.
+            cue_source = (
+                EXTERNAL_SOUND_REPORT if external_report
+                else getattr(source_head, "provenance_source", None)
             )
+
+            def source_current() -> bool:
+                return (
+                    state.quiet_revision == baseline_quiet_rev
+                    and (external_report or self.heads.get(robot_id) is source_head)
+                    and (body_epoch_current is None or body_epoch_current())
+                    and (not camera_derived or (
+                        not self._direct_vision_requests
+                        and self._vision_preemption_epoch == baseline_vision_epoch
+                        and self._camera_generation_current(robot_id, camera_generation)
+                        and (self.settings.mode != "hardware" or (
+                            self.settings.voice_vision_tools_enabled
+                            and self.settings.camera_consent_generation == admitted_camera_grant
+                        ))
+                    ))
+                )
+
+            standing_cue = _pet_brain.StandingCue(
+                observation_event_id, change.description.strip(), cue_source,
+                offered_at, offered_continuous_at, generation, source_current,
+            )
+        if standing_cue is not None:
+            self._maybe_schedule_standing_intent_match(robot_id, standing_cue)
         if not self.voice_monitor_ready:
             state.suppress_initiative("voice_monitor_unavailable")
             return False
@@ -3284,6 +3343,7 @@ class PetController:
                     change, generation, camera_derived, offered_at,
                     admitted_camera_grant, camera_generation, camera_region_key, camera_episode_id,
                 )
+                state.deferred_standing_cue = standing_cue
                 state.deferred_speech_continuous_at = offered_continuous_at
                 state.deferred_speech_turn_gen = baseline_turn_gen
                 state.deferred_speech_quiet_revision = baseline_quiet_rev
@@ -3411,6 +3471,7 @@ class PetController:
             if asyncio.current_task() is state.deferred_speech_task:
                 state.deferred_speech_task = None
         candidate = state.deferred_speech_candidate
+        standing_cue = state.deferred_standing_cue
         offered_cont = state.deferred_speech_continuous_at
         offered_turn_gen = state.deferred_speech_turn_gen
         offered_quiet_rev = state.deferred_speech_quiet_revision
@@ -3418,6 +3479,7 @@ class PetController:
         offered_vision_epoch = state.deferred_speech_vision_epoch
         offered_social_grant = state.deferred_speech_social_grant
         state.deferred_speech_candidate = None
+        state.deferred_standing_cue = None
         state.deferred_speech_continuous_at = None
         state.deferred_speech_turn_gen = None
         state.deferred_speech_quiet_revision = None
@@ -3441,7 +3503,7 @@ class PetController:
             camera_consent_generation=cam_grant, camera_generation=cam_gen,
             camera_episode_id=episode_id,
             camera_region_key=region_key,
-            admitted_social_grant=offered_social_grant,
+            admitted_social_grant=offered_social_grant, standing_cue=standing_cue,
         )
 
     async def _proactive_tool_receipt(
@@ -4316,28 +4378,16 @@ class PetController:
         )
 
     def _maybe_schedule_standing_intent_match(
-        self,
-        robot_id: str,
-        cue_text: str,
-        *,
-        event_id: str | None = None,
-        cue_source: str | None = None,
+        self, robot_id: str, cue: _pet_brain.StandingCue,
     ) -> None:
-        _pet_brain.maybe_schedule_standing_intent_match(
-            self, robot_id, cue_text, event_id=event_id, cue_source=cue_source,
-        )
+        _pet_brain.maybe_schedule_standing_intent_match(self, robot_id, cue)
 
     async def _match_and_deliver_standing_intents(
-        self,
-        robot_id: str,
-        cue_text: str,
-        *,
-        event_id: str | None = None,
-        cue_source: str | None = None,
-        now: float | None = None,
+        self, robot_id: str, cue: _pet_brain.StandingCue,
+        matched: tuple[StandingIntent, ...], *, now: float | None = None,
     ) -> list[str]:
         return await _pet_brain.match_and_deliver_standing_intents(
-            self, robot_id, cue_text, event_id=event_id, cue_source=cue_source, now=now,
+            self, robot_id, cue, matched, now=now,
         )
 
     async def check_ambiguous_standing_intents(
