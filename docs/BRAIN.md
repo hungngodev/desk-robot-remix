@@ -109,6 +109,7 @@ armed | claimed | ambiguous ──cancel_standing_intent──▶ canceled
 armed (deadline_at <= now)  ──expire_due_intents──────▶ expired
 ```
 
+- An automatic cue must identify a newly retained firsthand episode with its original summary and unchanged edit generation in the same claim transaction. Its original receipt age, device/source grant and exact pending or accepted operator episode mutation gate the first possible speech transfer. This source check does not retract audio already handed off.
 - Mark a reminder `delivered` when its speaker confirms the matching attempt. The virtual Mac speaker requires the current clip and a matching device completion.
 - A bridge transmission or head-wide playback counter alone leaves a physical reminder `ambiguous`. Interruption during delivery also leaves it ambiguous. Allow **at most one** discreet check-in (“Did you catch my earlier reminder?”).
 
