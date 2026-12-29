@@ -777,8 +777,10 @@ def test_deadband_never_establishes_far_baseline(hardware, reset):
 
 
 @pytest.mark.parametrize("lane", range(5))
-@pytest.mark.parametrize("age", [-1, 199, 200, 201, True])
-async def test_critical_lane_age_controls_operator_permit(lane, age, monkeypatch):
+@pytest.mark.parametrize(
+    "age,delay_ms", [(-1, 0), (199, 0), (199, 2), (200, 0), (201, 0), (True, 0)],
+)
+async def test_critical_lane_age_controls_operator_permit(lane, age, delay_ms, monkeypatch):
     from pathlib import Path
 
     from desk_robot.config import load_settings
@@ -793,11 +795,15 @@ async def test_critical_lane_age_controls_operator_permit(lane, age, monkeypatch
     robot.motion_enabled = True
     ages = [30] * 5
     ages[lane] = age
-    # Hold transport time at zero to test the sensor age boundary in isolation.
+    # Exclude host scheduling jitter but account for a sleep during the request.
+    elapsed = 0.0
     monkeypatch.setattr("desk_robot.controller.time", SimpleNamespace(monotonic=lambda: 100.0))
+    monkeypatch.setattr("desk_robot.controller.continuous_monotonic", lambda: 200.0 + elapsed)
 
     class Head:
         async def status(self):
+            nonlocal elapsed
+            elapsed += delay_ms / 1000
             return {
                 "robot_id": robot.id,
                 "backend": robot.motor_backend,
@@ -814,7 +820,7 @@ async def test_critical_lane_age_controls_operator_permit(lane, age, monkeypatch
             }
 
     coordinator = Coordinator(settings, {robot.id: Head()}, None)
-    if type(age) is int and age == 199:
+    if type(age) is int and age == 199 and not delay_ms:
         receipt = await coordinator.operator_arm(robot.id)
         assert receipt["operator_permit"] is True
         assert receipt["physical_armed"] is False

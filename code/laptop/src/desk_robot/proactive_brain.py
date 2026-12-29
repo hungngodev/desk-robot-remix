@@ -80,6 +80,7 @@ PRIVATE_CONTEXT_KEYS: frozenset[str] = frozenset({
     "memory_recall",
     "historical_context",
     "conversation_history",
+    "prior_dialogue",
     "habits",
     "standing_intents",
     "reminders",
@@ -102,8 +103,9 @@ PRIVATE_HISTORY_MARKERS: tuple[str, ...] = (
 TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
     "look": {
         "description": (
-            "Capture a fresh frame from the robot camera and optionally ask "
-            "the local VLM a visual question."
+            "Find, see or identify an object with a fresh image. "
+            'For example, look for a blue mug with {"focus":"blue mug"}. '
+            "Use view=virtual_desk for simulated objects."
         ),
         "parameters": {
             "type": "object",
@@ -135,9 +137,10 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
     },
     "inspect": {
         "description": (
-            "Read-only check of live robot hardware or job telemetry "
-            "(status, aux_status, or pickup_status) before stating any "
-            "battery, voltage, sensor, dock, or pickup fact."
+            "Read telemetry only. Battery percentage, voltage, temperature, humidity "
+            'or accessory readings require {"target":"aux_status"}. '
+            "Use status for safety and ranges, pickup_status for the gripper. "
+            "For objects in view use look."
         ),
         "parameters": {
             "type": "object",
