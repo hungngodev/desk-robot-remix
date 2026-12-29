@@ -385,8 +385,12 @@ async def test_kokoro_interrupt_marks_active_utterance_aborted(tmp_path, monkeyp
         spk = KokoroHeadSpeaker(settings, client)
         async with spk.session([robot]):
             await spk.say(robot, "Hi", utterance_id="utt_k1")
-            assert spk.last_playback_confirmed_for("robot-01", utterance_id="utt_k1") is True
+            # The bridge boolean has no utterance identity.
+            assert spk.last_playback_confirmed_for("robot-01") is True
+            assert spk.last_playback_confirmed_for("robot-01", utterance_id="utt_k1") is False
+            assert spk.last_playback_receipt_for("robot-01").status == "transmitted"
             await spk.interrupt(robot)
+            assert spk.last_playback_confirmed_for("robot-01") is False
             assert spk.last_playback_confirmed_for("robot-01", utterance_id="utt_k1") is False
             assert spk.last_playback_receipt_for("robot-01").status == "aborted"
 

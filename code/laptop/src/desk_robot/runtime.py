@@ -186,6 +186,8 @@ class Runtime:
                 or (settings.virtual_interactive and bool(settings.vision_model.strip()))
             )
         ):
+            if not settings.local_vision_model.strip():
+                return None
             return OllamaScene(
                 client, url=settings.model_endpoint_url, model=settings.vision_model,
             )

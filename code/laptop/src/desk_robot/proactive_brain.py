@@ -1023,8 +1023,10 @@ def proactive_pickup_status_receipt(owner: Any, robot_id: str) -> ProactiveConte
     )
 
 
-def proactive_spatial_recall_receipt(owner: Any, robot_id: str) -> ProactiveContextReceipt:
-    """Return origin-scoped non-navigational sighting summaries for proactive speech."""
+def proactive_spatial_recall_receipt(
+    owner: Any, robot_id: str, *, captured_since_us: int | None = None,
+) -> ProactiveContextReceipt:
+    """Return origin-scoped sightings; a capture floor requires a current camera stamp."""
     settings = getattr(owner, "settings", None)
     if (
         _is_hardware(settings)
@@ -1041,6 +1043,12 @@ def proactive_spatial_recall_receipt(owner: Any, robot_id: str) -> ProactiveCont
     camera_grant = getattr(settings, "camera_consent_generation", 0)
     host_boot = getattr(spatial, "host_boot_id", None)
     hardware = _is_hardware(settings)
+    require_capture = captured_since_us is not None
+    # The first simulated Camera regrant can advance time without changing generation.
+    capture_floor_us = (
+        captured_since_us if captured_since_us is not None
+        else int(getattr(settings, "camera_consent_started_at", 0) * 1_000_000)
+    )
     seen: dict[str, dict[str, object]] = {}
     newer_not_seen: dict[str, float] = {}
     observations = []
@@ -1051,13 +1059,21 @@ def proactive_spatial_recall_receipt(owner: Any, robot_id: str) -> ProactiveCont
             or ev.origin_id != origin_id
             or (ev.epoch is not None and ev.epoch != epoch)
             or (ev.host_boot_id is not None and ev.host_boot_id != host_boot)
+            or (ev.camera_grant is not None and (
+                type(ev.camera_grant) is not int or ev.camera_grant != camera_grant
+            ))
             or (hardware and (
                 not valid_object_evidence(ev)
-                or ev.camera_grant != camera_grant
                 or ev.camera_boot != getattr(rstate, "camera_boot", None)
             ))
             or not is_nonnegative_finite_number(ev.seen_at_wall_s)
         ):
+            continue
+        captured_us = ev.captured_us if ev.camera_grant is not None else None
+        if type(captured_us) is int:
+            if (require_capture or not hardware) and captured_us < capture_floor_us:
+                continue
+        elif require_capture:
             continue
         observations.append(ev)
 

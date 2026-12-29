@@ -1032,8 +1032,8 @@ class KokoroHeadSpeaker:
             # fabricated acoustic ACK cannot certify this robot received
             # its queued Opus. The session owner will request STOP.
             raise RuntimeError("Speech transmission receipt missing matching head identity")
-        # Confirmed only when the bridge reports explicit completion or the
-        # authenticated head's monotonic playback_completed_seq strictly advances.
+        # A bridge flag or a head-wide counter advance can inform generic feedback,
+        # but neither identifies this utterance. Keep its receipt transmission-only.
         if isinstance(robot_id, str) and robot_id:
             before_seq = before_state[0] if before_state is not None else None
             before_boot = before_state[1] if before_state is not None else None
@@ -1064,13 +1064,3 @@ class KokoroHeadSpeaker:
                 confirmed = False
             if self._active_utterance.get(robot_id) == utt_id:
                 self._last_playback_confirmed[robot_id] = confirmed
-                self._last_playback_receipt[robot_id] = PlaybackReceipt(
-                    utterance_id=utt_id,
-                    robot_id=robot_id,
-                    device_id=robot.device_id,
-                    boot_id=before_boot,
-                    before_seq=before_seq,
-                    after_seq=None,
-                    status="completed" if confirmed else "uncertain",
-                    confirmed=confirmed,
-                )

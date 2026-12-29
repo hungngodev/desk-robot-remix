@@ -531,7 +531,7 @@ async def test_ollama_proactive_uses_real_json_schema_and_one_model_call():
     from desk_robot.proactive_brain import ACTIVE_TOOLS
 
     settings = SimpleNamespace(
-        model_endpoint=ModelEndpointConfig(url="http://ollama.local:11434", model="local"),
+        model_endpoint=ModelEndpointConfig(url="http://127.0.0.1:11434", model="local"),
     )
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(handle)

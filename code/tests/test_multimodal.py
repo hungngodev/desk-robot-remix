@@ -5732,3 +5732,166 @@ async def test_malformed_ollama_look_returns_provider_unavailable_and_can_retry(
                 assert len(questions) == 4
         finally:
             await visual.close()
+
+
+@pytest.mark.parametrize("scene_backend", ["auto", "local_vlm"])
+@pytest.mark.parametrize(
+    ("endpoint", "local"),
+    [
+        ("http://127.0.0.1:11434", True),
+        ("http://[::1]:11434", True),
+        ("http://localhost:11434", True),
+        ("http://desk-model.local:11434", False),
+        ("https://configured-planner.invalid", False),
+    ],
+)
+async def test_runtime_local_scene_keeps_camera_out_of_nonlocal_endpoint(
+    settings, tokens, monkeypatch, scene_backend, endpoint, local,
+):
+    import base64
+    from unittest.mock import AsyncMock
+
+    from desk_robot import runtime
+    from desk_robot.api import create_app
+    from desk_robot.simulator import SimulatedHead, SimulatedSpeaker
+
+    settings.mode = "hardware"
+    settings.camera_enabled = settings.voice_vision_tools_enabled = True
+    settings.scene_backend = scene_backend
+    settings.model_endpoint_url = endpoint
+    settings.model_name = "fixture-planner"
+    settings.vision_model = "fixture-vision"
+    rid = settings.robots[0].id
+    head = SimulatedHead(rid)
+    head.status = head.aux_status = None
+    before = image(color="white")
+    after = image(color="white", square=True)
+    head.snapshot = AsyncMock(return_value=after)
+    observed = []
+    background_finished = asyncio.Event()
+
+    def model(request):
+        assert str(request.url) == endpoint + "/api/chat"
+        body = json.loads(request.content)
+        images = [
+            base64.b64decode(encoded, validate=True)
+            for message in body["messages"] for encoded in message.get("images", [])
+        ]
+        observed.append((body["model"], images))
+        if body["model"] == settings.model_name:
+            return httpx.Response(200, json={"message": {"content": "An ordinary answer."}})
+        reply = (
+            {"answer": "There is a dark square.", "confidence": .95, "visually_supported": True}
+            if len(images) == 1 else {"notable": False}
+        )
+        return httpx.Response(200, json={"message": {"content": json.dumps(reply)}})
+
+    async def wait_for_frame(*args, **kwargs):
+        background_finished.set()
+        await asyncio.Event().wait()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model)) as provider:
+        monkeypatch.setattr(
+            runtime, "httpx", SimpleNamespace(AsyncClient=lambda **_: provider),
+        )
+        owner = runtime.Runtime(
+            settings, heads={rid: head}, speaker=SimulatedSpeaker(), vision=object(),
+        )
+        visual = owner.multimodal
+        visual.stream_owns_camera = lambda _: True
+        visual.wait_for_proactive_frame = wait_for_frame
+        app = create_app(settings, runtime=owner)
+        app.state.runtime = owner
+        app.state.operator_token = tokens["DESK_ROBOT_API_TOKEN"]
+        app.state.tool_token = tokens["DESK_ROBOT_TOOL_TOKEN"]
+        headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+        try:
+            assert await owner.conversation.chat.reply([
+                {"role": "user", "content": "Say an ordinary greeting."},
+            ]) == "An ordinary answer."
+            assert owner.memory.remember(
+                rid, "fixture-memory", "A brass compass in a drawer.",
+                kind="user_fact", source_robot=rid, witnessed=True,
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://mac.invalid",
+                headers=headers,
+            ) as mac:
+                status = await mac.get(f"/v1/pet/{rid}/vision-status")
+                look = await mac.post(
+                    f"/v1/pet/{rid}/look", json={"question": "What square can you see?"},
+                )
+            assert status.status_code == 200
+            owner.pet.start(rid)
+            for frame in (before, after, after):
+                visual.hub.offer(rid, frame, time.monotonic(), source="sensor")
+            if owner.pet.states[rid].task is not None:
+                await asyncio.wait_for(background_finished.wait(), 3)
+            expected = [(settings.model_name, [])]
+            if local:
+                assert look.status_code == 200, look.text
+                assert look.json()["answer"] == "There is a dark square."
+                admitted_before, admitted_after = _prepare(before)[0], _prepare(after)[0]
+                expected.extend([
+                    (settings.vision_model, [admitted_after]),
+                    (settings.vision_model, [admitted_before, admitted_after]),
+                ])
+            else:
+                assert [(name, len(frames)) for name, frames in observed] == [
+                    (settings.model_name, 0),
+                ]
+                assert look.status_code == 409, look.text
+                assert "observation_unavailable" in look.json()["error"]
+                assert owner.pet.states[rid].task is None
+                head.snapshot.assert_not_awaited()
+            assert status.json()["multimodal_model_configured"] is local
+            assert observed == expected
+            assert owner.memory.get_episode(rid, "fixture-memory").summary == (
+                "A brass compass in a drawer."
+            )
+        finally:
+            await owner.close()
+
+
+@pytest.mark.parametrize("scene_backend", ["auto", "local_vlm"])
+@pytest.mark.parametrize(
+    "endpoint", ["http://desk-model.local:11434", "https://configured-planner.invalid"],
+)
+async def test_virtual_configured_remote_planner_does_not_report_vision_ready(
+    settings, tokens, monkeypatch, scene_backend, endpoint,
+):
+    from desk_robot import runtime
+    from desk_robot.api import create_app
+    from desk_robot.simulator import SimulatedSpeaker
+
+    settings.virtual_interactive = True
+    settings.camera_enabled = settings.mic_enabled = True
+    settings.scene_backend = scene_backend
+    settings.model_endpoint_url = endpoint
+    settings.vision_model = "fixture-vision"
+    rid = settings.robots[0].id
+
+    def unexpected_request(request):
+        pytest.fail(f"Availability check called a model: {request.url.path}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(unexpected_request)) as provider:
+        monkeypatch.setattr(
+            runtime, "httpx", SimpleNamespace(AsyncClient=lambda **_: provider),
+        )
+        owner = runtime.Runtime(settings, speaker=SimulatedSpeaker(), vision=object())
+        app = create_app(settings, runtime=owner)
+        app.state.runtime = owner
+        app.state.operator_token = tokens["DESK_ROBOT_API_TOKEN"]
+        app.state.tool_token = tokens["DESK_ROBOT_TOOL_TOKEN"]
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://mac.invalid",
+                headers={"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]},
+            ) as mac:
+                response = await mac.get(f"/v1/pet/{rid}/permissions")
+            assert response.status_code == 200, response.text
+            media = response.json()["media"]
+            assert media["camera_available"] and media["mic_available"], media
+            assert media["typed_chat_available"] and not media["vision_available"], media
+        finally:
+            await owner.close()

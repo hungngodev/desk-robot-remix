@@ -69,17 +69,17 @@ One unified endpoint configuration replaces separate local/cloud provider stacks
 
 | Field | Default | Notes |
 | --- | --- | --- |
-| `model_endpoint_url` | `http://127.0.0.1:11434` | Loopback Ollama default (`is_local_endpoint` allows only `localhost`, `127.0.0.1`, `::1`, or `*.local`). |
+| `model_endpoint_url` | `http://127.0.0.1:11434` | Loopback Ollama default. LAN hosts such as `*.local` remain usable, but do not receive private context. |
 | `model_api_format` | `ollama` | `ollama` or `openai` (OpenAI-compatible `/v1/chat/completions`). |
 | `model_api_key_env` | `None` | Optional env var name for an authenticated endpoint. Never store keys in TOML or Git. |
 
 ### Remote-URL privacy fence
 
-Whenever `model_endpoint_url` resolves to a **non-loopback host**, `redact_context_for_endpoint()` and `pet_brain.py` strip outbound personal data before calling the model:
+For model endpoints other than this machine’s loopback addresses, `redact_context_for_endpoint()` and `pet_brain.py` strip private saved context before calling the model:
 - **Blocked keys (`PRIVATE_CONTEXT_KEYS`):** `mac_attention_advisory`, `preferences`, `habits`, `ideas`, `memories`, `standing_intents`, `memory_recall`, `historical_context`, `reminders`, `operator_curated_preferences`, `mac_context`, `interaction_cues`.
 - **Q21 local recall on remote endpoints:** when a turn invokes `recall` (or asks about saved local memory) while using a non-loopback endpoint, retrieval runs strictly on local SQLite and returns the grounded local answer directly without forwarding recalled memory text, tool traces, or spoken readbacks into subsequent remote turns.
 - **No silent switching:** if the configured endpoint is unreachable, due reminders remain pending and the pet stays honest (`provider unavailable`). Never fall back to another endpoint.
-- **Background camera stays local:** no passive media streaming.
+- **Camera inference stays on loopback:** explicit Look and background scene comparison require a loopback model endpoint. A LAN or other non-loopback endpoint can still handle text, but never receives camera frames.
 
 ## Memory, Standing-Intent CAS & Linked Forgetting
 

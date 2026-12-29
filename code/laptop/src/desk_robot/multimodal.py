@@ -1594,7 +1594,7 @@ class MultimodalOrchestrator:
     """Adapt real Xiaozhi audio events and head JPEGs into one Mac VLM owner."""
 
     def __init__(self, settings: "Settings", heads: dict[str, "Head"],
-                 scene: "OllamaScene", inference_lock: asyncio.Lock):
+                 scene: OllamaScene | None, inference_lock: asyncio.Lock):
         self.settings = settings
         # One observed camera grant per pet. A rapid OFF/ON must invalidate
         # cached JPEGs once without clearing valid frames from the new grant.
@@ -1711,7 +1711,9 @@ class MultimodalOrchestrator:
                 self.hub.frames[robot_id][-1].received_at
                 if self.hub.frames[robot_id] else None
             ),
-            "multimodal_model_configured": bool(self.settings.vision_model.strip()),
+            "multimodal_model_configured": (
+                self.scene is not None and bool(self.settings.vision_model.strip())
+            ),
             "source_exposure_time_verified": False,
             "physical_vad_video_sync_verified": False,
             "motor_authorized": False,
@@ -2908,8 +2910,10 @@ class MultimodalOrchestrator:
     def _validate_look(self, robot_id: str, question: str) -> int | None:
         self.hub._check(robot_id)
         if (not self.settings.voice_vision_tools_enabled
-                or not self.settings.vision_model):
+                or not self.settings.vision_model.strip()):
             raise ValueError("Enable local voice vision and install a vision model")
+        if self.scene is None:
+            raise RuntimeError("observation_unavailable: vision needs a local model endpoint")
         # A newly granted question must never borrow a JPEG buffered under
         # the previous grant, even if no camera task saw the brief opt out.
         self._camera_grant_valid(
