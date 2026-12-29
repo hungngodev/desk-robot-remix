@@ -61,10 +61,13 @@ from desk_robot_omni_mac import (
 from desk_robot_omni_readonly import (
     PLANNER_SOURCE,
     READONLY_BATCH_MAX_AGE_S,
+    SampleDeadline,
+    SampleEntry,
     _TurnReads,
     _WakeupQueue,
     build_grounded_readonly_fact,
     check_batch_elapsed_s,
+    direct_ambient_fields,
     filter_fresh_facts_for_speech,
     format_tool_dialogue_context,
     is_planner_error_result,
@@ -84,10 +87,10 @@ from desk_robot_voice_intents import (
 )
 from desk_robot_voice_intents import (
     addressed_to_other_pet,
+    aux_pressure_only,
     continuous_clock_supported,
     continuous_monotonic,
     elapsed_with_sleep,
-    fuel_sample_fresh,
     native_readonly_requests_with_capacity,
     native_tool_speech_violates_facts,
     pack_grounded_facts,
@@ -808,7 +811,7 @@ class NativeOmniSession:
         # Retain the exact reading with its clocks, outside prompt data. AUX
         # fuel expiry may copy the outer fact, but keeps the nested readings.
         self._turn_sample_times: dict[
-            tuple[int, int], dict[int, tuple[dict, tuple[float, float, float]]]
+            tuple[int, int], dict[int, SampleEntry]
         ] = {}
         self.native_spoken_context_delivered = 0
         self.native_spoken_context_dropped = 0
@@ -1776,7 +1779,7 @@ class NativeOmniSession:
         *, require_private_consent: bool = False,
         require_live_consent: bool = False,
         expected_private_memory_generation: int | None = None,
-        omit_bmp280: bool = False,
+        omit_ambient: frozenset[str] = frozenset(),
     ) -> str:
         """Read real transient sensor, speech and vision context from Mac.
 
@@ -1798,8 +1801,8 @@ class NativeOmniSession:
             return ""
         try:
             headers = {"Authorization": f"Bearer {self.token}"}
-            if omit_bmp280:
-                headers["X-Desk-Robot-Omit-BMP280"] = "1"
+            if omit_ambient:
+                headers["X-Desk-Robot-Omit-Ambient"] = ",".join(sorted(omit_ambient))
             async with http.get(
                 _pet_coordinator_url(self.robot, "interaction-context"),
                 headers=headers,
@@ -1891,29 +1894,21 @@ class NativeOmniSession:
             )
             self._queue_sent_text(response_id, spoken_text[:200])
 
-    def _fuel_deadlines_expired(
-        self, deadlines: list[tuple[float, float, float]],
-    ) -> bool:
+    def _sample_deadlines_expired(self, deadlines: list[SampleDeadline]) -> bool:
         if not deadlines:
             return False
         now_mono = time.monotonic()
         now_cont = continuous_monotonic()
-        return any(
-            not fuel_sample_fresh(
-                source_age_s, started_mono, started_cont,
-                now_mono=now_mono, now_cont=now_cont,
-            )
-            for source_age_s, started_mono, started_cont in deadlines
-        )
+        return any(not deadline.fresh(now_mono, now_cont) for deadline in deadlines)
 
     @staticmethod
     def _fresh_facts_for_speech(
         facts: list[dict],
-        sample_times: dict[int, tuple[dict, tuple[float, float, float]]],
-    ) -> tuple[list[dict], list[tuple[float, float, float]]]:
-        """Keep the unavailable fact even when the gauge was the only requested read."""
+        sample_times: dict[int, SampleEntry],
+        *, pressure_only: bool = False,
+    ) -> tuple[list[dict], list[SampleDeadline]]:
         return filter_fresh_facts_for_speech(
-            facts, sample_times,
+            facts, sample_times, pressure_only=pressure_only,
             now_mono=time.monotonic(), now_cont=continuous_monotonic(),
         )
 
@@ -1949,13 +1944,15 @@ class NativeOmniSession:
         live_scene = await self._current_tool_scene(
             http, epoch, request_turn, require_private_consent=private_facts,
             expected_private_memory_generation=expected_revision,
-            omit_bmp280=any("bmp280" in fact for fact in facts),
+            omit_ambient=direct_ambient_fields(facts),
         )
         if (not self._tool_head_current() or self.closed
                 or self._tool_speech_turn != (epoch, request_turn)):
             return
         # The scene check can outlive a reading. Use the original receipts, not a new clock.
-        facts, fresh_fuel_deadlines = self._fresh_facts_for_speech(facts, sample_times)
+        facts, fresh_sample_deadlines = self._fresh_facts_for_speech(
+            facts, sample_times, pressure_only=aux_pressure_only(transcript),
+        )
         previous_dialogue = self._tool_dialogue_context(time.monotonic())
         try:
             packed_facts = pack_grounded_facts(facts, limit=1800)
@@ -2010,7 +2007,7 @@ class NativeOmniSession:
             if (not self._tool_head_current() or self.closed or not self.connected
                     or self._tool_speech_turn != (epoch, request_turn)):
                 return
-            if self._fuel_deadlines_expired(fresh_fuel_deadlines):
+            if self._sample_deadlines_expired(fresh_sample_deadlines):
                 self.native_tool_speech_errors += 1
                 return
             if native_tool_speech_violates_facts(generated_text, facts):
@@ -2036,7 +2033,7 @@ class NativeOmniSession:
                 if (not self._tool_head_current()
                         or self._tool_speech_turn != (epoch, request_turn)):
                     return
-                if self._fuel_deadlines_expired(fresh_fuel_deadlines):
+                if self._sample_deadlines_expired(fresh_sample_deadlines):
                     self.native_tool_speech_errors += 1
                     return
                 await self._put_outgoing(response_id, pcm[offset:offset + 9600])

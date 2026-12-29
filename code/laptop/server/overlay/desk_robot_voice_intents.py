@@ -744,6 +744,27 @@ def native_readonly_requests(
     )[0]
 
 
+def aux_pressure_only(question: str) -> bool:
+    """Omit incidental climate only for a complete explicit pressure-only read."""
+    if native_readonly_request(question) != ("aux-status", {}):
+        return False
+    spoken = _addressed_request_text(
+        " ".join(question.split()), robot_name=None, fleet_names=(),
+    )
+    if spoken is None:
+        return False
+    # Recognizing pressure somewhere in a compound request is not enough:
+    # an additional clause may ask about climate without naming the sensor.
+    return re.fullmatch(
+        r"(?:please )?(?:(?:can|could|would|will) you (?:please )?)?"
+        r"(?:check|read|show(?: me)?|tell(?: me)?|what is|what's) "
+        r"(?:(?:your|the|current|measured|sensor) )*"
+        r"(?:pressure|bmp280(?: pressure)?)(?: reading)?"
+        rf"(?:,? not (?:the |your |my )?{_POWER_TARGET})?(?: please)?",
+        spoken.strip(" ?!.,"),
+    ) is not None
+
+
 def join_look_questions(first: dict, second: dict) -> dict[str, str] | None:
     """One camera read may cover two targets, but never clip either question."""
     rule = _INTENT_RULES["look"]
@@ -997,13 +1018,12 @@ def _ground_aux_status(result: dict) -> dict | None:
     if (climate.get("valid") is True
             and _measured(temp, -4500, 13000)
             and _measured(humidity, 0, 10000)
-            and (climate.get("age_ms") is None
-                 or _measured(climate["age_ms"], 0, 999))):
-        reading = {"temp_centi": temp, "humidity_centi": humidity}
-        age = climate.get("age_ms")
-        if _measured(age, 0, 999):
-            reading["age_ms"] = age
-        observed["sht41"] = reading
+            and _measured(climate.get("seq"), 1, 0xffffffff)
+            and _measured(climate.get("age_ms"), 0, 999)):
+        observed["sht41"] = {
+            "temp_centi": temp, "humidity_centi": humidity,
+            "age_ms": climate["age_ms"],
+        }
     bmp = result.get("bmp280")
     prox = result.get("proximity")
     if (isinstance(bmp, dict) and bmp.get("valid") is True
