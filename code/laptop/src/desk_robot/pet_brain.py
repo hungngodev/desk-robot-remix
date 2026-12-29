@@ -847,8 +847,38 @@ async def _execute_local_recall(
     spatial_recall_payload: dict[str, object] | None = None
     spatial = getattr(host, "spatial", None)
     if include_spatial:
+        spatial_receipt = None
+        reports = []
         if scope == "spatial":
             spatial_receipt = proactive_spatial_recall_receipt(host, robot_id)
+        else:
+            rstate = (
+                getattr(spatial, "states", {}).get(robot_id)
+                if spatial is not None else None
+            )
+            if rstate is not None:
+                # User reports are not camera sightings and retain their separate source.
+                reports = [
+                    {"label": ev.label[:64], "source": "user_reported"}
+                    for ev in getattr(rstate, "observations", ())
+                    if getattr(ev, "source", None) == "user_reported" and ev.label
+                ]
+            if (
+                spatial is not None
+                and host.settings.camera_enabled
+                and (
+                    host.settings.mode != "hardware"
+                    or host.settings.voice_vision_tools_enabled
+                )
+            ):
+                try:
+                    spatial_receipt = proactive_spatial_recall_receipt(
+                        host, robot_id,
+                        captured_since_us=int(host.settings.camera_consent_started_at * 1_000_000),
+                    )
+                except Exception:
+                    pass
+        if spatial_receipt is not None:
             spatial_data = spatial_receipt.get("data", {}).get("spatial_recall")
             if isinstance(spatial_data, Mapping):
                 spatial_recall_payload = dict(spatial_data)
@@ -860,30 +890,9 @@ async def _execute_local_recall(
                     for item in spatial_data.get("sightings", ())
                     if isinstance(item, Mapping) and item.get("label")
                 ]
-        else:
-            rstate = (
-                getattr(spatial, "states", {}).get(robot_id)
-                if spatial is not None else None
-            )
-            if rstate is not None:
-                for ev in tuple(getattr(rstate, "observations", ()))[-5:]:
-                    label = getattr(ev, "label", None)
-                    if label:
-                        sightings.append({
-                            "label": str(label)[:64],
-                            "source": str(getattr(ev, "source", "unknown"))[:32],
-                        })
-            if spatial is not None and (
-                host.settings.mode != "hardware"
-                or getattr(host.settings, "voice_vision_tools_enabled", False)
-            ):
-                try:
-                    spatial_receipt = proactive_spatial_recall_receipt(host, robot_id)
-                    spatial_data = spatial_receipt.get("data", {}).get("spatial_recall")
-                    if isinstance(spatial_data, Mapping):
-                        spatial_recall_payload = dict(spatial_data)
-                except Exception:
-                    pass
+        remaining = 5 - len(sightings)
+        if remaining > 0:
+            sightings.extend(reports[-remaining:])
 
     out: dict[str, object] = {
         "op": "search",
@@ -914,10 +923,16 @@ def _synthesize_local_recall_reply(data: Mapping[str, object]) -> str:
             parts.append(f"From local memory: {snippet}")
     if isinstance(intents, list) and intents:
         parts.append(f"Active reminders: {len(intents)}.")
-    if isinstance(sightings, list) and sightings:
-        labels = ", ".join(str(s.get("label", "")) for s in sightings[:3] if s.get("label"))
-        if labels:
-            parts.append(f"Recent sightings: {labels}.")
+    if isinstance(sightings, list):
+        for source, heading in (
+            ("camera_seen", "Recent sightings"), ("user_reported", "User-reported"),
+        ):
+            labels = [
+                str(s["label"]) for s in sightings
+                if s.get("source") == source and s.get("label")
+            ][:3]
+            if labels:
+                parts.append(f"{heading}: {', '.join(labels)}.")
     return " ".join(parts) if parts else "I checked local memory and found nothing matching."
 
 
@@ -1275,9 +1290,9 @@ def build_active_tool_registry(
             host, robot_id, call.arguments, turn, exclude_event_id=exclude_id,
         )
         if grant is not None:
-            has_spatial_data = bool(
-                local_data.get("sightings")
-                or (local_endpoint and local_data.get("spatial_recall"))
+            spatial_data = local_data.get("spatial_recall")
+            has_spatial_data = isinstance(spatial_data, Mapping) and bool(
+                spatial_data.get("sightings")
             )
             retain[call.call_id] = lambda: grant(has_spatial_data)
         if not local_endpoint:
@@ -2113,7 +2128,10 @@ async def run_brain_turn(
                     host, robot_id, {"op": "search"}, active_turn,
                 )
                 reply_text = _synthesize_local_recall_reply(local_data)
-                has_sightings = bool(local_data.get("sightings"))
+                spatial_data = local_data.get("spatial_recall")
+                has_sightings = isinstance(spatial_data, Mapping) and bool(
+                    spatial_data.get("sightings")
+                )
                 private_reply = True
             except Exception as exc:
                 reply_text = f"Local memory is unavailable right now ({type(exc).__name__})."
