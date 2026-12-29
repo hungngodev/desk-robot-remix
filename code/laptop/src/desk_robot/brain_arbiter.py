@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -1022,34 +1022,83 @@ def proactive_battery_claim_violates_receipt(
 def speech_claim_violates_receipt(
     text: str, receipt: Mapping[str, object] | None, *, require_all_percentages: bool,
 ) -> bool:
+    return _speech_claim_fields(
+        text, _validated_receipt_power_bounds(receipt),
+        require_all_percentages=require_all_percentages,
+    ) is None
+
+
+def power_claim_receipts(
+    text: str,
+    attempts: Sequence[tuple[str, Mapping[str, object] | None]],
+    *,
+    current: Callable[[Mapping[str, object]], bool],
+) -> tuple[tuple[Mapping[str, object], ...], Mapping[str, object] | None] | None:
+    """Resolve spoken measurements to their actual owners, in acquisition order.
+
+    Find each newest validated field BEFORE checking its latest source attempt
+    and clock. A failed, missing-field or expired superseding reading must not
+    revive an older conflicting value. Return the percentage owner separately
+    for the existing qualitative charge grant.
+    """
+    bounds: list[float | None] = [None, None, None]
+    owners: list[tuple[str, int, Mapping[str, object]] | None] = [None, None, None]
+    latest: dict[str, int] = {}
+    for attempt, (target, receipt) in enumerate(attempts):
+        latest[target] = attempt
+        if receipt is None:
+            continue
+        for i, value in enumerate(_validated_receipt_power_bounds(receipt)):
+            if value is not None:
+                bounds[i], owners[i] = value, (target, attempt, receipt)
+    for i, owner in enumerate(owners):
+        if owner is not None and (
+            latest[owner[0]] != owner[1] or not current(owner[2])
+        ):
+            bounds[i], owners[i] = None, None
+    fields = _speech_claim_fields(text, bounds, require_all_percentages=False)
+    if fields is None:
+        return None
+    required = tuple(
+        owner[2] for i, owner in enumerate(owners) if i in fields and owner is not None
+    )
+    return required, owners[0][2] if owners[0] is not None else None
+
+
+def _speech_claim_fields(
+    text: str, bounds: Sequence[float | None], *, require_all_percentages: bool,
+) -> set[int] | None:
+    """Return measurement fields required by an accepted claim, else None."""
     if not isinstance(text, str):
-        return True
+        return None
     normalized = " ".join(text.split())
+    fields: set[int] = set()
     if not normalized:
-        return False
-    expected_pct, expected_mv, expected_rh = _validated_receipt_power_bounds(receipt)
+        return fields
+    expected_pct, expected_mv, expected_rh = bounds
     has_power_term = bool(_POWER_TERM_RE.search(normalized))
     if (
         has_power_term
         and _QUALIFIED_BATTERY_CLAIM_RE.search(normalized)
         and not _QUALIFICATION_NEGATION_RE.search(normalized)
     ):
-        return True
+        return None
     voltage_claims: list[tuple[float, str]] = []
     for pattern in (_DIGIT_VOLTAGE_RE, _WORD_VOLTAGE_RE):
         for match in pattern.finditer(normalized):
             value, _ = _claim_number(match)
             if value is None:
-                return True
+                return None
             voltage_claims.append((value, match.group(2).lower()))
     for val, unit in voltage_claims:
+        fields.add(1)
         if expected_mv is None:
-            return True
+            return None
         if unit.startswith("m"):
             if abs(val - expected_mv) > 0.5:
-                return True
+                return None
         elif abs(val * 1000.0 - expected_mv) > 10.0:
-            return True
+            return None
     for pattern in (_DIGIT_PERCENT_RE, _WORD_PERCENT_RE):
         for match in pattern.finditer(normalized):
             value, start = _claim_number(match)
@@ -1061,12 +1110,13 @@ def speech_claim_violates_receipt(
                 or _POWER_PERCENT_SUFFIX_RE.match(normalized, match.end())
             ):
                 continue
+            fields.add(2 if humidity else 0)
             expected = expected_rh if humidity else expected_pct
             if value is None or not 0 <= value <= 100:
-                return True
+                return None
             if expected is None or abs(value - expected) > 0.55:
-                return True
-    return False
+                return None
+    return fields
 
 
 def proactive_unverified_action_claim(

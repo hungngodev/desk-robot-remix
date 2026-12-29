@@ -815,7 +815,8 @@ class ActiveToolRegistry:
         writes = [c for c in bound if c.name not in READ_ONLY_ACTIVE_TOOLS]
         if reads and (owner_current is None or owner_current()):
             tasks = []
-            for call in reads:
+
+            def start_read(call: ToolCall) -> asyncio.Task[ToolResult]:
                 task = asyncio.create_task(
                     self._run_one(
                         call,
@@ -827,11 +828,41 @@ class ActiveToolRegistry:
                     )
                 )
                 turn_state.register_task(call.call_id, task)
-                tasks.append(task)
+                return task
+
+            # Status and AUX share the pet's one bounded head-read owner. Other
+            # read-only tools do not use that owner and can run concurrently.
+            head_reads = [
+                call for call in reads
+                if call.name == "inspect"
+                and call.arguments.get("target") in ("status", "aux_status")
+            ]
+            if len(head_reads) < 2:
+                head_reads = []
+
+            async def read_head_in_order() -> tuple[ToolResult, ...]:
+                group: list[ToolResult] = []
+                for call in head_reads:
+                    if call.turn_generation != turn_state.generation:
+                        break
+                    outcome = await start_read(call)
+                    group.append(outcome)
+                    if outcome.status == "canceled":
+                        break
+                return tuple(group)
+
+            for call in reads:
+                if call not in head_reads:
+                    tasks.append(start_read(call))
+            if head_reads:
+                tasks.append(asyncio.create_task(read_head_in_order()))
             outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+            accepted: dict[str, ToolResult] = {}
             for outcome in outcomes:
-                if isinstance(outcome, ToolResult) and turn_state.accept_result(outcome):
-                    results.append(outcome)
+                for result in outcome if isinstance(outcome, tuple) else (outcome,):
+                    if isinstance(result, ToolResult) and turn_state.accept_result(result):
+                        accepted[result.call_id] = result
+            results.extend(accepted[call.call_id] for call in reads if call.call_id in accepted)
         for call in writes:
             if call.turn_generation != turn_state.generation or (
                 owner_current is not None and not owner_current()

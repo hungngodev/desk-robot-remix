@@ -4620,6 +4620,7 @@ class PetController:
         non_focus_exempt: bool,
         newer_human_turn: Callable[[], bool],
         evidence: ProactiveEvidence | None = None,
+        head_receipts: Sequence[tuple[str, Mapping[str, object] | None]] = (),
     ) -> str | None:
         spoken_history = (
             getattr(self.multimodal.hub, "spoken_history", {}).get(robot_id, ())
@@ -4664,6 +4665,7 @@ class PetController:
             now_mono=time.monotonic(),
             now_wall=time.time(),
             evidence=evidence,
+            head_receipts=head_receipts,
             dedup_window_s=dedup_window_s,
             max_utterance_chars=getattr(constraints, "max_utterance_chars", None),
         )
