@@ -473,25 +473,16 @@ def test_response_style_order_uses_durable_floor_not_wall_time(tmp_path):
     assert style(reopened, peer) == peer_before
 
 
-def test_old_habit_database_can_learn_and_forget_after_upgrade(tmp_path):
+def test_current_habit_database_can_learn_and_forget_after_reopen(tmp_path):
     root = tmp_path / "memory"
     store = MemoryStore(root, [_RID])
-    with store._connect(_RID) as db:
-        db.execute("DROP TABLE learned_habits")
-        db.execute("""CREATE TABLE learned_habits (
-            robot_id TEXT NOT NULL, key TEXT NOT NULL, value_json TEXT NOT NULL,
-            source TEXT NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY (robot_id, key)
-        )""")
-        db.execute(
-            "INSERT INTO learned_habits VALUES (?, 'tempo', '3', 'manual', 10)",
-            (_RID,),
-        )
-    upgraded = MemoryStore(root, [_RID])
-    upgraded.record_outcome(
+    store.set_habit(_RID, "tempo", 3, source="manual", now=10)
+    reopened = MemoryStore(root, [_RID])
+    reopened.record_outcome(
         _RID, event_id="note", chosen_action="speak", outcome="spoken_confirmed", cue="hi",
     )
-    upgraded.attach_outcome_feedback(_RID, event_id="note", feedback="helpful")
-    assert _signal(upgraded) == {"signal": "positive", "event_id": "note"}
+    reopened.attach_outcome_feedback(_RID, event_id="note", feedback="helpful")
+    assert _signal(reopened) == {"signal": "positive", "event_id": "note"}
     reopened = MemoryStore(root, [_RID])
     reopened.forget_linked_context(_RID, event_ids=("note",))
     assert {h.key: h.value for h in reopened.list_habits(_RID)} == {"tempo": 3}

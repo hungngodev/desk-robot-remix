@@ -34,7 +34,7 @@ from desk_robot.speech_adapters import KokoroHeadSpeaker, ModelDecisionError
 from desk_robot.vision import SceneChange
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from standing_cue_fixture import match_stored_standing_cue
+from standing_cue_fixture import match_stored_standing_cue, seed_witness
 from test_spatial_runtime_integration import SpatialHead, _seed_safe_grid
 
 
@@ -363,59 +363,42 @@ async def test_reminder_scope_persists_migrates_and_cascades_on_forget(tmp_path)
         await pet.close()
 
 
-@pytest.mark.parametrize("has_scope", [False, True])
-def test_existing_standing_intents_table_migrates_scope_and_revision(tmp_path, has_scope):
-    mem_dir = tmp_path / "legacy_mem"
-    mem_dir.mkdir(parents=True)
-    db_path = mem_dir / "robot-01.sqlite3"
-    conn = sqlite3.connect(db_path)
-    scope_column = ", scope TEXT NOT NULL DEFAULT 'private'" if has_scope else ""
-    conn.execute(
-        f"""CREATE TABLE standing_intents (
-               id TEXT PRIMARY KEY,
-               robot_id TEXT NOT NULL,
-               trigger_kind TEXT NOT NULL,
-               trigger_query TEXT NOT NULL,
-               message TEXT NOT NULL,
-               state TEXT NOT NULL,
-               deadline_at REAL,
-               attempt_id TEXT,
-               delivery_count INTEGER NOT NULL DEFAULT 0,
-               max_deliveries INTEGER NOT NULL DEFAULT 1,
-               checkin_count INTEGER NOT NULL DEFAULT 0,
-               source_event_id TEXT,
-               created_at REAL NOT NULL,
-               updated_at REAL NOT NULL
-               {scope_column}
-           )"""
-    )
-    values = (
-        "si_legacy1", "robot-01", "observation", "keys", "Grab keys",
-        "armed", None, None, 0, 1, 0, None, 100.0, 100.0,
-    )
-    if has_scope:
-        values = (
-            "si_legacy1", "robot-01", "observation", "keys", "Grab keys",
-            "ambiguous", None, "existing-attempt", 1, 2, 1, None, 100.0, 101.0, "shared",
-        )
-    marks = ",".join("?" for _ in values)
-    conn.execute(f"INSERT INTO standing_intents VALUES ({marks})", values)
-    conn.commit()
-    conn.close()
-
+@pytest.mark.parametrize("scope", ["private", "shared"])
+def test_current_standing_scope_and_revision_survive_reopen(tmp_path, scope):
+    mem_dir = tmp_path / "memory"
     store = MemoryStore(mem_dir, ["robot-01"])
-    migrated = store.get_standing_intent("si_legacy1")
-    assert migrated is not None and migrated.revision == 1
-    if has_scope:
-        assert (
-            migrated.scope, migrated.state, migrated.attempt_id,
-            migrated.delivery_count, migrated.max_deliveries, migrated.checkin_count,
-            migrated.updated_at,
-        ) == ("shared", "ambiguous", "existing-attempt", 1, 2, 1, 101.0)
+    rid = "robot-01"
+    if scope == "private":
+        intent = store.create_standing_intent(
+            rid, "observation", "keys", "Grab keys", now=100.0,
+        )
+        assert intent.scope == "private" and intent.state == "armed" and intent.revision == 1
     else:
-        assert migrated.scope == "private" and migrated.state == "armed"
-    reopened = MemoryStore(mem_dir, ["robot-01"])
-    assert reopened.get_standing_intent(migrated.id) == migrated
+        intent = store.create_standing_intent(
+            rid, "observation", "keys", "Grab keys",
+            now=100.0, max_deliveries=2, scope=scope,
+        )
+        first = store.claim_standing_intent(
+            intent, "first-attempt", source=seed_witness(store, rid, "keys"), now=101.0,
+        )
+        assert first is not None
+        delivered = store.mark_standing_intent_delivered(first, now=102.0)
+        assert delivered is not None
+        second = store.claim_standing_intent(
+            delivered, "second-attempt", source=seed_witness(store, rid, "keys"), now=103.0,
+        )
+        assert second is not None
+        ambiguous = store.mark_standing_intent_ambiguous(second, now=104.0)
+        assert ambiguous is not None
+        assert store.reserve_standing_intent_checkin(ambiguous, now=105.0) is not None
+        intent = store.get_standing_intent(intent.id)
+        assert intent is not None
+        assert (
+            intent.scope, intent.state, intent.attempt_id, intent.delivery_count,
+            intent.max_deliveries, intent.checkin_count, intent.updated_at, intent.revision,
+        ) == ("shared", "ambiguous", "second-attempt", 1, 2, 1, 105.0, 6)
+    reopened = MemoryStore(mem_dir, [rid])
+    assert reopened.get_standing_intent(intent.id) == intent
 
 
 # --- 4. Outcome event_id + POST /feedback + mixed feedback classification ---

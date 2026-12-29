@@ -879,16 +879,9 @@ async def test_input_permission_commit_failure_is_redacted_and_preserves_quiet(
 ):
     memory = await asyncio.to_thread(MemoryStore, tmp_path / "virtual-memory", ["robot-01"])
 
-    def old_quiet_row():
-        with memory._connect("robot-01") as db:
-            db.execute("DROP TABLE pet_settings")
-            db.execute(
-                "CREATE TABLE pet_settings(singleton INTEGER PRIMARY KEY CHECK(singleton=1), "
-                "manual_quiet INTEGER NOT NULL CHECK(manual_quiet IN (0,1)))"
-            )
-            db.execute("INSERT INTO pet_settings VALUES(1,1)")
-
-    await asyncio.to_thread(old_quiet_row)
+    await asyncio.to_thread(
+        memory.save_manual_quiet, "robot-01", True, can_commit=lambda: True,
+    )
 
     def fail_saves():
         with memory._connect("robot-01") as db:

@@ -1041,8 +1041,7 @@ class MemoryStore:
 
     def _initialize_database(self, robot: str) -> None:
         with self._connect(robot, initializing=True) as db:
-            # Serialize schema inspection, DDL, triggers and FTS rebuild.
-            # Otherwise competing initializers can both attempt ALTER TABLE.
+            # Serialize canonical DDL, triggers and the FTS rebuild.
             db.execute("BEGIN IMMEDIATE")
             self._initialize_episode_tables(db, robot)
             self._initialize_provenance_tables(db)
@@ -1062,22 +1061,6 @@ class MemoryStore:
                            CHECK(response_style_order >= 0)
                    )"""
             )
-            columns = {row[1] for row in db.execute("PRAGMA table_info(pet_settings)")}
-            if "camera_enabled" not in columns:
-                db.execute(
-                    "ALTER TABLE pet_settings ADD COLUMN camera_enabled "
-                    "INTEGER CHECK(camera_enabled IN (0,1))"
-                )
-            if "mic_enabled" not in columns:
-                db.execute(
-                    "ALTER TABLE pet_settings ADD COLUMN mic_enabled "
-                    "INTEGER CHECK(mic_enabled IN (0,1))"
-                )
-            if "response_style_order" not in columns:
-                db.execute(
-                    "ALTER TABLE pet_settings ADD COLUMN response_style_order "
-                    "INTEGER NOT NULL DEFAULT 0 CHECK(response_style_order >= 0)"
-                )
             row = db.execute(
                 "SELECT manual_quiet, camera_enabled, mic_enabled, response_style_order "
                 "FROM pet_settings WHERE singleton=1"
@@ -1133,25 +1116,6 @@ class MemoryStore:
                        )"""
         )
         self._bind_database_identity(db, robot)
-        # Older private databases lack nullable relay, edit provenance, or Petrov access columns.
-        cols = {row[1] for row in db.execute("PRAGMA table_info(memories)")}
-        if "native_heard_turn" not in cols:
-            db.execute("ALTER TABLE memories ADD COLUMN native_heard_turn TEXT")
-        if "relay_token" not in cols:
-            db.execute("ALTER TABLE memories ADD COLUMN relay_token TEXT")
-        if "operator_edited" not in cols:
-            db.execute(
-                "ALTER TABLE memories ADD COLUMN operator_edited INTEGER NOT NULL DEFAULT 0"
-            )
-        if "last_access_at" not in cols:
-            db.execute("ALTER TABLE memories ADD COLUMN last_access_at REAL")
-        if "access_count" not in cols:
-            db.execute(
-                "ALTER TABLE memories ADD COLUMN access_count INTEGER NOT NULL DEFAULT 1"
-            )
-        db.execute(
-            "UPDATE memories SET last_access_at = observed_at WHERE last_access_at IS NULL"
-        )
 
     @staticmethod
     def _initialize_provenance_tables(db: sqlite3.Connection) -> None:
@@ -1316,19 +1280,6 @@ class MemoryStore:
                          revision INTEGER NOT NULL DEFAULT 1 CHECK(revision > 0)
                        )"""
         )
-        intent_cols = {
-            row[1] for row in db.execute("PRAGMA table_info(standing_intents)")
-        }
-        if "scope" not in intent_cols:
-            db.execute(
-                "ALTER TABLE standing_intents "
-                "ADD COLUMN scope TEXT NOT NULL DEFAULT 'private'"
-            )
-        if "revision" not in intent_cols:
-            db.execute(
-                "ALTER TABLE standing_intents "
-                "ADD COLUMN revision INTEGER NOT NULL DEFAULT 1 CHECK(revision > 0)"
-            )
         db.execute(
             """CREATE INDEX IF NOT EXISTS standing_intents_robot_state
                        ON standing_intents(robot_id, state, deadline_at)"""
@@ -1349,9 +1300,6 @@ class MemoryStore:
                          reconsider_at REAL
                        )"""
         )
-        idea_cols = {row[1] for row in db.execute("PRAGMA table_info(short_lived_ideas)")}
-        if "reconsider_at" not in idea_cols:
-            db.execute("ALTER TABLE short_lived_ideas ADD COLUMN reconsider_at REAL")
         db.execute(
             """CREATE INDEX IF NOT EXISTS short_lived_ideas_robot_active
                        ON short_lived_ideas(robot_id, state, expires_at)"""
@@ -1408,10 +1356,6 @@ class MemoryStore:
                          PRIMARY KEY (robot_id, key)
                        )"""
         )
-        habit_cols = {row[1] for row in db.execute("PRAGMA table_info(learned_habits)")}
-        if "source_event_id" not in habit_cols:
-            # Older public event labels were truncated and cannot prove ownership.
-            db.execute("ALTER TABLE learned_habits ADD COLUMN source_event_id TEXT")
         db.execute(
             """CREATE TABLE IF NOT EXISTS pet_behavior_revisions (
                          revision INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1423,14 +1367,6 @@ class MemoryStore:
                          created_at REAL NOT NULL
                        )"""
         )
-        rev_cols = {
-            row[1] for row in db.execute("PRAGMA table_info(pet_behavior_revisions)")
-        }
-        if "constraints_json" not in rev_cols:
-            db.execute(
-                "ALTER TABLE pet_behavior_revisions "
-                "ADD COLUMN constraints_json TEXT NOT NULL DEFAULT '{}'"
-            )
         db.execute(
             """CREATE INDEX IF NOT EXISTS pet_behavior_revisions_robot_rev
                        ON pet_behavior_revisions(robot_id, revision DESC)"""
