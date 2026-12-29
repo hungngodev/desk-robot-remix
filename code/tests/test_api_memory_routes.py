@@ -9,6 +9,7 @@ from unittest.mock import create_autospec
 import httpx
 import pytest
 from desk_robot.api import create_app
+from desk_robot.api_memory_mutations import create_memory_mutation_owner
 from desk_robot.api_memory_routes import (
     CoreMemoryMutationSuperseded,
     EpisodeMemoryMutationSuperseded,
@@ -43,7 +44,10 @@ def route_app():
         if authorization != "operator":
             raise HTTPException(403, "Operator required")
 
-    register_memory_routes(app, settings, operator=operator)
+    register_memory_routes(
+        app, settings, operator=operator,
+        apply_mutation=create_memory_mutation_owner(app, settings),
+    )
     return app, memory, conversation, hub, attention
 
 

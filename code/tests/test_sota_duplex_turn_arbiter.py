@@ -18,6 +18,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from desk_robot.api_memory_mutations import create_memory_mutation_owner
 from desk_robot.attention import AttentionLedger
 from desk_robot.duplex_turn_arbiter import (
     MicPreRollBuffer,
@@ -411,6 +412,7 @@ def test_native_spoken_route_rejects_stale_turn_and_attention_clear_owner_token(
         settings,
         authorize=lambda: None,
         coordinator=lambda: SimpleNamespace(robot=lambda _r: None),
+        apply_mutation=create_memory_mutation_owner(app, settings),
         native_pet_speech_policy=lambda *_a: {},
     )
     client = TestClient(app)

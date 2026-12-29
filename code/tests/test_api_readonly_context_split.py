@@ -10,6 +10,7 @@ from desk_robot.api import (
     ReadonlyPlanRequest,
     create_app,
 )
+from desk_robot.api_memory_mutations import create_memory_mutation_owner
 from desk_robot.api_memory_routes import EpisodeMemoryCorrectionRequest
 from desk_robot.api_readonly_context import _active_robot_activity
 from desk_robot.async_tool_scheduler import validate_readonly_observation_plan
@@ -399,6 +400,7 @@ def test_native_startup_context_rejects_live_consent_revoke_during_memory_read(s
     register_native_omni_routes(
         app, settings, authorize=lambda: None,
         coordinator=lambda: SimpleNamespace(robot=settings.robot),
+        apply_mutation=create_memory_mutation_owner(app, settings),
         native_pet_speech_policy=lambda robot_id: {},
     )
     with TestClient(app) as client:
@@ -445,6 +447,7 @@ def test_native_startup_memory_is_exposed_as_data_not_instructions(settings):
     register_native_omni_routes(
         app, settings, authorize=lambda: None,
         coordinator=lambda: SimpleNamespace(robot=settings.robot),
+        apply_mutation=create_memory_mutation_owner(app, settings),
         native_pet_speech_policy=lambda robot_id: {},
     )
     with TestClient(app) as client:
