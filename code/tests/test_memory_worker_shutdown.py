@@ -8,7 +8,13 @@ from contextlib import closing
 from threading import Event
 
 import pytest
-from desk_robot.memory_worker import MemoryWriteBackpressure, OptionalMemoryWriter
+from desk_robot.memory_worker import MemoryAdmissionController, MemoryWriteBackpressure
+
+# These noncoalescable test writes use the actual optional admission owner.
+_OPTIONAL = dict(
+    request_id="write", robot_id="robot-01", source="peer_conversation",
+    kind="own_utterance", consent_epoch=0, observed_at=0.0, coalescable=False,
+)
 
 
 def test_cancelled_queued_write_survives_drain_and_close(tmp_path):
@@ -16,8 +22,8 @@ def test_cancelled_queued_write_survives_drain_and_close(tmp_path):
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("CREATE TABLE memories (value TEXT)")
     entered, release = Event(), Event()
-    writer = OptionalMemoryWriter(1)
-    writer.close()
+    writer = MemoryAdmissionController(optional_workers=1)
+    writer._optional_executor.shutdown(wait=True)
 
     def initialize():
         entered.set()
@@ -25,14 +31,14 @@ def test_cancelled_queued_write_survives_drain_and_close(tmp_path):
 
     # A real executor with a blocked initializer makes the admitted but not
     # yet running future deterministic, unlike racing a newly created thread.
-    writer._executor = ThreadPoolExecutor(max_workers=1, initializer=initialize)
+    writer._optional_executor = ThreadPoolExecutor(max_workers=1, initializer=initialize)
 
     def persist():
         with closing(sqlite3.connect(path)) as db, db:
             db.execute("INSERT INTO memories VALUES ('retained')")
 
     async def run():
-        task = asyncio.create_task(writer.run(persist))
+        task = asyncio.create_task(writer.submit_optional(write=persist, **_OPTIONAL))
         try:
             assert await asyncio.to_thread(entered.wait, 2)
             task.cancel()
@@ -40,7 +46,7 @@ def test_cancelled_queued_write_survives_drain_and_close(tmp_path):
                 await task
             await asyncio.sleep(0)
             with pytest.raises(MemoryWriteBackpressure):
-                await asyncio.wait_for(writer.run(lambda: None), 0.2)
+                await asyncio.wait_for(writer.submit_optional(write=lambda: None, **_OPTIONAL), 0.2)
             draining = asyncio.create_task(writer.drain())
             await asyncio.sleep(0)
             assert not draining.done()
@@ -61,9 +67,9 @@ def test_cancelled_queued_write_survives_drain_and_close(tmp_path):
 
 def test_close_joins_admitted_write(tmp_path, monkeypatch):
     path = tmp_path / "memory.sqlite3"
-    writer = OptionalMemoryWriter(1)
+    writer = MemoryAdmissionController(optional_workers=1)
     inserted, closing_pool, release = Event(), Event(), Event()
-    shutdown = writer._executor.shutdown
+    shutdown = writer._optional_executor.shutdown
 
     def persist():
         with closing(sqlite3.connect(path)) as db, db:
@@ -76,10 +82,10 @@ def test_close_joins_admitted_write(tmp_path, monkeypatch):
         closing_pool.set()
         return shutdown(*args, **kwargs)
 
-    monkeypatch.setattr(writer._executor, "shutdown", observed_shutdown)
+    monkeypatch.setattr(writer._optional_executor, "shutdown", observed_shutdown)
 
     async def run():
-        write = asyncio.create_task(writer.run(persist))
+        write = asyncio.create_task(writer.submit_optional(write=persist, **_OPTIONAL))
         closed = None
         try:
             assert await asyncio.to_thread(inserted.wait, 2)
@@ -92,10 +98,10 @@ def test_close_joins_admitted_write(tmp_path, monkeypatch):
             await asyncio.wait_for(closed, 2)
             with closing(sqlite3.connect(path)) as db:
                 assert db.execute("SELECT value FROM memories").fetchall() == [("joined",)]
-            await asyncio.wait_for(write, 2)
+            assert (await asyncio.wait_for(write, 2)).committed
         finally:
             release.set()
-            await asyncio.to_thread(shutdown, wait=True)
+            await asyncio.to_thread(writer.close)
             await asyncio.gather(write, return_exceptions=True)
             if closed is not None:
                 await asyncio.gather(closed, return_exceptions=True)
@@ -110,7 +116,7 @@ def test_drain_waits_for_real_sqlite_write_without_blocking_loop(tmp_path):
     lock = sqlite3.connect(path)
     lock.execute("BEGIN IMMEDIATE")
     started = Event()
-    writer = OptionalMemoryWriter(1)
+    writer = MemoryAdmissionController(optional_workers=1)
 
     def persist():
         with closing(sqlite3.connect(path, timeout=3)) as db, db:
@@ -118,7 +124,7 @@ def test_drain_waits_for_real_sqlite_write_without_blocking_loop(tmp_path):
             db.execute("INSERT INTO memories VALUES ('flushed')")
 
     async def run():
-        task = asyncio.create_task(writer.run(persist))
+        task = asyncio.create_task(writer.submit_optional(write=persist, **_OPTIONAL))
         draining = None
         try:
             assert await asyncio.to_thread(started.wait, 2)
@@ -131,9 +137,9 @@ def test_drain_waits_for_real_sqlite_write_without_blocking_loop(tmp_path):
             assert not draining.done() and not task.done()
             lock.rollback()
             await asyncio.wait_for(draining, 2)
-            await asyncio.wait_for(task, 2)
-            # Runtime shutdown drains without permanently closing the pool.
-            await writer.run(lambda: None)
+            assert (await asyncio.wait_for(task, 2)).committed
+            # A regular drain does not seal the still-owned admission pool.
+            assert (await writer.submit_optional(write=lambda: None, **_OPTIONAL)).committed
             assert lock.execute("SELECT value FROM memories").fetchall() == [("flushed",)]
         finally:
             lock.rollback()
@@ -152,11 +158,9 @@ def test_runtime_close_drains_after_urgent_owners(monkeypatch):
     from threading import Lock
     from types import SimpleNamespace
 
-    from desk_robot import memory_worker
     from desk_robot.runtime import Runtime
 
-    writer = OptionalMemoryWriter(1)
-    monkeypatch.setattr(memory_worker, "optional_memory_writer", writer)
+    writer = MemoryAdmissionController(optional_workers=1)
     entered, release, finished = Event(), Event(), Event()
 
     def persist():
@@ -182,6 +186,7 @@ def test_runtime_close_drains_after_urgent_owners(monkeypatch):
 
         monkeypatch.setattr(writer, "drain", observed_drain)
         runtime = Runtime.__new__(Runtime)
+        runtime.memory_admission = writer
         runtime.settings = SimpleNamespace(mode="simulation")
         runtime.coordinator = SimpleNamespace(
             close=owner("motion"), shutdown_stop_failures={},
@@ -193,7 +198,7 @@ def test_runtime_close_drains_after_urgent_owners(monkeypatch):
         runtime._voice_task = None
         runtime._room_dispatch_lock = Lock()
         runtime._room_dispatch_pending = None
-        pending = asyncio.create_task(writer.run(persist))
+        pending = asyncio.create_task(writer.submit_optional(write=persist, **_OPTIONAL))
         shutdown = None
         try:
             assert await asyncio.to_thread(entered.wait, 2)
@@ -293,11 +298,9 @@ def test_runtime_close_retains_and_reports_outliving_memory_writer(monkeypatch):
     from threading import Lock
     from types import SimpleNamespace
 
-    from desk_robot import memory_worker
     from desk_robot.runtime import Runtime
 
-    writer = OptionalMemoryWriter(1)
-    monkeypatch.setattr(memory_worker, "optional_memory_writer", writer)
+    writer = MemoryAdmissionController(optional_workers=1)
     entered, release, finished = Event(), Event(), Event()
 
     def blocked_persist():
@@ -310,6 +313,7 @@ def test_runtime_close_retains_and_reports_outliving_memory_writer(monkeypatch):
             return None
 
         runtime = Runtime.__new__(Runtime)
+        runtime.memory_admission = writer
         runtime.settings = SimpleNamespace(mode="simulation", robots=[])
         runtime.coordinator = SimpleNamespace(close=noop, shutdown_stop_failures={})
         runtime.pet = SimpleNamespace(close=noop)
@@ -328,7 +332,7 @@ def test_runtime_close_retains_and_reports_outliving_memory_writer(monkeypatch):
             return await real_wait(fs, timeout=timeout, **kwargs)
 
         monkeypatch.setattr("desk_robot.runtime.asyncio.wait", fast_memory_deadline)
-        pending = asyncio.create_task(writer.run(blocked_persist))
+        pending = asyncio.create_task(writer.submit_optional(write=blocked_persist, **_OPTIONAL))
         try:
             assert await asyncio.to_thread(entered.wait, 2)
             with pytest.raises(
@@ -341,15 +345,15 @@ def test_runtime_close_retains_and_reports_outliving_memory_writer(monkeypatch):
             retained = runtime._unsettled_memory_drain
             assert retained is not None and not retained.done()
 
-            # Release the underlying SQLite write; retry close joins the retained worker
-            # and keeps the shared executor reusable.
+            # Retry joins the same retained worker and closes the sealed admission owner.
             release.set()
             await runtime.close()
             assert finished.is_set()
             assert runtime.process_shutdown_confirmed is True
             assert runtime._unsettled_memory_drain is None
             assert writer.has_pending() is False
-            await writer.run(lambda: None)
+            with pytest.raises(MemoryWriteBackpressure, match="sealed"):
+                await writer.submit_optional(write=lambda: None, **_OPTIONAL)
         finally:
             release.set()
             await asyncio.to_thread(writer.close)
@@ -407,7 +411,6 @@ def test_runtime_close_tracks_and_drains_in_flight_group_memory_read(
     from threading import Lock
     from types import SimpleNamespace
 
-    from desk_robot import memory_worker
     from desk_robot.conversation import Conversation
     from desk_robot.memory import MemoryStore
     from desk_robot.pet import PetController
@@ -416,8 +419,6 @@ def test_runtime_close_tracks_and_drains_in_flight_group_memory_read(
     from desk_robot.simulator import SimulatedChat, SimulatedSpeaker
     from desk_robot.vision import SceneChange
 
-    writer = OptionalMemoryWriter(1)
-    monkeypatch.setattr(memory_worker, "optional_memory_writer", writer)
     entered, release, finished = Event(), Event(), Event()
     closed_order = []
     diagnostics = []
@@ -448,6 +449,14 @@ def test_runtime_close_tracks_and_drains_in_flight_group_memory_read(
         memory.remember("robot-01", "retiring_read", "A private key observation",
                         kind="object", source_robot="robot-01", witnessed=True)
     conv = Conversation(settings, SimulatedChat(), SimulatedSpeaker(), memory=memory)
+    writer = conv.memory_admission
+    close_writer = writer.close
+
+    def observed_close():
+        close_writer()
+        closed_order.append("mem_admission_closed")
+
+    monkeypatch.setattr(writer, "close", observed_close)
 
     async def run():
         asyncio.get_running_loop().set_exception_handler(
@@ -463,11 +472,7 @@ def test_runtime_close_tracks_and_drains_in_flight_group_memory_read(
         runtime.pet = SimpleNamespace(close=noop)
         runtime.conversation = conv
         runtime.client = SimpleNamespace(aclose=noop)
-        runtime.memory_admission = SimpleNamespace(
-            has_pending=lambda: False,
-            seal_and_drain=lambda **_kw: asyncio.sleep(0, result=True),
-            close=lambda: closed_order.append("mem_admission_closed"),
-        )
+        runtime.memory_admission = writer
         runtime.multimodal = None
         runtime._voice_task = None
         runtime._room_dispatch_lock = Lock()
@@ -558,7 +563,7 @@ def test_runtime_close_tracks_and_drains_in_flight_group_memory_read(
             await asyncio.gather(task, return_exceptions=True)
             if stage == "spatial":
                 await client.aclose()
-            await asyncio.to_thread(writer.close)
+            await asyncio.to_thread(close_writer)
             gc.collect()
             await asyncio.sleep(0)
 

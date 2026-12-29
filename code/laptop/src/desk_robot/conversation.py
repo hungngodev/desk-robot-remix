@@ -15,7 +15,6 @@ from logging import getLogger
 from pathlib import Path
 from typing import Callable, Protocol
 
-from . import memory_worker
 from .brain_context import (
     active_job_timeline,
     compose_brain_context,
@@ -1030,27 +1029,21 @@ class Conversation:
                 kind="own_utterance" if peer.id == speaker.id else "peer_utterance",
                 write_fn=persist_with_consent_cleanup,
             ) -> None:
-                if (
-                    memory_worker.optional_memory_writer
-                    is memory_worker._DEFAULT_OPTIONAL_MEMORY_WRITER
-                ):
-                    consent_epoch = (
-                        sharing_grant
-                        if type(sharing_grant) is int and sharing_grant >= 0
-                        else 0
-                    )
-                    await self.memory_admission.submit_optional(
-                        request_id=event_id,
-                        robot_id=peer_id,
-                        source="peer_conversation",
-                        kind=kind,
-                        consent_epoch=consent_epoch,
-                        observed_at=time.monotonic(),
-                        write=write_fn,
-                        coalescable=False,
-                    )
-                    return
-                await memory_worker.optional_memory_writer.run(write_fn)
+                consent_epoch = (
+                    sharing_grant
+                    if type(sharing_grant) is int and sharing_grant >= 0
+                    else 0
+                )
+                await self.memory_admission.submit_optional(
+                    request_id=event_id,
+                    robot_id=peer_id,
+                    source="peer_conversation",
+                    kind=kind,
+                    consent_epoch=consent_epoch,
+                    observed_at=time.monotonic(),
+                    write=write_fn,
+                    coalescable=False,
+                )
 
             worker = asyncio.create_task(persist_optional_turn())
             try:

@@ -1746,13 +1746,11 @@ class Runtime:
             await step("Spatial planner", spatial.close, 2.0)
         # Audio STOP must never wait on SQLite. Drain only at runtime
         # shutdown, after speech and the optional memory producers stop.
-        from .memory_worker import optional_memory_writer
         mem_admission = self.memory_admission
         op_drain = self._drain_operator_memory_mutations
         has_op_pending = self._has_pending_memory_mutations
 
         async def _drain_all_memory_writes() -> None:
-            await optional_memory_writer.drain()
             drain_reads = getattr(self.conversation, "drain_memory_reads", None)
             if callable(drain_reads):
                 await drain_reads()
@@ -1771,8 +1769,7 @@ class Runtime:
                 self.conversation, "has_pending_memory_reads", None,
             )
             return (
-                optional_memory_writer.has_pending()
-                or (callable(has_pending_reads) and bool(has_pending_reads()))
+                (callable(has_pending_reads) and bool(has_pending_reads()))
                 or (mem_admission is not None and mem_admission.has_pending())
                 or (callable(has_op_pending) and bool(has_op_pending()))
             )

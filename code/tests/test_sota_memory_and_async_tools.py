@@ -1065,7 +1065,7 @@ async def test_memory_admission_controller_fairness_coalesce_receipt_and_shutdow
     finally:
         ctrl.close()
 
-    # Runtime.close drains _drain_operator_memory_mutations alongside optional_memory_writer.
+    # Runtime.close drains operator mutations alongside its memory admission owner.
     drained_op = asyncio.Event()
 
     async def op_drain():
