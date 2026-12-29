@@ -116,7 +116,6 @@ class MemoryCommitReceipt:
 @dataclass
 class _CoalescedSlot:
     observed_at: float
-    write: Callable[[], None]
     pending_write: Callable[[], None] | None = None
     active: bool = True
 
@@ -229,7 +228,7 @@ class MemoryAdmissionController:
                 raise MemoryWriteBackpressure("Global optional memory capacity busy")
             self._optional_in_flight[robot_id] = self._optional_in_flight.get(robot_id, 0) + 1
             if coalescable:
-                slot = _CoalescedSlot(observed_at=observed_at, write=write)
+                slot = _CoalescedSlot(observed_at=observed_at)
                 self._coalesce_slots[key] = slot
 
         def _run_optional() -> None:

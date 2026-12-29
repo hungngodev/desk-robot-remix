@@ -314,7 +314,6 @@ class Conversation:
     ):
         self.settings, self.chat, self.speaker = settings, chat, speaker
         self.memory = memory
-        self._owns_memory_admission = memory_admission is None
         self.memory_admission = (
             memory_admission
             if memory_admission is not None
