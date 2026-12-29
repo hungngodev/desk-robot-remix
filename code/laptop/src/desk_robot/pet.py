@@ -2918,6 +2918,10 @@ class PetController:
         state = self.states[robot_id]
         if self.settings.mode != "hardware":
             return state.last_safety_fault in (None, "none", "not_required")
+        return self._recent_body_ready(robot_id)
+
+    def _recent_body_ready(self, robot_id: str) -> bool:
+        state = self.states[robot_id]
         if state.last_safety_fault != "none" or state.last_safety_ready is not True:
             return False
         try:

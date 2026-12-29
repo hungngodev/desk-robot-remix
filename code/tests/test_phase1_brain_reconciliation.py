@@ -31,6 +31,7 @@ from desk_robot.proactive_brain import (
 )
 from desk_robot.runtime import Runtime
 from desk_robot.simulator import SimulatedChat, SimulatedHead, SimulatedScene, SimulatedSpeaker
+from desk_robot.spatial_runtime import SpatialRuntime
 from desk_robot.speech_adapters import KokoroHeadSpeaker, ModelDecisionError
 from desk_robot.vision import SceneChange
 from fastapi import HTTPException
@@ -499,12 +500,53 @@ async def test_standing_intent_rejects_negated_and_virtual_cues(tmp_path):
 # --- 6. approach max_steps validation & Coordinator.navigate budget enforcement ---
 
 
+async def test_approach_requires_current_healthy_body_poll(tmp_path, monkeypatch):
+    cfg, memory, heads, _, _, pet = _make_pet(tmp_path)
+    rid = "robot-01"
+    cfg.robot(rid).motion_enabled = True
+    state = pet.states[rid]
+    state.enabled = True
+    pet.spatial = SpatialRuntime(cfg, memory)
+    _seed_safe_grid(pet.spatial, rid, SpatialHead(rid))
+    try:
+        assert not pet._approach_motion_ready(rid)
+        await pet._touch_from_body(rid, state.generation)
+        assert state.last_safety_fault == "none"
+        assert pet._approach_motion_ready(rid)
+        with monkeypatch.context() as clock:
+            clock.setattr("desk_robot.pet.continuous_monotonic",
+                          lambda: state.last_social_ready_continuous_at + 301)
+            assert not pet._approach_motion_ready(rid)
+        await pet._observe_body_safety(rid, state.generation, {"safety": {}})
+        assert not pet._approach_motion_ready(rid)
+        await pet._touch_from_body(rid, state.generation)
+        assert pet._approach_motion_ready(rid)
+        heads[rid].inject_cliff_sample(0, safe=False)
+        await pet._touch_from_body(rid, state.generation)
+        assert not pet._approach_motion_ready(rid)
+        heads[rid].inject_cliff_sample(0, safe=True)
+        heads[rid].local_rearm()
+        await pet._touch_from_body(rid, state.generation)
+        assert not pet._approach_motion_ready(rid)
+        _seed_safe_grid(pet.spatial, rid, SpatialHead(rid))
+        assert pet._approach_motion_ready(rid)
+        pet.host_stop_state = lambda _: {"blocked": True}
+        assert not pet._approach_motion_ready(rid)
+        pet.host_stop_state = None
+        state.enabled = False
+        assert not pet._approach_motion_ready(rid)
+    finally:
+        await pet.close()
+
+
 async def test_approach_validates_max_steps_strictly(tmp_path):
     nav_calls: list[int | None] = []
 
     class FakeSpatial:
         def __init__(self):
-            self.states = {"robot-01": SimpleNamespace(grid=object(), envelope=object())}
+            self.states = {
+                "robot-01": SimpleNamespace(grid=SimpleNamespace(anchored=True), envelope=object()),
+            }
 
         def plan_navigation(self, robot_id, *, label, session_id, turn_id):
             return (SimpleNamespace(status="planned", reason=None), None, None)
@@ -516,6 +558,9 @@ async def test_approach_validates_max_steps_strictly(tmp_path):
             return SimpleNamespace(id="job-1", state="queued")
 
     settings, _, _, _, _, pet = _make_pet(tmp_path)
+    state = pet.states["robot-01"]
+    state.enabled = True
+    await pet._touch_from_body("robot-01", state.generation)
     pet.spatial = FakeSpatial()
     pet.coordinator = FakeCoord()
     settings.robot("robot-01").motion_enabled = True
@@ -783,6 +828,8 @@ async def test_brain_route_ownership_follows_directed_turn(tmp_path, edge):
     head.command = command
     try:
         await rt.coordinator.operator_arm(rid)
+        rt.pet.states[rid].enabled = True
+        await rt.pet._touch_from_body(rid, rt.pet.states[rid].generation)
         registry = build_active_tool_registry(rt.pet, rid)
         await registry.execute_batch(
             [ToolCall("go", "approach", {"target": "red keys", "max_steps": 2}, gen)],

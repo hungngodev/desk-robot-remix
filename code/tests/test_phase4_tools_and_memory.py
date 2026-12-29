@@ -932,8 +932,13 @@ async def test_approach_max_steps_bounds_and_unavailable_planner(tmp_path):
     try:
         nav_calls: list[dict] = []
         pet.settings.robot("robot-01").motion_enabled = True
+        state = pet.states["robot-01"]
+        state.enabled = True
+        await pet._touch_from_body("robot-01", state.generation)
         pet.spatial = SimpleNamespace(
-            states={"robot-01": SimpleNamespace(grid=object(), envelope=object())},
+            states={
+                "robot-01": SimpleNamespace(grid=SimpleNamespace(anchored=True), envelope=object()),
+            },
             plan_navigation=lambda rid, **kw: (
                 SimpleNamespace(status="planned", reason=None), None, None,
             ),
@@ -1368,6 +1373,8 @@ async def test_preseal_motion_generation_survives_only_original_grant(
     old_text = 'Recall the blue mug and approach if permitted.'
     new_text = 'Check the blue mug and approach in this new turn.'
     robot, peer = settings.robot(RID), settings.robot(PEER)
+    pet.states[RID].enabled = True
+    await pet._touch_from_body(RID, pet.states[RID].generation)
     robot.motion_enabled = peer.motion_enabled = True
     old_motion_generation = robot.motion_toggle_generation
     peer_motion_generation = peer.motion_toggle_generation
@@ -1383,7 +1390,7 @@ async def test_preseal_motion_generation_survives_only_original_grant(
         return SimpleNamespace(id=f'fixture-job-{len(nav)}', state='queued')
 
     pet.spatial = SimpleNamespace(
-        states={RID: SimpleNamespace(grid=object(), envelope=object())},
+        states={RID: SimpleNamespace(grid=SimpleNamespace(anchored=True), envelope=object())},
         plan_navigation=planned,
     )
     pet.coordinator = SimpleNamespace(navigate=navigate)

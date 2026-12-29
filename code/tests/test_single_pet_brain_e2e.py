@@ -507,6 +507,9 @@ async def test_live_pet_controller_red_keys_barge_in_tool_cancel_and_bounded_app
     )
     convo = Conversation(cfg, SimulatedChat(), speaker, memory=store)
     pet = PetController(cfg, {"robot-01": head}, convo, store, SimulatedScene())
+    state = pet.states["robot-01"]
+    state.enabled = True
+    await pet._touch_from_body("robot-01", state.generation)
     pet.spatial = spatial
     pet.coordinator_jobs = coord.jobs
     pet.host_stop_state = coord.host_stop_state

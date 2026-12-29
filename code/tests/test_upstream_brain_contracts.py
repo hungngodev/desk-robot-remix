@@ -359,14 +359,14 @@ async def test_all_seven_active_tools_real_contracts(tmp_path):
     class FakeSpatial:
         def __init__(self):
             self.states = {
-                "robot-01": SimpleNamespace(grid=object(), envelope=object()),
+                "robot-01": SimpleNamespace(grid=SimpleNamespace(anchored=True), envelope=object()),
             }
 
         def plan_navigation(self, *args, **kwargs):
             pytest.fail("Preplanning from (0, 0) would consume a search before localization")
 
     class FakeCoordinator:
-        def navigate(self, robot_id, *, label, session_id, turn_id, max_steps=None):
+        def navigate(self, robot_id, *, label, session_id, turn_id, turn_current, max_steps=None):
             if label == "blocked":
                 from desk_robot.operations import OperationError
 
@@ -386,6 +386,8 @@ async def test_all_seven_active_tools_real_contracts(tmp_path):
         spatial=FakeSpatial(),
         coordinator=FakeCoordinator(),
     )
+    pet.states["robot-01"].enabled = True
+    await pet._touch_from_body("robot-01", pet.states["robot-01"].generation)
     settings.robot("robot-01").motion_enabled = True
     memory.remember(
         "robot-01", "evt_mug_1", "Blue mug sits near monitor stand",

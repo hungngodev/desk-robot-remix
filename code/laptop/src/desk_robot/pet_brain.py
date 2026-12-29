@@ -235,7 +235,7 @@ def approach_pose_ready(host: Any, robot_id: str) -> bool:
     if rstate is None:
         return False
     return (
-        getattr(rstate, "grid", None) is not None
+        getattr(getattr(rstate, "grid", None), "anchored", False) is True
         and getattr(rstate, "envelope", None) is not None
     )
 
@@ -252,7 +252,10 @@ def approach_motion_ready(
             or getattr(robot, "motion_toggle_generation", 0) == motion_generation
         )
         and bool(getattr(robot, "motion_enabled", False))
-        and state.last_safety_fault is None
+        and state.enabled
+        and host._recent_body_ready(robot_id)
+        and state.lift_reference is None
+        and not state.handling_gate.tilt_active
         and not host.is_dock_charging_inhibited(robot_id)
         and not host_stopped(host, robot_id)
         and approach_pose_ready(host, robot_id)
@@ -517,8 +520,7 @@ def build_working_context(
     rstate = getattr(spatial, "states", {}).get(robot_id) if spatial is not None else None
     if rstate is not None:
         observations["pose_anchored"] = bool(
-            getattr(rstate, "grid", None) is not None
-            and getattr(getattr(rstate, "grid", None), "anchored", False)
+            getattr(getattr(rstate, "grid", None), "anchored", False)
         )
         if local_model and host.settings.camera_enabled:
             try:
@@ -937,7 +939,6 @@ def build_active_tool_registry(
 ) -> ActiveToolRegistry:
     """Build the 7-tool ActiveToolRegistry wired to live runtime owners."""
     endpoint_url = host.settings.model_endpoint_url
-    state = host.states[robot_id]
     motion_generation = (state_bag or {}).get("motion_toggle_generation")
 
     async def handle_look(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
@@ -1705,8 +1706,6 @@ def build_active_tool_registry(
     async def handle_approach(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
         if not approach_motion_ready(host, robot_id, motion_generation=motion_generation):
             raise RuntimeError("approach_requires_active_motion_and_pose")
-        if host_stopped(host, robot_id) or state.last_safety_fault is not None:
-            raise RuntimeError("approach_preempted_by_stop_or_fault")
         raw_max_steps = call.arguments.get("max_steps")
         if raw_max_steps is None:
             max_steps: int | None = None
