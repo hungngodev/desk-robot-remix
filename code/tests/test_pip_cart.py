@@ -53,7 +53,7 @@ def test_recount_unknowns_and_whole_seller_minima(plan):
     assert rows["logic_level"].cost == Decimal("0.64")
     assert rows["dock_ir_transistor_channels"].cost == Decimal("0.39")
     assert rows["dock_ir_emitter_channels"].cost == Decimal("0.88")
-    assert rows["dock_ir_receivers"].cost == Decimal("2.55")
+    assert rows["dock_ir_receivers"].cost == Decimal("1.68")
     assert rows["ina226"].cost is None
     assert rows["pack_shunt"].cost == Decimal("0.52")
     assert rows["imu"].cost == Decimal("1.94")
@@ -105,13 +105,15 @@ def test_reject_double_counting_and_orphaned_bindings(plan):
 def test_published_buyer_view_tracks_plan_and_never_grants_release(plan):
     sheet = pip_cart.render(plan)
     assert sheet == (HARDWARE / "pip-cart.md").read_text()
-    assert "$263.89" in sheet and "$277.56" in sheet and "$22.44" in sheet
+    assert "$288.53" in sheet and "$302.20" in sheet and "$2.20 over" in sheet
+    assert "$254.81" in sheet and "$47.39 saved" in sheet and "22 open rows" in sheet
+    assert "Quote needed" not in sheet
     assert "delivery ZIP" not in sheet and "HOLD" in sheet
-    # A higher listed cost must show the minimum overage even while other costs are unknown.
+    # Show the selected basket difference separately from the incomplete alternatives.
     imu = next(p for p in plan["parts"] if p["id"] == "imu")
     imu["order_review"]["quote"]["unit_price_usd"] = "31.94"
     updated = pip_cart.render(plan)
-    assert "$307.56" in updated and "at least $7.56 over" in updated
+    assert "$332.20" in updated and "$32.20 over" in updated and "$284.81" in updated
     assert "HOLD" in updated
 
 
@@ -157,3 +159,124 @@ def test_cap_and_delivered_destination_cannot_drift(plan):
     plan["order_review"]["destination_zip"] = "00000"
     with pytest.raises(ValueError, match="ZIP"):
         pip_cart.render(plan)
+
+
+def test_power_sweep_detects_combined_demand_and_dock_deficit(plan):
+    import pip_power
+
+    points = pip_power.sweep(plan)
+    assert len(points) == 144
+    assert sum(p.pack_a > 4.5 for p in points) == 18
+    assert sum(p.rail_v < 2.8 for p in points) == 4
+    for p in points:
+        assert p.rail_v + p.pack_a * p.path_ohm == pytest.approx(p.cell_v)
+        assert p.rail_v * p.pack_a * p.efficiency == pytest.approx(p.load_a * 5)
+    nominal, overload = [
+        next(p for p in points if (p.cell_v, p.efficiency, p.path_ohm, p.hold_a)
+             == (3.3, 0.90, 0.055, hold))
+        for hold in (0.2, 0.5)
+    ]
+    assert nominal.pack_a == pytest.approx(3.545, abs=0.0005)
+    assert overload.pack_a == pytest.approx(4.716, abs=0.0005)
+    worst = max(points, key=lambda p: p.pack_a)
+    assert worst.rail_v == pytest.approx(2.712, abs=0.0005)
+    assert pip_power.dock_headroom(plan, 1.3, active=True) < 0
+    assert pip_power.dock_headroom(plan, 1.5, active=False) == pytest.approx(0.603, abs=0.001)
+    # Stop on changed speaker impedance instead of silently reusing 8-ohm assumptions.
+    plan["audio_output_power_contract"]["speaker_nominal_impedance_ohm"] = 4
+    with pytest.raises(ValueError, match="8"):
+        pip_power.sweep(plan)
+
+
+def test_ngspice_reproduces_dc_sweep(plan):
+    import shutil
+
+    import pip_power
+
+    if shutil.which("ngspice") is None:
+        pytest.skip("optional independent ngspice check")
+    points = pip_power.sweep(plan)
+    assert pip_power.verify_spice(points) == 144
+
+
+def test_receiving_paid_sense_preserves_prior_spend_and_blocks_duplicate(plan):
+    sense = next(part for part in plan["parts"] if part["id"] == "xiao_sense")
+    sense["reported_owned_total"] = 1
+    with pytest.raises(ValueError, match="xiao_sense"):
+        pip_cart.project(plan)
+    sense["ordered_unreceived_total"] = 0
+    received = next(row for row in pip_cart.project(plan) if row.role == sense["id"])
+    assert received.paid == Decimal("13.67") and received.order == 0
+    assert "delivery" not in received.evidence
+
+
+def test_components_do_not_price_assemblies_or_duplicate_stock(plan):
+    rows = {line.role: line for line in pip_cart.project(plan)}
+    assert rows["dock_contacts"].cost is None
+    assert rows["bumper"].need == rows["dock_seat_switches"].need == 2
+    assert rows["dock_spring_contacts"].order == rows["dock_contact_targets"].order == 2
+    assert rows["rgb_carrier"].cost is None
+    assert rows["bypass_100nf"].need == 3
+    assert rows["rgb_adapter"].cost == Decimal("1.25")
+    assert rows["encoder_magnets"].cost == 0
+    assert "SEN-23-011" in rows["encoder_magnets"].evidence
+    encoders = next(part for part in plan["parts"] if part["id"] == "as5600")
+    encoders["reported_owned_total"] = 1
+    assert next(r for r in pip_cart.project(plan) if r.role == "encoder_magnets").cost is None
+
+
+@pytest.fixture
+def quoted(plan):
+    # Synthetic closed basket with one seller and one paid receipt, no real availability.
+    for item in plan["parts"] + plan["room_pod"]["modules"] + plan["linked_subassemblies"]:
+        if item["id"] not in {"imu", "xiao_sense"}:
+            item["reported_owned_total"] = 99
+        for extra in item.get("order_review", {}).get("required_subcomponents", []):
+            extra["reported_owned_total"] = 99
+    checkout = pip_cart.checkout_template(plan)
+    checkout.update(prior_reconciled=True, other_prior_usd="280.00")
+    store = checkout["stores"]["electropeak.com"]
+    store.update(
+        in_stock=True, quoted_on="2000-01-01", valid_until="9999-12-31",
+        shipping_usd="2.00", duty_usd="0.50", fees_usd="0.25", tax_usd="1.64",
+    )
+    return checkout
+
+
+@pytest.mark.parametrize(
+    "tax,amount,status",
+    [("1.63", "299.99", "within cap"), ("1.64", "300.00", "within cap"),
+     ("1.65", "300.01", "$0.01 over cap")],
+)
+def test_delivered_budget_accounts_for_each_charge_once(plan, quoted, tax, amount, status):
+    quoted["stores"]["electropeak.com"]["tax_usd"] = tax
+    report = pip_cart.render(plan, checkout=quoted)
+    assert f"Delivered quote ${amount} · {status}" in report
+    assert "engineering review required" in report
+
+
+def test_unpriced_missing_and_stale_delivered_costs_do_not_clear(plan):
+    with pytest.raises(ValueError, match="open rows"):
+        pip_cart.render(plan, checkout=pip_cart.checkout_template(plan))
+
+
+@pytest.mark.parametrize(
+    "field,bad",
+    [("tax_usd", None), ("fees_usd", "-0.01"), ("valid_until", "2000-01-01"),
+     ("quoted_on", "9999-12-31"), ("in_stock", 1), ("items", {}),
+     ("items", {"imu": ["wrong", 1, "1.94"]})],
+)
+def test_reject_unusable_store_quotes(plan, quoted, field, bad):
+    quoted["stores"]["electropeak.com"][field] = bad
+    with pytest.raises(ValueError):
+        pip_cart.render(plan, checkout=quoted)
+
+
+def test_missing_seller_or_unreviewed_payment_fails_closed(plan, quoted):
+    quoted["prior_reconciled"] = False
+    with pytest.raises(ValueError, match="prior"):
+        pip_cart.render(plan, checkout=quoted)
+    quoted["prior_reconciled"] = True
+    quoted["stores"].clear()
+    with pytest.raises(ValueError, match="seller"):
+        pip_cart.render(plan, checkout=quoted)

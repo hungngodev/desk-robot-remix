@@ -1,8 +1,9 @@
 """Project one Pip, its dock and one room station. Never authorize a purchase."""
 
+import argparse
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
@@ -22,6 +23,7 @@ class Line:
     paid: Decimal = Decimal(0)
     evidence: str = ""
     seller: str = ""
+    sku: str = ""
 
 
 def _count(role, value, minimum=1):
@@ -73,14 +75,14 @@ def _listing(role, offer, missing):
 
 def _line(item, scope, need, offer):
     role, name = item["id"], item["name"]
-    stock = min(need, _count(role, item.get("reported_owned_total", 0), 0))
+    stock = _count(role, item.get("reported_owned_total", 0), 0)
     ordered = _count(role, item.get("ordered_unreceived_total", 0), 0)
     paid = _usd(role, item["prior_paid_usd"]) if "prior_paid_usd" in item else Decimal(0)
-    if role == "xiao_sense" and (paid != Decimal("13.67") or ordered != 1):
+    if role == "xiao_sense" and (paid != Decimal("13.67") or stock + ordered != 1):
         raise ValueError("xiao_sense: reconcile prior payment before changing this order")
     missing = _count(role, need) - stock - ordered
     if missing <= 0:
-        source = "Paid, inspect delivery" if ordered else f"Reuse {stock}, inspect"
+        source = "Paid, inspect delivery" if ordered else f"Reuse {need}, inspect"
         return Line(role, name, scope, need, 0, Decimal(0), paid, source)
     if "estimated_owned_total" in item:
         return Line(role, name, scope, need, 0, None, paid, f"Recount, {stock} documented")
@@ -88,7 +90,7 @@ def _line(item, scope, need, offer):
         action = offer.get("quote_gap", "Quote needed")
         return Line(role, name, scope, need, 0, None, paid, action)
     order, cost, source, seller = _listing(role, offer, missing)
-    return Line(role, name, scope, need, order, cost, paid, source, seller)
+    return Line(role, name, scope, need, order, cost, paid, source, seller, offer["sku"])
 
 
 def project(plan) -> list[Line]:
@@ -116,8 +118,12 @@ def project(plan) -> list[Line]:
         for extra in offer.get("required_subcomponents", ()):
             key = extra["id"]
             if extra["cost_binding"] in ("separate_unresolved", "separate_candidate"):
+                units = _count(key, extra["quantity_per_unit"])
+                multiplier = 1 if scope == "Station" else plan["target_robots"]
+                if extra["fleet_quantity"] != units * multiplier:
+                    raise ValueError(f"{key}: inconsistent quantities")
                 owners[key] = item["id"]
-                rows.append(_line(extra, scope, extra["quantity_per_unit"], extra))
+                rows.append(_line(extra, scope, units, extra))
             elif extra["cost_binding"] in ("linked_existing_role", "linked_existing_decision"):
                 references.append(extra)
             else:
@@ -159,6 +165,21 @@ def project(plan) -> list[Line]:
 
     if len({row.role for row in rows}) != len(rows):
         raise ValueError("Duplicate subcomponent charge")
+    by_role = {row.role: row for row in rows}
+    # A kit price includes the advertised magnet only for a newly ordered kit.
+    # Reused boards provide no assurance that the magnet was retained.
+    kits = next(p for p in parts if p["id"] == "encoder_magnets")["kit_bundled_candidates"]
+    magnets = by_role["encoder_magnets"]
+    encoders = by_role["as5600"]
+    if (magnets.cost is None and encoders.order >= magnets.need
+            and {k["position"] for k in kits} == {"nose", "left_wheel", "right_wheel"}
+            and len(kits) == magnets.need
+            and all(k["source_role"] == encoders.role
+                    and k["source_sku"] == encoders.sku for k in kits)):
+        rows[rows.index(magnets)] = replace(
+            magnets, cost=Decimal(0),
+            evidence=f"Included in {encoders.sku} pricing. Check diametric field, gap and fit.",
+        )
     for ref in references:
         if ref["cost_binding"] == "linked_existing_role":
             valid = owners.get(ref["id"]) == ref["linked_role_id"]
@@ -170,7 +191,93 @@ def project(plan) -> list[Line]:
     return rows
 
 
-def render(plan) -> str:
+def _comparison(rows, offers, subtotal, cap):
+    lines = {line.role: line for line in rows}
+    out = [
+        "## Lower-cost listings pending review", "",
+        "These replace individual listings only if the checks pass. "
+        "The selected basket above is unchanged.", "",
+        "| Alternative and quantity | USD | Save | Check before substitution |",
+        "| --- | ---: | ---: | --- |",
+    ]
+    savings = Decimal(0)
+    for role, offer in offers.items():
+        line = lines[role]
+        if not line.order:
+            continue
+        _, cost, source, _ = _listing(role, offer, line.order)
+        saving = line.cost - cost
+        savings += saving
+        out.append(f"| {source} | ${cost:.2f} | ${saving:.2f} | {offer['checks']} |")
+    total = subtotal - savings
+    out.extend([
+        "",
+        f"With all these changes the same partial basket including prior spend would be "
+        f"**${total:.2f}** (${savings:.2f} saved). "
+        f"Cap minus that subtotal is ${cap - total:.2f}. "
+        "Include the extra shipment if testing one range two-pack before the other three. "
+        "The complete delivered total and the minimum overrun remain unknown.",
+        "",
+    ])
+    return out
+
+
+def _items(rows, store):
+    return {
+        line.role: [line.sku, line.order, str(line.cost)] for line in rows if line.seller == store
+    }
+
+
+def checkout_template(plan):
+    """Emit no address or receipt data. Blank costs must be explicitly reconciled."""
+    rows = project(plan)
+    return {
+        "prior_reconciled": False,
+        "other_prior_usd": None,
+        "stores": {
+            store: {
+                "quoted_on": None, "valid_until": None, "in_stock": False,
+                "shipping_usd": None, "tax_usd": None, "duty_usd": None, "fees_usd": None,
+                "items": _items(rows, store),
+            }
+            for store in sorted({line.seller for line in rows if line.order})
+        },
+    }
+
+
+def _delivered_total(rows, checkout, today):
+    """Bind local delivery fees to the exact current seller baskets and quote dates."""
+    if any(line.need and line.cost is None for line in rows):
+        raise ValueError("Resolve all open rows before applying a delivered quote")
+    if checkout.get("prior_reconciled") is not True:
+        raise ValueError("Reconcile all prior payments")
+    stores = checkout.get("stores")
+    if not isinstance(stores, dict) or set(stores) != {line.seller for line in rows if line.order}:
+        raise ValueError("Missing or extra seller in delivered quote")
+
+    def charge(value):
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9]+\.[0-9]{2}", value):
+            raise ValueError("Missing or invalid USD charge")
+        return Decimal(value)
+
+    total = sum(line.paid for line in rows) + charge(checkout.get("other_prior_usd"))
+    for seller, quote in stores.items():
+        quoted = date.fromisoformat(quote.get("quoted_on") or "")
+        expires = date.fromisoformat(quote.get("valid_until") or "")
+        if not quoted <= today <= expires:
+            raise ValueError(f"{seller}: stale or future quote")
+        expected = _items(rows, seller)
+        items = quote.get("items")
+        if (items != expected or quote.get("in_stock") is not True
+                or any(type(item[1]) is not int for item in items.values())):
+            raise ValueError(f"{seller}: check stock, part, quantity and line price")
+        total += sum(line.cost for line in rows if line.seller == seller)
+        for name in ("shipping_usd", "tax_usd", "duty_usd", "fees_usd"):
+            total += charge(quote.get(name))
+    return total
+
+
+def render(plan, *, checkout=None) -> str:
     rows = project(plan)
     policy = plan["order_review"]
     cap = _usd("cap", policy["delivered_cap_usd"])
@@ -185,18 +292,25 @@ def render(plan) -> str:
     balance = (
         f"That leaves **at most ${delta:.2f}**"
         if delta >= 0
-        else f"That is **at least ${-delta:.2f} over the cap**"
+        else f"This basket is **${-delta:.2f} over the cap**"
     )
     missing = [line for line in rows if line.need and line.cost is None]
+    status = "Purchasing HOLD"
+    if checkout is not None:
+        total = _delivered_total(rows, checkout, date.today())
+        decision = "within cap" if total <= cap else f"${total - cap:.2f} over cap"
+        status = f"Delivered quote ${total:.2f} · {decision} · engineering review required"
     out = [
         "# Pip · first-unit shopping review",
         "",
-        f"**Purchasing HOLD** · One robot, one dock and one shared station. "
+        f"**{status}** · One robot, one dock and one shared station. "
         f"Delivered cap **${cap}** (USD).",
         "",
         f"**${known + paid:.2f} accounted for** = ${known:.2f} in {len(priced)} listing lines "
-        f"+ ${paid:.2f} paid for Sense. {balance} before {len(missing)} open "
-        "rows, shipping, sales tax, duties, fees and any other prior receipts.",
+        f"+ ${paid:.2f} prior spend including Sense. "
+        + (f"{balance} before {len(missing)} open rows, shipping, sales tax, duties, fees "
+           "and any other prior receipts." if checkout is None else
+           "The delivered quote above includes additional prior spend and seller charges."),
         "",
         "Listings are dated price observations. Recheck stock, exact options, seller minima "
         "and checkout totals. Unpriced rows can overlap quoted components. Quote only the "
@@ -206,8 +320,12 @@ def render(plan) -> str:
         f"[Stock and payment evidence]({policy['inventory_source']}) · "
         "[Assembly holds and cheaper alternatives](../HARDWARE.md#first-unit-shopping)",
         "",
-        "Regenerate from `code/` with "
-        "`uv run --no-sync python scripts/pip_cart.py > ../docs/hardware/pip-cart.md`.",
+        "From `code/`, run `uv run --no-sync python scripts/pip_cart.py` to regenerate. "
+        "Add `--checkout-template` for a private JSON worksheet. Once the open rows are "
+        "resolved, match each seller’s SKU, order quantity and line total to the plan, "
+        "then enter ISO dates and all charges as USD strings (including `0.00`). "
+        "Exclude already listed receipts from `other_prior_usd`. "
+        "Use `--checkout /private/path.json` locally. Keep addresses and receipts out of Git.",
         "",
     ]
     out.extend(
@@ -225,6 +343,8 @@ def render(plan) -> str:
         subtotal = sum(line.cost for line in lines)
         out.append(f"| {store} | {len(lines)} | ${subtotal:.2f} |")
     out.append("")
+    if checkout is None:
+        out.extend(_comparison(rows, policy["comparison_offers"], known + paid, cap))
     for scope in ("Pip", "Dock", "Station"):
         lines = [line for line in priced if line.scope == scope]
         subtotal = sum(line.cost for line in lines)
@@ -252,7 +372,7 @@ def render(plan) -> str:
     out.extend(
         [
             "",
-            "## Already reported or paid",
+            "## Reported, paid or bundled",
             "",
             "| Item | Need | Action |",
             "| --- | ---: | --- |",
@@ -267,4 +387,17 @@ def render(plan) -> str:
 
 
 if __name__ == "__main__":
-    print(render(json.loads(PLAN.read_text(encoding="utf-8"))), end="")
+    parser = argparse.ArgumentParser(description=__doc__)
+    args = parser.add_mutually_exclusive_group()
+    args.add_argument("--checkout-template", action="store_true", help="Print blank delivery JSON")
+    args.add_argument("--checkout", type=Path, help="Check a private delivery JSON file")
+    options = parser.parse_args()
+    plan = json.loads(PLAN.read_text(encoding="utf-8"))
+    if options.checkout_template:
+        print(json.dumps(checkout_template(plan), indent=2))
+    else:
+        try:
+            quote = json.loads(options.checkout.read_text()) if options.checkout else None
+            print(render(plan, checkout=quote), end="")
+        except (OSError, ValueError) as error:
+            parser.error(str(error))

@@ -2,13 +2,13 @@
 
 **Purchasing HOLD** · One robot, one dock and one shared station. Delivered cap **$300.00** (USD).
 
-**$277.56 accounted for** = $263.89 in 44 listing lines + $13.67 paid for Sense. That leaves **at most $22.44** before 23 open rows, shipping, sales tax, duties, fees and any other prior receipts.
+**$302.20 accounted for** = $288.53 in 50 listing lines + $13.67 prior spend including Sense. This basket is **$2.20 over the cap** before 22 open rows, shipping, sales tax, duties, fees and any other prior receipts.
 
 Listings are dated price observations. Recheck stock, exact options, seller minima and checkout totals. Unpriced rows can overlap quoted components. Quote only the missing material or work. No order, fit or power approval follows from this sheet.
 
 [Source plan](full-feature-plan.json) · [Stock and payment evidence](https://github.com/hungngodev/desk-robot-remix/blob/7323a2e477a59699e3b51a78c74e65644c2b40bc/docs/hardware/fleet-inventory.json) · [Assembly holds and cheaper alternatives](../HARDWARE.md#first-unit-shopping)
 
-Regenerate from `code/` with `uv run --no-sync python scripts/pip_cart.py > ../docs/hardware/pip-cart.md`.
+From `code/`, run `uv run --no-sync python scripts/pip_cart.py` to regenerate. Add `--checkout-template` for a private JSON worksheet. Once the open rows are resolved, match each seller’s SKU, order quantity and line total to the plan, then enter ISO dates and all charges as USD strings (including `0.00`). Exclude already listed receipts from `other_prior_usd`. Use `--checkout /private/path.json` locally. Keep addresses and receipts out of Git.
 
 ## Compare checkout totals
 
@@ -19,18 +19,31 @@ The same lines grouped by store, before shipping and tax. Count each line once.
 | 7semi.com | 4 | $42.42 |
 | aliexpress.com | 2 | $14.55 |
 | dfrobot.com | 1 | $5.90 |
-| digikey.com | 15 | $32.29 |
+| digikey.com | 19 | $41.99 |
 | electropeak.com | 5 | $16.34 |
 | hlktech.net | 1 | $2.46 |
-| lcsc.com | 5 | $4.98 |
+| lcsc.com | 4 | $2.43 |
 | pololu.com | 2 | $23.90 |
 | seeedstudio.com | 2 | $26.49 |
-| sparkfun.com | 3 | $21.90 |
+| sparkfun.com | 6 | $39.39 |
 | store-usa.arduino.cc | 1 | $25.70 |
 | trcelectronics.com | 2 | $24.97 |
 | waveshare.com | 1 | $21.99 |
 
-## Pip · $134.87 listed
+## Lower-cost listings pending review
+
+These replace individual listings only if the checks pass. The selected basket above is unchanged.
+
+| Alternative and quantity | USD | Save | Check before substitution |
+| --- | ---: | ---: | --- |
+| [ElectroPeak ARD-01-052](https://electropeak.com/nano-ch340g-arduino-usb-type-c-interface) · 1 × $2.50 · 2026-12-29 | $2.50 | $23.20 | Confirm ATmega328P, 16 MHz, 5 V, CH340G bootloader, pinout, USB isolation, fit and NEC timing. |
+| [ElectroPeak COM-05-067](https://electropeak.com/tca9548a-1-to-8-i2c-8-way-multi-channel-expansion-board) · 2 × $0.47 · 2026-12-29 | $0.94 | $12.96 | Check both 3.3 V boards, 0x70 and 0x71, reset, pull-ups, connectors and all sixteen lanes. |
+| [7Semi ES-12170](https://7semi.com/bme688-environmental-sensor-nano-breakout-qwiic/) · 1 × $14.86 · 2026-12-29 | $14.86 | $7.13 | Check address, heater load, pull-ups, connector pitch and fit. |
+| [RobotShop 34-00015](https://www.robotshop.com/products/interlink-electronics-circular-fsr-short-34-00015) · 2 × $7.30 · 2026-12-29 | $14.60 | $4.10 | Match short tails and terminations. Reprice additional freight before switching. |
+
+With all these changes the same partial basket including prior spend would be **$254.81** ($47.39 saved). Cap minus that subtotal is $45.19. Include the extra shipment if testing one range two-pack before the other three. The complete delivered total and the minimum overrun remain unknown.
+
+## Pip · $151.67 listed
 
 | Part | Need | Listing, order size and observation date | USD |
 | --- | ---: | --- | ---: |
@@ -40,11 +53,14 @@ The same lines grouped by store, before shipping and tax. Count each line once.
 | MAX98357A I2S mono amplifier | 1 | [TENSTAR ROBOT MAX98357A-BGA](https://www.aliexpress.com/item/1005008660121858.html) · 1 × 3-pack @ $2.59 · 2026-12-04 | $2.59 |
 | Challenge Electronics CS20-02P110-04-1X 8 ohm 2 watt 20 x 16 mm speaker | 1 | [Challenge Electronics CS20-02P110-04-1X](https://www.digikey.com/en/products/detail/challenge-electronics/CS20-02P110-04-1X/30407069) · 1 × $3.24 · 2026-12-29 | $3.24 |
 | CAP1188 8 zone capacitive touch breakout | 1 | [ElectroPeak SEN-25-020](https://electropeak.com/cap1188-capacitive-touch-module) · 1 × $6.95 · 2026-12-29 | $6.95 |
+| Conductive adhesive copper foil, 5 mm by 50 ft roll | 1 | [SparkFun PRT-13827](https://www.sparkfun.com/copper-tape-conductive-adhesive-5mm-50ft.html) · 1 × $6.25 · 2026-12-29 | $6.25 |
+| Polyimide insulating tape, 0.5 inch roll | 1 | [SparkFun PRT-25578](https://www.sparkfun.com/polyimide-tape-5.html) · 1 × $9.99 · 2026-12-29 | $9.99 |
 | APDS9960 gesture proximity color light module | 1 | [ElectroPeak SEN-24-027](https://electropeak.com/apds-9960-infrared-gesture-sensor-module) · 1 × $2.25 · 2026-12-29 | $2.25 |
 | FSR402 type force sensing resistor | 2 | [Interlink Electronics 34-00015](https://www.digikey.com/en/products/detail/interlink-electronics/34-00015/5416350) · 2 × $9.35 · 2026-12-29 | $18.70 |
 | ADS1115 4 channel ADC breakout | 1 | [ElectroPeak COM-05-045](https://electropeak.com/ads1115-16-bit-adc-4-channel-programmable-gain-amplifier-b00soy52cu) · 1 × $1.96 · 2026-12-29 | $1.96 |
 | Single diffused WS2812B RGB pixel | 1 | [SparkFun BOB-13282](https://www.sparkfun.com/sparkfun-rgb-led-breakout-ws2812b.html) · 1 × $1.50 · 2026-12-29 | $1.50 |
 | 74AHCT1G125 RGB buffer (bare IC) | 1 | [Texas Instruments SN74AHCT1G125DBVR](https://www.lcsc.com/product-detail/C7484.html) · [5 × $0.1272](https://www.lcsc.com/product-image/C7484.html) · 2026-12-29 | $0.64 |
+| SOT-23-5 adapter for the RGB buffer, bare PCB | 1 | [SparkFun BOB-00717](https://www.sparkfun.com/sparkfun-sot23-to-dip-adapter.html) · 1 × $1.25 · 2026-12-29 | $1.25 |
 | AS5600 magnetic rotary angle breakout | 3 | [ElectroPeak SEN-23-011](https://electropeak.com/as5600-12bit-magnetic-encoder-induction-angle-measurement-sensor-module) · 3 × $1.08 · 2026-12-29 | $3.24 |
 | 5 mOhm shunt, 2512, 1%, 2 W | 1 | [Vishay WSL25125L000FEA18](https://www.lcsc.com/product-detail/C844694.html) · 1 × $0.52 · 2026-12-29 | $0.52 |
 | MAX17048 single cell fuel gauge | 1 | [7Semi BO-10143](https://7semi.com/max17048-lipoly-liion-fuel-gauge-mini-breakout/) · 1 × $4.70 · 2026-12-29 | $4.70 |
@@ -52,7 +68,7 @@ The same lines grouped by store, before shipping and tax. Count each line once.
 | 470 uF, 10 V servo bulk capacitor | 1 | [Panasonic EEU-FR1A471](https://www.digikey.com/en/products/detail/panasonic-electronic-components/EEU-FR1A471/9921021) · 1 × $0.71 · 2026-12-29 | $0.71 |
 | 1N5817 Schottky for head isolation review | 1 | [Diotec 1N5817](https://www.digikey.com/en/products/detail/diotec-semiconductor/1N5817/22599051) · 1 × $0.30 · 2026-12-29 | $0.30 |
 | 10 kOhm 5% bias resistors (10 actuator, 1 bumper, 1 haptic) | 12 | [Stackpole CF14JT10K0](https://www.digikey.com/en/products/detail/stackpole-electronics-inc/CF14JT10K0/1830374) · 12 × $0.0270 · 2026-12-29 | $0.32 |
-| 100 nF X7R 0805 (one each for amp and timer) | 2 | [Yageo CC0805KRX7R9BB104](https://www.digikey.com/en/products/detail/yageo/CC0805KRX7R9BB104/302874) · 2 × $0.18 · 2026-12-29 | $0.36 |
+| 100 nF X7R 0805 (one each for amp, timer and RGB buffer) | 3 | [Yageo CC0805KRX7R9BB104](https://www.digikey.com/en/products/detail/yageo/CC0805KRX7R9BB104/302874) · 3 × $0.18 · 2026-12-29 | $0.54 |
 | 10 uF X7R 16 V 1206 for amplifier | 1 | [Samsung CL31B106KOHNNNE](https://www.digikey.com/en/products/detail/samsung-electro-mechanics/CL31B106KOHNNNE/3886740) · 1 × $0.26 · 2026-12-29 | $0.26 |
 | Normally closed micro bumper switch | 2 | [Aratas (formerly Omron Components) D2F-01L3](https://www.digikey.com/en/products/detail/omron-electronics-inc-emc-div/D2F-01L3/368448) · 2 × $2.35 · 2026-12-29 | $4.70 |
 | SHT41 humidity and temperature module | 1 | [7Semi ES-13522](https://7semi.com/7semi-sht41-temperature-humidity-sensor-tiny-breakout-i2c-qwiic/) · 1 × $3.20 · 2026-12-29 | $3.20 |
@@ -64,15 +80,18 @@ The same lines grouped by store, before shipping and tax. Count each line once.
 | 100 kOhm gate pulldown | 1 | [Stackpole CF14JT100K](https://www.digikey.com/en/products/detail/stackpole-electronics-inc/CF14JT100K/1741263) · 1 × $0.10 · 2026-12-29 | $0.10 |
 | 220 Ohm gate series resistor | 1 | [Stackpole CF14JT220R](https://www.digikey.com/en/products/detail/stackpole-electronics-inc/CF14JT220R/1741346) · 1 × $0.10 · 2026-12-29 | $0.10 |
 | 1N4148 flyback diode for pulse-current review | 1 | [SMC 1N4148](https://www.digikey.com/en/products/detail/smc-diode-solutions/1N4148/6022448) · 1 × $0.13 · 2026-12-29 | $0.13 |
-| 38 kHz dock IR receiver for individual directional baffle | 2 | [Vishay TSOP38438](https://www.lcsc.com/product-detail/C145271.html) · [2 × $1.2734](https://www.lcsc.com/product-image/C145271.html) · 2026-12-29 | $2.55 |
+| 38 kHz dock IR receiver for individual directional baffle | 2 | [Vishay TSOP38438](https://www.digikey.com/en/products/detail/vishay-semiconductor-opto-division/TSOP38438/4073478) · 2 × $0.84 · 2026-12-29 | $1.68 |
 | 5V switching regulator | 1 | [Pololu 4082](https://www.pololu.com/product/4082) · 1 × $17.95 · 2026-12-29 | $17.95 |
 
-## Dock · $53.56 listed
+## Dock · $61.40 listed
 
 | Part | Need | Listing, order size and observation date | USD |
 | --- | ---: | --- | ---: |
 | Independent powered 38 kHz classic NEC dock beacon controller and programmable board | 1 | [Arduino A000005](https://store-usa.arduino.cc/products/arduino-nano) · 1 × $25.70 · 2026-12-29 | $25.70 |
 | 940 nm 38 kHz dock IR emitter (bare LED) | 2 | [Vishay TSAL6200](https://www.lcsc.com/product-detail/C55528.html) · [5 × $0.1758](https://www.lcsc.com/product-image/C55528.html) · 2026-12-29 | $0.88 |
+| Two independent NC seat inputs, separate from both bumpers | 2 | [Aratas D2F-01L3](https://www.digikey.com/en/products/detail/aratas-formerly-omron-components/D2F-01L3/368448) · 2 × $2.35 · 2026-12-29 | $4.70 |
+| Recessed input and return spring pins, 2 A each, 60 gf at mid travel | 2 | [Mill-Max 0906-3-15-20-75-14-11-0](https://www.digikey.com/en/products/detail/mill-max-manufacturing-corp/0906-3-15-20-75-14-11-0/1147051) · 2 × $0.90 · 2026-12-29 | $1.80 |
+| Robot-side SMT contact targets, 0.093 inch diameter | 2 | [Mill-Max 1593-2-57-15-00-00-03-0](https://www.digikey.com/en/products/detail/mill-max-manufacturing-corp/1593-2-57-15-00-00-03-0/12323677) · 2 × $0.67 · 2026-12-29 | $1.34 |
 | Independent rated 5V dock adapter | 1 | [MEAN WELL GST18A05-P1J](https://www.trcelectronics.com/products/mean-well-gst18a05-p1j) · 1 × $18.07 · 2026-12-29 | $18.07 |
 | Grounded NEMA 5-15P to IEC320-C13 mains cord (per powered dock) | 1 | [TRC Electronics TRC-C13-03-3-NA](https://www.trcelectronics.com/collections/ac-power-cords/products/ac-cord-trc-c13-03-3-na) · 1 × $6.90 · 2026-12-29 | $6.90 |
 | 2.1 x 5.5 mm 8 A right-angle PCB jack | 1 | [Same Sky PJ-063AH](https://www.digikey.com/en/products/detail/same-sky-formerly-cui-devices/PJ-063AH/2161208) · 1 × $1.62 · 2026-12-29 | $1.62 |
@@ -95,29 +114,28 @@ The same lines grouped by store, before shipping and tax. Count each line once.
 | --- | --- | ---: | --- |
 | Pip | MG90S positional servo | 2 | Recount, 1 documented |
 | Pip | MAX30102 optical heartbeat paw pad breakout | 1 | Recount, 0 documented |
-| Pip | Copper tape touch electrode and insulating backing set | 1 | Quote needed |
-| Pip | 3.3 V FSR resistance-divider assembly (belly AIN0) | 1 | Quote needed |
-| Pip | 3.3 V FSR resistance-divider assembly (jaw AIN1) | 1 | Quote needed |
-| Pip | SOT-23-5 buffer adapter, decoupling and enable wiring | 1 | Quote needed |
-| Pip | Diametric AS5600 compatible magnets | 3 | Check included AS5600 magnets before pricing replacements |
+| Pip | Copper tape touch electrode and insulating backing set | 1 | Eight electrode zones. Check scrap first. Allow one roll of each listed tape, then size pads and quote eight insulated leads with the shell. |
+| Pip | 3.3 V FSR resistance-divider assembly (belly AIN0) | 1 | Quote one two-pin mate and measuring resistor. Calibrate 3.3 V AIN0 separately. Existing bias resistors are allocated. |
+| Pip | 3.3 V FSR resistance-divider assembly (jaw AIN1) | 1 | Quote second two-pin mate and jaw measuring resistor. Calibrate 3.3 V AIN1 independently. |
+| Pip | RGB buffer mounting and enable wiring | 1 | Quote assembly and default-disabled OE control. Adapter and third 100 nF capacitor listed separately. |
 | Pip | INA226 current monitor | 1 | Quote the rated carrier and Kelvin routing. Shunt listed separately. |
 | Pip | Matched protected rechargeable 1S power assembly with charge and load sharing | 1 | Review integrator quote. Deduct included pack, charger, regulator and gauge lines. |
 | Pip | Rated switch, fuse, power leads, JST style keyed connectors, decoupling | 1 | Quote wiring, fuse, switch and independent fail-low cutoff |
-| Pip | MAX98357A VIN branch >=22 AWG leads and keyed connector (from Pololu #4082 5 V rail) | 1 | Quote needed |
-| Pip | MAX98357A VIN branch overcurrent protection | 1 | Quote needed |
-| Pip | Amplifier bypass mounting and layout (capacitors listed separately) | 1 | Quote needed |
+| Pip | MAX98357A VIN branch >=22 AWG leads and keyed connector (from Pololu #4082 5 V rail) | 1 | Include a keyed 22 AWG or thicker pair with the power harness. One shared #4082 converter. |
+| Pip | MAX98357A VIN branch overcurrent protection | 1 | Include a coordinated branch fuse or limiter with the power harness. |
+| Pip | Amplifier bypass mounting and layout (capacitors listed separately) | 1 | Include mounting for the listed 100 nF and 10 uF capacitors with the harness. |
 | Pip | AO3400 haptic driver with CD74HC123 hardware one-shot, flyback and pulldown | 1 | Replace obsolete AO3400 after review. Quote carrier and switched supply. |
-| Dock | Keyed charging contacts and alignment switch set | 1 | Quote spring contacts, two NC seat switches and default-off interlock |
-| Dock | Printed docking cradle, printed camera marker and 5V charging input | 1 | Quote needed |
-| Pip | Filament, printed chassis/head/gripper mounts, fasteners, inserts, insulated harness | 1 | Quote needed |
-| Station | Room station power branch decoupling, terminals and >200 mA 5 V VBUS wiring for LD2410C | 1 | Quote needed |
-| Station | Ventilated stationary USB enclosure | 1 | Quote needed |
-| Pip | BQ24075 power path with real TS input and no duplicate gauge | 1 | Quote needed |
-| Pip | Protected 1S pack with connected NTC | 1 | Quote needed |
-| Dock | DC harness, strain relief and inlet mounting (jack listed separately) | 1 | Quote needed |
-| Dock | Driver carrier, gate resistor, pulldown, LED current limiting and connector | 2 | Quote needed |
+| Dock | Keyed charging contacts and alignment switch set | 1 | Price carrier, shrouds, keying, independent seat validation and normally off current-limited interlock. Verify target overlap, travel, seating force and contact drop. |
+| Dock | Printed docking cradle, printed camera marker and 5V charging input | 1 | Quote cradle, optical baffles, marker and retention hardware with the prints. |
+| Pip | Filament, printed chassis/head/gripper mounts, fasteners, inserts, insulated harness | 1 | Freeze revisions and slice the chassis, head, gripper and both brackets. Count inserts, fasteners, connectors, leads and filament net of stock. |
+| Station | Room station power branch decoupling, terminals and >200 mA 5 V VBUS wiring for LD2410C | 1 | Price radar wiring on a separate >200 mA VBUS branch, terminals and bypass parts. Verify USB and LDO thermal budget. |
+| Station | Ventilated stationary USB enclosure | 1 | Slice vented case with robot prints. Check sensor airflow and temperature bias. |
+| Pip | BQ24075 power path with real TS input and no duplicate gauge | 1 | Quote a complete carrier with pack TS, CHG and PGOOD, thermal review and input limiting. A bare IC price excludes the board. |
+| Pip | Protected 1S pack with connected NTC | 1 | Quote a protected 4.2 V 1S pouch, bonded 103AT-2 and rated keyed 22 AWG or thicker leads. Require a finished drawing within 86 x 35 x 14 mm, >=5 A continuous PCM and matching cell limits. |
+| Dock | DC harness, strain relief and inlet mounting (jack listed separately) | 1 | Quote inlet mounting, leads and strain relief. Check insertion and polarity. Adapter, jack and cord are listed. |
+| Dock | Driver carrier, gate resistor, pulldown, LED current limiting and connector | 2 | Two sets of gate, pulldown and LED resistors with carrier and connectors. Include both receiver bias circuits on the robot harness. |
 
-## Already reported or paid
+## Reported, paid or bundled
 
 | Item | Need | Action |
 | --- | ---: | --- |
@@ -127,6 +145,7 @@ The same lines grouped by store, before shipping and tax. Count each line once.
 | 28BYJ48 5V stepper motor | 2 | Reuse 2, inspect |
 | ULN2003 driver for 28BYJ48 | 2 | Reuse 2, inspect |
 | Adafruit #1374 (P1374) AT42QT1010 momentary head touch | 1 | Reuse 1, inspect |
+| Diametric AS5600 compatible magnets | 3 | Included in SEN-23-011 pricing. Check diametric field, gap and fit. |
 | KY-025-style reed comparator | 1 | Reuse 1, inspect |
 | PIR SB00622A-2-V1.3 motion sensor | 1 | Reuse 1, inspect |
 | Adafruit BMP280 pressure and temperature breakout (reuse only) | 1 | Reuse 1, inspect |

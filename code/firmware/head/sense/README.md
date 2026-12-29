@@ -13,7 +13,7 @@ identifies software playback-reference/AEC code for Sense. The current
 SenseReferenceCodec is integrated, compiling, and supplies real microphone
 plus playback-reference PCM to the selected AFE. Acoustic timing remains
 unmeasured on the user's hardware. Ordinary-speech interruption must still pass the
-[audio gate](../../../../docs/guides/audio-barge-in.md). Do not set `input_reference` true
+[audio gate](../../../../docs/hardware/wiring.md#head-boundary). Do not set `input_reference` true
 without supplying actual synchronized mic/reference data. RIO's speaker pins
 differ from the table below; do not mix the two wiring maps.
 
@@ -28,8 +28,8 @@ listening, speaking, WiFi and error/idle states. No additional LED driver,
 camera worker, VAD process or motor output is created.
 
 **DO NOT ENABLE OR WIRE THIS YET.** GPIO9 shares the shipped Sense expansion
-microSD J3 routing; confirm Seeed's documented physical J3 isolation on the
-actual board revision, verify the logic buffer that translates XIAO 3.3V data
+microSD routing. Verify the actual revision and [socket paths](#pin-source-and-allocation),
+then check the logic buffer that translates XIAO 3.3V data
 for the chosen 5V WS2812, common-ground wiring, regulator loading and signal
 integrity with an instrument. The opt-in flag is deliberately insufficient as
 electrical authorization. This is a source implementation, not a passed
@@ -155,7 +155,7 @@ stream bench does not certify sound, inference, docking or electrical safety.
 [Seeed's official pin table](https://wiki.seeedstudio.com/xiao_esp32s3_pin_multiplexing/)
 and [board guide](https://wiki.seeedstudio.com/xiao_esp32s3_getting_started/)
 were checked 2026-11-03. Sense has 8MB flash/PSRAM, PDM microphone42clock/41data,
-and the camera signals below. See [Sense camera revisions](../../../../docs/guides/modular-head.md#sense-camera-revisions)
+and the camera signals below. See [archived Sense camera revisions](https://github.com/hungngodev/desk-robot-remix/blob/7323a2e477a59699e3b51a78c74e65644c2b40bc/docs/guides/modular-head.md#sense-camera-revisions)
 to identify the fitted module. This adapter does not add autofocus controls
 or establish optical/pickup performance.
 
@@ -176,7 +176,13 @@ Native USB19/20, debug UART43/44, strapping GPIO3 and flash/PSRAM pins are not
 assigned to external peripherals. Amplifier7/8 reuse SD signals, so never insert
 an SD card or initialize SD.
 
-**Required real-board mod for the chosen audio+RGB pins:** The microSD slot shares S3 GPIO7, GPIO8 and GPIO9 via the Sense expansion's **J3 solder bridge, shipped enabled by default**. Merely disabling SD software does **not** electrically remove the slot. Before connecting speaker amp on GPIO7/8 or optional RGB on GPIO9, use Seeed's [official J3 instructions](https://wiki.seeedstudio.com/xiao_esp32s3_sense_filesystem/) on the actual shipped expansion revision: remove camera to protect the lens, open J3 for SPI header use, then electrically inspect and confirm no microSD routing is active. **No SD card**, no SD.begin(). The current firmware compile does not verify physical J3.
+**Inspect the expansion revision before connecting I2S or RGB.** On the
+[Seeed v1.0 drawing](https://files.seeedstudio.com/wiki/SeeedStudio-XIAO-ESP32S3/res/XIAO_ESP32S3_ExpBoard_v1.0_SCH.pdf)
+JP3 only switches power to the SD pull-ups. The socket still has VDD and
+GPIO7/8/9 still reach it through 22 Ω resistors R2/R1/R3. Opening the jumper
+cannot establish electrical isolation. Follow the
+[hardware acceptance procedure](../../../../docs/hardware/wiring.md#xiao-external-power-and-sense-sd-j3-acceptance),
+block card insertion and keep SD disabled. No GPIO44 amplifier wire is allocated.
 
 No touch pad GPIO is allocated on Sense. The physical head-touch input is
 owned by WROOM; floor/obstacle sensors also belong to the body, not the head's
@@ -299,7 +305,7 @@ retain the original upstream writer. The overlay test checks the pinned
 upstream anchor and reversibility, but this software bound alone does not
 certify audible interruption: WiFi, AFE/VAD, output DMA, codec locking and
 speaker-to-PDM acoustic coupling must still be timed with real equipment.
-See [voice acceptance](../../../../docs/guides/audio-barge-in.md).
+See [voice acceptance](../../../../docs/hardware/wiring.md#head-boundary).
 
 ## Driver reuse and isolation
 
@@ -334,7 +340,7 @@ are required; never truncate the old16MB merged image.
 
 ## Build only
 
-First complete the canonical locked Python setup, pinned upstream restore (`scripts/restore_upstreams.py`), and ESP-IDF SDK setup documented in [the root setup guide](../../../README.md), [the build guide](../../../../docs/guides/build.md), and [local AI setup](../../../../docs/guides/local-ai.md) (`code/upstream/xiaozhi-esp32` and the pinned ESP-IDF environment must already exist before running the commands below). From the repository root:
+First complete the canonical locked Python setup, pinned upstream restore (`scripts/restore_upstreams.py`), and ESP-IDF SDK setup documented in [the implementation guide](../../../README.md) (`code/upstream/xiaozhi-esp32` and the pinned ESP-IDF environment must already exist before running the commands below). From the repository root:
 
 ```sh
 cd code
@@ -368,7 +374,7 @@ bash scripts/build_head.sh --board sense --private
 Add `--continuous-audio` to the private configuration command only with explicit
 operator consent. For a temporary private AEC capture build, all three flags
 are required: `--continuous-audio --bench-aec-capture --aec-delay-ms 0` and follow the per-capture physical BOOT
-consent procedure in the [AEC guide](../../../../docs/guides/sense-aec-port.md).
+consent procedure in the [AEC guide](#live-aec-reference-integrity-bench).
 Neither option is implied by `--private`. The default 90 ms reference delay
 is not a measured acoustic calibration.
 
