@@ -675,3 +675,236 @@ async def test_late_sound_initiative_cannot_retire_a_directed_reminder_edit(
             assert any(row["kind"] == "whistle" for row in records)
         finally:
             release_observation.set()
+
+
+@pytest.mark.parametrize("case", [
+    "changed_planner", "changed_synth", "aba", "steady", "behind", "historical",
+    "aftertake", "age", "camera", "mic", "quiet", "stop",
+])
+async def test_autonomous_sound_look_current_claim_retires_after_a_real_view_edit(
+    tmp_path, monkeypatch, case,
+):
+    import base64
+    import wave
+    from io import BytesIO
+
+    from desk_robot import pet as pet_module
+    from desk_robot import pet_brain
+    from desk_robot.config import load_settings
+    from desk_robot.mac_voice import MacVoice
+
+    rid = "robot-01"
+    api = f"/v1/pet/{rid}"
+    ui = f"/ui/api/pet/{rid}"
+    cue = "Operator reports one nearby whistle by the red keys."
+    look_reply = "A red key is visible."
+    report_reply = "You reported a nearby whistle."
+    monkeypatch.setenv("DESK_ROBOT_API_TOKEN", "o" * 40)
+    monkeypatch.setenv("DESK_ROBOT_TOOL_TOKEN", "t" * 40)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    cfg = load_settings(
+        ROOT / "code/config/virtual-pet.toml",
+        overrides={"memory_dir": tmp_path / "memory"},
+    )
+    cfg.pet_autostart_enabled = False
+    app = create_app(cfg)
+    offset = 0.0
+    original_clock = pet_module.continuous_monotonic
+
+    def camera_clock():
+        return original_clock() + offset
+
+    monkeypatch.setattr(pet_module, "continuous_monotonic", camera_clock)
+    monkeypatch.setattr(pet_brain, "continuous_monotonic", camera_clock)
+    transferred_cases = {"aftertake", "age", "camera", "mic", "quiet", "stop"}
+    revoked_cases = {"age", "camera", "quiet", "stop"}
+    view_edits = {"changed_planner", "changed_synth", "aba", "behind", "historical", "aftertake"}
+    held = asyncio.Event()
+    release = asyncio.Event()
+    played = asyncio.Queue()
+    commands, seen, synths = [], [], []
+    cue_rounds = []
+    pcm = b"\x00\x10" * 320
+    wav = BytesIO()
+    with wave.open(wav, "wb") as stream:
+        stream.setparams((1, 2, 16000, 0, "NONE", ""))
+        stream.writeframes(pcm)
+
+    def planner(response):
+        return httpx.Response(200, json={"message": {"content": json.dumps(response)}})
+
+    async def service(request):
+        payload = json.loads(request.content)
+        if request.url.path == "/api/chat":
+            messages = payload["messages"]
+            context = json.loads(next(msg["content"] for msg in reversed(messages)
+                                      if msg["role"] == "user"))
+            tool_messages = [msg for msg in messages if msg["role"] == "tool"]
+            if context["role"] != "observation" or cue not in context["text"]:
+                return planner({"action": "silence"})
+            cue_rounds.append(context["text"])
+            if case == "historical":
+                held.set()
+                await asyncio.wait_for(release.wait(), 4)
+                return planner({"action": "speak", "text": report_reply})
+            if not tool_messages and not context.get("tool_results"):
+                return httpx.Response(200, json={"message": {"content": "", "tool_calls": [{
+                    "id": "cue-look", "function": {
+                        "name": "look", "arguments": {"focus": "red keys"},
+                    },
+                }]}})
+            # Current actual local Ollama adapter transmits the real pixel
+            # match as a separate native tool result, not JSON in the user hint.
+            result, = tool_messages
+            assert result["tool_name"] == "look"
+            assert result["content"].startswith("red key.")
+            assert "Positions relative to landmarks cannot be determined." in result["content"]
+            seen.append(True)
+            if case != "changed_synth":
+                held.set()
+                await asyncio.wait_for(release.wait(), 4)
+            # Present claim derived from the real admitted current Look result;
+            # no guessed source of whistle and no claim of physical action.
+            return planner({"action": "speak", "text": look_reply})
+        assert request.url.path == "/v1/audio/speech"
+        synths.append(payload["input"])
+        if case == "changed_synth":
+            held.set()
+            await asyncio.wait_for(release.wait(), 4)
+        return httpx.Response(200, content=wav.getvalue())
+
+    def sink(cmd):
+        commands.append(cmd)
+        if cmd["op"] == "play":
+            played.put_nowait(cmd)
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.MockTransport(service), trust_env=False) as provider,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app),
+                          base_url="http://127.0.0.1",
+                          headers={"Authorization": "Bearer " + "o" * 40},
+                          trust_env=False) as operator,
+    ):
+        rt = app.state.runtime
+        speaker = rt.conversation.speaker
+        rt.conversation.chat.client = speaker.client = provider
+        voice = MacVoice(rt, sink)
+        voice.attach()
+        page = (await operator.get("/ui")).raise_for_status().text
+        csrf = page.split('name="desk-robot-csrf" content="')[1].split('"')[0]
+        hdr = {"X-Desk-Robot-UI-CSRF": csrf}
+
+        async def action(payload):
+            return (await operator.post(ui + "/desk/action", headers=hdr,
+                                        json=payload)).raise_for_status().json()
+
+        origin = None
+        waiter = None
+        try:
+            await action({"action": "set_wheel_stall", "stalled": False})
+            await voice.event({"event": "mic", "status": "listening",
+                               "epoch": rt.virtual_media.status(rid)["mic_epoch"]})
+            (await operator.post(api + "/start")).raise_for_status()
+            state = rt.pet.states[rid]
+            async with asyncio.timeout(4):
+                while state.last_safety_fault != "none" or state.last_safety_ready is not True:
+                    await asyncio.sleep(0)
+            sound = (await operator.post(api + "/sound-event", json={
+                "kind": "whistle", "description": cue,
+            })).raise_for_status().json()
+            await asyncio.wait_for(held.wait(), 3)
+            origin = rt.pet._speech_tasks[rid]
+            before = rt.virtual_media.status(rid)
+            old = rt.virtual_media.latest_frame(rid)
+            assert old and bool(await rt.coordinator.vision.detect(old.jpeg_bytes, "red keys"))
+            assert seen == ([] if case == "historical" else [True])
+            clip = None
+            if case in transferred_cases:
+                release.set()
+                clip = await asyncio.wait_for(played.get(), 2)
+                assert speaker.last_playback_receipt_for(rid).status == "transmitted"
+            if case in view_edits:
+                await action({"action": "add_obstacle", "name": "obstacle",
+                              "x_mm": 120 if case == "behind" else 420,
+                              "y_mm": 260, "width_mm": 20, "height_mm": 80})
+                if case == "aba":
+                    obscured = rt.virtual_media.latest_frame(rid)
+                    assert obscured and not await rt.coordinator.vision.detect(
+                        obscured.jpeg_bytes, "red keys",
+                    )
+                    await action({"action": "remove_obstacle", "name": "obstacle"})
+            elif case == "age":
+                offset = rt.pet.max_observation_age + 0.25
+            elif case in {"camera", "mic"}:
+                (await operator.post(ui + "/permissions", headers=hdr,
+                                     json={case + "_enabled": False})).raise_for_status()
+            elif case in {"quiet", "stop"}:
+                payload = {"quiet": True} if case == "quiet" else {}
+                (await operator.post(ui + "/" + case, headers=hdr, json=payload)).raise_for_status()
+            current = rt.virtual_media.latest_frame(rid)
+            after = rt.virtual_media.status(rid)
+            changed = case in {"changed_planner", "changed_synth", "historical", "aftertake"}
+            if case == "camera":
+                assert current is None and not after["camera_available"]
+                assert after["source_epoch"] > before["source_epoch"]
+            else:
+                assert current and (current.jpeg_bytes != old.jpeg_bytes) is changed
+                detection = await rt.coordinator.vision.detect(current.jpeg_bytes, "red keys")
+                assert bool(detection) is not changed
+                assert after["source_epoch"] == before["source_epoch"]
+            if case == "mic":
+                assert not after["mic_enabled"] and after["mic_epoch"] > before["mic_epoch"]
+            else:
+                assert after["mic_epoch"] == before["mic_epoch"]
+            release.set()
+            if case in transferred_cases:
+                assert clip
+                assert speaker.playback_key(rid) == (None if case in revoked_cases else clip["id"])
+            else:
+                waiter = asyncio.create_task(played.get())
+                done, _ = await asyncio.wait({origin, waiter}, return_when=asyncio.FIRST_COMPLETED,
+                                             timeout=4)
+                assert done
+                clip = waiter.result() if waiter in done else None
+            if clip:
+                assert base64.b64decode(clip["pcm"]) == pcm
+                await voice.event({"event": "ended", "id": clip["id"], "played": True})
+            settled = await asyncio.wait_for(asyncio.gather(origin, return_exceptions=True), 3)
+            if case not in revoked_cases:
+                assert not isinstance(settled[0], BaseException)
+            records = (await operator.get(api + "/memories")).raise_for_status().json()["records"]
+            assert any(row["kind"] == "whistle" and "nearby whistle" in row["summary"]
+                       for row in records)
+            assert not rt.coordinator.has_motion_authority(rid)
+            assert len(cue_rounds) == (1 if case == "historical" else 2)
+            if case in ("changed_planner", "changed_synth", "aba"):
+                assert clip is None, (
+                    case, synths, speaker.spoken, state.last_initiative_suppression,
+                )
+                assert not speaker.spoken
+                assert synths == ([look_reply] if case == "changed_synth" else [])
+                assert not any(row["kind"] == "own_utterance" and look_reply in row["summary"]
+                               for row in records)
+            elif case in revoked_cases:
+                assert clip and not speaker.spoken
+                assert not speaker.last_playback_confirmed_for(rid)
+                assert any(c["op"] == "stop" and c["id"] == clip["id"] for c in commands)
+            else:
+                assert clip, (case, synths, state.last_initiative_suppression, sound)
+                expected = report_reply if case == "historical" else look_reply
+                assert synths == [expected]
+                assert speaker.spoken[-1]["text"] == expected
+                assert speaker.last_playback_confirmed_for(rid)
+                if case in transferred_cases:
+                    assert not any(c["op"] == "stop" and c["id"] == clip["id"] for c in commands)
+                    assert speaker.last_playback_receipt_for(rid).status == "completed"
+        finally:
+            release.set()
+            if waiter is not None and not waiter.done():
+                waiter.cancel()
+                await asyncio.gather(waiter, return_exceptions=True)
+            if origin is not None and not origin.done():
+                origin.cancel()
+                await asyncio.gather(origin, return_exceptions=True)
+            await voice.close()
