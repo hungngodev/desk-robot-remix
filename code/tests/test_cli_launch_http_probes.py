@@ -45,6 +45,19 @@ def test_launch_reports_probe_results_not_model_or_voice_readiness(
             json={"models": [{"name": "other_model"}], "voices": ["other_voice"]},
         )
 
+    def smoke(request):
+        if request.url.path in ("/api/chat", "/v1/chat/completions"):
+            assert json.loads(request.content)["model"] == settings.model_name
+        else:
+            assert request.url.path == "/v1/audio/speech"
+            assert json.loads(request.content)["voice"] == settings.robots[0].voice
+        return httpx.Response(404)
+
+    async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        cli.httpx, "AsyncClient",
+        lambda **kwargs: async_client(transport=httpx.MockTransport(smoke), **kwargs),
+    )
     client = httpx.Client
     monkeypatch.setattr(
         cli.httpx, "Client", lambda **kwargs: client(transport=httpx.MockTransport(get), **kwargs),
@@ -64,6 +77,8 @@ def test_launch_reports_probe_results_not_model_or_voice_readiness(
 
     report = cli._launch_virtual_pet(args, settings, tmp_path / "local.env")
     assert requests == [("GET", model_path), ("GET", speech_path)]
+    assert report["model_decision"] == ("failed" if model_http == 200 else "unavailable")
+    assert report["voice_synthesis"] == ("failed" if speech_http == 200 else "unavailable")
     if starts_ollama:
         assert report["model_status"] == "started_by_session"
         assert launched == [["/test/bin/ollama", "serve"]]

@@ -5,6 +5,7 @@ import logging
 import os
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 
 import httpx
@@ -13,11 +14,11 @@ from .async_tool_scheduler import AsyncToolScheduler
 from .attention import AttentionLedger
 from .calibration import Calibration
 from .config import Settings, secret
-from .controller import Coordinator
+from .controller import Coordinator, OperationError
 from .conversation import Conversation, KokoroHeadSpeaker, OllamaChat
 from .live_voice_events import VoiceEventListener
 from .memory import MemoryStore
-from .memory_worker import MemoryAdmissionController
+from .memory_worker import MemoryAdmissionController, MemoryWriteBackpressure
 from .multimodal import MultimodalOrchestrator
 from .operations import bounded_head_reply as _bounded_head_reply
 from .pet import PetController
@@ -53,6 +54,10 @@ async def _bounded_monitor_stop(coro, *, on_task=None) -> None:
         task, seconds=_MONITOR_STOP_TIMEOUT_S,
         timeout_message="Physical XIAO STOP unconfirmed on monitor loss",
     )
+
+
+class InputPermissionSaveError(RuntimeError):
+    """A requested input choice could not be saved."""
 
 
 class Runtime:
@@ -217,6 +222,27 @@ class Runtime:
         vision=None,
     ):
         self.settings = settings
+        self.memory = (
+            memory if memory is not None
+            else MemoryStore(settings.memory_dir, [r.id for r in settings.robots])
+        )
+        # The current interactive product has one pet and global Settings grants.
+        # Never apply one pet's persisted input choices to another robot's runtime.
+        self._input_permission_owner = (
+            settings.robots[0].id
+            if settings.virtual_interactive and len(settings.robots) == 1
+            else None
+        )
+        self._input_permission_requests: dict[str, str] = {}
+        if self._input_permission_owner is not None:
+            camera, mic = self.memory.initial_input_permissions.get(
+                self._input_permission_owner, (None, None),
+            )
+            if camera is not None:
+                settings.camera_enabled = camera
+                settings.voice_vision_tools_enabled = camera
+            if mic is not None:
+                settings.mic_enabled = mic
         # This shared client carries head, voice and model credentials.
         # Ambient system proxies must not intercept private Mac/LAN traffic.
         self.client = httpx.AsyncClient(trust_env=False)
@@ -229,10 +255,6 @@ class Runtime:
             speaker if speaker is not None else self._build_speaker(settings, self.client, heads)
         )
         scene = scene if scene is not None else self._build_scene(settings, self.client)
-        self.memory = (
-            memory if memory is not None
-            else MemoryStore(settings.memory_dir, [r.id for r in settings.robots])
-        )
         self.attention = AttentionLedger([r.id for r in settings.robots])
         self.tool_scheduler = AsyncToolScheduler()
         self.memory_admission = MemoryAdmissionController(
@@ -517,6 +539,87 @@ class Runtime:
         setter = getattr(self.coordinator, "set_dock_charge_inhibition", None)
         if callable(setter):
             setter(robot_id, inhibited)
+
+    def _apply_input_permissions(
+        self, robot_id: str, camera_enabled: bool | None, mic_enabled: bool | None,
+    ) -> None:
+        if camera_enabled is not None:
+            self.settings.camera_enabled = camera_enabled
+            self.settings.voice_vision_tools_enabled = camera_enabled
+            if self.virtual_media is not None:
+                self.virtual_media.set_camera_enabled(robot_id, camera_enabled)
+        if mic_enabled is not None:
+            self.settings.mic_enabled = mic_enabled
+            if self.virtual_media is not None:
+                self.virtual_media.set_mic_enabled(robot_id, mic_enabled)
+
+    async def apply_owner_permissions(
+        self, robot_id: str, *, camera_enabled: bool | None = None,
+        mic_enabled: bool | None = None, motion_enabled: bool | None = None,
+    ) -> None:
+        if self._closed:
+            raise OperationError("Runtime no longer active")
+        robot = self.settings.robot(robot_id)
+        requested = tuple(
+            field for field, value in (
+                ("camera_enabled", camera_enabled), ("mic_enabled", mic_enabled),
+            ) if value is not None
+        )
+        request_id = None
+        if robot_id == self._input_permission_owner and requested:
+            request_id = uuid.uuid4().hex
+            for field in requested:
+                self._input_permission_requests[field] = request_id
+            # A requested denial is immediate, even while SQLite is busy.
+            self._apply_input_permissions(
+                robot_id, False if camera_enabled is False else None,
+                False if mic_enabled is False else None,
+            )
+        else:
+            self._apply_input_permissions(robot_id, camera_enabled, mic_enabled)
+
+        # Motion is never part of the durable input preference transaction.
+        # A mixed operation may not wait for SQLite before stopping motion.
+        if motion_enabled is not None:
+            robot.motion_enabled = motion_enabled
+            if not motion_enabled:
+                await self.coordinator.stop(robot_id)
+        if request_id is None:
+            return
+
+        def current(field: str) -> bool:
+            return self._input_permission_requests.get(field) == request_id
+
+        loop = asyncio.get_running_loop()
+
+        def grant_committed(camera: bool | None, mic: bool | None) -> None:
+            if not self._closed:
+                self._apply_input_permissions(
+                    robot_id,
+                    True if camera is True and current("camera_enabled") else None,
+                    True if mic is True and current("mic_enabled") else None,
+                )
+
+        def save() -> None:
+            camera, mic = self.memory.save_input_permissions(
+                robot_id, camera_enabled, mic_enabled, can_commit=current,
+            )
+            # The admitted write may outlive a disconnected request. Only its
+            # current committed grants can run on the owner loop.
+            loop.call_soon_threadsafe(grant_committed, camera, mic)
+
+        if self._closed:
+            raise InputPermissionSaveError("Input permissions could not be saved")
+        try:
+            receipt = await self.memory_admission.submit_required(
+                request_id=request_id, robot_id=robot_id, write=save,
+            )
+        except MemoryWriteBackpressure as exc:
+            raise InputPermissionSaveError("Input permissions could not be saved") from exc
+        if not all(current(field) for field in requested):
+            raise OperationError("Input permission request superseded")
+        if not receipt.committed:
+            raise InputPermissionSaveError("Input permissions could not be saved")
 
     def _camera_permission_revoked(self, _settings) -> None:
         if self._closed:

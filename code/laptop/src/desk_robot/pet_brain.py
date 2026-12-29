@@ -26,6 +26,7 @@ from .brain_arbiter import (
 )
 from .brain_context import memory_provenance_label
 from .config import is_local_endpoint, mac_local_hhmm
+from .conversation import parse_timed_quiet_duration_s
 from .expression_policy import ExpressionStyle, model_mood_event
 from .memory import (
     voice_recall_local_window,
@@ -2052,40 +2053,8 @@ async def run_brain_turn(
             source_event_id=turn_event_id,
             device_session_id=turn.device_session_id,
         )
-        # The physical Sense owns its listening face via local VAD. Only the
-        # simulator accepts this host-only cue.
-        if (
-            active_turn.role == "human" and not evaluate_only
-            and host.settings.mode == "simulation"
-        ):
-            cue = host._head_face_event(robot_id)
-            if cue is not None:
-                try:
-                    await cue("face_listening")
-                except (HeadError, OSError, TimeoutError, asyncio.TimeoutError):
-                    pass
-        synced_constraints = getattr(host, "_synced_constraints", None)
-        _character, _prefs, _habits, behavior_rev = host._load_effective_behavior(robot_id)
-        if (
-            isinstance(synced_constraints, dict)
-            and robot_id in synced_constraints
-            and (
-                getattr(host.settings, "mode", None) != "hardware"
-                or getattr(host.settings, "voice_memory_tools_enabled", False)
-            )
-        ):
-            constraints = synced_constraints[robot_id]
-        else:
-            constraints = load_behavior_constraints(host, robot_id)
         endpoint_url = host.settings.model_endpoint_url
         local_model = is_local_endpoint(endpoint_url)
-        if (
-            local_model
-            and getattr(host.settings, "mac_attention_enabled", False)
-            and callable(getattr(host, "refresh_mac_attention", None))
-        ):
-            await host.refresh_mac_attention()
-
         executed_tools: set[str] = set()
         local_recall_permissions: dict[str, Callable[[], bool]] = {}
 
@@ -2111,6 +2080,65 @@ async def run_brain_turn(
                     if local_model and local_recall_permissions else resolved
                 )
             return resolved
+
+        # An unmistakable directed typed request is a user control, not a
+        # model suggestion. Native speech keeps its existing accepted-heard owner.
+        if (
+            proactive is None and not evaluate_only and not host._closed
+            and active_turn.role == "human" and active_turn.is_directed
+            and active_turn.device_session_id is None
+        ):
+            duration_s = parse_timed_quiet_duration_s(
+                active_turn.text, robot_name=robot.name,
+                fleet_names=tuple(r.name for r in host.settings.robots if r.id != robot_id),
+            )
+            if duration_s is not None:
+                host.conversation.set_timed_quiet(
+                    duration_s, robot_id=robot_id, event_id=turn_event_id,
+                )
+                completed_effect = True
+                host._cancel_pending_bids(robot_id, reason="timed_quiet")
+                host._clear_deferred_speech(state)
+                await host._cancel_speech(robot_id)
+                return _settle(BrainDecision(
+                    action="silence",
+                    active_target=(
+                        turn_state.active_target if turn_state.generation == start_gen else None
+                    ),
+                    turn_generation=start_gen,
+                ))
+
+        # The physical Sense owns its listening face via local VAD. Only the
+        # simulator accepts this host-only cue.
+        if (
+            active_turn.role == "human" and not evaluate_only
+            and host.settings.mode == "simulation"
+        ):
+            cue = host._head_face_event(robot_id)
+            if cue is not None:
+                try:
+                    await cue("face_listening")
+                except (HeadError, OSError, TimeoutError, asyncio.TimeoutError):
+                    pass
+        synced_constraints = getattr(host, "_synced_constraints", None)
+        _character, _prefs, _habits, behavior_rev = host._load_effective_behavior(robot_id)
+        if (
+            isinstance(synced_constraints, dict)
+            and robot_id in synced_constraints
+            and (
+                getattr(host.settings, "mode", None) != "hardware"
+                or getattr(host.settings, "voice_memory_tools_enabled", False)
+            )
+        ):
+            constraints = synced_constraints[robot_id]
+        else:
+            constraints = load_behavior_constraints(host, robot_id)
+        if (
+            local_model
+            and getattr(host.settings, "mac_attention_enabled", False)
+            and callable(getattr(host, "refresh_mac_attention", None))
+        ):
+            await host.refresh_mac_attention()
 
         # Q21: When endpoint is remote and the user clearly asks about saved local
         # memory, answer strictly from local SQLite without touching the remote API.

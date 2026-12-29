@@ -993,6 +993,30 @@ def _probe_local_http(url: str, *, timeout_s: float = 1.5) -> int | None:
         return None
 
 
+async def _check_virtual_services(
+    settings: Settings, model_http: int | None, speech_http: int | None,
+) -> dict[str, str]:
+    from .simulator import LocalVirtualSpeaker
+    from .speech_adapters import OllamaChat
+
+    result = {"model_decision": "unavailable", "voice_synthesis": "unavailable"}
+    async with httpx.AsyncClient(trust_env=False) as client:
+        if model_http == 200 and is_local_endpoint(settings.model_endpoint.url):
+            try:
+                async with asyncio.timeout(45):
+                    answer = await OllamaChat(settings, client).decide(
+                        {"text": "Please say hello.", "role": "human"}, tools=(),
+                    )
+                result["model_decision"] = answer.action
+            except (httpx.HTTPError, TimeoutError, RuntimeError, ValueError):
+                result["model_decision"] = "failed"
+        if speech_http == 200 and is_local_endpoint(settings.kokoro_url):
+            speaker = LocalVirtualSpeaker(settings, client, synth_timeout_s=15)
+            audio = await speaker.synthesize(settings.robots[0], "Hello.")
+            result["voice_synthesis"] = "wav" if audio else "failed"
+    return result
+
+
 def _terminate_managed_procs(procs: list[subprocess.Popen]) -> None:
     for proc in reversed(procs):
         if proc.poll() is not None:
@@ -1069,6 +1093,7 @@ def _launch_virtual_pet(
             "cloud_fallback": False,
         }
         if args.check_only:
+            report.update(asyncio.run(_check_virtual_services(settings, model_http, speech_http)))
             return report
         from .api import create_app
 

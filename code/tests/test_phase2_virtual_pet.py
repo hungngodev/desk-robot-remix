@@ -6,10 +6,12 @@ import asyncio
 import base64
 import json
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
 import wave
+from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +22,7 @@ from aiohttp.test_utils import TestServer
 from desk_robot import cli, vision
 from desk_robot.api import create_app
 from desk_robot.config import RobotConfig, Settings, load_settings
+from desk_robot.memory import MemoryStore
 from desk_robot.pet import PetController
 from desk_robot.pet_brain import build_active_tool_registry
 from desk_robot.proactive_brain import BrainDecision, InteractionTurn, ToolCall, TurnState
@@ -638,6 +641,321 @@ def test_local_ui_security_single_pet_permissions_and_motion_reset(tmp_path, mon
     # Restarted app starts with Motion OFF again.
     fresh = _virtual_settings(tmp_path)
     assert fresh.robots[0].motion_enabled is False
+
+
+@asynccontextmanager
+async def _open_input_permissions(tmp_path, monkeypatch, camera, mic):
+    operator = _set_tokens(monkeypatch)
+    settings = load_settings(VIRTUAL_CONFIG, overrides={
+        "memory_dir": tmp_path / "virtual-memory",
+        "trials_file": tmp_path / "trials.csv",
+        "pet_autostart_enabled": False,
+        "camera_enabled": camera,
+        "voice_vision_tools_enabled": camera,
+        "mic_enabled": mic,
+    })
+    runtime = await Runtime.create(settings, chat=SimulatedChat(), speaker=SimulatedSpeaker())
+    app = create_app(settings, runtime=runtime)
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1", trust_env=False,
+    ) as client:
+        yield runtime, client, operator
+
+
+async def _permission_ui_headers(client):
+    page = await client.get("/ui")
+    assert page.status_code == 200
+    csrf = page.text.split('name="desk-robot-csrf" content="')[1].split('"')[0]
+    return {"X-Desk-Robot-UI-CSRF": csrf}
+
+
+_PERMISSION_UI = "/ui/api/pet/robot-01"
+_PERMISSION_API = "/v1/pet/robot-01/permissions"
+
+
+async def _current_input_state(client, operator):
+    response = await client.get(_PERMISSION_UI + "/state")
+    assert response.status_code == 200
+    state = response.json()
+    perm = (await client.get(_PERMISSION_API, headers=operator)).json()
+    assert perm["camera_enabled"] is state["media"]["camera_enabled"]
+    assert perm["mic_enabled"] is state["media"]["mic_enabled"]
+    assert perm["motion_enabled"] is state["motion_enabled"]
+    return state
+
+
+async def _assert_synthetic_input_admission(client, headers, state):
+    media = state["media"]
+    frame = await client.post(
+        _PERMISSION_UI + "/media/frame", headers=headers, json={
+            "source": "virtual_desk", "expected_epoch": media["source_epoch"],
+            "jpeg_base64": base64.b64encode(_make_jpeg()).decode(),
+        },
+    )
+    audio = await client.post(
+        _PERMISSION_UI + "/media/audio", headers=headers, json={
+            "format": "pcm16", "sample_rate": 16000, "channels": 1,
+            "data_base64": base64.b64encode(bytes(320)).decode(),
+        },
+    )
+    listen = await client.post(
+        _PERMISSION_UI + "/listen", headers=headers, json={"mic_epoch": media["mic_epoch"]},
+    )
+    assert media["camera_available"] is media["camera_enabled"]
+    assert media["mic_available"] is media["mic_enabled"]
+    if not media["camera_enabled"]:
+        assert media["camera_capture_active"] is False
+    assert frame.status_code == (200 if media["camera_enabled"] else 403)
+    assert listen.status_code == 404
+    assert audio.status_code == (200 if media["mic_enabled"] else 403)
+
+
+@pytest.mark.parametrize(("defaults", "change", "via_ui"), [
+    ((True, True), {"camera_enabled": False}, True),
+    ((True, True), {"mic_enabled": False}, False),
+    ((False, False), {"camera_enabled": True}, False),
+    ((False, False), {"mic_enabled": True}, True),
+    ((False, True), {}, True),
+])
+async def test_input_permissions_persist_across_real_virtual_restart(
+    tmp_path, monkeypatch, defaults, change, via_ui,
+):
+    async with _open_input_permissions(tmp_path, monkeypatch, *defaults) as (_, client, op):
+        headers = await _permission_ui_headers(client)
+        old_cookie = client.cookies.get("desk_robot_ui_session")
+        initial = await _current_input_state(client, op)
+        assert (initial["media"]["camera_enabled"], initial["media"]["mic_enabled"]) == defaults
+        route, auth = (
+            (_PERMISSION_UI + "/permissions", headers) if via_ui else (_PERMISSION_API, op)
+        )
+        if change:
+            response = await client.post(route, headers=auth, json=change)
+            assert response.status_code == 200
+        motion = await client.post(
+            _PERMISSION_UI + "/permissions", headers=headers, json={"motion_enabled": True},
+        )
+        assert motion.status_code == 200
+        actual = await _current_input_state(client, op)
+        expected = (
+            change.get("camera_enabled", defaults[0]), change.get("mic_enabled", defaults[1]),
+        )
+        assert (actual["media"]["camera_enabled"], actual["media"]["mic_enabled"]) == expected
+        assert actual["motion_enabled"] is True
+        await _assert_synthetic_input_admission(client, headers, actual)
+
+    async with _open_input_permissions(tmp_path, monkeypatch, *defaults) as (_, client, op):
+        retired = await client.post(
+            _PERMISSION_UI + "/permissions",
+            headers={**headers, "Cookie": f"desk_robot_ui_session={old_cookie}"},
+            json={"camera_enabled": not expected[0], "mic_enabled": not expected[1]},
+        )
+        assert retired.status_code == 403
+        headers = await _permission_ui_headers(client)
+        reopened = await _current_input_state(client, op)
+        assert reopened["motion_enabled"] is False
+        await _assert_synthetic_input_admission(client, headers, reopened)
+        assert (reopened["media"]["camera_enabled"], reopened["media"]["mic_enabled"]) == expected
+        fresh_motion = await client.post(
+            _PERMISSION_UI + "/permissions", headers=headers, json={"motion_enabled": True},
+        )
+        assert fresh_motion.status_code == 200
+
+
+@asynccontextmanager
+async def _hold_permission_writer(runtime):
+    conn = await asyncio.to_thread(
+        sqlite3.connect, runtime.memory.root / "robot-01.sqlite3", check_same_thread=False,
+    )
+    try:
+        await asyncio.to_thread(conn.execute, "BEGIN IMMEDIATE")
+        yield
+    finally:
+        await asyncio.to_thread(conn.rollback)
+        await asyncio.to_thread(conn.close)
+
+
+async def _wait_for_permission_writes(runtime, count):
+    async with asyncio.timeout(2):
+        while runtime.memory_admission.metrics()["pending_count"] < count:
+            await asyncio.sleep(0.005)
+
+
+async def test_input_permissions_competing_writer_stop_and_independent_grants(
+    tmp_path, monkeypatch,
+):
+    async with _open_input_permissions(tmp_path, monkeypatch, False, True) as (rt, client, op):
+        headers = await _permission_ui_headers(client)
+        ui_permissions = _PERMISSION_UI + "/permissions"
+        enabled = await client.post(ui_permissions, headers=headers, json={"motion_enabled": True})
+        assert enabled.status_code == 200
+
+        tasks = []
+        try:
+            async with _hold_permission_writer(rt):
+                tasks.append(asyncio.create_task(client.post(
+                    ui_permissions, headers=headers, json={"camera_enabled": True},
+                )))
+                await _wait_for_permission_writes(rt, 1)
+                tasks.append(asyncio.create_task(client.post(
+                    _PERMISSION_API, headers=op,
+                    json={"camera_enabled": False, "mic_enabled": False},
+                )))
+                await _wait_for_permission_writes(rt, 2)
+                pending = await _current_input_state(client, op)
+                assert pending["media"]["camera_enabled"] is False
+                assert pending["media"]["mic_enabled"] is False
+                await _assert_synthetic_input_admission(client, headers, pending)
+                head = rt.coordinator.heads["robot-01"]
+                before_halt = len(head.commands)
+                stopped = await asyncio.wait_for(
+                    client.post(_PERMISSION_UI + "/stop", headers=headers), 1,
+                )
+                assert stopped.status_code == 200 and stopped.json()["ok"] is True
+                assert "halt" in head.commands[before_halt:] and head.world.armed is False
+                # STOP retires current jobs; the separate Motion control owns its grant.
+                motion_off = await asyncio.wait_for(client.post(
+                    ui_permissions, headers=headers, json={"motion_enabled": False},
+                ), 1)
+                assert motion_off.status_code == 200
+                assert (await _current_input_state(client, op))["motion_enabled"] is False
+        finally:
+            results = await asyncio.gather(*tasks)
+        assert [response.status_code for response in results] == [409, 200]
+
+        tasks = []
+        try:
+            async with _hold_permission_writer(rt):
+                tasks.append(asyncio.create_task(client.post(
+                    _PERMISSION_API, headers=op, json={"camera_enabled": True},
+                )))
+                await _wait_for_permission_writes(rt, 1)
+                tasks.append(asyncio.create_task(client.post(
+                    ui_permissions, headers=headers, json={"mic_enabled": True},
+                )))
+                await _wait_for_permission_writes(rt, 2)
+                pending = await _current_input_state(client, op)
+                assert pending["media"]["camera_enabled"] is False
+                assert pending["media"]["mic_enabled"] is False
+        finally:
+            results = await asyncio.gather(*tasks)
+        assert [response.status_code for response in results] == [200, 200]
+        current = await _current_input_state(client, op)
+        assert current["media"]["camera_enabled"] is current["media"]["mic_enabled"] is True
+        assert current["motion_enabled"] is False
+
+        denied = await client.post(ui_permissions, headers=headers, json={"camera_enabled": False})
+        assert denied.status_code == 200
+        tasks = []
+        try:
+            async with _hold_permission_writer(rt):
+                tasks.append(asyncio.create_task(client.post(
+                    _PERMISSION_API, headers=op, json={"camera_enabled": False},
+                )))
+                await _wait_for_permission_writes(rt, 1)
+                tasks.append(asyncio.create_task(client.post(
+                    ui_permissions, headers=headers, json={"mic_enabled": False},
+                )))
+                await _wait_for_permission_writes(rt, 2)
+                busy = await client.post(
+                    ui_permissions, headers=headers, json={"camera_enabled": True},
+                )
+                assert busy.status_code == 503
+                assert busy.json() == {"detail": "Input permissions could not be saved"}
+                pending = await _current_input_state(client, op)
+                assert pending["media"]["camera_enabled"] is False
+        finally:
+            results = await asyncio.gather(*tasks)
+        assert [response.status_code for response in results] == [409, 200]
+
+    async with _open_input_permissions(tmp_path, monkeypatch, False, True) as (_, client, op):
+        await _permission_ui_headers(client)
+        reopened = await _current_input_state(client, op)
+        assert reopened["media"]["camera_enabled"] is reopened["media"]["mic_enabled"] is False
+        assert reopened["motion_enabled"] is False
+
+
+async def test_input_permission_commit_failure_is_redacted_and_preserves_quiet(
+    tmp_path, monkeypatch,
+):
+    memory = await asyncio.to_thread(MemoryStore, tmp_path / "virtual-memory", ["robot-01"])
+
+    def old_quiet_row():
+        with memory._connect("robot-01") as db:
+            db.execute("DROP TABLE pet_settings")
+            db.execute(
+                "CREATE TABLE pet_settings(singleton INTEGER PRIMARY KEY CHECK(singleton=1), "
+                "manual_quiet INTEGER NOT NULL CHECK(manual_quiet IN (0,1)))"
+            )
+            db.execute("INSERT INTO pet_settings VALUES(1,1)")
+
+    await asyncio.to_thread(old_quiet_row)
+
+    def fail_saves():
+        with memory._connect("robot-01") as db:
+            db.execute(
+                "CREATE TRIGGER reject_input_save BEFORE INSERT ON pet_settings "
+                "WHEN NEW.camera_enabled IS NOT NULL OR NEW.mic_enabled IS NOT NULL "
+                "BEGIN SELECT RAISE(ABORT,'private fixture diagnostic'); END"
+            )
+
+    def allow_saves():
+        with memory._connect("robot-01") as db:
+            db.execute("DROP TRIGGER reject_input_save")
+
+    async with _open_input_permissions(tmp_path, monkeypatch, True, True) as (_, client, op):
+        headers = await _permission_ui_headers(client)
+        initial = await _current_input_state(client, op)
+        assert initial["quiet"] is True
+        assert initial["media"]["camera_enabled"] is initial["media"]["mic_enabled"] is True
+        await asyncio.to_thread(fail_saves)
+        for enable in (False, True):
+            refused = await client.post(
+                _PERMISSION_UI + "/permissions", headers=headers, json={"camera_enabled": enable},
+            )
+            assert refused.status_code == 503
+            assert refused.json() == {"detail": "Input permissions could not be saved"}
+            current = await _current_input_state(client, op)
+            assert current["media"]["camera_enabled"] is False
+            assert current["media"]["mic_enabled"] is True and current["quiet"] is True
+            await _assert_synthetic_input_admission(client, headers, current)
+        await asyncio.to_thread(allow_saves)
+        saved = await client.post(
+            _PERMISSION_API, headers=op, json={"camera_enabled": False, "mic_enabled": False},
+        )
+        assert saved.status_code == 200
+        assert (await _current_input_state(client, op))["quiet"] is True
+
+    async with _open_input_permissions(tmp_path, monkeypatch, True, True) as (_, client, op):
+        headers = await _permission_ui_headers(client)
+        quiet = await _current_input_state(client, op)
+        assert quiet["quiet"] is True
+        assert quiet["media"]["camera_enabled"] is quiet["media"]["mic_enabled"] is False
+        unquiet = await client.post(
+            _PERMISSION_UI + "/quiet", headers=headers, json={"quiet": False},
+        )
+        assert unquiet.status_code == 200
+
+    async with _open_input_permissions(tmp_path, monkeypatch, True, True) as (_, client, op):
+        await _permission_ui_headers(client)
+        reopened = await _current_input_state(client, op)
+        assert reopened["quiet"] is reopened["motion_enabled"] is False
+        assert reopened["media"]["camera_enabled"] is reopened["media"]["mic_enabled"] is False
+
+
+async def test_invalid_saved_input_permission_aborts_virtual_startup(tmp_path, monkeypatch):
+    memory = await asyncio.to_thread(MemoryStore, tmp_path / "virtual-memory", ["robot-01"])
+
+    def invalid_row():
+        with memory._connect("robot-01") as db:
+            db.execute("PRAGMA ignore_check_constraints=ON")
+            db.execute(
+                "INSERT INTO pet_settings(singleton,manual_quiet,camera_enabled) VALUES (1,0,2)"
+            )
+
+    await asyncio.to_thread(invalid_row)
+    with pytest.raises(ValueError, match="Invalid stored input permission"):
+        async with _open_input_permissions(tmp_path, monkeypatch, True, True):
+            pytest.fail("An invalid saved permission must not start a capture owner")
 
 
 # --- Step 2.6: Virtual media hub validation, isolation & webcam fencing ---

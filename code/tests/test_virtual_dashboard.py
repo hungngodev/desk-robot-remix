@@ -30,11 +30,12 @@ const logs = [];
 const tick = () => new Promise(setImmediate);
 let enabled = true;
 const hardware = scenario === 'hardware';
-const media = () => ({mic_enabled: enabled});
+const media = () => ({mic_enabled: enabled, camera_enabled: true});
 const response = (body, status = 200) => ({ok: status === 200, status, json: async () => body});
 function element(id) {
   if (!elements.has(id)) {
     elements.set(id, {
+      textContent: id === 'camBtn' ? 'Camera' : 'Mac mic',
       style: {}, value: '', disabled: false, setAttribute() {},
       prepend(div) { if (id === 'log') logs.push(div.children[1]); },
       addEventListener(name, handler) { this['on' + name] = handler; },
@@ -69,6 +70,11 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
       return response({text: 'synthetic reply'});
     }
     assert.ok(url.endsWith('/permissions'), url);
+    if (scenario === 'lost_save') {
+      permissionPosts.push(JSON.parse(options.body));
+      if (permissionPosts.length % 2) throw new Error('lost response');
+      return response({media: permissionPosts.at(-1)});
+    }
     const next = JSON.parse(options.body).mic_enabled;
     permissionPosts.push(next);
     enabled = next;
@@ -92,6 +98,17 @@ const click = id => element(id).onclick({currentTarget: element(id)});
       'Model backend unavailable. Check the model and saved changes.',
       'HTTP 503', 'HTTP 503', 'HTTP 500', 'synthetic reply',
     ]);
+    console.log('dashboard checks completed');
+    return;
+  }
+  if (scenario === 'lost_save') {
+    for (const name of ['camBtn', 'micBtn']) {
+      await click(name);
+      assert.match(element(name).textContent, /^Retry saving/);
+      await click(name);
+      assert.deepEqual(permissionPosts.at(-2), permissionPosts.at(-1));
+      assert.doesNotMatch(element(name).textContent, /^Retry saving/);
+    }
     console.log('dashboard checks completed');
     return;
   }
@@ -125,6 +142,10 @@ def _run_browser_scenario(scenario: str):
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "dashboard checks completed"
+
+
+def test_retry_keeps_the_same_camera_or_microphone_choice():
+    _run_browser_scenario("lost_save")
 
 
 def test_virtual_browser_reports_only_the_known_model_outage():

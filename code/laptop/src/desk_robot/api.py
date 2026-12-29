@@ -53,7 +53,7 @@ from .config import Settings, api_credentials, secret
 from .controller import OperationError
 from .conversation import Conversation, conversation_turns
 from .operations import bounded_head_reply as _bounded_head_reply
-from .runtime import Runtime
+from .runtime import InputPermissionSaveError, Runtime
 from .streamed_ollama import OllamaStreamProviderError
 from .transport import HeadError
 
@@ -264,6 +264,12 @@ def create_app(
             for error in exc.errors()
         ]
         return JSONResponse(status_code=422, content={"detail": errors})
+
+    @app.exception_handler(InputPermissionSaveError)
+    async def input_permission_save_error(request, exc):
+        return JSONResponse(
+            status_code=503, content={"detail": "Input permissions could not be saved"},
+        )
 
     @app.exception_handler(OperationError)
     async def operation_error(request, exc):
@@ -1093,19 +1099,10 @@ def create_app(
         active_rt = app.state.runtime
         robot = settings.robot(robot_id)
         media = getattr(active_rt, "virtual_media", None)
-        if camera_enabled is not None:
-            settings.camera_enabled = camera_enabled
-            settings.voice_vision_tools_enabled = camera_enabled
-            if media is not None:
-                media.set_camera_enabled(robot_id, camera_enabled)
-        if mic_enabled is not None:
-            settings.mic_enabled = mic_enabled
-            if media is not None:
-                media.set_mic_enabled(robot_id, mic_enabled)
-        if motion_enabled is not None:
-            robot.motion_enabled = motion_enabled
-            if not motion_enabled:
-                await coordinator().stop(robot_id)
+        await active_rt.apply_owner_permissions(
+            robot_id, camera_enabled=camera_enabled, mic_enabled=mic_enabled,
+            motion_enabled=motion_enabled,
+        )
         media_status = (
             media.status(robot_id, vision_model=settings.local_vision_model)
             if media is not None

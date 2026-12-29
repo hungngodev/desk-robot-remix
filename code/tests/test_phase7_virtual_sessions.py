@@ -468,6 +468,258 @@ async def test_s04_hard_interruptions_quiet_mute_motion_off_and_stop(tmp_path, m
         assert rt2.pet.is_quiet("robot-01") is True
 
 
+@pytest.mark.parametrize("entry", ["browser", "operator", "explicit"])
+async def test_typed_explicit_quiet_survives_restart_without_model_or_peer_effect(
+    tmp_path, monkeypatch, entry,
+):
+    import desk_robot.conversation as conversation_module
+    from desk_robot.conversation import parse_timed_quiet_duration_s
+
+    op, _ = _set_env_tokens(monkeypatch)
+    rid, peer = "robot-01", "robot-02"
+    request = "Please be quiet for five minutes"
+    assert parse_timed_quiet_duration_s(request, robot_name="Pip") == 300.0
+    started = time.time()
+    clock = SimpleNamespace(wall=started)
+    monkeypatch.setattr(
+        conversation_module, "time",
+        SimpleNamespace(time=lambda: clock.wall, monotonic=time.monotonic),
+    )
+    calls = []
+    answer = "I can respond to the current cue."
+    auth = {"Authorization": f"Bearer {op}"}
+    base = f"/v1/pet/{rid}"
+    controls = (
+        ('"Please be quiet for five minutes"', "human", True),
+        ("Hey Pip, be quiet for five minutes?", "human", True),
+        ("Hey Pip, be quiet for five minutes.", "human", True),
+        ("Please be quiet for five minutes", "observation", False),
+    )
+
+    async def model(http_request):
+        context = json.loads(json.loads(http_request.content)["messages"][-1]["content"])
+        text = context["text"]
+        calls.append(text)
+        decision = (
+            {"action": "silence", "text": ""} if text in {item[0] for item in controls}
+            else {"action": "speak", "text": answer}
+        )
+        return httpx.Response(200, json={"message": {"content": json.dumps(decision)}})
+
+    def make_settings():
+        settings = _make_settings(tmp_path, two_pets=True)
+        settings.pet_autostart_enabled = False
+        return settings
+
+    async def typed(client, event_id, text):
+        if entry == "browser":
+            csrf = _csrf_from_ui((await client.get("/ui")).text)
+            return await client.post(
+                f"/ui/api/pet/{rid}/turn", headers={"X-Desk-Robot-UI-CSRF": csrf},
+                json={"event_id": event_id, "text": text},
+            )
+        return await client.post(
+            f"{base}/turn", headers=auth, json={"event_id": event_id, "text": text},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as local:
+        settings = make_settings()
+        speaker = SimulatedSpeaker()
+        runtime = await Runtime.create(settings, chat=OllamaChat(settings, local), speaker=speaker)
+        async with _open_app(create_app(settings, runtime=runtime)) as (rt, client):
+            if entry == "explicit":
+                response = await client.post(
+                    f"{base}/timed-quiet", headers=auth, json={"duration_s": 300},
+                )
+                assert response.status_code == 200
+                assert response.json()["timed_quiet_until"] == started + 300
+            else:
+                response = await typed(client, "quiet-request", request)
+                assert response.status_code == 200, response.text
+                assert response.json()["action"] == "silence" and not response.json()["text"]
+            assert not calls and not speaker.spoken
+            assert rt.conversation.timed_quiet_active(rid)
+            assert not rt.conversation.timed_quiet_active(peer)
+            quiet_file = settings.memory_dir / "timed_quiet.json"
+            saved = json.loads(quiet_file.read_text())["by_robot"]
+            assert set(saved) == {rid} and saved[rid]["until_wall"] == started + 300
+
+            # Quotes, questions, other-pet addresses and observations are
+            # normal reasoning inputs, not permission/state changes.
+            for index, (text, role, directed) in enumerate(controls):
+                control = await client.post(f"/v1/pet/{peer}/turn", headers=auth, json={
+                    "event_id": f"quiet-control-{index}", "text": text,
+                    "role": role, "is_directed": directed,
+                })
+                assert control.status_code == 200, control.text
+                assert not rt.conversation.timed_quiet_active(peer)
+            assert calls == [item[0] for item in controls]
+            assert json.loads(quiet_file.read_text())["by_robot"] == saved
+
+        clock.wall = started + 60
+        settings = make_settings()
+        new_speaker = SimulatedSpeaker()
+        runtime = await Runtime.create(
+            settings, chat=OllamaChat(settings, local), speaker=new_speaker,
+        )
+        async with _open_app(create_app(settings, runtime=runtime)) as (rt, client):
+            assert rt.conversation.timed_quiet_active(rid)
+            assert not rt.conversation.timed_quiet_active(peer)
+            assert rt.pet.status(rid)["manual_quiet"] is False
+            expiry = started + 300
+            call_count = len(calls)
+            if entry != "explicit":
+                duplicate = await typed(client, "quiet-request", request)
+                assert duplicate.status_code == 200 and duplicate.json()["action"] == "silence"
+                assert json.loads(quiet_file.read_text())["by_robot"][rid]["until_wall"] == expiry
+                shorter = await typed(client, "shorter", "Please be quiet for thirty seconds")
+                assert shorter.status_code == 200
+                assert json.loads(quiet_file.read_text())["by_robot"][rid]["until_wall"] == expiry
+                longer = await typed(client, "longer", "Please be quiet for six minutes")
+                assert longer.status_code == 200
+                expiry = started + 420
+                assert json.loads(quiet_file.read_text())["by_robot"][rid]["until_wall"] == expiry
+            assert len(calls) == call_count and not new_speaker.spoken
+
+            async def observation(event_id):
+                return await client.post(f"{base}/turn", headers=auth, json={
+                    "event_id": event_id, "text": "A current desk observation.",
+                    "role": "observation", "is_directed": False, "priority": 3,
+                })
+
+            during = await observation("during-quiet")
+            assert during.status_code == 200 and during.json()["action"] == "silence"
+            assert len(calls) == call_count and not new_speaker.spoken
+            resume = await client.post(f"{base}/quiet", headers=auth, json={"quiet": False})
+            assert resume.status_code == 200 and rt.conversation.timed_quiet_active(rid)
+            direct = await typed(client, "direct-during-quiet", "Please answer me now.")
+            assert direct.status_code == 200 and not new_speaker.spoken
+            before_expiry = len(calls)
+            clock.wall = expiry + 1
+            expired = await observation("after-expiry")
+            assert expired.status_code == 200 and expired.json()["action"] == "speak"
+            assert len(calls) == before_expiry + 1
+            assert new_speaker.spoken == [(rid, answer)]
+            assert not rt.conversation.timed_quiet_active(rid)
+
+
+async def test_typed_quiet_retires_committed_timer_after_caller_cancellation(tmp_path, monkeypatch):
+    import desk_robot.conversation as conversation_module
+
+    op, _ = _set_env_tokens(monkeypatch)
+    auth = {"Authorization": f"Bearer {op}"}
+    rid = "robot-01"
+    base = f"/v1/pet/{rid}"
+    clock = SimpleNamespace(wall=time.time())
+    started = clock.wall
+    monkeypatch.setattr(
+        conversation_module, "time",
+        SimpleNamespace(time=lambda: clock.wall, monotonic=time.monotonic),
+    )
+    old_entered = asyncio.Event()
+    old_cancelled = asyncio.Event()
+    release_old = asyncio.Event()
+    baseline_touch = asyncio.Event()
+    planner_calls = []
+
+    class TouchHead(SimulatedHead):
+        count = 0
+
+        async def status(self):
+            status = await super().status()
+            status["touch"] = {"active": False, "count": self.count}
+            baseline_touch.set()
+            return status
+
+    class TouchPlanner(SimulatedChat):
+        async def decide(self, context, tools=(), *, turn_generation=0, images=None):
+            planner_calls.append(context["text"])
+            if context["role"] == "observation":
+                return BrainDecision(
+                    action="speak", text="Hello, I noticed a touch.",
+                    turn_generation=turn_generation,
+                )
+            return BrainDecision(action="silence", turn_generation=turn_generation)
+
+    class HeldSpeaker(SimulatedSpeaker):
+        async def say(self, robot, text, *, permission_check=None, utterance_id=None):
+            assert permission_check is not None and permission_check()
+            old_entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                old_cancelled.set()
+                await release_old.wait()
+                raise
+
+    settings = _make_settings(tmp_path)
+    settings.virtual_interactive = False
+    settings.pet_autostart_enabled = False
+    settings.camera_enabled = False
+    head = TouchHead(rid)
+    speaker = HeldSpeaker()
+    runtime = await Runtime.create(
+        settings, heads={rid: head}, chat=TouchPlanner(), speaker=speaker,
+    )
+    async with _open_app(create_app(settings, runtime=runtime)) as (rt, client):
+        rt.pet.touch_interval = .01
+        rt.pet.voice_monitor_ready = True
+        assert (await client.post(f"{base}/start", headers=auth)).status_code == 200
+        await asyncio.wait_for(baseline_touch.wait(), 2)
+        # Let the actual body reader consume the baseline before the new edge.
+        async def consumed_touch_baseline():
+            while rt.pet.states[rid].last_touch_count != 0:
+                await asyncio.sleep(.01)
+
+        await asyncio.wait_for(consumed_touch_baseline(), 2)
+        head.count = 1
+        await asyncio.wait_for(old_entered.wait(), 5)
+        old_owner = rt.pet._speech_tasks[rid]
+        assert old_owner is not None
+
+        async def ask(event_id):
+            return await client.post(
+                f"{base}/turn", headers=auth,
+                json={"event_id": event_id, "text": "Please be quiet for five minutes"},
+            )
+
+        owner = asyncio.create_task(ask("quiet-effect"))
+        try:
+            await asyncio.wait_for(old_cancelled.wait(), 2)
+            quiet_file = settings.memory_dir / "timed_quiet.json"
+            deadline = json.loads(quiet_file.read_text())["by_robot"][rid]["until_wall"]
+            assert deadline == started + 300
+            assert not owner.done() and rt.conversation.timed_quiet_active(rid)
+            owner.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await owner
+            release_old.set()
+            await asyncio.gather(old_owner, return_exceptions=True)
+            assert not speaker.spoken
+
+            # Natural expiry, same process and no completed-cache eviction.
+            clock.wall = started + 301
+            assert not rt.conversation.timed_quiet_active(rid)
+            before = len(planner_calls)
+            retry = await ask("quiet-effect")
+            assert (retry.status_code, rt.conversation.timed_quiet_active(rid)) == (503, False)
+            assert retry.json() == {
+                "detail": "Pet brain turn unavailable",
+            }
+            fresh = await ask("fresh-quiet-effect")
+            assert fresh.status_code == 200 and fresh.json()["action"] == "silence"
+            new_deadline = json.loads(quiet_file.read_text())["by_robot"][rid]["until_wall"]
+            assert new_deadline == clock.wall + 300
+            assert len(planner_calls) == before
+            assert not speaker.spoken
+        finally:
+            release_old.set()
+            if not owner.done():
+                owner.cancel()
+                await asyncio.gather(owner, return_exceptions=True)
+
+
+
 # --- S05: Memory lifetimes, single-outcome feedback, habit reset, scoped review ---
 
 
@@ -1633,8 +1885,18 @@ async def test_ui_real_speaker_only_confirms_current_playback(tmp_path, monkeypa
                 assert not speaker.finish_playback(robot.id, key, "mac", True)
 
 
-@pytest.mark.parametrize("take_before_stop", [False, True], ids=["unclaimed", "taken"])
-async def test_ui_stop_retires_a_directed_reply(tmp_path, monkeypatch, take_before_stop):
+@pytest.mark.parametrize("take_before_interrupt", [False, True], ids=["unclaimed", "taken"])
+@pytest.mark.parametrize("interrupt", ["stop", "typed_quiet"])
+async def test_ui_stop_or_timed_quiet_retires_a_directed_reply(
+    tmp_path, monkeypatch, take_before_interrupt, interrupt,
+):
+    import desk_robot.conversation as conversation_module
+
+    clock = SimpleNamespace(wall=time.time())
+    monkeypatch.setattr(
+        conversation_module, "time",
+        SimpleNamespace(time=lambda: clock.wall, monotonic=time.monotonic),
+    )
     _set_env_tokens(monkeypatch)
     app = create_app(_make_settings(tmp_path))
     wav_bytes = BytesIO()
@@ -1677,10 +1939,20 @@ async def test_ui_stop_retires_a_directed_reply(tmp_path, monkeypatch, take_befo
             await asyncio.wait_for(ready.wait(), 2)
             key = speaker.playback_key(robot)
             assert key and speaker.last_playback_receipt_for(robot).status == "admitted"
-            if take_before_stop:
+            if take_before_interrupt:
                 assert speaker.take_audio(robot, key, "mac") == wav_bytes.getvalue()
                 assert speaker.last_playback_receipt_for(robot).status == "transmitted"
-            assert (await client.post(api + "/stop", headers=headers)).status_code == 200
+            if interrupt == "stop":
+                assert (await client.post(api + "/stop", headers=headers)).status_code == 200
+            else:
+                quiet = await asyncio.wait_for(
+                    ask("typed-quiet", "Please be quiet for five minutes"), 2,
+                )
+                assert quiet.status_code == 200 and quiet.json()["action"] == "silence"
+                assert not quiet.json()["text"]
+                assert rt.conversation.timed_quiet_active(robot)
+                assert not rt.pet.status(robot)["manual_quiet"]
+            assert speaker.playback_key(robot) is None
             assert speaker.take_audio(robot, key, "mac") is None
             assert not speaker.finish_playback(robot, key, "mac", True)
             receipt = speaker.last_playback_receipt_for(robot)
@@ -1691,6 +1963,9 @@ async def test_ui_stop_retires_a_directed_reply(tmp_path, monkeypatch, take_befo
             assert origin.json() == replay.json()
             assert origin.json()["action"] == "silence" and not origin.json()["text"]
 
+            if interrupt == "typed_quiet":
+                clock.wall += 301
+                assert not rt.conversation.timed_quiet_active(robot)
             ready.clear()
             pending.append(asyncio.create_task(ask("new-browser-turn", "New reply.")))
             await asyncio.wait_for(ready.wait(), 2)

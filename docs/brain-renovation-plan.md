@@ -1503,7 +1503,7 @@ uv run --no-sync pytest -q -ra tests/test_integration_contracts.py \
   tests/test_server_overlay_inventory.py
 ```
 
-## First run after the launch work lands
+## First run with one virtual pet
 
 From the repository root, start with the bundled single-pet preset. The readiness check can create missing local secrets. Keep them private.
 
@@ -1514,11 +1514,11 @@ uv run --no-sync desk-robot launch --check-only
 uv run --no-sync desk-robot launch
 ```
 
-Check the reported model and speech endpoints. A reachable endpoint still needs the selected model and voice installed. With Ollama already installed, `launch --start-ollama` can start its server. No cloud fallback is selected. Motion starts off.
+For voice without a browser, use `uv run --no-sync desk-robot launch --no-browser`. Follow the [Mac voice and acoustic checks](BRAIN.md#talk-to-the-virtual-pet-on-a-mac). Check the reported model and speech endpoints. A reachable endpoint still needs the selected model and voice installed. With Ollama already installed, `launch --start-ollama` can start its server. No cloud fallback is selected. Motion starts off.
 
 In the browser, select the virtual desk and enable its camera. Ask about the keys. Use **Move Keys** or **Hide Keys**, ask again and interrupt during playback. Try turning off the camera while it looks. Expect the old observation to be discarded. Switch bodies and check that a saved project survives while movement remains off. Use typed turns when on-device recognition is unavailable. Repeat with a real microphone, local inference and audible playback before drawing conclusions about response time.
 
-## Whole-session scenarios## Whole-session scenarios
+## Whole-session scenarios
 
 Start each scenario from a known state. Use the actual application, routes, memory and scheduler. Inject synthetic stimuli only at the boundary being tested. The evaluator can see world truth and order events. The brain receives only available evidence. Save fixture IDs, seed, model settings and relative event order without private content.
 

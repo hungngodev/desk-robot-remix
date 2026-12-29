@@ -989,6 +989,7 @@ class MemoryStore:
         self.robot_ids = frozenset(ids)
         self._protect_memory_root()
         self.initial_manual_quiet: set[str] = set()
+        self.initial_input_permissions: dict[str, tuple[bool | None, bool | None]] = {}
         for robot in sorted(self.robot_ids):
             self._initialize_database(robot)
 
@@ -1025,11 +1026,39 @@ class MemoryStore:
             db.execute(
                 """CREATE TABLE IF NOT EXISTS pet_settings (
                        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-                       manual_quiet INTEGER NOT NULL CHECK(manual_quiet IN (0,1))
+                       manual_quiet INTEGER NOT NULL CHECK(manual_quiet IN (0,1)),
+                       camera_enabled INTEGER CHECK(camera_enabled IN (0,1)),
+                       mic_enabled INTEGER CHECK(mic_enabled IN (0,1))
                    )"""
             )
-            if db.execute("SELECT 1 FROM pet_settings WHERE manual_quiet=1").fetchone():
-                self.initial_manual_quiet.add(robot)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(pet_settings)")}
+            if "camera_enabled" not in columns:
+                db.execute(
+                    "ALTER TABLE pet_settings ADD COLUMN camera_enabled "
+                    "INTEGER CHECK(camera_enabled IN (0,1))"
+                )
+            if "mic_enabled" not in columns:
+                db.execute(
+                    "ALTER TABLE pet_settings ADD COLUMN mic_enabled "
+                    "INTEGER CHECK(mic_enabled IN (0,1))"
+                )
+            row = db.execute(
+                "SELECT manual_quiet, camera_enabled, mic_enabled FROM pet_settings "
+                "WHERE singleton=1"
+            ).fetchone()
+            if row is not None:
+                if row[0] == 1:
+                    self.initial_manual_quiet.add(robot)
+                camera, mic = row[1:]
+                if any(
+                    value is not None and (type(value) is not int or value not in (0, 1))
+                    for value in (camera, mic)
+                ):
+                    raise ValueError("Invalid stored input permission")
+                self.initial_input_permissions[robot] = (
+                    None if camera is None else bool(camera),
+                    None if mic is None else bool(mic),
+                )
 
     def _initialize_episode_tables(self, db: sqlite3.Connection, robot: str) -> None:
         # A deny-only safety budget, separate from recallable memories.
@@ -1672,9 +1701,36 @@ class MemoryStore:
             if not can_commit():
                 raise RuntimeError("Quiet request superseded")
             db.execute(
-                "INSERT OR REPLACE INTO pet_settings(singleton,manual_quiet) VALUES (1,?)",
+                "INSERT INTO pet_settings(singleton,manual_quiet) VALUES (1,?) "
+                "ON CONFLICT(singleton) DO UPDATE SET manual_quiet=excluded.manual_quiet",
                 (quiet,),
             )
+
+    def save_input_permissions(
+        self, robot_id: str, camera_enabled: bool | None, mic_enabled: bool | None, *,
+        can_commit: Callable[[str], bool],
+    ) -> tuple[bool | None, bool | None]:
+        if any(
+            value is not None and type(value) is not bool
+            for value in (camera_enabled, mic_enabled)
+        ):
+            raise ValueError("Input permissions must be boolean")
+        with self._connect(robot_id) as db:
+            db.execute("BEGIN IMMEDIATE")
+            # Check each requested field after acquiring the actual SQLite writer.
+            camera = camera_enabled if can_commit("camera_enabled") else None
+            mic = mic_enabled if can_commit("mic_enabled") else None
+            if camera is None and mic is None:
+                raise RuntimeError("Input permission request superseded")
+            db.execute(
+                """INSERT INTO pet_settings(singleton,manual_quiet,camera_enabled,mic_enabled)
+                   VALUES (1,0,?,?)
+                   ON CONFLICT(singleton) DO UPDATE SET
+                       camera_enabled=COALESCE(excluded.camera_enabled,pet_settings.camera_enabled),
+                       mic_enabled=COALESCE(excluded.mic_enabled,pet_settings.mic_enabled)""",
+                (camera, mic),
+            )
+        return camera, mic
 
     def dock_retry_transition(
         self, robot_id: str, boot_id: int, fuel_seq: int, *, recovered: bool,

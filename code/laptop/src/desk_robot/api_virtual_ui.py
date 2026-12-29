@@ -503,22 +503,32 @@ def _render_ui_html(
   }}
   window.addEventListener('pagehide', stopMedia);
   poll();
-  document.getElementById('camBtn').addEventListener('click', () => {{
-    stopCamera();
-    const next = !(curState.media && curState.media.camera_enabled);
-    postJson('/permissions', {{ camera_enabled: next }}).then(refresh);
-  }});
-  document.getElementById('micBtn').addEventListener('click', async ev => {{
-    const button = ev.currentTarget;
-    if (!curState.media || button.disabled) return;
-    button.disabled = true;
-    try {{
-      await postJson('/permissions', {{ mic_enabled: !curState.media.mic_enabled }});
-      await refresh();
-    }} catch (err) {{
-      addLog('System', String(err.message), 'Mic permission not confirmed');
-    }} finally {{ button.disabled = false; }}
-  }});
+  function inputControl(id, field) {{
+    const button = document.getElementById(id);
+    const label = button.textContent;
+    let sequence = 0, retry = null;
+    button.addEventListener('click', async () => {{
+      if (!curState.media) return;
+      const request = ++sequence;
+      const next = retry ?? !curState.media[field];
+      if (field === 'camera_enabled') stopCamera();
+      try {{
+        const {{ media }} = await postJson('/permissions', {{ [field]: next }});
+        if (media?.[field] !== next) throw new Error('Choice not confirmed');
+        await refresh();
+        if (request !== sequence) return;
+        retry = null;
+        button.textContent = label;
+      }} catch (err) {{
+        if (request !== sequence) return;
+        retry = next;
+        button.textContent = `Retry saving ${{label}} ${{next ? 'ON' : 'OFF'}}`;
+        addLog('System', String(err.message), 'Permission not confirmed');
+      }}
+    }});
+  }}
+  inputControl('camBtn', 'camera_enabled');
+  inputControl('micBtn', 'mic_enabled');
   document.getElementById('motionBtn').addEventListener('click', () =>
     postJson('/permissions', {{ motion_enabled: !curState.motion_enabled }}).then(refresh));
   document.getElementById('quietBtn').onclick = () => {{

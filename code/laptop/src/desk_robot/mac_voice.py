@@ -102,9 +102,6 @@ class MacVoice:
         if audio is None:
             return
         with wave.open(BytesIO(audio), "rb") as stream:
-            if stream.getnchannels() != 1 or stream.getsampwidth() != 2:
-                self.speaker.finish_playback(rid, key, self.owner, False)
-                return
             self.send({
                 "op": "play", "id": key, "rate": stream.getframerate(),
                 "pcm": base64.b64encode(stream.readframes(stream.getnframes())).decode("ascii"),
@@ -136,8 +133,14 @@ class MacVoice:
             return
         if kind == "toggle":
             enabled = not self.media.status(rid)["mic_enabled"]
-            self.rt.settings.mic_enabled = enabled
-            self.media.set_mic_enabled(rid, enabled)
+            from .controller import OperationError
+            from .runtime import InputPermissionSaveError
+
+            try:
+                await self.rt.apply_owner_permissions(rid, mic_enabled=enabled)
+            except (InputPermissionSaveError, OperationError):
+                log.warning("Mic change was not saved. Check Pip's microphone setting.")
+                self.rt.mac_mic = "save failed"
             return
         if kind == "mic":
             self.rt.mac_mic = message["status"]

@@ -494,7 +494,7 @@ class LocalVirtualSpeaker:
     async def interrupt(self, robot) -> None:
         self.cancel_local_playback(robot.id if hasattr(robot, "id") else str(robot))
 
-    async def _synthesize(self, robot, text: str) -> bytes:
+    async def synthesize(self, robot, text: str) -> bytes:
         url = self.settings.kokoro_url.strip().rstrip("/")
         if self.client is None or not is_local_endpoint(url):
             return b""
@@ -510,6 +510,8 @@ class LocalVirtualSpeaker:
             if resp.status_code != 200 or not 44 < len(resp.content) <= 8_000_000:
                 return b""
             with wave.open(BytesIO(resp.content), "rb") as wav:
+                if wav.getnchannels() != 1 or wav.getsampwidth() != 2:
+                    return b""
                 n = wav.getnframes()
                 if not 0 < n <= wav.getframerate() * 60:
                     return b""
@@ -544,7 +546,7 @@ class LocalVirtualSpeaker:
         try:
             if self.muted or self.disconnected or (permission_check and not permission_check()):
                 return False
-            audio = await self._synthesize(robot, text)
+            audio = await self.synthesize(robot, text)
             if self._receipts.get(rid) is not receipt:
                 return False
             if permission_check and not permission_check():

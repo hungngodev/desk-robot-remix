@@ -44,6 +44,7 @@ flowchart TD
 | Setting / model | Default | Rule |
 | --- | --- | --- |
 | `motion_enabled` | `False` | **Fresh-tap startup invariant (Q7 `L190553` — user-confirmed safety rule):** motors always boot disarmed after restart/reboot/reconnect. Rearm never auto-resumes motion. |
+| `camera_enabled` / `mic_enabled` | `True` (config defaults) | For the single interactive virtual pet, successful owner choices persist independently in the pet's private settings and are restored before media starts. TOML is not rewritten; an unset choice uses its config default. Motion is never saved as part of these choices. |
 | `pet_autostart_enabled` | `True` | Head/Mac pet brain loop starts automatically when runtime prerequisites and consents are present (never arms motion). |
 | `fleet_text_auto_fanout_enabled` | `False` | **Q41 private by default:** memories stay private to the owning pet unless explicit attributed sharing is opted in (`witnessed=False` for secondhand reports). |
 | `mac_attention_enabled` | `False` | **Q15 opt-in only:** when opted in on loopback endpoints, `PetController.refresh_mac_attention()` collects Mac HID idle time and Focus status only via `mac_attention.py` (preserving fresh `/v1/pet/{id}/attention` manual overrides for 300 s; zero app names, titles, keystrokes, or screen text; clean no-op on Linux). |
@@ -108,7 +109,7 @@ armed | claimed | ambiguous ──cancel_standing_intent──▶ canceled
 armed (deadline_at <= now)  ──expire_due_intents──────▶ expired
 ```
 
-- Mark a reminder `delivered` when its speaker confirms the matching attempt. The virtual browser ties this to the claimed clip and playback completion.
+- Mark a reminder `delivered` when its speaker confirms the matching attempt. The virtual Mac speaker requires the current clip and a matching device completion.
 - A bridge transmission or head-wide playback counter alone leaves a physical reminder `ambiguous`. Interruption during delivery also leaves it ambiguous. Allow **at most one** discreet check-in (“Did you catch my earlier reminder?”).
 
 ### Linked forgetting cascade
@@ -159,7 +160,28 @@ flowchart LR
 - Camera checks continue after the vision call. On reboot, connection loss, grant change, interruption or expiry of the oldest selected frame, Pip discards the stale answer. A retry of a completed turn that used `look`, `inspect` or `recall` gets a silent acknowledgment without repeating the tool or disclosing its previous answer. Frame times measure receipt on the Mac. They do not establish exact exposure time or prove a sound caused a movement.
 - The body read has its own source and lifetime. For example, a fuel sample includes sensor and transport delay, with a 500 ms freshness limit. A slow second decision can invalidate the percentage. Neither a picture nor a successful status read proves travel, pickup or charging.
 - The [virtual desk](../code/laptop/src/desk_robot/virtual_desk.py) supplies rendered pixels. Move or hide the keys to change what the detector can see. A webcam view cannot localize objects on that synthetic desk. Changing bodies retires previous observations, speech and movement while keeping the pet's saved projects.
-- The [browser](../code/laptop/src/desk_robot/api_virtual_ui.py) uses on-device speech recognition when available. Use text if the browser lacks that capability. Local synthesis produces a clip. The session playing it must acknowledge completion. A missing or interrupted acknowledgment cannot establish delivery or prove anyone heard it.
+- The [Mac session](../code/laptop/src/desk_robot/mac_voice.py) connects the [native audio device](../code/laptop/src/desk_robot/MacVoice.swift) to the same decision loop. A corrected lookup carries the pending subject across a human interruption. It must read the scene again before describing what is visible. STOP retires the pending subject.
+- The [dashboard](../code/laptop/src/desk_robot/api_virtual_ui.py) handles text, permission changes, optional webcam frames and desk controls. Opening another tab never opens another microphone. Closing all tabs leaves the Mac voice session running.
+
+### Talk to the virtual pet on a Mac
+
+From `code/`, run `uv run --no-sync desk-robot launch --check-only`. The check makes a synthetic text request and validates a short WAV when the configured endpoints return HTTP 200. It never opens the microphone or plays sound. Check `model_decision` and `voice_synthesis` separately. If unavailable, check that Ollama serves the selected `qwen3:8b` on port 11434 and Kokoro serves `af_heart` on port 8880. If synthesis is unavailable, typed chat can still work with a running model.
+
+Run `uv run --no-sync desk-robot launch --no-browser`. The first launch builds the helper with Apple's command line tools. Allow Microphone and Speech Recognition when prompted. The Mac must have on-device recognition for its locale. If unavailable, Pip reports that condition and never requests cloud recognition. Use the Pip menu bar item to see the mic state and toggle mute. Control-C stops the local session. A clear timed Quiet request takes effect before model selection. Quiet suppresses speech and Mic controls listening independently.
+
+The Mac streams echo-processed microphone audio to Apple's local recognizer before speech begins. The first nonempty partial triggers interruption. The recognizer retains the beginning while Pip stops the previous clip. The Sense bridge still uses its own PCM pre-roll. Native recognition avoids routing Mac capture through the separate Xiaozhi service and its model assets. The two paths share turn ownership. Their acoustic performance needs separate measurements.
+
+### Check real Mac interruptions
+
+Keep the dashboard closed and use one rebased audio clock for human onset and the last audible sample of the old reply. Check each sound separately before testing overlap. If echo suppression hides the speaker, use an independent reference mic with permission. Discard raw samples after scoring. An app timestamp or a successful clip receipt cannot prove audible cutoff.
+
+Score local measurements from `code/` with `uv run --no-sync python scripts/check_barge_in_trials.py --mac trials.jsonl`. Use one JSON object per line. Every row carries the full Git SHA in `revision`, `model`, `voice`, `robot_id`, `audio_config_id` and `browser_closed=true`. Keep an audio setup identifier that distinguishes the mic, speaker, settings and versions. Keep this file local.
+
+| kind | Required observations |
+| --- | --- |
+| `human` × 20 | Unique `id`, chronological `human_onset_ms`, `audible_stop_ms`, `uncertainty_ms` and booleans `audible_robot_speech_at_onset`, `new_utterance_captured`, `utterance_beginning_intelligible`, `new_intent_correct`, `obsolete_audio_never_resumed`. Count at least 19 stops within 500 ms including uncertainty and 18 correctly understood requests. |
+| `robot_only` × 1 | Use the existing ten-minute echo control. Record `duration_seconds`, `audible_robot_speech_observed`, `robot_speech_seconds`, ten values for `robot_speech_seconds_by_minute`, `robot_speech_volumes_observed` covering low, medium and high, `false_vad_starts` and `self_interruptions`. Include at least 120 seconds of speech with at least five seconds each minute. Both activation counts must be zero. |
+| `quiet` × 1 | Record `duration_seconds` of at least 600, `quiet_mode_enabled=true`, `unsolicited_speech_events` and `unsolicited_motion_events`. Exercise ordinary triggers and require both counts to be zero. |
 
 Run [the tool regressions](../code/tests/test_phase4_tools_and_memory.py) to reproduce the camera and body cases. [The session suite](../code/tests/test_phase7_virtual_sessions.py) exercises the virtual desk, interruption, review revocation, body swap and playback failures.
 
