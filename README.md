@@ -7,9 +7,9 @@ Physical qualification and purchasing remain **HOLD**; passing host CI or firmwa
 ## Documentation
 
 - [Handbook & quickstart](docs/README.md) — setup, local AI stack, tests, firmware builds, repo map
-- [Interactive brain map](docs/brain-map.html) — offline SVG explorer (Live Loop, 6 Tools, Privacy & Priority Ladder, CAS & Forgetting)
+- [Interactive brain map](docs/brain-map.html) — offline SVG explorer (Live Loop, Tools, Privacy & Priority Ladder, CAS & Forgetting)
 - [Product & acceptance](docs/PRODUCT.md) — Unit 1 requirements, startup defaults, A1–A12 + spatial retrieval, safety, privacy
-- [Brain architecture](docs/BRAIN.md) — 100%-local loop, open-source patterns, privacy fence, 6 tools, `BehaviorConstraints`, CLI
+- [Brain architecture](docs/BRAIN.md) — 100%-local loop, open-source patterns, privacy fence, tool contracts, `BehaviorConstraints`, CLI
 - [Hardware & commissioning](docs/HARDWARE.md) — MCUs, `ExpressionStyle` NVS, `playback_completed_seq`, WROOM auto-discovery, calibration
 - [Decisions (ADRs)](docs/DECISIONS.md) — ADR-01..08, Q1–Q43, hardware supersessions, pinned archive (`7323a2e47`)
 
