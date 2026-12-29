@@ -282,9 +282,12 @@ def test_floor_rays_clear_offset_payloads_during_lift(label, forward, left, yaw)
 
 
 @pytest.mark.parametrize("backend", ["desk", "mujoco"])
-@pytest.mark.parametrize("target,label", [("key", "red keys"), ("candy", "wrapped candy")])
+@pytest.mark.parametrize("target,label,swap", [
+    ("key", "red keys", None), ("candy", "wrapped candy", None),
+    ("key", "red keys", "grip"), ("key", "red keys", "release"),
+])
 async def test_interactive_profile_observes_lift_and_replacement(
-    tmp_path, monkeypatch, backend, target, label,
+    tmp_path, monkeypatch, backend, target, label, swap,
 ):
     import asyncio
     from types import SimpleNamespace
@@ -320,6 +323,33 @@ async def test_interactive_profile_observes_lift_and_replacement(
 
     try:
         pet.motion_enabled = True
+        if swap:
+            # Move the substitute into the same spot between observations.
+            # Both detections match "key" and only the visible colour differs.
+            world.objects = {name: world.objects[name] for name in ("red keys", "blue keys")}
+            world.move_object("red keys", 380, 300)
+            world.move_object("blue keys", 160, 300)
+            command = head.command
+
+            def substitute():
+                world.move_object("red keys", 160, 300)
+                world.move_object("blue keys", 380, 300)
+
+            async def swap_key(action):
+                if swap == "grip" and action == "grip 110":
+                    substitute()
+                opening = action == "grip 60" and world.held_object is not None
+                result = await command(action)
+                if swap == "release" and opening:
+                    substitute()
+                return result
+
+            head.command = swap_key
+            job = await attempt()
+            assert job.state == "failed" and "appearance" in job.error, job.error
+            assert job.result is None and head.commands[-1] == "halt"
+            assert world.held_object == ("blue keys" if swap == "grip" else None)
+            return
         if target == "key":
             ambiguous = await attempt()
             assert ambiguous.state == "failed" and "ambiguous" in ambiguous.error, ambiguous.error

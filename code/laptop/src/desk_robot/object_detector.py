@@ -16,6 +16,7 @@ from .object_targets import (
     ObjectOwner,
     ObjectQuery,
     _identity,
+    _label,
     _valid_request_identity,
 )
 from .vision import Detection, Vision, YoloWorldVision, validated_camera_sizes
@@ -110,7 +111,8 @@ def select_unique_detection(
     checked: list[Detection] = []
     for item in results:
         if (type(item) is not Detection or type(item.label) is not str
-                or item.label != label):
+                or item.label != label
+                or (item.observed_label is not None and not _label(item.observed_label))):
             return "invalid_detector_result", None
         box = item.box
         if (type(item.confidence) not in (int, float)
@@ -128,14 +130,14 @@ def select_unique_detection(
     if best.confidence < threshold:
         return "inconclusive_low_confidence", None
     # A weaker distinct candidate still prevents a unique object association.
-    # Only exact duplicate boxes can coalesce without that association.
-    if len({d.box for d in checked}) > 1:
+    # Equal boxes can coalesce only when their appearance cues agree.
+    if len({(d.box, d.observed_label) for d in checked}) > 1:
         return "inconclusive_multiple_candidates", None
     # Normalize only after validation and unique candidate selection. Equal
     # numeric boxes must not produce order-dependent types or signed zero.
     x0, y0, x1, y1 = best.box
     box = (float(x0) + 0.0, float(y0) + 0.0, float(x1), float(y1))
-    return "camera_seen", Detection(best.label, float(best.confidence), box)
+    return "camera_seen", Detection(best.label, float(best.confidence), box, best.observed_label)
 
 
 def _valid_sha256_hex(value: object) -> bool:

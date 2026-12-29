@@ -418,6 +418,78 @@ async def test_virtual_desk_grasp_contact_empty_closure_slip_and_force_excess():
         await h.command("lift 110")
 
 
+@pytest.mark.parametrize("case", ["loaded", "empty", "slip", "replay"])
+async def test_interactive_pickup_requires_live_jaw_contact(tmp_path, monkeypatch, case):
+    import asyncio
+    from types import SimpleNamespace
+
+    from desk_robot import cli, controller, grasp_feedback
+
+    settings = cli.load_settings(cli.ROOT / "config/virtual-pet.toml", overrides={
+        "memory_dir": tmp_path / "memory", "trials_file": tmp_path / "empty.csv",
+    })
+    settings.virtual_world = "desk"
+    pet, = settings.robots
+    pet.motion_enabled = True
+    heads = Runtime._build_heads(settings, None)
+    head = heads[pet.id]
+    world = head.world
+    label = "red keys"
+    world.objects = {label: world.objects[label]}
+    origin = 383 if case == "empty" else 380
+    world.move_object(label, origin, 300)
+    app = controller.Coordinator(settings, heads, Runtime._build_vision(settings))
+    clock = VirtualDeskClock()
+
+    async def advance(seconds):
+        clock.advance_us(max(1, round(seconds * 1_000_000)))
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(grasp_feedback, "time", SimpleNamespace(monotonic=lambda: clock.now_s))
+    monkeypatch.setattr(grasp_feedback, "asyncio", SimpleNamespace(sleep=advance))
+    command = head.command
+    aux = head.aux_status
+    closed = False
+
+    async def move(action):
+        nonlocal closed
+        result = await command(action)
+        if action.startswith("grip "):
+            closed = action == "grip 110"
+        if closed and case in {"empty", "slip"}:
+            # A key sliding on the desk can mimic the expected lift in the image.
+            if action == "lift 110":
+                assert (world.held_object == label) == (case == "slip")
+                world.move_object(label, 396, 300)
+            if action == "lift 60":
+                world.move_object(label, origin, 300)
+        return result
+
+    async def replay():
+        sample = await aux()
+        sample["force"]["jaw_seq"] = 1
+        return sample
+
+    monkeypatch.setattr(head, "command", move)
+    if case == "replay":
+        monkeypatch.setattr(head, "aux_status", replay)
+    try:
+        await app.operator_arm(pet.id)
+        job = app.pickup(pet.id, "key")
+        await app.tasks[job.id]
+        if case == "loaded":
+            assert job.state == "succeeded", job.error
+            assert job.result["placed_visually_verified"]
+            assert not job.result["physical_acceptance_pass"]
+        else:
+            assert job.state == "failed" and "jaw" in job.error, job.error
+            assert not job.result or not job.result.get("placed_visually_verified")
+            assert ("lift 110" in head.commands) == (case == "slip")
+        assert not any(world.motor)
+    finally:
+        await app.close()
+
+
 # --- Step 5.9 & 5.10: Dock charging distinction & stopped observation ---
 
 

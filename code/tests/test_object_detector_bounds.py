@@ -63,6 +63,25 @@ def test_equal_boxes_have_canonical_numeric_representation_in_either_order():
         assert all(math.copysign(1, value) == 1 for value in best.box[:2])
 
 
+def test_normalization_preserves_unique_appearance_and_rejects_conflicts():
+    red = Detection("key", .96, (0, 0, 40, 30), "red key")
+    blue = Detection("key", .25, red.box, "blue key")
+    outcome, best = select_unique_detection([red, red], "key", 40, 30, .85)
+    assert outcome == "camera_seen" and best.observed_label == "red key"
+    for results in ([red, blue], [blue, red]):
+        assert select_unique_detection(results, "key", 40, 30, .85) == (
+            "inconclusive_multiple_candidates", None,
+        )
+
+
+@pytest.mark.parametrize("cue", [[], "", "red\nkey"])
+def test_invalid_observed_label_fails_closed(cue):
+    prediction = Detection("key", .96, (0, 0, 40, 30), cue)
+    assert select_unique_detection([prediction], "key", 40, 30, .85) == (
+        "invalid_detector_result", None,
+    )
+
+
 @pytest.mark.parametrize("other_box", [(130, 90, 150, 110), (80, 80, 100, 100)])
 async def test_pickup_uses_every_candidate_to_check_identity(settings, other_box):
     from desk_robot.calibration import Calibration

@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, field
 from types import MappingProxyType
 from typing import Awaitable, Callable, Literal
 
+from .aux import validate_aux
 from .calibration import Calibration
 from .command_framing import (
     drive_duration_ms,
@@ -34,6 +35,8 @@ from .grasp_feedback import (
     await_commanded_jaw_target,
     await_commanded_lift_target,
     await_hold_interval,
+    force_observation,
+    fresh_jaw_sequence,
     guarded_grasp,
     require_fresh_grasp_hold,
     verify_grasp_hold,
@@ -2514,14 +2517,22 @@ class Coordinator:
             raise OperationError("Real pickup requires measured positive floor clearance")
         last_live_frame_at = float("-inf")
 
+        observed_label: str | None = None
+
         async def observe() -> tuple[Detection, float]:
-            nonlocal last_live_frame_at
+            nonlocal last_live_frame_at, observed_label
             require_camera()
             result = await self._observe(
                 job.robot_id, target, c, after=last_live_frame_at,
                 camera_grant=camera_grant,
             )
             require_camera()
+            # A visible cue can contradict continuity even when both
+            # predictions match the requested category. It cannot prove identity.
+            if observed_label is None:
+                observed_label = result[0].observed_label
+            elif result[0].observed_label != observed_label:
+                raise OperationError("Pickup unverified: target appearance changed or lost")
             last_live_frame_at = result[1]
             return result
 
@@ -2661,12 +2672,39 @@ class Coordinator:
             await self._health_for_job(job)
         if initial is None:
             raise OperationError("Alignment attempt limit reached")
-        await self._health_for_job(job)
+        body = await self._health_for_job(job)
         require_fresh_observation()
         tactile = None
         hold_lease = GraspHoldLease()
+        interactive = self.settings.mode == "simulation" and self.settings.virtual_interactive
+        jaw_seq = None
 
         async def check_hold() -> None:
+            nonlocal jaw_seq
+            if interactive:
+                started = _clock_stamp()
+                sample = await _bounded_head_reply(
+                    head.aux_status(), seconds=0.5, timeout_message="Virtual jaw read timed out",
+                )
+                self._require_job_motion(job)
+                try:
+                    sample = validate_aux(sample, job.robot_id)
+                    raw, seq = force_observation(sample)
+                except ValueError as exc:
+                    raise OperationError("Invalid virtual jaw sample") from exc
+                force = sample["force"]
+                if (sample.get("provenance_source") != "virtual"
+                        or force.get("jaw_valid") is not True
+                        or not force.get("boot_id")
+                        or force["boot_id"] != body.get("imu", {}).get("boot_id")
+                        or force.get("jaw_age_ms", 500) + _stamp_age_s(started) * 1000 >= 500
+                        or (jaw_seq is not None and not fresh_jaw_sequence(seq, jaw_seq))):
+                    raise OperationError("Fresh virtual jaw sample required")
+                jaw_seq = seq
+                # Synthetic ADC only: 120 open, 140 closed empty, 2400 + load on contact.
+                if raw < 2400:
+                    raise OperationError("Pickup unverified: virtual jaw contact missing or lost")
+                return
             if tactile is None:
                 return
             try:
@@ -2696,6 +2734,8 @@ class Coordinator:
         else:
             self._require_camera_motion_grant(camera_grant)
             await send_command(f"grip {c.grip_closed}")
+            if interactive:
+                await check_hold()
             await await_hold_interval(
                 c.servo_settle_seconds, health=lambda: self._health_for_job(job),
             )
