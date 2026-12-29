@@ -424,10 +424,19 @@ def _render_ui_html(
     turnId++;
   }}
 
+  class TemporaryStateError extends Error {{}}
   async function refresh() {{
     const id = ++refreshId;
-    const res = await fetch(apiBase + '/state', {{ credentials: 'same-origin' }});
-    if (!res.ok) {{ stopMedia(); throw new Error('Reopen the pet to reconnect.'); }}
+    let res;
+    try {{ res = await fetch(apiBase + '/state', {{ credentials: 'same-origin' }}); }}
+    catch {{ throw new TemporaryStateError('Pet status temporarily unavailable.'); }}
+    if (!res.ok) {{
+      stopMedia();
+      if (res.status >= 500 && res.status < 600) {{
+        throw new TemporaryStateError('Pet status temporarily unavailable.');
+      }}
+      throw new Error('Reopen the pet to reconnect.');
+    }}
     const state = await res.json();
     if (id !== refreshId) return;
     if (!state.media.camera_available || state.media.source !== 'webcam') stopCamera();
@@ -507,7 +516,19 @@ def _render_ui_html(
 
   async function poll() {{
     try {{ await refresh(); }}
-    catch (err) {{ stopMedia(); addLog('System', err.message, ''); return; }}
+    catch (err) {{
+      stopMedia();
+      const retry = err instanceof TemporaryStateError;
+      const indicators = document.getElementById('indicators');
+      const unavailable = retry ? '<span class="pill off">Status unavailable · retrying</span>'
+        : '<span class="pill off">Status unavailable · reopen pet</span>';
+      // A successful render replaces this marker; repeated failures do not spam logs.
+      if (indicators.innerHTML !== unavailable) {{
+        indicators.innerHTML = unavailable;
+        addLog('System', retry ? err.message + ' Retrying.' : 'Reopen the pet to reconnect.', '');
+      }}
+      if (!retry) return;
+    }}
     window.setTimeout(poll, 300);
   }}
   window.addEventListener('pagehide', stopMedia);
