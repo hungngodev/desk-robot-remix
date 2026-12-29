@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .api_ingress import require_configured_robot
 from .api_lifecycle import require_runtime_ready
+from .api_memory_mutations import _memory_storage_errors
 from .brain_arbiter import PRIORITY_HUMAN_SPEECH
 from .config import Settings
 from .controller import OperationError
@@ -811,7 +812,7 @@ def register_virtual_ui_routes(
     def _primary_robot():
         return settings.robots[0]
 
-    def _state_payload(robot_id: str) -> dict[str, object]:
+    def _state_payload(robot_id: str, character: str) -> dict[str, object]:
         rt = app.state.runtime
         robot = settings.robot(robot_id)
         head = rt.coordinator.heads.get(robot_id)
@@ -837,7 +838,6 @@ def register_virtual_ui_routes(
                 "source_epoch": 0,
             }
         )
-        profile = rt.memory.get_effective_behavior(robot_id, robot.persona)
         return {
             "robot_id": robot_id,
             "name": robot.name,
@@ -851,7 +851,7 @@ def register_virtual_ui_routes(
             "pet_generation": pet.states[robot_id].generation,
             "motion_resets_on_restart": True,
             "quiet": bool(pet.is_quiet(robot_id)),
-            "expression_style": derive_expression_style(profile.character).as_dict(),
+            "expression_style": derive_expression_style(character).as_dict(),
             "media": media_status,
             "mac_mic": getattr(rt, "mac_mic", None),
             "local_only": True,
@@ -899,9 +899,36 @@ def register_virtual_ui_routes(
 
     @app.get("/ui/api/pet/{robot_id}/state")
     async def ui_pet_state(robot_id: str, request: Request):
-        _require_valid_session(request, store, require_csrf=False)
-        require_configured_robot(settings, robot_id)
-        return JSONResponse(_state_payload(robot_id), headers={"Cache-Control": "no-store"})
+        session = _require_valid_session(request, store, require_csrf=False)
+        robot = require_configured_robot(settings, robot_id)
+        await require_runtime_ready(request)
+        rt = app.state.runtime
+        memory, conversation, pet = rt.memory, rt.conversation, rt.pet
+        try:
+            with _memory_storage_errors():
+                profile = await conversation._run_tracked_memory_read(
+                    memory.get_effective_behavior, robot_id, robot.persona,
+                )
+        except RuntimeError as exc:
+            if str(exc) != "Memory read admission capacity reached":
+                raise
+            raise HTTPException(503, "Pet status temporarily unavailable") from exc
+        if _require_valid_session(request, store, require_csrf=False) is not session:
+            raise HTTPException(403, "Valid local UI session required")
+        await require_runtime_ready(request)
+        if (
+            app.state.runtime is not rt or rt.memory is not memory
+            or rt.conversation is not conversation or rt.pet is not pet
+        ):
+            raise HTTPException(503, "Runtime unavailable")
+        applied_policy = pet._synced_constraints.get(robot_id)
+        if applied_policy is not None and profile.revision < applied_policy[0]:
+            raise HTTPException(503, "Pet behavior changed during state read; retry")
+        # Only the durable profile read crossed threads. Render current live
+        # state after it returns, never the head/media fields from before STOP.
+        return JSONResponse(
+            _state_payload(robot_id, profile.character), headers={"Cache-Control": "no-store"},
+        )
 
     @app.post("/ui/api/pet/{robot_id}/turn")
     async def ui_pet_turn(robot_id: str, request: Request, payload: _UITurnPayload):

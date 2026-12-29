@@ -1,17 +1,23 @@
 """Actual local state route and rendered dashboard owner recovery (inert DOM/audio)."""
 
+import asyncio
 import json
 import shutil
 import sqlite3
 import subprocess
-from contextlib import closing
+import threading
+import time
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import httpx
 import pytest
 from desk_robot.api import create_app
 from desk_robot.config import load_settings
+from desk_robot.expression_policy import derive_expression_style
 from desk_robot.mac_voice import MacVoice
+from desk_robot.runtime import Runtime
+from desk_robot.speech_adapters import OllamaChat
 
 _BROWSER = r"""
 const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
@@ -159,7 +165,8 @@ async def test_actual_native_status_recovers_after_transient_dashboard_poll_fail
                     assert locker.execute("PRAGMA journal_mode").fetchone() != ("wal",)
                     locker.execute("BEGIN EXCLUSIVE")
                     failed = await browser.get(path + "/state")
-                    assert failed.status_code == 500, failed.text
+                    assert failed.status_code == 503, failed.text
+                    assert failed.json() == {"detail": "Local memory unavailable"}
                     responses.append({"status": failed.status_code, "body": None})
                     locker.rollback()
                 responses.extend([{"status": 503, "body": None}, {"network": True}])
@@ -211,3 +218,337 @@ async def test_actual_native_status_recovers_after_transient_dashboard_poll_fail
             assert result.returncode == 0, result.stderr
         finally:
             await voice.close()
+
+
+@pytest.fixture
+def ui_poll_settings(tmp_path, tokens, monkeypatch):
+    settings = load_settings(
+        Path(__file__).resolve().parents[1] / "config/virtual-pet.toml",
+        overrides={
+            "memory_dir": tmp_path / "memory",
+            "trials_file": tmp_path / "trials.csv",
+            "pet_quiet_hours": None,
+        },
+    )
+    settings.pet_autostart_enabled = False
+    monkeypatch.delenv(settings.speech_bridge_token_env, raising=False)
+    return settings
+
+
+@contextmanager
+def _hold_next_profile_result(memory):
+    """Pause the first genuine SQLite result, not a replacement profile."""
+    original = memory.get_effective_behavior
+    entered, release = threading.Event(), threading.Event()
+    reads = []
+
+    def held(*args, **kwargs):
+        profile = original(*args, **kwargs)
+        reads.append(profile.revision)
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+        return profile
+
+    memory.get_effective_behavior = held
+    try:
+        yield entered, release, reads
+    finally:
+        release.set()
+        memory.get_effective_behavior = original
+
+
+@pytest.mark.parametrize("locked", [False, True], ids=["healthy", "exclusive_sqlite"])
+async def test_ui_poll_does_not_delay_actual_virtual_stop(ui_poll_settings, tokens, locked):
+    settings = ui_poll_settings
+    rid = settings.robots[0].id
+    api, ui = f"/v1/pet/{rid}", f"/ui/api/pet/{rid}"
+    auth = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    model_requests = []
+
+    async def inert_model(request):
+        assert request.url.path == "/api/chat"
+        model_requests.append(json.loads(request.content))
+        return httpx.Response(200, json={"message": {"content": json.dumps({"action": "silence"})}})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(inert_model), trust_env=False,
+    ) as provider:
+        rt = await Runtime.create(settings, chat=OllamaChat(settings, provider))
+        app = create_app(settings, runtime=rt)
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app), base_url="http://127.0.0.1", trust_env=False,
+            ) as browser,
+        ):
+            html = (await browser.get("/ui")).raise_for_status().text
+            csrf_token = html.split('name="desk-robot-csrf" content="')[1].split('"')[0]
+            csrf = {"X-Desk-Robot-UI-CSRF": csrf_token}
+            started = await browser.post(ui + "/start", headers=csrf)
+            assert started.raise_for_status().json()["enabled"]
+            character = "Curious and calm, with deliberate expressions."
+            profile = (await browser.post(api + "/behavior", headers=auth, json={
+                "expected_revision": 0, "character": character, "preferences": ["Speak concisely."],
+            })).raise_for_status().json()
+            assert profile["revision"] == 1
+            before = (await browser.get(ui + "/state")).raise_for_status().json()
+            expected_style = derive_expression_style(character).as_dict()
+            assert before["pet_enabled"] and not before["motion_enabled"]
+            assert before["expression_style"] == expected_style
+            assert (await browser.post(ui + "/stop")).status_code == 403
+            dbpath = rt.memory.root / f"{rid}.sqlite3"
+            with sqlite3.connect(dbpath) as db:
+                assert db.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+
+            acquired, released = threading.Event(), threading.Event()
+            errors, trace = [], []
+            worker = None
+
+            def hold_real_lock():
+                try:
+                    with sqlite3.connect(dbpath, timeout=2.0) as db:
+                        db.execute("BEGIN EXCLUSIVE")
+                        acquired.set()
+                        time.sleep(0.45)
+                        db.rollback()
+                except BaseException as exc:
+                    errors.append(exc)
+                    acquired.set()
+                finally:
+                    released.set()
+
+            owner_thread = threading.get_ident()
+            original_read = rt.memory.get_effective_behavior
+            head = rt.coordinator.heads[rid]
+            original_command = head.command
+            t0 = 0.0
+
+            def traced_read(*args, **kwargs):
+                trace.append(("profile-read", time.monotonic() - t0,
+                              threading.get_ident() == owner_thread))
+                return original_read(*args, **kwargs)
+
+            async def traced_command(name, *args, **kwargs):
+                if name == "halt":
+                    trace.append(("synthetic-halt", time.monotonic() - t0, not released.is_set()))
+                receipt = await original_command(name, *args, **kwargs)
+                if name == "halt":
+                    trace.append(("halt-ack", time.monotonic() - t0, receipt["ok"]))
+                return receipt
+
+            rt.memory.get_effective_behavior = traced_read
+            head.command = traced_command
+
+            async def urgent():
+                await asyncio.sleep(0.03)
+                heartbeat = time.monotonic() - t0
+                result = await browser.post(ui + "/stop", headers=csrf)
+                return heartbeat, time.monotonic() - t0, result
+
+            try:
+                if locked:
+                    worker = threading.Thread(target=hold_real_lock, daemon=True)
+                    worker.start()
+                    assert await asyncio.to_thread(acquired.wait, 1.0)
+                    assert not errors and not released.is_set()
+                t0 = time.monotonic()
+                stop = asyncio.create_task(urgent())
+                await asyncio.sleep(0)
+                poll = await browser.get(ui + "/state")
+                heartbeat, stop_complete, stopped = await stop
+                assert poll.status_code == 200 and stopped.status_code == 200
+                assert poll.json()["expression_style"] == expected_style
+                rt.memory.get_effective_behavior = original_read
+                final = (await browser.get(ui + "/state")).raise_for_status().json()
+                assert not final["pet_enabled"] and not final["motion_enabled"]
+                assert final["expression_style"] == expected_style
+                assert not rt.coordinator.has_motion_authority(rid)
+                read, = (entry for entry in trace if entry[0] == "profile-read")
+                halt, = (entry for entry in trace if entry[0] == "synthetic-halt")
+                ack, = (entry for entry in trace if entry[0] == "halt-ack")
+                assert ack[2] and not read[2]
+                assert heartbeat < 0.2 and stop_complete < 0.30, trace
+                if locked:
+                    assert halt[2], trace
+                    # Snapshot the live body/turn after the read, not before STOP.
+                    assert not poll.json()["pet_enabled"]
+                    assert poll.json()["pet_generation"] == final["pet_generation"]
+                assert not model_requests
+            finally:
+                rt.memory.get_effective_behavior = original_read
+                head.command = original_command
+                if worker is not None:
+                    await asyncio.to_thread(worker.join, 2.0)
+                    assert not worker.is_alive() and not errors
+
+
+async def test_ui_poll_retires_old_profile_after_new_actual_cas(ui_poll_settings, tokens):
+    settings = ui_poll_settings
+    app = create_app(settings)
+    rid = settings.robots[0].id
+    api, ui = f"/v1/pet/{rid}", f"/ui/api/pet/{rid}"
+    auth = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://127.0.0.1", trust_env=False,
+        ) as browser,
+    ):
+        rt = app.state.runtime
+        (await browser.get("/ui")).raise_for_status()
+        old_character, new_character = "Curious and playful.", "Calm and quiet."
+        assert derive_expression_style(old_character) != derive_expression_style(new_character)
+        saved = await browser.post(api + "/behavior", headers=auth, json={
+            "expected_revision": 0, "character": old_character,
+        })
+        assert saved.raise_for_status().json()["revision"] == 1
+        with _hold_next_profile_result(rt.memory) as (entered, release, reads):
+            old = asyncio.create_task(browser.get(ui + "/state"))
+            try:
+                assert await asyncio.to_thread(entered.wait, 1.0)
+                assert reads == [1] and not old.done()
+                saved = await browser.post(api + "/behavior", headers=auth, json={
+                    "expected_revision": 1, "character": new_character,
+                })
+                assert saved.raise_for_status().json()["revision"] == 2
+                fresh = (await browser.get(ui + "/state")).raise_for_status().json()
+                assert fresh["expression_style"] == derive_expression_style(new_character).as_dict()
+                assert reads == [1, 2]
+                release.set()
+                retired = await asyncio.wait_for(old, 3)
+                assert retired.status_code == 503
+                assert retired.json() == {"detail": "Pet behavior changed during state read; retry"}
+                assert reads == [1, 2]
+                assert rt.pet._synced_constraints[rid][0] == 2
+            finally:
+                release.set()
+                await asyncio.gather(old, return_exceptions=True)
+        fresh = (await browser.get(ui + "/state")).raise_for_status().json()
+        assert fresh["expression_style"] == derive_expression_style(new_character).as_dict()
+
+
+async def test_ui_poll_revalidates_actual_cookie_expiry_after_read(ui_poll_settings):
+    app = create_app(ui_poll_settings)
+    rid = ui_poll_settings.robots[0].id
+    ui = f"/ui/api/pet/{rid}"
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://127.0.0.1", trust_env=False,
+        ) as browser,
+    ):
+        rt = app.state.runtime
+        app.state.ui_session_ttl_s = 0.15
+        (await browser.get("/ui")).raise_for_status()
+        with _hold_next_profile_result(rt.memory) as (entered, release, reads):
+            old = asyncio.create_task(browser.get(ui + "/state"))
+            try:
+                assert await asyncio.to_thread(entered.wait, 1.0)
+                assert reads == [0] and not old.done()
+                await asyncio.sleep(0.18)
+                release.set()
+                rejected = await asyncio.wait_for(old, 3)
+                assert rejected.status_code == 403
+                assert rejected.json() == {"detail": "Valid local UI session required"}
+                assert reads == [0]
+            finally:
+                release.set()
+                await asyncio.gather(old, return_exceptions=True)
+        app.state.ui_session_ttl_s = 1.0
+        (await browser.get("/ui")).raise_for_status()
+        assert (await browser.get(ui + "/state")).status_code == 200
+
+
+@pytest.mark.parametrize("cancelled", [False, True], ids=["attached", "detached"])
+async def test_ui_poll_runtime_close_drains_actual_read(ui_poll_settings, cancelled):
+    app = create_app(ui_poll_settings)
+    ui = f"/ui/api/pet/{ui_poll_settings.robots[0].id}"
+    lifespan = app.router.lifespan_context(app)
+    await lifespan.__aenter__()
+    close = None
+    try:
+        rt = app.state.runtime
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://127.0.0.1", trust_env=False,
+        ) as browser:
+            (await browser.get("/ui")).raise_for_status()
+            with _hold_next_profile_result(rt.memory) as (entered, release, reads):
+                poll = asyncio.create_task(browser.get(ui + "/state"))
+                try:
+                    assert await asyncio.to_thread(entered.wait, 1.0)
+                    if cancelled:
+                        poll.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await poll
+                    assert rt.conversation.has_pending_memory_reads()
+                    close = asyncio.create_task(lifespan.__aexit__(None, None, None))
+                    await asyncio.sleep(0.03)
+                    assert not close.done() and not app.state.runtime_started
+                    assert rt.conversation.has_pending_memory_reads()
+                    release.set()
+                    if not cancelled:
+                        rejected = await asyncio.wait_for(poll, 3)
+                        assert rejected.status_code == 503
+                        assert rejected.json() == {"detail": "Runtime unavailable"}
+                    await asyncio.wait_for(close, 5)
+                    assert reads == [0]
+                    assert not rt.conversation.has_pending_memory_reads()
+                    assert rt.process_shutdown_confirmed
+                finally:
+                    release.set()
+                    await asyncio.gather(poll, return_exceptions=True)
+    finally:
+        if close is None:
+            await lifespan.__aexit__(None, None, None)
+        else:
+            await close
+
+
+async def test_ui_poll_uses_existing_bounded_read_capacity(ui_poll_settings):
+    app = create_app(ui_poll_settings)
+    ui = f"/ui/api/pet/{ui_poll_settings.robots[0].id}"
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://127.0.0.1", trust_env=False,
+        ) as browser,
+    ):
+        rt = app.state.runtime
+        (await browser.get("/ui")).raise_for_status()
+        original = rt.memory.get_effective_behavior
+        four_read, release = threading.Event(), threading.Event()
+        reads = []
+        lock = threading.Lock()
+
+        def held(*args, **kwargs):
+            profile = original(*args, **kwargs)
+            with lock:
+                reads.append(profile.revision)
+                if len(reads) == 4:
+                    four_read.set()
+            assert release.wait(5)
+            return profile
+
+        rt.memory.get_effective_behavior = held
+        polls = [asyncio.create_task(browser.get(ui + "/state")) for _ in range(16)]
+        try:
+            assert await asyncio.to_thread(four_read.wait, 2.0)
+            async with asyncio.timeout(2):
+                while rt.conversation._memory_read_pending != 16:
+                    await asyncio.sleep(0.01)
+            assert len(reads) == 4
+            excess = await browser.get(ui + "/state")
+            assert excess.status_code == 503
+            assert excess.json() == {"detail": "Pet status temporarily unavailable"}
+            assert len(reads) == 4
+            release.set()
+            results = await asyncio.wait_for(asyncio.gather(*polls), 4)
+            assert all(result.status_code == 200 for result in results)
+            assert len(reads) == 16
+        finally:
+            release.set()
+            await asyncio.gather(*polls, return_exceptions=True)
+            rt.memory.get_effective_behavior = original
+        assert not rt.conversation.has_pending_memory_reads()
+        assert (await browser.get(ui + "/state")).status_code == 200
