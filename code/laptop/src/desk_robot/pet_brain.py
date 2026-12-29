@@ -696,14 +696,15 @@ def _cache_live_hardware_receipt(
         "pickup_status" if target == "pickup_status" else "sensor_telemetry"
     )
     facts = {key: data[key] for key in order if key in data}
-    summary = json.dumps(facts, separators=(",", ":"))
-    if target == "aux_status" and ("fuel_age_s" in receipt or "climate_age_s" in receipt):
+    if target == "aux_status" and any(
+        age_key in receipt for age_key in ("fuel_age_s", "climate_age_s", "pressure_age_s")
+    ):
         remember(
-            robot_id, hub_kind, summary, receipt["received_at"],
+            robot_id, hub_kind, None, receipt["received_at"],
             aux_receipt={**receipt, "data": facts},
         )
     else:
-        remember(robot_id, hub_kind, summary, time.monotonic())
+        remember(robot_id, hub_kind, json.dumps(facts, separators=(",", ":")), time.monotonic())
 
 
 async def _execute_local_recall(
@@ -1915,7 +1916,7 @@ def _project_current_aux_summaries(
         receipt = entry.get("data")
         if (entry.get("name") == "inspect" and isinstance(receipt, Mapping)
                 and isinstance(receipt.get("data"), Mapping)
-                and any(key in receipt["data"] for key in ("fuel_gauge", "sht41"))):
+                and any(key in receipt["data"] for key in ("fuel_gauge", "sht41", "bmp280"))):
             projected, _ = project_current_aux_quantities(
                 receipt, now=now, now_continuous=continuous_now,
             )

@@ -238,32 +238,21 @@ def register_readonly_context_routes(
         model_timeline = timeline
         # Direct timed AUX facts own ambient values for the native answer.
         # Omit only their canonical probe segments, never the original timeline.
-        ambient = {
-            "sht41": "SHT41 local temp_centi=",
-            "bmp280": "BMP280 local pressure_pa=",
-        }
-        omitted = tuple(
-            ambient[key] for key in ambient.keys() & set(
-                request.headers.get("x-desk-robot-omit-ambient", "").split(",")
-            )
+        omitted = {"sht41", "bmp280"} & set(
+            request.headers.get("x-desk-robot-omit-ambient", "").split(",")
         )
         if omitted:
             model_timeline = []
             for item in timeline:
                 if (item.get("channel") == "tool" and item.get("kind") == "sensor_telemetry"
-                        and item.get("source") == "mac_read_only_tool_receipt"
-                        and isinstance(item.get("content"), str)):
-                    parts = item["content"].split("; ")
-                    retained = [part for part in parts if not part.startswith(omitted)]
-                    if len(retained) != len(parts):
-                        # The bounded hub summary may clip the last segment or
-                        # suffix. A suffix by itself is not a measurement.
-                        if not retained or (
-                            len(retained) == 1
-                            and "raw local probe, not calibrated".startswith(retained[0])
-                        ):
-                            continue
-                        item = {**item, "content": "; ".join(retained)}
+                        and item.get("source") == "mac_read_only_tool_receipt"):
+                    projection = visual.hub.aux_context_projection(
+                        robot_id, item["source_at"], now, omit=omitted,
+                    )
+                    if projection is None:
+                        continue
+                    content, age_ms = projection
+                    item = {**item, "content": content, "age_ms": age_ms}
                 model_timeline.append(item)
         model_context = compose_brain_context(
             [], [], model_timeline, requested_tools=requested,

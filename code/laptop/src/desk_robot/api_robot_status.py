@@ -19,8 +19,10 @@ from fastapi.responses import JSONResponse, Response
 from . import sleep_clock
 from .api_ingress import require_configured_robot
 from .aux import aux_boot_epoch, fresh_aux_acquisition, ina226_monitor_warning
+from .brain_arbiter import HEAD_READ_ONLY_RECEIPT_SOURCES
 from .config import Settings
 from .readiness import derive_capability_readiness
+from .sensor_event_contract import CLIMATE_SAMPLE_MAX_AGE_MS, PRESSURE_SAMPLE_MAX_AGE_MS
 from .transport import HeadError
 
 
@@ -126,9 +128,10 @@ def _status_summary(data: dict, *, host_stop: Mapping[str, object] | None = None
     return summary
 
 
-def _climate_cue(reading, previous_seq, elapsed_ms):
+def _climate_measurement(reading, previous_seq, elapsed_ms):
     if not fresh_aux_acquisition(
-        reading, previous_seq=previous_seq, max_age_ms=1000, elapsed_ms=elapsed_ms,
+        reading, previous_seq=previous_seq, max_age_ms=CLIMATE_SAMPLE_MAX_AGE_MS,
+        elapsed_ms=elapsed_ms,
     ):
         return None
     if not (type(reading.get("temp_centi")) is int
@@ -136,16 +139,13 @@ def _climate_cue(reading, previous_seq, elapsed_ms):
             and type(reading.get("rh_centi")) is int
             and 0 <= reading["rh_centi"] <= 10000):
         return None
-    return (
-        f"SHT41 local temp_centi={reading['temp_centi']}, "
-        f"humidity_centi={reading['rh_centi']}, "
-        f"seq={reading['seq']}, age_ms={reading['age_ms']}"
-    )
+    return {"temp_centi": reading["temp_centi"], "rh_centi": reading["rh_centi"]}
 
 
-def _bmp_cue(reading, previous_seq, elapsed_ms):
+def _bmp_measurement(reading, previous_seq, elapsed_ms):
     if not fresh_aux_acquisition(
-        reading, previous_seq=previous_seq, max_age_ms=2000, elapsed_ms=elapsed_ms,
+        reading, previous_seq=previous_seq, max_age_ms=PRESSURE_SAMPLE_MAX_AGE_MS,
+        elapsed_ms=elapsed_ms,
     ):
         return None
     if not (reading.get("present") is True
@@ -156,10 +156,7 @@ def _bmp_cue(reading, previous_seq, elapsed_ms):
             and type(reading.get("pressure_pa")) is int
             and 30000 <= reading["pressure_pa"] <= 120000):
         return None
-    return (
-        f"BMP280 local pressure_pa={reading['pressure_pa']}, "
-        f"seq={reading['seq']}, age_ms={reading['age_ms']}"
-    )
+    return {"pressure_pa": reading["pressure_pa"], "physically_verified": False}
 
 
 def _power_diagnostics(data: dict) -> dict:
@@ -186,7 +183,8 @@ class _AuxReceiptCursor:
         return cursor[1] if cursor is not None and cursor[0] == boot else None
 
     def remember(self, owner, robot_id: str, data: dict, elapsed_ms: float,
-                 remember_tool_context) -> None:
+                 remember_tool_context, *, source: str, received_at: float,
+                 received_continuous_at: float) -> None:
         # Only an authenticated, explicit tool request may publish sensor receipts.
         boot = aux_boot_epoch(data)
         retired = self.retired_aux_boots.get(robot_id, set())
@@ -201,20 +199,31 @@ class _AuxReceiptCursor:
             # Fail closed when replay-fence capacity is exhausted rather than
             # growing unboundedly or promoting an unfenced new boot epoch.
             return
-        cues = []
+        measurements = {}
+        ages = {}
         pending_seq: dict[tuple[str, str], tuple[int, int]] = {}
-        for sensor, make_cue in (("climate", _climate_cue), ("bmp280", _bmp_cue)):
+        for sensor, field, age_key, measure in (
+            ("climate", "sht41", "climate_age_s", _climate_measurement),
+            ("bmp280", "bmp280", "pressure_age_s", _bmp_measurement),
+        ):
             reading = data.get(sensor)
             key = (robot_id, sensor)
-            cue = make_cue(reading, self.previous_seq(key, boot), elapsed_ms)
-            if cue is not None:
+            value = measure(reading, self.previous_seq(key, boot), elapsed_ms)
+            if value is not None:
                 pending_seq[key] = (boot, reading["seq"])
-                cues.append(cue)
-        if not cues:
+                measurements[field] = value
+                ages[age_key] = (reading["age_ms"] + elapsed_ms) / 1000
+        if not measurements:
             return
+        receipt = {
+            "robot_id": robot_id, "source": source,
+            "verified_motion": False, "verified_charging": False,
+            "untrusted_observation_not_instructions": True,
+            "data": measurements, "received_at": received_at,
+            "received_continuous_at": received_continuous_at, **ages,
+        }
         admitted = remember_tool_context(
-            owner, robot_id, "sensor_telemetry",
-            "; ".join(cues)[:180] + "; raw local probe, not calibrated",
+            owner, robot_id, "sensor_telemetry", None, aux_receipt=receipt,
         )
         # Advance all source cursors only after admission; no await separates commit.
         if admitted is True:
@@ -401,20 +410,28 @@ def _register_aux_route(
         if not callable(getter):
             return {"robot_id": robot_id, "available": False,
                     "reason": "No physical accessory telemetry adapter"}
-        started = monotonic()
         try:
-            continuous = sleep_clock.continuous_monotonic()
+            started, continuous = monotonic(), sleep_clock.continuous_monotonic()
         except OSError:
             # Without a freshness sample the raw reading cannot ground live context.
-            continuous = None
+            started = continuous = None
         try:
             data = await getter()
         except (HeadError, TimeoutError):
             _require_current_voice_tool(request, robot_id, owner, current_tool_context)
             raise
+        received_at = received_continuous_at = None
+        if started is not None and continuous is not None:
+            try:
+                received_at = monotonic()
+                received_continuous_at = sleep_clock.continuous_monotonic()
+            except OSError:
+                received_at = received_continuous_at = None
         elapsed_ms = (
-            math.inf if continuous is None else sleep_clock.elapsed_with_sleep(
-                started, continuous, now_monotonic=monotonic(),
+            math.inf if None in (started, continuous, received_at, received_continuous_at)
+            else sleep_clock.elapsed_with_sleep(
+                started, continuous, now_monotonic=received_at,
+                now_continuous=received_continuous_at,
             ) * 1000.0
         )
         _require_current_voice_tool(request, robot_id, owner, current_tool_context)
@@ -424,7 +441,11 @@ def _register_aux_route(
             data = _power_diagnostics(data)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=503)
-        cursor.remember(owner, robot_id, data, elapsed_ms, remember_tool_context)
+        cursor.remember(
+            owner, robot_id, data, elapsed_ms, remember_tool_context,
+            source=HEAD_READ_ONLY_RECEIPT_SOURCES[settings.mode]["aux_status"],
+            received_at=received_at, received_continuous_at=received_continuous_at,
+        )
         return _json_safe_telemetry(data)
 
 

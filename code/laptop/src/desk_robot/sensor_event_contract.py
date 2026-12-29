@@ -7,7 +7,7 @@ pet controller has already accepted. No third audio, VLM or motor owner.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Literal, NamedTuple, NotRequired, TypedDict, TypeGuard
 
 from .json_strict import is_finite_number as is_finite_number
@@ -141,6 +141,7 @@ def has_fresh_floor_support(
 # Match the WROOM MAX17048 and SHT41 acquisition bounds, not the motor watchdog.
 FUEL_SAMPLE_MAX_AGE_MS = 500
 CLIMATE_SAMPLE_MAX_AGE_MS = 1000
+PRESSURE_SAMPLE_MAX_AGE_MS = 2000
 
 
 def fuel_sample_is_fresh(age_ms: object, elapsed_ms: object = 0) -> bool:
@@ -238,11 +239,13 @@ class ProactiveToolReceipt(TypedDict):
     received_continuous_at: NotRequired[float]
     fuel_age_s: NotRequired[float]
     climate_age_s: NotRequired[float]
+    pressure_age_s: NotRequired[float]
 
 
 _AUX_QUANTITY_TIMING = {
     "fuel_gauge": ("fuel_age_s", FUEL_SAMPLE_MAX_AGE_MS / 1000),
     "sht41": ("climate_age_s", CLIMATE_SAMPLE_MAX_AGE_MS / 1000),
+    "bmp280": ("pressure_age_s", PRESSURE_SAMPLE_MAX_AGE_MS / 1000),
 }
 
 
@@ -290,6 +293,7 @@ def current_aux_quantity_age(
 
 def project_current_aux_quantities(
     receipt: Mapping[str, object], *, now: float, now_continuous: float,
+    omit: Collection[str] = (),
 ) -> tuple[dict[str, object], int | None]:
     """Project current quantities and oldest remaining displayed sample age (ms)."""
     data = dict(receipt["data"])
@@ -298,7 +302,9 @@ def project_current_aux_quantities(
     for quantity, (age_key, limit) in _AUX_QUANTITY_TIMING.items():
         if quantity not in data:
             continue
-        age = current_aux_quantity_age(receipt, quantity, now=now, now_continuous=now_continuous)
+        age = (None if quantity in omit else current_aux_quantity_age(
+            receipt, quantity, now=now, now_continuous=now_continuous,
+        ))
         if age is None:
             data.pop(quantity)
             projected.pop(age_key, None)

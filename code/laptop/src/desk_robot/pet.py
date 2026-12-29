@@ -189,6 +189,7 @@ from .sensor_event_contract import (
     EXTERNAL_SOUND_REPORT,
     FUEL_SAMPLE_MAX_AGE_MS,
     PHYSICAL_INITIATIVE_KINDS,
+    PRESSURE_SAMPLE_MAX_AGE_MS,
     SENSOR_CURRENT_MAX_AGE_S,
     SOUND_EVENT_KINDS,
     TOUCH_BURST_WINDOW_S,
@@ -3632,7 +3633,7 @@ class PetController:
                         "rh_centi": climate["rh_centi"],
                     }
             bmp = result.get("bmp280")
-            if novel("bmp280", bmp, 2000):
+            if novel("bmp280", bmp, PRESSURE_SAMPLE_MAX_AGE_MS):
                 if (bmp.get("present") is True
                         and type(bmp.get("chip_id")) is int
                         and bmp["chip_id"] == 0x58
@@ -3764,6 +3765,8 @@ class PetController:
             receipt["fuel_age_s"] = result["power"]["fuel_age_ms"] / 1000 + transport_s
         if "sht41" in selected:
             receipt["climate_age_s"] = result["climate"]["age_ms"] / 1000 + transport_s
+        if "bmp280" in selected:
+            receipt["pressure_age_s"] = result["bmp280"]["age_ms"] / 1000 + transport_s
         return receipt
 
     async def _load_proactive_context(

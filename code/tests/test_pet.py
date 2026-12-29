@@ -10285,7 +10285,8 @@ async def test_proactive_aux_fuel_age_at_model_entry(
             assert original["climate_age_s"] == cached_receipt["climate_age_s"] == 0.0875
         if fuel:
             assert original["fuel_age_s"] == cached_receipt["fuel_age_s"] == 0.0625
-            assert json.loads(cached[0][0][2])["fuel_gauge"]["soc_centi"] == 1777
+            assert cached[0][0][2] is None
+            assert cached_receipt["data"]["fuel_gauge"]["soc_centi"] == 1777
     else:
         assert evidence.receipt is None
         assert len(pet._proactive_aux_cursors) == (2 if timing == "permission_revoked" else 0)
