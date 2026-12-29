@@ -12,19 +12,21 @@ _VIRTUAL_CONFIG = Path(__file__).resolve().parents[1] / "config/virtual-pet.toml
 
 
 @pytest.mark.parametrize(
-    ("api_format", "model_http", "speech_http", "starts_ollama"),
+    ("api_format", "model_http", "speech_http", "starts_ollama", "rechecked_model_http"),
     [
-        ("ollama", 401, 404, False),
-        ("openai", 404, 401, False),
-        ("ollama", 200, 200, False),
-        ("ollama", 302, 503, False),
-        ("ollama", None, None, True),
-        ("ollama", 503, 200, True),
-        ("openai", 503, 200, False),
+        ("ollama", 401, 404, False, None),
+        ("openai", 404, 401, False, None),
+        ("ollama", 200, 200, False, None),
+        ("ollama", 302, 503, False, None),
+        ("ollama", None, None, True, None),
+        ("ollama", 503, 200, True, 503),
+        ("ollama", None, 200, True, 200),
+        ("openai", 503, 200, False, None),
     ],
 )
 def test_launch_reports_probe_results_not_model_or_voice_readiness(
     tmp_path, monkeypatch, api_format, model_http, speech_http, starts_ollama,
+    rechecked_model_http,
 ):
     settings = cli.load_settings(_VIRTUAL_CONFIG)
     settings.model_api_format = api_format
@@ -37,6 +39,8 @@ def test_launch_reports_probe_results_not_model_or_voice_readiness(
     def get(request):
         requests.append((request.method, request.url.path))
         code = status_by_path[request.url.path]
+        if request.url.path == model_path and requests.count(("GET", model_path)) > 1:
+            code = rechecked_model_http
         if code is None:
             raise httpx.ConnectError("Local test endpoint unavailable", request=request)
         return httpx.Response(
@@ -76,8 +80,12 @@ def test_launch_reports_probe_results_not_model_or_voice_readiness(
     monkeypatch.setattr(cli, "_terminate_managed_procs", retired.extend)
 
     report = cli._launch_virtual_pet(args, settings, tmp_path / "local.env")
-    assert requests == [("GET", model_path), ("GET", speech_path)]
-    assert report["model_decision"] == ("failed" if model_http == 200 else "unavailable")
+    expected = [("GET", model_path), ("GET", speech_path)]
+    if starts_ollama:
+        expected.append(("GET", model_path))
+    assert requests == expected
+    checked_model_http = rechecked_model_http if starts_ollama else model_http
+    assert report["model_decision"] == ("failed" if checked_model_http == 200 else "unavailable")
     assert report["voice_synthesis"] == ("failed" if speech_http == 200 else "unavailable")
     if starts_ollama:
         assert report["model_status"] == "started_by_session"

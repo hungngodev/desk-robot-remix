@@ -1093,6 +1093,9 @@ def _launch_virtual_pet(
             "cloud_fallback": False,
         }
         if args.check_only:
+            if managed_procs:
+                # The initial probe preceded the Ollama process this session started.
+                model_http = _probe_local_http(model_probe_url)
             report.update(asyncio.run(_check_virtual_services(settings, model_http, speech_http)))
             return report
         from .api import create_app
