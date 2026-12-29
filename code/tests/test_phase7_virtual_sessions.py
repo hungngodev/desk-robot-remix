@@ -613,8 +613,9 @@ async def test_s06_reminder_eligibility_uses_virtual_autostart_safety_status(
 
         intent = rt.memory.create_standing_intent(rid, "virtual", "blue keys", "Pack the keys.")
         if operation == "checkin":
-            assert rt.memory.claim_standing_intent(intent.id, "first_attempt")
-            assert rt.memory.mark_standing_intent_ambiguous(intent.id, "first_attempt")
+            claimed = rt.memory.claim_standing_intent(intent, "first_attempt")
+            assert claimed is not None
+            assert rt.memory.mark_standing_intent_ambiguous(claimed)
             reported = await rt.pet.check_ambiguous_standing_intents(rid)
         else:
             reported = await match_and_deliver_standing_intents(
