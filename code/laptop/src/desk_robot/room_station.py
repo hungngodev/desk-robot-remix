@@ -77,7 +77,7 @@ class RoomObservation:
     )
     # Private validity read, not part of the detached measurement snapshot.
     # A copied observation retains this read-only view of its conversions.
-    _read_sensor_bounds: Callable[[], dict[str, ClockStamp]] | None = field(
+    _read_sensor_bounds: Callable[[], dict[str, ClockStamp | None]] | None = field(
         default=None, repr=False, compare=False,
     )
 
@@ -322,6 +322,10 @@ def fresh_room_evidence(
             continue
         bound = bounds.get(sensor)
         if bound is None:
+            if sensor in bounds:
+                # A retained conversion was explicitly revoked, not absent.
+                filtered[sensor] = {"valid": False}
+                continue
             # Standalone age-only observations have only their own receipt.
             remaining_s = (MAX_AGES_MS[sensor] - age_at_receipt) / 1000
             observed_continuous = observation.received_continuous_at
@@ -461,7 +465,8 @@ class RoomStationDecoder:
         sensor_elapsed_ms = self._last_sensor_elapsed_ms.copy()
         sensor_readings = self._last_sensor_readings.copy()
         bounds: dict[str, tuple[_ConversionDeadline, ClockStamp]] = {}
-        revoked = self._sensor_revoked_acquisitions_ms.copy()
+        live_revocations = self._sensor_revoked_acquisitions_ms
+        revoked = live_revocations.copy()
         sensor_ages_ms: dict[str, int] = {}
         for sensor in SENSORS:
             reading = readings[sensor]
@@ -513,14 +518,20 @@ class RoomStationDecoder:
                     sensor_ages_ms[sensor] = max(age, MAX_AGES_MS[sensor] - remaining_ms)
             elif sensor in sensor_elapsed_ms:
                 revoked[sensor] = sensor_elapsed_ms[sensor]
-        # Share only a reader of the retained conversions. Snapshot paired
-        # clocks together; no validation, copies of raw data, or I/O under lock.
-        cells = tuple((sensor, bounds[sensor][0]) for sensor in sensor_ages_ms)
+        # Capture each conversion's revocation marker as well as its clocks.
+        # A coalesced explicit invalidation retires earlier pending evidence
+        # even before the event loop consumes the new observation.
+        cells = tuple(
+            (sensor, bounds[sensor][0], revoked.get(sensor)) for sensor in sensor_ages_ms
+        )
         lock = self._bounds_lock
 
-        def read_sensor_bounds() -> dict[str, ClockStamp]:
+        def read_sensor_bounds() -> dict[str, ClockStamp | None]:
             with lock:
-                return {sensor: cell.stamp for sensor, cell in cells}
+                return {
+                    sensor: cell.stamp if live_revocations.get(sensor) == marker else None
+                    for sensor, cell, marker in cells
+                }
 
         scd = readings["scd40"]
         asc_enabled = scd.get("asc_enabled") if scd.get("valid") else None
@@ -548,6 +559,7 @@ class RoomStationDecoder:
             for sensor, (cell, stamp) in bounds.items():
                 cell.stamp = stamp
                 self._sensor_bounds[sensor] = cell
+            live_revocations.update(revoked)
         if self._first_received_at is None:
             self._first_received_at = float(now)
         if continuous_now is not None and self._first_received_continuous_at is None:
@@ -557,7 +569,6 @@ class RoomStationDecoder:
         self._station_elapsed_ms = elapsed_ms
         self._last_sensor_elapsed_ms = sensor_elapsed_ms
         self._last_sensor_readings = sensor_readings
-        self._sensor_revoked_acquisitions_ms = revoked
         self._last_received_at = float(now)
         if continuous_now is not None:
             self._last_received_continuous_at = float(continuous_now)
