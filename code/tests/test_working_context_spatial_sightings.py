@@ -213,3 +213,195 @@ async def test_unclocked_simulated_sightings_do_not_shadow_automatic_context(
         finally:
             await pet.close()
             await spatial.close()
+
+
+@pytest.mark.parametrize(
+    "scope,mode",
+    [
+        ("all", "regrant"),
+        ("all", "fresh"),
+        ("all", "off"),
+        ("memory", "regrant"),
+        ("spatial", "regrant"),
+        ("spatial", "fresh"),
+        ("direct", "regrant"),
+        ("direct", "off"),
+        ("direct", "fresh"),
+        ("all", "pending"),
+    ],
+)
+async def test_recall_after_camera_grant_changes(settings, tokens, scope, mode):
+    import asyncio
+
+    from desk_robot.api import create_app
+
+    old = "retired amber model"
+    fresh = "current blue model"
+    report = "user reported paper model"
+    note = "I left the toy key in the blue box."
+
+    settings.camera_enabled = True
+    # The first simulator grant can preserve the generation but advances the actual grant clock.
+    settings.voice_vision_tools_enabled = False
+    settings.voice_memory_tools_enabled = True
+    settings.model_endpoint_url = (
+        "https://inert-planner.invalid" if scope == "direct" else "http://127.0.0.1:11434"
+    )
+    settings.model_name = "inert-review"
+    settings.model_api_format = "ollama"
+    app = create_app(settings)
+    prompts = []
+    ready, release = asyncio.Event(), asyncio.Event()
+
+    async def model(req):
+        assert scope != "direct", "direct local-only recall unexpectedly contacted provider"
+        context = json.loads(json.loads(req.content)["messages"][-1]["content"])
+        prompts.append(context)
+        if not context.get("tool_results"):
+            choice = {
+                "action": "tool",
+                "text": "",
+                "mood": "none",
+                "active_target": None,
+                "tool_calls": [
+                    {"name": "recall", "arguments": {"scope": scope, "query": "toy key"}}
+                ],
+            }
+        else:
+            if mode == "pending":
+                ready.set()
+                await release.wait()
+                choice = {
+                    "action": "speak",
+                    "text": f"User reported: {report}.",
+                    "mood": "none",
+                    "active_target": None,
+                    "tool_calls": [],
+                }
+            else:
+                choice = {
+                    "action": "silence",
+                    "text": "",
+                    "mood": "none",
+                    "active_target": None,
+                    "tool_calls": [],
+                }
+        return httpx.Response(200, json={"message": {"content": json.dumps(choice)}})
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as local,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app),
+            base_url="http://test",
+            headers={"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"},
+            trust_env=False,
+        ) as client,
+    ):
+        rt = app.state.runtime
+        rt.conversation.chat = OllamaChat(settings, local)
+        rt.pet.set_voice_monitor_ready(True)
+        rid = settings.robots[0].id
+        path = f"/v1/pet/{rid}"
+        state = rt.spatial.states[rid]
+        assert rt.memory.remember(
+            rid, "review-key", note, kind="heard_human", source_robot=rid, witnessed=True
+        )
+
+        def camera(label, seq):
+            captured = time.monotonic_ns() // 1000
+            ev = ObjectEvidence(
+                rid,
+                label,
+                "camera_seen",
+                time.time(),
+                receipt_us=captured,
+                captured_us=captured,
+                origin_id=state.origin_id,
+                epoch=state.epoch,
+                anchor_id=state.anchor_id,
+                calibration_id=state.calibration_id,
+                camera_boot=state.camera_boot,
+                host_boot_id=rt.spatial.host_boot_id,
+                camera_grant=settings.camera_consent_generation,
+                frame_seq=seq,
+                confidence=0.9,
+            )
+            assert rt.spatial.record_object_sighting(rid, ev)
+            return ev
+
+        retired = camera(old, 99)
+        # Preserve explicit user-supplied information independently of retired camera observations.
+        assert rt.spatial.record_object_sighting(
+            rid,
+            ObjectEvidence(
+                rid,
+                report,
+                "user_reported",
+                time.time(),
+                origin_id=state.origin_id,
+                epoch=state.epoch,
+            ),
+        )
+        off = await client.post(f"{path}/permissions", json={"camera_enabled": False})
+        assert off.status_code == 200 and off.json()["camera_enabled"] is False
+        if mode != "off":
+            on = await client.post(f"{path}/permissions", json={"camera_enabled": True})
+            assert on.status_code == 200 and on.json()["camera_enabled"] is True
+            assert retired.captured_us < int(settings.camera_consent_started_at * 1_000_000)
+        else:
+            assert settings.camera_enabled is False
+        if mode == "fresh":
+            camera(fresh, 1)
+        turn = {
+            "event_id": "review-grant-turn",
+            "text": "Remember the toy key.",
+            "active_target": "toy key",
+        }
+        if mode == "pending":
+            pending = asyncio.create_task(client.post(f"{path}/turn", json=turn))
+            try:
+                await asyncio.wait_for(ready.wait(), 2)
+                generation = settings.camera_consent_generation
+                revoked = await client.post(f"{path}/permissions", json={"camera_enabled": False})
+                assert revoked.status_code == 200 and revoked.json()["camera_enabled"] is False
+                assert settings.camera_consent_generation != generation
+            finally:
+                release.set()
+            response = await asyncio.wait_for(pending, 2)
+        else:
+            response = await client.post(f"{path}/turn", json=turn)
+        assert response.status_code == 200, response.text
+        result = response.json()
+        if scope == "direct":
+            assert not prompts
+            assert note in result["text"]
+            assert rt.conversation.speaker.spoken == [(rid, result["text"])]
+            assert old not in result["text"], result
+            assert f"User-reported: {report}." in result["text"], result
+            if mode == "fresh":
+                assert f"Recent sightings: {fresh}." in result["text"], result
+            else:
+                assert "Recent sightings:" not in result["text"], result
+            return
+        assert len(prompts) == 2, prompts
+        assert all(old not in json.dumps(p["observations"]) for p in prompts)
+        [receipt] = result["tool_results"]
+        assert receipt["ok"], receipt
+        data = receipt["data"]
+        assert prompts[-1]["tool_results"] == result["tool_results"]
+        assert old not in json.dumps(data.get("spatial_recall", {})), data
+        if scope in ("all", "memory"):
+            assert [row["summary"] for row in data["memory_recall"]["episodes"]] == [note]
+        if scope == "all":
+            assert report in {row["label"] for row in data["sightings"]}
+            if mode == "fresh":
+                assert fresh in {row["label"] for row in data["sightings"]}
+                assert fresh in {row["label"] for row in data["spatial_recall"]["sightings"]}
+        assert old not in json.dumps(data), data
+        if mode == "off":
+            assert "spatial_recall" not in data, data
+        if mode == "pending":
+            assert not data.get("spatial_recall", {}).get("sightings")
+            assert result["text"] == f"User reported: {report}."
+            assert rt.conversation.speaker.spoken == [(rid, result["text"])]
