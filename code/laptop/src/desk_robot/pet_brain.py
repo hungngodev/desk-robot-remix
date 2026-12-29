@@ -2458,6 +2458,8 @@ async def run_brain_turn(
             executed_tools.update(call.name for call in round_calls)
             motion_ready = approach_motion_ready(host, robot_id)
             state_bag["head_unreachable_seen"] = False
+            caller_task = asyncio.current_task()
+            prior_cancellations = caller_task.cancelling() if caller_task is not None else 0
             try:
                 results = await registry.execute_batch(
                     round_calls,
@@ -2481,6 +2483,11 @@ async def run_brain_turn(
                     )
                     return _silence(state.last_initiative_suppression, action="tool")
                 raise
+            completed_effect = completed_effect or any(map(_completed_tool_effect, results))
+            if caller_task is not None and caller_task.cancelling() > prior_cancellations:
+                # The scheduler may have recovered a receipt at the canceled
+                # await boundary. Retire it before propagating caller cancellation.
+                raise asyncio.CancelledError
             if turn_state.generation != start_gen:
                 return _silence("cancelled_barge_in", action="tool")
             if proactive is not None and not _model_context_permitted():
@@ -2508,7 +2515,6 @@ async def run_brain_turn(
                     state.suppressed += 1
                     state.last_initiative_suppression = "read_only_tool_unavailable"
                     return _silence("read_only_tool_unavailable", action="tool")
-            completed_effect = completed_effect or any(map(_completed_tool_effect, results))
             if not local_model:
                 local_recall = next(
                     (r for r in results if r.name == "recall" and r.data.get("local_reply")),
