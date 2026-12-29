@@ -82,9 +82,13 @@ async def test_completed_fuel_transmission_remains_deduped_after_receipt_expiry(
         supports_passive_speech_budget = True
         supports_claim_deadlines = True
 
-        async def say(self, robot, text, *, permission_check=None, claim_deadline=None):
+        async def say(
+            self, robot, text, *, permission_check=None, claim_deadline=None, utterance_id=None,
+        ):
             _ = claim_deadline
-            await super().say(robot, text, permission_check=permission_check)
+            await super().say(
+                robot, text, permission_check=permission_check, utterance_id=utterance_id,
+            )
 
         @asynccontextmanager
         async def session(self, robots, *, passive=False):
