@@ -792,7 +792,7 @@ class PetController:
         self._cooldown_written_seq: int = 0
         self._stored_change_event_ids: OrderedDict[tuple[str, int], str] = OrderedDict()
         self._completed_turns: dict[str, dict[str, Any]] = {}
-        self._inflight_turns: dict[tuple[str, str], asyncio.Future[Any]] = {}
+        self._inflight_turns: dict[tuple[str, str], _pet_brain._TurnSettlement] = {}
         self._closed = False
         self._cooldown_persisted_known = False
         self._restore_fleet_cooldowns()
@@ -4338,6 +4338,9 @@ class PetController:
         return _pet_brain.build_working_context(
             self, robot_id, include_private=include_private,
         )
+
+    def retire_forgotten_turns(self, robot_id: str, event_ids: Sequence[str]) -> None:
+        _pet_brain.retire_forgotten_turns(self, robot_id, event_ids)
 
     async def run_brain_turn(
         self,

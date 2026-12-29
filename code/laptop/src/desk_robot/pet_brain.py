@@ -1903,6 +1903,62 @@ def _strip_expired_fuel_from_summaries(
     return cleaned
 
 
+@dataclass(slots=True)
+class _TurnSettlement:
+    generation: int
+    future: asyncio.Future[BrainDecision]
+    retired: BrainDecision | None = None
+    owner_finished: bool = False
+    waiter_count: int = 0
+
+
+def _release_turn_settlement(
+    inflight: dict[tuple[str, str], _TurnSettlement],
+    key: tuple[str, str],
+    settlement: _TurnSettlement,
+) -> None:
+    if (
+        settlement.owner_finished and not settlement.waiter_count
+        and inflight.get(key) is settlement
+    ):
+        inflight.pop(key)
+
+
+def _store_completed_turn(
+    completed: dict[str, dict[str, BrainDecision | None]],
+    robot_id: str,
+    event_id: str,
+    decision: BrainDecision | None,
+) -> None:
+    robot_cache = completed.setdefault(robot_id, {})
+    robot_cache[event_id] = decision
+    while len(robot_cache) > _MAX_COMPLETED_TURNS_PER_ROBOT:
+        robot_cache.pop(next(iter(robot_cache)))
+
+
+def retire_forgotten_turns(host: Any, robot_id: str, event_ids: Sequence[str]) -> None:
+    """Retire only known exact source replies on the owning event loop."""
+    completed = host._completed_turns
+    inflight = host._inflight_turns
+    for event_id in event_ids:
+        cached = completed.get(robot_id, {}).get(event_id)
+        if cached is not None:
+            _store_completed_turn(
+                completed, robot_id, event_id,
+                BrainDecision(action="silence", turn_generation=cached.turn_generation),
+            )
+        pending = inflight.get((robot_id, event_id))
+        if pending is not None and pending.retired is None:
+            retired = BrainDecision(action="silence", turn_generation=pending.generation)
+            pending.retired = retired
+            # An already failed effect retains its redacted terminal failure.
+            # Otherwise preserve the retired event even if its cache was evicted.
+            if cached is not None or event_id not in completed.get(robot_id, {}):
+                _store_completed_turn(completed, robot_id, event_id, retired)
+            if not pending.future.done():
+                pending.future.set_result(retired)
+
+
 async def run_brain_turn(
     host: Any,
     robot_id: str,
@@ -1998,7 +2054,7 @@ async def run_brain_turn(
     completed_map: dict[str, dict[str, BrainDecision | None]] | None = getattr(
         host, "_completed_turns", None,
     )
-    inflight_map: dict[tuple[str, str], asyncio.Future[BrainDecision]] | None = getattr(
+    inflight_map: dict[tuple[str, str], _TurnSettlement] | None = getattr(
         host, "_inflight_turns", None,
     )
     if not isinstance(completed_map, dict):
@@ -2021,9 +2077,18 @@ async def run_brain_turn(
             if cached is None:
                 raise RuntimeError("Previous turn applied a tool effect before its reply failed")
             return cached
-        existing_future = inflight_map.get(inflight_key) if inflight_key is not None else None
-        if existing_future is not None and not existing_future.done():
-            return await asyncio.shield(existing_future)
+        existing = inflight_map.get(inflight_key) if inflight_key is not None else None
+        if existing is not None:
+            existing.waiter_count += 1
+            try:
+                result = await asyncio.shield(existing.future)
+                # A normal result may have resolved before an exact forget,
+                # while this caller was still waiting to resume. Retain the
+                # same owner until all joined waiters have left.
+                return existing.retired or result
+            finally:
+                existing.waiter_count -= 1
+                _release_turn_settlement(inflight_map, inflight_key, existing)
 
     prior_target = turn_state.active_target
     if turn.role == "human" and turn.is_directed and not evaluate_only and proactive is None:
@@ -2056,19 +2121,28 @@ async def run_brain_turn(
     # must not acquire a grant from a later OFF/ON toggle.
     motion_generation = getattr(robot, "motion_toggle_generation", 0)
     owned_future: asyncio.Future[BrainDecision] | None = None
+    owned_settlement: _TurnSettlement | None = None
     if inflight_key is not None and proactive is None and not evaluate_only:
         try:
             owned_future = asyncio.get_running_loop().create_future()
             owned_future.add_done_callback(
                 lambda f: None if f.cancelled() else f.exception()
             )
-            inflight_map[inflight_key] = owned_future
+            owned_settlement = _TurnSettlement(start_gen, owned_future)
+            inflight_map[inflight_key] = owned_settlement
         except RuntimeError:
             owned_future = None
     bid_id: str | None = None
     transmitted = False
     local_reply_grant: Callable[[], bool] | None = None
     completed_effect = False
+
+    def _retired_reply() -> BrainDecision | None:
+        return owned_settlement.retired if owned_settlement is not None else None
+
+    def _source_current() -> bool:
+        return _retired_reply() is None
+
     try:
         turn_event_id = (
             explicit_event_id
@@ -2093,18 +2167,17 @@ async def run_brain_turn(
 
         def _cache(resolved: BrainDecision | None) -> None:
             if explicit_event_id is not None and proactive is None and not evaluate_only:
-                robot_cache = completed_map.setdefault(robot_id, {})
                 # A retry can acknowledge a finished read, but cannot renew its
                 # camera grant, sensor lifetime or access to a forgotten memory.
-                robot_cache[explicit_event_id] = (
+                _store_completed_turn(
+                    completed_map, robot_id, explicit_event_id,
                     BrainDecision(action="silence", turn_generation=resolved.turn_generation)
                     if resolved is not None and executed_tools & READ_ONLY_ACTIVE_TOOLS
-                    else resolved
+                    else resolved,
                 )
-                while len(robot_cache) > _MAX_COMPLETED_TURNS_PER_ROBOT:
-                    robot_cache.pop(next(iter(robot_cache)))
 
         def _settle(resolved: BrainDecision) -> BrainDecision:
+            resolved = _retired_reply() or resolved
             _cache(resolved)
             if owned_future is not None and not owned_future.done():
                 # Concurrent retries cannot reuse the original caller's private evidence.
@@ -2188,7 +2261,8 @@ async def run_brain_turn(
 
             def still_valid_local() -> bool:
                 return (
-                    not host._closed
+                    _source_current()
+                    and not host._closed
                     and turn_state.generation == start_gen
                     and host.conversation is conversation
                     and conversation.stop_generation == stop_gen
@@ -2197,6 +2271,8 @@ async def run_brain_turn(
                     and (not private_reply or private_current(has_sightings))
                 )
 
+            if not _source_current():
+                return _settle(BrainDecision(action="silence", turn_generation=start_gen))
             try:
                 local_data = await _execute_local_recall(
                     host, robot_id, {"op": "search"}, active_turn,
@@ -2226,6 +2302,8 @@ async def run_brain_turn(
                     if conversation.speaker_stop_unconfirmed or still_valid_local():
                         raise
             current = still_valid_local()
+            if not _source_current():
+                return _settle(BrainDecision(action="silence", turn_generation=start_gen))
             record_brief_outcome(
                 host, robot_id, turn=active_turn, action="speak" if current else "silence",
                 outcome="local_recall_spoken" if sent else "local_recall_suppressed",
@@ -2312,7 +2390,8 @@ async def run_brain_turn(
 
         def _reply_owner_current() -> bool:
             return (
-                turn_state.generation == start_gen
+                _source_current()
+                and turn_state.generation == start_gen
                 and (session_valid is None or session_valid())
             )
 
@@ -2368,6 +2447,8 @@ async def run_brain_turn(
             outcome: str, *, action: str = "silence",
             tool_results: tuple[dict[str, object], ...] = (),
         ) -> BrainDecision:
+            if not _source_current():
+                return _settle(BrainDecision(action="silence", turn_generation=start_gen))
             idle_noop = (
                 proactive is not None
                 and proactive.scheduled_activity
@@ -2432,7 +2513,8 @@ async def run_brain_turn(
                     and not _turn_permitted()
                 ):
                     return None
-                return await decide_fn(context, available_tools, turn_generation=start_gen)
+                choice = await decide_fn(context, available_tools, turn_generation=start_gen)
+                return choice if _source_current() else None
             declined_turn = False
             declined_evidence = False
 
@@ -2542,6 +2624,7 @@ async def run_brain_turn(
                     turn_state,
                     endpoint_url=endpoint_url,
                     motion_ready=motion_ready,
+                    owner_current=_source_current,
                 )
             except (
                 RuntimeError, ValueError, asyncio.TimeoutError, HeadError, sqlite3.Error,
@@ -2563,6 +2646,8 @@ async def run_brain_turn(
                 # The scheduler may have recovered a receipt at the canceled
                 # await boundary. Retire it before propagating caller cancellation.
                 raise asyncio.CancelledError
+            if not _source_current():
+                return _silence("memory_evidence_retired", action="tool")
             if turn_state.generation != start_gen:
                 return _silence("cancelled_barge_in", action="tool")
             if proactive is not None and not _model_context_permitted():
@@ -2884,6 +2969,8 @@ async def run_brain_turn(
             )
             return resolved
 
+        if not _source_current():
+            return _silence("memory_evidence_retired")
         if decision.mood and decision.mood != "none":
             cue = host._head_face_event(robot_id)
             event = model_mood_event(decision.mood)
@@ -2987,7 +3074,10 @@ async def run_brain_turn(
         )
         return _settle(resolved)
     except BaseException as exc:
-        if completed_effect:
+        retired = _retired_reply()
+        if retired is not None:
+            _cache(retired)
+        elif completed_effect:
             # The model or delivery may fail after a real tool effect completed.
             # Keep the event settled; a retry must not repeat that effect.
             _cache(
@@ -2998,11 +3088,11 @@ async def run_brain_turn(
             owned_future.set_exception(exc)
         raise
     finally:
-        if inflight_key is not None and owned_future is not None:
-            if inflight_map.get(inflight_key) is owned_future:
-                inflight_map.pop(inflight_key, None)
-            if not owned_future.done():
-                owned_future.cancel()
+        if inflight_key is not None and owned_settlement is not None:
+            if not owned_settlement.future.done():
+                owned_settlement.future.cancel()
+            owned_settlement.owner_finished = True
+            _release_turn_settlement(inflight_map, inflight_key, owned_settlement)
         turn_state.finish(start_gen)
         if bid_id is not None and not transmitted:
             host.proactive_bids.cancel_neutral(bid_id, reason="not_transmitted")

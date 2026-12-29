@@ -15,7 +15,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from .api_ingress import require_configured_robot
-from .api_memory_mutations import _memory_storage_errors
+from .api_memory_mutations import _memory_storage_errors, retire_forgotten_turns
 from .api_pet_routes import retire_review_selections
 from .brain_context import (
     UNTRACKED_VOICE_GENERATIONS,
@@ -247,6 +247,7 @@ def _register_episode_memory_routes(app: FastAPI, settings: Settings, operator, 
         require_configured_robot(settings, robot_id)
 
         def invalidate() -> None:
+            retire_forgotten_turns(app, robot_id, (event_id,))
             retire_review_selections(app, robot_id, {event_id})
             _retract_live_episode(app, robot_id, event_id)
 
@@ -277,6 +278,7 @@ def _register_episode_memory_routes(app: FastAPI, settings: Settings, operator, 
             raise HTTPException(503, "Local memory unavailable")
 
         def invalidate() -> None:
+            retire_forgotten_turns(app, robot_id, request.event_ids)
             retire_review_selections(app, robot_id, set(request.event_ids))
             # Linked-only forgetting retains the episode itself.
             _invalidate_private_prompt(app, robot_id)
