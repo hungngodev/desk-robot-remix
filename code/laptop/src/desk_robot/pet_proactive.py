@@ -582,14 +582,16 @@ def validate_proactive_candidate_before_tts(
 
     required_receipts: tuple[tuple[int, Mapping[str, object]], ...] = ()
     if head_receipts:
-        result = power_claim_receipts(
-            clean, head_receipts,
-            current=lambda receipt, field: head_clock(receipt, field) is not None,
-        )
+        result = power_claim_receipts(clean, head_receipts)
         if result is None:
             state.suppress_initiative("unverified_or_contradictory_battery_claim")
             return None
         required_receipts, percent_receipt = result
+        if any(head_clock(receipt, field) is None for field, receipt in required_receipts):
+            state.suppress_initiative("unverified_or_contradictory_battery_claim")
+            return None
+        if percent_receipt is not None and head_clock(percent_receipt, 0) is None:
+            percent_receipt = None
         # The existing qualitative grant uses a real percentage receipt.
         # An unrelated status result or a retired older AUX may not substitute.
         if percent_receipt is not None:

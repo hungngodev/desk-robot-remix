@@ -66,6 +66,7 @@ from .sensor_event_contract import (
     TOUCH_EVENT_KINDS,
     ExternalSoundReport,
     aux_claim_quantity,
+    aux_quantity_timing,
     current_aux_quantity_age,
     is_int_in_range,
     project_current_aux_quantities,
@@ -2967,29 +2968,60 @@ async def run_brain_turn(
             speak_text = speak_text[:max_chars]
 
         required_claims: tuple[tuple[int, Mapping[str, object]], ...] = ()
-        if decision.action == "speak" and speak_text:
-            claim_receipts = power_claim_receipts(
-                speak_text, head_receipts, current=_claim_quantity_current,
-            )
-            if claim_receipts is None:
-                if proactive is not None:
-                    state.suppress_initiative("unverified_or_contradictory_battery_claim")
-                    if proactive.scheduled_activity:
-                        state.last_activity_decision = "defer"
-                return _silence("unverified_or_contradictory_battery_claim")
-            required_claims, _ = claim_receipts
-            if proactive_unverified_action_claim(speak_text, has_verified_motion_receipt=False):
-                if proactive is not None:
-                    state.suppress_initiative("unverified_physical_action_claim")
-                    if proactive.scheduled_activity:
-                        state.last_activity_decision = "defer"
-                return _silence("unverified_physical_action_claim")
+        claim_receipts = None
 
         def measurements_current() -> bool:
             # Do not rematch or substitute a different reading after admission.
             return all(
                 _claim_quantity_current(receipt, field) for field, receipt in required_claims
             )
+
+        def prepare_measurement_reply() -> bool:
+            nonlocal speak_text, required_claims
+            if measurements_current():
+                return True
+            # Only a genuine directed question about a matched AUX battery
+            # reading gets an honest limitation instead of a stale number.
+            # This is a replacement before the first speaker call, never a
+            # second attempt after synthesis or possible handoff.
+            limitation = "No current battery reading."
+            if (
+                proactive is not None or evaluate_only
+                or active_turn.role != "human" or not active_turn.is_directed
+                or active_turn.priority != PRIORITY_HUMAN_SPEECH
+                or not _turn_permitted()
+                or (type(max_chars) is int and max_chars < len(limitation))
+                or any(
+                    field not in (0, 1)
+                    or aux_claim_quantity(receipt, field) != "fuel_gauge"
+                    or aux_quantity_timing(receipt, "fuel_gauge") is None
+                    or not is_valid_clock_sample(receipt.get("received_at"))
+                    or not is_valid_clock_sample(receipt.get("received_continuous_at"))
+                    for field, receipt in required_claims
+                )
+            ):
+                return False
+            speak_text = limitation
+            required_claims = ()  # The replacement asserts no measured fact.
+            return True
+
+        if decision.action == "speak" and speak_text:
+            claim_receipts = power_claim_receipts(speak_text, head_receipts)
+            if claim_receipts is not None:
+                required_claims, _ = claim_receipts
+            proposed_text = speak_text
+            if claim_receipts is None or not prepare_measurement_reply():
+                if proactive is not None:
+                    state.suppress_initiative("unverified_or_contradictory_battery_claim")
+                    if proactive.scheduled_activity:
+                        state.last_activity_decision = "defer"
+                return _silence("unverified_or_contradictory_battery_claim")
+            if proactive_unverified_action_claim(proposed_text, has_verified_motion_receipt=False):
+                if proactive is not None:
+                    state.suppress_initiative("unverified_physical_action_claim")
+                    if proactive.scheduled_activity:
+                        state.last_activity_decision = "defer"
+                return _silence("unverified_physical_action_claim")
 
         if proactive is not None:
             if not (
@@ -3213,7 +3245,7 @@ async def run_brain_turn(
             def admission_valid() -> bool:
                 return measurements_current() and (not visual_admission or _vision_current())
 
-            if not measurements_current():
+            if not prepare_measurement_reply():
                 return _silence("unverified_or_contradictory_battery_claim")
             if still_valid() and admission_valid():
                 try:
@@ -3279,6 +3311,10 @@ async def run_brain_turn(
             planning_target_ref = TargetReference(decision.active_target, turn_event_id)
         final_target = planning_target_ref.text if planning_target_ref is not None else None
         turn_state.set_active_target(start_gen, planning_target_ref)
+        if claim_receipts is not None and claim_receipts[0] and not required_claims:
+            # The truthful limitation does not re-export an expired numerical
+            # fact as current. Keep the original acquisition records intact.
+            tool_summaries = _project_current_aux_summaries(robot_id, tool_summaries)
         resolved = BrainDecision(
             action=decision.action,
             text=speak_text,
