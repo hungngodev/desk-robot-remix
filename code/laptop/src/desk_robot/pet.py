@@ -211,6 +211,7 @@ from .sensor_event_contract import (
 )
 from .side_ranging import SideRangeCalibration, SideRangeEvents
 from .sleep_clock import (
+    ClockStamp,
     continuous_monotonic,
     is_valid_clock_sample,
     validate_elapsed_with_sleep,
@@ -359,6 +360,7 @@ _PHYSICAL_INITIATIVE_KINDS = PHYSICAL_INITIATIVE_KINDS
 
 
 _BODY_STATUS_TIMEOUT_SECONDS = 2.5
+_MIN_ACTIVITY_INTERVAL = 0.01
 _PROACTIVE_BID_DECLINE_RE = re.compile(
     r"\b(?:not\s+now|no\s*,?\s*thanks|no\s*,?\s*thank\s+you|leave\s+me\s+alone|"
     r"be\s+quiet|quiet\s+please|shut\s+up|stop\s+talking|don'?t\s+bother|"
@@ -605,6 +607,7 @@ class PetState:
     recent_user_actions: deque[tuple[str, str, float]] = field(
         default_factory=lambda: deque(maxlen=12), repr=False,
     )
+    last_direct_interaction: ClockStamp | None = field(default=None, repr=False)
 
     @property
     def last_event_text(self) -> str | None:
@@ -704,7 +707,7 @@ class PetController:
                     activity_min_interval, activity_max_interval,
                 )
             )
-            or not 0.01 <= activity_min_interval <= activity_max_interval <= 3600
+            or not _MIN_ACTIVITY_INTERVAL <= activity_min_interval <= activity_max_interval <= 3600
             or not 0 < interval <= 60
             or not 0 <= speech_cooldown <= 3600
             or not 0 <= interaction_cooldown <= 120
@@ -1709,6 +1712,9 @@ class PetController:
         state.enabled = False
         self._cancel_pending_bids(robot_id, reason="paused")
         state.gate.reset()  # Pause must forget the previous private JPEG.
+        state.recent_user_actions.clear()
+        state.last_direct_interaction = None
+        state.scene_checkpoint = None
         state.last_scene_frame_at = None
         state.last_hub_generation = None
         state.personality_wait_anchor = None
@@ -2962,57 +2968,103 @@ class PetController:
             return None
         return candidates[0]
 
+    def _activity_override(self) -> float | None:
+        """Only enabled pets contribute to the shared clock's live override."""
+        shortest = None
+        for rid, state in self.states.items():
+            policy = self._synced_constraints.get(rid)
+            if not state.enabled or policy is None:
+                continue
+            interval = policy[1].activity_interval_s
+            if interval is not None and (shortest is None or interval < shortest):
+                shortest = interval
+        return shortest
+
+    def _activity_delay(self, started_at: float, idle: float, now: float) -> float:
+        """Private activity can only advance its own pet's next free moment."""
+        enabled = [rid for rid, state in self.states.items() if state.enabled]
+        if len(enabled) != 1:
+            return idle
+        rid = enabled[0]
+        state = self.states[rid]
+        if state.quiet or self._scheduled_quiet:
+            return idle
+
+        # Timing can outlast a live observation, never its permission. No event
+        # or description is replayed when the activity clock wakes.
+        cues = []
+        if state.last_direct_interaction is not None:
+            cues.append(state.last_direct_interaction)
+        scene = state.scene_checkpoint
+        if scene is not None and scene.permitted(self, rid):
+            cues.append(ClockStamp(scene.received_at, scene.received_continuous_at))
+        latest = -math.inf
+        for cue in cues:
+            if cue.awake_s > state.quiet_changed_at and receipt_age_is_current(
+                received_at=cue.awake_s, received_continuous_at=cue.continuous_s,
+                now=now, max_age=self.activity_max_interval, require_continuous=True,
+            ):
+                latest = max(latest, cue.awake_s)
+
+        # Aim for a minimum interval after a mid-wait cue, but never postpone
+        # the original idle deadline. Older cues fade back to ordinary jitter.
+        age_at_start = started_at - latest
+        minimum = self.activity_min_interval
+        if age_at_start < 0:
+            return min(idle, minimum - age_at_start)
+        if age_at_start >= self.activity_max_interval:
+            return idle
+        return minimum + (idle - minimum) * age_at_start / self.activity_max_interval
+
     async def _activity_loop(self) -> None:
         """One fleet policy clock; every wake is allowed to choose silence."""
         while not self._closed:
-            override_interval = None
-            for rid in self.states:
-                policy = (
-                    self._synced_constraints[rid]
-                    if rid in self._synced_constraints
-                    else _pet_brain.load_behavior_constraints(self, rid)
-                )
-                constraints = policy[1] if policy is not None else None
-                val = getattr(constraints, "activity_interval_s", None)
-                if type(val) in (int, float) and val > 0:
-                    override_interval = (
-                        float(val)
-                        if override_interval is None
-                        else min(override_interval, float(val))
-                    )
-            delay = (
-                override_interval
-                if override_interval is not None
-                else self._activity_rng.uniform(
-                    self.activity_min_interval, self.activity_max_interval
-                )
-            )
-            if getattr(self.settings, "pet_quiet_hours", None) is None:
-                await asyncio.sleep(delay)
-            else:
-                # Reuse this existing fleet policy task to interrupt optional
-                # speech at a wall-clock boundary, without resetting the
-                # monotonic activity/cooldown schedule or stopping user turns.
-                loop = asyncio.get_running_loop()
-                deadline = loop.time() + delay
-                while not self._closed:
-                    if self._quiet_hours_active():
-                        speech = self._speech_task
-                        participants = self._speech_participants
-                        if speech is not None and not speech.done() and participants:
-                            try:
-                                await self._cancel_speech(next(iter(participants)))
-                            except (RuntimeError, TimeoutError) as exc:
-                                for robot_id in participants:
-                                    self.states[robot_id].last_error = str(exc)[:160]
-                    remaining = deadline - loop.time()
-                    if remaining <= 0:
-                        break
-                    await asyncio.sleep(min(1.0, remaining))
-            if self._closed:
-                return
-            await self.refresh_mac_attention()
-            await self._reconsider_activity()
+            started_at = idle = None
+            refreshed = False
+            watch_quiet = self.settings.pet_quiet_hours is not None
+            step = self.activity_min_interval
+            if watch_quiet:
+                step = min(step, 1.0)
+            while not self._closed:
+                if watch_quiet and self._quiet_hours_active():
+                    speech = self._speech_task
+                    participants = self._speech_participants
+                    if speech is not None and not speech.done() and participants:
+                        try:
+                            await self._cancel_speech(next(iter(participants)))
+                        except (RuntimeError, TimeoutError) as exc:
+                            for robot_id in participants:
+                                self.states[robot_id].last_error = str(exc)[:160]
+                try:
+                    now = time.monotonic()
+                except OSError:
+                    now = None
+                if now is None or not is_valid_clock_sample(now):
+                    refreshed = False
+                    await asyncio.sleep(min(step, 1.0))
+                    continue
+                if started_at is None:
+                    started_at = now
+                delay = self._activity_override()
+                if delay is None:
+                    if idle is None:
+                        idle = self._activity_rng.uniform(
+                            self.activity_min_interval, self.activity_max_interval,
+                        )
+                    delay = self._activity_delay(started_at, idle, now)
+                # Sub-clock-resolution overrides must still yield to the event loop.
+                remaining = started_at + max(_MIN_ACTIVITY_INTERVAL, delay) - now
+                if remaining > 0:
+                    refreshed = False
+                    await asyncio.sleep(min(step, remaining))
+                    continue
+                if not refreshed:
+                    # Recheck consent, live policy and ownership after the poll.
+                    await self.refresh_mac_attention()
+                    refreshed = True
+                    continue
+                await self._reconsider_activity()
+                break
 
     def _activity_local_veto(self, robot_id: str, now: float) -> str | None:
         state = self.states[robot_id]
@@ -3047,13 +3099,14 @@ class PetController:
             (turn_state, turn_state.generation) for turn_state in self.turn_states.values()
         )
         self.sweep_proactive_bids(now)
+        enabled_at_offer = {rid for rid, state in self.states.items() if state.enabled}
         # Use a stable fleet index and skip locally unavailable pets. A quiet
         # or docked peer must not consume the only fleet reconsideration tick.
         for offset in range(len(robots)):
             index = (self._activity_round + offset) % len(robots)
             robot_id = robots[index].id
             state = self.states[robot_id]
-            if not state.enabled:
+            if robot_id not in enabled_at_offer or not state.enabled:
                 continue
             offered_generation = state.generation
             offered_brain_generation = self.turn_states[robot_id].generation
@@ -3354,6 +3407,7 @@ class PetController:
             )
             if not is_bounce:
                 state.recent_user_actions.append((change.kind, desc, now))
+                state.last_direct_interaction = ClockStamp(offered_at, offered_continuous_at)
         # Mac deep_focus is advisory context only; explicit TimedQuiet stays binding.
         quiet_reason = _first_veto(
             ("manual_quiet", lambda: bool(getattr(state, "quiet", False))),
