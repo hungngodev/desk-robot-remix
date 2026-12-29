@@ -1892,10 +1892,14 @@ class PetController:
         Hold off autonomous remarks for the existing cooldown after interruption
         rather than starting a fresh observation line while a person is talking.
         """
-        state = self.states[robot_id]  # Unknown identity fails explicitly.
         turn_state = self.turn_states.get(robot_id)
         if turn_state is not None:
             turn_state.on_human_speech_onset()
+        return await self.finish_interruption(robot_id)
+
+    async def finish_interruption(self, robot_id: str) -> PetStatus:
+        """Retire output after the caller has reserved the new speech generation."""
+        state = self.states[robot_id]
         self._clear_deferred_speech(state)
         self._cancel_face_cue(state)
         head = self.heads.get(robot_id)
@@ -2823,8 +2827,6 @@ class PetController:
         including an unconfirmed speaker STOP. Explicit user tool requests
         and sensor collection remain live.
         """
-        if getattr(self, "mac_listening", False):
-            return True
         if self.multimodal is None:
             coordinator = getattr(self, "coordinator", None)
             return coordinator is not None and coordinator.voice_blocks_motion() is not None

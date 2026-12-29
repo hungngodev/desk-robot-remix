@@ -2081,8 +2081,7 @@ async def run_brain_turn(
                 )
             return resolved
 
-        # An unmistakable directed typed request is a user control, not a
-        # model suggestion. Native speech keeps its existing accepted-heard owner.
+        # Typed and Mac voices share this control. Sense handles it at accepted-heard.
         if (
             proactive is None and not evaluate_only and not host._closed
             and active_turn.role == "human" and active_turn.is_directed

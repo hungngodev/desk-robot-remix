@@ -56,7 +56,8 @@ def build_helper() -> Path:
 
 
 class MacVoice:
-    def __init__(self, rt, send):
+    def __init__(self, rt, send, stop_pet=None):
+        self.stop_pet = stop_pet
         self.rt = rt
         self.media = rt.virtual_media
         self.pet = rt.pet
@@ -89,7 +90,7 @@ class MacVoice:
         if self.pending:
             self.pet.turn_states[self.rid].finish(self.pending[1])
         self.pending = None
-        self.pet.mac_listening = False
+        self.rt.coordinator.set_voice_state(active_robots=set())
         self.device += 1
         if self.turn and not self.turn.done():
             self.turn.cancel()
@@ -153,20 +154,32 @@ class MacVoice:
         phrase = message["phrase"]
         if kind == "onset" and phrase > self.last_phrase:
             self.last_phrase = phrase
-            self.pet.mac_listening = True
+            generation = self.pet.turn_states[rid].on_human_speech_onset().value
+            self.pending = (phrase, generation)
+            self.rt.coordinator.set_voice_state(active_robots={rid})
             self.speaker.cancel_local_playback(rid)
             if self.turn and not self.turn.done():
                 self.turn.cancel()
-            await self.pet.interrupt(rid)
-            if self._current(epoch, device):
-                self.pending = (phrase, self.pet.turn_states[rid].generation)
+            await asyncio.gather(
+                self.pet.finish_interruption(rid),
+                self.rt.coordinator.stop_active_exploration(),
+            )
         elif kind == "words" and self.pending and phrase == self.pending[0]:
             _, generation = self.pending
             self.pending = None
-            self.pet.mac_listening = False
+            self.rt.coordinator.set_voice_state(active_robots=set())
             text = message["text"].strip()
             if not 0 < len(text) <= 800 or self.pet.turn_states[rid].generation != generation:
                 self.pet.turn_states[rid].finish(generation)
+                return
+            command = text.casefold().strip(" .!,")
+            name = self.rt.settings.robot(rid).name.casefold()
+            commands = ("stop", "please stop", f"{name} stop", f"{name}, stop")
+            if self.stop_pet and command in commands:
+                try:
+                    await self.stop_pet(rid, quiet=False, explicit_recovery=False)
+                finally:
+                    self.pet.turn_states[rid].finish(generation)
                 return
             turn = InteractionTurn(
                 robot_id=rid, turn_generation=generation, role="human", text=text,
@@ -185,6 +198,8 @@ class MacVoice:
             )
         except (RuntimeError, ModelDecisionError, OllamaStreamProviderError, httpx.HTTPError):
             log.warning("Pip could not finish the local voice turn. Check the model service.")
+        finally:
+            self.pet.turn_states[rid].finish(turn.turn_generation)
 
     async def close(self):
         self.connected = False
@@ -198,7 +213,7 @@ class MacVoice:
 
 
 @asynccontextmanager
-async def mac_voice_session(rt):
+async def mac_voice_session(rt, stop_pet):
     rt.mac_mic = "unavailable"
     if (sys.platform != "darwin" or rt.settings.mode != "simulation"
             or not rt.settings.virtual_interactive
@@ -215,18 +230,27 @@ async def mac_voice_session(rt):
         yield
         return
 
+    async with _device_session(rt, proc, stop_pet):
+        yield
+
+
+@asynccontextmanager
+async def _device_session(rt, proc, stop_pet=None):
     def send(message):
         if proc.returncode is None and not proc.stdin.is_closing():
             proc.stdin.write(json.dumps(message).encode() + b"\n")
 
-    voice = MacVoice(rt, send)
+    voice = MacVoice(rt, send, stop_pet)
 
     async def read():
         try:
             voice.attach()
             while line := await proc.stdout.readline():
                 await voice.event(json.loads(line))
+        except (TimeoutError, RuntimeError, ValueError, KeyError, OSError):
+            log.warning("Mac voice disconnected. Restart Pip to reconnect.")
         finally:
+            proc.stdin.close()
             await voice.close()
 
     reader = asyncio.create_task(read())

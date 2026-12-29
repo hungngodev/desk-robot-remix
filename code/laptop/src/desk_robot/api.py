@@ -177,7 +177,7 @@ def create_app(
             if local_voice:
                 from .mac_voice import mac_voice_session
 
-                async with mac_voice_session(app.state.runtime):
+                async with mac_voice_session(app.state.runtime, stop_pet_and_audio):
                     yield
             else:
                 yield
