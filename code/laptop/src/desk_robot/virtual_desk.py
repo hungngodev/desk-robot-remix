@@ -39,6 +39,8 @@ BODY_ACTIVE_WHEEL_WATCHDOG_MS = 200
 _WHEEL_MM_PER_PWM_MS = 0.0025
 _TURN_MRAD_PER_PWM_MS = 0.025
 _DESK_EDGE_MARGIN_MM = 30.0
+PET_CAMERA_WIDTH = 320
+PET_CAMERA_HEIGHT = 240
 _MAX_TOF_MM = 1300
 _MIN_TOF_MM = 30
 _FUEL_CONVERSION_MS = 250  # AccessorySensors::power, MAX17048
@@ -738,7 +740,9 @@ class VirtualDeskWorld:
             },
         }
 
-    def render_pet_camera(self, width: int = 320, height: int = 240) -> bytes:
+    def render_pet_camera(
+        self, width: int = PET_CAMERA_WIDTH, height: int = PET_CAMERA_HEIGHT,
+    ) -> bytes:
         """Render fixed body-camera view with pure shape/color silhouettes (no labels)."""
         img = Image.new("RGB", (width, height), (245, 245, 245))
         draw = ImageDraw.Draw(img)

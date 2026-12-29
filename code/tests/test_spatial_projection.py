@@ -186,3 +186,46 @@ def test_non_ascii_calibration_identity_rejected(identity):
 def test_ascii_calibration_identity_preserved(identity):
     cal = replace(calibration(), calibration_id=identity)
     assert project(cal, 320, 240).calibration_id == identity
+
+
+def test_lab_dwell_projects_the_same_seconds_across_camera_rates():
+    pytest.importorskip("mujoco")
+    from evaluate_desk_view import evaluate
+
+    slow = evaluate(hz=2)
+    fast = evaluate(hz=37)
+    assert slow["dwell_s"] == fast["dwell_s"]
+    for result in (slow, fast):
+        # Table coordinates (450, 340) and (550, 160) in 100 mm cells.
+        grid = result["dwell_s"]
+        assert grid[3][4] == 1.75 and grid[1][5] == 1.25
+        assert sum(map(sum, grid)) == 3
+        assert result["unknown_s"] == 4
+        assert result["unknown_by_reason_s"] == {
+            "out_of_frame": 1, "occluded": 1, "off_desk": 1, "gap": 1,
+        }
+        assert result["coverage"] == pytest.approx(3 / 7)
+        assert result["max_projection_error_mm"] < 1e-6
+        reasons = {tuple(t["target_mm"]): t["visibility"] for t in result["trace"]
+                   if t["target_mm"] is not None}
+        assert reasons[55, 0] == "out_of_frame"
+        assert reasons[220, 0] == "occluded"  # desk under the red key
+        assert reasons[790, 0] == "off_desk"
+
+
+def test_lab_dwell_abstains_when_only_the_target_is_in_view():
+    pytest.importorskip("mujoco")
+    from evaluate_desk_view import evaluate
+
+    near = evaluate(eye_height_mm=450, eye_distance_mm=800)
+    assert near["eye"]["visibility"] == "out_of_frame"
+    assert near["trace"][0]["visibility"] == "visible"
+    assert near["max_projection_error_mm"] is None
+    assert near["coverage"] == 0
+    assert near["unknown_s"] == near["elapsed_s"]
+    assert sum(map(sum, near["dwell_s"])) == 0
+    farther = evaluate(eye_height_mm=450, eye_distance_mm=900)
+    assert farther["eye"]["visibility"] == "visible"
+    assert 0 < farther["eye"]["row_px"] < 2
+    assert 76 < farther["camera"]["desk_start_x_mm"] < 77
+    assert farther["coverage"] > 0

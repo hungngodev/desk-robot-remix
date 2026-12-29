@@ -15,6 +15,8 @@ from .virtual_desk import (
     JAW_HALF_LENGTH_MM,
     JAW_HALF_WIDTH_MM,
     JAW_SIDE_MM,
+    PET_CAMERA_HEIGHT,
+    PET_CAMERA_WIDTH,
     VirtualDeskWorld,
 )
 
@@ -222,7 +224,9 @@ class LabDesk(VirtualDeskWorld):
             for safe, distance in zip(super().measure_floor_safe(), lanes, strict=True)
         ]
 
-    def render_pet_camera(self, width: int = 320, height: int = 240) -> bytes:
+    def render_pet_camera(
+        self, width: int = PET_CAMERA_WIDTH, height: int = PET_CAMERA_HEIGHT,
+    ) -> bytes:
         return self._render("eyes", width, height)
 
     def observer_view(self) -> bytes:
