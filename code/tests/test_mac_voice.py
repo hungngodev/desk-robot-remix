@@ -394,6 +394,133 @@ async def test_voice_ownership_is_fixed_before_speaker_cleanup(tmp_path, monkeyp
             await voice.close()
 
 
+@pytest.mark.parametrize("resists_cancellation", [False, True])
+async def test_mac_operator_stop_owns_the_obsolete_model_turn(
+    tmp_path, monkeypatch, resists_cancellation,
+):
+    op, _ = _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    monkeypatch.delenv(settings.speech_bridge_token_env, raising=False)
+    app = create_app(settings)
+    entered, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    requests, synthesized, commands = [], [], []
+    played = asyncio.Queue()
+    old_text, fresh_text = "Where is my notebook?", "Tell me about a cup."
+    old_reply, fresh_reply = "The old answer.", "A cup can hold tea."
+    pcm = b"\x00\x10" * 320
+    data = BytesIO()
+    with wave.open(data, "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", ""))
+        wav.writeframes(pcm)
+
+    async def service(request):
+        payload = json.loads(request.content)
+        if request.url.path == "/api/chat":
+            context = json.loads(payload["messages"][-1]["content"])
+            text = context["text"]
+            requests.append(text)
+            if text == old_text:
+                entered.set()
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    if not resists_cancellation:
+                        raise
+                    await release.wait()
+                answer = old_reply
+            else:
+                assert text == fresh_text
+                answer = fresh_reply
+            return httpx.Response(200, json={"message": {"content": json.dumps({
+                "action": "speak", "text": answer,
+            })}})
+        assert request.url.path == "/v1/audio/speech"
+        synthesized.append(payload["input"])
+        return httpx.Response(200, content=data.getvalue())
+
+    def send(command):
+        commands.append(command)
+        if command["op"] == "play":
+            played.put_nowait(command)
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.MockTransport(service), trust_env=False) as provider,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1",
+            headers={"Authorization": f"Bearer {op}"}, trust_env=False,
+        ) as user,
+    ):
+        rt = app.state.runtime
+        speaker = rt.conversation.speaker
+        rt.conversation.chat.client = speaker.client = provider
+        voice = MacVoice(rt, send)
+        voice.attach()
+        rid = voice.rid
+        grant, = commands
+        epoch = grant["epoch"]
+        assert grant["enabled"]
+        closing = None
+
+        async def event(kind, phrase, **body):
+            await voice.event(dict(event=kind, epoch=epoch, phrase=phrase, **body))
+
+        try:
+            assert (await user.post(f"/v1/pet/{rid}/start")).raise_for_status().json()["enabled"]
+            await event("mic", 0, status="listening")
+            await event("onset", 1)
+            await event("words", 1, text=old_text)
+            await asyncio.wait_for(entered.wait(), 2)
+            old = voice.turn
+            generation = rt.pet.turn_states[rid].generation
+            assert old is not None and not old.done()
+
+            (await user.post(f"/v1/robots/{rid}/stop")).raise_for_status()
+            assert not rt.pet.states[rid].enabled
+            assert rt.pet.turn_states[rid].generation > generation
+            await asyncio.wait_for(cancelled.wait(), 1)
+            assert synthesized == [] and played.empty()
+            assert rt.virtual_media.status(rid)["mic_epoch"] == epoch
+            assert len([cmd for cmd in commands if cmd["op"] == "listen"]) == 1
+
+            if resists_cancellation:
+                # Urgent STOP does not wait on a cancellation-resistant model,
+                # but its obsolete owner must not disappear from shutdown.
+                assert not old.done()
+                assert rt.pet._owned_task_meta[old] == (rid, "mac_voice_turn")
+                assert (await user.post(f"/v1/pet/{rid}/start")).status_code == 409
+                closing = asyncio.create_task(voice.close())
+                await asyncio.sleep(0.02)
+                assert not closing.done() and not old.done()
+                release.set()
+                await asyncio.wait_for(closing, 2)
+                assert old.done() and old not in rt.pet._owned_tasks
+                assert synthesized == [] and played.empty()
+            else:
+                await asyncio.wait_for(asyncio.gather(old, return_exceptions=True), 2)
+                assert old.cancelled() and old not in rt.pet._owned_tasks
+                restarted = (await user.post(f"/v1/pet/{rid}/start")).raise_for_status().json()
+                assert restarted["enabled"]
+                # Same healthy mic session can admit a distinct new phrase.
+                await event("onset", 2)
+                await event("words", 2, text=fresh_text)
+                result = await asyncio.wait_for(played.get(), 2)
+                assert base64.b64decode(result["pcm"]) == pcm
+                await event("ended", 2, id=result["id"], played=True)
+                await asyncio.wait_for(voice.turn, 2)
+                assert synthesized == [fresh_reply] and requests == [old_text, fresh_text]
+                assert speaker.last_playback_confirmed_for(rid)
+
+            assert not rt.coordinator.has_motion_authority(rid)
+        finally:
+            release.set()
+            if closing is not None:
+                await asyncio.gather(closing, return_exceptions=True)
+            else:
+                await voice.close()
+
 async def test_reader_failure_closes_input_and_keeps_typed_pet_available(tmp_path, monkeypatch):
     _set_env_tokens(monkeypatch)
     settings = _make_settings(tmp_path)
