@@ -25,6 +25,7 @@ from .vision import SceneChange
 
 @dataclass
 class BodyBatch:
+    source_head: object | None = None
     received_continuous_at: float | None = None
     offered_turn_gen: int | None = None
     offered_quiet_revision: int | None = None
@@ -85,6 +86,7 @@ class BodySensorState(Protocol):
 
 class BodySensorHost(Protocol):
     settings: Settings
+    heads: dict[str, Any]
     _closed: bool
     _side_calibrations: dict[str, tuple[Path, str, SideRangeCalibration]]
     _speech_participants: set[str]
@@ -110,7 +112,7 @@ class BodySensorHost(Protocol):
         detail: str | None = None,
         side: str | None = None,
     ) -> None: ...
-    async def _persist_body_observation(self, robot_id: str, change: SceneChange) -> bool: ...
+    async def _persist_body_observation(self, robot_id: str, change: SceneChange) -> str | None: ...
     async def _publish_body_observation(
         self,
         robot_id: str,
@@ -132,6 +134,9 @@ class BodySensorHost(Protocol):
         offered_turn_gen: int | None = None,
         offered_quiet_revision: int | None = None,
         offered_deep_focus_revision: int | None = None,
+        observation_event_id: str | None = None,
+        source_head: object | None = None,
+        body_epoch_current: Callable[[], bool] | None = None,
     ) -> bool: ...
     async def _notify_touch_safety_stop(self, robot_id: str, generation: int) -> None: ...
     async def _remember_touch(
@@ -205,6 +210,9 @@ async def observe_imu(
     )
     if not events and not ongoing_shake:
         return
+    source_head = (batch.source_head if batch is not None and batch.source_head is not None
+                   else host.heads.get(robot_id))
+    source_boot = state.handling_gate.last_boot_id
 
     async def publish() -> None:
         if not state.enabled or state.generation != generation:
@@ -228,8 +236,8 @@ async def observe_imu(
             state.events += 1
             state.handling_events += 1
             state.last_event = description
-            if (not await host._persist_body_observation(robot_id, change)
-                    or (batch is not None and batch.cleanup_errors)):
+            event_id = await host._persist_body_observation(robot_id, change)
+            if event_id is None or (batch is not None and batch.cleanup_errors):
                 continue
             host._consider_speech(
                 robot_id, change, generation, received_at=received_at,
@@ -241,6 +249,8 @@ async def observe_imu(
                 offered_deep_focus_revision=(
                     batch.offered_deep_focus_revision if batch is not None else None
                 ),
+                observation_event_id=event_id, source_head=source_head,
+                body_epoch_current=lambda: state.handling_gate.last_boot_id == source_boot,
             )
 
     if batch is None:
@@ -616,6 +626,7 @@ async def observe_side_ranges(
     received_at: float,
     received_continuous_at: float | None = None,
     offered_turn_gen: int | None = None,
+    source_head: object | None = None,
 ) -> None:
     """Read real WROOM channels 5..7 with no new drive authority."""
     robot = host.settings.robot(robot_id)
@@ -633,6 +644,8 @@ async def observe_side_ranges(
         request_elapsed_ms=request_elapsed_ms,
         continuous_at=received_continuous_at,
     )
+    source_head = source_head if source_head is not None else host.heads.get(robot_id)
+    source_boot = state.side_events.active_boot_id
     for direction, mm in detected:
         if not state.enabled or state.generation != generation:
             return
@@ -649,7 +662,8 @@ async def observe_side_ranges(
             robot_id, change.kind, received_at=received_at,
             received_continuous_at=received_continuous_at, side=direction,
         )
-        if not await host._persist_body_observation(robot_id, change):
+        event_id = await host._persist_body_observation(robot_id, change)
+        if event_id is None:
             continue
         host._consider_speech(
             robot_id, change, generation, received_at=received_at,
@@ -657,6 +671,8 @@ async def observe_side_ranges(
             offered_turn_gen=offered_turn_gen,
             offered_quiet_revision=side_quiet_rev,
             offered_deep_focus_revision=side_focus_rev,
+            observation_event_id=event_id, source_head=source_head,
+            body_epoch_current=lambda: state.side_events.active_boot_id == source_boot,
         )
 
 
