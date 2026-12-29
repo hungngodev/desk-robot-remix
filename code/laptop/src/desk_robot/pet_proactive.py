@@ -30,6 +30,9 @@ from .sensor_event_contract import (
     EXTERNAL_SOUND_REPORT,
     PHYSICAL_INITIATIVE_KINDS,
     SOUND_EVENT_KINDS,
+    aux_claim_quantity,
+    aux_quantity_timing,
+    current_aux_quantity_age,
 )
 from .vision import SceneChange
 
@@ -478,9 +481,11 @@ def validate_proactive_candidate_before_tts(
     observation_age_s: Callable[[float, float | None], float | None],
     build_claim_grant: Callable[..., EvidenceClaimGrant | None],
     now_mono: float,
+    now_continuous: float,
     now_wall: float,
     evidence: Any | None = None,
     head_receipts: Sequence[tuple[str, Mapping[str, object] | None]] = (),
+    local_speech: bool = False,
     dedup_window_s: float = 0.0,
     max_utterance_chars: int | None = None,
 ) -> str | None:
@@ -542,10 +547,22 @@ def validate_proactive_candidate_before_tts(
     # Bound measured speech to the original clocks of the exact accepted
     # source receipts. No new clock or synthetic combined receipt is minted.
     def head_clock(
-        receipt: Mapping[str, object],
+        receipt: Mapping[str, object], field: int,
     ) -> tuple[float, float, float | None, float, float] | None:
         at = receipt.get("received_at")
         cont = receipt.get("received_continuous_at")
+        quantity = aux_claim_quantity(receipt, field)
+        if quantity is not None:
+            actual_age = current_aux_quantity_age(
+                receipt, quantity, now=now_mono, now_continuous=now_continuous,
+            )
+            if actual_age is None:
+                return None
+            if local_speech:
+                source_age, max_age = aux_quantity_timing(receipt, quantity)
+                return max_age - actual_age, float(at), float(cont), source_age, max_age
+        # Native physical bridge retains its existing conservative receipt
+        # deadline and on-wire grant contract; it has no climate grant kind.
         source_age = receipt.get("fuel_age_s", 0.0)
         if (not is_nonnegative_finite_number(at)
                 or not is_nonnegative_finite_number(source_age)
@@ -563,11 +580,11 @@ def validate_proactive_candidate_before_tts(
         remaining = max_age - source_age - age if age is not None else -1.0
         return (remaining, at, cont, source_age, max_age) if remaining > 0.0 else None
 
-    required_receipts: tuple[Mapping[str, object], ...] = ()
+    required_receipts: tuple[tuple[int, Mapping[str, object]], ...] = ()
     if head_receipts:
         result = power_claim_receipts(
             clean, head_receipts,
-            current=lambda receipt: head_clock(receipt) is not None,
+            current=lambda receipt, field: head_clock(receipt, field) is not None,
         )
         if result is None:
             state.suppress_initiative("unverified_or_contradictory_battery_claim")
@@ -629,9 +646,9 @@ def validate_proactive_candidate_before_tts(
         )
         if head_receipts:
             if requires_qualitative and fresh_receipt is not None:
-                required_receipts += (fresh_receipt,)
+                required_receipts += ((0, fresh_receipt),)
             if required_receipts:
-                deadlines = [head_clock(receipt) for receipt in required_receipts]
+                deadlines = [head_clock(receipt, field) for field, receipt in required_receipts]
                 if any(deadline is None for deadline in deadlines):
                     state.suppress_initiative("unverified_or_contradictory_battery_claim")
                     return None

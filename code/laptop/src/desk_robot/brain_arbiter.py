@@ -1032,8 +1032,8 @@ def power_claim_receipts(
     text: str,
     attempts: Sequence[tuple[str, Mapping[str, object] | None]],
     *,
-    current: Callable[[Mapping[str, object]], bool],
-) -> tuple[tuple[Mapping[str, object], ...], Mapping[str, object] | None] | None:
+    current: Callable[[Mapping[str, object], int], bool],
+) -> tuple[tuple[tuple[int, Mapping[str, object]], ...], Mapping[str, object] | None] | None:
     """Resolve spoken measurements to their actual owners, in acquisition order.
 
     Find each newest validated field BEFORE checking its latest source attempt
@@ -1053,14 +1053,14 @@ def power_claim_receipts(
                 bounds[i], owners[i] = value, (target, attempt, receipt)
     for i, owner in enumerate(owners):
         if owner is not None and (
-            latest[owner[0]] != owner[1] or not current(owner[2])
+            latest[owner[0]] != owner[1] or not current(owner[2], i)
         ):
             bounds[i], owners[i] = None, None
     fields = _speech_claim_fields(text, bounds, require_all_percentages=False)
     if fields is None:
         return None
     required = tuple(
-        owner[2] for i, owner in enumerate(owners) if i in fields and owner is not None
+        (i, owner[2]) for i, owner in enumerate(owners) if i in fields and owner is not None
     )
     return required, owners[0][2] if owners[0] is not None else None
 

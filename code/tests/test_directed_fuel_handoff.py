@@ -24,6 +24,9 @@ from desk_robot.simulator import SimulatedSpeaker
         (0.34375, False, True, True, False, False),  # never had fuel
         (0.34375, True, True, False, False, False),  # no replacement
         (0.34375, True, True, True, False, True),    # expires during context assembly
+        (0.921875, True, True, True, False, False), # RH 984.375ms, fuel expired
+        (0.9375, True, True, True, False, False),   # exact climate cutoff
+        (0.953125, False, True, False, False, True), # climate-only expires in context assembly
     ],
 )
 async def test_directed_model_reentry_projects_fuel_from_each_receipt(
@@ -128,9 +131,14 @@ async def test_directed_model_reentry_projects_fuel_from_each_receipt(
     assert ("fuel_age_s" in old) is old_current
     assert ("fuel_gauge" in old.get("data", {})) is old_current
     assert old["verified_charging"] is False
+    climate_current = initial_climate and (0.0625 + gap < 1.0)
+    assert ("climate_age_s" in old) is climate_current
+    assert ("sht41" in old.get("data", {})) is climate_current
     if initial_climate:
+        assert original["climate_age_s"] == 0.0625
+    if climate_current:
         assert old["data"]["sht41"] == original["data"]["sht41"]
-    else:
+    if not old_current and not climate_current:
         assert old["available"] is False and old["reason"] == "no_fresh_optional_evidence"
     look = received["look"]
     assert look["received_at"] == clock.awake - (gap if slow_context else 0)
@@ -139,6 +147,7 @@ async def test_directed_model_reentry_projects_fuel_from_each_receipt(
         fresh = received["second-aux"]
         assert fresh["source"] == "virtual_read_only_aux_status"
         assert fresh["fuel_age_s"] == 0.125
+        assert fresh["climate_age_s"] == 0.0
         assert fresh["data"]["fuel_gauge"]["soc_centi"] == 6600
     if initial_fuel:
         # The prompt-only projection does not rewrite the original acquisition record.
