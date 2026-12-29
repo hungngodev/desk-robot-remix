@@ -79,6 +79,8 @@ Optional per-pet guardrails live in frozen `BehaviorConstraints` (persisted alon
 | `max_utterance_chars` | `None` | Optional soft length cap on proactive speech when set. |
 | `activity_interval_s` | `None` | Optional per-pet override for activity reconsideration cadence. |
 
+When one pet is enabled, recent interaction or an allowed scene change can bring its next decision forward. That decision can be silent. A live interval override takes precedence. Another pet cannot inherit the cue. See [activity clock tests](../code/tests/test_pet_state_ownership.py).
+
 Behavior constraints and profile edits never grant `motion`, `pickup`, `camera`, `mic`, `quiet`, `budget`, or `cutoff` permissions.
 
 ## Single Model Endpoint & Remote-URL Privacy Fence
@@ -112,6 +114,14 @@ Each pet owns one SQLite file (`FTS5` + `BM25` + ACT-R Petrov O(1) decay, single
 | **Timing habits** | Resettable separately from character | Learned across days, visible in `show`/`habits`, never promoted to permanent rules without asking. Silence alone proves nothing. |
 | **Outcome history** | **7 days** (`604800 s`) | Brief cue + chosen action + outcome + event ID + settings revision only (`attach_outcome_feedback` supports single-outcome `outcome_id`). Zero raw audio, images, or transcripts. |
 | **Scoped review selections** | Until revoked, expired, or forgotten | Local read-only `/v1/review/{selection_id}` exposing only the chosen outcome and revision; purged on `/forget` or episode deletion. Remote-capable review receives no selection ID. |
+
+### When a reminder becomes due
+
+“Remind me in five minutes to check the tea” schedules one timer. “Remind me when you see the tea” waits for an observation. Seeing tea cannot trigger the timer. Explicit relative delays use the same duration parser as timed Quiet and support up to 24 hours.
+
+- A timer has a `due_at` in Unix seconds. An optional `deadline_at` sets the expiry. A prior record with only an expiry must be given a due time before it can fire.
+- The activity loop checks for due timers about once a second. It can recover an overdue timer after restart. Human speech, Quiet and STOP take priority. A canceled, changed or expired reminder cannot use an older delivery attempt.
+- See the [timer replay](../code/tests/test_standing_intents_and_actr.py) for delivery, interrupted playback and linked deletion. The native endpoint returns a clarification for unclear timing. The Xiaozhi bridge still needs an audible clarification path. Test an outage of the chosen model separately from a failed speaker.
 
 ### Standing-intent atomic CAS state machine
 
@@ -247,7 +257,7 @@ uv run --no-sync desk-robot --config config/virtual-pet.toml pet apply <robot> <
 uv run --no-sync desk-robot --config config/virtual-pet.toml pet undo <robot> <target_revision>
 uv run --no-sync desk-robot --config config/virtual-pet.toml pet reset-habits <robot>
 uv run --no-sync desk-robot --config config/virtual-pet.toml pet reminders <robot> [--state <state> ...]
-uv run --no-sync desk-robot --config config/virtual-pet.toml pet reminders <robot> --add --trigger-kind <kind> --trigger-query <query> --message <msg> [--deadline-at <ts>] [--max-deliveries <n>]
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet reminders <robot> --add --trigger-kind <kind> --trigger-query <query> --message <msg> [--due-at <ts>] [--deadline-at <ts>] [--max-deliveries <n>]
 uv run --no-sync desk-robot --config config/virtual-pet.toml pet reminders <robot> --cancel <intent_id>
 uv run --no-sync desk-robot --config config/virtual-pet.toml pet turn <robot> <text> [--target <target>] [--role human|observation|initiative] [--undirected]
 uv run --no-sync desk-robot --config config/virtual-pet.toml pet context <robot>

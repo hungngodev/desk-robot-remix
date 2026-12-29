@@ -454,7 +454,9 @@ def _load_local_active_projects(
     ]
 
 
-def _load_local_active_intents(host: Any, robot_id: str) -> list[dict[str, object]]:
+def _load_local_active_intents(
+    host: Any, robot_id: str, *, include_timers: bool,
+) -> list[dict[str, object]]:
     memory = getattr(host, "memory", None)
     list_intents = getattr(memory, "list_standing_intents", None) if memory is not None else None
     if not callable(list_intents):
@@ -468,9 +470,11 @@ def _load_local_active_intents(host: Any, robot_id: str) -> list[dict[str, objec
                 "message": it.message,
                 "state": it.state,
                 "scope": getattr(it, "scope", "private"),
+                "due_at": it.due_at,
                 "deadline_at": it.deadline_at,
             }
             for it in list_intents(robot_id, states=("armed", "claimed", "ambiguous"))[:8]
+            if include_timers or it.trigger_kind != "timer"
         ]
     except Exception:
         return []
@@ -664,7 +668,11 @@ def build_working_context(
             projects = _load_local_active_projects(host, robot_id, query_text=query_text)
             if projects:
                 raw["active_projects"] = projects
-            intents = _load_local_active_intents(host, robot_id)
+            # Only a due wake can initiate a timer announcement.
+            intents = _load_local_active_intents(
+                host, robot_id,
+                include_timers=proactive is None and role == "human" and is_directed,
+            )
             if proactive is not None and proactive.camera_derived:
                 # A visual candidate can inform a question. Only the standing
                 # owner may submit the private message for playback.
@@ -838,7 +846,9 @@ async def _execute_local_recall(
                         "witnessed": bool(ep.get("witnessed", False)),
                         "snippet": str(ep.get("summary", ""))[:160],
                     })
-        intents = _load_local_active_intents(host, robot_id)
+        intents = _load_local_active_intents(
+            host, robot_id, include_timers=turn.role == "human" and turn.is_directed,
+        )
 
     sightings: list[dict[str, object]] = []
     spatial_recall_payload: dict[str, object] | None = None
@@ -1484,7 +1494,7 @@ def build_active_tool_registry(
         else:
             raise ValueError("Invalid standing intent scope")
         if op == "list":
-            items = _load_local_active_intents(host, robot_id)
+            items = _load_local_active_intents(host, robot_id, include_timers=True)
             if bystander_present:
                 items = [
                     {
@@ -1569,6 +1579,7 @@ def build_active_tool_registry(
                     if call.arguments.get("message")
                     else None
                 ),
+                due_at=call.arguments.get("due_at", ...),
                 deadline_at=deadline_val,
                 scope=update_scope,
                 source_event_id=source_event_id,
@@ -1588,16 +1599,24 @@ def build_active_tool_registry(
         if not trigger_query or not message:
             raise ValueError("remind op='create' requires non-empty trigger_query and message")
         trigger_kind = str(call.arguments.get("trigger_kind") or "observation").strip()
-        # Reuse the native parser for an explicit visual condition. A model
-        # shortening "my keys" to "keys" must not broaden a commitment.
-        from .api_native_omni_routes import parse_spoken_reminder
+        # Preserve explicit timing and visual qualifiers across model paraphrases.
+        from .api_native_omni_routes import SpokenTimer, UnclearReminderTime, parse_spoken_reminder
 
         robots = getattr(host.settings, "robots", ())
-        spoken = parse_spoken_reminder(
-            turn.text, robot_name=next((r.name for r in robots if r.id == robot_id), ""),
-            fleet_names=tuple(r.name for r in robots if r.id != robot_id),
-        )
-        if spoken is not None and spoken[0] == "visual":
+        try:
+            spoken = parse_spoken_reminder(
+                turn.text, robot_name=next((r.name for r in robots if r.id == robot_id), ""),
+                fleet_names=tuple(r.name for r in robots if r.id != robot_id),
+            )
+        except UnclearReminderTime as error:
+            return {"created": False, "clarification": str(error)}
+        delay, due_at = None, call.arguments.get("due_at")
+        if isinstance(spoken, SpokenTimer):
+            trigger_kind = "timer"
+            delay, trigger_query, message = spoken
+            due_at = None
+        elif spoken is not None and spoken[0] == "visual":
+            due_at = None
             requested = _memory.visual_trigger_terms(spoken[1])
             if trigger_kind != "virtual" or requested.isdisjoint({"virtual", "simulated"}):
                 trigger_kind = "visual"
@@ -1614,6 +1633,8 @@ def build_active_tool_registry(
             trigger_kind,
             trigger_query,
             message,
+            delay_s=delay,
+            due_at=due_at,
             deadline_at=deadline_at,
             scope=scope,
             source_event_id=source_event_id,
@@ -3623,10 +3644,47 @@ class StandingCue:
     source_current: Callable[[], bool]
 
 
+@dataclass(frozen=True, slots=True)
+class _TimerWake:
+    """An eligible clock wake carries no observation or camera authority."""
+
+    intent: StandingIntent
+    received_at: float
+    received_continuous_at: float | None
+    generation: int
+    source_current: Callable[[], bool]
+
+
+def schedule_due_timer(host: Any, intent: StandingIntent) -> None:
+    """Hand the exact snapshot from the activity clock to the ordinary reminder owner."""
+    robot_id = intent.robot_id
+    state = host.states[robot_id]
+    generation, quiet_revision = state.generation, state.quiet_revision
+    stop_generation = host.conversation.stop_generation
+    owner_turn = host.turn_states[robot_id]
+    turn_generation = owner_turn.generation
+    received = time.monotonic()
+    newer_human_turn = host._newer_human_turn_checker(received)
+
+    def current() -> bool:
+        return (
+            state.enabled and state.generation == generation
+            and state.quiet_revision == quiet_revision
+            and host.conversation.stop_generation == stop_generation
+            and owner_turn.generation == turn_generation
+            and not newer_human_turn()
+        )
+
+    wake = _TimerWake(intent, received, continuous_monotonic(), generation, current)
+    maybe_schedule_standing_intent_match(host, robot_id, wake)
+
+
 def maybe_schedule_standing_intent_match(
-    host: Any, robot_id: str, cue: StandingCue,
+    host: Any, robot_id: str, cue: StandingCue | _TimerWake,
 ) -> None:
-    if host._closed or host.memory is None or not cue.observation.matched_intents:
+    if host._closed or host.memory is None or (
+        isinstance(cue, StandingCue) and not cue.observation.matched_intents
+    ):
         return
     task = asyncio.create_task(match_and_deliver_standing_intents(host, robot_id, cue))
     host._register_owned_task(
@@ -3680,15 +3738,21 @@ async def _settle_standing_write(write: Callable[[], Any]):
 
 
 async def match_and_deliver_standing_intents(
-    host: Any, robot_id: str, cue: StandingCue,
+    host: Any, robot_id: str, cue: StandingCue | _TimerWake,
     *, now: float | None = None,
 ) -> list[str]:
-    """Claim the matched reminder and exact retained source before possible handoff."""
+    """Claim the stored revision and its evidence or due time before possible handoff."""
     if host._closed or robot_id not in host.states or host.memory is None:
         return []
     memory, conversation = host.memory, host.conversation
     state = host.states[robot_id]
-    lease = memory.open_standing_lease(robot_id, cue.observation.event_id)
+    if isinstance(cue, _TimerWake):
+        source = None
+        matched = (cue.intent,)
+    else:
+        source = (cue.observation.event_id, cue.summary)
+        matched = cue.observation.matched_intents
+    lease = memory.open_standing_lease(robot_id, source[0] if source else None)
 
     def _current_ts() -> float:
         return time.time() if now is None else float(now)
@@ -3701,11 +3765,16 @@ async def match_and_deliver_standing_intents(
             and not host._closed and state.enabled and state.generation == cue.generation
             and age is not None and age <= host.max_observation_age
             and cue.source_current()
-            and (pending is None or not pending(robot_id, cue.observation.event_id))
+            and (source is None or pending is None or not pending(robot_id, source[0]))
         )
 
     def _blocked(intent: StandingIntent) -> bool:
-        if _standing_intent_blocked(host, robot_id, state, intent.deadline_at, _current_ts()):
+        ts = _current_ts()
+        if _standing_intent_blocked(host, robot_id, state, intent.deadline_at, ts):
+            return True
+        if isinstance(cue, _TimerWake) and (
+            intent.due_at is None or ts < intent.due_at or not cue.source_current()
+        ):
             return True
         # A new person in view may be a bystander. Recheck through handoff,
         # including when the reminder came from a non-camera event.
@@ -3760,8 +3829,7 @@ async def match_and_deliver_standing_intents(
                 memory.expire_due_intents(robot_id, now=_current_ts())
                 expired_checked = True
             claimed = memory.claim_standing_intent(
-                intent, attempt_id, source=(cue.observation.event_id, cue.summary),
-                now=_current_ts(),
+                intent, attempt_id, source=source, now=_current_ts(),
             )
 
         # The bounded worker owns the actual native transaction. If its
@@ -3790,7 +3858,7 @@ async def match_and_deliver_standing_intents(
             return []
         robot = host.settings.robot(robot_id)
 
-        for original in cue.observation.matched_intents:
+        for original in matched:
             intent = original
             while await group_available(intent):
                 # No await between the phase fence and actual claim admission.

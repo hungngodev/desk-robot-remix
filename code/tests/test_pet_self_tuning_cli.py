@@ -173,14 +173,17 @@ def _exercise_pet_routes(client, store, robot_id, headers):
     created = client.post(
         f"/v1/pet/{robot_id}/reminders",
         headers=headers,
-        json={"trigger_kind": "timer", "trigger_query": "tea", "message": "Drink tea"},
+        json={"trigger_kind": "timer", "trigger_query": "tea", "message": "Drink tea",
+              "due_at": 4_100_000_000},
     )
     assert created.status_code == 200
+    assert created.json()["due_at"] == 4_100_000_000
     intent_id = created.json()["id"]
 
     listed = client.get(f"/v1/pet/{robot_id}/reminders", headers=headers)
     assert listed.status_code == 200
     assert [r["id"] for r in listed.json()["reminders"]] == [intent_id]
+    assert listed.json()["reminders"][0]["due_at"] == 4_100_000_000
 
     deleted = client.delete(f"/v1/pet/{robot_id}/reminders/{intent_id}", headers=headers)
     assert deleted.status_code == 200
@@ -212,6 +215,8 @@ async def test_pet_cli_edit_preserves_character_path_traversal_and_json():
             )
         if request.method == "POST" and request.url.path == "/v1/pet/robot-01/behavior":
             return httpx.Response(200, json={"robot_id": "robot-01", "revision": 2, **body})
+        if request.method == "POST" and request.url.path == "/v1/pet/robot-01/reminders":
+            return httpx.Response(200, json=body)
         return httpx.Response(404, json={"detail": "not found"})
 
     parser = cli._build_parser()
@@ -245,6 +250,13 @@ async def test_pet_cli_edit_preserves_character_path_traversal_and_json():
         assert live_result["revision"] == 2
         assert seen[-1][0] == "POST"
         assert seen[-1][2]["character"] == "Existing warm persona"
+
+        timer = await cli._request_pet(client, parser.parse_args([
+            "pet", "reminders", "robot-01", "--add", "--trigger-kind", "timer",
+            "--trigger-query", "tea", "--message", "Tea", "--due-at", "100",
+            "--deadline-at", "120",
+        ]))
+        assert (timer["due_at"], timer["deadline_at"]) == (100, 120)
 
         # Path traversal rejected on robot ID and --cancel reminder ID.
         for bad_robot in ("../admin", "robot/01", ".."):

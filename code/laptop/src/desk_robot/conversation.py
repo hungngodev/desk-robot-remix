@@ -71,9 +71,9 @@ _TIMED_QUIET_NUM_PAT = (
     r"eight|nine))?))\s+(?P<unit>seconds?|secs?|minutes?|mins?|hours?|hrs?))"
 )
 _TIMED_QUIET_RE = re.compile(
-    rf"^(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?|please\s+)?"
-    rf"(?:be\s+quiet|stay\s+quiet|quiet|hush|shush|stop\s+talking|shut\s+up)"
-    rf"\s+for\s+{_TIMED_QUIET_NUM_PAT}(?:[,\s]+please)?$",
+    r"^(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?|please\s+)?"
+    r"(?:be\s+quiet|stay\s+quiet|quiet|hush|shush|stop\s+talking|shut\s+up)"
+    r"\s+for\s+(?P<duration>.+?)(?:[,\s]+please)?$",
     re.IGNORECASE,
 )
 
@@ -107,6 +107,12 @@ def parse_timed_quiet_duration_s(
             return None
     body = collapsed.strip(" .,!")
     match = _TIMED_QUIET_RE.fullmatch(body)
+    return parse_spoken_duration_s(match.group("duration")) if match else None
+
+
+def parse_spoken_duration_s(text: str) -> float | None:
+    """Shared bounded delay for timed Quiet and spoken reminders."""
+    match = re.fullmatch(_TIMED_QUIET_NUM_PAT, text, re.IGNORECASE)
     if match is None:
         return None
     half_unit = match.group("half_unit")

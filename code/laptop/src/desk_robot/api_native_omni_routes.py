@@ -13,7 +13,7 @@ import re
 import sqlite3
 import time
 import uuid
-from typing import Annotated
+from typing import Annotated, NamedTuple
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
@@ -24,7 +24,7 @@ from .api_memory_mutations import retire_forgotten_turns
 from .brain_context import compose_brain_context
 from .config import Settings
 from .controller import OperationError
-from .conversation import parse_timed_quiet_duration_s
+from .conversation import parse_spoken_duration_s, parse_timed_quiet_duration_s
 from .realtime_omni_protocol import MAX_PET_NAME_INPUT, pet_name_key
 from .sensor_event_contract import is_finite_number
 from .sleep_clock import continuous_monotonic, validate_elapsed_with_sleep
@@ -47,7 +47,12 @@ _SPOKEN_REMINDER_SIGHT_RE = re.compile(
 )
 _SPOKEN_REMINDER_TASK_RE = re.compile(
     r"^(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?|please\s+)?"
-    r"remind\s+me\s+to\s+(?P<message>.+)$",
+    r"remind\s+me\s+(?P<task>.+)$",
+    re.IGNORECASE,
+)
+_UNRESOLVED_TIME_RE = re.compile(
+    r"\b(?:today\b|tomorrow\b|tonight\b|later\b|soon\b|next week\b|at (?:\d|noon|midnight)|"
+    r"in (?:a (?:bit|while)|.*\b(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?)\b))",
     re.IGNORECASE,
 )
 _INDIRECT_OR_TOOL_RE = re.compile(
@@ -106,10 +111,20 @@ def is_privacy_revocation_utterance(
     return _PRIVACY_REVOCATION_RE.search(collapsed) is not None
 
 
+class SpokenTimer(NamedTuple):
+    delay_s: float
+    query: str
+    message: str
+
+
+class UnclearReminderTime(ValueError):
+    """Ask for a single delay before storing this reminder."""
+
+
 def parse_spoken_reminder(
     text: str, *, robot_name: str = "", fleet_names: tuple[str, ...] = (),
-) -> tuple[str, str, str] | None:
-    """Parse a direct, unquoted spoken reminder into (trigger_kind, trigger_query, message).
+) -> tuple[str, str, str] | SpokenTimer | None:
+    """Parse an event reminder or an explicit, bounded relative timer.
 
     Rejects quoted text, indirect speech, questions, and tool-output phrasing.
     """
@@ -147,12 +162,24 @@ def parse_spoken_reminder(
         )
         return ("visual", query, message)
     task = _SPOKEN_REMINDER_TASK_RE.fullmatch(body)
-    if task is not None:
-        detail = " ".join(task.group("message").split()).strip(" .,!")[:240]
-        if not detail:
-            return None
+    if not task:
+        return None
+    request = task.group("task")
+    prefix = re.fullmatch(r"in (.+?) to (.+)", request, re.I)
+    suffix = re.fullmatch(r"to (.+) in (.+)", request, re.I)
+    if prefix or suffix:
+        duration, detail = prefix.groups() if prefix else (suffix[2], suffix[1])
+        delay = parse_spoken_duration_s(duration)
+        if delay is not None and not _UNRESOLVED_TIME_RE.search(detail):
+            return SpokenTimer(delay, duration, f"Remind you to {detail}"[:240])
+    lower = request.casefold()
+    if lower.startswith(("when ", "if ", "once ")):
+        return None
+    if lower.startswith(("in ", "at ")) or _UNRESOLVED_TIME_RE.search(request):
+        raise UnclearReminderTime("How long from now should I remind you? Try 'in five minutes'.")
+    if lower.startswith("to "):
+        detail = request[3:]
         return ("spoken_reminder", detail, f"Remind you to {detail}"[:240])
-    return None
 
 
 def _voice_turn_generation_current(
@@ -588,17 +615,26 @@ def register_native_omni_routes(
                         # Corrupt persisted state already fails closed for every robot.
                         pass
         reminder_created: dict[str, object] | None = None
+        clarification = None
         if ephemeral or (hub is None and live_source_current):
             robot_cfg = settings.robot(robot_id)
             fleet_names = tuple(r.name for r in settings.robots if r.id != robot_id)
-            reminder_spec = parse_spoken_reminder(
-                spoken, robot_name=robot_cfg.name, fleet_names=fleet_names,
-            )
+            try:
+                reminder_spec = parse_spoken_reminder(
+                    spoken, robot_name=robot_cfg.name, fleet_names=fleet_names,
+                )
+            except UnclearReminderTime as error:
+                reminder_spec, clarification = None, str(error)
             if reminder_spec is not None:
                 memory = getattr(app.state.runtime, "memory", None)
                 create_intent = getattr(memory, "create_standing_intent", None)
                 if callable(create_intent):
-                    trigger_kind, trigger_query, message = reminder_spec
+                    delay = None
+                    if isinstance(reminder_spec, SpokenTimer):
+                        delay, trigger_query, message = reminder_spec
+                        trigger_kind = "timer"
+                    else:
+                        trigger_kind, trigger_query, message = reminder_spec
                     try:
                         intent = await asyncio.to_thread(
                             create_intent,
@@ -606,6 +642,7 @@ def register_native_omni_routes(
                             trigger_kind,
                             trigger_query,
                             message,
+                            delay_s=delay,
                             source_event_id=request.event_id,
                         )
                     except ValueError:
@@ -777,6 +814,8 @@ def register_native_omni_routes(
         }
         if reminder_created is not None:
             response_payload["reminder_created"] = reminder_created
+        if clarification is not None:
+            response_payload["reminder_clarification"] = clarification
         return response_payload
 
     @app.post("/v1/pet/{robot_id}/omni-spoken",

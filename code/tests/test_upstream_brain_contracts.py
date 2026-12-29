@@ -155,7 +155,7 @@ async def test_remote_endpoint_privacy_fence_and_q21_local_recall_no_history_lea
         memory.set_habit("robot-01", "bedtime", {"hour": 23}, source="operator")
         memory.save_idea("robot-01", "Private idea marker XYZ")
         memory.create_standing_intent(
-            "robot-01", "timer", "tea", "Private reminder marker ABC",
+            "robot-01", "timer", "tea", "Private reminder marker ABC", due_at=4_100_000_000,
         )
         heads = {r.id: SimulatedHead(r.id) for r in settings.robots}
         speaker = SimulatedSpeaker(confirm_playback=True)
@@ -766,6 +766,32 @@ def test_omni_heard_privacy_revocation_and_spoken_reminders(tmp_path, monkeypatc
         assert rt.memory.get_episode("robot-01", evt_live) is None
         assert rt.memory.get_standing_intent(target.id) is None
         assert rt.memory.get_standing_intent(unrelated.id) == unrelated
+
+        def heard(number, words):
+            stamp = _time.monotonic_ns() // 1000
+            response = client.post(
+                "/v1/pet/robot-01/omni-heard",
+                headers={"Authorization": f"Bearer {'t' * 40}"},
+                json={
+                    "native_turn": number,
+                    "event_id": f"omni_111111111111_{number:020d}",
+                    "transcript": words,
+                    "voice_turn_generation": 5,
+                    "accepted_at_us": stamp,
+                    "audio_committed_at_us": stamp,
+                },
+            )
+            assert response.status_code == 200
+            return response.json()
+
+        unclear = heard(4, "Remind me in a bit to leave")
+        assert "reminder_created" not in unclear
+        assert "How long" in unclear["reminder_clarification"]
+        assert rt.memory.list_standing_intents("robot-01") == [unrelated]
+        result = heard(5, "Remind me to leave in five minutes")
+        timer = rt.memory.get_standing_intent(result["reminder_created"]["intent_id"])
+        assert timer.trigger_kind == "timer" and timer.message == "Remind you to leave"
+        assert timer.due_at == timer.created_at + 300 and timer.deadline_at is None
 
 
 # --- 5. Inactive-by-default constraints & CLI/API parity ---

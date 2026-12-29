@@ -93,6 +93,7 @@ class ReminderCreateRequest(BaseModel):
     trigger_kind: str = Field(pattern=_SAFE_KEY_PATTERN)
     trigger_query: str = Field(min_length=1, max_length=240)
     message: str = Field(min_length=1, max_length=240)
+    due_at: float | None = Field(default=None, ge=0, strict=True)
     deadline_at: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     max_deliveries: int = Field(default=1, strict=True, ge=1, le=10)
     source_event_id: str | None = Field(default=None, pattern=_EVENT_ID_PATTERN)
@@ -743,6 +744,7 @@ def register_pet_routes(
                 None,
                 partial(
                     memory.create_standing_intent,
+                    due_at=request.due_at,
                     deadline_at=request.deadline_at,
                     max_deliveries=request.max_deliveries,
                     source_event_id=request.source_event_id,

@@ -83,7 +83,7 @@ def _reminder_source(cue_source: str | None | EllipsisType) -> str | None:
 
 def _reminder_trigger_kinds(source: str | None, kind: str, camera: bool) -> set[str]:
     """Use the producer and receipt, never the description, to establish modality."""
-    generic = {"observation", "reminder", "spoken_reminder", "timer"}
+    generic = {"observation", "reminder", "spoken_reminder"}
     if source == EXTERNAL_SOUND_REPORT:
         return generic | {"sound", kind} if kind in SOUND_EVENT_KINDS and not camera else set()
     if source not in ("head", "virtual") or kind in SOUND_EVENT_KINDS:
@@ -542,6 +542,7 @@ class StandingIntent:
     updated_at: float
     revision: int
     scope: StandingIntentScope = "private"
+    due_at: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1401,6 +1402,7 @@ class MemoryStore:
                              )
                          ),
                          deadline_at REAL,
+                         due_at REAL,
                          attempt_id TEXT,
                          delivery_count INTEGER NOT NULL DEFAULT 0,
                          max_deliveries INTEGER NOT NULL DEFAULT 1,
@@ -1412,6 +1414,15 @@ class MemoryStore:
                              CHECK(scope IN ('private', 'shared')),
                          revision INTEGER NOT NULL DEFAULT 1 CHECK(revision > 0)
                        )"""
+        )
+        # Existing timer rows only have an expiry. Never infer a due time from it.
+        columns = {row[1] for row in db.execute("PRAGMA table_info(standing_intents)")}
+        if "due_at" not in columns:
+            db.execute("ALTER TABLE standing_intents ADD COLUMN due_at REAL")
+        db.execute(
+            """CREATE INDEX IF NOT EXISTS standing_timer_wake
+                   ON standing_intents(robot_id, due_at, id)
+                   WHERE state='armed' AND trigger_kind='timer'"""
         )
         db.execute(
             """CREATE INDEX IF NOT EXISTS standing_intents_robot_state
@@ -3140,15 +3151,28 @@ class MemoryStore:
             updated_at=float(row[13]),
             scope=row[14],  # type: ignore[arg-type]
             revision=int(row[15]),
+            due_at=float(row[16]) if row[16] is not None else None,
         )
 
     _INTENT_COLUMNS = (
         "id, robot_id, trigger_kind, trigger_query, message, state, "
         "deadline_at, attempt_id, delivery_count, max_deliveries, "
-        "checkin_count, source_event_id, created_at, updated_at, scope, revision"
+        "checkin_count, source_event_id, created_at, updated_at, scope, revision, due_at"
     )
 
     # --- Deterministic SQLite Standing Intents ---
+
+    @staticmethod
+    def _check_schedule(
+        trigger_kind: str, due_at: float | None, deadline_at: float | None, max_deliveries: int,
+    ) -> None:
+        if (trigger_kind == "timer") != (due_at is not None):
+            raise ValueError("A due_at timestamp is required for timers only")
+        if due_at is not None:
+            if deadline_at is not None and due_at >= deadline_at:
+                raise ValueError("Timer due_at must precede deadline_at")
+            if max_deliveries != 1:
+                raise ValueError("A timer has one delivery")
 
     def create_standing_intent(
         self,
@@ -3158,6 +3182,8 @@ class MemoryStore:
         message: str,
         *,
         intent_id: str | None = None,
+        due_at: float | None = None,
+        delay_s: float | None = None,
         deadline_at: float | None = None,
         max_deliveries: int = 1,
         source_event_id: str | None = None,
@@ -3193,6 +3219,11 @@ class MemoryStore:
             else self._validate_entity_id(intent_id, "standing intent ID")
         )
         ts = self._coerce_now(now)
+        due_val = self._coerce_now(due_at) if due_at is not None else None
+        if delay_s is not None:
+            if due_val is not None or not 0 < self._coerce_now(delay_s) <= 86400:
+                raise ValueError("Invalid standing timer delay")
+            due_val = ts + delay_s
         deadline_val = float(deadline_at) if deadline_at is not None else None
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -3206,10 +3237,14 @@ class MemoryStore:
                 ).fetchone()
                 if existing is not None:
                     intent = self._intent_from_row(existing)
+                    if delay_s is not None:
+                        # A retry of the original voice event must not postpone its timer.
+                        due_val = intent.created_at + delay_s
                     if (
                         intent.trigger_kind != trigger_kind
                         or intent.trigger_query != clean_query
                         or intent.message != clean_message
+                        or intent.due_at != due_val
                         or intent.deadline_at != deadline_val
                         or intent.max_deliveries != max_deliveries
                         or intent.scope != scope
@@ -3220,17 +3255,18 @@ class MemoryStore:
                             "Ask separately to create another."
                         )
                     return intent
+            self._check_schedule(trigger_kind, due_val, deadline_val, max_deliveries)
             if source_event_id is not None:
                 self._require_unsealed_event_write(db)
             db.execute(
                 """INSERT INTO standing_intents (
                        id, robot_id, trigger_kind, trigger_query, message, state,
-                       deadline_at, attempt_id, delivery_count, max_deliveries,
+                       due_at, deadline_at, attempt_id, delivery_count, max_deliveries,
                        checkin_count, source_event_id, created_at, updated_at, scope
-                   ) VALUES (?, ?, ?, ?, ?, 'armed', ?, NULL, 0, ?, 0, ?, ?, ?, ?)""",
+                   ) VALUES (?, ?, ?, ?, ?, 'armed', ?, ?, NULL, 0, ?, 0, ?, ?, ?, ?)""",
                 (
                     resolved_id, robot_id, trigger_kind, clean_query, clean_message,
-                    deadline_val, max_deliveries, source_event_id, ts, ts, scope,
+                    due_val, deadline_val, max_deliveries, source_event_id, ts, ts, scope,
                 ),
             )
             row = db.execute(
@@ -3362,6 +3398,19 @@ class MemoryStore:
                     return self._intent_from_row(row)
         return None
 
+    def due_timer(self, robot_id: str, *, now: float | None = None) -> StandingIntent | None:
+        """Offer one due timer per wake, including after sleep or restart."""
+        ts = self._coerce_now(now)
+        with self._connect(robot_id) as db:
+            row = db.execute(
+                f"""SELECT {self._INTENT_COLUMNS} FROM standing_intents
+                    WHERE robot_id=? AND state='armed' AND trigger_kind='timer'
+                      AND due_at <= ? AND (deadline_at IS NULL OR deadline_at > ?)
+                    ORDER BY due_at, id LIMIT 1""",
+                (robot_id, ts, ts),
+            ).fetchone()
+        return self._intent_from_row(row) if row is not None else None
+
     def _eligible_standing_intents(
         self, db: sqlite3.Connection, robot_id: str, evidence: _ReminderEvidence | None,
     ) -> tuple[StandingIntent, ...]:
@@ -3370,6 +3419,7 @@ class MemoryStore:
         rows = db.execute(
             f"""SELECT {self._INTENT_COLUMNS} FROM standing_intents
                 WHERE robot_id=? AND state='armed' AND attempt_id IS NULL
+                  AND trigger_kind<>'timer'
                   AND delivery_count < max_deliveries
                   AND (deadline_at IS NULL OR deadline_at > ?)
                 ORDER BY created_at DESC, id ASC""",
@@ -3463,17 +3513,22 @@ class MemoryStore:
                 f"SELECT {self._INTENT_COLUMNS} FROM standing_intents WHERE robot_id=? AND id=?",
                 (robot_id, intent_id),
             ).fetchone()
+            result = self._intent_from_row(row) if row is not None else None
+            if retire_target and result is not None and result.state != "canceled":
+                # Validate the combined edit in this writer's transaction. A
+                # concurrent change to the other timestamp cannot slip through.
+                self._check_schedule(
+                    result.trigger_kind, result.due_at, result.deadline_at, result.max_deliveries,
+                )
         if prior is not None:
             self._retire_standing_targets((self._intent_from_row(prior),))
-        return self._intent_from_row(row) if row is not None else None
+        return result
 
     def claim_standing_intent(
         self, intent: StandingIntent, attempt_id: str, *,
-        source: tuple[str, str], now: float | None = None,
+        source: tuple[str, str] | None, now: float | None = None,
     ) -> StandingIntent | None:
-        """Claim an exact armed revision using its newly retained eyewitness source."""
-        if source is None:  # None is reserved for non-claim CAS transitions.
-            return None
+        """Claim an exact revision using fresh evidence or the stored timer's due time."""
         self._validate_entity_id(attempt_id, "attempt ID")
         ts = self._coerce_now(now)
         return self._cas_standing_intent(
@@ -3482,8 +3537,11 @@ class MemoryStore:
                   SET state='claimed', attempt_id=?, updated_at=?, revision=revision+1
                 WHERE robot_id=? AND id=? AND revision=? AND state='armed'
                   AND attempt_id IS NULL AND delivery_count < max_deliveries
+                  AND ((? AND trigger_kind='timer' AND due_at <= ?)
+                       OR (? AND trigger_kind<>'timer' AND due_at IS NULL))
                   AND (deadline_at IS NULL OR deadline_at > ?)""",
-            (attempt_id, ts, intent.robot_id, intent.id, intent.revision, ts),
+            (attempt_id, ts, intent.robot_id, intent.id, intent.revision,
+             source is None, ts, source is not None, ts),
             source=source,
         )
 
@@ -3589,6 +3647,7 @@ class MemoryStore:
         trigger_kind: str | None = None,
         trigger_query: str | None = None,
         message: str | None = None,
+        due_at: float | None | EllipsisType = ...,
         deadline_at: float | None = ...,  # type: ignore[assignment]
         scope: StandingIntentScope | None = None,
         source_event_id: str | None = None,
@@ -3622,6 +3681,9 @@ class MemoryStore:
                     message, _MAX_INTENT_TEXT_LEN, "standing intent message",
                 )
             )
+        if due_at is not ...:
+            updates.append("due_at=?")
+            params.append(self._coerce_now(due_at) if due_at is not None else None)
         if deadline_at is not ...:
             if deadline_at is not None and (
                 type(deadline_at) not in (int, float)

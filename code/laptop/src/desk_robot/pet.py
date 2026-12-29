@@ -84,6 +84,7 @@ from .memory import (
     BehaviorProfile,
     MemoryStore,
     MemoryWriteSealed,
+    StandingIntent,
     StoredObservation,
 )
 from .memory_worker import MemoryWriteBackpressure
@@ -3016,14 +3017,40 @@ class PetController:
             return idle
         return minimum + (idle - minimum) * age_at_start / self.activity_max_interval
 
+    async def _offer_due_timers(self) -> None:
+        if self.memory is None:
+            return
+
+        def owner_revision(rid: str):
+            state = self.states[rid]
+            return (
+                state.generation, state.quiet_revision, self.conversation.stop_generation,
+                self.turn_states[rid].generation,
+            )
+
+        for rid, state in self.states.items():
+            if not state.enabled or self._closed:
+                continue
+            revision = owner_revision(rid)
+            try:
+                timer = await self.conversation._run_tracked_memory_read(
+                    self.memory.due_timer, rid,
+                )
+            except (sqlite3.Error, OSError, ValueError, RuntimeError) as error:
+                state.last_error = f"Timer read failed ({type(error).__name__})"
+                continue
+            if timer and timer.robot_id == rid and revision == owner_revision(rid):
+                await self._reconsider_activity(timer=timer)
+
     async def _activity_loop(self) -> None:
-        """One fleet policy clock; every wake is allowed to choose silence."""
+        """One clock for private reminders and discretionary activity."""
+        next_timer_check = 0.0
         while not self._closed:
             started_at = idle = None
             refreshed = False
             watch_quiet = self.settings.pet_quiet_hours is not None
             step = self.activity_min_interval
-            if watch_quiet:
+            if watch_quiet or self.memory is not None:
                 step = min(step, 1.0)
             while not self._closed:
                 if watch_quiet and self._quiet_hours_active():
@@ -3054,6 +3081,9 @@ class PetController:
                     delay = self._activity_delay(started_at, idle, now)
                 # Sub-clock-resolution overrides must still yield to the event loop.
                 remaining = started_at + max(_MIN_ACTIVITY_INTERVAL, delay) - now
+                if now >= next_timer_check and self.memory is not None:
+                    next_timer_check = now + 1.0
+                    await self._offer_due_timers()
                 if remaining > 0:
                     refreshed = False
                     await asyncio.sleep(min(step, remaining))
@@ -3078,7 +3108,7 @@ class PetController:
             return "timed_quiet_active"
         return reason
 
-    async def _reconsider_activity(self) -> None:
+    async def _reconsider_activity(self, *, timer: StandingIntent | None = None) -> None:
         """Offer one enabled pet a bounded context decision without fake evidence."""
         if self._closed:
             return
@@ -3105,6 +3135,8 @@ class PetController:
         for offset in range(len(robots)):
             index = (self._activity_round + offset) % len(robots)
             robot_id = robots[index].id
+            if timer is not None and robot_id != timer.robot_id:
+                continue
             state = self.states[robot_id]
             if robot_id not in enabled_at_offer or not state.enabled:
                 continue
@@ -3145,6 +3177,8 @@ class PetController:
             if state.last_initiative_gate_reason is not None:
                 state.last_activity_decision = "defer"
                 continue
+            if timer is not None:
+                break
             state.last_initiative_gate_reason = self.proactive_bids.blocked_reason(
                 robot_id, _ACTIVITY_RECONSIDERATION_KIND, now,
             )
@@ -3165,6 +3199,9 @@ class PetController:
         )
         if state.last_initiative_gate_reason is not None:
             state.last_activity_decision = "defer"
+            return
+        if timer is not None:
+            _pet_brain.schedule_due_timer(self, timer)
             return
         state.personality_wait_anchor = now
         if due_housekeeping:

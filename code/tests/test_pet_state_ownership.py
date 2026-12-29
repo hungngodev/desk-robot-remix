@@ -191,6 +191,40 @@ async def test_activity_clock_respects_cue_owner_and_expiry(
         await pet.close()
 
 
+async def test_timer_wakes_its_owner_during_a_long_idle_interval(tmp_path, monkeypatch):
+    pet = _controller(tmp_path, activity_min_interval=60, activity_max_interval=60)
+    peer, owner = list(pet.states)[:2]
+    pet.states[peer].enabled = pet.states[owner].enabled = True
+    pet.memory.create_standing_intent(owner, "timer", "tea", "Tea is ready", due_at=102, now=100)
+    now = 100
+    scheduled = []
+    query = pet.memory.due_timer
+
+    async def sleep(delay):
+        nonlocal now
+        assert delay > 0
+        now += delay
+        assert now <= 105, "A timer must not wait for an idle conversation"
+
+    def schedule(host, robot_id, wake):
+        scheduled.append((robot_id, now, wake.intent.message))
+        pet._closed = True
+
+    monkeypatch.setattr(pet.memory, "due_timer", lambda rid: query(rid, now=now))
+    monkeypatch.setattr("desk_robot.pet_brain.maybe_schedule_standing_intent_match", schedule)
+    monkeypatch.setattr(pet, "_human_active_in_fleet", lambda _: now < 103)
+    try:
+        with monkeypatch.context() as clock:
+            clock.setattr("desk_robot.pet.time", SimpleNamespace(monotonic=lambda: now))
+            clock.setattr("desk_robot.pet.asyncio", SimpleNamespace(sleep=sleep))
+            await pet._activity_loop()
+        assert scheduled == [(owner, 103, "Tea is ready")]
+        assert not pet.states[peer].activity_reevaluations
+        assert pet._speech_task is None
+    finally:
+        await pet.close()
+
+
 async def test_pending_activity_cannot_transfer_to_newly_enabled_peer(tmp_path, monkeypatch):
     pet = _controller(tmp_path)
     rid, peer = list(pet.states)[:2]

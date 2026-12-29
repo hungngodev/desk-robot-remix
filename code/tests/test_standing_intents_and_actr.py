@@ -2,12 +2,244 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
+from contextlib import asynccontextmanager
 from dataclasses import replace
 
 import pytest
+from desk_robot.api_native_omni_routes import (
+    SpokenTimer,
+    UnclearReminderTime,
+    parse_spoken_reminder,
+)
+from desk_robot.conversation import Conversation
 from desk_robot.memory import CameraProvenance, MemoryStore, petrov_base_level_activation
+from desk_robot.pet import PetController
+from desk_robot.pet_brain import build_working_context
+from desk_robot.proactive_brain import InteractionTurn, ToolCall
 from desk_robot.sensor_event_contract import EXTERNAL_SOUND_REPORT
+from desk_robot.simulator import SimulatedChat, SimulatedHead, SimulatedSpeaker
 from standing_cue_fixture import seed_witness
+
+
+def test_timer_wake_and_claim_check_the_stored_deadlines_and_revision(tmp_path):
+    rid = "robot-01"
+    store = MemoryStore(tmp_path, [rid])
+    args = (rid, "timer", "tea", "Drain the tea.")
+    for options in ({}, {"due_at": True}, {"due_at": 4, "deadline_at": 4},
+                    {"due_at": 3, "max_deliveries": 2}):
+        with pytest.raises(ValueError):
+            store.create_standing_intent(*args, **options)
+    with pytest.raises(ValueError):
+        store.create_standing_intent(rid, "visual", "tea", "Drink.", due_at=105)
+    timer = store.create_standing_intent(
+        *args, source_event_id="voice", now=100, delay_s=5, deadline_at=120,
+    )
+    assert store.create_standing_intent(
+        *args, source_event_id="voice", now=104, delay_s=5, deadline_at=120,
+    ) == timer
+    with pytest.raises(ValueError, match="different reminder"):
+        store.create_standing_intent(
+            *args, source_event_id="voice", now=104, delay_s=6, deadline_at=120,
+        )
+    source = seed_witness(store, rid, "tea by the mug")
+    assert store.claim_standing_intent(timer, "seen", source=source, now=105) is None
+    assert store.claim_standing_intent(
+        replace(timer, due_at=100), "early", source=None, now=104,
+    ) is None
+    assert store.due_timer(rid, now=104) is None
+    assert store.due_timer(rid, now=105) == timer
+    with pytest.raises(ValueError):
+        store.update_standing_intent(rid, timer.id, deadline_at=104)
+    assert store.get_standing_intent(timer.id) == timer
+    edited = store.update_standing_intent(rid, timer.id, due_at=110, message="Drain it.")
+    assert store.due_timer(rid, now=109) is None
+    assert store.claim_standing_intent(timer, "old", source=None, now=110) is None
+    assert store.due_timer(rid, now=120) is None
+    assert store.claim_standing_intent(edited, "expired", source=None, now=120) is None
+    assert store.cancel_standing_intent(rid, timer.id)
+    assert store.claim_standing_intent(edited, "canceled", source=None, now=110) is None
+
+
+def test_legacy_timer_expiry_never_becomes_a_due_time(tmp_path):
+    rid = "robot-01"
+    store = MemoryStore(tmp_path, [rid])
+    intent = store.create_standing_intent(
+        rid, "timer", "tea", "Tea", due_at=100, deadline_at=200,
+    )
+    with store._connect(rid) as db:
+        db.execute("DROP INDEX standing_timer_wake")
+        db.execute("ALTER TABLE standing_intents DROP COLUMN due_at")
+    store = MemoryStore(tmp_path, [rid])
+    assert store.get_standing_intent(intent.id).due_at is None
+    assert store.due_timer(rid, now=199) is None
+    assert store.claim_standing_intent(intent, "old", source=None, now=199) is None
+    edited = store.update_standing_intent(rid, intent.id, due_at=150)
+    assert store.due_timer(rid, now=199) == edited
+
+
+def test_spoken_timer_preserves_visual_requests_and_asks_for_ambiguous_delays():
+    parse = parse_spoken_reminder
+    assert parse("Remind me in five minutes to stretch") == SpokenTimer(
+        300, "five minutes", "Remind you to stretch",
+    )
+    assert parse("Remind me to pour tea in 2 minutes") == SpokenTimer(
+        120, "2 minutes", "Remind you to pour tea",
+    )
+    assert parse("Remind me when you see my keys to leave in 5 minutes") == (
+        "visual", "my keys", "leave in 5 minutes",
+    )
+    for request in ("in a bit to leave", "to leave in two or three minutes",
+                    "to leave tomorrow", "in five minutes to leave in two minutes"):
+        with pytest.raises(UnclearReminderTime, match="How long"):
+            parse("Remind me " + request)
+
+
+@pytest.mark.parametrize("change", [
+    "none", "unconfirmed", "new_turn", "quiet_cycle", "canceled", "expired", "clock_rollback",
+    "stop", "forgotten", "turn_during_read", "quiet_during_read", "stop_during_read",
+])
+async def test_timer_on_late_wake_rechecks_authority_before_speech(settings, monkeypatch, change):
+    rid = settings.robots[0].id
+    ids = [r.id for r in settings.robots]
+    wall = [1_800_000_000.0]
+    monkeypatch.setattr(time, "time", lambda: wall[0])
+    store = MemoryStore(settings.memory_dir, ids)
+    timer = store.create_standing_intent(
+        rid, "timer", "tea", "Time for tea.", due_at=wall[0] + 20, deadline_at=wall[0] + 60,
+        source_event_id="request",
+    )
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class Speaker(SimulatedSpeaker):
+        @asynccontextmanager
+        async def session(self, robots):
+            entered.set()
+            await release.wait()
+            yield
+
+    # Restart without a camera, microphone observation or model call.
+    store = MemoryStore(settings.memory_dir, ids)
+    speaker = Speaker(confirm_playback=change != "unconfirmed")
+    conversation = Conversation(settings, SimulatedChat(), speaker, memory=store)
+    pet = PetController(
+        settings, heads={r: SimulatedHead(r) for r in ids}, scene=None,
+        conversation=conversation, memory=store,
+    )
+    pet.voice_monitor_ready = True
+    state = pet.states[rid]
+    try:
+        state.enabled = True
+        await pet._offer_due_timers()
+        assert store.get_standing_intent(timer.id) == timer and not entered.is_set()
+        wall[0] += 35
+        state.enabled = False
+        await pet._offer_due_timers()
+        assert store.get_standing_intent(timer.id) == timer and not entered.is_set()
+        state.enabled = True
+        if change.endswith("_during_read"):
+            read = conversation._run_tracked_memory_read
+
+            async def interrupted_read(operation, *args, **kwargs):
+                result = await read(operation, *args, **kwargs)
+                assert result == timer
+                if change == "turn_during_read":
+                    pet.turn_states[rid].on_human_speech_onset()
+                elif change == "quiet_during_read":
+                    state.quiet_revision += 2
+                else:
+                    await conversation.stop()
+                return result
+
+            monkeypatch.setattr(conversation, "_run_tracked_memory_read", interrupted_read)
+            release.set()
+            await pet._offer_due_timers()
+            await asyncio.gather(*pet._owned_task_meta)
+            assert not speaker.spoken
+            assert store.get_standing_intent(timer.id) == timer
+            return
+        await pet._offer_due_timers()
+        async with asyncio.timeout(5):
+            await entered.wait()
+        assert store.get_standing_intent(timer.id).state == "claimed"
+        if change == "new_turn":
+            pet.turn_states[rid].on_human_speech_onset()
+        elif change == "quiet_cycle":
+            state.quiet_revision += 2
+        elif change == "canceled":
+            assert store.cancel_standing_intent(rid, timer.id)
+        elif change == "stop":
+            await conversation.stop()
+        elif change == "forgotten":
+            assert store.forget_linked_context(rid, event_ids=("request",))["intents_removed"] == 1
+        elif change == "expired":
+            wall[0] += 25
+        elif change == "clock_rollback":
+            wall[0] -= 20
+        release.set()
+        await asyncio.gather(*[
+            task for task, owner in pet._owned_task_meta.items()
+            if owner == (rid, "standing_intent")
+        ])
+        reopened = MemoryStore(settings.memory_dir, ids)
+        current = reopened.get_standing_intent(timer.id)
+        if change in ("none", "unconfirmed"):
+            assert speaker.spoken == [(rid, "Time for tea.")]
+            assert current.state == ("delivered" if change == "none" else "ambiguous")
+            assert reopened.due_timer(rid) is None
+        else:
+            assert not speaker.spoken
+            if change == "forgotten":
+                assert current is None
+            else:
+                assert current.state == ("canceled" if change == "canceled" else "armed")
+    finally:
+        release.set()
+        await pet.close()
+
+
+async def test_directed_timer_tool_uses_spoken_delay_and_supports_an_explicit_edit(settings):
+    rid = settings.robots[0].id
+    ids = [r.id for r in settings.robots]
+    store = MemoryStore(settings.memory_dir, ids)
+    pet = PetController(
+        settings, heads={r: SimulatedHead(r) for r in ids}, scene=None, memory=store,
+        conversation=Conversation(settings, SimulatedChat(), SimulatedSpeaker(), memory=store),
+    )
+
+    async def invoke(words, args):
+        turns = pet.turn_states[rid]
+        turns.on_human_speech_onset()
+        gen = turns.generation
+        turn = InteractionTurn(rid, gen, "human", words, is_directed=True)
+        result, = await pet._build_active_tool_registry(rid).execute_batch(
+            [ToolCall("rem", "remind", args, gen)], turn, turns,
+            endpoint_url=settings.model_endpoint_url, motion_ready=False,
+        )
+        assert result.ok
+        return result.data
+
+    try:
+        args = {"trigger_kind": "timer", "trigger_query": "tea", "message": "Tea.", "due_at": 1}
+        refused = await invoke("Remind me in a bit to pour tea", args)
+        assert not refused["created"] and "How long" in refused["clarification"]
+        assert not store.list_standing_intents(rid)
+        saved = await invoke("Remind me in 5 minutes to pour tea", args)
+        timer = store.get_standing_intent(saved["intent_id"])
+        assert timer.due_at == timer.created_at + 300
+        assert timer.message == "Remind you to pour tea"
+        for role in ("initiative", "observation"):
+            assert not build_working_context(pet, rid, role=role).get("standing_intents")
+        listing = await invoke("List reminders", {"op": "list"})
+        assert listing["reminders"][0]["due_at"] == timer.due_at
+        edited = await invoke("Change the tea reminder", {
+            "op": "update", "intent_id": timer.id, "due_at": timer.due_at + 60,
+        })
+        assert edited["updated"]
+        assert store.get_standing_intent(timer.id).due_at == timer.created_at + 360
+    finally:
+        await pet.close()
 
 
 @pytest.mark.parametrize(
@@ -38,6 +270,7 @@ def test_automatic_source_at_insert_and_claim(tmp_path, kind, source, camera, al
             "touch_tap", "sound", "whistle", "sound_clap", "key",
         )
     ]
+    intents.append(store.create_standing_intent(rid, "timer", "keys", "Pack them.", due_at=1))
     receipt = store.remember_observation(
         rid, "cue", summary, kind=kind, cue_source=source, observed_at=123,
         camera_provenance=CameraProvenance(123, 124) if camera else None,
@@ -131,7 +364,7 @@ def test_standing_intent_cas_lifecycle_and_ambiguous_reopen(tmp_path):
 
     # Ambiguous delivery survives SQLite reopen; check-in succeeds at most once.
     amb = store.create_standing_intent(
-        "robot-01", "timer", "tea", "Did you grab the tea?", now=t0,
+        "robot-01", "observation", "tea", "Did you grab the tea?", now=t0,
     )
     tea_source = seed_witness(store, amb.robot_id, "tea by the mug")
     claim = store.claim_standing_intent(amb, "att-amb", source=tea_source, now=t0 + 1.0)
@@ -149,7 +382,9 @@ def test_standing_intent_cas_lifecycle_and_ambiguous_reopen(tmp_path):
     assert reopened.get_standing_intent(amb.id) == reserved
 
     # cancel_standing_intent is terminal.
-    canc = reopened.create_standing_intent("robot-01", "timer", "water", "Drink water", now=t0)
+    canc = reopened.create_standing_intent(
+        "robot-01", "timer", "water", "Drink water", due_at=t0 + 2.0, now=t0,
+    )
     canceled = reopened.cancel_standing_intent(canc.robot_id, canc.id, now=t0 + 1.0)
     assert canceled is not None and canceled.state == "canceled" and canceled.revision == 2
     canceled_source = seed_witness(reopened, canc.robot_id, "water on desk")
@@ -159,7 +394,8 @@ def test_standing_intent_cas_lifecycle_and_ambiguous_reopen(tmp_path):
 
     # expire_due_intents marks overdue armed -> expired.
     due = reopened.create_standing_intent(
-        "robot-01", "timer", " stretches", "Stretch break", deadline_at=t0 + 30.0, now=t0,
+        "robot-01", "timer", "stretches", "Stretch break",
+        due_at=t0 + 20, deadline_at=t0 + 30.0, now=t0,
     )
     assert reopened.expire_due_intents("robot-01", now=t0 + 29.0) == 0
     assert reopened.get_standing_intent(due.id) == due

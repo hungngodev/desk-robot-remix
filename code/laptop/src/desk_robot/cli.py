@@ -443,6 +443,8 @@ async def _request_pet(client: httpx.AsyncClient, args: argparse.Namespace) -> o
                     "message": args.message,
                     "max_deliveries": args.max_deliveries,
                 }
+                if args.due_at is not None:
+                    payload["due_at"] = args.due_at
                 if args.deadline_at is not None:
                     payload["deadline_at"] = args.deadline_at
                 result = await client.post(
@@ -656,7 +658,8 @@ def _add_pet_subparser(sub: argparse._SubParsersAction) -> None:
     reminders.add_argument("--trigger-kind", default=None)
     reminders.add_argument("--trigger-query", default=None)
     reminders.add_argument("--message", default=None)
-    reminders.add_argument("--deadline-at", type=float, default=None)
+    reminders.add_argument("--due-at", type=float, help="Unix time for a one-shot timer")
+    reminders.add_argument("--deadline-at", type=float, help="Optional expiry in Unix seconds")
     reminders.add_argument("--max-deliveries", type=int, default=1)
     reminders.add_argument("--cancel", default=None)
     turn_cmd = pet_sub.add_parser(

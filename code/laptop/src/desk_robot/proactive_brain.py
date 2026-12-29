@@ -211,6 +211,9 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
     "remind": {
         "description": (
             "Manage standing reminders (create, update, cancel, or list). "
+            "Use trigger_kind timer for a one-shot reminder. Pass due_at in Unix seconds "
+            "only for timers. Explicit spoken relative delays are resolved locally. "
+            "deadline_at is optional expiry in Unix seconds. "
             "Requires a directed user request."
         ),
         "parameters": {
@@ -223,6 +226,7 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
                 },
                 "intent_id": {"type": ["string", "null"], "maxLength": 96},
                 "trigger_kind": {"type": "string", "maxLength": 64, "default": "observation"},
+                "due_at": {"type": ["number", "null"], "minimum": 0},
                 "trigger_query": {"type": ["string", "null"], "maxLength": 240},
                 "message": {"type": ["string", "null"], "maxLength": 240},
                 "deadline_at": {"type": ["number", "null"], "minimum": 0},
