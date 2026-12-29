@@ -261,7 +261,7 @@ def test_latched_safety_fault_survives_tiny_live_context_and_newer_touch():
     # deque. The original authenticated fault timestamp must still survive.
     for n in range(20):
         hub.notify("robot-01", "side_object", now - 0.2 + n * 0.005)
-    assert not any(kind in {"safety_fault", "human_voice"} for kind, _ in
+    assert not any(kind in {"safety_fault", "human_voice"} for kind, _, _ in
                    hub.event_history["robot-01"])
     recent = hub.recent_events("robot-01", now)
     assert len(recent) == 6
@@ -2800,7 +2800,7 @@ def test_direct_touch_survives_routine_sensor_flood_at_both_context_boundaries()
             CameraEvidence(b"jpeg", now - .5 + index * .1, 0.0, "speech")
         )
 
-    assert all(kind != "touch_double" for kind, _ in hub.event_history[robot])
+    assert all(kind != "touch_double" for kind, _, _ in hub.event_history[robot])
     assert any(item["kind"] == "touch_double"
                for item in hub.recent_events(robot, now))
     timeline = hub.interaction_timeline(robot, now, limit=5)
@@ -3271,7 +3271,7 @@ def test_touch_burst_coalesces_in_hub_attention_and_brain_context():
     attention.sensor("robot-01", "touch_tap", now - 0.05)
 
     assert len(hub.event_history["robot-01"]) == 3
-    assert any(kind == "safety_fault" for kind, _ in hub.event_history["robot-01"])
+    assert any(kind == "safety_fault" for kind, _, _ in hub.event_history["robot-01"])
     recent = hub.recent_events("robot-01", now)
     touch_recent = next(item for item in recent if item["kind"] == "touch_double")
     assert touch_recent["count"] == 20

@@ -136,12 +136,10 @@ class DockStation:
         )
 
 
-def _wrap_mrad(yaw_mrad: int) -> int:
-    while yaw_mrad > 3141:
-        yaw_mrad -= 6283
-    while yaw_mrad < -3141:
-        yaw_mrad += 6283
-    return yaw_mrad
+def _wrap_mrad(yaw_mrad: float) -> float:
+    # Integer PWM differences and milliseconds yield 0.0125 mrad increments.
+    # Preserve that resolution without accumulating floating point error.
+    return round((yaw_mrad + 3141.5) % 6283 - 3141.5, 4)
 
 
 def _segment_intersects_aabb(
@@ -202,7 +200,7 @@ class VirtualDeskWorld:
     origin: int = 1
     x_mm: float = 300.0
     y_mm: float = 300.0
-    yaw_mrad: int = 0
+    yaw_mrad: float = 0.0
     radius_mm: float = 55.0
     armed: bool = False
     lift_attached: bool = False
@@ -269,7 +267,7 @@ class VirtualDeskWorld:
         return max(0, limit - (now_ms - self.last_control_ms))
 
     def step(self, dt_ms: int) -> None:
-        """Advance clock and integrate motion identically across step granularities."""
+        """Advance the clock and integrate the current bounded motion command."""
         if type(dt_ms) is not int or dt_ms < 0:
             raise ValueError("dt_ms must be a non-negative integer")
         target_ms = self.clock.now_ms + dt_ms
@@ -281,7 +279,7 @@ class VirtualDeskWorld:
             if elapsed > 0 and not self.wheel_stalled and not self.lifted_off_desk:
                 left, right = self.motor
                 dist = ((left + right) / 2.0) * elapsed * _WHEEL_MM_PER_PWM_MS
-                dyaw = round(((left - right) / 2.0) * elapsed * _TURN_MRAD_PER_PWM_MS)
+                dyaw = ((left - right) / 2.0) * elapsed * _TURN_MRAD_PER_PWM_MS
                 yaw_rad = self.yaw_mrad / 1000.0
                 cand_x = self.x_mm + dist * math.cos(yaw_rad)
                 cand_y = self.y_mm + dist * math.sin(yaw_rad)
@@ -421,7 +419,7 @@ class VirtualDeskWorld:
         self.origin += 1
         self.x_mm = 300.0
         self.y_mm = 300.0
-        self.yaw_mrad = 0
+        self.yaw_mrad = 0.0
         self.armed = False
         self.lift_attached = False
         self.grip_attached = False
@@ -454,7 +452,7 @@ class VirtualDeskWorld:
             "robot": {
                 "x_mm": round(self.x_mm, 2),
                 "y_mm": round(self.y_mm, 2),
-                "yaw_mrad": self.yaw_mrad,
+                "yaw_mrad": round(self.yaw_mrad),
                 "armed": self.armed,
                 "wheel_stalled": self.wheel_stalled,
                 "lifted_off_desk": self.lifted_off_desk,
@@ -761,7 +759,7 @@ class VirtualDeskHead:
             "sample_us": self.world.clock.now_us,
             "x_mm": round(self.world.x_mm),
             "y_mm": round(self.world.y_mm),
-            "yaw_mrad": self.world.yaw_mrad,
+            "yaw_mrad": round(self.world.yaw_mrad),
             "quality": "unavailable" if lifted else "valid",
             "heading_quality": "unavailable" if lifted else "valid",
             "xy_quality": "unavailable" if lifted else "valid",

@@ -248,7 +248,7 @@ class CameraFrameHub:
         self.changed_streak = {robot: 0 for robot in robot_ids}
         # Provenance-tagged VAD/touch/gesture hints travel alongside visual
         # evidence. No inferred object detection, identity, raw PCM or video.
-        self.event_history = {
+        self.event_history: dict[str, deque[tuple[str, float, float | None]]] = {
             robot: deque(maxlen=12) for robot in robot_ids
         }
         # Past physical edges remain relevant during a longer conversation.
@@ -559,13 +559,13 @@ class CameraFrameHub:
             history = self.event_history[robot_id]
             items = list(history)
             for idx in range(len(items) - 1, -1, -1):
-                if items[idx] == old_entry:
-                    items[idx] = (burst["kind"], now)
+                if items[idx] == (*old_entry, None):
+                    items[idx] = (burst["kind"], now, None)
                     history.clear()
                     history.extend(items)
                     break
             else:
-                history.append((burst["kind"], now))
+                history.append((burst["kind"], now, None))
         else:
             burst = {
                 "kind": kind,
@@ -574,7 +574,7 @@ class CameraFrameHub:
                 "last_at": now,
             }
             bursts.append(burst)
-            self.event_history[robot_id].append((kind, now))
+            self.event_history[robot_id].append((kind, now, None))
         previous = self.latest_direct_interaction[robot_id]
         if burst["kind"] in DIRECT_INTERACTION_KINDS:
             if previous is None or now >= previous[1]:
@@ -602,6 +602,7 @@ class CameraFrameHub:
 
     def notify(
         self, robot_id: str, kind: str, now: float, *, detail: str | None = None,
+        received_continuous_at: float | None = None,
     ) -> None:
         self._check(robot_id)
         if type(kind) is not str or kind not in TRIGGERS or not _admissible_mac_event_clock(now):
@@ -615,7 +616,9 @@ class CameraFrameHub:
         if kind in TOUCH_EVENT_KINDS:
             self._record_touch_burst(robot_id, kind, now)
         else:
-            self.event_history[robot_id].append((kind, now))
+            self.event_history[robot_id].append((
+                kind, now, received_continuous_at if kind in SOUND_EVENT_KINDS else None,
+            ))
             if kind in DIRECT_INTERACTION_KINDS:
                 previous = self.latest_direct_interaction[robot_id]
                 if previous is None or now >= previous[1]:
@@ -840,14 +843,25 @@ class CameraFrameHub:
         prior = fresh[transition - 1]
         return [prior, latest]
 
+    def _recent_sensor_edges(
+        self, robot_id: str, now: float,
+    ) -> list[tuple[str, float, float]]:
+        events = []
+        for kind, stamp, continuous_at in self.event_history[robot_id]:
+            age_s = now - stamp
+            if continuous_at is not None:
+                age_s, _ = validate_elapsed_with_sleep(
+                    stamp, continuous_at, now_monotonic=now,
+                )
+            if age_s is not None and 0 <= age_s <= 8:
+                events.append((kind, stamp, age_s))
+        return events
+
     def recent_events(self, robot_id: str, now: float) -> list[dict]:
         self._check(robot_id)
         if not _finite(now):
             raise ValueError("Invalid event context time")
-        events = [
-            (kind, stamp) for kind, stamp in self.event_history[robot_id]
-            if 0 <= now - stamp <= 8.0
-        ]
+        events = self._recent_sensor_edges(robot_id, now)
         # The small voice-context tool and the full timeline must agree on
         # physical safety priority. A burst of petting must not hide a local
         # WROOM disarm, and an authenticated human VAD must not disappear
@@ -855,15 +869,16 @@ class CameraFrameHub:
         fault_at = self.latest_safety_fault[robot_id]
         if (0 <= now - fault_at <= 8.0
                 and not any(k == "safety_fault" and t == fault_at
-                            for k, t in events)):
-            events.append(("safety_fault", fault_at))
+                            for k, t, _ in events)):
+            events.append(("safety_fault", fault_at, now - fault_at))
         voice_at = self.voice_started_at[robot_id]
         if (0 <= now - voice_at <= 8.0
                 and not any(k == "human_voice" and t == voice_at
-                            for k, t in events)):
-            events.append(("human_voice", voice_at))
-        direct = self.latest_direct_interaction[robot_id]
-        if direct is not None and 0 <= now - direct[1] <= 8 and direct not in events:
+                            for k, t, _ in events)):
+            events.append(("human_voice", voice_at, now - voice_at))
+        latest = self.latest_direct_interaction[robot_id]
+        direct = (*latest, now - latest[1]) if latest is not None else None
+        if direct is not None and 0 <= direct[2] <= 8 and direct not in events:
             events.append(direct)
         events.sort(key=lambda event: event[1])
         required: set[int] = set()
@@ -882,7 +897,7 @@ class CameraFrameHub:
         return [
             {
                 "kind": events[i][0],
-                "age_ms": round(1000 * (now - events[i][1])),
+                "age_ms": round(1000 * events[i][2]),
                 "source": ("xiaozhi_vad" if events[i][0] == "human_voice"
                            else EXTERNAL_SOUND_REPORT if events[i][0] in SOUND_EVENT_KINDS
                            else "wroom_sensed_event"),
@@ -1329,23 +1344,22 @@ class CameraFrameHub:
         self, robot_id: str, now: float, items: list[tuple[float, dict]],
         fault_detail: str | None,
     ) -> None:
-        for kind, stamp in self.event_history[robot_id]:
-            if 0 <= now - stamp <= 8:
-                items.append((stamp, self._timeline_event_item(
-                    kind, stamp, now, voice=kind == "human_voice",
-                    fault_detail=fault_detail if kind == "safety_fault" else None,
-                    burst_extra=self._touch_burst_extra(robot_id, kind, stamp, now),
-                )))
+        for kind, stamp, age_s in self._recent_sensor_edges(robot_id, now):
+            items.append((stamp, self._timeline_event_item(
+                kind, age_s, voice=kind == "human_voice",
+                fault_detail=fault_detail if kind == "safety_fault" else None,
+                burst_extra=self._touch_burst_extra(robot_id, kind, stamp, now),
+            )))
 
     @staticmethod
     def _timeline_event_item(
-        kind: str, stamp: float, now: float, *, voice: bool = False,
+        kind: str, age_s: float, *, voice: bool = False,
         fault_detail: str | None = None, burst_extra: dict | None = None,
     ) -> dict:
         item = {
             "channel": "human_voice" if voice else "sensor",
             "kind": kind,
-            "age_ms": round(1000 * (now - stamp)),
+            "age_ms": round(1000 * age_s),
             "source": ("authenticated_xiaozhi_vad" if voice
                        else EXTERNAL_SOUND_REPORT if kind in SOUND_EVENT_KINDS
                        else "wroom_event"),
@@ -1384,18 +1398,18 @@ class CameraFrameHub:
         fault_at = self.latest_safety_fault[robot_id]
         if (0 <= now - fault_at <= 8
                 and not any(kind == "safety_fault" and stamp == fault_at
-                            for kind, stamp in self.event_history[robot_id])):
+                            for kind, stamp, _ in self.event_history[robot_id])):
             items.append((fault_at, self._timeline_event_item(
-                "safety_fault", fault_at, now, fault_detail=fault_detail,
+                "safety_fault", now - fault_at, fault_detail=fault_detail,
             )))
         # A fresh direct interaction must not be displaced by background
         # sensors before the model's modality budget even sees it.
         direct = self.latest_direct_interaction[robot_id]
         if (direct is not None and 0 <= now - direct[1] <= 8
-                and direct not in self.event_history[robot_id]):
+                and (*direct, None) not in self.event_history[robot_id]):
             kind, stamp = direct
             items.append((stamp, self._timeline_event_item(
-                kind, stamp, now,
+                kind, now - stamp,
                 burst_extra=self._touch_burst_extra(robot_id, kind, stamp, now),
             )))
         # Keep the authenticated voice-start edge for its original short TTL
@@ -1404,9 +1418,9 @@ class CameraFrameHub:
         voice_at = self.voice_started_at[robot_id]
         if (0 <= now - voice_at <= 8
                 and not any(kind == "human_voice" and stamp == voice_at
-                            for kind, stamp in self.event_history[robot_id])):
+                            for kind, stamp, _ in self.event_history[robot_id])):
             items.append((voice_at, self._timeline_event_item(
-                "human_voice", voice_at, now, voice=True,
+                "human_voice", now - voice_at, voice=True,
             )))
 
     def _timeline_camera(
@@ -2058,10 +2072,9 @@ class MultimodalOrchestrator:
                             and not self._scheduled_camera_quiet("sensor")
                             and not self._any_human_active(now)
                             and any(
-                                kind != "human_voice"
-                                and 0 <= received - event_at <= 0.8
-                                for kind, event_at in
-                                self.hub.event_history[robot_id]
+                                kind != "human_voice" and age_s <= 0.8
+                                for kind, _, age_s in
+                                self.hub._recent_sensor_edges(robot_id, received)
                             )
                         )
                         # The cheap video gate must keep observing at its
@@ -2186,7 +2199,7 @@ class MultimodalOrchestrator:
 
     def sensor_event(
         self, robot_id: str, kind: str, received_at: float | None = None,
-        *, detail: str | None = None,
+        *, detail: str | None = None, received_continuous_at: float | None = None,
     ) -> None:
         """Fast event priority, separate from VLM, TTS and WROOM motion.
 
@@ -2206,7 +2219,9 @@ class MultimodalOrchestrator:
         # PetController still retains independently timestamped attention and memory.
         if now - stamp > 8:
             return
-        self.hub.notify(robot_id, kind, stamp, detail=detail)
+        self.hub.notify(
+            robot_id, kind, stamp, detail=detail, received_continuous_at=received_continuous_at,
+        )
         self._metrics[robot_id]["sensor_triggers"] += 1
         if self._scheduled_camera_quiet("sensor"):
             return  # Preserve the physical event, but do not request a camera burst.
