@@ -357,22 +357,27 @@ async def _request_pet(client: httpx.AsyncClient, args: argparse.Namespace) -> o
             result = await client.get(f"/v1/pet/{robot}/projects", timeout=8)
         elif cmd == "edit":
             character = args.character
-            if character is None:
+            preferences = args.preference
+            if character is None or preferences is None:
                 profile_resp = await client.get(f"/v1/pet/{robot}/profile", timeout=8)
                 profile_resp.raise_for_status()
-                profile_data = profile_resp.json()
-                if (
-                    not isinstance(profile_data, dict)
-                    or not isinstance(profile_data.get("character"), str)
-                ):
-                    raise ValueError(
-                        "Invalid pet profile response; refusing to overwrite character"
-                    )
-                character = profile_data["character"]
+                profile = profile_resp.json()
+                if not isinstance(profile, dict) or profile.get("robot_id") != robot:
+                    raise ValueError("Invalid pet profile response")
+                if character is None:
+                    character = profile.get("character")
+                    if not isinstance(character, str):
+                        raise ValueError("Invalid character in pet profile response")
+                if preferences is None:
+                    preferences = profile.get("preferences")
+                    if not isinstance(preferences, list) or not all(
+                        isinstance(item, str) for item in preferences
+                    ):
+                        raise ValueError("Invalid preferences in pet profile response")
             proposal: dict[str, object] = {
                 "expected_revision": args.expected_revision,
                 "character": character,
-                "preferences": list(args.preference or ()),
+                "preferences": preferences,
                 "note": args.note,
             }
             if args.dry_run:
@@ -610,7 +615,7 @@ def _add_pet_subparser(sub: argparse._SubParsersAction) -> None:
     edit.add_argument("robot")
     edit.add_argument("--expected-revision", type=int, required=True)
     edit.add_argument("--character", default=None)
-    edit.add_argument("--preference", action="append", default=[])
+    edit.add_argument("--preference", action="append")
     edit.add_argument("--note", default="")
     edit.add_argument("--dry-run", action="store_true")
     apply_cmd = pet_sub.add_parser(
