@@ -622,3 +622,59 @@ async def test_foreshortened_blue_wrapper_cannot_stand_in_for_a_key(tmp_path, mo
             assert job.result["placed_visually_verified"] and world.held_object is None
     finally:
         await app.close()
+
+
+@pytest.mark.parametrize("forward,left", [
+    (120, -90), (80, 0), (100, 0), (130, 0), (150, 35), (210, 45), (295, 0),
+])
+async def test_mujoco_blue_block_is_not_candy_even_with_a_partly_hidden_edge(forward, left):
+    pytest.importorskip("mujoco")
+    from desk_robot.desk_lab import LabDesk
+
+    world = LabDesk()
+    if (forward, left) != (120, -90):
+        world.objects = {"blue block": world.objects["blue block"]}
+        world.move_object("blue block", world.x_mm + forward, world.y_mm + left)
+    jpeg = world.render_pet_camera()
+    vision = HonestDeskVision()
+    assert len(await vision.detect(jpeg, "blue block")) == 1
+    assert not await vision.detect(jpeg, "blue candy")
+    if (forward, left) == (120, -90):
+        # The default image includes the blue key and real yellow wrapper.
+        assert len(await vision.detect(jpeg, "blue key")) == 1
+        assert [d.observed_label for d in await vision.detect(jpeg, "candy")] == ["yellow candy"]
+    else:
+        # The narrow yellow line behind the cube is also not a wrapper.
+        assert not await vision.detect(jpeg, "key")
+        assert not await vision.detect(jpeg, "candy")
+
+
+@pytest.mark.parametrize("target", ["key", "candy"])
+async def test_mujoco_blue_block_cannot_start_pickup(tmp_path, monkeypatch, target):
+    pet, head, app = _interactive_pickup(tmp_path, monkeypatch, "mujoco")
+    world = head.world
+    world.objects = {"blue block": world.objects["blue block"]}
+    world.move_object("blue block", 380, 300)
+    try:
+        pet.motion_enabled = True
+        await app.operator_arm(pet.id)
+        job = app.pickup(pet.id, target, color="blue")
+        await app.tasks[job.id]
+        assert job.state == "failed" and "ambiguous" in job.error
+        assert not any(cmd.startswith(("drive ", "grip ", "lift ")) for cmd in head.commands)
+        assert head.commands[-1] == "halt"
+    finally:
+        await app.close()
+
+
+@pytest.mark.parametrize("yaw", [430, 785])
+async def test_partial_rotated_key_can_be_unknown_but_not_a_wrapper_or_roll(yaw):
+    pytest.importorskip("mujoco")
+    from desk_robot.desk_lab import LabDesk
+
+    world = LabDesk()
+    world.objects = {"red keys": world.objects["red keys"]}
+    world.objects["red keys"].yaw_mrad = yaw
+    world.move_object("red keys", 380, 300)
+    detections = await HonestDeskVision().detect(world.render_pet_camera(), "red")
+    assert {d.observed_label for d in detections} <= {"red key"}

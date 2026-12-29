@@ -1016,28 +1016,59 @@ def _connected_blobs(mask: np.ndarray) -> list[tuple[int, int, int, int, int]]:
 
 def _classify_blob(
     mask: np.ndarray, x0: int, y0: int, x1: int, y1: int, area: int,
-) -> ObjectShape:
+) -> ObjectShape | None:
     bw, bh = x1 - x0, y1 - y0
-    aspect = bw / max(1, bh)
-    fill_ratio = area / float(max(1, bw * bh))
-    cy, cx = (y0 + y1) // 2, (x0 + x1) // 2
-    center_empty = not bool(mask[cy, cx])
-    if center_empty and 0.7 <= aspect <= 1.4:
-        return "tape"
-    if aspect >= 1.65:
-        # A foreshortened wrapper can be as wide as a lifted key. Its
-        # diamond fills the middle and tapers at both ends. A shaft
-        # between the key's ring and teeth has the opposite profile.
-        blob = mask[y0:y1, x0:x1]
-        quarter = max(1, bw // 4)
-        middle = blob[:, quarter:-quarter].mean()
-        ends = max(blob[:, :quarter].mean(), blob[:, -quarter:].mean())
-        if middle > ends + 0.25:
-            return "candy"
-        return "key"
-    if fill_ratio >= 0.78 and 0.75 <= aspect <= 1.33:
+    if min(bw, bh) < 4:
+        return None  # Too narrow to resolve a middle and two ends.
+    aspect = bw / bh
+    blob = mask[y0:y1, x0:x1]
+
+    # Project the center ray using the fixed onboard camera. The flat
+    # diamond has radius 15 mm (20 * .75), the lab octahedron 14 mm.
+    # Bracket their apparent diameters using the inscribed sphere at
+    # desk height and the larger outer radius at full lift.
+    height = mask.shape[0]
+    focal = height / (2 * math.tan(math.radians(PET_CAMERA_FOV_Y / 2)))
+    center_y = (y0 + y1 - height) / 2
+    down = focal * math.sin(PET_CAMERA_PITCH) + center_y * math.cos(PET_CAMERA_PITCH)
+    if down <= 0:
+        return None
+    inner_mm = 14.0 / math.sqrt(3)
+    outer_mm = 15.0
+    min_wrapper_px = 2 * inner_mm * down / PET_CAMERA_Z_MM
+    max_wrapper_px = 2 * outer_mm * down / (PET_CAMERA_Z_MM - _LIFT_STROKE_MM - outer_mm)
+    # Count actual support on each axis rather than accepting the
+    # bounding box of a thin, tilted key or a hollow roll of tape.
+    row_support = blob.sum(axis=1).max()
+    columns = blob.sum(axis=0)
+    column_support = columns.max()
+    if min(row_support, column_support) > max_wrapper_px:
         return "block"
-    return "candy"
+
+    # A roll has a central void with a rim on both sides. An occluded
+    # key can leave one end of this row completely empty.
+    interior = blob[bh // 3:bh - bh // 3, bw // 3:bw - bw // 3]
+    center_row = blob[bh // 2]
+    if (not center_row[bw // 2] and interior.mean() < 0.5
+            and center_row[:bw // 2].any() and center_row[bw // 2:].any()):
+        return "tape"
+
+    # A diamond widens in the middle. A shaft between a ring and teeth
+    # does not, even when the two silhouettes have the same aspect ratio.
+    quarter = bw // 4
+    middle = columns[quarter:-quarter].mean()
+    ends = max(columns[:quarter].mean(), columns[-quarter:].mean())
+    if aspect >= 1.65 and middle <= ends + 0.25 * bh:
+        return "key"
+    # Require a solid core and a taper of more than one pixel. At least
+    # one diameter spans the body, allowing one pixel of JPEG loss per end.
+    spans_body = row_support >= bw - 2 or column_support >= bh - 2
+    if (spans_body and interior.all() and middle > ends + 1
+            and min(bw, bh) + 2 >= min_wrapper_px and max(bw, bh) <= max_wrapper_px):
+        return "candy"
+    if area / (bw * bh) >= 0.78 and 0.75 <= aspect <= 1.33:
+        return "block"
+    return None
 
 
 class HonestDeskVision:
@@ -1096,7 +1127,8 @@ class HonestDeskVision:
                 if x0 == 0 or y0 == 0 or x1 == mask.shape[1] or y1 == mask.shape[0]:
                     continue  # A clipped block can look like a key.
                 detected_shape = _classify_blob(mask, x0, y0, x1, y1, area)
-                yield cname, detected_shape, (float(x0), float(y0), float(x1), float(y1))
+                if detected_shape is not None:
+                    yield cname, detected_shape, (float(x0), float(y0), float(x1), float(y1))
 
 
 @dataclass(frozen=True, slots=True)
