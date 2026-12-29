@@ -15,7 +15,7 @@ import threading
 import time
 import weakref
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import aclosing
 from copy import deepcopy
@@ -911,15 +911,19 @@ class CameraFrameHub:
             for i in sorted(required)
         ]
 
+    @staticmethod
+    def _aux_summary(data: Mapping[str, object]) -> str:
+        return json.dumps(data, separators=(",", ":"), allow_nan=False)[:160]
+
     def remember_tool(
-        self, robot_id: str, kind: str, summary: str, received_at: float, *,
+        self, robot_id: str, kind: str, summary: str | None, received_at: float, *,
         question: str | None = None,
         camera_consent_generation: int | None = None,
         voice_turn_generation: int | None = None,
         aux_receipt: Mapping[str, object] | None = None,
         received_continuous_at: float | None = None,
         oldest_camera_frame_at: float | None = None,
-    ) -> None:
+    ) -> bool:
         """Accept only completed current-turn read-only tool interpretations.
 
         Failed/cancelled output text must never enter the next interaction.
@@ -929,6 +933,16 @@ class CameraFrameHub:
         Visual guesses expire after eight seconds; status after thirty.
         """
         self._check(robot_id)
+        if aux_receipt is not None:
+            if (
+                kind != "sensor_telemetry" or aux_receipt.get("robot_id") != robot_id
+                or aux_receipt.get("received_at") != received_at
+                or not is_valid_clock_sample(aux_receipt.get("received_continuous_at"))
+                or not isinstance(aux_receipt.get("data"), Mapping)
+                or not aux_receipt["data"]
+            ):
+                raise ValueError("Invalid AUX receipt")
+            summary = self._aux_summary(aux_receipt["data"])
         if (type(kind) is not str or kind not in {
                 "visual_look", "robot_status", "pickup_status",
                 "sensor_telemetry", "memory_recall",
@@ -937,13 +951,6 @@ class CameraFrameHub:
                 or not 1 <= len(summary.strip()) <= 2000
                 or not _finite(received_at)):
             raise ValueError("Invalid read-only tool evidence")
-        if aux_receipt is not None and (
-            kind != "sensor_telemetry" or aux_receipt.get("robot_id") != robot_id
-            or aux_receipt.get("received_at") != received_at
-            or not is_valid_clock_sample(aux_receipt.get("received_continuous_at"))
-            or not isinstance(aux_receipt.get("data"), Mapping)
-        ):
-            raise ValueError("Invalid AUX receipt")
         if (kind == "visual_look" and received_continuous_at is not None
                 and not is_valid_clock_sample(received_continuous_at)):
             raise ValueError("Invalid visual receipt clock")
@@ -975,7 +982,7 @@ class CameraFrameHub:
             # An older async completion must not evict a newer receipt.
             if any(old_kind == kind and old_stamp >= received_at
                    for old_kind, _, old_stamp in entries):
-                return
+                return False
             for previous in tuple(entries):
                 if previous[0] == kind:
                     entries.remove(previous)
@@ -1002,9 +1009,12 @@ class CameraFrameHub:
                 item_meta["_visual_received_continuous_at"] = received_continuous_at
             if item_meta:
                 metadata[(kind, received_at)] = item_meta
+            return True
+        return False
 
     def _tool_view(
-        self, robot_id: str, kind: str, summary: str, stamp: float, now: float,
+        self, robot_id: str, kind: str, summary: str, stamp: float, now: float, *,
+        omit_aux: Collection[str] = (),
     ) -> tuple[str, int, dict] | None:
         """Apply receipt freshness in both views without exposing private clocks."""
         meta = self.tool_metadata[robot_id].get((kind, stamp), {}).copy()
@@ -1027,16 +1037,26 @@ class CameraFrameHub:
             if elapsed is None or elapsed > 30:
                 return None
             projected, timed_age_ms = project_current_aux_quantities(
-                aux, now=now, now_continuous=continuous_now,
+                aux, now=now, now_continuous=continuous_now, omit=omit_aux,
             )
             if not projected["data"]:
                 return None
-            summary = " ".join(json.dumps(projected["data"], separators=(",", ":")).split())[:160]
+            summary = self._aux_summary(projected["data"])
             if timed_age_ms is not None:
                 return summary, timed_age_ms, meta
             age = elapsed
         meta.pop("_oldest_camera_frame_at", None)
         return summary, round(1000 * age), meta
+
+    def aux_context_projection(
+        self, robot_id: str, stamp: float, now: float, *, omit: Collection[str],
+    ) -> tuple[str, int] | None:
+        """Project a still-owned row for model-only direct ambient omission."""
+        for kind, summary, observed in self.tool_history[robot_id]:
+            if kind == "sensor_telemetry" and observed == stamp:
+                view = self._tool_view(robot_id, kind, summary, stamp, now, omit_aux=omit)
+                return view[:2] if view is not None else None
+        return None  # Never substitute a newer receipt for the admitted row.
 
     def aux_cue(
         self, robot_id: str, stamp: float, summary: str,

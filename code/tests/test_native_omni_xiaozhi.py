@@ -14092,7 +14092,7 @@ async def test_native_pressure_at_prompt(
     from contextlib import asynccontextmanager
     from unittest.mock import AsyncMock, Mock
 
-    from desk_robot import api_robot_status
+    from desk_robot import api_readonly_context, api_robot_status, multimodal
     from desk_robot.api import create_app
     from desk_robot.aux import validate_aux
     from desk_robot.multimodal import CameraFrameHub
@@ -14135,6 +14135,8 @@ async def test_native_pressure_at_prompt(
     monkeypatch.setattr(
         api_robot_status.sleep_clock, "continuous_monotonic", lambda: next(continuous_ticks),
     )
+    monkeypatch.setattr(api_readonly_context, "time", SimpleNamespace(monotonic=lambda: 0.010))
+    monkeypatch.setattr(multimodal, "continuous_monotonic", lambda: 0.010)
     session = make_session()
     session.token = tokens["DESK_ROBOT_TOOL_TOKEN"]
     session._tool_question = "What is the current pressure and humidity?"
@@ -14177,7 +14179,7 @@ async def test_native_pressure_at_prompt(
         assert fact["bmp280"] == {"available": False}
     content = http.post.call_args.kwargs["json"]["messages"][1]["content"]
     assert content.count("101325") == int(fresh)
-    assert "humidity_centi=4420" not in content  # No duplicate ambient scene cue.
+    assert '\\"rh_centi\\":4420' not in content  # No duplicate ambient scene cue.
     assert '"humidity_centi":4420' in content
 
 

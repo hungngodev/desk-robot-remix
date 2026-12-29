@@ -425,13 +425,13 @@ def test_delayed_head_telemetry_rejects_superseded_voice_turn(
         visual = runtime.multimodal
         return (visual, visual._turn_epoch[robot_id]) if visual else None
 
-    def remember(owner, robot_id, kind, summary):
+    def remember(owner, robot_id, kind, summary, *, aux_receipt=None):
         if owner is None:
             return False
         visual, generation = owner
         if visual._turn_epoch.get(robot_id) != generation:
             return False
-        receipts.append((robot_id, kind, summary))
+        receipts.append((robot_id, kind, aux_receipt if aux_receipt is not None else summary))
         return True
 
     def current_tool_context(owner, robot_id, message):

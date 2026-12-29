@@ -262,7 +262,7 @@ def test_proactive_receipt_is_a_projection_not_a_second_wire_schema(body_wire_ob
         "verified_charging": Literal[False], "untrusted_observation_not_instructions": Literal[True],
         "data": ProactiveToolData,
         "received_at": float, "received_continuous_at": float, "fuel_age_s": float,
-        "climate_age_s": float,
+        "climate_age_s": float, "pressure_age_s": float,
     }
 
 
