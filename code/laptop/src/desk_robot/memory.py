@@ -4119,30 +4119,6 @@ class MemoryStore:
         assert row is not None
         return self._project_from_row(row)
 
-    def retire_project(
-        self, robot_id: str, project_id: str, *, source_event_id: str | None = None,
-        now: float | None = None,
-    ) -> PetProject | None:
-        self._require_robot(robot_id)
-        self._validate_entity_id(project_id, "project ID")
-        ts = self._coerce_now(now)
-        with self._connect(robot_id) as db:
-            db.execute("BEGIN IMMEDIATE")
-            self._require_event_write(db, source_event_id)
-            cursor = db.execute(
-                """UPDATE pet_projects
-                      SET state='retired', revision=revision+1, updated_at=?
-                    WHERE id=? AND robot_id=? AND state <> 'retired'""",
-                (ts, project_id, robot_id),
-            )
-            if cursor.rowcount != 1:
-                return None
-            row = db.execute(
-                f"SELECT {self._PROJECT_COLUMNS} FROM pet_projects WHERE id=?",
-                (project_id,),
-            ).fetchone()
-        return self._project_from_row(row) if row is not None else None
-
     def expire_ideas(
         self, robot_id: str | None = None, *, now: float | None = None,
     ) -> int:

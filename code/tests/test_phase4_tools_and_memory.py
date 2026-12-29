@@ -774,12 +774,41 @@ async def test_due_exam_idea_survives_competing_ideas_and_project_outlives_expir
         pid = str(p1[0].data["project_id"])
         assert len(memory.list_projects("robot-01")) == 1
 
+        game = memory.get_project("robot-01", pid)
+        assert game.last_verified_step == "played round 1"
+        assert game.next_experiment == "hide blue block"
+        for i in range(6):
+            memory.create_project("robot-01", f"Plant {i}", now=game.updated_at + i + 1)
+        memory.prune_old_outcomes("robot-01", now=game.updated_at + 15 * 86400)
+        await pet.close()
+        _, memory, _, _, _, pet = _make_pet(tmp_path)
+        rid = "robot-01"
+
+        def context_ids():
+            ctx = build_working_context(pet, rid, role="human", text="Try that block game?")
+            return [p["id"] for p in ctx.get("active_projects", ())]
+
+        assert len(context_ids()) == 5 and context_ids()[0] == game.id
+        paused = memory.update_project(rid, pid, game.revision, state="paused")
+        assert pid not in context_ids()
+        assert paused in memory.list_projects(rid)
+        registry = pet._build_active_tool_registry(rid)
+        for op in ("update_project", "retire_project"):
+            await registry.execute_batch(
+                [ToolCall(op, "idea", {
+                    "op": op, "project_id": pid, "next_experiment": "Move it",
+                }, 0)], InteractionTurn(rid, 0, "initiative", "desk"), pet.turn_states[rid],
+            )
+            assert memory.get_project(rid, pid) == paused
+        resumed = memory.update_project(rid, pid, paused.revision, state="active")
+        assert context_ids()[0] == pid
+
         # Optimistic CAS conflict rejected; retire prevents resurrection.
         with pytest.raises(ProjectRevisionConflict):
             memory.update_project("robot-01", pid, expected_revision=99, summary="stale")
-        assert memory.retire_project("robot-01", pid) is not None
+        retired = memory.update_project(rid, pid, resumed.revision, state="retired")
         with pytest.raises(ProjectRevisionConflict):
-            memory.update_project("robot-01", pid, expected_revision=2, summary="revive")
+            memory.update_project(rid, pid, retired.revision, summary="revive")
 
         # Surviving project appears in local working context, redacted for remote endpoints.
         active_p = memory.create_project(

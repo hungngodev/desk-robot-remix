@@ -75,7 +75,9 @@ async def test_project_update_and_pause_receipts_are_truthful_to_next_planner(
                     robot, original.id, original.revision, summary="Newer",
                 )
             elif case == "retired":
-                runtime.memory.retire_project(robot, original.id)
+                runtime.memory.update_project(
+                    robot, original.id, original.revision, state="retired",
+                )
             before = runtime.memory.get_project(robot, original.id)
             turn = InteractionTurn(
                 robot, 0, "human", "Please change the project.", is_directed=True,

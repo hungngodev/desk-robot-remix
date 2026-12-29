@@ -415,15 +415,28 @@ def _load_local_active_ideas(
     ]
 
 
-def _load_local_active_projects(host: Any, robot_id: str) -> list[dict[str, object]]:
+def _load_local_active_projects(
+    host: Any, robot_id: str, *, query_text: str,
+) -> list[dict[str, object]]:
     memory = getattr(host, "memory", None)
     list_projects = getattr(memory, "list_projects", None) if memory is not None else None
     if not callable(list_projects):
         return []
     try:
-        projects = list_projects(robot_id, states=("active", "paused"))
+        projects = list_projects(robot_id, states=("active",))
     except Exception:
         return []
+    words = _memory.intent_tokens(query_text)
+    now = time.time()
+
+    def rank(project: _memory.PetProject) -> tuple[int, bool, float]:
+        terms = _memory.intent_tokens(" ".join((
+            project.title, project.summary, project.last_verified_step, project.next_experiment,
+        )))
+        due = project.reconsider_at is not None and project.reconsider_at <= now
+        return -len(words & terms), not due, -project.updated_at
+
+    projects.sort(key=rank)
     return [
         {
             "id": p.id,
@@ -634,14 +647,11 @@ def build_working_context(
                 {"kind": k, "description": d}
                 for k, d, _ in list(recent_actions)[-5:]
             ]
-        ideas = _load_local_active_ideas(
-            host,
-            robot_id,
-            query_text=f"{text} {active_target or ''}",
-        )
+        query_text = f"{text} {active_target or ''}"
+        ideas = _load_local_active_ideas(host, robot_id, query_text=query_text)
         if ideas:
             raw["ideas"] = ideas
-        projects = _load_local_active_projects(host, robot_id)
+        projects = _load_local_active_projects(host, robot_id, query_text=query_text)
         if projects:
             raw["active_projects"] = projects
         intents = _load_local_active_intents(host, robot_id)
@@ -1653,15 +1663,23 @@ def build_active_tool_registry(
                 "revision": proj.revision,
                 "state": proj.state,
             }
-        if op in ("update_project", "pause_project"):
+        if op in ("update_project", "pause_project", "retire_project"):
             project_id = str(call.arguments.get("project_id") or "").strip()
             existing = host.memory.get_project(robot_id, project_id)
             if existing is None:
                 raise RuntimeError("project_not_found_for_robot")
+            if existing.state == "paused" and (op != "pause_project" or not turn.is_directed):
+                raise RuntimeError("project_paused")
             exp_rev_raw = call.arguments.get("expected_revision")
             exp_rev = (
                 exp_rev_raw if type(exp_rev_raw) is int else existing.revision
             )
+            if op == "retire_project":
+                retired = host.memory.update_project(
+                    robot_id, project_id, exp_rev, state="retired",
+                    source_event_id=_valid_event_id(turn.source_event_id),
+                )
+                return {"retired": True, "project_id": project_id, "state": retired.state}
             updated = host.memory.update_project(
                 robot_id,
                 project_id,
@@ -1696,16 +1714,6 @@ def build_active_tool_registry(
                 "project_id": updated.id,
                 "revision": updated.revision,
                 "state": updated.state,
-            }
-        if op == "retire_project":
-            project_id = str(call.arguments.get("project_id") or "").strip()
-            retired = host.memory.retire_project(
-                robot_id, project_id, source_event_id=_valid_event_id(turn.source_event_id),
-            )
-            return {
-                "retired": retired is not None,
-                "project_id": project_id,
-                "state": retired.state if retired is not None else None,
             }
         summary = str(call.arguments.get("summary") or "").strip()[:240]
         if not summary:
