@@ -34,7 +34,7 @@ from .memory import (
     StandingIntent,
     StandingIntentState,
 )
-from .pet_brain import record_feedback_learning
+from .pet_brain import record_feedback_fact
 from .proactive_brain import InteractionTurn
 from .speech_adapters import ModelDecisionError
 from .streamed_ollama import OllamaStreamProviderError
@@ -46,8 +46,6 @@ _VALID_INTENT_STATES = frozenset({
 })
 
 
-# A tool-only diagnostic doesn't say whether the selected tool succeeded.
-_LEARNING_OUTCOMES = frozenset({"spoken", "local_recall_spoken", "displayed"})
 _MAX_REVIEW_SELECTIONS = 64
 
 
@@ -597,9 +595,10 @@ def register_pet_routes(
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-        selected_id, outcome = selection if selection is not None else (None, None)
-        if outcome in _LEARNING_OUTCOMES:
-            record_feedback_learning(
+        selected_id, can_teach = selection if selection is not None else (None, False)
+        if can_teach:
+            await _run_memory(
+                record_feedback_fact,
                 active_runtime.pet if getattr(active_runtime, "pet", None) is not None
                 else active_runtime,
                 robot_id,

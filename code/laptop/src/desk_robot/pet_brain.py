@@ -74,28 +74,6 @@ _NEGATED_CUE_RE = re.compile(
     r"didn't see|no sign of|nowhere)\b",
     re.I,
 )
-_FEEDBACK_STOP_RE = re.compile(
-    r"\b(?:stop|quit|shut up|leave me alone|don'?t do (?:that|this)|never do (?:that|this))\b",
-    re.I,
-)
-_FEEDBACK_NEGATED_POS_RE = re.compile(
-    r"\b(?:not|never|wasn'?t|isn'?t|aren'?t|hardly|barely)\s+"
-    r"(?:good|nice|helpful|great|useful|right|accurate)\b|\bno\s+thanks\b",
-    re.I,
-)
-_FEEDBACK_TIMING_NEG_RE = re.compile(
-    r"\b(?:badly timed|bad timing|wrong time|terrible timing|poor timing|"
-    r"busy right now|not right now|wait until|too early|too late|interrupted)\b",
-    re.I,
-)
-_FEEDBACK_POS_RE = re.compile(
-    r"\b(?:good|nice|helpful|thanks|thank you|great|useful|spot on)\b",
-    re.I,
-)
-_FEEDBACK_NEG_RE = re.compile(
-    r"\b(?:too much|bad|annoying|less|wrong|unhelpful|noisy|distracting|intrusive)\b",
-    re.I,
-)
 _DISCREET_CHECKIN_MESSAGE = "Did you catch my earlier reminder?"
 _LOCAL_RECALL_CUE_RE = re.compile(
     r"\b(?:remember|recall|saved memory|my memories|what did i say|what did we talk|"
@@ -188,25 +166,6 @@ def _cue_allows_standing_intent(
         return False
     normalized = unicodedata.normalize("NFC", cue_text).casefold().replace("\u2019", "'")
     return _NEGATED_CUE_RE.search(normalized) is None
-
-
-def _classify_feedback_signal(feedback: str) -> str:
-    lowered = unicodedata.normalize("NFC", feedback).casefold().replace("\u2019", "'")
-    if _FEEDBACK_STOP_RE.search(lowered):
-        return "stop"
-    if _FEEDBACK_NEGATED_POS_RE.search(lowered):
-        return "negative"
-    if _FEEDBACK_TIMING_NEG_RE.search(lowered):
-        return "timing_negative"
-    has_pos = _FEEDBACK_POS_RE.search(lowered) is not None
-    has_neg = _FEEDBACK_NEG_RE.search(lowered) is not None
-    if has_pos and has_neg:
-        return "uncertain"
-    if has_neg:
-        return "negative"
-    if has_pos:
-        return "positive"
-    return "uncertain"
 
 
 def intent_tokens(text: str) -> frozenset[str]:
@@ -1819,29 +1778,17 @@ def record_brief_outcome(
                 pass
 
 
-def record_feedback_learning(
+def record_feedback_fact(
     host: Any,
     robot_id: str,
     *,
     event_id: str,
     feedback: str,
 ) -> None:
-    """Hook confirmed operator feedback into learned habits & semantic consolidation."""
+    """Consolidate the retained outcome’s operator feedback into semantic memory."""
     memory = getattr(host, "memory", None)
     if memory is None:
         return
-    signal = _classify_feedback_signal(feedback)
-    set_habit = getattr(memory, "set_habit", None)
-    if callable(set_habit) and signal != "uncertain":
-        try:
-            set_habit(
-                robot_id,
-                "feedback_signal",
-                {"signal": signal, "event_id": event_id[:64]},
-                source="operator_feedback",
-            )
-        except Exception:
-            pass
     consolidate = getattr(memory, "consolidate_semantic_fact", None)
     if callable(consolidate):
         consent_epoch = int(getattr(host.settings, "voice_memory_consent_generation", 0))

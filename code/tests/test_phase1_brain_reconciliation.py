@@ -22,7 +22,6 @@ from desk_robot.pet import PetController
 from desk_robot.pet_brain import (
     build_active_tool_registry,
     match_and_deliver_standing_intents,
-    record_feedback_learning,
 )
 from desk_robot.proactive_brain import (
     BrainDecision,
@@ -437,12 +436,20 @@ def test_turn_event_id_links_to_feedback_and_mixed_signals(tmp_path, monkeypatch
             ("good catch, terrible timing", "timing_negative"),
             ("really helpful, thanks!", "positive"),
         ]:
-            record_feedback_learning(rt, "robot-01", event_id=event_id, feedback=text)
+            response = client.post(
+                "/v1/pet/robot-01/feedback", headers=headers,
+                json={"event_id": event_id, "feedback": text},
+            )
+            assert response.status_code == 200 and response.json()["updated"] == 1
             habits = {h.key: h.value for h in rt.memory.list_habits("robot-01")}
             assert habits["feedback_signal"]["signal"] == expected
 
         # Ambiguous/conflicting feedback must NOT overwrite prior habit.
-        record_feedback_learning(rt, "robot-01", event_id=event_id, feedback="helpful but annoying")
+        response = client.post(
+            "/v1/pet/robot-01/feedback", headers=headers,
+            json={"event_id": event_id, "feedback": "helpful but annoying"},
+        )
+        assert response.status_code == 200 and response.json()["updated"] == 1
         habits = {h.key: h.value for h in rt.memory.list_habits("robot-01")}
         assert habits["feedback_signal"]["signal"] == "positive"
 

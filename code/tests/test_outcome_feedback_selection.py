@@ -2,11 +2,16 @@
 
 import asyncio
 import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import pytest
 from desk_robot.api import create_app
+from desk_robot.memory import MemoryStore
+from desk_robot.pet_brain import load_effective_behavior
 from desk_robot.proactive_brain import BrainDecision
 from desk_robot.simulator import SimulatedSpeaker
+from fastapi.testclient import TestClient
 from test_phase7_virtual_sessions import _make_settings, _open_app, _set_env_tokens
 
 _RID = "robot-01"
@@ -165,3 +170,130 @@ async def test_retired_outcome_is_neither_annotated_nor_learned(
         result = await client.post(f"{_PET}/feedback", headers=auth, json=payload)
         assert result.status_code == 200 and result.json()["updated"] == 0
         assert _signal(mem) is None
+
+
+@pytest.mark.parametrize("route", ["forget", "memories"])
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("order", ["before", "during", "after"])
+def test_forgetting_feedback_retires_habit(feedback_app, monkeypatch, route, explicit, order):
+    app, headers = feedback_app
+    event_id = "r" * 95 + "A"
+    with TestClient(app) as client:
+        runtime = app.state.runtime
+        store = runtime.memory
+        assert store.remember(
+            _RID, event_id, "robot heard hello", kind="heard_human",
+            source_robot=_RID, witnessed=True,
+        )
+        outcome = store.record_outcome(
+            _RID, event_id=event_id, chosen_action="speak", outcome="spoken", cue="hello",
+        )
+        payload = {"event_id": event_id, "feedback": "thanks!"}
+        if explicit:
+            payload["outcome_id"] = outcome.id
+
+        def forget():
+            response = (
+                client.post(f"{_PET}/forget", headers=headers, json={"event_ids": [event_id]})
+                if route == "forget"
+                else client.delete(f"{_PET}/memories/{event_id}", headers=headers)
+            )
+            assert response.status_code == 200, response.text
+
+        def feedback():
+            response = client.post(f"{_PET}/feedback", headers=headers, json=payload)
+            assert response.status_code == 200, response.text
+            return response.json()["updated"]
+
+        if order == "before":
+            forget()
+            assert feedback() == 0
+        elif order == "after":
+            assert feedback() == 1
+            assert any(h.key == "feedback_signal" for h in store.list_habits(_RID))
+            forget()
+        else:
+            selected, resume = Event(), Event()
+            original = store.attach_outcome_feedback
+
+            def delay_return(*args, **kwargs):
+                result = original(*args, **kwargs)
+                selected.set()
+                assert resume.wait(4)
+                return result
+
+            monkeypatch.setattr(store, "attach_outcome_feedback", delay_return)
+            with ThreadPoolExecutor(max_workers=1) as workers:
+                pending = workers.submit(feedback)
+                try:
+                    assert selected.wait(4)
+                    forget()
+                finally:
+                    resume.set()
+                assert pending.result(timeout=4) == 1
+
+        assert all(h.key != "feedback_signal" for h in store.list_habits(_RID))
+        _, _, habits, _ = load_effective_behavior(runtime.pet, _RID)
+        assert all(h["key"] != "feedback_signal" for h in habits)
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_forget_preserves_replacement_feedback_habit(feedback_app, manual):
+    app, headers = feedback_app
+    event_a, event_b = "r" * 95 + "A", "r" * 95 + "B"
+    with TestClient(app) as client:
+        store = app.state.runtime.memory
+        for event_id in [event_a, event_b]:
+            store.record_outcome(
+                _RID, event_id=event_id, chosen_action="speak", outcome="spoken", cue="hello",
+            )
+            response = client.post(
+                f"{_PET}/feedback", headers=headers,
+                json={"event_id": event_id, "feedback": "thanks"},
+            )
+            assert response.status_code == 200 and response.json()["updated"] == 1
+
+        def signal():
+            return next(
+                (h for h in store.list_habits(_RID) if h.key == "feedback_signal"), None,
+            )
+
+        current = signal()
+        assert current is not None
+        if manual:
+            # An independent writer can supply exactly the same public value and source.
+            response = client.post(
+                f"{_PET}/habits", headers=headers,
+                json={"key": current.key, "value": current.value, "source": current.source},
+            )
+            assert response.status_code == 200
+        for event_id in [event_a, event_b]:
+            response = client.post(
+                f"{_PET}/forget", headers=headers, json={"event_ids": [event_id]},
+            )
+            assert response.status_code == 200
+            assert (signal() is not None) == (manual or event_id == event_a)
+
+
+def test_old_habit_database_can_learn_and_forget_after_upgrade(tmp_path):
+    root = tmp_path / "memory"
+    store = MemoryStore(root, [_RID])
+    with store._connect(_RID) as db:
+        db.execute("DROP TABLE learned_habits")
+        db.execute("""CREATE TABLE learned_habits (
+            robot_id TEXT NOT NULL, key TEXT NOT NULL, value_json TEXT NOT NULL,
+            source TEXT NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY (robot_id, key)
+        )""")
+        db.execute(
+            "INSERT INTO learned_habits VALUES (?, 'tempo', '3', 'manual', 10)",
+            (_RID,),
+        )
+    upgraded = MemoryStore(root, [_RID])
+    upgraded.record_outcome(
+        _RID, event_id="note", chosen_action="speak", outcome="spoken", cue="hi",
+    )
+    upgraded.attach_outcome_feedback(_RID, event_id="note", feedback="helpful")
+    assert _signal(upgraded) == {"signal": "positive", "event_id": "note"}
+    reopened = MemoryStore(root, [_RID])
+    reopened.forget_linked_context(_RID, event_ids=("note",))
+    assert {h.key: h.value for h in reopened.list_habits(_RID)} == {"tempo": 3}
