@@ -15,6 +15,7 @@ const scenario = process.argv[1];
 const html = fs.readFileSync(0, 'utf8');
 const elements = new Map();
 const recognizers = [];
+const windowEvents = new Map();
 const permissionPosts = [];
 const turnPosts = [];
 const tick = () => new Promise(setImmediate);
@@ -51,7 +52,10 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
     querySelector: s => ({content: s.includes('csrf') ? 'csrf' : 'robot-01'}),
   },
   navigator: {language: 'en-US'},
-  window: {SpeechRecognition, addEventListener() {}, setTimeout(fn) { poll = fn; }},
+  window: {
+    SpeechRecognition, setTimeout(fn) { poll = fn; },
+    addEventListener(name, handler) { windowEvents.set(name, handler); },
+  },
   crypto: {randomUUID: () => 'fixture'},
   async fetch(url, options) {
     if (url.endsWith('/state')) {
@@ -91,6 +95,16 @@ const click = id => element(id).onclick();
   const result = [{transcript: 'utterance captured before mute'}];
   result.isFinal = true;
   const late = recognizers[0].onresult({results: [result], resultIndex: 0});
+  if (scenario === 'pagehide') {
+    windowEvents.get('pagehide')();
+    assert.equal(recognizers[0].aborts, 1);
+    finishListen();
+    await late;
+    await recognizers[0].onresult({results: [result], resultIndex: 0});
+    assert.deepEqual(turnPosts, []);
+    console.log('recognizer checks completed');
+    return;
+  }
   const mute = click('micBtn');
   assert.equal(recognizers[0].aborts, 1);
   assert.equal(permissionPosts[0].next, false);
@@ -161,7 +175,7 @@ const click = id => element(id).onclick();
 
 @pytest.mark.parametrize(
     "scenario",
-    ["acknowledged", "failed_before_commit", "lost_after_commit", "superseded_enable"],
+    ["acknowledged", "failed_before_commit", "lost_after_commit", "superseded_enable", "pagehide"],
 )
 def test_virtual_recognizer_mute_blocks_new_starts_until_explicit_enable(scenario: str):
     node = shutil.which("node")

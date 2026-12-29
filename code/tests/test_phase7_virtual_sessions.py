@@ -1070,7 +1070,8 @@ async def test_ui_real_speaker_only_confirms_current_playback(tmp_path, monkeypa
             for path in ("listen", "quiet", "stop", None):
                 interrupt = path is not None
                 ready.clear()
-                say = asyncio.create_task(speaker.say(robot, "Test"))
+                utterance = f"reminder-{path}"
+                say = asyncio.create_task(speaker.say(robot, "Test", utterance_id=utterance))
                 await ready.wait()
                 key = (await client.get(api + "/state")).json()["playback_key"]
                 assert key and not speaker.last_playback_confirmed_for(robot.id)
@@ -1095,6 +1096,10 @@ async def test_ui_real_speaker_only_confirms_current_playback(tmp_path, monkeypa
                 assert ack.status_code == (409 if interrupt else 200)
                 await say
                 assert speaker.last_playback_confirmed_for(robot.id) is not interrupt
+                assert speaker.last_playback_confirmed_for(
+                    robot.id, utterance_id=utterance,
+                ) is not interrupt
+                assert not speaker.last_playback_confirmed_for(robot.id, utterance_id="other")
                 assert (await client.post(url, headers=hdr, json=done)).status_code == 409
 
 
