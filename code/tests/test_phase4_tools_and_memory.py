@@ -713,13 +713,14 @@ async def test_single_outcome_feedback_scoped_review_and_forget_revocation(tmp_p
         rev1 = mem.save_behavior_revision(
             "robot-01", 0, character="Playful Pip", preferences=("concise",), note="init",
         )
+        now = time.time()
         out_a = mem.record_outcome(
             "robot-01", revision=rev1.revision, event_id="ev_rev_1",
-            cue="PRIVATE_CUE_ALPHA", chosen_action="speak", outcome="spoken",
+            cue="PRIVATE_CUE_ALPHA", chosen_action="speak", outcome="spoken", now=now - 117,
         )
         out_b = mem.record_outcome(
             "robot-01", revision=rev1.revision, event_id="ev_rev_1",
-            cue="PRIVATE_CUE_BETA", chosen_action="express", outcome="suppressed",
+            cue="PRIVATE_CUE_BETA", chosen_action="express", outcome="suppressed", now=now - 449,
         )
         mem.save_behavior_revision(
             "robot-01", rev1.revision, character="Calm Pip", preferences=("calm",), note="v2",
@@ -745,43 +746,77 @@ async def test_single_outcome_feedback_scoped_review_and_forget_revocation(tmp_p
             assert det.json()["settings_at_turn"]["revision"] == 1
             assert det.json()["current_settings_revision"] == 2
 
-            # Remote scoped review returns fictional_only payload with ZERO private markers.
-            sel_r = await client.post(
-                "/v1/pet/robot-01/review-selection",
-                headers=op_hdr,
-                json={"outcome_id": out_a.id, "remote_inference": True},
-            )
-            sel_r_id = sel_r.json()["selection_id"]
-            rev_r = await client.get(f"/v1/review/{sel_r_id}", headers=tool_hdr)
-            assert rev_r.status_code == 200
-            raw_text = rev_r.text
-            assert rev_r.json()["fictional_only"] is True
-            assert "PRIVATE_CUE_ALPHA" not in raw_text
-            assert "PRIVATE_CUE_BETA" not in raw_text
-            assert "robot-01" not in raw_text
-            assert "good catch" not in raw_text
+            # A local review remains selected to the exact outcome, not its sibling.
+            path = "/v1/pet/robot-01/review-selection"
+            local_ids = []
+            for row, feedback in ((out_a, "good catch"), (out_b, None)):
+                selection = await client.post(
+                    path, headers=op_hdr, json={"outcome_id": row.id},
+                )
+                assert selection.status_code == 200, selection.text
+                local_ids.append(selection.json()["selection_id"])
+                review = await client.get(
+                    f"/v1/review/{local_ids[-1]}", headers=tool_hdr,
+                )
+                assert review.status_code == 200, review.text
+                actual = review.json()["outcome"]
+                assert (actual["id"], actual["cue"], actual["chosen_action"], actual["outcome"],
+                        actual["feedback"], actual["created_at"]) == (
+                    row.id, row.cue, row.chosen_action, row.outcome, feedback, row.created_at,
+                )
 
-            # Reject query param override attempts on scoped review.
-            bad_q = await client.get(
-                f"/v1/review/{sel_r_id}?list=1", headers=tool_hdr,
-            )
+            # Different real actions, ages and feedback must yield the same invented
+            # example for the operator; no tool-readable token or stored selection.
+            existing = {key: value.copy() for key, value in app.state.review_selections.items()}
+            previews = []
+            for row in (out_a, out_b):
+                preview = await client.post(
+                    path, headers=op_hdr, json={"outcome_id": row.id, "remote_inference": True},
+                )
+                assert preview.status_code == 200, preview.text
+                body = preview.json()
+                assert body["fictional_only"] and body["read_only"]
+                assert set(body) == {"fictional_only", "read_only", "replay", "owner_guidance"}
+                assert "relative_age_s" not in preview.text
+                assert all(marker not in preview.text for marker in (
+                    out_a.id, out_b.id, "ev_rev_1", "robot-01", "PRIVATE_CUE_ALPHA",
+                    "PRIVATE_CUE_BETA", "good catch", "Playful Pip", "Calm Pip",
+                ))
+                assert "review" in body["owner_guidance"].lower()
+                assert "edit" in body["owner_guidance"].lower()
+                assert "share" in body["owner_guidance"].lower()
+                events = body["replay"]["events"]
+                assert [event["kind"] for event in events] == [
+                    "observation", "tool", "decision", "playback",
+                ]
+                assert [event["relative_time_s"] for event in events] == sorted(
+                    event["relative_time_s"] for event in events
+                )
+                assert events[1]["outcome"] and events[3]["outcome"]
+                previews.append(body)
+            assert previews[0] == previews[1]
+            assert app.state.review_selections == existing
+            assert (await client.post(
+                path, headers=tool_hdr, json={"outcome_id": out_a.id, "remote_inference": True},
+            )).status_code == 403
+            assert (await client.post(
+                path, headers=op_hdr, json={"outcome_id": "unknown", "remote_inference": True},
+            )).status_code == 404
+
+            # Reject query param override attempts on the existing local capability.
+            bad_q = await client.get(f"/v1/review/{local_ids[0]}?list=1", headers=tool_hdr)
             assert bad_q.status_code == 403
 
-            # Forget revokes active selection and blocks late writes.
-            sel_l = await client.post(
-                "/v1/pet/robot-01/review-selection",
-                headers=op_hdr,
-                json={"outcome_id": out_a.id, "remote_inference": False},
-            )
-            sel_l_id = sel_l.json()["selection_id"]
+            # Forget revokes each actual local selection and blocks late writes.
             fg = await client.post(
                 "/v1/pet/robot-01/forget",
                 headers=op_hdr,
                 json={"event_ids": ["ev_rev_1"]},
             )
             assert fg.status_code == 200
-            revoked = await client.get(f"/v1/review/{sel_l_id}", headers=tool_hdr)
-            assert revoked.status_code == 410
+            for selection_id in local_ids:
+                revoked = await client.get(f"/v1/review/{selection_id}", headers=tool_hdr)
+                assert revoked.status_code == 410
 
 
 # --- Step 4.13: approach enforces max_steps 1..12 and never authorizes pickup ---
