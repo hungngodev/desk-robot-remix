@@ -400,10 +400,12 @@ def _render_ui_html(
       ['{permission_label}', micOpen, st.mac_mic ?? (micOpen ? 'allowed' : 'off')],
       ['motion', st.motion_enabled, st.motion_enabled ? 'on' : 'off'],
       ['quiet', st.quiet, st.quiet ? 'quiet' : 'open'],
-      ['vision', m.vision_available, m.vision_available ? 'ready' : 'off'],
+      ['vision model', m.vision_available ? null : false,
+        m.vision_available ? 'configured (not checked)' : 'off'],
     ];
     document.getElementById('indicators').innerHTML = pills.map(
-      ([k, on, txt]) => `<span class="pill ${{on ? 'on' : 'off'}}">${{k}}: ${{txt}}</span>`
+      ([k, on, txt]) =>
+        `<span class="pill${{on === null ? '' : on ? ' on' : ' off'}}">${{k}}: ${{txt}}</span>`,
     ).join('');
   }}
 
@@ -456,6 +458,13 @@ def _render_ui_html(
       const out = await postJson('/turn', {{ text, event_id: eventId }});
       if (current !== turnId) return;
       addLog(curState.name || 'Pip', out.text || '(' + out.action + ')', out.active_target || '');
+      if (Array.isArray(out.tool_results) && out.tool_results.some(r =>
+        r?.name === 'look' && r.ok === false && r.status === 'failed'
+      )) {{
+        addLog('System',
+          'Look could not complete. Check the camera view and '+
+          'the configured local vision model.', '');
+      }}
       await refresh();
     }} catch (err) {{
       if (current === turnId) addLog('System', String(err.message), 'turn failed');

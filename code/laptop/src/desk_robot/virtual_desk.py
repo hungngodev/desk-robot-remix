@@ -8,7 +8,9 @@ brain inputs. Never grants physical motor or charging authority.
 
 from __future__ import annotations
 
+import asyncio
 import math
+import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
@@ -21,7 +23,7 @@ from PIL import Image, ImageDraw
 from .command_framing import drive_arguments, expected_ack, validate_command
 from .object_detector import DetectorFrame
 from .spatial_capture import VerifiedStationaryCapture, capture_stationary_frame
-from .spatial_pose import PoseFence
+from .spatial_pose import PoseError, PoseFence, PoseReceipt
 from .transport import HeadError
 from .vision import Detection, SceneChange
 
@@ -398,6 +400,10 @@ class VirtualDeskWorld:
         self.wheel_stalled = bool(stalled)
 
     def set_lifted(self, lifted: bool) -> None:
+        if lifted and not self.lifted_off_desk:
+            # Relocation retires the old frame even if no one reads while lifted.
+            self.origin += 1
+            self.world_epoch += 1
         self.lifted_off_desk = bool(lifted)
         if lifted:
             self.armed = False
@@ -687,6 +693,8 @@ class VirtualDeskHead:
         self.expression_style: dict[str, object] | None = None
         self.commands: list[str] = []
         self._pose_seq = 0
+        self.pose_fence = PoseFence(robot_id)
+        self._pose_lock = asyncio.Lock()
         self._camera_seq = 0
         self._aux_seq = 0
         self._last_camera_us = 0
@@ -781,6 +789,40 @@ class VirtualDeskHead:
             "xy_quality": "unavailable" if lifted else "valid",
             "head_boot": self.world.head_boot,
         }
+
+    async def pose_status(self) -> PoseReceipt:
+        """Admit the actual virtual body sample through the normal pose decoder."""
+        async with self._pose_lock:
+            started_at = time.monotonic()
+            generation = self.pose_fence.generation
+            previous = self.pose_fence.last
+            try:
+                self.sync_world()
+                if (
+                    self._clock is not None and previous is not None
+                    and previous.body_boot == self.world.body_boot
+                    and previous.sample_us == self.world.clock.now_us
+                ):
+                    # Interactive physics advances in milliseconds. Wait for the
+                    # next real tick, never advance the source clock to pass the fence.
+                    await asyncio.sleep(0.001)
+                data = await self.pose()
+            except (Exception, asyncio.CancelledError):
+                self.pose_fence.invalidate("pose_transport_unavailable")
+                raise
+            if (
+                previous is not None and data["body_boot"] == previous.body_boot
+                and data["sample_us"] == previous.sample_us
+            ):
+                self.pose_fence.invalidate("pose_sample_not_advanced")
+                raise HeadError("Pose sample has not advanced")
+            try:
+                return self.pose_fence.observe(
+                    data, time.monotonic(), request_started_at=started_at,
+                    expected_generation=generation,
+                )
+            except PoseError as exc:
+                raise HeadError(f"Rejected pose receipt: {exc}") from exc
 
     async def aux_status(self) -> dict[str, object]:
         self.sync_world()
