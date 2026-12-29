@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from desk_robot.api import _tool_receipt_message, create_app
+from desk_robot.api_memory_mutations import create_memory_mutation_owner
 from desk_robot.api_memory_routes import (
     register_memory_routes,
     register_voice_context_route,
@@ -689,7 +690,10 @@ async def test_memory_commit_invalidation_barrier_and_agm_belief_revision(tmp_pa
         room_station_context_enabled=False,
         room_station_consent_generation=0,
     )
-    register_memory_routes(app, settings, operator=lambda: None)
+    register_memory_routes(
+        app, settings, operator=lambda: None,
+        apply_mutation=create_memory_mutation_owner(app, settings),
+    )
     register_voice_context_route(
         app,
         settings,
