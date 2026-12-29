@@ -2538,6 +2538,8 @@ class MemoryStore:
         placeholders = ",".join("?" for _ in unique_ids)
         excluded_kinds = FICTIONAL_MEMORY_KINDS + PEER_MEMORY_KINDS
         kind_placeholders = ",".join("?" for _ in excluded_kinds)
+        # Feedback is authorized in an earlier transaction. Once the replay
+        # fence seals, an unlisted retained episode may already be forgotten.
         qualified = [
             row[0]
             for row in db.execute(
@@ -2549,8 +2551,12 @@ class MemoryStore:
                        AND NOT EXISTS (
                          SELECT 1 FROM deleted_episode_ids d
                           WHERE d.event_id = memories.event_id
-                       )""",
-                (*unique_ids, robot_id, *excluded_kinds),
+                       )
+                       AND (? <> 'operator_feedback' OR EXISTS (
+                         SELECT 1 FROM deletion_fence_guard
+                          WHERE singleton=1 AND writes_sealed=0
+                       ))""",
+                (*unique_ids, robot_id, *excluded_kinds, predicate),
             ).fetchall()
         ]
         if not qualified:
@@ -4254,6 +4260,31 @@ class MemoryStore:
                    AND (cue <> '' OR feedback IS NOT NULL)""",
             (robot_id, *clean_ids),
         ).rowcount
+        # Linked-only forgetting retires feedback, not the retained episode's
+        # independently witnessed facts. Count remaining exact source links
+        # before removing them, preserving the episode-delete status contract.
+        db.execute(
+            f"""WITH feedback_support AS (
+                   SELECT s.fact_key, SUM(s.event_id NOT IN ({marks})) AS remaining
+                     FROM semantic_fact_sources s JOIN semantic_facts f USING (fact_key)
+                    WHERE f.predicate='operator_feedback' AND f.status='active'
+                    GROUP BY s.fact_key HAVING remaining < COUNT(*)
+                 )
+                 UPDATE semantic_facts
+                    SET observation_count=CASE WHEN remaining > 0 THEN remaining
+                                               ELSE observation_count END,
+                        status=CASE WHEN remaining = 0 THEN 'forgotten' ELSE status END
+                   FROM feedback_support
+                  WHERE semantic_facts.fact_key=feedback_support.fact_key""",
+            clean_ids,
+        )
+        db.execute(
+            f"""DELETE FROM semantic_fact_sources
+                 WHERE event_id IN ({marks}) AND fact_key IN (
+                    SELECT fact_key FROM semantic_facts WHERE predicate='operator_feedback'
+                 )""",
+            clean_ids,
+        )
         return {
             "ideas_deleted": ideas_deleted,
             "intents_removed": intents_removed,
