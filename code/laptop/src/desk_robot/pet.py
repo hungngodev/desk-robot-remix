@@ -3170,8 +3170,15 @@ class PetController:
             state.suppress_initiative("insufficient_grounded_context")
             return False
         if change.kind != _ACTIVITY_RECONSIDERATION_KIND:
+            # Camera and body cues belong to the admitted head; external sound
+            # reports do not become virtual merely because the pet's body is.
+            cue_source = None
+            if not camera_derived and change.kind in SOUND_EVENT_KINDS:
+                cue_source = EXTERNAL_SOUND_REPORT
+            elif camera_derived or change.kind in _PHYSICAL_INITIATIVE_KINDS:
+                cue_source = getattr(self.heads.get(robot_id), "provenance_source", None)
             self._maybe_schedule_standing_intent_match(
-                robot_id, change.description, event_id=camera_episode_id,
+                robot_id, change.description, event_id=camera_episode_id, cue_source=cue_source,
             )
         if not self.voice_monitor_ready:
             state.suppress_initiative("voice_monitor_unavailable")
