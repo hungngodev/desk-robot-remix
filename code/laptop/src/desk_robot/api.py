@@ -454,11 +454,17 @@ def create_app(
         ):
             raise HTTPException(409, message)
 
-    def remember_tool_context(owner, robot_id: str, kind: str, summary: str) -> bool:
+    def remember_tool_context(
+        owner, robot_id: str, kind: str, summary: str | None, *, aux_receipt=None,
+    ) -> bool:
         if owner is None:
             return False
         current_tool_context(owner, robot_id, "Voice tool result superseded")
         visual = owner[0]
+        if aux_receipt is not None:
+            return visual.hub.remember_tool(
+                robot_id, kind, None, aux_receipt["received_at"], aux_receipt=aux_receipt,
+            )
         visual.hub.remember_tool(robot_id, kind, summary, time.monotonic())
         return True
 

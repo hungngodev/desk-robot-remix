@@ -35,9 +35,10 @@ def routes():
         if not state.authorized:
             raise HTTPException(401, "Denied")
 
-    def remember(owner, robot_id, kind, summary):
+    def remember(owner, robot_id, kind, summary, *, aux_receipt=None):
         if state.admit:
-            state.receipts.append((owner, robot_id, kind, summary))
+            state.receipts.append((owner, robot_id, kind,
+                                   aux_receipt if aux_receipt is not None else summary))
         return state.admit
 
     head.status = status
@@ -86,10 +87,14 @@ def test_aux_rejected_receipt_does_not_retire_boot_or_consume_combined_sample(ro
         state.admit = True
         assert client.get(url).status_code == 200
         assert len(state.receipts) == 1
-        assert state.receipts[0][3] == (
-            "SHT41 local temp_centi=2312, humidity_centi=4420, seq=12, age_ms=1; "
-            "BMP280 local pressure_pa=101325, seq=21, age_ms=1; raw local probe, not calibrated"
-        )
+        receipt = state.receipts[0][3]
+        assert receipt["data"] == {
+            "sht41": {"temp_centi": 2312, "rh_centi": 4420},
+            "bmp280": {"pressure_pa": 101325, "physically_verified": False},
+        }
+        assert receipt["source"] == "virtual_read_only_aux_status"
+        assert 0.001 <= receipt["climate_age_s"] < 1.0
+        assert 0.001 <= receipt["pressure_age_s"] < 2.0
         state.admit = False
         payload["force"]["boot_id"] = payload["proximity"]["boot_id"] = 8
         assert client.get(url).status_code == 200
@@ -98,7 +103,7 @@ def test_aux_rejected_receipt_does_not_retire_boot_or_consume_combined_sample(ro
         payload["climate"]["seq"] += 1
         assert client.get(url).status_code == 200
         assert len(state.receipts) == 2
-        assert "SHT41" in state.receipts[-1][3] and "BMP280" not in state.receipts[-1][3]
+        assert set(state.receipts[-1][3]["data"]) == {"sht41"}
 
 
 def test_aux_power_validation_precedes_receipt_and_preserves_error(routes):

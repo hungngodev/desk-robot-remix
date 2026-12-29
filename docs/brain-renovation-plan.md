@@ -16,6 +16,7 @@ The [current signal flow](./BRAIN.md#what-pip-can-tell-from-a-tap-a-sound-and-tw
 
 | What to exercise | Executable examples | What the examples leave open |
 | --- | --- | --- |
+| [3D desk](../code/README.md#inspect-the-3d-desk), camera isolation and restart | [Onboard and operator images](../code/tests/test_desk_lab.py) and [sensor cadence](../code/tests/test_virtual_sensor_parity.py) | Contact dynamics, true optics, electrical limits and fitted calibration |
 | Startup, interruption, agency and Quiet | [S01–S04](../code/tests/test_phase7_virtual_sessions.py) and [voice decisions](../code/tests/test_phase3_voice_and_initiative.py) | Natural timing, personality and barge-in with a real local model, microphone and speaker |
 | Private recall, delivery, forgetting, protocol and concurrent tools | [S05–S08](../code/tests/test_phase7_virtual_sessions.py) and [tool calls](../code/tests/test_phase4_tools_and_memory.py) | Real provider tool choice, uncertain spoken delivery, authentic timing of fitted sensors |
 | Finding, moving, handling and docking | [S09–S12](../code/tests/test_phase7_virtual_sessions.py) and [desk and handoff](../code/tests/test_phase5_virtual_desk_and_handoff.py) | Detector benchmarks, measured traction, grip, braking and charging |

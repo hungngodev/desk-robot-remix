@@ -1,6 +1,7 @@
 """Operator feedback selects one current outcome before learning from it."""
 
 import asyncio
+import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
@@ -101,7 +102,7 @@ async def test_completed_simulated_reply_preserves_feedback_learning(
         assert result.status_code == 200 and result.json()["action"] == "speak"
         assert speaker.spoken == [(_RID, "I can help with that.")]
         [row] = [r for r in rt.memory.list_outcomes(_RID) if r.event_id == event_id]
-        assert row.outcome == "spoken"
+        assert row.outcome == "spoken_confirmed"
         payload = {"event_id": event_id, "feedback": feedback}
         if select_outcome:
             payload["outcome_id"] = row.id
@@ -121,8 +122,12 @@ async def test_feedback_requires_selected_effect_but_keeps_operator_annotation(f
         displayed = mem.record_outcome(
             _RID, event_id=ev, cue="Expression", chosen_action="express", outcome="displayed",
         )
+        submitted = mem.record_outcome(
+            _RID, event_id=ev, cue="Sent speech", chosen_action="speak", outcome="spoken",
+        )
         other = mem.record_outcome(
-            "robot-02", event_id=ev, cue="Speech", chosen_action="speak", outcome="spoken",
+            "robot-02", event_id=ev, cue="Speech", chosen_action="speak",
+            outcome="spoken_confirmed",
         )
 
         async def submit(outcome_id=None, feedback="Helpful"):
@@ -143,6 +148,9 @@ async def test_feedback_requires_selected_effect_but_keeps_operator_annotation(f
         assert mem.get_outcome(_RID, muted.id).feedback == "Helpful"
         assert mem.get_outcome(_RID, displayed.id).feedback is None
         assert _signal(mem) is None
+        assert (await submit(submitted.id)).json()["updated"] == 1
+        assert mem.get_outcome(_RID, submitted.id).feedback == "Helpful"
+        assert _signal(mem) is None
         assert (await submit(displayed.id, "Not helpful")).json()["updated"] == 1
         assert mem.get_outcome(_RID, muted.id).feedback == "Helpful"
         assert mem.get_outcome(_RID, displayed.id).feedback == "Not helpful"
@@ -160,7 +168,7 @@ async def test_retired_outcome_is_neither_annotated_nor_learned(
         mem = rt.memory
         now = time.time()
         row = mem.record_outcome(
-            _RID, event_id=ev, cue="Speech", chosen_action="speak", outcome="spoken",
+            _RID, event_id=ev, cue="Speech", chosen_action="speak", outcome="spoken_confirmed",
             now=now - 8 * 86400 if retired == "expired" else now,
         )
         if retired == "forgotten":
@@ -188,7 +196,7 @@ def test_forgetting_feedback_retires_habit(feedback_app, monkeypatch, route, exp
             source_robot=_RID, witnessed=True,
         )
         outcome = store.record_outcome(
-            _RID, event_id=event_id, chosen_action="speak", outcome="spoken", cue="hello",
+            _RID, event_id=event_id, chosen_action="speak", outcome="spoken_confirmed", cue="hello",
         )
         payload = {"event_id": event_id, "feedback": "thanks!"}
         if explicit:
@@ -235,7 +243,7 @@ def test_forgetting_feedback_retires_habit(feedback_app, monkeypatch, route, exp
                 assert pending.result(timeout=4) == 1
 
         assert all(h.key != "feedback_signal" for h in store.list_habits(_RID))
-        _, _, habits, _ = load_effective_behavior(runtime.pet, _RID)
+        _, _, habits, _, _ = load_effective_behavior(runtime.pet, _RID)
         assert all(h["key"] != "feedback_signal" for h in habits)
 
 
@@ -247,7 +255,8 @@ def test_forget_preserves_replacement_feedback_habit(feedback_app, manual):
         store = app.state.runtime.memory
         for event_id in [event_a, event_b]:
             store.record_outcome(
-                _RID, event_id=event_id, chosen_action="speak", outcome="spoken", cue="hello",
+                _RID, event_id=event_id, chosen_action="speak",
+                outcome="spoken_confirmed", cue="hello",
             )
             response = client.post(
                 f"{_PET}/feedback", headers=headers,
@@ -300,7 +309,7 @@ async def test_sealed_episode_store_rejects_feedback_after_forget(
             )
             rows[robot_id, event_id] = mem.record_outcome(
                 robot_id, event_id=event_id, cue="helpful response",
-                chosen_action="speak", outcome="spoken",
+                chosen_action="speak", outcome="spoken_confirmed",
             )
 
         async def feedback(robot_id, event_id, text="Helpful"):
@@ -360,6 +369,110 @@ async def test_sealed_episode_store_rejects_feedback_after_forget(
         assert _signal(mem) == {"signal": "uncertain"}
 
 
+def test_confirmed_style_and_record_share_the_same_event_transaction(tmp_path):
+    store = MemoryStore(tmp_path / "memory", [_RID])
+    recorded = store.record_outcome(
+        _RID, event_id="confirmed-a", cue="human:directed", chosen_action="speak",
+        outcome="spoken_confirmed", confirmed_style_role="human",
+        confirmed_style_order=store.capture_response_style_order(_RID),
+    )
+    prior = store.list_habits(_RID)
+    assert len(prior) == 1 and prior[0].updated_at == recorded.created_at
+    assert prior[0].value == {"role": "human", "outcome": "spoken"}
+    with pytest.raises(sqlite3.IntegrityError):
+        store.record_outcome(
+            _RID, event_id="refused-b", cue="observation:event", chosen_action="speak",
+            outcome="spoken_confirmed", confirmed_style_role="observation", outcome_id=recorded.id,
+            confirmed_style_order=store.capture_response_style_order(_RID),
+        )
+    assert store.list_habits(_RID) == prior
+    assert store.list_outcomes(_RID) == [recorded]
+    # Link deletion wins inside the same transaction; the prior habit is safe.
+    store.forget_linked_context(_RID, event_ids=("forgotten-c",))
+    with pytest.raises(ValueError, match="Event was forgotten"):
+        store.record_outcome(
+            _RID, event_id="forgotten-c", cue="human:directed", chosen_action="speak",
+            outcome="spoken_confirmed", confirmed_style_role="human",
+            confirmed_style_order=store.capture_response_style_order(_RID),
+        )
+    assert store.list_habits(_RID) == prior
+    # Eventless check-in diagnostics are valid, but cannot authorize learning.
+    with pytest.raises(ValueError, match="Confirmed response style"):
+        store.record_outcome(
+            _RID, cue="checkin", chosen_action="speak", outcome="spoken_confirmed",
+            confirmed_style_role="human",
+            confirmed_style_order=store.capture_response_style_order(_RID),
+        )
+    assert store.list_habits(_RID) == prior
+    store.forget_linked_context(_RID, event_ids=("confirmed-a",))
+    assert not store.list_habits(_RID)
+
+
+def test_response_style_order_uses_durable_floor_not_wall_time(tmp_path):
+    peer = "robot-02"
+    root = tmp_path / "memory"
+    store = MemoryStore(root, [_RID, peer])
+    now = time.time()
+
+    def record(memory, robot, event, role, order, stamp):
+        return memory.record_outcome(
+            robot, event_id=event, cue=f"{role}:directed", chosen_action="speak",
+            outcome="spoken_confirmed", confirmed_style_role=role,
+            confirmed_style_order=order, now=stamp,
+        )
+
+    def style(memory, robot=_RID):
+        return next(
+            (habit for habit in memory.list_habits(robot) if habit.key == "last_response_style"),
+            None,
+        )
+
+    peer_order = store.capture_response_style_order(peer)
+    record(store, peer, "peer-confirmed", "human", peer_order, now)
+    peer_before = style(store, peer)
+    a = store.capture_response_style_order(_RID)
+    b = store.capture_response_style_order(_RID)
+    record(store, _RID, "newer-b", "human", b, now)
+    before = style(store)
+    record(store, _RID, "older-a", "observation", a, now + 1)
+    assert style(store) == before  # Later accounting time does not supersede a newer ACK.
+    c = store.capture_response_style_order(_RID)
+    d = store.capture_response_style_order(_RID)
+    record(store, _RID, "newer-d", "initiative", d, now - 1)
+    assert style(store).value["role"] == "initiative"  # Wall clock went backwards.
+    store.forget_linked_context(_RID, event_ids=("newer-d",))
+    assert style(store) is None
+    historic = record(store, _RID, "older-c", "observation", c, now + 2)
+    assert store.get_outcome(_RID, historic.id) == historic
+    assert style(store) is None  # Forgetting current style never revives an older pending style.
+    e = store.capture_response_style_order(_RID)
+    assert store.reset_habits(_RID) == 0
+    record(store, _RID, "older-e", "observation", e, now + 3)
+    assert style(store) is None
+    fresh = store.capture_response_style_order(_RID)
+    record(store, _RID, "fresh-f", "human", fresh, now)
+    manual = store.set_habit(_RID, "last_response_style", {"role": "manual"}, source="operator")
+    store.forget_linked_context(_RID, event_ids=("fresh-f",))
+    assert style(store) == manual and style(store, peer) == peer_before
+    store.save_manual_quiet(_RID, True, can_commit=lambda: True)
+    assert store.save_input_permissions(_RID, False, True, can_commit=lambda _field: True) == (
+        False, True,
+    )
+    with store._connect(_RID) as db:
+        floor, = db.execute(
+            "SELECT response_style_order FROM pet_settings WHERE singleton=1",
+        ).fetchone()
+    reopened = MemoryStore(root, [_RID, peer])
+    assert reopened.initial_manual_quiet == {_RID}
+    assert reopened.initial_input_permissions[_RID] == (False, True)
+    assert style(reopened) == manual and style(reopened, peer) == peer_before
+    later = reopened.capture_response_style_order(_RID)
+    assert later > floor
+    record(reopened, _RID, "fresh-after-reopen", "human", later, now)
+    assert style(reopened).value == {"role": "human", "outcome": "spoken"}
+    assert style(reopened, peer) == peer_before
+
+
 def test_old_habit_database_can_learn_and_forget_after_upgrade(tmp_path):
     root = tmp_path / "memory"
     store = MemoryStore(root, [_RID])
@@ -375,7 +488,7 @@ def test_old_habit_database_can_learn_and_forget_after_upgrade(tmp_path):
         )
     upgraded = MemoryStore(root, [_RID])
     upgraded.record_outcome(
-        _RID, event_id="note", chosen_action="speak", outcome="spoken", cue="hi",
+        _RID, event_id="note", chosen_action="speak", outcome="spoken_confirmed", cue="hi",
     )
     upgraded.attach_outcome_feedback(_RID, event_id="note", feedback="helpful")
     assert _signal(upgraded) == {"signal": "positive", "event_id": "note"}

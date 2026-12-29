@@ -11,9 +11,9 @@ import httpx
 import pytest
 from desk_robot import cli
 from desk_robot.api import create_app
-from desk_robot.config import load_settings
+from desk_robot.config import RobotConfig, Settings, load_settings
 from desk_robot.runtime import Runtime
-from desk_robot.simulator import SimulatedSpeaker
+from desk_robot.simulator import SimulatedChat, SimulatedSpeaker
 from desk_robot.speech_adapters import OllamaChat
 from fastapi.testclient import TestClient
 
@@ -66,7 +66,7 @@ def _exercise_pet_routes(client, store, robot_id, headers):
         cue="stale", now=now - 8 * 86_400,
     )
     store.record_outcome(
-        robot_id, event_id="evt_recent", chosen_action="speak", outcome="spoken",
+        robot_id, event_id="evt_recent", chosen_action="speak", outcome="spoken_confirmed",
         cue="fresh", now=now - 60,
     )
     with pytest.raises(ValueError, match="raw media"):
@@ -407,6 +407,76 @@ async def _open_configured_behavior(tmp_path, monkeypatch, character, prefs, mod
             yield client
 
 
+@pytest.mark.parametrize("options", [
+    ["--backoff-enabled", "false"],
+    ["--dedup-window-s", "0"],
+    ["--max-utterance-chars", "22"],
+    ["--activity-interval-s", "30"],
+    ["--note", ""],
+    ["--note", "change constraints"],
+])
+def test_pet_constraints_write_flags_without_revision_fail_before_request(
+    options, monkeypatch, capsys,
+):
+    monkeypatch.setattr("sys.argv", ["desk-robot", "pet", "constraints", "robot-01", *options])
+
+    def unexpected_settings(*_args, **_kwargs):
+        pytest.fail("Constraint write must be rejected before loading settings or making a request")
+
+    monkeypatch.setattr(cli, "load_settings", unexpected_settings)
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+    assert error.value.code == 2
+    output = capsys.readouterr()
+    assert "--expected-revision" in output.err
+    assert not output.out
+
+
+async def test_pet_constraints_read_and_revisioned_full_replacement(tmp_path, monkeypatch):
+    app, robot, headers = _build_pet_app(tmp_path, monkeypatch)
+    parser = cli._build_parser()
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test", headers=headers,
+        ) as client,
+    ):
+        async def command(*options):
+            return await cli._request_pet(
+                client, parser.parse_args(["pet", "constraints", robot, *options]),
+            )
+
+        assert (await command())["revision"] == 0
+        seeded = await command(
+            "--expected-revision", "0", "--backoff-enabled", "true",
+            "--dedup-window-s", "12", "--max-utterance-chars", "80",
+            "--activity-interval-s", "30",
+        )
+        assert seeded["revision"] == 1
+        assert seeded["constraints"] == {
+            "backoff_enabled": True, "dedup_window_s": 12.0,
+            "max_utterance_chars": 80, "activity_interval_s": 30.0,
+        }
+        assert await command() == seeded
+        updated = await command("--expected-revision", "1", "--max-utterance-chars", "22")
+        assert updated["revision"] == 2
+        assert updated["constraints"] == {
+            "backoff_enabled": False, "dedup_window_s": 0.0,
+            "max_utterance_chars": 22, "activity_interval_s": None,
+        }
+        with pytest.raises(httpx.HTTPStatusError) as stale:
+            await command("--expected-revision", "1")
+        assert stale.value.response.status_code == 409
+        assert await command() == updated
+        cleared = await command("--expected-revision", "2", "--note", "")
+        assert cleared["revision"] == 3
+        assert cleared["constraints"] == {
+            "backoff_enabled": False, "dedup_window_s": 0.0,
+            "max_utterance_chars": None, "activity_interval_s": None,
+        }
+        assert await command() == cleared
+
+
 @pytest.mark.parametrize("first_change", ["character", "constraints"])
 async def test_configured_behavior_survives_first_edit_and_undo_zero(
     tmp_path, monkeypatch, first_change,
@@ -539,3 +609,71 @@ async def test_character_edit_does_not_post_an_unusable_profile(profile):
     async with httpx.AsyncClient(base_url="http://test", transport=transport) as c:
         with pytest.raises(ValueError, match="pet profile"):
             await cli._request_pet(c, args)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["foreign", "missing", "owned"])
+async def test_operator_delete_idea_respects_path_pet(tmp_path, tokens, monkeypatch, case):
+    monkeypatch.setenv("DESK_ROBOT_HEAD_02_TOKEN", "p" * 40)
+    settings = Settings(
+        mode="simulation",
+        virtual_interactive=False,
+        pet_autostart_enabled=False,
+        camera_enabled=False,
+        memory_dir=tmp_path / "memory",
+        robots=[
+            RobotConfig(id="robot-01", name="Pip", token_env="DESK_ROBOT_HEAD_01_TOKEN"),
+            RobotConfig(id="robot-02", name="Mochi", token_env="DESK_ROBOT_HEAD_02_TOKEN"),
+        ],
+    )
+    runtime = Runtime(settings, chat=SimulatedChat(), speaker=SimulatedSpeaker())
+    app = create_app(settings, runtime=runtime)
+    api = "/v1/pet/robot-01/ideas"
+    peer = "/v1/pet/robot-02/ideas"
+    headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app),
+            base_url="http://127.0.0.1",
+            trust_env=False,
+            headers=headers,
+        ) as operator,
+    ):
+        async def save(path, summary):
+            result = await operator.post(path, json={"summary": summary})
+            return result.raise_for_status().json()
+
+        async def rows(path):
+            result = await operator.get(path)
+            return {row["id"]: row for row in result.raise_for_status().json()["ideas"]}
+
+        owned = await save(api, "First pet thought")
+        foreign = await save(peer, "Second pet thought")
+        sibling = await save(peer, "Other retained second pet thought")
+        before_owned = await rows(api)
+        before_peer = await rows(peer)
+        assert before_owned == {owned["id"]: owned}
+        assert before_peer == {foreign["id"]: foreign, sibling["id"]: sibling}
+        requested_id = {
+            "owned": owned["id"],
+            "foreign": foreign["id"],
+            "missing": "idea_nonexistent",
+        }[case]
+        response = await operator.delete(f"{api}/{requested_id}")
+        after_owned = await rows(api)
+        after_peer = await rows(peer)
+        if case == "owned":
+            assert response.status_code == 200
+            assert response.json()["id"] == owned["id"]
+            assert response.json()["state"] == "dismissed"
+            assert not after_owned
+        else:
+            assert response.status_code == 404
+            assert response.json() == {"detail": "Active idea not found"}
+            assert after_owned == before_owned
+        assert after_peer == before_peer
+        # The peer remains controllable through its own path, not a global denial.
+        correct = await operator.delete(f"{peer}/{foreign['id']}")
+        assert correct.status_code == 200 and correct.json()["state"] == "dismissed"
+        assert await rows(peer) == {sibling["id"]: sibling}

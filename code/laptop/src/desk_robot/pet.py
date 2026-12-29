@@ -71,7 +71,13 @@ from .expression_policy import cooldown_pending as _cooldown_pending
 from .expression_policy import model_mood_event
 from .handling import HandlingGate
 from .mac_attention import collect_mac_attention
-from .memory import MemoryStore, MemoryWriteSealed, StandingIntent
+from .memory import (
+    BehaviorConstraints,
+    BehaviorProfile,
+    MemoryStore,
+    MemoryWriteSealed,
+    StandingIntent,
+)
 from .memory_worker import MemoryWriteBackpressure
 from .motion_authority import HostStopState
 from .observation_policy import receipt_age_is_current
@@ -105,6 +111,9 @@ from .pet_body import (
 )
 from .pet_body import (
     observe_touch as _body_observe_touch,
+)
+from .pet_body import (
+    sensor_source_allowed,
 )
 from .pet_camera import (
     CameraMultimodalAdapter as _CameraMultimodalAdapter,
@@ -175,9 +184,12 @@ from .proactive_brain import (
     TurnState,
 )
 from .sensor_event_contract import (
+    CLIMATE_SAMPLE_MAX_AGE_MS,
     DIRECT_INTERACTION_KINDS,
     EXTERNAL_SOUND_REPORT,
+    FUEL_SAMPLE_MAX_AGE_MS,
     PHYSICAL_INITIATIVE_KINDS,
+    PRESSURE_SAMPLE_MAX_AGE_MS,
     SENSOR_CURRENT_MAX_AGE_S,
     SOUND_EVENT_KINDS,
     TOUCH_BURST_WINDOW_S,
@@ -725,7 +737,7 @@ class PetController:
         self.mac_attention: dict[str, MacAttentionSignal] = {}
         self._manual_mac_attention_until: dict[str, float] = {}
         self._last_mac_attention_poll_at: float = -math.inf
-        self._synced_constraints: dict[str, Any] = {}
+        self._synced_constraints: dict[str, tuple[int, BehaviorConstraints] | None] = {}
         self._last_housekeeping_at: dict[str, float] = {}
         self._scheduled_quiet = quiet_hours_active(getattr(settings, "pet_quiet_hours", None))
         self._vision_lock = asyncio.Lock()
@@ -792,7 +804,7 @@ class PetController:
         self._cooldown_written_seq: int = 0
         self._stored_change_event_ids: OrderedDict[tuple[str, int], str] = OrderedDict()
         self._completed_turns: dict[str, dict[str, Any]] = {}
-        self._inflight_turns: dict[tuple[str, str], asyncio.Future[Any]] = {}
+        self._inflight_turns: dict[tuple[str, str], _pet_brain._TurnSettlement] = {}
         self._closed = False
         self._cooldown_persisted_known = False
         self._restore_fleet_cooldowns()
@@ -1667,9 +1679,8 @@ class PetController:
             state.touch_task = asyncio.create_task(
                 self._poll_touch(robot_id, state.generation)
             )
-        # Aux is a lower-priority read-only task. Never start it in simulation,
-        # and never let optional I2C responses gate the cliff-stop path.
-        if (self.settings.mode == "hardware"
+        # Keep read-only auxiliary polling independent of the cliff-stop path.
+        if (sensor_source_allowed(self, robot_id, self.heads[robot_id])
                 and callable(getattr(self.heads[robot_id], "aux_status", None))):
             state.aux_task = asyncio.create_task(
                 self._poll_aux(robot_id, state.generation)
@@ -2387,12 +2398,12 @@ class PetController:
         received_continuous_at: float | None = None,
         source_head: object | None = None,
     ) -> None:
-        """Record only real, fresh and optionally calibrated sensor transitions."""
+        """Admit fresh observations from the active body using the same sensor owners."""
         if received_at is None:
             received_at = time.monotonic()
             if received_continuous_at is None:
                 received_continuous_at = continuous_monotonic()
-        if self.settings.mode != "hardware":
+        if not sensor_source_allowed(self, robot_id, source_head, data):
             return
         data = validate_aux(data, robot_id)
         state = self.states[robot_id]
@@ -2415,6 +2426,14 @@ class PetController:
         changes = result.changes
         source_head = source_head if source_head is not None else self.heads.get(robot_id)
         source_boot = state.last_aux_boot_id
+        if self.settings.mode != "hardware":
+            # Virtual evidence cannot reserve physical retries or dispatch a dock job.
+            await self._publish_aux_changes(
+                robot_id, generation, changes, received_at,
+                received_continuous_at=received_continuous_at,
+                source_head=source_head, source_boot=source_boot,
+            )
+            return
         power = result.power
         fuel_boot = power.fuel_boot
         fuel_seq = power.fuel_seq
@@ -2684,7 +2703,7 @@ class PetController:
         received_cont = continuous_monotonic()
 
         def _body_request_elapsed_ms(end: tuple[float, float] | None = None) -> float:
-            if self.settings.mode != "hardware":
+            if not sensor_source_allowed(self, robot_id, source_head):
                 return 0.0
             elapsed_s = None
             if end is None or None not in (request_started_cont, *end):
@@ -2911,11 +2930,12 @@ class PetController:
         while not self._closed:
             override_interval = None
             for rid in self.states:
-                constraints = (
+                policy = (
                     self._synced_constraints[rid]
                     if rid in self._synced_constraints
                     else _pet_brain.load_behavior_constraints(self, rid)
                 )
+                constraints = policy[1] if policy is not None else None
                 val = getattr(constraints, "activity_interval_s", None)
                 if type(val) in (int, float) and val > 0:
                     override_interval = (
@@ -3602,7 +3622,7 @@ class PetController:
                 )
 
             climate = result.get("climate")
-            if novel("climate", climate, 1000):
+            if novel("climate", climate, CLIMATE_SAMPLE_MAX_AGE_MS):
                 if (type(climate.get("temp_centi")) is int
                         and -4500 <= climate["temp_centi"] <= 13000
                         and type(climate.get("rh_centi")) is int
@@ -3613,7 +3633,7 @@ class PetController:
                         "rh_centi": climate["rh_centi"],
                     }
             bmp = result.get("bmp280")
-            if novel("bmp280", bmp, 2000):
+            if novel("bmp280", bmp, PRESSURE_SAMPLE_MAX_AGE_MS):
                 if (bmp.get("present") is True
                         and type(bmp.get("chip_id")) is int
                         and bmp["chip_id"] == 0x58
@@ -3632,7 +3652,7 @@ class PetController:
                     "valid": power.get("fuel_valid"),
                     "seq": power.get("fuel_seq"),
                     "age_ms": power.get("fuel_age_ms"),
-                }, 500,
+                }, FUEL_SAMPLE_MAX_AGE_MS,
             ):
                 if (type(power.get("soc_centi")) is int
                         and 0 <= power["soc_centi"] <= 10000
@@ -3743,6 +3763,10 @@ class PetController:
         if "fuel_gauge" in selected:
             # Preserve the sample's spent lifetime, including the full HTTP read.
             receipt["fuel_age_s"] = result["power"]["fuel_age_ms"] / 1000 + transport_s
+        if "sht41" in selected:
+            receipt["climate_age_s"] = result["climate"]["age_ms"] / 1000 + transport_s
+        if "bmp280" in selected:
+            receipt["pressure_age_s"] = result["bmp280"]["age_ms"] / 1000 + transport_s
         return receipt
 
     async def _load_proactive_context(
@@ -4005,16 +4029,16 @@ class PetController:
             bind_room(timeline, context.interaction)
             row = next((item for item in timeline if item.get("channel") == "tool"
                         and item.get("kind") == "sensor_telemetry"), None)
-            fuel_cue = (
-                hub.fuel_cue(robot_id, row["source_at"], row["content"])
+            aux_cue = (
+                hub.aux_cue(robot_id, row["source_at"], row["content"])
                 if row is not None else None
             )
             has_sound = any(is_external_sound_report(item) for item in timeline)
-            if has_sound or fuel_cue is not None:
+            if has_sound or aux_cue is not None:
                 current_rows, interaction = timeline, context.interaction
 
                 def refresh_interaction() -> str:
-                    nonlocal current_rows, interaction, fuel_cue
+                    nonlocal current_rows, interaction, row, aux_cue
                     elapsed, _ = (
                         validate_elapsed_with_sleep(*timeline_clock)
                         if timeline_clock is not None else (None, None)
@@ -4029,13 +4053,15 @@ class PetController:
                                     or elapsed + (age_ms + 1) / 1000
                                     > SENSOR_CURRENT_MAX_AGE_S):
                                 continue
-                        if item is row and fuel_cue is not None:
-                            content = fuel_cue()
+                        if item is row and aux_cue is not None:
+                            content = aux_cue()
+                            if content is None:
+                                aux_cue = None
+                                continue
                             if content != item["content"]:
-                                fuel_cue = None
-                                if content is None:
-                                    continue
-                                item = {**item, "content": content}
+                                # Keep the original receipt recheck through
+                                # successive independent quantity expiries.
+                                item = row = {**item, "content": content}
                         updated.append(item)
                     if updated != current_rows:
                         current_rows = updated
@@ -4248,7 +4274,9 @@ class PetController:
 
     def _load_effective_behavior(
         self, robot_id: str,
-    ) -> tuple[str, tuple[str, ...], tuple[dict[str, object], ...], int]:
+    ) -> tuple[
+        str, tuple[str, ...], tuple[dict[str, object], ...], int, BehaviorConstraints | None,
+    ]:
         return _pet_brain.load_effective_behavior(self, robot_id)
 
     def _build_proactive_history(
@@ -4271,15 +4299,27 @@ class PetController:
             available_tools=available_tools,
         )
 
-    def sync_behavior_constraints(self, robot_id: str) -> Any:
-        """Load persisted BehaviorConstraints and sync backoff state immediately."""
-        constraints = _pet_brain.load_behavior_constraints(self, robot_id)
-        self._synced_constraints[robot_id] = constraints
-        if constraints is not None:
-            self.proactive_bids.set_backoff_enabled(
-                bool(getattr(constraints, "backoff_enabled", False)),
-                robot_id=robot_id,
-            )
+    def sync_behavior_constraints(
+        self, robot_id: str, profile: BehaviorProfile | None = None,
+    ) -> BehaviorConstraints | None:
+        """Apply the latest known durable policy, without rereading a committed profile."""
+        policy = (
+            (profile.revision, profile.constraints)
+            if profile is not None
+            else _pet_brain.load_behavior_constraints(self, robot_id)
+        )
+        if policy is None:
+            # A failed read cannot erase an already applied revision.
+            self._synced_constraints.setdefault(robot_id, None)
+            return None
+        current = self._synced_constraints.get(robot_id)
+        if current is not None and policy[0] < current[0]:
+            return current[1]
+        self._synced_constraints[robot_id] = policy
+        constraints = policy[1]
+        self.proactive_bids.set_backoff_enabled(
+            constraints.backoff_enabled, robot_id=robot_id,
+        )
         return constraints
 
     def set_manual_mac_attention(
@@ -4338,6 +4378,9 @@ class PetController:
         return _pet_brain.build_working_context(
             self, robot_id, include_private=include_private,
         )
+
+    def retire_forgotten_turns(self, robot_id: str, event_ids: Sequence[str]) -> None:
+        _pet_brain.retire_forgotten_turns(self, robot_id, event_ids)
 
     async def run_brain_turn(
         self,
@@ -4400,7 +4443,7 @@ class PetController:
         """Bound a single local model inference to the remaining observation lifetime."""
         def remaining_time() -> float:
             elapsed = PetController._observation_age_s(offered_at, offered_continuous_at)
-            return 0.0 if elapsed is None else self.max_observation_age - elapsed
+            return float("-inf") if elapsed is None else self.max_observation_age - elapsed
 
         remaining = remaining_time()
         if remaining <= 0:
@@ -4425,10 +4468,12 @@ class PetController:
             if admission.active():
                 return None
             task = admission.start(admitted)
-            return await _bounded_head_reply(
+            answer = await _bounded_head_reply(
                 task, seconds=remaining,
                 timeout_message="Proactive decision deadline expired",
             )
+            # A queued completion can win the race with the timeout after Mac sleep.
+            return answer if remaining_time() >= 0 else None
         except TimeoutError:
             return None
 
@@ -4617,12 +4662,15 @@ class PetController:
         non_focus_exempt: bool,
         newer_human_turn: Callable[[], bool],
         evidence: ProactiveEvidence | None = None,
+        head_receipts: Sequence[tuple[str, Mapping[str, object] | None]] = (),
+        local_speech: bool = False,
     ) -> str | None:
         spoken_history = (
             getattr(self.multimodal.hub, "spoken_history", {}).get(robot_id, ())
             if self.multimodal is not None else ()
         )
-        constraints = _pet_brain.load_behavior_constraints(self, robot_id)
+        policy = _pet_brain.load_behavior_constraints(self, robot_id)
+        constraints = policy[1] if policy is not None else None
         dedup_window_s = float(getattr(constraints, "dedup_window_s", 0.0) or 0.0)
         return _proactive_validate_candidate(
             settings=self.settings,
@@ -4659,8 +4707,11 @@ class PetController:
             observation_age_s=PetController._observation_age_s,
             build_claim_grant=partial(PetController._build_proactive_claim_grant, self),
             now_mono=time.monotonic(),
+            now_continuous=continuous_monotonic(),
             now_wall=time.time(),
             evidence=evidence,
+            head_receipts=head_receipts,
+            local_speech=local_speech,
             dedup_window_s=dedup_window_s,
             max_utterance_chars=getattr(constraints, "max_utterance_chars", None),
         )

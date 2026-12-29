@@ -90,6 +90,8 @@ def analyze(rows: list[dict], robot_id: str) -> dict:
         data = line.get("side_ranges")
         if not isinstance(data, dict):
             raise ValueError("Actual WROOM side_ranges required")
+        if data.get("provenance_source") == "virtual":
+            raise ValueError("Virtual side ranges cannot calibrate physical sensors")
         mm, age = data.get("mm"), data.get("age_ms")
         stamps, boot_id = data.get("sample_ms"), data.get("boot_id")
         valid, present = data.get("valid_mask"), data.get("present_mask")

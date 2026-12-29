@@ -464,9 +464,11 @@ async def test_idle_plan_yields_to_waiting_tap_only_before_send(fleet, tmp_path,
             await pause("session")
             yield
 
-        async def say(self, robot, text, *, permission_check=None):
+        async def say(self, robot, text, *, permission_check=None, utterance_id=None):
             await pause("sending")
-            await super().say(robot, text, permission_check=permission_check)
+            await super().say(
+                robot, text, permission_check=permission_check, utterance_id=utterance_id,
+            )
 
     speaker = Speaker()
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
@@ -7468,11 +7470,13 @@ async def test_optional_tap_after_own_group_line_without_private_retrieval(
     class Speaker(SimulatedSpeaker):
         supports_passive_speech_budget = True
 
-        async def say(self, robot, text, *, permission_check=None):
+        async def say(self, robot, text, *, permission_check=None, utterance_id=None):
             if case == "unsent" and not decisions:
                 assert text == a
                 raise RuntimeError("Send failed")
-            await super().say(robot, text, permission_check=permission_check)
+            await super().say(
+                robot, text, permission_check=permission_check, utterance_id=utterance_id,
+            )
 
         async def interrupt(self, robot):
             assert robot.id == ids[0]
@@ -7585,9 +7589,13 @@ async def test_optional_tap_after_own_group_line_without_private_retrieval(
 
 
 async def test_spontaneous_model_response_expires_before_old_event_is_spoken(
-    fleet, tmp_path,
+    fleet, tmp_path, monkeypatch,
 ):
     entered, release = asyncio.Event(), asyncio.Event()
+    age = 0.0
+    monkeypatch.setattr(
+        PetController, "_observation_age_s", staticmethod(lambda *args, **kwargs: age),
+    )
 
     class DelayedChat:
         async def decide(self, context, available_tools, *, turn_generation=0):
@@ -7604,7 +7612,7 @@ async def test_spontaneous_model_response_expires_before_old_event_is_spoken(
     conversation = Conversation(fleet, DelayedChat(), speaker, memory=memory)
     pet = PetController(
         fleet, {}, conversation, memory, KeyScene(),
-        max_observation_age=0.02, speech_cooldown=0,
+        max_observation_age=10.0, speech_cooldown=0,
     )
     state = pet.states["robot-01"]
     state.enabled, state.generation = True, 25
@@ -7614,7 +7622,7 @@ async def test_spontaneous_model_response_expires_before_old_event_is_spoken(
             25,
         )
         await asyncio.wait_for(entered.wait(), timeout=2)
-        await asyncio.sleep(0.04)
+        age = pet.max_observation_age + 0.001
         release.set()
         await wait_for(lambda: pet._speech_task is None)
         assert state.spoken == 0
@@ -7650,8 +7658,10 @@ async def test_direct_look_preempts_only_unsent_camera_remarks(fleet, tmp_path, 
                 await hold()
             yield
 
-        async def say(self, robot, text, *, permission_check=None):
-            await super().say(robot, text, permission_check=permission_check)
+        async def say(self, robot, text, *, permission_check=None, utterance_id=None):
+            await super().say(
+                robot, text, permission_check=permission_check, utterance_id=utterance_id,
+            )
             if stage == "sent":
                 await hold()
 
@@ -7775,6 +7785,9 @@ async def test_camera_original_receipt_expires_inside_speaker_queue(
 ):
     """A nearly expired camera event cannot become speech after head latency."""
     class DelayedSpeaker(SimulatedSpeaker):
+        # Queue admission only; this fixture does not produce playback receipts.
+        supports_utterance_correlation = False
+
         def __init__(self):
             super().__init__()
             self.entered = asyncio.Event()
@@ -7838,6 +7851,9 @@ async def test_physical_contact_expires_while_waiting_in_speaker_queue(
     monkeypatch.setattr(pet_brain_module, "continuous_monotonic", lambda: clock_now[0])
 
     class DelayedSpeaker(SimulatedSpeaker):
+        # Queue admission only; this fixture does not produce playback receipts.
+        supports_utterance_correlation = False
+
         def __init__(self):
             super().__init__()
             self.entered = asyncio.Event()
@@ -10263,9 +10279,14 @@ async def test_proactive_aux_fuel_age_at_model_entry(
         original = evidence.receipt
         assert original is not None
         assert ("fuel_age_s" in original) is fuel
+        assert ("climate_age_s" in original) is climate
+        cached_receipt = cached[0][1]["aux_receipt"]
+        if climate:
+            assert original["climate_age_s"] == cached_receipt["climate_age_s"] == 0.0875
         if fuel:
-            assert original["fuel_age_s"] == cached[0][1]["fuel_age_s"] == 0.0625
-            assert json.loads(cached[0][0][2])["fuel_gauge"]["soc_centi"] == 1777
+            assert original["fuel_age_s"] == cached_receipt["fuel_age_s"] == 0.0625
+            assert cached[0][0][2] is None
+            assert cached_receipt["data"]["fuel_gauge"]["soc_centi"] == 1777
     else:
         assert evidence.receipt is None
         assert len(pet._proactive_aux_cursors) == (2 if timing == "permission_revoked" else 0)
@@ -12145,11 +12166,13 @@ async def test_tactile_reply_fences_admitted_camera_context(
         async def interrupt(self, robot):
             self.interrupted.append(robot.id)
 
-        async def say(self, robot, text, *, permission_check=None):
+        async def say(self, robot, text, *, permission_check=None, utterance_id=None):
             if stage == "tts":
                 entered.set()
                 await resume.wait()
-            await super().say(robot, text, permission_check=permission_check)
+            await super().say(
+                robot, text, permission_check=permission_check, utterance_id=utterance_id,
+            )
 
     memory = MemoryStore(tmp_path, ids)
     speaker = DelayedSpeaker()

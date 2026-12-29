@@ -145,8 +145,9 @@ async def test_honest_desk_vision_red_tape_blue_keys_occlusion_and_spectator():
     ],
     ids=["real-reminder", "virtual-reminder", "typed-real-reminder", "external-report"],
 )
+@pytest.mark.parametrize("backend", ["desk", "mujoco"])
 async def test_actual_virtual_desk_sighting_qualifies_only_virtual_reminder(
-    tmp_path, monkeypatch, trigger_kind, external_report, typed_request,
+    tmp_path, monkeypatch, trigger_kind, external_report, typed_request, backend,
 ):
     """A real request survives virtual pixels; an explicit external report is independent."""
     import asyncio
@@ -164,6 +165,9 @@ async def test_actual_virtual_desk_sighting_qualifies_only_virtual_reminder(
         Path(__file__).resolve().parents[1] / "config/virtual-pet.toml",
         overrides={"memory_dir": tmp_path / "memory"},
     )
+    if backend == "mujoco":
+        pytest.importorskip("mujoco")
+    cfg.virtual_world = backend
     cfg.pet_autostart_enabled = False
     rid = cfg.robots[0].id
     path, ui = f"/v1/pet/{rid}", f"/ui/api/pet/{rid}"
@@ -215,7 +219,9 @@ async def test_actual_virtual_desk_sighting_qualifies_only_virtual_reminder(
         assert desk["session"]["provenance_source"] == "virtual"
         if not external_report:
             await action({"action": "set_occluded", "name": "red keys", "occluded": True})
-            await action({"action": "move_object", "name": "red keys", "x_mm": 355, "y_mm": 300})
+            # The 3D camera cannot see the strip directly beneath the gripper.
+            x = 410 if backend == "mujoco" else 355
+            await action({"action": "move_object", "name": "red keys", "x_mm": x, "y_mm": 300})
         if typed_request:
             turn = (await client.post(
                 ui + "/turn", headers=csrf, json={"text": request, "event_id": "source-request"},
@@ -537,7 +543,7 @@ async def test_body_swap_twice_preserves_identity_and_virtual_ui_desk_routes(
         after_epoch = (await get_json(f"{ui}/state"))["media"]["source_epoch"]
         assert after_epoch > media_epoch
         late = await client.post(f"{ui}/media/frame", headers=csrf, json={
-            "source": "virtual_desk", "jpeg_base64": old_frame, "expected_epoch": media_epoch,
+            "source": "webcam", "jpeg_base64": old_frame, "expected_epoch": media_epoch,
         })
         assert late.status_code == 422 and "Stale media source epoch" in late.text
         # A delayed retired head must not alias the saved game layout.

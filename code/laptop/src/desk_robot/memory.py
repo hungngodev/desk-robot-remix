@@ -47,6 +47,14 @@ _RELAY_TOKEN = re.compile(r"[0-9a-f]{32}\Z")
 FICTIONAL_MEMORY_KINDS = ("fictional_dream",)
 PEER_MEMORY_KINDS = ("peer_claim", "peer_report", "peer_utterance")
 
+# Submitted speech remains an outcome diagnostic, not proof of playback.
+CONFIRMED_SPEECH_OUTCOMES = {
+    "spoken": "spoken_confirmed",
+    "local_recall_spoken": "local_recall_spoken_confirmed",
+}
+# SQLite INTEGER is signed; never wrap an issued style authority.
+_MAX_RESPONSE_STYLE_ORDER = (1 << 63) - 1
+
 _FEEDBACK_STOP_RE = re.compile(
     r"\b(?:stop|quit|shut up|leave me alone|don'?t do (?:that|this)|never do (?:that|this))\b",
     re.I,
@@ -112,7 +120,7 @@ class MemoryDatabaseMissing(sqlite3.OperationalError):
 
 
 class MemoryWriteSealed(RuntimeError):
-    """Private episode writes are disabled after the deletion fence fills."""
+    """New private event-linked writes are disabled after the deletion fence fills."""
 
 
 class CoreMemoryMutationSuperseded(RuntimeError):
@@ -1004,6 +1012,10 @@ class MemoryStore:
         self._standing_lock = Lock()
         self._standing_leases: set[StandingSourceLease] = set()
         self._standing_mutations: dict[object, tuple[str, frozenset[str], frozenset[str]]] = {}
+        # Share a short, in-process ordering authority between the actual ACK
+        # owner and explicit habit mutations. Never hold it across SQLite I/O.
+        self._response_style_lock = Lock()
+        self._response_style_orders: dict[str, int] = {}
         self._protect_memory_root()
         self.initial_manual_quiet: set[str] = set()
         self.initial_input_permissions: dict[str, tuple[bool | None, bool | None]] = {}
@@ -1045,7 +1057,9 @@ class MemoryStore:
                        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                        manual_quiet INTEGER NOT NULL CHECK(manual_quiet IN (0,1)),
                        camera_enabled INTEGER CHECK(camera_enabled IN (0,1)),
-                       mic_enabled INTEGER CHECK(mic_enabled IN (0,1))
+                       mic_enabled INTEGER CHECK(mic_enabled IN (0,1)),
+                       response_style_order INTEGER NOT NULL DEFAULT 0
+                           CHECK(response_style_order >= 0)
                    )"""
             )
             columns = {row[1] for row in db.execute("PRAGMA table_info(pet_settings)")}
@@ -1059,14 +1073,23 @@ class MemoryStore:
                     "ALTER TABLE pet_settings ADD COLUMN mic_enabled "
                     "INTEGER CHECK(mic_enabled IN (0,1))"
                 )
+            if "response_style_order" not in columns:
+                db.execute(
+                    "ALTER TABLE pet_settings ADD COLUMN response_style_order "
+                    "INTEGER NOT NULL DEFAULT 0 CHECK(response_style_order >= 0)"
+                )
             row = db.execute(
-                "SELECT manual_quiet, camera_enabled, mic_enabled FROM pet_settings "
-                "WHERE singleton=1"
+                "SELECT manual_quiet, camera_enabled, mic_enabled, response_style_order "
+                "FROM pet_settings WHERE singleton=1"
             ).fetchone()
+            style_order = 0 if row is None else row[3]
+            if type(style_order) is not int or not 0 <= style_order <= _MAX_RESPONSE_STYLE_ORDER:
+                raise ValueError("Invalid stored response style order")
+            self._response_style_orders[robot] = style_order
             if row is not None:
                 if row[0] == 1:
                     self.initial_manual_quiet.add(robot)
-                camera, mic = row[1:]
+                camera, mic = row[1:3]
                 if any(
                     value is not None and (type(value) is not int or value not in (0, 1))
                     for value in (camera, mic)
@@ -1919,15 +1942,7 @@ class MemoryStore:
             # Begin before checking the tombstone: the competing operator
             # DELETE and a delayed remembered event must have ONE order.
             db.execute("BEGIN IMMEDIATE")
-            if db.execute(
-                "SELECT writes_sealed FROM deletion_fence_guard WHERE singleton=1"
-            ).fetchone() != (0,):
-                # A bounded tombstone table cannot faithfully represent an
-                # unbounded event-ID set. Reject every new episode write
-                # instead of forgetting an old operator deletion.
-                raise MemoryWriteSealed(
-                    "Private episode writes sealed after deletion fence budget"
-                )
+            self._require_unsealed_event_write(db)
             if db.execute(
                 "SELECT 1 FROM deleted_episode_ids WHERE event_id=?",
                 (event_id,),
@@ -2504,6 +2519,38 @@ class MemoryStore:
             ).rowcount == 1
 
     @staticmethod
+    def _require_unsealed_event_write(db: sqlite3.Connection) -> None:
+        # A bounded tombstone table cannot faithfully represent an unbounded
+        # set. Once sealed, absence of a fence no longer proves an event is safe.
+        if db.execute(
+            "SELECT writes_sealed FROM deletion_fence_guard WHERE singleton=1"
+        ).fetchone() != (0,):
+            raise MemoryWriteSealed(
+                "Private event-linked writes sealed after deletion fence budget"
+            )
+
+    @staticmethod
+    def _require_source_event_not_forgotten(
+        db: sqlite3.Connection, source_event_id: str,
+    ) -> None:
+        if db.execute(
+            "SELECT 1 FROM deleted_episode_ids WHERE event_id=?",
+            (source_event_id,),
+        ).fetchone() is not None:
+            raise ValueError("Source event was forgotten")
+
+    @classmethod
+    def _require_event_write(
+        cls, db: sqlite3.Connection, source_event_id: str | None,
+    ) -> None:
+        if source_event_id is None:
+            return
+        if type(source_event_id) is not str or not _EVENT_ID.fullmatch(source_event_id):
+            raise ValueError("Invalid source_event_id")
+        cls._require_source_event_not_forgotten(db, source_event_id)
+        cls._require_unsealed_event_write(db)
+
+    @staticmethod
     def _fence_episode_replay(db: sqlite3.Connection, event_id: str) -> None:
         """Record an operator edit under the caller's BEGIN IMMEDIATE lease."""
         if db.execute(
@@ -3011,11 +3058,7 @@ class MemoryStore:
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
             if source_event_id is not None:
-                if db.execute(
-                    "SELECT 1 FROM deleted_episode_ids WHERE event_id=?",
-                    (source_event_id,),
-                ).fetchone() is not None:
-                    raise ValueError("Source event was forgotten")
+                self._require_source_event_not_forgotten(db, source_event_id)
                 existing = db.execute(
                     f"""SELECT {self._INTENT_COLUMNS} FROM standing_intents
                         WHERE robot_id=? AND source_event_id=?
@@ -3038,6 +3081,8 @@ class MemoryStore:
                             "Ask separately to create another."
                         )
                     return intent
+            if source_event_id is not None:
+                self._require_unsealed_event_write(db)
             db.execute(
                 """INSERT INTO standing_intents (
                        id, robot_id, trigger_kind, trigger_query, message, state,
@@ -3210,12 +3255,14 @@ class MemoryStore:
         *,
         source: tuple[str, str] | None = None,
         retire_target: bool = False,
+        source_event_id: str | None = None,
     ) -> StandingIntent | None:
         self._require_robot(robot_id)
         self._validate_entity_id(intent_id, "standing intent ID")
         prior = None
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
+            self._require_event_write(db, source_event_id)
             if retire_target:
                 prior = db.execute(
                     f"SELECT {self._INTENT_COLUMNS} FROM standing_intents "
@@ -3365,6 +3412,7 @@ class MemoryStore:
         message: str | None = None,
         deadline_at: float | None = ...,  # type: ignore[assignment]
         scope: StandingIntentScope | None = None,
+        source_event_id: str | None = None,
         now: float | None = None,
     ) -> StandingIntent | None:
         self._require_robot(robot_id)
@@ -3423,10 +3471,12 @@ class MemoryStore:
                      WHERE robot_id=? AND id=? AND state IN ('armed', 'ambiguous')""",
                 tuple(params),
                 retire_target=True,
+                source_event_id=source_event_id,
             )
 
     def cancel_standing_intent(
-        self, robot_id: str, intent_id: str, *, now: float | None = None,
+        self, robot_id: str, intent_id: str, *, source_event_id: str | None = None,
+        now: float | None = None,
     ) -> StandingIntent | None:
         ts = self._coerce_now(now)
         with self._standing_target_mutation(robot_id, intent_ids=(intent_id,)):
@@ -3437,6 +3487,7 @@ class MemoryStore:
                     WHERE robot_id=? AND id=? AND state IN ('armed', 'claimed', 'ambiguous')""",
                 (ts, robot_id, intent_id),
                 retire_target=True,
+                source_event_id=source_event_id,
             )
 
     def expire_due_intents(
@@ -3574,11 +3625,7 @@ class MemoryStore:
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
             if source_event_id is not None:
-                if db.execute(
-                    "SELECT 1 FROM deleted_episode_ids WHERE event_id=?",
-                    (source_event_id,),
-                ).fetchone() is not None:
-                    raise ValueError("Source event was forgotten")
+                self._require_source_event_not_forgotten(db, source_event_id)
                 existing = db.execute(
                     f"""SELECT {self._IDEA_COLUMNS} FROM short_lived_ideas
                         WHERE robot_id=? AND source_event_id=? AND summary=?
@@ -3587,6 +3634,8 @@ class MemoryStore:
                 ).fetchone()
                 if existing is not None:
                     return self._idea_from_row(existing)
+            if source_event_id is not None:
+                self._require_unsealed_event_write(db)
             db.execute(
                 """INSERT INTO short_lived_ideas (
                        id, robot_id, summary, context_tags_json,
@@ -3629,6 +3678,7 @@ class MemoryStore:
         context_tags: Iterable[str] | None = None,
         extend_ttl_s: float | None = None,
         reconsider_at: object = ...,
+        source_event_id: str | None = None,
         now: float | None = None,
     ) -> PetIdea | None:
         self._validate_entity_id(idea_id, "idea ID")
@@ -3674,6 +3724,7 @@ class MemoryStore:
         params.extend((idea_id, owner_robot, ts))
         with self._connect(owner_robot) as db:
             db.execute("BEGIN IMMEDIATE")
+            self._require_event_write(db, source_event_id)
             cursor = db.execute(
                 f"UPDATE short_lived_ideas SET {', '.join(updates)} "
                 "WHERE id=? AND robot_id=? AND state='active' AND expires_at > ?",
@@ -3688,7 +3739,8 @@ class MemoryStore:
         return self._idea_from_row(row) if row is not None else None
 
     def dismiss_idea(
-        self, idea_id: str, *, robot_id: str | None = None, now: float | None = None,
+        self, idea_id: str, *, robot_id: str | None = None,
+        source_event_id: str | None = None, now: float | None = None,
     ) -> PetIdea | None:
         self._validate_entity_id(idea_id, "idea ID")
         ts = self._coerce_now(now)
@@ -3701,6 +3753,7 @@ class MemoryStore:
                 return None
         with self._connect(owner_robot) as db:
             db.execute("BEGIN IMMEDIATE")
+            self._require_event_write(db, source_event_id)
             cursor = db.execute(
                 """UPDATE short_lived_ideas
                       SET state='dismissed', updated_at=?
@@ -3760,11 +3813,7 @@ class MemoryStore:
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
             if source_event_id is not None:
-                if db.execute(
-                    "SELECT 1 FROM deleted_episode_ids WHERE event_id=?",
-                    (source_event_id,),
-                ).fetchone() is not None:
-                    raise ValueError("Source event was forgotten")
+                self._require_source_event_not_forgotten(db, source_event_id)
                 if origin_idea_id is None:
                     existing = db.execute(
                         f"""SELECT {self._PROJECT_COLUMNS} FROM pet_projects
@@ -3790,6 +3839,8 @@ class MemoryStore:
                     (robot_id, origin_idea_id),
                 ).fetchone() is None:
                     raise ValueError("Origin idea not found for robot")
+            if source_event_id is not None:
+                self._require_unsealed_event_write(db)
             db.execute(
                 """INSERT INTO pet_projects (
                        id, robot_id, revision, title, summary, last_verified_step,
@@ -3854,6 +3905,7 @@ class MemoryStore:
         evidence_source: str | None = None,
         state: ProjectState | None = None,
         reconsider_at: object = ...,
+        source_event_id: str | None = None,
         now: float | None = None,
     ) -> PetProject:
         self._require_robot(robot_id)
@@ -3903,6 +3955,7 @@ class MemoryStore:
         params.extend((project_id, robot_id, expected_revision))
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
+            self._require_event_write(db, source_event_id)
             exists = db.execute(
                 "SELECT revision, state FROM pet_projects WHERE id=? AND robot_id=?",
                 (project_id, robot_id),
@@ -3930,13 +3983,15 @@ class MemoryStore:
         return self._project_from_row(row)
 
     def retire_project(
-        self, robot_id: str, project_id: str, *, now: float | None = None,
+        self, robot_id: str, project_id: str, *, source_event_id: str | None = None,
+        now: float | None = None,
     ) -> PetProject | None:
         self._require_robot(robot_id)
         self._validate_entity_id(project_id, "project ID")
         ts = self._coerce_now(now)
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
+            self._require_event_write(db, source_event_id)
             cursor = db.execute(
                 """UPDATE pet_projects
                       SET state='retired', revision=revision+1, updated_at=?
@@ -4029,6 +4084,8 @@ class MemoryStore:
         outcome: str,
         feedback: str | None = None,
         outcome_id: str | None = None,
+        confirmed_style_role: str | None = None,
+        confirmed_style_order: int | None = None,
         now: float | None = None,
     ) -> InteractionOutcome:
         self._require_robot(robot_id)
@@ -4043,6 +4100,17 @@ class MemoryStore:
         clean_outcome = self._bound_metadata_str(outcome, _MAX_OUTCOME_LEN, "outcome")
         if not clean_action or not clean_outcome:
             raise ValueError("chosen_action and outcome must be nonempty")
+        if (confirmed_style_role is not None or confirmed_style_order is not None) and (
+            event_id is None or clean_action != "speak"
+            or clean_outcome != CONFIRMED_SPEECH_OUTCOMES["spoken"]
+            or type(confirmed_style_role) is not str
+            or confirmed_style_role not in {
+                "human", "observation", "initiative", "pet", "tool", "event",
+            }
+            or type(confirmed_style_order) is not int
+            or not 0 < confirmed_style_order <= _MAX_RESPONSE_STYLE_ORDER
+        ):
+            raise ValueError("Confirmed response style requires an event-linked speech outcome")
         clean_feedback = (
             None
             if feedback is None
@@ -4057,11 +4125,13 @@ class MemoryStore:
         )
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
-            if event_id is not None and db.execute(
-                "SELECT 1 FROM deleted_episode_ids WHERE event_id=?",
-                (event_id,),
-            ).fetchone() is not None:
-                raise ValueError("Event was forgotten")
+            if event_id is not None:
+                if db.execute(
+                    "SELECT 1 FROM deleted_episode_ids WHERE event_id=?",
+                    (event_id,),
+                ).fetchone() is not None:
+                    raise ValueError("Event was forgotten")
+                self._require_unsealed_event_write(db)
             db.execute(
                 "DELETE FROM interaction_outcomes WHERE robot_id=? AND created_at < ?",
                 (robot_id, cutoff),
@@ -4082,7 +4152,19 @@ class MemoryStore:
                      FROM interaction_outcomes WHERE id=?""",
                 (resolved_id,),
             ).fetchone()
-        assert row is not None
+            assert row is not None
+            if (
+                confirmed_style_order is not None
+                and self._advance_response_style_floor(db, confirmed_style_order)
+            ):
+                self._write_habit(
+                    db, robot_id, "last_response_style",
+                    json.dumps(
+                        {"role": confirmed_style_role, "outcome": "spoken"},
+                        separators=(",", ":"),
+                    ),
+                    "confirmed_outcome", ts, event_id,
+                )
         return self._outcome_from_row(row)
 
     def list_outcomes(
@@ -4187,9 +4269,14 @@ class MemoryStore:
                 "UPDATE interaction_outcomes SET feedback=? WHERE robot_id=? AND id=?",
                 (clean_feedback, robot_id, selected_id),
             )
-            # Tool-only feedback can annotate the outcome, but not teach a habit.
-            can_teach = outcome in {"spoken", "local_recall_spoken", "displayed"}
-            if can_teach and (signal := _classify_feedback_signal(clean_feedback)) != "uncertain":
+            # Explicit annotation is independent of automatic generalization.
+            # Submitted/unknown playback and ambiguous wording cannot teach
+            # either a habit or a derived semantic fact.
+            signal = _classify_feedback_signal(clean_feedback)
+            can_teach = signal != "uncertain" and (
+                outcome == "displayed" or outcome in CONFIRMED_SPEECH_OUTCOMES.values()
+            )
+            if can_teach:
                 self._write_habit(
                     db, robot_id, "feedback_signal",
                     json.dumps({"signal": signal, "event_id": event_id[:64]}),
@@ -4198,6 +4285,38 @@ class MemoryStore:
         return str(selected_id), can_teach
 
     # --- Visible, Resettable Learned Habits ---
+
+    def capture_response_style_order(self, robot_id: str) -> int | None:
+        """Allocate at an affirmative ACK or an acquired explicit mutation transaction."""
+        self._require_robot(robot_id)
+        with self._response_style_lock:
+            order = self._response_style_orders[robot_id]
+            if order == _MAX_RESPONSE_STYLE_ORDER:
+                return None
+            order += 1
+            self._response_style_orders[robot_id] = order
+            return order
+
+    @staticmethod
+    def _advance_response_style_floor(db: sqlite3.Connection, order: int) -> bool:
+        # Commit the per-pet watermark in the same transaction as the style.
+        # Forget may remove a learned row, but must not revive superseded learning.
+        return db.execute(
+            """INSERT INTO pet_settings(singleton,manual_quiet,response_style_order)
+               VALUES (1,0,?)
+               ON CONFLICT(singleton) DO UPDATE SET
+                   response_style_order=excluded.response_style_order
+               WHERE excluded.response_style_order > pet_settings.response_style_order""",
+            (order,),
+        ).rowcount == 1
+
+    def _retire_pending_response_styles(self, db: sqlite3.Connection, robot_id: str) -> None:
+        order = self.capture_response_style_order(robot_id)
+        # At saturation, explicit operator choices remain valid and deny every
+        # previously issued token, while optional learning can no longer allocate.
+        self._advance_response_style_floor(
+            db, order if order is not None else _MAX_RESPONSE_STYLE_ORDER,
+        )
 
     def set_habit(
         self,
@@ -4222,6 +4341,8 @@ class MemoryStore:
         ts = self._coerce_now(now)
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
+            if key == "last_response_style":
+                self._retire_pending_response_styles(db, robot_id)
             self._write_habit(db, robot_id, key, value_json, clean_source, ts, None)
         return LearnedHabit(
             robot_id=robot_id,
@@ -4274,6 +4395,7 @@ class MemoryStore:
         self._require_robot(robot_id)
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
+            self._retire_pending_response_styles(db, robot_id)
             return db.execute(
                 "DELETE FROM learned_habits WHERE robot_id=?", (robot_id,),
             ).rowcount

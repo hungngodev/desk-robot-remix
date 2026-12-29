@@ -1008,7 +1008,9 @@ async def test_legacy_double_inspect_preserves_person_cue_fallback(settings, tmp
             )
 
     conv.chat = LoopChat()
-    pet = PetController(settings, {r0: SimulatedHead(r0)}, conv, memory, SimulatedScene())
+    head = SimulatedHead(r0)
+    head.status = Mock(wraps=head.status)
+    pet = PetController(settings, {r0: head}, conv, memory, SimulatedScene())
     pet.states[r0].enabled = True
     fallback_ran = []
 
@@ -1023,6 +1025,7 @@ async def test_legacy_double_inspect_preserves_person_cue_fallback(settings, tmp
             person_cue_fallback=fallback,
         )
         assert out is None
+        head.status.assert_called_once_with()
         assert fallback_ran == ["person_detected"]
         assert pet.states[r0].last_initiative_suppression == "proactive_tool_loop_rejected"
     finally:

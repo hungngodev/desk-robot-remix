@@ -300,3 +300,143 @@ async def test_new_project_origin_must_exist_for_pet_but_existing_project_outliv
             assert late["tool_results"][0]["data"]["project_id"] == prior["id"]
             assert await projects() == []
             assert rt.memory.get_project("robot-01", prior["id"]).state == "retired"
+
+
+@pytest.mark.parametrize(
+    "case", ["pair", "renamed_reopen", "same_runtime", "linked_tombstone", "mixed"]
+)
+async def test_rootless_project_creation_receipts_keep_source_identity_truthful(
+    tmp_path,
+    monkeypatch,
+    case,
+):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    api, peer_api = "/v1/pet/robot-01", "/v1/pet/robot-02"
+    source = "rootless-project-pair"
+    pair = "Start two independent projects: Paper folding and Desk organizing."
+    separate = "Start a separate Paper folding project."
+    observed, requests = [], []
+    root = None
+
+    def model(request):
+        context = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        requests.append(context["text"])
+        receipts = context.get("tool_results")
+        if receipts:
+            observed.append(receipts)
+            count = sum(r["ok"] and r["data"].get("created") is True for r in receipts)
+            answer = (
+                "Both projects were created."
+                if count == 2
+                else "One project was created."
+                if count == 1
+                else "No new project was created."
+            )
+            return httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "content": json.dumps({"action": "speak", "text": answer}),
+                    }
+                },
+            )
+        titles = (
+            ("Paper folding", "Desk organizing") if context["text"] == pair else ("Paper folding",)
+        )
+        arguments = [
+            {"op": "promote_project", "title": title, "summary": f"Progress on {title}"}
+            for title in titles
+        ]
+        if root is not None and context["text"] == pair:
+            arguments[0]["idea_id"] = root
+        return _native_project_calls(arguments)
+
+    two_pets = case == "linked_tombstone"
+    async with _authorized_project_session(tmp_path, token, model, two_pets=two_pets) as (
+        rt,
+        post,
+        ask,
+        projects,
+    ):
+        if case == "mixed":
+            root = (await post(api + "/ideas", {"summary": "Saved paper folding idea"}))["id"]
+        result = await ask(source, pair)
+        receipts = result["tool_results"]
+        (current,) = await projects()
+        project_id = current["id"]
+        assert receipts == observed[-1] and len(receipts) == 2
+        assert all(r["ok"] and r["data"]["project_id"] == project_id for r in receipts)
+        assert current["source_event_id"] == source and current["origin_idea_id"] == root
+        assert current["title"] == "Paper folding" and current["revision"] == 1
+        assert not rt.coordinator.has_motion_authority("robot-01")
+        if case in {"pair", "mixed"}:
+            assert [r["data"]["created"] for r in receipts] == [True, False]
+            assert result["text"] == "One project was created."
+            return
+        if case == "same_runtime":
+            count = len(requests)
+            replay = await ask(source, pair)
+            assert replay["tool_results"] == receipts and len(requests) == count
+            assert await projects() == [current]
+            return
+        await post(
+            api + "/projects/" + project_id,
+            {
+                "expected_revision": 1,
+                "title": "Fold a paper constellation",
+                "summary": "New progress",
+            },
+        )
+        (revised,) = await projects()
+        assert revised["revision"] == 2 and revised["title"] == "Fold a paper constellation"
+        # A different real source, not a title alias, can start its own project.
+        distinct = await ask("independent-project", separate)
+        data = distinct["tool_results"][0]["data"]
+        assert data["created"] is True and data["project_id"] != project_id
+        other = next(p for p in await projects() if p["id"] == data["project_id"])
+        peer = None
+        if two_pets:
+            peer_result = await post(
+                peer_api + "/turn", {"text": other["title"] + ".", "event_id": source}
+            )
+            (peer,) = await projects("robot-02")
+            assert peer_result["tool_results"][0]["data"]["created"] is True
+            assert peer["id"] not in {project_id, other["id"]}
+
+    async with _authorized_project_session(tmp_path, token, model, two_pets=two_pets) as (
+        _,
+        post,
+        ask,
+        projects,
+    ):
+        prior = await projects()
+        reopened = await ask(source, pair)
+        rereceipts = reopened["tool_results"]
+        assert rereceipts == observed[-1] and len(rereceipts) == 2
+        assert all(
+            r["ok"] and r["data"]["project_id"] == project_id and r["data"]["revision"] == 2
+            for r in rereceipts
+        )
+        assert await projects() == prior and revised in prior and other in prior
+        if case == "renamed_reopen":
+            assert [r["data"]["created"] for r in rereceipts] == [False, False]
+            assert reopened["text"] == "No new project was created."
+            return
+        forgotten = await post(api + "/forget", {"event_ids": [source]})
+        assert forgotten["projects_deleted"] == 1 and await projects() == [other]
+        assert await projects("robot-02") == [peer]
+
+    async with _authorized_project_session(tmp_path, token, model, two_pets=two_pets) as (
+        _,
+        _,
+        ask,
+        projects,
+    ):
+        late = await ask(source, pair)
+        assert all(
+            not r["ok"] and r["error"] == "Source event was forgotten" and not r["data"]
+            for r in late["tool_results"]
+        )
+        assert late["text"] == "No new project was created."
+        assert await projects() == [other] and await projects("robot-02") == [peer]

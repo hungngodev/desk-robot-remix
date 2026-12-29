@@ -771,7 +771,7 @@ async def test_s05_memory_lifetimes_feedback_habit_reset_and_scoped_review(tmp_p
         )
         out1 = mem.record_outcome(
             "robot-01", revision=rev1.revision, event_id="ev_s05_o",
-            cue="outcome_one_cue", chosen_action="speak", outcome="spoken", now=now,
+            cue="outcome_one_cue", chosen_action="speak", outcome="spoken_confirmed", now=now,
         )
         out2 = mem.record_outcome(
             "robot-01", revision=rev1.revision, event_id="ev_s05_o",
@@ -2346,7 +2346,7 @@ async def test_ui_look_uses_corrected_target_in_same_turn(tmp_path, monkeypatch,
             assert state["active_target"] == "blue keys" and state["motion_enabled"] is False
 
 
-async def test_camera_switch_retires_observations_and_stops_background_desk_reads(
+async def test_camera_switch_retires_old_observations_but_keeps_simulated_vision(
     tmp_path, monkeypatch,
 ):
     from desk_robot import pet_camera
@@ -2382,12 +2382,15 @@ async def test_camera_switch_retires_observations_and_stops_background_desk_read
             media.set_source(rid, source)
             state.enabled = True
             await pet._observe(rid, state.generation)
-        assert observed == ["virtual_desk"]
+        assert observed == ["webcam", "virtual_desk"]
         assert not pet._camera_generation_current(rid, old)
+        prior = pet._sync_visual_generation(rid)
         media.set_camera_enabled(rid, False)
         state.enabled = True
         await pet._observe(rid, state.generation)
-        assert observed == ["virtual_desk"]
+        assert observed == ["webcam", "virtual_desk", "virtual_desk"]
+        assert not pet._camera_generation_current(rid, prior)
+        assert not media.status(rid)["camera_capture_active"]
 
 
 async def test_change_virtual_body_retires_pose_turn_audio_and_motion(tmp_path, monkeypatch):

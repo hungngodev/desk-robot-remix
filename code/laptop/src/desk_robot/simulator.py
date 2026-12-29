@@ -20,6 +20,7 @@ from PIL import Image, ImageDraw
 
 from .command_framing import drive_arguments, expected_ack, validate_command
 from .config import Settings, is_local_endpoint
+from .expression_policy import simulated_face_state
 from .proactive_brain import ACTIVE_TOOLS, BrainDecision, ToolCall
 from .speech_adapters import PlaybackReceipt, PlaybackStatus
 from .transport import HeadError
@@ -278,23 +279,11 @@ class SimulatedHead:
         self.expression_style = payload
         return {"ok": True, "robot_id": self.id, "expression_style": dict(payload)}
 
-    _FACE_EVENT_MOODS = {
-        "face_happy": "happy",
-        "face_thinking": "thinking",
-        "face_surprised": "surprised",
-        "face_neutral": "neutral",
-        "face_listening": "listening",
-        "face_speaking": "speaking",
-        "face_sleeping": "sleeping",
-        "face_quiet": "quiet",
-        "face_stopped": "stopped",
-    }
-
     async def face_event(self, event: str) -> dict[str, object]:
         if type(event) is not str or not event.strip():
             raise ValueError("face_event requires a non-empty event name")
         clean = event.strip()[:48]
-        self.current_face = self._FACE_EVENT_MOODS.get(clean, clean.removeprefix("face_"))
+        self.current_face = simulated_face_state(clean)
         _append_bounded(self.face_events, (clean, time.monotonic()), self._max_history)
         return {"ok": True, "robot_id": self.id, "event": clean, "face": self.current_face}
 

@@ -23,6 +23,7 @@ from .body_setup import USBReplyError
 from .calibration import Calibration
 from .command_framing import command_ack_matches, expected_ack
 from .config import (
+    ConfigurationError,
     RobotConfig,
     Settings,
     api_credentials,
@@ -36,6 +37,13 @@ from .operations import OperationError
 from .private_files import parse_private_env
 from .runtime import Runtime
 from .serial_device import require_local_serial_device
+from .startup import (
+    pip_profile,
+    publish_profile,
+    validate_pair_files,
+    validate_serve_credentials,
+    validate_serve_profile,
+)
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -501,10 +509,12 @@ async def _request_pet(client: httpx.AsyncClient, args: argparse.Namespace) -> o
                     json={
                         "expected_revision": args.expected_revision,
                         "backoff_enabled": bool(args.backoff_enabled),
-                        "dedup_window_s": args.dedup_window_s,
+                        "dedup_window_s": (
+                            0.0 if args.dedup_window_s is None else args.dedup_window_s
+                        ),
                         "max_utterance_chars": args.max_utterance_chars,
                         "activity_interval_s": args.activity_interval_s,
-                        "note": args.note,
+                        "note": "constraints_update" if args.note is None else args.note,
                     },
                     timeout=8,
                 )
@@ -698,15 +708,15 @@ def _add_pet_subparser(sub: argparse._SubParsersAction) -> None:
     attn_cmd.add_argument("--focus-active", action="store_true")
     constraints_cmd = pet_sub.add_parser(
         "constraints", parents=[json_parent],
-        help="Inspect or update optional BehaviorConstraints for a pet",
+        help="Inspect or replace optional BehaviorConstraints (writes require --expected-revision)",
     )
     constraints_cmd.add_argument("robot")
     constraints_cmd.add_argument("--expected-revision", type=int, default=None)
-    constraints_cmd.add_argument("--backoff-enabled", type=_parse_bool_arg, default=False)
-    constraints_cmd.add_argument("--dedup-window-s", type=float, default=0.0)
+    constraints_cmd.add_argument("--backoff-enabled", type=_parse_bool_arg, default=None)
+    constraints_cmd.add_argument("--dedup-window-s", type=float, default=None)
     constraints_cmd.add_argument("--max-utterance-chars", type=int, default=None)
     constraints_cmd.add_argument("--activity-interval-s", type=float, default=None)
-    constraints_cmd.add_argument("--note", default="constraints_update")
+    constraints_cmd.add_argument("--note", default=None)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -718,6 +728,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="Emit compact JSON output")
     sub = p.add_subparsers(dest="action", required=True)
     _add_pet_subparser(sub)
+    pair = sub.add_parser("pair", help="Prepare one Sense profile offline")
+    pair.add_argument("--head-ip", required=True, help="Sense private LAN IPv4 address")
+    pair.add_argument("--device-id", required=True, help="Wi-Fi station MAC (colon-separated)")
+    pair.add_argument("--check-only", action="store_true", help="Validate without writing files")
     setup = sub.add_parser("setup", help="Guide local USB installation setup without arming")
     setup.add_argument("--port", required=True, help="Exact WROOM USB serial device")
     setup.add_argument(
@@ -752,7 +766,9 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Append missing fleet tokens; preserve existing ones",
     )
-    serve = sub.add_parser("serve")
+    serve = sub.add_parser("serve", help="Start the coordinator for the paired Sense or --config")
+    serve.add_argument("--check-only", action="store_true",
+                       help="Check the local profile and credentials without contacting hardware")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8765)
     launch = sub.add_parser(
@@ -762,6 +778,7 @@ def _build_parser() -> argparse.ArgumentParser:
     launch.add_argument("--host", default="127.0.0.1")
     launch.add_argument("--port", type=int, default=8765)
     launch.add_argument("--memory-dir", type=Path, default=None)
+    launch.add_argument("--world", choices=("desk", "mujoco"), help="Virtual sensor backend")
     launch.add_argument("--no-browser", action="store_true")
     launch.add_argument("--check-only", action="store_true")
     launch.add_argument("--start-ollama", action="store_true")
@@ -1044,84 +1061,134 @@ def _launch_virtual_pet(
         raise ValueError(
             "launch requires a virtual interactive simulation profile; use serve for other profiles"
         )
+    if args.world is not None:
+        settings.virtual_world = args.world
+    world = Runtime.virtual_desk_type(settings)
+    if args.check_only and settings.virtual_world == "mujoco":
+        # Render a disposable desk before opening services or touching saved play.
+        world().render_pet_camera()
     managed_procs: list[subprocess.Popen] = []
     browser_timer: threading.Timer | None = None
-    try:
-        if args.memory_dir is not None:
-            settings.memory_dir = args.memory_dir
-        added_secrets = write_secrets(secrets_path, settings, add_missing=True)
-        load_env(secrets_path, missing_ok=False)
-        _check_port_available(args.host, args.port)
-        model_url = settings.model_endpoint_url.rstrip("/")
-        model_probe_url = (
-            f"{model_url}/api/tags"
-            if settings.model_api_format == "ollama"
-            else f"{model_url}/v1/models"
-        )
-        model_http = _probe_local_http(model_probe_url)
-        model_status = f"http_{model_http}" if model_http else "unavailable"
-        if (
-            (not model_http or model_http >= 500)
-            and args.start_ollama
-            and is_local_endpoint(model_url)
-            and settings.model_api_format == "ollama"
-        ):
-            ollama_bin = shutil.which("ollama")
-            if ollama_bin is not None:
-                proc = subprocess.Popen(
-                    [ollama_bin, "serve"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                managed_procs.append(proc)
-                model_status = "started_by_session"
-        kokoro_probe = f"{settings.kokoro_url.rstrip('/')}/v1/audio/voices"
-        speech_http = _probe_local_http(kokoro_probe)
-        speech_status = f"http_{speech_http}" if speech_http else "unavailable"
-        report: dict[str, object] = {
-            "mode": settings.mode,
-            "virtual_interactive": bool(settings.virtual_interactive),
-            "robot_id": settings.robots[0].id,
-            "motion_enabled": False,
-            "url": f"http://{args.host}:{args.port}/ui",
-            "memory_dir": str(settings.memory_dir),
-            "secrets_added": added_secrets,
-            "model_endpoint": model_url,
-            "model_status": model_status,
-            "speech_status": speech_status,
-            "managed_processes_started": len(managed_procs),
-            "cloud_fallback": False,
-        }
-        if args.check_only:
-            if managed_procs:
-                # The initial probe preceded the Ollama process this session started.
-                model_http = _probe_local_http(model_probe_url)
-            report.update(asyncio.run(_check_virtual_services(settings, model_http, speech_http)))
-            return report
-        from .api import create_app
+    previous_sigterm = None
+    termination_requested = False
+    interruptible = False
 
-        if not args.no_browser:
-            browser_timer = threading.Timer(
-                0.4, webbrowser.open, args=(str(report["url"]),),
+    def on_sigterm(signum: int, _frame: object) -> None:
+        nonlocal termination_requested
+        if termination_requested:
+            return
+        termination_requested = True
+        if interruptible:
+            raise SystemExit(128 + signum)
+
+    try:
+        try:
+            if args.memory_dir is not None:
+                settings.memory_dir = args.memory_dir
+            added_secrets = write_secrets(secrets_path, settings, add_missing=True)
+            load_env(secrets_path, missing_ok=False)
+            _check_port_available(args.host, args.port)
+            model_url = settings.model_endpoint_url.rstrip("/")
+            model_probe_url = (
+                f"{model_url}/api/tags"
+                if settings.model_api_format == "ollama"
+                else f"{model_url}/v1/models"
             )
-            browser_timer.daemon = True
-            browser_timer.start()
-        _run_uvicorn_server(create_app(settings, local_voice=True), host=args.host, port=args.port)
-        return report
+            model_http = _probe_local_http(model_probe_url)
+            model_status = f"http_{model_http}" if model_http else "unavailable"
+            if (
+                (not model_http or model_http >= 500)
+                and args.start_ollama
+                and is_local_endpoint(model_url)
+                and settings.model_api_format == "ollama"
+            ):
+                ollama_bin = shutil.which("ollama")
+                if ollama_bin is not None:
+                    if threading.current_thread() is threading.main_thread():
+                        previous_sigterm = signal.signal(signal.SIGTERM, on_sigterm)
+                    # Adopt the child before allowing SIGTERM to unwind this scope.
+                    proc = subprocess.Popen(
+                        [ollama_bin, "serve"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    managed_procs.append(proc)
+                    interruptible = True
+                    if termination_requested:
+                        raise SystemExit(128 + signal.SIGTERM)
+                    model_status = "started_by_session"
+            kokoro_probe = f"{settings.kokoro_url.rstrip('/')}/v1/audio/voices"
+            speech_http = _probe_local_http(kokoro_probe)
+            speech_status = f"http_{speech_http}" if speech_http else "unavailable"
+            report: dict[str, object] = {
+                "mode": settings.mode,
+                "virtual_interactive": bool(settings.virtual_interactive),
+                "virtual_world": settings.virtual_world,
+                "robot_id": settings.robots[0].id,
+                "motion_enabled": False,
+                "url": f"http://{args.host}:{args.port}/ui",
+                "memory_dir": str(settings.memory_dir),
+                "secrets_added": added_secrets,
+                "model_endpoint": model_url,
+                "model_status": model_status,
+                "speech_status": speech_status,
+                "managed_processes_started": len(managed_procs),
+                "cloud_fallback": False,
+            }
+            if args.check_only:
+                if managed_procs:
+                    # The initial probe preceded the Ollama process this session started.
+                    model_http = _probe_local_http(model_probe_url)
+                report.update(asyncio.run(
+                    _check_virtual_services(settings, model_http, speech_http),
+                ))
+                return report
+            from .api import create_app
+
+            if not args.no_browser:
+                browser_timer = threading.Timer(
+                    0.4, webbrowser.open, args=(str(report["url"]),),
+                )
+                browser_timer.daemon = True
+                browser_timer.start()
+            _run_uvicorn_server(
+                create_app(settings, local_voice=True), host=args.host, port=args.port,
+            )
+            return report
+        finally:
+            # A first or repeated signal during owned cleanup must not abandon it.
+            # Keep cleanup in the outer finally even if SIGTERM interrupts this transition.
+            interruptible = False
     finally:
-        if browser_timer is not None:
-            browser_timer.cancel()
-        _terminate_managed_procs(managed_procs)
+        try:
+            if browser_timer is not None:
+                browser_timer.cancel()
+            _terminate_managed_procs(managed_procs)
+        finally:
+            if previous_sigterm is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm)
+        if termination_requested:
+            raise SystemExit(128 + signal.SIGTERM)
 
 
 def main() -> None:
     p = _build_parser()
     args = p.parse_args()
-    if args.config is None:
+    if (
+        args.action == "pet" and args.pet_action == "constraints"
+        and args.expected_revision is None
+        and any(value is not None for value in (
+            args.backoff_enabled, args.dedup_window_s, args.max_utterance_chars,
+            args.activity_interval_s, args.note,
+        ))
+    ):
+        p.error("Constraint write options require --expected-revision")
+    implicit_config = args.config is None
+    if implicit_config:
         args.config = (
             ROOT / "config/virtual-pet.toml"
             if args.action == "launch"
-            else ROOT / "config/robots.example.toml"
+            else ROOT / "config/local.toml"
         )
     if args.action == "doctor" and args.robot is not None and not (args.live or args.look):
         p.error("--robot requires --live or --look")
@@ -1180,7 +1247,32 @@ def main() -> None:
                 indent=2,
             ))
             return
-        settings = load_settings(args.config)
+        if args.action == "pair":
+            profile, settings = pip_profile(args.head_ip, args.device_id)
+            path = args.config
+            credentials = args.secrets or path.with_name("local.env")
+            validate_pair_files(path, credentials, settings)
+            added = 0
+            if not args.check_only:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                added = write_secrets(credentials, settings, add_missing=True)
+                publish_profile(path, profile)
+            print(json.dumps({
+                "check_only": args.check_only, "robot_id": settings.robots[0].id,
+                "motion_enabled": False, "secrets_added": added,
+                "physical_test_status": "not run",
+            }))
+            return
+        try:
+            settings = load_settings(args.config)
+        except ConfigurationError:
+            if implicit_config and args.action != "launch" and not args.config.exists():
+                raise ValueError(
+                    "No config/local.toml. Run desk-robot pair --help or pass --config."
+                ) from None
+            raise
+        if args.action == "serve":
+            validate_serve_profile(settings, implicit_config=implicit_config)
         if args.action == "launch":
             explicit_secrets = args.secrets is not None
             secrets_path = (
@@ -1215,6 +1307,16 @@ def main() -> None:
             if exit_diagnostic is not None:
                 p.exit(1, exit_diagnostic + "\n")
         if args.action == "serve":
+            if args.check_only or settings.mode == "hardware":
+                validate_serve_credentials(settings)
+            if args.check_only:
+                print(json.dumps({
+                    "mode": settings.mode,
+                    "robot_ids": [robot.id for robot in settings.robots],
+                    "motion_enabled": any(robot.motion_enabled for robot in settings.robots),
+                    "physical_test_status": "not run",
+                }))
+                return
             from .api import create_app
 
             # Bound request draining so a stuck API call cannot indefinitely

@@ -14,19 +14,25 @@ from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
 from .brain_arbiter import (
+    HEAD_READ_ONLY_RECEIPT_SOURCES,
     EvidenceClaimGrant,
     claim_grant_allows,
+    power_claim_receipts,
     proactive_battery_claim_violates_receipt,
     proactive_unverified_action_claim,
     qualitative_claim_violates_grant,
 )
 from .brain_context import repeated_spontaneous_line
 from .config import RobotConfig, Settings, mac_local_hhmm
+from .json_strict import is_nonnegative_finite_number
 from .proactive_brain import PROACTIVE_DEFAULT_TOOLS
 from .sensor_event_contract import (
     EXTERNAL_SOUND_REPORT,
     PHYSICAL_INITIATIVE_KINDS,
     SOUND_EVENT_KINDS,
+    aux_claim_quantity,
+    aux_quantity_timing,
+    current_aux_quantity_age,
 )
 from .vision import SceneChange
 
@@ -475,8 +481,11 @@ def validate_proactive_candidate_before_tts(
     observation_age_s: Callable[[float, float | None], float | None],
     build_claim_grant: Callable[..., EvidenceClaimGrant | None],
     now_mono: float,
+    now_continuous: float,
     now_wall: float,
     evidence: Any | None = None,
+    head_receipts: Sequence[tuple[str, Mapping[str, object] | None]] = (),
+    local_speech: bool = False,
     dedup_window_s: float = 0.0,
     max_utterance_chars: int | None = None,
 ) -> str | None:
@@ -535,7 +544,62 @@ def validate_proactive_candidate_before_tts(
         )
         else None
     )
-    if proactive_battery_claim_violates_receipt(clean, fresh_receipt):
+    # Bound measured speech to the original clocks of the exact accepted
+    # source receipts. No new clock or synthetic combined receipt is minted.
+    def head_clock(
+        receipt: Mapping[str, object], field: int,
+    ) -> tuple[float, float, float | None, float, float] | None:
+        at = receipt.get("received_at")
+        cont = receipt.get("received_continuous_at")
+        quantity = aux_claim_quantity(receipt, field)
+        if quantity is not None:
+            actual_age = current_aux_quantity_age(
+                receipt, quantity, now=now_mono, now_continuous=now_continuous,
+            )
+            if actual_age is None:
+                return None
+            if local_speech:
+                source_age, max_age = aux_quantity_timing(receipt, quantity)
+                return max_age - actual_age, float(at), float(cont), source_age, max_age
+        # Native physical bridge retains its existing conservative receipt
+        # deadline and on-wire grant contract; it has no climate grant kind.
+        source_age = receipt.get("fuel_age_s", 0.0)
+        if (not is_nonnegative_finite_number(at)
+                or not is_nonnegative_finite_number(source_age)
+                or (cont is not None and not is_nonnegative_finite_number(cont))):
+            return None
+        at = float(at)
+        cont = float(cont) if cont is not None else None
+        source_age = float(source_age)
+        age = observation_age_s(at, cont)
+        data = receipt.get("data")
+        max_age = (
+            0.5 if isinstance(data, Mapping) and "fuel_gauge" in data
+            else max_observation_age
+        )
+        remaining = max_age - source_age - age if age is not None else -1.0
+        return (remaining, at, cont, source_age, max_age) if remaining > 0.0 else None
+
+    required_receipts: tuple[tuple[int, Mapping[str, object]], ...] = ()
+    if head_receipts:
+        result = power_claim_receipts(
+            clean, head_receipts,
+            current=lambda receipt, field: head_clock(receipt, field) is not None,
+        )
+        if result is None:
+            state.suppress_initiative("unverified_or_contradictory_battery_claim")
+            return None
+        required_receipts, percent_receipt = result
+        # The existing qualitative grant uses a real percentage receipt.
+        # An unrelated status result or a retired older AUX may not substitute.
+        if percent_receipt is not None:
+            fresh_receipt = percent_receipt
+        elif isinstance(fresh_receipt, Mapping) and any(
+            fresh_receipt.get("source") in sources.values()
+            for sources in HEAD_READ_ONLY_RECEIPT_SOURCES.values()
+        ):
+            fresh_receipt = None
+    elif proactive_battery_claim_violates_receipt(clean, fresh_receipt):
         state.suppress_initiative("unverified_or_contradictory_battery_claim")
         return None
     has_verified_motion = (
@@ -570,17 +634,38 @@ def validate_proactive_candidate_before_tts(
     ):
         state.suppress_initiative("unverified_or_contradictory_battery_claim")
         return None
-    if evidence is not None and fresh_receipt is not None:
+    if evidence is not None:
         without_receipt = build_claim_grant(
             robot_id, state, change=change, generation=generation,
             offered_at=offered_at, fresh_receipt=None, camera_derived=camera_derived,
         )
-        if (proactive_battery_claim_violates_receipt(clean, None)
-                or qualitative_claim_violates_grant(
-                    clean, without_receipt, now=now_mono, robot_id=robot_id,
-                    consent_epoch=settings.camera_consent_generation,
-                    logical_turn_id=generation,
-                )):
+        requires_qualitative = qualitative_claim_violates_grant(
+            clean, without_receipt, now=now_mono, robot_id=robot_id,
+            consent_epoch=settings.camera_consent_generation,
+            logical_turn_id=generation,
+        )
+        if head_receipts:
+            if requires_qualitative and fresh_receipt is not None:
+                required_receipts += ((0, fresh_receipt),)
+            if required_receipts:
+                deadlines = [head_clock(receipt, field) for field, receipt in required_receipts]
+                if any(deadline is None for deadline in deadlines):
+                    state.suppress_initiative("unverified_or_contradictory_battery_claim")
+                    return None
+                # Preserve the one existing deadline contract by choosing the
+                # earliest actual source lifetime, not by rebasing its clock.
+                _, at, cont, source_age, max_age = min(
+                    (deadline for deadline in deadlines if deadline is not None),
+                    key=lambda deadline: deadline[0],
+                )
+                evidence.received_at = at
+                evidence.received_continuous_at = cont
+                evidence.source_age_s = source_age
+                evidence.claim_max_age_s = max_age
+        elif fresh_receipt is not None and (
+            proactive_battery_claim_violates_receipt(clean, None)
+            or requires_qualitative
+        ):
             evidence.claim_max_age_s = max_receipt_age_s
     if dedup_window_s > 0.0:
         sent_recently: list[str] = [

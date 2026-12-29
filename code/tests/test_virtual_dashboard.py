@@ -33,6 +33,8 @@ const logs = [];
 const tick = () => new Promise(setImmediate);
 let enabled = true;
 const hardware = scenario === 'hardware';
+const bodyResume = scenario === 'body_resume';
+let petEnabled = true, petGeneration = 1, stateReads = 0, swaps = 0, starts = 0;
 const media = () => ({mic_enabled: enabled, camera_enabled: true});
 const response = (body, status = 200) => ({ok: status === 200, status, json: async () => body});
 function element(id) {
@@ -58,8 +60,27 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
   },
   crypto: {randomUUID: () => 'fixture'},
   async fetch(url, options) {
-    if (url.endsWith('/state')) return response({media: media()});
-    if (url.endsWith('/desk')) return response({desk: {objects: {}, robot: {}}});
+    if (url.endsWith('/state')) {
+      if (bodyResume && ++stateReads === 2) return response({}, 503);
+      return response({media: media(), pet_enabled: petEnabled, pet_generation: petGeneration});
+    }
+    if (url.endsWith('/desk')) return response({
+      desk: {objects: bodyResume ? {'red keys': {occluded:false}} : {}, robot: {}, world_epoch:1}
+    });
+    if (url.endsWith('/desk/action')) {
+      assert.ok(bodyResume);
+      assert.deepEqual(JSON.parse(options.body), {action:'swap_body'});
+      swaps++;
+      petEnabled = false;
+      return response({ok:true, pet_enabled:false, pet_generation:++petGeneration,
+        desk:{objects:{}, robot:{}, world_epoch:2}});
+    }
+    if (url.endsWith('/start')) {
+      assert.ok(bodyResume);
+      if (++starts === 1) return response({error:'Previous pet task still shutting down'}, 409);
+      petEnabled = true;
+      return response({enabled:true, pet_generation:++petGeneration});
+    }
     if (url.endsWith('/turn')) {
       turnPosts.push(JSON.parse(options.body));
       if (scenario === 'backend_unavailable') {
@@ -101,6 +122,31 @@ const click = id => element(id).onclick({currentTarget: element(id)});
       'Model backend unavailable. Check the model and saved changes.',
       'HTTP 503', 'HTTP 503', 'HTTP 500', 'synthetic reply',
     ]);
+    console.log('dashboard checks completed');
+    return;
+  }
+  if (bodyResume) {
+    assert.equal(element('resumeBtn').disabled, true);
+    assert.equal(element('deskMoveKeys').disabled, false);
+    await click('swapBodyBtn');
+    assert.equal(swaps, 1);
+    assert.equal(stateReads, 2);
+    assert.equal(element('deskMoveKeys').disabled, true);
+    assert.match(element('deskInfo').textContent, /epoch 2/);
+    assert.match(logs.join(' '),
+      /Switched virtual body. Motion is off. Pet paused; use Resume pet/);
+    assert.match(element('indicators').innerHTML, /Status unavailable · retrying/);
+    assert.equal(element('resumeBtn').disabled, false);
+    assert.equal(element('resumeBtn').textContent, 'Resume pet');
+    await click('resumeBtn');
+    assert.match(logs.join(' '), /Pet is still finishing its previous work/);
+    assert.equal(element('resumeBtn').disabled, false);
+    await click('resumeBtn');
+    assert.equal(swaps, 1);
+    assert.equal(starts, 2);
+    assert.equal(element('resumeBtn').disabled, true);
+    assert.equal(element('resumeBtn').textContent, 'Pet active');
+    assert.match(element('deskInfo').textContent, /epoch 2/);
     console.log('dashboard checks completed');
     return;
   }
@@ -155,6 +201,10 @@ def test_virtual_browser_reports_only_the_known_model_outage():
     _run_browser_scenario("backend_unavailable")
 
 
+def test_committed_body_swap_remains_visible_during_status_outage_and_resume_retry():
+    _run_browser_scenario("body_resume")
+
+
 @pytest.mark.parametrize("mode", ["hardware", "simulation", "interactive"])
 async def test_authorized_dashboard_labels_mic_permission_not_capture(fleet, tokens, mode):
     fleet.mode = "hardware" if mode == "hardware" else "simulation"
@@ -188,10 +238,16 @@ async def test_authorized_dashboard_labels_mic_permission_not_capture(fleet, tok
         assert "browserMicBtn" not in page.text
         assert "SpeechRecognition" not in page.text and "new Audio(" not in page.text
         assert ("Head microphone: status unavailable" in page.text) == (mode == "hardware")
+        assert ('id="resumeBtn"' in page.text) == browser
 
         csrf = page.text.split('name="desk-robot-csrf" content="')[1].split('"')[0]
         headers = {"X-Desk-Robot-UI-CSRF": csrf}
-        original = (await client.get(url + "/state")).json()["media"]
+        original_state = (await client.get(url + "/state")).json()
+        original = original_state["media"]
+        if not browser:
+            denied = await client.post(url + "/start", headers=headers)
+            assert denied.status_code == 409
+            assert not (await client.get(url + "/state")).json()["pet_enabled"]
         epoch = original.get("mic_epoch", 1)
         listen = await client.post(url + "/listen", headers=headers, json={"mic_epoch": epoch})
         assert listen.status_code == 404
@@ -216,6 +272,130 @@ async def test_authorized_dashboard_labels_mic_permission_not_capture(fleet, tok
         assert result.stdout.strip() == "dashboard checks completed"
 
 
+_EXPRESSION_RENDER_TEST = r'''
+const fs=require('node:fs'),vm=require('node:vm');
+const {html,state}=JSON.parse(fs.readFileSync(0,'utf8'));
+const elements=new Map();
+function element(id){
+  if(!elements.has(id)) elements.set(id,{style:{},attrs:{},textContent:'',value:'',disabled:false,
+    setAttribute(k,v){this.attrs[k]=v},prepend(){},addEventListener(name,handler){this['on'+name]=handler}});
+  return elements.get(id);
+}
+vm.runInNewContext(html.split('<script>')[1].split('</script>')[0],{
+  document:{getElementById:element,querySelector:s=>({content:s.includes('csrf')?'csrf':'robot-01'}),
+    createElement:()=>({append(){}})}, navigator:{language:'en-US'},
+  window:{setTimeout(){},addEventListener(){}},crypto:{randomUUID:()=> 'fixture'},
+  async fetch(url){if(url.endsWith('/state'))return {ok:true,json:async()=>state};
+    if(url.endsWith('/desk'))return {ok:true,json:async()=>({desk:{objects:{},robot:{}}})};
+    throw Error('unexpected route '+url)}
+});
+setImmediate(()=>console.log(JSON.stringify({face:element('faceLabel').textContent,
+  height:element('eyeL').attrs.height,otherHeight:element('eyeR').attrs.height,
+  fill:element('eyeL').style.fill,otherFill:element('eyeR').style.fill})));
+'''
+
+
+def _render_expression_state(node, page, state):
+    rendered = subprocess.run(
+        [node, "-e", _EXPRESSION_RENDER_TEST],
+        input=json.dumps({"html": page, "state": state}),
+        text=True, capture_output=True, timeout=10, check=False,
+    )
+    assert rendered.returncode == 0, rendered.stderr
+    return json.loads(rendered.stdout)
+
+
+@pytest.mark.parametrize(("mood", "height", "fill"), [
+    ("happy", "30", "#6ef7c8"), ("surprised", "56", "#6ef7c8"),
+    ("thinking", "32", "#d29922"), ("neutral", "44", "#6ef7c8"),
+])
+async def test_model_express_displays_the_selected_virtual_mood(
+    tmp_path, tokens, monkeypatch, mood, height, fill,
+):
+    import asyncio
+
+    from desk_robot.virtual_desk import VirtualDeskHead
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is unavailable for the virtual browser script test")
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = load_settings(
+        Path(__file__).resolve().parents[1] / "config/virtual-pet.toml",
+        overrides={"memory_dir": tmp_path / "memory", "trials_file": tmp_path / "trials.csv"},
+    )
+    settings.pet_autostart_enabled = False
+    settings.camera_enabled = False
+    entered, release = asyncio.Event(), asyncio.Event()
+    rounds = []
+    prompt = f"Show a {mood} expression."
+
+    async def provider(request):
+        assert request.url.host == "127.0.0.1" and request.url.path == "/api/chat"
+        context = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        assert context["text"] == prompt
+        rounds.append(context)
+        if len(rounds) == 1:
+            entered.set()
+            await asyncio.wait_for(release.wait(), 3)
+            decision = {"action": "tool", "mood": "none", "tool_calls": [{
+                "name": "express", "arguments": {"mood": mood},
+            }]}
+        else:
+            decision = {"action": "silence", "mood": "none"}
+        return httpx.Response(200, json={"message": {"content": json.dumps(decision)}})
+
+    app = create_app(settings)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1",
+                          trust_env=False) as client,
+        httpx.AsyncClient(transport=httpx.MockTransport(provider), trust_env=False) as local,
+    ):
+        runtime = app.state.runtime
+        head = runtime.pet.heads["robot-01"]
+        assert isinstance(head, VirtualDeskHead)
+        runtime.conversation.chat.client = local
+        auth = {"Authorization": "Bearer " + tokens[settings.coordinator_token_env]}
+        launch = await client.post("/v1/ui/session", headers=auth)
+        assert launch.status_code == 200
+        page = await client.get(launch.json()["launch_path"])
+        assert page.status_code == 200
+        csrf = page.text.split('name="desk-robot-csrf" content="')[1].split('"')[0]
+        headers = {"X-Desk-Robot-UI-CSRF": csrf}
+        url = "/ui/api/pet/robot-01"
+
+        async def render_state():
+            response = await client.get(url + "/state")
+            assert response.status_code == 200
+            return _render_expression_state(node, page.text, response.json())
+
+        initial = await render_state()
+        assert initial["height"] == initial["otherHeight"] == "44"
+        assert initial["fill"] == initial["otherFill"] == "#6ef7c8"
+        pending = asyncio.create_task(client.post(url + "/turn", headers=headers, json={
+            "event_id": f"expression-{mood}", "text": prompt,
+        }))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            listening = await render_state()
+            assert listening["face"] == "face: listening"
+            assert listening["fill"] == listening["otherFill"] == "#58a6ff"
+        finally:
+            release.set()
+            reply = await asyncio.wait_for(pending, 3)
+        assert reply.status_code == 200, reply.text
+        assert len(rounds) == 2
+        result, = reply.json()["tool_results"]
+        assert result["name"] == "express" and result["ok"]
+        assert result["data"]["displayed"] is True and result["data"]["mood"] == mood
+        assert head.face_events[-1][0] == f"mood:{mood}"
+        rendered = await render_state()
+        assert rendered["height"] == rendered["otherHeight"] == height
+        assert rendered["fill"] == rendered["otherFill"] == fill
+        assert rendered["face"] == f"face: {mood}"
+
+
 _VISION_READINESS_TEST = r"""
 const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
 const {html, fresh, failed, recovered, failedState, recoveredState, check} =
@@ -235,14 +415,14 @@ const ctx = vm.createContext({
   document:{getElementById:element}, setEyes(){},
   fresh, failed, recovered, failedState, recoveredState, logs, pending,
   crypto:{randomUUID(){return 'local-fixture'}},
-  async refresh(){}, addLog(who,text,meta){logs.push([who,text,meta])},
+  async refresh(){}, async refreshStatus(){}, addLog(who,text,meta){logs.push([who,text,meta])},
   postJson(path) {
     if (path === '/stop') return Promise.resolve({});
     assert.equal(path, '/turn');
     return new Promise(resolve=>pending.push(resolve));
   },
 });
-vm.runInContext('let curState,turnId=0;'+
+vm.runInContext('let curState,turnId=0,petActionId=0,renderedPet=null;'+
   section('function renderState(st)','const video')+
   section('async function submitTurn(text','document.getElementById(\'turnForm\')')+
   section("document.getElementById('stopBtn').onclick","document.getElementById('sourceSel').onchange"),

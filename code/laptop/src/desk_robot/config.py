@@ -302,6 +302,7 @@ class Settings(BaseModel):
     robots: list[RobotConfig]
     mode: Literal["hardware", "simulation"] = "hardware"
     virtual_interactive: StrictBool = False
+    virtual_world: Literal["desk", "mujoco"] = "desk"
     chat_backend: Literal["auto", "simulated", "local_model"] = "auto"
     speaker_backend: Literal["auto", "simulated", "kokoro", "virtual"] = "auto"
     scene_backend: Literal["auto", "simulated", "local_vlm"] = "auto"
@@ -327,7 +328,6 @@ class Settings(BaseModel):
     # motion_enabled ALWAYS boots False independently of these flags.
     camera_enabled: StrictBool = True
     mic_enabled: StrictBool = True
-    memory_enabled: StrictBool = True
     pet_activity_min_interval_seconds: float = Field(default=30.0, strict=True, ge=5.0, le=600.0)
     pet_activity_max_interval_seconds: float = Field(default=90.0, strict=True, ge=5.0, le=600.0)
     # Optional daily local-time window; fixed for the lifetime of this config.
@@ -393,6 +393,10 @@ class Settings(BaseModel):
 
     @model_validator(mode="after")
     def unique_ids(self):
+        if self.virtual_world == "mujoco" and not (
+            self.mode == "simulation" and self.virtual_interactive
+        ):
+            raise ValueError("MuJoCo requires an interactive simulation profile")
         _require_service_url(self.model_endpoint_url, "model_endpoint_url")
         if self.mode == "hardware":
             if (

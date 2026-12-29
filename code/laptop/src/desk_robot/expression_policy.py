@@ -89,6 +89,14 @@ def model_mood_event(mood: object) -> str | None:
     return None
 
 
+def simulated_face_state(event: str) -> str:
+    """Map a simulated head's known mood event to the displayed face state."""
+    mood = event.removeprefix("mood:")
+    if model_mood_event(mood) == event:
+        return mood
+    return event.removeprefix("face_")
+
+
 def speech_envelope_level(pcm16: bytes) -> float:
     """Compute normalized RMS amplitude [0.0, 1.0] from mono 16-bit LE PCM bytes."""
     if not isinstance(pcm16, (bytes, bytearray)) or not pcm16:

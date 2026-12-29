@@ -80,6 +80,7 @@ PRIVATE_CONTEXT_KEYS: frozenset[str] = frozenset({
     "memory_recall",
     "historical_context",
     "conversation_history",
+    "prior_dialogue",
     "habits",
     "standing_intents",
     "reminders",
@@ -102,12 +103,21 @@ PRIVATE_HISTORY_MARKERS: tuple[str, ...] = (
 TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
     "look": {
         "description": (
-            "Capture a fresh frame from the robot camera and optionally ask "
-            "the local VLM a visual question."
+            "Find, see or identify an object with a fresh image. "
+            'For example, look for a blue mug with {"focus":"blue mug"}. '
+            "Use view=virtual_desk for simulated objects."
         ),
         "parameters": {
             "type": "object",
             "properties": {
+                "view": {
+                    "type": "string",
+                    "enum": ["selected", "virtual_desk", "webcam"],
+                    "description": (
+                        "Use virtual_desk for a game, webcam for real surroundings in "
+                        "simulation, or selected for the current camera. Never mix locations."
+                    ),
+                },
                 "focus": {
                     "type": ["string", "null"],
                     "maxLength": 80,
@@ -127,9 +137,10 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
     },
     "inspect": {
         "description": (
-            "Read-only check of live robot hardware or job telemetry "
-            "(status, aux_status, or pickup_status) before stating any "
-            "battery, voltage, sensor, dock, or pickup fact."
+            "Read telemetry only. Battery percentage, voltage, temperature, humidity "
+            'or accessory readings require {"target":"aux_status"}. '
+            "Use status for safety and ranges, pickup_status for the gripper. "
+            "For objects in view use look."
         ),
         "parameters": {
             "type": "object",
@@ -555,7 +566,9 @@ class TurnState:
         preserve_target: bool = True,
     ) -> TurnGeneration:
         """Increment generation, cancel obsolete in-flight calls, optionally keep target."""
-        self.pending_target = None
+        # Initiative cannot spend a human correction left by a signal-only interruption.
+        if priority != PRIORITY_INITIATIVE:
+            self.pending_target = None
         self._generation += 1
         self._priority = priority
         self._active_turn_priority = priority
@@ -586,7 +599,8 @@ class TurnState:
     def finish(self, generation: int) -> None:
         """Release the active-turn priority lock once `generation` exits."""
         if self._active_turn_gen == generation:
-            self.pending_target = None
+            if self._priority != PRIORITY_INITIATIVE:
+                self.pending_target = None
             self._active_turn_priority = None
 
     def set_active_target(self, generation: int, target: str | None) -> None:
@@ -673,7 +687,14 @@ class ActiveToolRegistry:
         *,
         endpoint_url: str,
         motion_ready: bool,
+        owner_current: Callable[[], bool] | None = None,
     ) -> ToolResult:
+        if owner_current is not None and not owner_current():
+            return ToolResult(
+                call_id=call.call_id, name=call.name,
+                turn_generation=call.turn_generation, ok=False,
+                error="turn_owner_superseded", status="canceled",
+            )
         if call.name == "remind" and not turn.is_directed:
             return ToolResult(
                 call_id=call.call_id,
@@ -771,13 +792,16 @@ class ActiveToolRegistry:
         turn: InteractionTurn,
         turn_state: TurnState,
         *,
+        seen_call_ids: set[str] | None = None,
         endpoint_url: str = "http://127.0.0.1:11434",
         motion_ready: bool = False,
+        owner_current: Callable[[], bool] | None = None,
     ) -> tuple[ToolResult, ...]:
-        """Run read-only tools concurrently; discard any result from a stale generation."""
+        """Run read-only tools concurrently; discard stale and repeated call IDs."""
         results: list[ToolResult] = []
         bound: list[ToolCall] = []
-        seen_call_ids: set[str] = set()
+        if seen_call_ids is None:
+            seen_call_ids = set()
         for c in calls:
             if c.call_id in seen_call_ids:
                 results.append(
@@ -802,9 +826,10 @@ class ActiveToolRegistry:
             )
         reads = [c for c in bound if c.name in READ_ONLY_ACTIVE_TOOLS]
         writes = [c for c in bound if c.name not in READ_ONLY_ACTIVE_TOOLS]
-        if reads:
+        if reads and (owner_current is None or owner_current()):
             tasks = []
-            for call in reads:
+
+            def start_read(call: ToolCall) -> asyncio.Task[ToolResult]:
                 task = asyncio.create_task(
                     self._run_one(
                         call,
@@ -812,16 +837,49 @@ class ActiveToolRegistry:
                         turn_state,
                         endpoint_url=endpoint_url,
                         motion_ready=motion_ready,
+                        owner_current=owner_current,
                     )
                 )
                 turn_state.register_task(call.call_id, task)
-                tasks.append(task)
+                return task
+
+            # Status and AUX share the pet's one bounded head-read owner. Other
+            # read-only tools do not use that owner and can run concurrently.
+            head_reads = [
+                call for call in reads
+                if call.name == "inspect"
+                and call.arguments.get("target") in ("status", "aux_status")
+            ]
+            if len(head_reads) < 2:
+                head_reads = []
+
+            async def read_head_in_order() -> tuple[ToolResult, ...]:
+                group: list[ToolResult] = []
+                for call in head_reads:
+                    if call.turn_generation != turn_state.generation:
+                        break
+                    outcome = await start_read(call)
+                    group.append(outcome)
+                    if outcome.status == "canceled":
+                        break
+                return tuple(group)
+
+            for call in reads:
+                if call not in head_reads:
+                    tasks.append(start_read(call))
+            if head_reads:
+                tasks.append(asyncio.create_task(read_head_in_order()))
             outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+            accepted: dict[str, ToolResult] = {}
             for outcome in outcomes:
-                if isinstance(outcome, ToolResult) and turn_state.accept_result(outcome):
-                    results.append(outcome)
+                for result in outcome if isinstance(outcome, tuple) else (outcome,):
+                    if isinstance(result, ToolResult) and turn_state.accept_result(result):
+                        accepted[result.call_id] = result
+            results.extend(accepted[call.call_id] for call in reads if call.call_id in accepted)
         for call in writes:
-            if call.turn_generation != turn_state.generation:
+            if call.turn_generation != turn_state.generation or (
+                owner_current is not None and not owner_current()
+            ):
                 break
             task = asyncio.create_task(
                 self._run_one(
@@ -830,6 +888,7 @@ class ActiveToolRegistry:
                     turn_state,
                     endpoint_url=endpoint_url,
                     motion_ready=motion_ready,
+                    owner_current=owner_current,
                 )
             )
             turn_state.register_task(call.call_id, task)

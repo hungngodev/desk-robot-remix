@@ -5,12 +5,13 @@ import asyncio
 import logging
 import secrets
 import sqlite3
+from collections.abc import Sequence
 from contextlib import contextmanager
 
 from fastapi import FastAPI, HTTPException
 
 from .config import Settings
-from .memory import MemoryDatabaseMissing
+from .memory import MemoryDatabaseMissing, MemoryWriteSealed
 from .memory_worker import MemoryAdmissionController, MemoryWriteBackpressure
 
 _logger = logging.getLogger(__name__)
@@ -20,11 +21,20 @@ _logger = logging.getLogger(__name__)
 def _memory_storage_errors():
     try:
         yield
+    except MemoryWriteSealed as exc:
+        raise HTTPException(503, "Local memory writes sealed by deletion protection") from exc
     except (sqlite3.DatabaseError, OSError) as exc:
         if (not isinstance(exc, (sqlite3.OperationalError, OSError))
                 and getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_NOTADB):
             raise
         raise HTTPException(503, "Local memory unavailable") from exc
+
+
+def retire_forgotten_turns(app: FastAPI, robot_id: str, event_ids: Sequence[str]) -> None:
+    pet = getattr(app.state.runtime, "pet", None)
+    retire = getattr(pet, "retire_forgotten_turns", None)
+    if callable(retire):
+        retire(robot_id, event_ids)
 
 
 def _create_memory_mutation_runner(settings: Settings, *, admission_getter=None):

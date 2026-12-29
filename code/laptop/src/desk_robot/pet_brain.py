@@ -21,7 +21,7 @@ from typing import Any
 from .brain_arbiter import (
     HEAD_READ_ONLY_RECEIPT_SOURCES,
     PRIORITY_STOP,
-    proactive_battery_claim_violates_receipt,
+    power_claim_receipts,
     proactive_unverified_action_claim,
 )
 from .brain_context import memory_provenance_label
@@ -29,6 +29,8 @@ from .config import is_local_endpoint, mac_local_hhmm
 from .conversation import parse_timed_quiet_duration_s
 from .expression_policy import ExpressionStyle, model_mood_event
 from .memory import (
+    CONFIRMED_SPEECH_OUTCOMES,
+    BehaviorConstraints,
     StandingIntent,
     voice_recall_local_window,
     voice_recall_scope,
@@ -56,12 +58,14 @@ from .proactive_brain import (
 from .sensor_event_contract import (
     DIRECT_INTERACTION_KINDS,
     EXTERNAL_SOUND_REPORT,
-    FUEL_SAMPLE_MAX_AGE_MS,
     PHYSICAL_INITIATIVE_KINDS,
     SOUND_EVENT_KINDS,
     TOUCH_EVENT_KINDS,
     ExternalSoundReport,
+    aux_claim_quantity,
+    current_aux_quantity_age,
     is_int_in_range,
+    project_current_aux_quantities,
 )
 from .simulator import LocalVirtualSpeaker
 from .sleep_clock import continuous_monotonic, is_valid_clock_sample, validate_elapsed_with_sleep
@@ -216,11 +220,17 @@ def approach_pose_ready(host: Any, robot_id: str) -> bool:
     )
 
 
-def approach_motion_ready(host: Any, robot_id: str) -> bool:
+def approach_motion_ready(
+    host: Any, robot_id: str, *, motion_generation: int | None = None,
+) -> bool:
     robot = host.settings.robot(robot_id)
     state = host.states[robot_id]
     return (
         not host._closed
+        and (
+            motion_generation is None
+            or getattr(robot, "motion_toggle_generation", 0) == motion_generation
+        )
         and bool(getattr(robot, "motion_enabled", False))
         and state.last_safety_fault is None
         and not host.is_dock_charging_inhibited(robot_id)
@@ -231,18 +241,19 @@ def approach_motion_ready(host: Any, robot_id: str) -> bool:
 
 def load_effective_behavior(
     host: Any, robot_id: str,
-) -> tuple[str, tuple[str, ...], tuple[dict[str, object], ...], int]:
-    """Load effective character, preferences, and local-only learned habits."""
+) -> tuple[str, tuple[str, ...], tuple[dict[str, object], ...], int, BehaviorConstraints | None]:
+    """Load one behavior revision, its constraints, and local-only learned habits."""
     robot = host.settings.robot(robot_id)
     memory = getattr(host, "memory", None)
     if memory is None or (
         getattr(host.settings, "mode", None) == "hardware"
         and not getattr(host.settings, "voice_memory_tools_enabled", False)
     ):
-        return robot.persona, tuple(robot.preferences), (), 0
+        return robot.persona, tuple(robot.preferences), (), 0, None
     character = robot.persona
     prefs = tuple(robot.preferences)
     revision = 0
+    constraints = None
     get_behavior = getattr(memory, "get_effective_behavior", None)
     if callable(get_behavior):
         profile = get_behavior(
@@ -251,9 +262,10 @@ def load_effective_behavior(
         character = profile.character or robot.persona
         revision = profile.revision
         prefs = tuple(profile.preferences)
-        synced = getattr(host, "_synced_constraints", None)
-        if isinstance(synced, dict):
-            synced[robot_id] = getattr(profile, "constraints", None)
+        constraints = getattr(profile, "constraints", None)
+        sync = getattr(host, "sync_behavior_constraints", None)
+        if callable(sync) and constraints is not None:
+            sync(robot_id, profile)
     habits: list[dict[str, object]] = []
     list_habits = getattr(memory, "list_habits", None)
     if callable(list_habits) and is_local_endpoint(
@@ -263,11 +275,13 @@ def load_effective_behavior(
             {"key": h.key, "value": h.value, "source": h.source}
             for h in list_habits(robot_id)
         ]
-    return character, prefs, tuple(habits), revision
+    return character, prefs, tuple(habits), revision, constraints
 
 
-def load_behavior_constraints(host: Any, robot_id: str) -> Any:
-    """Return active BehaviorConstraints (all lenient/inactive by default)."""
+def load_behavior_constraints(
+    host: Any, robot_id: str,
+) -> tuple[int, BehaviorConstraints] | None:
+    """Load the durable revision and constraints without private behavior context."""
     memory = getattr(host, "memory", None)
     get_behavior = getattr(memory, "get_effective_behavior", None) if memory is not None else None
     if callable(get_behavior):
@@ -277,7 +291,7 @@ def load_behavior_constraints(host: Any, robot_id: str) -> Any:
             )
             constraints = getattr(profile, "constraints", None)
             if constraints is not None:
-                return constraints
+                return profile.revision, constraints
         except Exception:
             pass
     return None
@@ -422,7 +436,7 @@ def build_working_context(
     character, prefs, habits, _rev = (
         effective_behavior
         if effective_behavior is not None
-        else host._load_effective_behavior(robot_id)
+        else host._load_effective_behavior(robot_id)[:4]
     )
     conv = getattr(host, "conversation", None)
     histories = getattr(conv, "histories", None)
@@ -589,7 +603,7 @@ def build_working_context(
             if interaction:
                 raw["interaction_cues"] = interaction
     if tool_summaries:
-        raw["tool_results"] = _strip_expired_fuel_from_summaries(host, robot_id, tool_summaries)
+        raw["tool_results"] = _project_current_aux_summaries(robot_id, tool_summaries)
     if include_private is None:
         return redact_context_for_endpoint(raw, endpoint_url=endpoint_url)
     return raw
@@ -625,7 +639,7 @@ def build_host_proactive_history(
 ) -> list[dict[str, Any]]:
     endpoint_url = getattr(host.settings, "model_endpoint_url", "")
     local_model = is_local_endpoint(endpoint_url)
-    character, prefs, habits, _rev = host._load_effective_behavior(robot_id)
+    character, prefs, habits, _rev, _constraints = host._load_effective_behavior(robot_id)
     mac_attention = getattr(host, "mac_attention", {}).get(robot_id) if local_model else None
     ideas = _load_local_active_ideas(host, robot_id) if local_model else ()
     return _proactive_build_history(
@@ -682,20 +696,15 @@ def _cache_live_hardware_receipt(
         "pickup_status" if target == "pickup_status" else "sensor_telemetry"
     )
     facts = {key: data[key] for key in order if key in data}
-    summary = json.dumps(facts, separators=(",", ":"))
-    if "fuel_age_s" in receipt:
-        facts_no_fuel = {k: v for k, v in facts.items() if k != "fuel_gauge"}
+    if target == "aux_status" and any(
+        age_key in receipt for age_key in ("fuel_age_s", "climate_age_s", "pressure_age_s")
+    ):
         remember(
-            robot_id,
-            hub_kind,
-            summary,
-            receipt["received_at"],
-            fuel_age_s=receipt["fuel_age_s"],
-            received_continuous_at=receipt["received_continuous_at"],
-            without_fuel=json.dumps(facts_no_fuel, separators=(",", ":")) if facts_no_fuel else "",
+            robot_id, hub_kind, None, receipt["received_at"],
+            aux_receipt={**receipt, "data": facts},
         )
     else:
-        remember(robot_id, hub_kind, summary, time.monotonic())
+        remember(robot_id, hub_kind, json.dumps(facts, separators=(",", ":")), time.monotonic())
 
 
 async def _execute_local_recall(
@@ -922,6 +931,14 @@ def _synthesize_local_recall_reply(data: Mapping[str, object]) -> str:
     intents = data.get("standing_intents") or []
     sightings = data.get("sightings") or []
     parts: list[str] = []
+    memory_recall = data.get("memory_recall")
+    selected = (
+        memory_recall.get("selected_core_fact") if isinstance(memory_recall, Mapping) else None
+    )
+    if isinstance(selected, Mapping):
+        value = selected.get("value")
+        if isinstance(value, str) and value.strip():
+            parts.append(f"From your saved information: {value.strip()}")
     if isinstance(memories, list) and memories:
         first = memories[0]
         snippet = str(first.get("snippet") or first.get("summary") or "").strip()
@@ -985,11 +1002,15 @@ def build_active_tool_registry(
     """Build the 7-tool ActiveToolRegistry wired to live runtime owners."""
     endpoint_url = host.settings.model_endpoint_url
     state = host.states[robot_id]
+    motion_generation = (state_bag or {}).get("motion_toggle_generation")
 
     async def handle_look(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
         turn_gen = turn.turn_generation
         source_epoch = None
         desk_view_revision = None
+        requested_view = call.arguments.get("view", "selected")
+        if requested_view != "selected" and not host.settings.virtual_interactive:
+            raise RuntimeError("observation_unavailable")
         virtual_media = getattr(host, "virtual_media", None)
         session_current = (state_bag or {}).get("session_valid")
         grant = host.settings.camera_consent_generation
@@ -1017,7 +1038,11 @@ def build_active_tool_registry(
                 vst = vm.status(
                     robot_id, vision_model=getattr(host.settings, "vision_model", ""),
                 )
-                if not vst["camera_available"] or (
+                available = (
+                    vst["virtual_desk_available"]
+                    if desk_view_revision is not None else vst["camera_available"]
+                )
+                if not available or (
                     source_epoch is not None and vst["source_epoch"] != source_epoch
                 ):
                     return False
@@ -1062,7 +1087,15 @@ def build_active_tool_registry(
                 robot_id, vision_model=host.settings.local_vision_model,
             )
             source_epoch = vstatus["source_epoch"]
-            if not vstatus["camera_available"] or vstatus["source"] == "none":
+            selected = vstatus["source"] if requested_view == "selected" else requested_view
+            head = host.heads.get(robot_id)
+            onboard = selected == "virtual_desk" and getattr(
+                head, "provenance_source", None,
+            ) == "virtual"
+            if not (
+                vstatus["virtual_desk_available"] if onboard else
+                vstatus["camera_available"] and selected == vstatus["source"] and selected != "none"
+            ):
                 return {
                     "source": "none",
                     "target": focus or None,
@@ -1071,20 +1104,14 @@ def build_active_tool_registry(
                     "can_locate_on_virtual_desk": False,
                     "verified_motion": False,
                 }
-            if vstatus["source"] == "virtual_desk":
+            if selected == "virtual_desk":
                 desk_view_revision = virtual_media.desk_view_revision(robot_id)
             vframe = virtual_media.latest_frame(robot_id)
-            head = host.heads.get(robot_id)
-            if (
-                vstatus["source"] == "virtual_desk"
-                and getattr(head, "provenance_source", None) == "virtual"
-            ):
+            if onboard:
                 pixels = await head.snapshot()
                 if not _look_permitted():
                     raise RuntimeError("camera_consent_revoked_or_superseded")
-                vframe = virtual_media.ingest_frame(
-                    robot_id, pixels, source="virtual_desk", expected_epoch=source_epoch,
-                )
+                vframe = virtual_media.record_desk_view(robot_id, pixels, source_epoch)
             if vframe is None and (
                 host.settings.virtual_interactive or vstatus["source"] == "webcam"
             ):
@@ -1133,7 +1160,7 @@ def build_active_tool_registry(
                     return (
                         _look_permitted()
                         and host.scene is scene
-                        and virtual_media.latest_frame(robot_id) is vframe
+                        and virtual_media.current_frame(robot_id, vframe)
                         and virtual_media.status(
                             robot_id, vision_model=host.settings.local_vision_model,
                         )["vision_available"]
@@ -1157,7 +1184,7 @@ def build_active_tool_registry(
                         raise RuntimeError("observation_unavailable")
                     if isinstance(description, str):
                         result["description"] = description.strip()[:400]
-                if not _look_permitted() or virtual_media.latest_frame(robot_id) is not vframe:
+                if not _look_permitted() or not virtual_media.current_frame(robot_id, vframe):
                     raise RuntimeError("camera_consent_revoked_or_superseded")
                 _remember_visual_check()
                 return result
@@ -1249,7 +1276,6 @@ def build_active_tool_registry(
             raise RuntimeError("tool_result_superseded")
         if "data" in receipt:
             if state_bag is not None:
-                state_bag["latest_hardware_receipt"] = receipt
                 state_bag["last_inspect_receipt"] = receipt
             if evidence is not None:
                 evidence.receipt = receipt
@@ -1455,7 +1481,9 @@ def build_active_tool_registry(
                     "requires_mac_confirmation": True,
                     "reason": "identity_uncertain",
                 }
-            canceled = host.memory.cancel_standing_intent(robot_id, intent_id)
+            canceled = host.memory.cancel_standing_intent(
+                robot_id, intent_id, source_event_id=_valid_event_id(turn.source_event_id),
+            )
             return {
                 "canceled": canceled is not None,
                 "intent_id": intent_id,
@@ -1508,6 +1536,7 @@ def build_active_tool_registry(
                 ),
                 deadline_at=deadline_val,
                 scope=update_scope,
+                source_event_id=_valid_event_id(turn.source_event_id),
             )
             return {
                 "updated": updated is not None,
@@ -1565,7 +1594,9 @@ def build_active_tool_registry(
         )
         if op in ("retire", "dismiss"):
             idea_id = str(call.arguments.get("idea_id") or "").strip()
-            dismissed = host.memory.dismiss_idea(idea_id, robot_id=robot_id)
+            dismissed = host.memory.dismiss_idea(
+                idea_id, robot_id=robot_id, source_event_id=_valid_event_id(turn.source_event_id),
+            )
             return {
                 "retired": dismissed is not None,
                 "idea_id": idea_id,
@@ -1593,6 +1624,7 @@ def build_active_tool_registry(
                 context_tags=tags,
                 extend_ttl_s=extend_ttl_s,
                 reconsider_at=reconsider_val,
+                source_event_id=_valid_event_id(turn.source_event_id),
             )
             return {
                 "revisited": revisited is not None,
@@ -1605,24 +1637,30 @@ def build_active_tool_registry(
             title = str(call.arguments.get("title") or "").strip()[:120]
             summary = str(call.arguments.get("summary") or "").strip()[:240]
             origin_idea = call.arguments.get("idea_id")
+            origin_idea_id = (
+                origin_idea.strip()
+                if isinstance(origin_idea, str) and origin_idea.strip()
+                else None
+            )
+            # A rootless source replay can return a different requested project.
+            proposed_id = (
+                f"proj_{uuid.uuid4().hex[:16]}" if origin_idea_id is None else None
+            )
             proj = host.memory.create_project(
                 robot_id,
                 title,
                 summary,
                 last_verified_step=str(call.arguments.get("last_verified_step") or "")[:240],
                 next_experiment=str(call.arguments.get("next_experiment") or "")[:240],
-                origin_idea_id=(
-                    str(origin_idea).strip()
-                    if isinstance(origin_idea, str) and origin_idea.strip()
-                    else None
-                ),
+                origin_idea_id=origin_idea_id,
                 source_event_id=_valid_event_id(turn.source_event_id),
+                project_id=proposed_id,
                 reconsider_at=(
                     float(reconsider_raw) if type(reconsider_raw) in (int, float) else None
                 ),
             )
             return {
-                "created": True,
+                "created": proposed_id is None or proj.id == proposed_id,
                 "project_id": proj.id,
                 "revision": proj.revision,
                 "state": proj.state,
@@ -1663,6 +1701,7 @@ def build_active_tool_registry(
                 ),
                 state="paused" if op == "pause_project" else None,
                 reconsider_at=reconsider_val,
+                source_event_id=_valid_event_id(turn.source_event_id),
             )
             return {
                 "updated": True,
@@ -1672,7 +1711,9 @@ def build_active_tool_registry(
             }
         if op == "retire_project":
             project_id = str(call.arguments.get("project_id") or "").strip()
-            retired = host.memory.retire_project(robot_id, project_id)
+            retired = host.memory.retire_project(
+                robot_id, project_id, source_event_id=_valid_event_id(turn.source_event_id),
+            )
             return {
                 "retired": retired is not None,
                 "project_id": project_id,
@@ -1701,7 +1742,7 @@ def build_active_tool_registry(
         }
 
     async def handle_approach(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
-        if not approach_motion_ready(host, robot_id):
+        if not approach_motion_ready(host, robot_id, motion_generation=motion_generation):
             raise RuntimeError("approach_requires_active_motion_and_pose")
         if host_stopped(host, robot_id) or state.last_safety_fault is not None:
             raise RuntimeError("approach_preempted_by_stop_or_fault")
@@ -1749,7 +1790,7 @@ def build_active_tool_registry(
         if (
             route_status == "planned"
             and callable(navigate_fn)
-            and approach_motion_ready(host, robot_id)
+            and approach_motion_ready(host, robot_id, motion_generation=motion_generation)
             and not host_stopped(host, robot_id)
             and state.last_safety_fault is None
         ):
@@ -1788,6 +1829,8 @@ def record_brief_outcome(
     action: str,
     outcome: str,
     revision: int,
+    playback_confirmed: bool = False,
+    confirmed_style_order: int | None = None,
 ) -> None:
     recorder = getattr(host.memory, "record_outcome", None)
     if not callable(recorder):
@@ -1795,29 +1838,28 @@ def record_brief_outcome(
     # Strictly metadata only: never persist raw transcripts, audio, or images.
     label = turn.active_target or ("directed" if turn.is_directed else "event")
     cue = f"{turn.role}:{label}".strip()[:64]
+    event_id = _valid_event_id(turn.source_event_id)
+    persisted_outcome = (
+        CONFIRMED_SPEECH_OUTCOMES.get(outcome, outcome)
+        if playback_confirmed else outcome
+    )
+    teach_style = (
+        playback_confirmed and confirmed_style_order is not None and event_id is not None
+        and action == "speak" and outcome == "spoken"
+    )
     try:
         recorder(
             robot_id,
             revision=max(0, int(revision)),
-            event_id=_valid_event_id(turn.source_event_id),
+            event_id=event_id,
             cue=cue,
             chosen_action=action[:40],
-            outcome=outcome[:40],
+            outcome=persisted_outcome[:40],
+            confirmed_style_role=turn.role if teach_style else None,
+            confirmed_style_order=confirmed_style_order if teach_style else None,
         )
     except Exception:
         pass
-    if action == "speak" and outcome == "spoken":
-        set_habit = getattr(host.memory, "set_habit", None)
-        if callable(set_habit):
-            try:
-                set_habit(
-                    robot_id,
-                    "last_response_style",
-                    {"role": turn.role, "outcome": outcome},
-                    source="confirmed_outcome",
-                )
-            except Exception:
-                pass
 
 
 def record_feedback_fact(
@@ -1849,45 +1891,98 @@ def record_feedback_fact(
             pass
 
 
-def _fuel_expired(host: Any, receipt: object) -> bool:
-    if not isinstance(receipt, Mapping) or "fuel_age_s" not in receipt:
-        return False
-    age = receipt["fuel_age_s"]
-    if not is_valid_clock_sample(age):
-        return True
+def _claim_quantity_current(receipt: Mapping[str, object], field: int) -> bool:
+    quantity = aux_claim_quantity(receipt, field)
+    if quantity is None:
+        return True  # existing status receipt contract
     try:
-        elapsed = host._observation_age_s(
-            receipt.get("received_at"), receipt.get("received_continuous_at"),
-        )
+        return current_aux_quantity_age(
+            receipt, quantity, now=time.monotonic(), now_continuous=continuous_monotonic(),
+        ) is not None
     except OSError:
-        return True
-    return elapsed is None or age + elapsed >= FUEL_SAMPLE_MAX_AGE_MS / 1000
+        return False
 
 
-def _strip_expired_fuel_from_summaries(
-    host: Any, robot_id: str, tool_summaries: Sequence[Mapping[str, object]],
+def _project_current_aux_summaries(
+    robot_id: str, tool_summaries: Sequence[Mapping[str, object]],
 ) -> list[dict[str, object]]:
     cleaned: list[dict[str, object]] = []
+    try:
+        now, continuous_now = time.monotonic(), continuous_monotonic()
+    except OSError:
+        now = continuous_now = -1.0
     for item in tool_summaries:
         entry = dict(item)
-        data = entry.get("data")
-        if entry.get("name") == "inspect" and _fuel_expired(host, data):
-            inner = data.get("data")
-            siblings = (
-                {k: v for k, v in inner.items() if k != "fuel_gauge"}
-                if isinstance(inner, Mapping)
-                else {}
+        receipt = entry.get("data")
+        if (entry.get("name") == "inspect" and isinstance(receipt, Mapping)
+                and isinstance(receipt.get("data"), Mapping)
+                and any(key in receipt["data"] for key in ("fuel_gauge", "sht41", "bmp280"))):
+            projected, _ = project_current_aux_quantities(
+                receipt, now=now, now_continuous=continuous_now,
             )
-            if siblings:
-                updated = {k: v for k, v in data.items() if k != "fuel_age_s"}
-                updated["data"] = siblings
-                entry["data"] = updated
-            else:
-                entry["data"] = unavailable_proactive_aux(
-                    robot_id, source=data["source"], reason="no_fresh_optional_evidence",
+            entry["data"] = (
+                projected if projected["data"] else unavailable_proactive_aux(
+                    robot_id, source=receipt["source"], reason="no_fresh_optional_evidence",
                 )
+            )
         cleaned.append(entry)
     return cleaned
+
+
+@dataclass(slots=True)
+class _TurnSettlement:
+    generation: int
+    future: asyncio.Future[BrainDecision]
+    retired: BrainDecision | None = None
+    owner_finished: bool = False
+    waiter_count: int = 0
+
+
+def _release_turn_settlement(
+    inflight: dict[tuple[str, str], _TurnSettlement],
+    key: tuple[str, str],
+    settlement: _TurnSettlement,
+) -> None:
+    if (
+        settlement.owner_finished and not settlement.waiter_count
+        and inflight.get(key) is settlement
+    ):
+        inflight.pop(key)
+
+
+def _store_completed_turn(
+    completed: dict[str, dict[str, BrainDecision | None]],
+    robot_id: str,
+    event_id: str,
+    decision: BrainDecision | None,
+) -> None:
+    robot_cache = completed.setdefault(robot_id, {})
+    robot_cache[event_id] = decision
+    while len(robot_cache) > _MAX_COMPLETED_TURNS_PER_ROBOT:
+        robot_cache.pop(next(iter(robot_cache)))
+
+
+def retire_forgotten_turns(host: Any, robot_id: str, event_ids: Sequence[str]) -> None:
+    """Retire only known exact source replies on the owning event loop."""
+    completed = host._completed_turns
+    inflight = host._inflight_turns
+    for event_id in event_ids:
+        cached = completed.get(robot_id, {}).get(event_id)
+        if cached is not None:
+            _store_completed_turn(
+                completed, robot_id, event_id,
+                BrainDecision(action="silence", turn_generation=cached.turn_generation),
+            )
+        pending = inflight.get((robot_id, event_id))
+        if pending is not None and pending.retired is None:
+            retired = BrainDecision(action="silence", turn_generation=pending.generation)
+            pending.retired = retired
+            # An already failed effect retains its redacted terminal failure.
+            # Otherwise preserve the retired event even if its cache was evicted.
+            if cached is not None or event_id not in completed.get(robot_id, {}):
+                _store_completed_turn(completed, robot_id, event_id, retired)
+            if not pending.future.done():
+                pending.future.set_result(retired)
 
 
 async def run_brain_turn(
@@ -1985,7 +2080,7 @@ async def run_brain_turn(
     completed_map: dict[str, dict[str, BrainDecision | None]] | None = getattr(
         host, "_completed_turns", None,
     )
-    inflight_map: dict[tuple[str, str], asyncio.Future[BrainDecision]] | None = getattr(
+    inflight_map: dict[tuple[str, str], _TurnSettlement] | None = getattr(
         host, "_inflight_turns", None,
     )
     if not isinstance(completed_map, dict):
@@ -2008,9 +2103,18 @@ async def run_brain_turn(
             if cached is None:
                 raise RuntimeError("Previous turn applied a tool effect before its reply failed")
             return cached
-        existing_future = inflight_map.get(inflight_key) if inflight_key is not None else None
-        if existing_future is not None and not existing_future.done():
-            return await asyncio.shield(existing_future)
+        existing = inflight_map.get(inflight_key) if inflight_key is not None else None
+        if existing is not None:
+            existing.waiter_count += 1
+            try:
+                result = await asyncio.shield(existing.future)
+                # A normal result may have resolved before an exact forget,
+                # while this caller was still waiting to resume. Retain the
+                # same owner until all joined waiters have left.
+                return existing.retired or result
+            finally:
+                existing.waiter_count -= 1
+                _release_turn_settlement(inflight_map, inflight_key, existing)
 
     prior_target = turn_state.active_target
     if turn.role == "human" and turn.is_directed and not evaluate_only and proactive is None:
@@ -2039,20 +2143,32 @@ async def run_brain_turn(
             )
         start_gen = snap.value
         active_target = turn.active_target or (prior_target if inherit_target else None)
+    # An older planner may still finish reading after Motion Off, but it
+    # must not acquire a grant from a later OFF/ON toggle.
+    motion_generation = getattr(robot, "motion_toggle_generation", 0)
     owned_future: asyncio.Future[BrainDecision] | None = None
+    owned_settlement: _TurnSettlement | None = None
     if inflight_key is not None and proactive is None and not evaluate_only:
         try:
             owned_future = asyncio.get_running_loop().create_future()
             owned_future.add_done_callback(
                 lambda f: None if f.cancelled() else f.exception()
             )
-            inflight_map[inflight_key] = owned_future
+            owned_settlement = _TurnSettlement(start_gen, owned_future)
+            inflight_map[inflight_key] = owned_settlement
         except RuntimeError:
             owned_future = None
     bid_id: str | None = None
     transmitted = False
     local_reply_grant: Callable[[], bool] | None = None
     completed_effect = False
+
+    def _retired_reply() -> BrainDecision | None:
+        return owned_settlement.retired if owned_settlement is not None else None
+
+    def _source_current() -> bool:
+        return _retired_reply() is None
+
     try:
         turn_event_id = (
             explicit_event_id
@@ -2073,22 +2189,22 @@ async def run_brain_turn(
         endpoint_url = host.settings.model_endpoint_url
         local_model = is_local_endpoint(endpoint_url)
         executed_tools: set[str] = set()
+        seen_call_ids: set[str] = set()
         local_recall_permissions: dict[str, Callable[[], bool]] = {}
 
         def _cache(resolved: BrainDecision | None) -> None:
             if explicit_event_id is not None and proactive is None and not evaluate_only:
-                robot_cache = completed_map.setdefault(robot_id, {})
                 # A retry can acknowledge a finished read, but cannot renew its
                 # camera grant, sensor lifetime or access to a forgotten memory.
-                robot_cache[explicit_event_id] = (
+                _store_completed_turn(
+                    completed_map, robot_id, explicit_event_id,
                     BrainDecision(action="silence", turn_generation=resolved.turn_generation)
                     if resolved is not None and executed_tools & READ_ONLY_ACTIVE_TOOLS
-                    else resolved
+                    else resolved,
                 )
-                while len(robot_cache) > _MAX_COMPLETED_TURNS_PER_ROBOT:
-                    robot_cache.pop(next(iter(robot_cache)))
 
         def _settle(resolved: BrainDecision) -> BrainDecision:
+            resolved = _retired_reply() or resolved
             _cache(resolved)
             if owned_future is not None and not owned_future.done():
                 # Concurrent retries cannot reuse the original caller's private evidence.
@@ -2136,25 +2252,48 @@ async def run_brain_turn(
                     await cue("face_listening")
                 except (HeadError, OSError, TimeoutError, asyncio.TimeoutError):
                     pass
-        synced_constraints = getattr(host, "_synced_constraints", None)
-        _character, _prefs, _habits, behavior_rev = host._load_effective_behavior(robot_id)
-        if (
-            isinstance(synced_constraints, dict)
-            and robot_id in synced_constraints
-            and (
-                getattr(host.settings, "mode", None) != "hardware"
-                or getattr(host.settings, "voice_memory_tools_enabled", False)
-            )
-        ):
-            constraints = synced_constraints[robot_id]
-        else:
-            constraints = load_behavior_constraints(host, robot_id)
+        _character, _prefs, _habits, behavior_rev, constraints = (
+            host._load_effective_behavior(robot_id)
+        )
+        if constraints is None:
+            # Operator constraints also apply when a private profile is not admitted.
+            policy = load_behavior_constraints(host, robot_id)
+            constraints = policy[1] if policy is not None else None
         if (
             local_model
             and getattr(host.settings, "mac_attention_enabled", False)
             and callable(getattr(host, "refresh_mac_attention", None))
         ):
             await host.refresh_mac_attention()
+
+        utterance_id = f"utt_{uuid.uuid4().hex}"
+        playback_confirmed = False
+        style_order: int | None = None
+
+        def capture_playback_confirmation() -> None:
+            nonlocal playback_confirmed
+            # Capture the exact affirmative receipt under the existing exclusive
+            # speaker lease. A transmitted clip, or another clip's last ACK,
+            # cannot teach a response habit.
+            speaker = conversation.speaker
+            if getattr(speaker, "supports_utterance_correlation", False) is True:
+                confirmed = getattr(speaker, "last_playback_confirmed_for", None)
+                if callable(confirmed):
+                    try:
+                        playback_confirmed = confirmed(robot_id, utterance_id=utterance_id) is True
+                    except Exception:
+                        # Optional learning must not turn a sent clip into a speech failure.
+                        pass
+
+        def capture_response_style() -> None:
+            nonlocal style_order
+            capture_playback_confirmation()
+            if playback_confirmed:
+                try:
+                    style_order = host.memory.capture_response_style_order(robot_id)
+                except Exception:
+                    # A failed optional authority allocation cannot negate the actual ACK.
+                    pass
 
         # Q21: When endpoint is remote and the user clearly asks about saved local
         # memory, answer strictly from local SQLite without touching the remote API.
@@ -2172,7 +2311,8 @@ async def run_brain_turn(
 
             def still_valid_local() -> bool:
                 return (
-                    not host._closed
+                    _source_current()
+                    and not host._closed
                     and turn_state.generation == start_gen
                     and host.conversation is conversation
                     and conversation.stop_generation == stop_gen
@@ -2181,6 +2321,8 @@ async def run_brain_turn(
                     and (not private_reply or private_current(has_sightings))
                 )
 
+            if not _source_current():
+                return _settle(BrainDecision(action="silence", turn_generation=start_gen))
             try:
                 local_data = await _execute_local_recall(
                     host, robot_id, {"op": "search"}, active_turn,
@@ -2205,15 +2347,20 @@ async def run_brain_turn(
                         reply_text,
                         permission_check=still_valid_local,
                         deliberate=True,
+                        on_transmitted=capture_playback_confirmation,
+                        utterance_id=utterance_id,
                     )
                 except SpeechPermissionRevoked:
                     if conversation.speaker_stop_unconfirmed or still_valid_local():
                         raise
             current = still_valid_local()
+            if not _source_current():
+                return _settle(BrainDecision(action="silence", turn_generation=start_gen))
             record_brief_outcome(
                 host, robot_id, turn=active_turn, action="speak" if current else "silence",
                 outcome="local_recall_spoken" if sent else "local_recall_suppressed",
                 revision=behavior_rev,
+                playback_confirmed=playback_confirmed,
             )
             # Retries may cross device sessions or memory revisions. Only the
             # current origin receives the private text, not the shared cache.
@@ -2265,7 +2412,7 @@ async def run_brain_turn(
             "local_recall_permissions": local_recall_permissions,
             "visual_checks": pending_looks,
             "session_valid": session_valid,
-            "latest_hardware_receipt": None,
+            "motion_toggle_generation": motion_generation,
             "last_inspect_receipt": None,
             "head_unreachable_seen": False,
             "expressed_face": False,
@@ -2281,6 +2428,7 @@ async def run_brain_turn(
             registry = registry.read_only_view()
         planning_target = active_turn.active_target
         tool_summaries: list[dict[str, object]] = []
+        head_receipts: list[tuple[str, Mapping[str, object] | None]] = []
         evidence = proactive.evidence if proactive is not None else None
 
         speaker = host.conversation.speaker
@@ -2295,7 +2443,8 @@ async def run_brain_turn(
 
         def _reply_owner_current() -> bool:
             return (
-                turn_state.generation == start_gen
+                _source_current()
+                and turn_state.generation == start_gen
                 and (session_valid is None or session_valid())
             )
 
@@ -2351,6 +2500,8 @@ async def run_brain_turn(
             outcome: str, *, action: str = "silence",
             tool_results: tuple[dict[str, object], ...] = (),
         ) -> BrainDecision:
+            if not _source_current():
+                return _settle(BrainDecision(action="silence", turn_generation=start_gen))
             idle_noop = (
                 proactive is not None
                 and proactive.scheduled_activity
@@ -2362,6 +2513,8 @@ async def run_brain_turn(
                 record_brief_outcome(
                     host, robot_id, turn=active_turn, action=action,
                     outcome=outcome, revision=behavior_rev,
+                    playback_confirmed=playback_confirmed,
+                    confirmed_style_order=style_order,
                 )
             return _settle(BrainDecision(
                 action="silence",
@@ -2415,7 +2568,8 @@ async def run_brain_turn(
                     and not _turn_permitted()
                 ):
                     return None
-                return await decide_fn(context, available_tools, turn_generation=start_gen)
+                choice = await decide_fn(context, available_tools, turn_generation=start_gen)
+                return choice if _source_current() else None
             declined_turn = False
             declined_evidence = False
 
@@ -2512,7 +2666,9 @@ async def run_brain_turn(
                     bound_calls.append(call)
                 round_calls = tuple(bound_calls)
             executed_tools.update(call.name for call in round_calls)
-            motion_ready = approach_motion_ready(host, robot_id)
+            motion_ready = approach_motion_ready(
+                host, robot_id, motion_generation=motion_generation,
+            )
             state_bag["head_unreachable_seen"] = False
             caller_task = asyncio.current_task()
             prior_cancellations = caller_task.cancelling() if caller_task is not None else 0
@@ -2521,8 +2677,10 @@ async def run_brain_turn(
                     round_calls,
                     active_turn,
                     turn_state,
+                    seen_call_ids=seen_call_ids,
                     endpoint_url=endpoint_url,
                     motion_ready=motion_ready,
+                    owner_current=_source_current,
                 )
             except (
                 RuntimeError, ValueError, asyncio.TimeoutError, HeadError, sqlite3.Error,
@@ -2544,6 +2702,8 @@ async def run_brain_turn(
                 # The scheduler may have recovered a receipt at the canceled
                 # await boundary. Retire it before propagating caller cancellation.
                 raise asyncio.CancelledError
+            if not _source_current():
+                return _silence("memory_evidence_retired", action="tool")
             if turn_state.generation != start_gen:
                 return _silence("cancelled_barge_in", action="tool")
             if proactive is not None and not _model_context_permitted():
@@ -2553,6 +2713,13 @@ async def run_brain_turn(
                     state.last_activity_decision = "defer"
                 return _silence("tool_result_superseded", action="tool")
             if proactive is not None:
+                # The registry refused a repeated inspection without reading
+                # the head. Finish through the loop rejection and face cue path.
+                if results and all(
+                    res.name == "inspect" and res.error == "duplicate_call_id"
+                    for res in results
+                ):
+                    break
                 read_failed = any(
                     res.name in {"inspect", "recall"} and not res.ok for res in results
                 )
@@ -2590,7 +2757,26 @@ async def run_brain_turn(
                     local_reply_grant = local_recall_permissions.get(
                         local_recall.call_id, lambda: False,
                     )
+            # The first matching call owns its ID; refused duplicate IDs
+            # never replace a real accepted receipt. Head reads complete in
+            # their requested order, with failures retiring that same source.
+            inspect_targets = {}
+            for call in round_calls:
+                inspect_targets.setdefault(
+                    call.call_id, call.arguments.get("target") if call.name == "inspect" else None,
+                )
             for res in results:
+                target = inspect_targets.get(res.call_id)
+                if (res.name == "inspect" and target in ("status", "aux_status")
+                        and res.error != "duplicate_call_id"):
+                    # Keep the chronological attempts within the bounded
+                    # tool rounds: a newer conflicting field may later retire.
+                    head_receipts.append((
+                        target,
+                        res.data if res.ok and res.data.get("source") ==
+                        HEAD_READ_ONLY_RECEIPT_SOURCES[host.settings.mode][target]
+                        and "data" in res.data else None,
+                    ))
                 entry: dict[str, object] = {
                     "call_id": res.call_id,
                     "name": res.name,
@@ -2660,6 +2846,8 @@ async def run_brain_turn(
                     non_focus_exempt=proactive.non_focus_exempt,
                     newer_human_turn=proactive.newer_human_turn,
                     evidence=evidence,
+                    head_receipts=head_receipts,
+                    local_speech=local_speech,
                 )
                 if clean_check is not None or state.suppressed == before_suppressed:
                     state.suppress_initiative(
@@ -2680,22 +2868,30 @@ async def run_brain_turn(
         if speak_text and type(max_chars) is int and max_chars > 0:
             speak_text = speak_text[:max_chars]
 
-        latest_receipt = state_bag.get("latest_hardware_receipt")
-        if _fuel_expired(host, latest_receipt):
-            latest_receipt = None
+        required_claims: tuple[tuple[int, Mapping[str, object]], ...] = ()
         if decision.action == "speak" and speak_text:
-            if proactive_battery_claim_violates_receipt(speak_text, latest_receipt):
+            claim_receipts = power_claim_receipts(
+                speak_text, head_receipts, current=_claim_quantity_current,
+            )
+            if claim_receipts is None:
                 if proactive is not None:
                     state.suppress_initiative("unverified_or_contradictory_battery_claim")
                     if proactive.scheduled_activity:
                         state.last_activity_decision = "defer"
                 return _silence("unverified_or_contradictory_battery_claim")
+            required_claims, _ = claim_receipts
             if proactive_unverified_action_claim(speak_text, has_verified_motion_receipt=False):
                 if proactive is not None:
                     state.suppress_initiative("unverified_physical_action_claim")
                     if proactive.scheduled_activity:
                         state.last_activity_decision = "defer"
                 return _silence("unverified_physical_action_claim")
+
+        def measurements_current() -> bool:
+            # Do not rematch or substitute a different reading after admission.
+            return all(
+                _claim_quantity_current(receipt, field) for field, receipt in required_claims
+            )
 
         if proactive is not None:
             if not (
@@ -2771,8 +2967,11 @@ async def run_brain_turn(
                 non_focus_exempt=proactive.non_focus_exempt,
                 newer_human_turn=proactive.newer_human_turn,
                 evidence=evidence,
+                head_receipts=head_receipts,
+                local_speech=local_speech,
             )
-            stop_generation = host.conversation.stop_generation
+            conversation = host.conversation
+            stop_generation = conversation.stop_generation
 
             def current_context() -> bool:
                 return (
@@ -2786,10 +2985,13 @@ async def run_brain_turn(
                 )
 
             def still_current() -> bool:
-                return current_context() and evidence.permitted()
+                return current_context() and evidence.permitted() and measurements_current()
 
             def admission_current() -> bool:
-                return _plan_current() and (not local_speech or _vision_current())
+                return (
+                    _plan_current() and (not local_speech or _vision_current())
+                    and evidence.permitted() and measurements_current()
+                )
 
             def mark_bid_transmitted() -> None:
                 bid = host.proactive_bids._bids.get(bid_id) if bid_id is not None else None
@@ -2807,15 +3009,21 @@ async def run_brain_turn(
                 bid.response_seeking = host._is_response_seeking_text(clean)
                 bid.voice_monitored = bool(host.voice_monitor_ready)
 
+            def on_transmitted() -> None:
+                if bid_id is not None:
+                    mark_bid_transmitted()
+                capture_response_style()
+
             claim_deadline = evidence.speech_claim_deadline(turn_id=proactive.generation)
-            if clean is not None and await host.conversation.say_proactive(
+            if clean is not None and await conversation.say_proactive(
                 robot,
                 clean,
-                permission_check=still_current,
+                permission_check=current_context if local_speech else still_current,
                 admission_check=(
                     admission_current
                     if (
-                        proactive.camera_derived
+                        required_claims or evidence.claim_max_age_s is not None
+                        or proactive.camera_derived
                         or proactive.scheduled_activity
                         or proactive.change.kind == "battery_low"
                         or (local_speech and (look_summaries or pending_looks))
@@ -2826,10 +3034,13 @@ async def run_brain_turn(
                     not proactive.camera_derived
                     and proactive.change.kind in DIRECT_INTERACTION_KINDS
                 ),
-                on_transmitted=mark_bid_transmitted if bid_id is not None else None,
+                on_transmitted=on_transmitted,
+                utterance_id=utterance_id,
                 **(
+                    # Mac native take uses admission_check for source age;
+                    # the physical bridge alone receives its existing grant.
                     {"claim_deadline": claim_deadline}
-                    if claim_deadline is not None
+                    if claim_deadline is not None and not local_speech
                     else {}
                 ),
             ):
@@ -2862,9 +3073,13 @@ async def run_brain_turn(
                 action=resolved.action,
                 outcome="spoken" if transmitted else "suppressed",
                 revision=behavior_rev,
+                playback_confirmed=playback_confirmed,
+                confirmed_style_order=style_order,
             )
             return resolved
 
+        if not _source_current():
+            return _silence("memory_evidence_retired")
         if decision.mood and decision.mood != "none":
             cue = host._head_face_event(robot_id)
             event = model_mood_event(decision.mood)
@@ -2896,18 +3111,26 @@ async def run_brain_turn(
                     and (active_turn.is_directed or not host.is_quiet(robot_id))
                 )
 
-            if still_valid() and (not visual_admission or _vision_current()):
+            def admission_valid() -> bool:
+                return measurements_current() and (not visual_admission or _vision_current())
+
+            if not measurements_current():
+                return _silence("unverified_or_contradictory_battery_claim")
+            if still_valid() and admission_valid():
                 try:
                     sent = await conversation.say_proactive(
                         robot,
                         speak_text,
                         permission_check=still_valid,
                         admission_check=(
-                            _vision_current
-                            if visual_admission and (look_summaries or pending_looks)
+                            admission_valid
+                            if required_claims
+                            or (visual_admission and (look_summaries or pending_looks))
                             else None
                         ),
                         deliberate=active_turn.is_directed,
+                        on_transmitted=capture_response_style,
+                        utterance_id=utterance_id,
                     )
                 except SpeechPermissionRevoked:
                     if conversation.speaker_stop_unconfirmed:
@@ -2922,6 +3145,10 @@ async def run_brain_turn(
                 outcome_label = "spoken" if sent else "suppressed"
             else:
                 outcome_label = "suppressed"
+            if local_speech and outcome_label != "spoken" and not measurements_current():
+                # Typed may survive a normal TTS outage, but must not offer an
+                # expired current measurement that was never handed off.
+                return _silence("unverified_or_contradictory_battery_claim")
         elif executed_tools:
             outcome_label = "tool_only"
         if not _reply_owner_current():
@@ -2965,10 +3192,15 @@ async def run_brain_turn(
         record_brief_outcome(
             host, robot_id, turn=active_turn, action=resolved.action,
             outcome=outcome_label, revision=behavior_rev,
+            playback_confirmed=playback_confirmed,
+            confirmed_style_order=style_order,
         )
         return _settle(resolved)
     except BaseException as exc:
-        if completed_effect:
+        retired = _retired_reply()
+        if retired is not None:
+            _cache(retired)
+        elif completed_effect:
             # The model or delivery may fail after a real tool effect completed.
             # Keep the event settled; a retry must not repeat that effect.
             _cache(
@@ -2979,11 +3211,11 @@ async def run_brain_turn(
             owned_future.set_exception(exc)
         raise
     finally:
-        if inflight_key is not None and owned_future is not None:
-            if inflight_map.get(inflight_key) is owned_future:
-                inflight_map.pop(inflight_key, None)
-            if not owned_future.done():
-                owned_future.cancel()
+        if inflight_key is not None and owned_settlement is not None:
+            if not owned_settlement.future.done():
+                owned_settlement.future.cancel()
+            owned_settlement.owner_finished = True
+            _release_turn_settlement(inflight_map, inflight_key, owned_settlement)
         turn_state.finish(start_gen)
         if bid_id is not None and not transmitted:
             host.proactive_bids.cancel_neutral(bid_id, reason="not_transmitted")

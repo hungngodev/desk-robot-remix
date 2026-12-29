@@ -65,7 +65,7 @@ def test_head_help_without_setup(tmp_path, flag):
     shutil.copyfile(CODE / "scripts/build_head.sh", scripts / "build_head.sh")
     result = run_build(tmp_path, [flag])
     assert result.returncode == 0, result.stderr
-    for item in ("Usage:", "default: cores3", "modular", "sense", "waveshare", "--private",
+    for item in ("Usage:", "default: sense", "modular", "cores3", "waveshare", "--private",
                  "-- --help"):
         assert item in result.stdout
     assert not (tmp_path / "firmware").exists()
@@ -218,12 +218,22 @@ def test_missing_build_copy_points_to_shared_setup(tmp_path):
     scripts = tmp_path / "scripts"
     scripts.mkdir()
     shutil.copyfile(CODE / "scripts/build_head.sh", scripts / "build_head.sh")
-    result = run_build(tmp_path)
+    result = run_build(tmp_path, [])
     assert result.returncode == 1
     assert_rejected(result, "code/firmware/head/build/xiaozhi-sense")
     assert "docs/README.md" in result.stderr
     assert (CODE.parent / "docs/README.md").is_file()
     assert not (tmp_path / "firmware").exists()
+
+
+def test_default_build_is_the_public_sense_image(head_build):
+    code, _, _ = head_build
+    result = run_build(code, [])
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.splitlines()[-1]) == [
+        "desk-robot/desk-robot-sense-s3", "--name", "desk-robot-sense-s3",
+        "--language", "en-US", "--wake-word", "disabled",
+    ]
 
 
 def test_documented_sense_build_modes_forward_exact_arguments(head_build):

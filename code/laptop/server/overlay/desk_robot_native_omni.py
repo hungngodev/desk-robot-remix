@@ -61,10 +61,13 @@ from desk_robot_omni_mac import (
 from desk_robot_omni_readonly import (
     PLANNER_SOURCE,
     READONLY_BATCH_MAX_AGE_S,
+    SampleDeadline,
+    SampleEntry,
     _TurnReads,
     _WakeupQueue,
     build_grounded_readonly_fact,
     check_batch_elapsed_s,
+    direct_ambient_fields,
     filter_fresh_facts_for_speech,
     format_tool_dialogue_context,
     is_planner_error_result,
@@ -87,7 +90,6 @@ from desk_robot_voice_intents import (
     continuous_clock_supported,
     continuous_monotonic,
     elapsed_with_sleep,
-    fuel_sample_fresh,
     native_readonly_requests_with_capacity,
     native_tool_speech_violates_facts,
     pack_grounded_facts,
@@ -808,7 +810,7 @@ class NativeOmniSession:
         # Retain the exact reading with its clocks, outside prompt data. AUX
         # fuel expiry may copy the outer fact, but keeps the nested readings.
         self._turn_sample_times: dict[
-            tuple[int, int], dict[int, tuple[dict, tuple[float, float, float]]]
+            tuple[int, int], dict[int, SampleEntry]
         ] = {}
         self.native_spoken_context_delivered = 0
         self.native_spoken_context_dropped = 0
@@ -1776,7 +1778,7 @@ class NativeOmniSession:
         *, require_private_consent: bool = False,
         require_live_consent: bool = False,
         expected_private_memory_generation: int | None = None,
-        omit_bmp280: bool = False,
+        omit_ambient: frozenset[str] = frozenset(),
     ) -> str:
         """Read real transient sensor, speech and vision context from Mac.
 
@@ -1798,8 +1800,8 @@ class NativeOmniSession:
             return ""
         try:
             headers = {"Authorization": f"Bearer {self.token}"}
-            if omit_bmp280:
-                headers["X-Desk-Robot-Omit-BMP280"] = "1"
+            if omit_ambient:
+                headers["X-Desk-Robot-Omit-Ambient"] = ",".join(sorted(omit_ambient))
             async with http.get(
                 _pet_coordinator_url(self.robot, "interaction-context"),
                 headers=headers,
@@ -1891,30 +1893,23 @@ class NativeOmniSession:
             )
             self._queue_sent_text(response_id, spoken_text[:200])
 
-    def _fuel_deadlines_expired(
-        self, deadlines: list[tuple[float, float, float]],
-    ) -> bool:
+    def _sample_deadlines_expired(self, deadlines: list[SampleDeadline]) -> bool:
         if not deadlines:
             return False
         now_mono = time.monotonic()
         now_cont = continuous_monotonic()
-        return any(
-            not fuel_sample_fresh(
-                source_age_s, started_mono, started_cont,
-                now_mono=now_mono, now_cont=now_cont,
-            )
-            for source_age_s, started_mono, started_cont in deadlines
-        )
+        return any(not deadline.fresh(now_mono, now_cont) for deadline in deadlines)
 
-    @staticmethod
     def _fresh_facts_for_speech(
+        self,
         facts: list[dict],
-        sample_times: dict[int, tuple[dict, tuple[float, float, float]]],
-    ) -> tuple[list[dict], list[tuple[float, float, float]]]:
-        """Keep the unavailable fact even when the gauge was the only requested read."""
+        sample_times: dict[int, SampleEntry],
+        *, question: str,
+    ) -> tuple[list[dict], list[SampleDeadline]]:
         return filter_fresh_facts_for_speech(
-            facts, sample_times,
+            facts, sample_times, question=question,
             now_mono=time.monotonic(), now_cont=continuous_monotonic(),
+            robot_name=self._robot_name, fleet_names=self._fleet_pet_names,
         )
 
     async def _speak_tool_results(
@@ -1949,13 +1944,15 @@ class NativeOmniSession:
         live_scene = await self._current_tool_scene(
             http, epoch, request_turn, require_private_consent=private_facts,
             expected_private_memory_generation=expected_revision,
-            omit_bmp280=any("bmp280" in fact for fact in facts),
+            omit_ambient=direct_ambient_fields(facts),
         )
         if (not self._tool_head_current() or self.closed
                 or self._tool_speech_turn != (epoch, request_turn)):
             return
         # The scene check can outlive a reading. Use the original receipts, not a new clock.
-        facts, fresh_fuel_deadlines = self._fresh_facts_for_speech(facts, sample_times)
+        facts, fresh_sample_deadlines = self._fresh_facts_for_speech(
+            facts, sample_times, question=transcript,
+        )
         previous_dialogue = self._tool_dialogue_context(time.monotonic())
         try:
             packed_facts = pack_grounded_facts(facts, limit=1800)
@@ -2010,7 +2007,7 @@ class NativeOmniSession:
             if (not self._tool_head_current() or self.closed or not self.connected
                     or self._tool_speech_turn != (epoch, request_turn)):
                 return
-            if self._fuel_deadlines_expired(fresh_fuel_deadlines):
+            if self._sample_deadlines_expired(fresh_sample_deadlines):
                 self.native_tool_speech_errors += 1
                 return
             if native_tool_speech_violates_facts(generated_text, facts):
@@ -2036,7 +2033,7 @@ class NativeOmniSession:
                 if (not self._tool_head_current()
                         or self._tool_speech_turn != (epoch, request_turn)):
                     return
-                if self._fuel_deadlines_expired(fresh_fuel_deadlines):
+                if self._sample_deadlines_expired(fresh_sample_deadlines):
                     self.native_tool_speech_errors += 1
                     return
                 await self._put_outgoing(response_id, pcm[offset:offset + 9600])
@@ -2155,10 +2152,16 @@ class NativeOmniSession:
                 return False
             requests = (("plan-readonly", {"transcript": transcript}),)
         queued = False
+        merged_aux_clause = False
         for route, payload in requests:
             payload_key = json.dumps(payload, sort_keys=True, ensure_ascii=False)
             signature = (route, payload_key)
             if signature in self._readonly_requests:
+                # One current AUX acquisition can answer multiple accepted
+                # questions. Preserve the clause, not a second device read.
+                if (route == "aux-status"
+                        and self._tool_speech_turn == (self._generation, self._readonly_turn)):
+                    merged_aux_clause = True
                 continue
             try:
                 self._readonly_queue.put_nowait(
@@ -2178,7 +2181,7 @@ class NativeOmniSession:
                 continue
             self._readonly_requests.add(signature)
             queued = True
-        if queued:
+        if queued or merged_aux_clause:
             if len(self._readonly_seen) >= 128:
                 self._readonly_seen.clear()
             self._readonly_seen.add(item)
@@ -2189,11 +2192,17 @@ class NativeOmniSession:
             )
             if self._tool_question and clause and (
                     clause.casefold() not in self._tool_question.casefold()):
-                self._tool_question = (
-                    self._tool_question + " " + clause
-                )[:280]
+                combined = self._tool_question + " " + clause
+                if merged_aux_clause and len(combined) > 280:
+                    # Do not silently clip the newly accepted question and
+                    # present a partial reading as a complete answer.
+                    self._readonly_capacity_exceeded = (self._generation, self._readonly_turn)
+                else:
+                    self._tool_question = combined[:280]
             elif not self._tool_question:
                 self._tool_question = clause[:280]
+        # A merged clause already has a reserved owner. Only a new route
+        # needs the caller's normal queue/reservation notification.
         return queued
 
     def check_response_stall(

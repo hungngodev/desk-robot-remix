@@ -843,7 +843,10 @@ async def test_approach_max_steps_bounds_and_unavailable_planner(tmp_path):
             ),
         )
         pet.turn_states["robot-01"].on_human_speech_onset()
-        reg = pet._build_active_tool_registry("robot-01")
+        robot = pet.settings.robot("robot-01")
+        reg = pet._build_active_tool_registry(
+            "robot-01", state_bag={"motion_toggle_generation": robot.motion_toggle_generation},
+        )
         turn = InteractionTurn("robot-01", 1, "human", "go to mug", is_directed=True)
 
         bad_zero = await reg.execute_batch(
@@ -869,6 +872,30 @@ async def test_approach_max_steps_bounds_and_unavailable_planner(tmp_path):
         assert ok_12[0].status == "queued"
         assert ok_12[0].data["pickup_authorized"] is False
         assert nav_calls[-1]["max_steps"] == 12
+
+        # This existing synthetic router fixture tests the admission check,
+        # not map or physical qualification. A later ON cannot authorize a
+        # motion decision from before OFF, even with a ready current router.
+        robot.motion_enabled = False
+        robot.motion_enabled = True
+        stale = await reg.execute_batch(
+            [ToolCall("stale-motion", "approach", {"target": "mug"}, 1)],
+            turn, pet.turn_states["robot-01"], motion_ready=True,
+        )
+        assert not stale[0].ok and stale[0].error == "approach_requires_active_motion_and_pose"
+        assert len(nav_calls) == 1
+
+        fresh_gen = pet.turn_states["robot-01"].on_human_speech_onset().value
+        fresh = pet._build_active_tool_registry(
+            "robot-01", state_bag={"motion_toggle_generation": robot.motion_toggle_generation},
+        )
+        current = await fresh.execute_batch(
+            [ToolCall("fresh-motion", "approach", {"target": "mug"}, fresh_gen)],
+            InteractionTurn("robot-01", fresh_gen, "human", "go to mug", is_directed=True),
+            pet.turn_states["robot-01"], motion_ready=True,
+        )
+        assert current[0].ok and current[0].status == "queued"
+        assert not current[0].pickup_authorized and len(nav_calls) == 2
     finally:
         await pet.close()
 
@@ -1212,7 +1239,8 @@ async def test_direct_inspect_rechecks_battery_after_reasoning(tmp_path, delay, 
                                      turn_generation=turn_generation)
             receipt = context["tool_results"][0]["data"]
             assert receipt["data"]["fuel_gauge"]["soc_centi"] == 6400
-            monkeypatch.setattr("desk_robot.pet.continuous_monotonic",
+            # The final answer checks the claimed quantity at the brain's clock.
+            monkeypatch.setattr("desk_robot.pet_brain.continuous_monotonic",
                                 lambda: receipt["received_continuous_at"] + delay)
             return BrainDecision(action="speak", text="My battery reads 64 percent right now.",
                                  turn_generation=turn_generation)

@@ -514,11 +514,13 @@ async def test_supplied_receptivity_at_passive_delivery(
     handoff = []
 
     class Speaker(SimulatedSpeaker):
-        async def say(self, robot, text, *, permission_check=None):
+        async def say(self, robot, text, *, permission_check=None, utterance_id=None):
             if transition == "dismiss_at_send":
                 pet.update_receptivity(robot_id, dismissed)
                 handoff.append(permission_check())
-            await super().say(robot, text, permission_check=permission_check)
+            await super().say(
+                robot, text, permission_check=permission_check, utterance_id=utterance_id,
+            )
 
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
     speaker = Speaker()

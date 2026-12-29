@@ -431,6 +431,7 @@ def test_turn_event_id_links_to_feedback_and_mixed_signals(tmp_path, monkeypatch
     with TestClient(app) as client:
         rt = app.state.runtime
         rt.conversation.chat = SimulatedChat()
+        rt.conversation.speaker = SimulatedSpeaker(confirm_playback=True)
         turn_resp = client.post(
             "/v1/pet/robot-01/turn",
             headers=headers,
@@ -580,7 +581,7 @@ async def test_coordinator_navigate_enforces_max_steps_budget(tmp_path):
             "robot-01", goal=(6, 2), start=(2, 2), heading=0, max_steps=2,
         )
         await asyncio.wait_for(rt.coordinator.tasks[job.id], timeout=5)
-        assert job.state == "succeeded"
+        assert job.state == "succeeded", job
         assert job.result["status"] == "step_budget_reached"
         assert job.result["arrived"] is False
         assert job.result["steps_taken"] == 2

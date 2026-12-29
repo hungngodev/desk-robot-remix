@@ -20,6 +20,7 @@ from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .api_ingress import require_configured_robot
+from .api_memory_mutations import retire_forgotten_turns
 from .brain_context import compose_brain_context
 from .config import Settings
 from .controller import OperationError
@@ -488,11 +489,19 @@ def register_native_omni_routes(
             ) if callable(begin_target) else None
             try:
                 if callable(forget_episode_fn):
+                    loop = asyncio.get_running_loop()
+
                     def _forget_all(target_robot: str) -> int:
                         removed = 0
                         for eid in forget_ids:
                             if forget_episode_fn(target_robot, eid):
                                 removed += 1
+                            # An unconditional successful missing-row forget
+                            # still commits its source fence. Retire each exact
+                            # commit on the owner loop, even if a later ID fails.
+                            loop.call_soon_threadsafe(
+                                retire_forgotten_turns, app, target_robot, (eid,),
+                            )
                         return removed
 
                     episodes_deleted = await apply_mutation(
@@ -505,7 +514,8 @@ def register_native_omni_routes(
 
                     forget_counts = await apply_mutation(
                         None, _forget_linked, robot_id,
-                        invalidate=lambda: None, target_scope=target_scope,
+                        invalidate=lambda: retire_forgotten_turns(app, robot_id, forget_ids),
+                        always_invalidate=True, target_scope=target_scope,
                     )
             except (sqlite3.Error, HTTPException) as exc:
                 if isinstance(exc, HTTPException) and exc.status_code != 503:

@@ -119,6 +119,8 @@ def validate_motion_ir(data: dict, robot_id: str, *,
         data, robot_id, expected_dock_id=expected_dock_id, elapsed_ms=elapsed_ms,
         require_receiver_codes=require_receiver_codes,
     )
+    if reading.get("provenance_source") == "virtual":
+        raise ValueError("Virtual NEC readings cannot authorize physical motion")
     if reading["match"] and (
         max(reading["left_age_ms"], reading["right_age_ms"]) + elapsed_ms
         >= DOCK_OBSERVATION_MAX_AGE_MS

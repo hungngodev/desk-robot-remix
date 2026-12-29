@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-11-11",
+  "updated_at": "2026-12-29",
   "target_robots": 5,
   "decision": "selected_full_five_pet_electrical_and_module_architecture_not_physically_qualified",
   "fixed_scope": "Five distinct autonomous tracked desk pets with independent memory and speech, ordinary-speech interruption, consented camera, touch and handling, safe operator-enabled exploration, real key and wrapped-candy lift/grip, and one dedicated independently qualified charging dock per pet; one read-only room station shared by the fleet. The FIRST complete unit must also find, record and retrieve supported stationary objects using calibrated map anchoring, verified wheel displacement, safe known support and fresh arrival checks. Reuse existing 49 parent roles and 14 overlapping linked decisions. One fully featured core is physically qualified before the remaining four.",
@@ -114,9 +114,10 @@
       "name": "XIAO ESP32S3 Sense camera + microphone",
       "per_robot": 1,
       "reported_owned_total": 0,
-      "notes": "At least one ordered; do not duplicate order",
+      "notes": "One paid bundle reconciled 2026-11-22. Carrier notice 2026-11-07. Physical receipt, markings and condition unverified. Do not reorder.",
       "group": "pet",
-      "ordered_unreceived_total": 1
+      "ordered_unreceived_total": 1,
+      "prior_paid_usd": "13.67"
     },
     {
       "id": "wroom",
@@ -128,7 +129,7 @@
     },
     {
       "id": "oled",
-      "name": "SSD1306 0.96 inch OLED",
+      "name": "GME12864-11 SSD1306 0.96 inch OLED",
       "per_robot": 1,
       "reported_owned_total": 1,
       "notes": "Already reported at least one",
@@ -170,8 +171,8 @@
       "id": "mg90s",
       "name": "MG90S positional servo",
       "per_robot": 2,
-      "reported_owned_total": 0,
-      "notes": "About 10 estimated owned; recount before buying",
+      "reported_owned_total": 1,
+      "notes": "Minimum one reported. About ten estimated. Confirm at least two positional units before buying any.",
       "group": "pet",
       "estimated_owned_total": 10
     },
@@ -187,22 +188,32 @@
         "disposition": "exact_carrier_required",
         "published_compatibility": "WROOM upstream I2C bus expects 3.3V-safe MPU6050 at 0x68 (WHO_AM_I 0x75=0x68). Generic GY-521 carriers include an onboard 3.3V LDO and pull-ups; verify pull-up voltage and genuine MPU6050 die before energizing.",
         "sourcing_blockers": [
-          "Confirm exact generic GY-521 seller listing, landed checkout price, and 3.3V I2C pull-up domain (do not expose WROOM SDA/SCL to 5V)."
+          "The GY-521 listing gives a 3.3 to 5 V supply range. Exact PCB revision and I2C pull-up voltage are unstated. Verify the 3.3 V bus and WHO_AM_I before fitting."
         ],
         "post_delivery_checks": [
           "Measure SDA/SCL pull-up voltage at 3.3V, verify WHO_AM_I 0x68 and axis orientation on bench before mounting."
         ],
         "spec_sources": [
           "https://invensense.tdk.com/wp-content/uploads/2015/02/MPU-6000-Datasheet1.pdf"
-        ]
+        ],
+        "vendor": "ElectroPeak",
+        "sku": "SEN-03-004",
+        "product_url": "https://electropeak.com/gyro-accelerometer-gy521-mpu6050",
+        "quote": {
+          "unit_price_usd": "1.94",
+          "observed_on": "2026-12-29",
+          "availability": "GY-521 listed in stock. Revision unverified.",
+          "evidence_kind": "indexed_seller_listing",
+          "checkout_verified": false
+        }
       }
     },
     {
       "id": "head_touch",
-      "name": "AT42QT1010 momentary capacitive head touch",
+      "name": "Adafruit #1374 (P1374) AT42QT1010 momentary head touch",
       "per_robot": 1,
       "reported_owned_total": 1,
-      "notes": "At least one photographed; retain as independent local stop",
+      "notes": "One photographed package, IMG_3907. Reuse only. Inspect the exact fitted board and active-high output.",
       "group": "pet"
     },
     {
@@ -281,9 +292,10 @@
         ],
         "quote": {
           "unit_price_usd": "6.95",
-          "observed_on": "2026-11-30",
-          "availability": "Manufacturer page lists in stock",
-          "evidence_kind": "manufacturer_listing"
+          "observed_on": "2026-12-29",
+          "availability": "Indexed US-dollar listing. Recheck stock, revision and destination.",
+          "evidence_kind": "indexed_seller_listing",
+          "checkout_verified": false
         }
       }
     },
@@ -401,16 +413,16 @@
         ],
         "published_compatibility": "Exact rectangular 20 \u00d7 16 \u00d7 4.7 mm, 8 \u03a9 speaker with a separate 2 W speaker power rating, locked to the head CAD pocket. MAX98357A typical output at VDD=5 V, 8 \u03a9 + 68 \u03bcH, f=1 kHz, 12 dB gain: 1.4 W @ 1% THD+N (clean speech headroom) vs 1.8 W @ 10% THD+N (max-load thermal/power); proposed floating carrier GAIN is +9 dB nominal and unmeasured. Reject 2030 4 \u03a9 speakers (up to 3.2 W peak load and incompatible 20 \u00d7 30 mm enclosure).",
         "sourcing_blockers": [
-          "Reconfirm live DigiKey qty-1 price ($4.44 observed 2026-12-04, ~$3.38 at qty 10) and shipping/tax at checkout; confirm final enclosure baffle around rectangular frame."
+          "Recheck DigiKey 2603-CS20-02P110-04-1X-ND and the final enclosure baffle."
         ],
         "post_delivery_checks": [
           "Check printed rectangular pocket and lead exit, keep both speaker terminals differential, qualify clean speech headroom (<=1% THD+N, 1.4 W typ @ 8 \u03a9 + 68 \u03bcH, 12 dB gain) separately from max-load thermal/power testing (up to 10% THD+N, 1.8 W typ) against the 2 W speaker rating, and measure fitted SPL, temperature and echo."
         ],
         "quote": {
-          "unit_price_usd": "4.44",
-          "observed_on": "2026-12-04",
-          "availability": "DigiKey 2603-CS20-02P110-04-1X-ND indexed live stock (~999 in stock at $4.44 qty 1 / $3.38 qty 10); reconfirm checkout shipping.",
-          "evidence_kind": "indexed_manufacturer_listing",
+          "unit_price_usd": "3.24",
+          "observed_on": "2026-12-29",
+          "availability": "Indexed US-dollar listing. Recheck stock, revision and destination.",
+          "evidence_kind": "indexed_seller_listing",
           "checkout_verified": false
         }
       }
@@ -441,9 +453,10 @@
         ],
         "quote": {
           "unit_price_usd": "6.95",
-          "observed_on": "2026-11-30",
-          "availability": "Seller page lists in stock without a reserved quantity",
-          "evidence_kind": "seller_listing"
+          "observed_on": "2026-12-29",
+          "availability": "Indexed US-dollar listing. Recheck stock, revision and destination.",
+          "evidence_kind": "indexed_seller_listing",
+          "checkout_verified": false
         }
       }
     },
@@ -486,9 +499,10 @@
         ],
         "quote": {
           "unit_price_usd": "2.25",
-          "observed_on": "2026-11-30",
-          "availability": "Seller page lists in stock without a reserved quantity",
-          "evidence_kind": "seller_listing"
+          "observed_on": "2026-12-29",
+          "availability": "Indexed US-dollar listing. Recheck stock, revision and destination.",
+          "evidence_kind": "indexed_seller_listing",
+          "checkout_verified": false
         }
       }
     },
@@ -511,7 +525,7 @@
         ],
         "published_compatibility": "Interlink identifies the exact MPN as FSR402 short tail with a 12.7 mm active circle. This is the documented FSR402 form factor for the existing jaw pocket and two ADS1115 resistance-divider inputs.",
         "sourcing_blockers": [
-          "Direct DigiKey page fetch returned 403; reconfirm live single-unit price ($9.35 indexed on DigiKey 1027-1018-ND), stock, and mating two-pin termination/breakout at checkout."
+          "Recheck DigiKey 1027-1018-ND and quote the mating two-pin termination for each pad."
         ],
         "post_delivery_checks": [
           "Verify both mounts and tail routing on the fitted parts, then record independent baseline and loaded calibration."
@@ -560,9 +574,9 @@
         ],
         "quote": {
           "unit_price_usd": "9.35",
-          "observed_on": "2026-11-30",
-          "availability": "Indexed DigiKey listing (1027-1018-ND) shows $9.35 for qty 1 (1,600+ in stock); direct fetch returned 403 so live stock and checkout price require reconfirmation.",
-          "evidence_kind": "indexed_manufacturer_listing",
+          "observed_on": "2026-12-29",
+          "availability": "Indexed US-dollar listing. Recheck stock, revision and destination.",
+          "evidence_kind": "indexed_seller_listing",
           "checkout_verified": false
         }
       }
@@ -585,15 +599,18 @@
           "https://www.ti.com/product/ADS1115"
         ],
         "published_compatibility": "The seller identifies the ADS1115 I2C module and lists supply compatibility with 3.3 V. Use the TI ADDR-to-GND selection for 0x48 on accessory lane 2, with the dividers on AIN0 and AIN1.",
-        "sourcing_blockers": [],
+        "sourcing_blockers": [
+          "Reconfirm the historical SKU COM-05-045 on the current four-channel listing and verify the supplied ADC is a 16-bit ADS1115."
+        ],
         "post_delivery_checks": [
           "Inspect actual chip marking, ADDR and I2C pull-ups. Qualify calibration under load for each sensor."
         ],
         "quote": {
-          "unit_price_usd": "1.50",
-          "observed_on": "2026-11-30",
-          "availability": "Seller page lists in stock without a reserved quantity",
-          "evidence_kind": "seller_listing"
+          "unit_price_usd": "1.96",
+          "observed_on": "2026-12-29",
+          "availability": "Indexed US-dollar listing. Recheck stock, revision and destination.",
+          "evidence_kind": "indexed_seller_listing",
+          "checkout_verified": false
         }
       }
     },
@@ -621,21 +638,22 @@
         ],
         "quote": {
           "unit_price_usd": "1.50",
-          "observed_on": "2026-11-30",
-          "availability": "Manufacturer page lists in stock",
-          "evidence_kind": "manufacturer_listing"
+          "observed_on": "2026-12-29",
+          "availability": "Indexed US-dollar listing. Recheck stock, revision and destination.",
+          "evidence_kind": "indexed_seller_listing",
+          "checkout_verified": false
         }
       }
     },
     {
       "id": "logic_level",
-      "name": "74AHCT1G125 3.3V to 5V RGB buffer",
+      "name": "74AHCT1G125 RGB buffer (bare IC)",
       "per_robot": 1,
       "reported_owned_total": 0,
       "notes": "5V part and input threshold from vendor spec",
       "group": "pet",
       "order_review": {
-        "selection_summary": "TI SN74AHCT1G125DBVR single buffer, DBV SOT-23-5. DigiKey cut tape 296-4708-1-ND.",
+        "selection_summary": "TI SN74AHCT1G125DBVR, DBV SOT-23-5. LCSC C7484, bare IC only.",
         "disposition": "selected",
         "vendor": "Texas Instruments",
         "sku": "SN74AHCT1G125DBVR",
@@ -647,19 +665,31 @@
         ],
         "published_compatibility": "TI specifies 4.5\u20135.5 V supply, TTL-compatible input and output enable for the identified buffer. Use the design\u2019s 5 V RGB rail and the 3.3 V GPIO9 signal.",
         "sourcing_blockers": [
-          "LCSC C7484 requires MOQ 5 ($0.1133/ea = $0.57 minimum bare-IC line before shipping, rounded up to $0.12/unit in partial subtotal); DigiKey cut tape 296-4708-1-ND is an MOQ-1 alternative ($0.14 indexed).",
           "Select the SOT-23-5 adapter and record its decoupling and enable wiring in the harness BOM. Current quote must cover the finished buffer assembly."
         ],
         "post_delivery_checks": [
           "Verify the assembled adapter pinout, decoupling and output-enable/startup behavior."
         ],
         "quote": {
-          "unit_price_usd": "0.12",
-          "observed_on": "2026-11-30",
-          "availability": "LCSC C7484 live catalog API reports 3,225 in stock (TI SN74AHCT1G125DBVR, MOQ 5 at $0.1133/ea rounded up to $0.12); bare IC only, carrier and shipping unverified.",
-          "evidence_kind": "seller_listing",
-          "checkout_verified": false
-        }
+          "unit_price_usd": "0.1272",
+          "observed_on": "2026-12-29",
+          "availability": "LCSC C7484 indexed first price tier, bare part only.",
+          "evidence_kind": "indexed_seller_listing",
+          "checkout_verified": false,
+          "minimum_order_units": 5,
+          "order_increment": 5,
+          "price_url": "https://www.lcsc.com/product-image/C7484.html"
+        },
+        "required_subcomponents": [
+          {
+            "id": "rgb_carrier",
+            "name": "SOT-23-5 buffer adapter, decoupling and enable wiring",
+            "quantity_per_unit": 1,
+            "fleet_quantity": 5,
+            "cost_binding": "separate_unresolved",
+            "qualification_status": "HOLD"
+          }
+        ]
       }
     },
     {
@@ -688,9 +718,10 @@
         ],
         "quote": {
           "unit_price_usd": "1.08",
-          "observed_on": "2026-11-30",
-          "availability": "Seller page lists in stock without a reserved quantity",
-          "evidence_kind": "seller_listing"
+          "observed_on": "2026-12-29",
+          "availability": "Indexed US-dollar listing. Recheck stock, revision and destination.",
+          "evidence_kind": "indexed_seller_listing",
+          "checkout_verified": false
         }
       }
     },
@@ -711,22 +742,42 @@
         "selection_summary": "Three diametric magnets. First screen the magnets supplied with the chosen SEN-23-011 boards.",
         "sourcing_blockers": [
           "Confirm included magnet diameter, thickness and diametric polarization. Choose a separately priced replacement only if the included magnets do not fit."
-        ]
+        ],
+        "quote_gap": "Check included AS5600 magnets before pricing replacements"
       }
     },
     {
       "id": "ina226",
-      "name": "INA226 current voltage monitor with rated external shunt",
+      "name": "INA226 current monitor",
       "per_robot": 1,
       "reported_owned_total": 0,
-      "notes": "Default INA226 0x40 firmware expects a 10 mOhm shunt; opt-in esp32_full_shunt_lab targets an EXACT 5 mOhm Kelvin shunt. Candidate resistor Vishay WSL25125L000FEA18, 0.005 ohm 1 percent 2 watt 2512, LCSC C844694 around $0.52 each before shipping versus DigiKey around $1.78 each. Exact resistor pinout and rating source https://www.lcsc.com/product-detail/C844694.html. This selects the low-cost RESISTOR VALUE and reference SKU, not an electrically qualified generic INA226 breakout or charger board. Check actual installed shunt, proper Kelvin layout, high current 2W copper dissipation, connector, source calibration and polarity before installing battery.",
+      "notes": "AccessorySensors.cpp defaults DESK_ROBOT_PACK_SHUNT_MOHM to 0 (pack current conversion off). It accepts only 5 mOhm when enabled. Verify actual resistance, Kelvin routing, rated path, heat, calibration and polarity.",
       "group": "pet",
       "order_review": {
         "disposition": "exact_carrier_required",
-        "selection_summary": "Default INA226 0x40 firmware expects a 10 mOhm shunt; opt-in esp32_full_shunt_lab targets an EXACT 5 mOhm Kelvin shunt. Candidate resistor Vishay WSL25125L000FEA18, 0.005 ohm 1 percent 2 watt 2512, LCSC C844694 around $0.52 each before shipping versus DigiKey around $1.78 each. Exact resistor pinout and rating source https://www.lcsc.com/product-detail/C844694.html. This selects the low-cost RESISTOR VALUE and reference SKU, not an electrically qualified generic INA226 breakout or charger board. Check actual installed shunt, proper Kelvin layout, high current 2W copper dissipation, connector, source calibration and polarity before installing battery.",
+        "selection_summary": "INA226 at 0x40 with a 5 mOhm external Kelvin-sensed shunt. The resistor alone cannot qualify a carrier or enable signed pack current.",
         "sourcing_blockers": [
           "Find a documented INA226 board with a true 5 m\u03a9 Kelvin shunt and rated current path, or finalize the carrier and external WSL25125L000FEA18 shunt as one assembly. The shunt SKU alone does not specify the board."
-        ]
+        ],
+        "spec_sources": [
+          "https://www.ti.com/lit/ds/symlink/ina226.pdf"
+        ],
+        "required_subcomponents": [
+          {
+            "id": "pack_shunt",
+            "name": "5 mOhm shunt, 2512, 1%, 2 W",
+            "quantity_per_unit": 1,
+            "fleet_quantity": 5,
+            "qualification_status": "HOLD",
+            "vendor": "Vishay",
+            "sku": "WSL25125L000FEA18",
+            "product_url": "https://www.lcsc.com/product-detail/C844694.html",
+            "cost_binding": "separate_candidate",
+            "notes": "LCSC C844694. Price is for the resistor. Board, Kelvin sense routing, high-current path, thermal limits and calibration remain open.",
+            "quote": {"unit_price_usd": "0.52", "observed_on": "2026-12-29", "availability": "Listed for one, checkout and delivery unverified.", "evidence_kind": "indexed_seller_listing", "checkout_verified": false}
+          }
+        ],
+        "quote_gap": "Quote the rated carrier and Kelvin routing. Shunt listed separately."
       }
     },
     {
@@ -756,7 +807,7 @@
         ],
         "quote": {
           "unit_price_usd": "4.70",
-          "observed_on": "2026-11-30",
+          "observed_on": "2026-12-29",
           "availability": "Manufacturer page reports InStock, shipped in 24 hours from Mumbai Warehouse; quantity and checkout delivery unverified.",
           "evidence_kind": "manufacturer_listing",
           "checkout_verified": false
@@ -775,7 +826,8 @@
         "disposition": "subassembly",
         "sourcing_blockers": [
           "Exact protected pack, compatible BQ24075 carrier, polarized connector, harness and protection remain unresolved; see linked decisions."
-        ]
+        ],
+        "quote_gap": "Review integrator quote. Deduct included pack, charger, regulator and gauge lines."
       }
     },
     {
@@ -802,7 +854,7 @@
         ],
         "quote": {
           "unit_price_usd": "5.95",
-          "observed_on": "2026-11-30",
+          "observed_on": "2026-12-29",
           "availability": "Manufacturer lists backorders",
           "evidence_kind": "manufacturer_listing"
         }
@@ -819,7 +871,7 @@
         "selection_summary": "One rated assembly kit; no high current DuPont wires. Must include: 1N5817 Schottky (head 5V backfeed block), 470uF >=10V servo bulk cap, MAX98357A 0.1uF + 10uF bypass caps, main power switch, fuse + holder, GPIO35 bumper pull-up resistor, per-profile actuator reset-bias pulldowns, and Kapton insulating backing for touch foil.",
         "disposition": "subassembly",
         "sourcing_blockers": [
-          "Source missing passives kit: 470uF >=10V servo bulk cap, 0.1uF + 10uF MAX98357A decoupling, 1N5817 Schottky, main power switch, rated fuse/holder, 10k bumper pull-up (separate from actuator bias), per-profile actuator LOW pulldowns (unqualified 10k candidates), Kapton backing, and >=22AWG keyed power leads."
+          "Price switch, fuse, holder, keyed leads, insulating backing and independent fail-low rail cutoff. Check conductor ratings, head diode current and drop, actual external bias and capacitor derating. The 12-piece 10 kOhm line uses the DigiKey 10+ tier."
         ],
         "required_subcomponents": [
           {
@@ -848,7 +900,7 @@
           },
           {
             "id": "amp_local_decoupling",
-            "name": "Local MAX98357A 0.1 uF + 10 uF 5 V bypass capacitors",
+            "name": "Amplifier bypass mounting and layout (capacitors listed separately)",
             "quantity_per_unit": 1,
             "fleet_quantity": 5,
             "cost_binding": "separate_unresolved",
@@ -857,8 +909,69 @@
             "sku": null,
             "unit_price_usd": null,
             "qualification_status": "HOLD"
+          },
+          {
+            "id": "servo_bulk",
+            "name": "470 uF, 10 V servo bulk capacitor",
+            "quantity_per_unit": 1,
+            "fleet_quantity": 5,
+            "cost_binding": "separate_candidate",
+            "qualification_status": "HOLD",
+            "vendor": "Panasonic",
+            "sku": "EEU-FR1A471",
+            "product_url": "https://www.digikey.com/en/products/detail/panasonic-electronic-components/EEU-FR1A471/9921021",
+            "quote": {"unit_price_usd": "0.71", "observed_on": "2026-12-29", "evidence_kind": "indexed_seller_listing", "checkout_verified": false}
+          },
+          {
+            "id": "head_block",
+            "name": "1N5817 Schottky for head isolation review",
+            "quantity_per_unit": 1,
+            "fleet_quantity": 5,
+            "cost_binding": "separate_candidate",
+            "qualification_status": "HOLD",
+            "vendor": "Diotec",
+            "sku": "1N5817",
+            "product_url": "https://www.digikey.com/en/products/detail/diotec-semiconductor/1N5817/22599051",
+            "quote": {"unit_price_usd": "0.30", "observed_on": "2026-12-29", "evidence_kind": "indexed_seller_listing", "checkout_verified": false}
+          },
+          {
+            "id": "bias_10k",
+            "name": "10 kOhm 5% bias resistors (10 actuator, 1 bumper, 1 haptic)",
+            "quantity_per_unit": 12,
+            "fleet_quantity": 60,
+            "cost_binding": "separate_candidate",
+            "qualification_status": "HOLD",
+            "vendor": "Stackpole",
+            "sku": "CF14JT10K0",
+            "product_url": "https://www.digikey.com/en/products/detail/stackpole-electronics-inc/CF14JT10K0/1830374",
+            "quote": {"unit_price_usd": "0.0270", "observed_on": "2026-12-29", "evidence_kind": "indexed_seller_listing", "checkout_verified": false}
+          },
+          {
+            "id": "bypass_100nf",
+            "name": "100 nF X7R 0805 (one each for amp and timer)",
+            "quantity_per_unit": 2,
+            "fleet_quantity": 10,
+            "cost_binding": "separate_candidate",
+            "qualification_status": "HOLD",
+            "vendor": "Yageo",
+            "sku": "CC0805KRX7R9BB104",
+            "product_url": "https://www.digikey.com/en/products/detail/yageo/CC0805KRX7R9BB104/302874",
+            "quote": {"unit_price_usd": "0.18", "observed_on": "2026-12-29", "evidence_kind": "indexed_seller_listing", "checkout_verified": false}
+          },
+          {
+            "id": "amp_10uf",
+            "name": "10 uF X7R 16 V 1206 for amplifier",
+            "quantity_per_unit": 1,
+            "fleet_quantity": 5,
+            "cost_binding": "separate_candidate",
+            "qualification_status": "HOLD",
+            "vendor": "Samsung",
+            "sku": "CL31B106KOHNNNE",
+            "product_url": "https://www.digikey.com/en/products/detail/samsung-electro-mechanics/CL31B106KOHNNNE/3886740",
+            "quote": {"unit_price_usd": "0.26", "observed_on": "2026-12-29", "evidence_kind": "indexed_seller_listing", "checkout_verified": false}
           }
-        ]
+        ],
+        "quote_gap": "Quote wiring, fuse, switch and independent fail-low cutoff"
       }
     },
     {
@@ -880,45 +993,44 @@
         ],
         "published_compatibility": "The exact PCB-terminal switch supplies the normally closed contact required by the existing bumper input. The lever and its dimensions must be used in the mount and cable design.",
         "sourcing_blockers": [
-          "Direct DigiKey/Mouser page fetch returned 403/JS-gated; reconfirm live single-unit price ($2.35 indexed on DigiKey and Mouser 653-D2F-01L3), stock, and shipping at checkout."
+          "Recheck D2F-01L3 stock and NC lever fit. Keep both dock seat switches separate."
         ],
         "post_delivery_checks": [
           "Verify terminal identity, intrusion travel, bounce and broken-loop stop on the fitted assembly."
         ],
         "quote": {
           "unit_price_usd": "2.35",
-          "observed_on": "2026-11-30",
-          "availability": "Indexed DigiKey and Mouser listings show $2.35 for qty 1; direct fetch was blocked so live stock and checkout price require reconfirmation.",
-          "evidence_kind": "indexed_manufacturer_listing",
+          "observed_on": "2026-12-29",
+          "availability": "Indexed US-dollar listing. Recheck stock, revision and destination.",
+          "evidence_kind": "indexed_seller_listing",
           "checkout_verified": false
         }
       }
     },
     {
       "id": "reed",
-      "name": "Magnetic reed switch",
+      "name": "KY-025-style reed comparator",
       "per_robot": 1,
       "reported_owned_total": 1,
-      "notes": "One owned; optional read-only MCP23017 GPIOB0 active-low reed input on mux 0x71 lane 5. WROOM GPIO36 is reserved exclusively for left terminal IR receiver.",
+      "notes": "One reported module (IMG_3905), pending 3.3 V and polarity checks. Read-only MCP23017 GPIOB0 active-low input on mux 0x71 lane 5. WROOM GPIO36 is reserved exclusively for left terminal IR receiver.",
       "group": "pet"
     },
     {
       "id": "pir",
-      "name": "PIR thermal motion sensor",
+      "name": "PIR SB00622A-2-V1.3 motion sensor",
       "per_robot": 1,
       "reported_owned_total": 1,
       "feature_profile_gate": {
-        "firmware_profile": "esp32_full_interaction_lab",
         "build_flag": "DESK_ROBOT_ENABLE_PIR=1",
         "default_profile_enabled": false,
         "mcp23017_input": "GPB1"
       },
-      "notes": "One owned; optional read-only MCP23017 GPIOB1 active-high PIR input on mux 0x71 lane 5, level verified <=3.3V. Gated on explicit esp32_full_interaction_lab (-DDESK_ROBOT_ENABLE_PIR=1). WROOM GPIO39 is reserved exclusively for right terminal IR receiver.",
+      "notes": "One reported. Check the 3.3 V interface of the optional read-only MCP23017 GPIOB1 active-high input on mux 0x71 lane 5. No current PlatformIO profile enables PIR. WROOM GPIO39 is reserved exclusively for right terminal IR receiver.",
       "group": "pet"
     },
     {
       "id": "bmp280",
-      "name": "BMP280 pressure and temperature module",
+      "name": "Adafruit BMP280 pressure and temperature breakout (reuse only)",
       "per_robot": 1,
       "reported_owned_total": 1,
       "notes": "One photographed; do not mistake for humidity sensor",
@@ -953,7 +1065,7 @@
         ],
         "quote": {
           "unit_price_usd": "3.20",
-          "observed_on": "2026-11-30",
+          "observed_on": "2026-12-29",
           "availability": "Manufacturer page reports InStock, shipped in 24 hours from Mumbai Warehouse; quantity and checkout delivery unverified.",
           "evidence_kind": "manufacturer_listing",
           "checkout_verified": false
@@ -986,10 +1098,11 @@
           "Set I2C mode for the delivered revision and verify startup, tag polling, antenna fit and coexistence with MCP dock sampling."
         ],
         "quote": {
-          "unit_price_usd": "17.50",
-          "observed_on": "2026-11-30",
-          "availability": "Manufacturer listing shows in stock",
-          "evidence_kind": "indexed_manufacturer_listing"
+          "unit_price_usd": "16.50",
+          "observed_on": "2026-12-29",
+          "availability": "Grove NFC 113020006 price displayed. Verify stock and 3.3 V I2C configuration.",
+          "evidence_kind": "manufacturer_listing",
+          "checkout_verified": false
         }
       }
     },
@@ -1019,7 +1132,7 @@
         ],
         "quote": {
           "unit_price_usd": "5.90",
-          "observed_on": "2026-11-30",
+          "observed_on": "2026-12-29",
           "availability": "Manufacturer lists a single-unit purchase price",
           "evidence_kind": "manufacturer_listing"
         }
@@ -1027,10 +1140,10 @@
     },
     {
       "id": "haptic_motor",
-      "name": "3V coin vibration motor",
+      "name": "DFRobot FIT0774 3 V coin vibration motor",
       "per_robot": 1,
       "reported_owned_total": 1,
-      "notes": "One photographed; buy further units after count",
+      "notes": "One photographed motor, IMG_3906. Verify switched supply, current, one-shot cutoff and interference with IMU and microphone.",
       "group": "pet"
     },
     {
@@ -1038,19 +1151,99 @@
       "name": "AO3400 haptic driver with CD74HC123 hardware one-shot, flyback and pulldown",
       "per_robot": 1,
       "reported_owned_total": 0,
-      "notes": "MCP23017 GPB2 triggers a generic 3.3V HC123 hardware one-shot into a MOSFET motor stage; CAP1188 local petting event, dock-first source gating and OLATB readback are implemented in opt-in esp32_full_haptic_lab and esp32_dc_integrated_lab, NOT production power-qualified. Verify exact timer board, pulse bound, motor current/thermal and fail-off during I2C stall. See docs/hardware/haptic-one-shot-wiring.md.",
+      "notes": "MCP23017 GPB2 output requires DESK_ROBOT_ENABLE_HAPTIC=1. No current PlatformIO profile enables it. Verify exact timer, pulse bound, motor current, heat and fail-off during I2C stall.",
       "group": "pet",
       "order_review": {
-        "selection_summary": "MCP23017 GPB2 triggers a generic 3.3V CD74HC123 hardware one-shot into an AO3400 low-side MOSFET stage (requires exact RC/bias passives: 180kOhm timing R, 1uF timing C, 100nF VCC decoupling, 10kOhm GPB2 pulldown, 100kOhm gate pulldown, gate series R, 1N4148 flyback diode). See docs/hardware/haptic-one-shot-wiring.md.",
+        "selection_summary": "MCP23017 GPB2 triggers a generic 3.3V CD74HC123 hardware one-shot into an AO3400 low-side MOSFET stage (requires exact RC/bias passives: 180kOhm timing R, 1uF timing C, 100nF VCC decoupling, 10kOhm GPB2 pulldown, 100kOhm gate pulldown, gate series R, 1N4148 flyback diode).",
         "disposition": "subassembly",
         "sourcing_blockers": [
-          "Source CD74HC123 (HC not HCT), AO3400, 1N4148 flyback, and exact one-shot passives (180kOhm, 1uF, 100nF, 10kOhm, 100kOhm, 100-330 Ohm gate R) plus rated 3V motor feed."
-        ]
+          "AOS marks AO3400 obsolete and suggests AOSS32334C. No replacement is approved. Verify gate drive, timer tolerances, pinout, flyback current, switched motor supply and carrier. Shared GPB2 bias and timer bypass candidates are counted in switch_power."
+        ],
+        "required_subcomponents": [
+          {
+            "id": "timer_ic",
+            "name": "Hardware one-shot, 16-pin DIP",
+            "quantity_per_unit": 1,
+            "fleet_quantity": 5,
+            "cost_binding": "separate_candidate",
+            "qualification_status": "HOLD",
+            "vendor": "TI",
+            "sku": "CD74HC123E",
+            "product_url": "https://www.digikey.com/en/products/detail/texas-instruments/CD74HC123E/376825",
+            "quote": {"unit_price_usd": "0.99", "observed_on": "2026-12-29", "evidence_kind": "indexed_seller_listing", "checkout_verified": false}
+          },
+          {
+            "id": "timer_r",
+            "name": "180 kOhm 1% timing resistor",
+            "quantity_per_unit": 1,
+            "fleet_quantity": 5,
+            "cost_binding": "separate_candidate",
+            "qualification_status": "HOLD",
+            "vendor": "Yageo",
+            "sku": "MFR-25FBF52-180K",
+            "product_url": "https://www.digikey.com/en/products/detail/yageo/MFR-25FBF52-180K/9138057",
+            "quote": {"unit_price_usd": "0.10", "observed_on": "2026-12-29", "evidence_kind": "indexed_seller_listing", "checkout_verified": false}
+          },
+          {
+            "id": "timer_c",
+            "name": "1 uF film timing capacitor",
+            "quantity_per_unit": 1,
+            "fleet_quantity": 5,
+            "cost_binding": "separate_candidate",
+            "qualification_status": "HOLD",
+            "vendor": "KEMET",
+            "sku": "R82DC4100DQ60J",
+            "product_url": "https://www.digikey.com/en/products/detail/kemet/R82DC4100DQ60J/1930801",
+            "quote": {"unit_price_usd": "0.66", "observed_on": "2026-12-29", "evidence_kind": "indexed_seller_listing", "checkout_verified": false}
+          },
+          {
+            "id": "gate_pd",
+            "name": "100 kOhm gate pulldown",
+            "quantity_per_unit": 1,
+            "fleet_quantity": 5,
+            "cost_binding": "separate_candidate",
+            "qualification_status": "HOLD",
+            "vendor": "Stackpole",
+            "sku": "CF14JT100K",
+            "product_url": "https://www.digikey.com/en/products/detail/stackpole-electronics-inc/CF14JT100K/1741263",
+            "quote": {"unit_price_usd": "0.10", "observed_on": "2026-12-29", "evidence_kind": "indexed_seller_listing", "checkout_verified": false}
+          },
+          {
+            "id": "gate_r",
+            "name": "220 Ohm gate series resistor",
+            "quantity_per_unit": 1,
+            "fleet_quantity": 5,
+            "cost_binding": "separate_candidate",
+            "qualification_status": "HOLD",
+            "vendor": "Stackpole",
+            "sku": "CF14JT220R",
+            "product_url": "https://www.digikey.com/en/products/detail/stackpole-electronics-inc/CF14JT220R/1741346",
+            "quote": {"unit_price_usd": "0.10", "observed_on": "2026-12-29", "evidence_kind": "indexed_seller_listing", "checkout_verified": false}
+          },
+          {
+            "id": "flyback",
+            "name": "1N4148 flyback diode for pulse-current review",
+            "quantity_per_unit": 1,
+            "fleet_quantity": 5,
+            "cost_binding": "separate_candidate",
+            "qualification_status": "HOLD",
+            "vendor": "SMC",
+            "sku": "1N4148",
+            "product_url": "https://www.digikey.com/en/products/detail/smc-diode-solutions/1N4148/6022448",
+            "quote": {"unit_price_usd": "0.13", "observed_on": "2026-12-29", "evidence_kind": "indexed_seller_listing", "checkout_verified": false}
+          }
+        ],
+        "spec_sources": [
+          "https://www.aosmd.com/products/mosfets/low-voltage-mosfets-12v-30v/ao3400",
+          "https://www.ti.com/lit/ds/symlink/cd74hc123.pdf",
+          "https://www.dfrobot.com/product-2297.html"
+        ],
+        "quote_gap": "Replace obsolete AO3400 after review. Quote carrier and switched supply."
       }
     },
     {
       "id": "dock_ir_receivers",
-      "name": "Two 38 kHz demodulated IR receivers, Vishay TSOP38438 reference, mounted behind separate directional baffles",
+      "name": "38 kHz dock IR receiver for individual directional baffle",
       "per_robot": 2,
       "reported_owned_total": 0,
       "notes": "One receiver to WROOM GPIO36 and one to GPIO39; 3.3V supply, active LOW, external bias and the correct physical TSOP pin order. Reuse reference Vishay TSOP38438 datasheet and ESP32 RMT receiver source. Receiver chip candidate only, no measured sunlight immunity, range or fit.",
@@ -1068,17 +1261,20 @@
         ],
         "published_compatibility": "The receiver supports 3.3 V supply and demodulated active-low output for GPIO36/39. Use the manufacturer\u2019s pin numbering and separate directional baffles.",
         "sourcing_blockers": [
-          "LCSC C145271 lists $0.8965/unit (rounded up to $0.90 in partial subtotal), MOQ 1; confirm final shipping/tax or alternative single-vendor consolidation (e.g., Pololu #2471) at checkout."
+          "Confirm package lead orientation, filter network and both directional baffles."
         ],
         "post_delivery_checks": [
           "Verify the fitted baffle geometry, burst recognition, ambient light rejection and loss of either cue."
         ],
         "quote": {
-          "unit_price_usd": "0.90",
-          "observed_on": "2026-11-30",
-          "availability": "LCSC C145271 live catalog API reports 3,470 in stock (Vishay TSOP38438, MOQ 1 at $0.8965/ea rounded up to $0.90); checkout shipping unverified.",
-          "evidence_kind": "seller_listing",
-          "checkout_verified": false
+          "unit_price_usd": "1.2734",
+          "observed_on": "2026-12-29",
+          "availability": "LCSC C145271 indexed first price tier, bare part only.",
+          "evidence_kind": "indexed_seller_listing",
+          "checkout_verified": false,
+          "minimum_order_units": 1,
+          "order_increment": 1,
+          "price_url": "https://www.lcsc.com/product-image/C145271.html"
         }
       }
     },
@@ -1088,7 +1284,7 @@
       "per_robot": 1,
       "reported_owned_total": 0,
       "notes": "One per dock, not a second robot MCU. Source reuse candidate: Arduino-IRremote MIT sendNEC on supported AVR, or design adaptation of Apache-2.0 OOMWOO CH32V003 dock PCB. OOMWOO's 20V 4S power and contact switching CANNOT be reused for this robot's 1S/5V charger. Source-reused Arduino Nano ATmega328P BENCH emitter now exists at code/firmware/dock (Arduino-IRremote 4.7.1). Exact final compact controller, flashing/debug provision, physical carrier and optical/thermal behavior remain unqualified; no production SKU.",
-      "group": "pet",
+      "group": "dock",
       "order_review": {
         "selection_summary": "Selected classic Arduino Nano ATmega328P 5V; exact reference SKU A000005 for one dock.",
         "disposition": "selected",
@@ -1100,9 +1296,9 @@
         ],
         "published_compatibility": "Official classic Nano is 5V AVR/ATmega328, 16MHz, Mini-B USB; matches existing classic Nano dock firmware target.",
         "quote": {
-          "unit_price_usd": "17.99",
-          "observed_on": "2026-11-30",
-          "availability": "Add to cart displayed; 30% sale from $25.70. Stock quantity and checkout unverified.",
+          "unit_price_usd": "25.70",
+          "observed_on": "2026-12-29",
+          "availability": "Arduino US store shows regular price and Add to cart. Previous sale expired.",
           "evidence_kind": "manufacturer_listing",
           "checkout_verified": false
         },
@@ -1113,11 +1309,11 @@
     },
     {
       "id": "dock_ir_emitter_channels",
-      "name": "Two independently aimed 940 nm 38 kHz infrared LED emitter channels with rated transistor driver and current limiting per dock",
+      "name": "940 nm 38 kHz dock IR emitter (bare LED)",
       "per_robot": 2,
       "reported_owned_total": 0,
       "notes": "Two aimed LED channels per dock driven simultaneously with the SAME classic NEC frame, because current WROOM DualIrEvidence requires equal code at both receivers. Based on OOMWOO IR BEACON KiCad Apache-2.0 design, but OOMWOO separate left/right codes are NOT compatible unchanged; number of LEDs per channel, driver, resistor and final 5V supply must be dimensioned, no naked LED wired to MCU pin. Protocol and baffle must be measured against WROOM dual receiver RMT NEC decoder, never authorize charging by light.",
-      "group": "pet",
+      "group": "dock",
       "order_review": {
         "selection_summary": "Two independently aimed Vishay TSAL6200 940nm emitters; one AO3400A channel and current limiting per emitter.",
         "disposition": "selected",
@@ -1130,23 +1326,20 @@
         ],
         "published_compatibility": "Manufacturer specifies a 940nm leaded 5mm emitter; device limits do not select the complete resistor/transistor carrier.",
         "sourcing_blockers": [
-          "LCSC C55528 historically required MOQ 5 ($0.1778/ea = $0.89 minimum line before shipping); confirm the seller minimum, order increment and line price before counting this piece-priced listing.",
           "Finalize current-limiting, gate resistor, pulldown and carrier/connector BOM."
         ],
         "post_delivery_checks": [
           "Measure optical coverage, sunlight immunity, LED current, duty, temperature and baffle alignment."
         ],
         "quote": {
-          "unit_price_usd": null,
-          "listing_identity": {
-            "vendor": "Vishay",
-            "sku": "TSAL6200",
-            "product_url": "https://www.lcsc.com/product-detail/C55528.html"
-          },
-          "observed_on": "2026-11-30",
-          "availability": "LCSC C55528 live catalog API reports 6,220 in stock (Vishay TSAL6200, MOQ 5 at $0.1778/ea rounded up to $0.18); checkout shipping unverified.",
-          "evidence_kind": "seller_listing",
-          "checkout_verified": false
+          "unit_price_usd": "0.1758",
+          "observed_on": "2026-12-29",
+          "availability": "LCSC C55528 indexed first price tier, bare part only.",
+          "evidence_kind": "indexed_seller_listing",
+          "checkout_verified": false,
+          "minimum_order_units": 5,
+          "order_increment": 5,
+          "price_url": "https://www.lcsc.com/product-image/C55528.html"
         }
       }
     },
@@ -1156,13 +1349,14 @@
       "per_robot": 1,
       "reported_owned_total": 0,
       "notes": "Matched protected 1S charger INPUT only, never directly to bare cell. Include two independent normally closed seat/position switches and independently sampled charger PGOOD, with protected unpowered recessed contacts until safe charger netlist is reviewed.",
-      "group": "pet",
+      "group": "dock",
       "order_review": {
         "selection_summary": "Non-magnetic recessed keyed spring contacts preferred (charger INPUT only, never bare cell), paired with two independent NC seat switches and hardware default-OFF dock interlock. Magnetic pogo sets require shrouding against ferrous desk debris AND measured breakaway pull force strictly below 28BYJ-48 stepper undock traction.",
         "disposition": "subassembly",
         "sourcing_blockers": [
           "Choose recessed unpowered contacts (non-magnetic spring contacts preferred; if magnetic pogo, require recessed shroud, independent hardware default-OFF interlock, and measured breakaway force below 28BYJ-48 stepper traction), two NC seat switches, and current-limited input harness."
-        ]
+        ],
+        "quote_gap": "Quote spring contacts, two NC seat switches and default-off interlock"
       }
     },
     {
@@ -1171,7 +1365,7 @@
       "per_robot": 1,
       "reported_owned_total": 0,
       "notes": "Physical autonomous docking unqualified; separately mounted dock per pet",
-      "group": "pet",
+      "group": "dock",
       "order_review": {
         "selection_summary": "Physical autonomous docking unqualified; separately mounted dock per pet",
         "disposition": "subassembly",
@@ -1490,7 +1684,7 @@
     }
   },
   "room_pod": {
-    "compute": "One shared USB room station using Seeed Studio XIAO nRF52840 (XIAO BLE, SKU 102010448) with an external >=500 mA 3.3 V regulator for SCD40/BME688 (onboard SGM2040-3.3 is 250 mA max) and a separate >200 mA 5 V VBUS branch for LD2410C. Earlier Feather nRF52840 ownership claim corrected to 0 on 2026-12-04; legacy Feather firmware profiles remain compiled in CI.",
+    "compute": "One shared USB room station using Seeed Studio XIAO nRF52840 (XIAO BLE, SKU 102010448) with an external >=500 mA 3.3 V regulator for SCD40/BME688 (onboard SGM2040-3.3 is 250 mA max) and a separate >200 mA 5 V VBUS branch for LD2410C. Earlier Feather nRF52840 ownership claim corrected to 0 on 2026-12-04.",
     "power_reference": {
       "room_controller": {
         "candidate": "Seeed Studio XIAO nRF52840 (SKU 102010448) + external >=500 mA 3.3 V regulator",
@@ -1645,13 +1839,13 @@
       "id": "bq24075_charger_candidate",
       "parent_role": "cap_power",
       "fleet_quantity": 5,
-      "name": "BQ24075 power path plus BQ27441 gauge alternative",
+      "name": "BQ24075 power path with real TS input and no duplicate gauge",
       "disposition": "unresolved",
       "order_review": {
-        "selection_summary": "BQ24075 power-path selected at IC level (50 mOhm / 4.5 A BAT-to-OUT, real Semitec 103AT-2 B25/85=3435K 10k NTC to TS, no second fuel gauge); MCP73871 is REJECTED (200 mOhm / ~1.0-1.8 A BAT-to-OUT fails depleted-cell load, generic boards tie fixed 10k THERM). Exact compact carrier unresolved.",
+        "selection_summary": "BQ24075 selected at IC level with a pack-mounted Semitec 103AT-2 on TS. Use only the separate MAX17048 gauge. Exact compact carrier unresolved.",
         "disposition": "exact_carrier_required",
         "cost_binding": "additional_component",
-        "published_compatibility": "TI BQ24075 supports 1S Li-ion power path (50 mOhm, up to 4.5 A BAT-to-OUT) and Semitec 103AT-2 (10k @ 25C, B25/85=3435K) external NTC on TS. Microchip MCP73871 is electrically unsuitable (200 mOhm BAT-to-OUT pass FET, ~1.0-1.8 A limit browns out undocked). Carrier must expose usable TS, CHG, PGOOD; fixed TS resistor is not a pack thermistor.",
+        "published_compatibility": "TI SLUS810N sections 8.3 and 8.5, pp. 10 and 12. Maximum recommended BAT discharge and OUT current 4.5 A, input and charge 1.5 A. BAT-to-OUT drop at 1 A, VIN=0 and VBAT>3 V is 50 mV typical and 100 mV maximum. Do not extrapolate to the depleted-cell peak. Verify carrier thermal design, TS, CHG and PGOOD.",
         "sourcing_blockers": [
           "No compact off-the-shelf non-Adafruit BQ24075 carrier with verified schematic, real TS wiring, and compatible current/thermal behavior established (use TI BQ24075EVM-656 for bench or JLCPCB open-source compact BQ24075 breakout).",
           "REJECTED: Microchip MCP73871 (fails 4.5 A BAT-to-OUT / depleted-cell draw; generic modules lack real pack-NTC TS) and SparkFun PRT-13777 (duplicates MAX17048 with BQ27441)."
@@ -1662,7 +1856,8 @@
         "spec_sources": [
           "https://www.ti.com/lit/ds/symlink/bq24075.pdf"
         ]
-      }
+      },
+      "quantity_per_unit": 1
     },
     {
       "id": "boost_5v_candidate",
@@ -1689,12 +1884,13 @@
         ],
         "quote": {
           "unit_price_usd": "17.95",
-          "observed_on": "2026-11-30",
+          "observed_on": "2026-12-29",
           "availability": "Rationed (Active and Preferred); backorders allowed. Immediate quantity not guaranteed.",
           "evidence_kind": "manufacturer_listing",
           "checkout_verified": false
         }
-      }
+      },
+      "quantity_per_unit": 1
     },
     {
       "id": "protected_ntc_pack",
@@ -1703,7 +1899,7 @@
       "name": "Protected 1S pack with connected NTC",
       "disposition": "unresolved",
       "order_review": {
-        "selection_summary": "Protected 1S flat pouch pack (<=86 x 35 x 14 mm CAD envelope, >=5 A continuous PCM, >=22 AWG rated connector) with real Semitec 103AT-2 NTC (10 kOhm @ 25 C, B25/85 = 3435 K per TI BQ24075 SLUS810N 9.3.6). Cylindrical 18650 (dia 18.2 mm, ~21-22 mm w/ holder) does NOT fit the 14 mm tray without deepening tray to >=22 mm + >=5 A PCM + Kapton-strapped 103AT-2 NTC.",
+        "selection_summary": "Protected 1S flat pouch pack (<=86 x 35 x 14 mm CAD envelope, >=5 A continuous PCM, >=22 AWG rated connector) with real Semitec 103AT-2 NTC (10 kOhm @ 25 C, B25/85 = 3435 K per Semitec AT series). Cylindrical 18650 (dia 18.2 mm, ~21-22 mm w/ holder) does NOT fit the 14 mm tray without deepening tray to >=22 mm + >=5 A PCM + Kapton-strapped 103AT-2 NTC.",
         "disposition": "exact_carrier_required",
         "cost_binding": "additional_component",
         "sourcing_blockers": [
@@ -1716,9 +1912,11 @@
         ],
         "spec_sources": [
           "https://www.batteryspace.com/custom-polymer-li-ion-battery-3-7v-2000mah-7-4-wh-4a-rate-with-10k-thermistor.aspx",
-          "https://www.ti.com/lit/ds/symlink/bq24075.pdf"
+          "https://www.ti.com/lit/ds/symlink/bq24075.pdf",
+          "https://www.semitec-global.com/products/thermistor_at/"
         ]
-      }
+      },
+      "quantity_per_unit": 1
     },
     {
       "id": "dock_5v_adapter",
@@ -1735,11 +1933,12 @@
         "product_url": "https://www.trcelectronics.com/products/mean-well-gst18a05-p1j",
         "spec_sources": [
           "https://www.meanwell.com/Upload/PDF/GST18A/GST18A-SPEC.PDF",
-          "https://www.trcelectronics.com/products/mean-well-gst18a05-p1j"
+          "https://www.trcelectronics.com/products/mean-well-gst18a05-p1j",
+          "https://files.trcelectronics.com/datasheets/gst18a.pdf"
         ],
         "published_compatibility": "Manufacturer identifies 5V variant as 3A/15W and Class I C14 input. Source the appropriate grounded mains lead; this is dock supply, not direct battery wiring.",
         "sourcing_blockers": [
-          "Add a US-compatible grounded NEMA 5-15P to IEC320-C13 mains cord (e.g., TRC-C13-03-3-NA) and matching center-positive DC jack/harness; shipping and tax require checkout quote."
+          "C13 and PJ-063AH are listing candidates only. Confirm mechanical mating, actual 3 A harness and polarity, ground continuity, thermal derating and checkout."
         ],
         "post_delivery_checks": [
           "Verify received polarity/marking, dock input protection and loaded voltage/current before energizing contacts."
@@ -1750,16 +1949,17 @@
             "name": "Grounded NEMA 5-15P to IEC320-C13 mains cord (per powered dock)",
             "quantity_per_unit": 1,
             "fleet_quantity": 5,
-            "cost_binding": "separate_unresolved",
-            "vendor": null,
-            "sku": null,
-            "unit_price_usd": null,
+            "cost_binding": "separate_candidate",
+            "vendor": "TRC Electronics",
+            "sku": "TRC-C13-03-3-NA",
             "qualification_status": "HOLD",
-            "notes": "Example reference TRC-C13-03-3-NA; verify safety agency listing, ground continuity and checkout price."
+            "notes": "3 ft 18 AWG, 10 A 125 V listing. Verify exact appliance inlet, listing marks and ground continuity.",
+            "product_url": "https://www.trcelectronics.com/collections/ac-power-cords/products/ac-cord-trc-c13-03-3-na",
+            "quote": {"unit_price_usd": "6.90", "observed_on": "2026-12-29", "availability": "Listed for one, checkout and delivery unverified.", "evidence_kind": "indexed_seller_listing", "checkout_verified": false}
           },
           {
             "id": "dock_p1j_dc_harness",
-            "name": "P1J-compatible center-positive rated DC inlet/harness (>=3 A, per powered dock)",
+            "name": "DC harness, strain relief and inlet mounting (jack listed separately)",
             "quantity_per_unit": 1,
             "fleet_quantity": 5,
             "cost_binding": "separate_unresolved",
@@ -1767,23 +1967,36 @@
             "sku": null,
             "unit_price_usd": null,
             "qualification_status": "HOLD",
-            "notes": "Verify barrel dimensions, polarity, >=3 A rating, strain relief and checkout price."
+            "notes": "Verify P1J insertion depth (11 +/- 0.5 mm), center polarity, PCB and wiring current rating >=3 A, keyed contacts and strain relief."
+          },
+          {
+            "id": "dc_jack",
+            "name": "2.1 x 5.5 mm 8 A right-angle PCB jack",
+            "quantity_per_unit": 1,
+            "fleet_quantity": 5,
+            "cost_binding": "separate_candidate",
+            "qualification_status": "HOLD",
+            "vendor": "Same Sky",
+            "sku": "PJ-063AH",
+            "product_url": "https://www.digikey.com/en/products/detail/same-sky-formerly-cui-devices/PJ-063AH/2161208",
+            "quote": {"unit_price_usd": "1.62", "observed_on": "2026-12-29", "evidence_kind": "indexed_seller_listing", "checkout_verified": false}
           }
         ],
         "quote": {
           "unit_price_usd": "18.07",
-          "observed_on": "2026-11-30",
+          "observed_on": "2026-12-29",
           "availability": "Authorized US distributor TRC Electronics live listing reports 52 in stock, ready to ship; checkout reservation and shipping unverified.",
           "evidence_kind": "seller_listing",
           "checkout_verified": false
         }
-      }
+      },
+      "quantity_per_unit": 1
     },
     {
       "id": "dock_ir_transistor_channels",
       "parent_role": "dock_ir_emitter_channels",
       "fleet_quantity": 10,
-      "name": "Dock IR transmitter transistor and resistor channels",
+      "name": "IR emitter driver (bare MOSFET)",
       "disposition": "unresolved",
       "order_review": {
         "selection_summary": "Two Alpha & Omega AO3400A SOT-23 low-side channels paired with two TSAL6200 emitters; complete passive/carrier BOM required.",
@@ -1798,25 +2011,33 @@
         ],
         "published_compatibility": "Manufacturer specifies RDS(on) at VGS 2.5V and 4.5V; 5V Nano output is within gate ratings. Package pinout and current-limiting design still need final carrier.",
         "sourcing_blockers": [
-          "LCSC C20917 historically required MOQ 5 ($0.0786/ea = $0.39 minimum line before shipping); confirm the seller minimum, order increment and line price before counting this piece-priced listing.",
-          "Exact carrier or assembly BOM, current/gate resistors, pulldowns and delivered quote for two complete channels required."
+          "Price both assembled driver channels including carriers, gate resistors, pulldowns and emitter current limiting. Only the MOSFETs are costed."
         ],
         "post_delivery_checks": [
           "Verify MOSFET pinout, fail-low gate bias, LED current and thermal behavior at actual 38kHz duty."
         ],
         "quote": {
-          "unit_price_usd": null,
-          "listing_identity": {
-            "vendor": "Alpha & Omega Semiconductor",
-            "sku": "AO3400A",
-            "product_url": "https://www.lcsc.com/product-detail/C20917.html"
-          },
-          "observed_on": "2026-11-30",
-          "availability": "LCSC C20917 live catalog API reports 592,855 in stock (AOS AO3400A, MOQ 5 at $0.0786/ea rounded up to $0.08); checkout shipping unverified.",
-          "evidence_kind": "seller_listing",
-          "checkout_verified": false
-        }
-      }
+          "unit_price_usd": "0.0788",
+          "observed_on": "2026-12-29",
+          "availability": "LCSC C20917 indexed first price tier, bare part only.",
+          "evidence_kind": "indexed_seller_listing",
+          "checkout_verified": false,
+          "minimum_order_units": 5,
+          "order_increment": 5,
+          "price_url": "https://www.lcsc.com/product-image/C20917.html"
+        },
+        "required_subcomponents": [
+          {
+            "id": "emitter_carrier",
+            "name": "Driver carrier, gate resistor, pulldown, LED current limiting and connector",
+            "quantity_per_unit": 2,
+            "fleet_quantity": 10,
+            "cost_binding": "separate_unresolved",
+            "qualification_status": "HOLD"
+          }
+        ]
+      },
+      "quantity_per_unit": 2
     },
     {
       "id": "shared_room_controller",
@@ -1837,7 +2058,7 @@
         ],
         "published_compatibility": "3.3 V nRF52840 USB CDC controller with Wire (D4/D5), Serial1 (D6/D7), and A0 (D0). Onboard 3.3 V LDO (SGM2040-3.3) is 250 mA max (<100 mA recommended external load) and CANNOT power SCD40 (205 mA peak); supply 3.3 V I2C sensors from an external >=500 mA 3.3 V regulator off USB 5 V and LD2410C from a separate >200 mA 5 V VBUS branch.",
         "sourcing_blockers": [
-          "Include an external >=500 mA 3.3 V regulator (e.g., AMS1117-3.3/buck off USB 5 V) and USB-C data cable in the room station assembly BOM; confirm shipping at checkout."
+          "Verify AP7361C carrier temperature at the required load and inspect USB-C data cable, voltage drop and power branch."
         ],
         "post_delivery_checks": [
           "Verify XIAO nRF52840 pinout (D4/D5 I2C, D6/D7 Serial1, A0), external 3.3 V regulator rail during SCD40 205 mA peaks, 5 V LD2410C branch, resets, and USB CDC continuity."
@@ -1848,12 +2069,13 @@
             "name": "External >=500 mA 3.3 V regulator off USB 5 V (for SCD40/BME688)",
             "quantity_per_unit": 1,
             "fleet_quantity": 1,
-            "cost_binding": "separate_unresolved",
-            "vendor": null,
-            "sku": null,
-            "unit_price_usd": null,
+            "cost_binding": "separate_candidate",
+            "vendor": "7Semi",
+            "sku": "BO-10156",
             "qualification_status": "HOLD",
-            "notes": "Onboard SGM2040-3.3 is 250 mA max and MUST NOT power SCD40 (205 mA peak)."
+            "notes": "AP7361C 3.3 V LDO carrier. At 5.2 V and 500 mA the nominal regulator loss alone is 0.95 W. Verify continuous load and enclosure thermal margin. Never power SCD40 from the XIAO LDO.",
+            "product_url": "https://7semi.com/7semi-ap7361c-ldo-5v-input-to-fixed-3-3v-output/",
+            "quote": {"unit_price_usd": "1.52", "observed_on": "2026-12-29", "availability": "Listed for one, checkout and delivery unverified.", "evidence_kind": "indexed_seller_listing", "checkout_verified": false}
           },
           {
             "id": "room_power_branch_parts",
@@ -1871,11 +2093,13 @@
             "name": "Data-capable USB-C cable (not charge-only)",
             "quantity_per_unit": 1,
             "fleet_quantity": 1,
-            "cost_binding": "separate_unresolved",
-            "vendor": null,
-            "sku": null,
-            "unit_price_usd": null,
-            "qualification_status": "HOLD"
+            "cost_binding": "separate_candidate",
+            "vendor": "SparkFun",
+            "sku": "CAB-16905",
+            "qualification_status": "HOLD",
+            "product_url": "https://www.sparkfun.com/usb-2-0-type-c-cable-1-meter.html",
+            "notes": "1 m USB-C to USB-C USB 2.0 data cable. Inspect existing stock first. Confirm host current, connector and voltage drop.",
+            "quote": {"unit_price_usd": "6.50", "observed_on": "2026-12-29", "availability": "Listed for one, checkout and delivery unverified.", "evidence_kind": "indexed_seller_listing", "checkout_verified": false}
           },
           {
             "id": "room_ventilated_enclosure",
@@ -1890,10 +2114,10 @@
           }
         ],
         "quote": {
-          "unit_price_usd": "10.99",
-          "observed_on": "2026-12-04",
-          "availability": "Seeed Studio official store lists $10.99 qty 1 ($9.99 at 10+); checkout quantity and shipping unverified.",
-          "evidence_kind": "manufacturer_listing",
+          "unit_price_usd": "9.99",
+          "observed_on": "2026-12-29",
+          "availability": "Indexed US-dollar listing. Recheck stock, revision and destination.",
+          "evidence_kind": "indexed_seller_listing",
           "checkout_verified": false
         }
       }
@@ -1921,7 +2145,7 @@
         ],
         "quote": {
           "unit_price_usd": "33.00",
-          "observed_on": "2026-11-30",
+          "observed_on": "2026-12-29",
           "availability": "Listing says 8 left, ships in 24 hours from Mumbai. No checkout reservation or US delivery guarantee.",
           "evidence_kind": "manufacturer_listing",
           "checkout_verified": false
@@ -1953,9 +2177,9 @@
         ],
         "quote": {
           "unit_price_usd": "21.99",
-          "observed_on": "2026-11-30",
-          "availability": "Direct live manufacturer listing (SKU 24244, BME688 Environmental Sensor) reports InStock with Add to Cart; checkout quantity and delivery unverified.",
-          "evidence_kind": "manufacturer_listing",
+          "observed_on": "2026-12-29",
+          "availability": "Indexed US-dollar listing. Recheck stock, revision and destination.",
+          "evidence_kind": "indexed_seller_listing",
           "checkout_verified": false
         }
       }
@@ -1977,7 +2201,7 @@
           "https://www.hlktech.net/index.php?id=1095",
           "https://r0.hlktech.com/download/HLK-LD2410C-24G/1/HLK%20LD2410C%E7%94%9F%E5%91%BD%E5%AD%98%E5%9C%A8%E6%84%9F%E5%BA%94%E6%A8%A1%E7%BB%84%E8%AF%B4%E6%98%8E%E4%B9%A6%20V1.09.pdf"
         ],
-        "published_compatibility": "Manufacturer manual specifies 5V supply with capacity above 200mA, 3.3V IO and default UART 256000 8N1; do not power from Feather 3.3V.",
+        "published_compatibility": "Manufacturer manual specifies 5 V supply with capacity above 200 mA, 3.3 V IO and default UART 256000 8N1. Power from the separate 5 V branch.",
         "sourcing_blockers": [
           "Confirm bare-module vs pin-header variant, shipping, and delivery lead time at Hi-Link checkout."
         ],
@@ -1986,9 +2210,9 @@
         ],
         "quote": {
           "unit_price_usd": "2.46",
-          "observed_on": "2026-11-30",
-          "availability": "Direct live Hi-Link manufacturer store page displays $2.46 with Add to cart / Buy now; exact stock count and US checkout delivery unverified.",
-          "evidence_kind": "manufacturer_listing",
+          "observed_on": "2026-12-29",
+          "availability": "Indexed US-dollar listing. Recheck stock, revision and destination.",
+          "evidence_kind": "indexed_seller_listing",
           "checkout_verified": false
         }
       }
@@ -2035,8 +2259,8 @@
     "MAX9814 analog microphone",
     "separate unknown camera",
     "GY61 analog accelerometer",
-    "PAM8403 analog speaker amp for non-I2S use",
-    "DRV8833 H bridge for other motor variant",
+    "HiLetgo HW-104 PAM8403 analog amplifier (one visible, IMG_3902, five on label). No direct I2S input.",
+    "Adafruit #3297 DRV8833 H bridge (one board, front/back IMG_3903/3904). DC variant only.",
     "IR obstacle/remote receiver if not needed"
   ],
   "separate_variants_not_in_fixed_head_spec": [
@@ -2064,7 +2288,7 @@
     "https://www.analog.com/en/products/max30102.html"
   ],
   "order_review": {
-    "reviewed_on": "2026-12-04",
+    "reviewed_on": "2026-12-29",
     "scope": "one_robot_one_dock_one_shared_station",
     "selected_motor_variant": "stepper",
     "fuel_gauge_count": 1,
@@ -2074,6 +2298,8 @@
       "Inspect actual received quantity, PCB revision, polarity and connector pinout before applying power.",
       "Complete existing isolated rail, thermal, charging, stall-cutoff and loaded motion acceptance before their applicable physical release.",
       "Calibrate range/cliff surfaces, encoders, grip, touch, soil dry/wet points, room sensor offsets and dock optics after delivery."
-    ]
+    ],
+    "delivered_cap_usd": "300.00",
+    "inventory_source": "https://github.com/hungngodev/desk-robot-remix/blob/7323a2e477a59699e3b51a78c74e65644c2b40bc/docs/hardware/fleet-inventory.json"
   }
 }

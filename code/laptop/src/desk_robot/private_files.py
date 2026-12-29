@@ -10,6 +10,11 @@ _ROBOT_ID = re.compile(r"[A-Za-z0-9_-]{1,40}\Z")
 _RESERVED_ROBOT_ID = re.compile(r"(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])\Z", re.I)
 
 
+def is_head_token(value: str) -> bool:
+    """The private firmware embeds only URL-safe bearer tokens in sdkconfig."""
+    return re.fullmatch(r"[a-zA-Z0-9_-]{32,128}", value) is not None
+
+
 def is_private_robot_id(value: object) -> bool:
     """Admit portable, unambiguous private database filename stems."""
     return (type(value) is str and _ROBOT_ID.fullmatch(value) is not None
