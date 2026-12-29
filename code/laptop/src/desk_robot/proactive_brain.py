@@ -555,7 +555,9 @@ class TurnState:
         preserve_target: bool = True,
     ) -> TurnGeneration:
         """Increment generation, cancel obsolete in-flight calls, optionally keep target."""
-        self.pending_target = None
+        # Initiative cannot spend a human correction left by a signal-only interruption.
+        if priority != PRIORITY_INITIATIVE:
+            self.pending_target = None
         self._generation += 1
         self._priority = priority
         self._active_turn_priority = priority
@@ -586,7 +588,8 @@ class TurnState:
     def finish(self, generation: int) -> None:
         """Release the active-turn priority lock once `generation` exits."""
         if self._active_turn_gen == generation:
-            self.pending_target = None
+            if self._priority != PRIORITY_INITIATIVE:
+                self.pending_target = None
             self._active_turn_priority = None
 
     def set_active_target(self, generation: int, target: str | None) -> None:
