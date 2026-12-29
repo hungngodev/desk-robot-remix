@@ -46,6 +46,48 @@ _RELAY_TOKEN = re.compile(r"[0-9a-f]{32}\Z")
 FICTIONAL_MEMORY_KINDS = ("fictional_dream",)
 PEER_MEMORY_KINDS = ("peer_claim", "peer_report", "peer_utterance")
 
+_FEEDBACK_STOP_RE = re.compile(
+    r"\b(?:stop|quit|shut up|leave me alone|don'?t do (?:that|this)|never do (?:that|this))\b",
+    re.I,
+)
+_FEEDBACK_NEGATED_POS_RE = re.compile(
+    r"\b(?:not|never|wasn'?t|isn'?t|aren'?t|hardly|barely)\s+"
+    r"(?:good|nice|helpful|great|useful|right|accurate)\b|\bno\s+thanks\b",
+    re.I,
+)
+_FEEDBACK_TIMING_NEG_RE = re.compile(
+    r"\b(?:badly timed|bad timing|wrong time|terrible timing|poor timing|"
+    r"busy right now|not right now|wait until|too early|too late|interrupted)\b",
+    re.I,
+)
+_FEEDBACK_POS_RE = re.compile(
+    r"\b(?:good|nice|helpful|thanks|thank you|great|useful|spot on)\b",
+    re.I,
+)
+_FEEDBACK_NEG_RE = re.compile(
+    r"\b(?:too much|bad|annoying|less|wrong|unhelpful|noisy|distracting|intrusive)\b",
+    re.I,
+)
+
+def _classify_feedback_signal(feedback: str) -> str:
+    lowered = unicodedata.normalize("NFC", feedback).casefold().replace("\u2019", "'")
+    if _FEEDBACK_STOP_RE.search(lowered):
+        return "stop"
+    if _FEEDBACK_NEGATED_POS_RE.search(lowered):
+        return "negative"
+    if _FEEDBACK_TIMING_NEG_RE.search(lowered):
+        return "timing_negative"
+    has_pos = _FEEDBACK_POS_RE.search(lowered) is not None
+    has_neg = _FEEDBACK_NEG_RE.search(lowered) is not None
+    if has_pos and has_neg:
+        return "uncertain"
+    if has_neg:
+        return "negative"
+    if has_pos:
+        return "positive"
+    return "uncertain"
+
+
 SENT_HISTORY_WINDOW_S = 3600
 
 # Every retained operator edit ID is an exact cross-restart replay prohibition.
@@ -1283,6 +1325,7 @@ class MemoryStore:
                          key TEXT NOT NULL,
                          value_json TEXT NOT NULL,
                          source TEXT NOT NULL,
+                         source_event_id TEXT,
                          updated_at REAL NOT NULL,
                          PRIMARY KEY (robot_id, key)
                        )"""
@@ -3830,8 +3873,8 @@ class MemoryStore:
         *,
         outcome_id: str | None = None,
         now: float | None = None,
-    ) -> tuple[str, str] | None:
-        """Annotate one retained outcome and return its ID and outcome label."""
+    ) -> tuple[str, bool] | None:
+        """Annotate one retained outcome; return its ID and whether it can teach."""
         self._require_robot(robot_id)
         if type(event_id) is not str or not _EVENT_ID.fullmatch(event_id):
             raise ValueError("Invalid outcome event_id")
@@ -3840,7 +3883,8 @@ class MemoryStore:
         clean_feedback = self._validate_brief_text(
             feedback, _MAX_FEEDBACK_LEN, "outcome feedback",
         )
-        cutoff = self._coerce_now(now) - _OUTCOME_RETENTION_S
+        ts = self._coerce_now(now)
+        cutoff = ts - _OUTCOME_RETENTION_S
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
             rows = db.execute(
@@ -3860,7 +3904,15 @@ class MemoryStore:
                 "UPDATE interaction_outcomes SET feedback=? WHERE robot_id=? AND id=?",
                 (clean_feedback, robot_id, selected_id),
             )
-        return str(selected_id), str(outcome)
+            # Tool-only feedback can annotate the outcome, but not teach a habit.
+            can_teach = outcome in {"spoken", "local_recall_spoken", "displayed"}
+            if can_teach and (signal := _classify_feedback_signal(clean_feedback)) != "uncertain":
+                self._write_habit(
+                    db, robot_id, "feedback_signal",
+                    json.dumps({"signal": signal, "event_id": event_id[:64]}),
+                    "operator_feedback", ts, event_id,
+                )
+        return str(selected_id), can_teach
 
     # --- Visible, Resettable Learned Habits ---
 
@@ -3887,21 +3939,28 @@ class MemoryStore:
         ts = self._coerce_now(now)
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
-            db.execute(
-                """INSERT INTO learned_habits (robot_id, key, value_json, source, updated_at)
-                   VALUES (?, ?, ?, ?, ?)
-                   ON CONFLICT(robot_id, key) DO UPDATE SET
-                       value_json=excluded.value_json,
-                       source=excluded.source,
-                       updated_at=excluded.updated_at""",
-                (robot_id, key, value_json, clean_source, ts),
-            )
+            self._write_habit(db, robot_id, key, value_json, clean_source, ts, None)
         return LearnedHabit(
             robot_id=robot_id,
             key=key,
             value=json.loads(value_json),
             source=clean_source,
             updated_at=ts,
+        )
+
+    @staticmethod
+    def _write_habit(
+        db: sqlite3.Connection, robot_id: str, key: str, value_json: str,
+        source: str, ts: float, source_event_id: str | None,
+    ) -> None:
+        db.execute(
+            """INSERT INTO learned_habits
+                   (robot_id, key, value_json, source, updated_at, source_event_id)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(robot_id, key) DO UPDATE SET
+                   value_json=excluded.value_json, source=excluded.source,
+                   updated_at=excluded.updated_at, source_event_id=excluded.source_event_id""",
+            (robot_id, key, value_json, source, ts, source_event_id),
         )
 
     def list_habits(self, robot_id: str) -> list[LearnedHabit]:
@@ -4176,6 +4235,10 @@ class MemoryStore:
             f"DELETE FROM pet_projects WHERE robot_id=? AND source_event_id IN ({marks})",
             (robot_id, *clean_ids),
         ).rowcount
+        db.execute(
+            f"DELETE FROM learned_habits WHERE robot_id=? AND source_event_id IN ({marks})",
+            (robot_id, *clean_ids),
+        )
         outcomes_cleared = db.execute(
             f"""UPDATE interaction_outcomes
                    SET cue='', feedback=NULL
