@@ -4,6 +4,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from desk_robot.api_memory_mutations import create_memory_mutation_owner
 from desk_robot.api_native_omni_routes import register_native_omni_routes
 from desk_robot.memory import MemoryStore
 from fastapi import FastAPI
@@ -42,7 +43,7 @@ def test_regrant_during_native_transcript_write_preserves_only_prior_data(
         memory=store, multimodal=None, attention=None,
     )
     register_native_omni_routes(
-        app, settings,
+        app, settings, apply_mutation=create_memory_mutation_owner(app, settings),
         authorize=lambda: None,
         coordinator=lambda: SimpleNamespace(robot=settings.robot),
         native_pet_speech_policy=lambda _robot_id: {},
@@ -107,6 +108,7 @@ def test_parent_memory_revocation_cleans_native_transcript_write(
     )
     register_native_omni_routes(
         app, settings, authorize=lambda: None,
+        apply_mutation=create_memory_mutation_owner(app, settings),
         coordinator=lambda: SimpleNamespace(robot=settings.robot),
         native_pet_speech_policy=lambda _robot_id: {},
     )
@@ -157,6 +159,7 @@ def test_parent_memory_disabled_never_retains_native_transcript(
     )
     register_native_omni_routes(
         app, settings, authorize=lambda: None,
+        apply_mutation=create_memory_mutation_owner(app, settings),
         coordinator=lambda: SimpleNamespace(robot=settings.robot),
         native_pet_speech_policy=lambda _robot_id: {},
     )
@@ -223,6 +226,7 @@ def test_live_asr_revoke_during_durable_write_retracts_ephemeral_receipt(
     )
     register_native_omni_routes(
         app, settings, authorize=lambda: None,
+        apply_mutation=create_memory_mutation_owner(app, settings),
         coordinator=lambda: SimpleNamespace(robot=settings.robot),
         native_pet_speech_policy=lambda _robot_id: {},
     )
@@ -272,6 +276,7 @@ def test_native_asr_replay_after_four_display_slots_never_reenters_context(setti
     )
     register_native_omni_routes(
         app, settings, authorize=lambda: None,
+        apply_mutation=create_memory_mutation_owner(app, settings),
         coordinator=lambda: SimpleNamespace(robot=settings.robot),
         native_pet_speech_policy=lambda _robot_id: {},
     )
@@ -429,6 +434,7 @@ def test_only_fresh_joint_admissions_reach_feedback(settings, tmp_path, monkeypa
     app.state.runtime = runtime
     register_native_omni_routes(
         app, settings, authorize=lambda: None,
+        apply_mutation=create_memory_mutation_owner(app, settings),
         coordinator=lambda: SimpleNamespace(robot=settings.robot),
         native_pet_speech_policy=lambda _robot_id: {},
     )
@@ -513,6 +519,7 @@ def test_delayed_native_asr_post_cannot_relabel_prior_speech_as_new_vad(settings
     )
     register_native_omni_routes(
         app, settings, authorize=lambda: None,
+        apply_mutation=create_memory_mutation_owner(app, settings),
         coordinator=lambda: SimpleNamespace(robot=settings.robot),
         native_pet_speech_policy=lambda _robot_id: {},
     )
@@ -576,6 +583,7 @@ def test_native_durable_asr_requires_real_audio_commit_timestamp(settings, tmp_p
     app.state.runtime = SimpleNamespace(memory=store)
     register_native_omni_routes(
         app, settings, authorize=lambda: None,
+        apply_mutation=create_memory_mutation_owner(app, settings),
         coordinator=lambda: SimpleNamespace(robot=settings.robot),
         native_pet_speech_policy=lambda _robot_id: {},
     )
@@ -634,6 +642,7 @@ def test_omni_heard_rejects_stale_and_midwrite_disconnected_generation(
     app.state.runtime = runtime
     register_native_omni_routes(
         app, settings, authorize=lambda: None,
+        apply_mutation=create_memory_mutation_owner(app, settings),
         coordinator=lambda: SimpleNamespace(robot=settings.robot),
         native_pet_speech_policy=lambda _robot_id: {},
     )
@@ -751,6 +760,7 @@ def test_omni_heard_sets_per_robot_timed_quiet_without_bid_or_transcript(
     )
     register_native_omni_routes(
         app, settings, authorize=lambda: None,
+        apply_mutation=create_memory_mutation_owner(app, settings),
         coordinator=lambda: SimpleNamespace(robot=settings.robot),
         native_pet_speech_policy=lambda _robot_id: {},
     )

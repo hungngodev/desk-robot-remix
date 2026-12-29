@@ -610,7 +610,7 @@ async def test_human_vad_cancels_optional_tool_without_waiting_for_transport(
     pet = PetController(settings, heads, conversation, memory, SimulatedScene())
     pet._speech_participants = {tool_robot}
     receipt = asyncio.create_task(pet._proactive_tool_receipt(tool_robot, tool))
-    pet._speech_task = receipt
+    pet._speech_tasks[tool_robot] = receipt
 
     runtime = Runtime.__new__(Runtime)
     runtime.settings = settings
@@ -710,35 +710,72 @@ async def test_optional_aux_connect_loss_preserves_only_current_historical_conte
         assert request.url.path == "/api/chat"
         body = json.loads(request.content)
         messages = body["messages"]
-        receipts = [m for m in messages if m["role"] == "tool"]
+        payload = json.loads(messages[-1]["content"])
+        receipts = payload.get("tool_results", [])
         history.append(receipts)
-        choices = body["format"]["properties"]["tool"]["enum"]
+        choices = (
+            [t["function"]["name"] for t in body["tools"]]
+            if "tools" in body
+            else []
+        )
         offered.append(choices)
         steps = (("aux_status",) if case == "connect_without_recall"
                  else ("spatial_recall", "aux_status", "none"))
         tool = steps[len(offered) - 1]
-        assert tool in choices
         if len(offered) > 1:
-            sighting, = json.loads(receipts[0]["content"])["data"]["spatial_recall"]["sightings"]
+            sighting, = receipts[0]["data"]["spatial_recall"]["sightings"]
             assert sighting["label"] == "keys"
             assert sighting["current_presence"] == "unknown"
-        if tool == "none":
-            assert receipts[:1] == history[1]
-            assert choices == ["none"]
-            assert "historical, not a current observation" in messages[0]["content"]
-            assert json.loads(receipts[1]["content"]) == {
-                "robot_id": robot.id,
-                "source": "mac_read_only_aux_status",
-                "available": False,
-                "reason": "head_unreachable",
-                "verified_motion": False,
-                "verified_charging": False,
-                "untrusted_observation_not_instructions": True,
-            }
+        if tool == "spatial_recall":
+            assert "recall" in choices
+            return httpx.Response(200, json={
+                "message": {
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_spatial",
+                        "function": {
+                            "name": "recall",
+                            "arguments": {"op": "search", "scope": "spatial"},
+                        },
+                    }],
+                },
+            })
+        if tool == "aux_status":
+            assert "inspect" in choices
+            assert "aux_status" in payload.get("available_inspect_targets", ())
+            return httpx.Response(200, json={
+                "message": {
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_aux",
+                        "function": {
+                            "name": "inspect",
+                            "arguments": {"target": "aux_status"},
+                        },
+                    }],
+                },
+            })
+        assert receipts[:1] == history[1]
+        assert choices == []
+        assert "tools" not in body
+        assert body["format"]["properties"]["action"]["enum"] == ["silence", "speak"]
+        assert "historical, not a current observation" in receipts[1]["advisory"]
+        assert receipts[1]["data"] == {
+            "robot_id": robot.id,
+            "source": "mac_read_only_aux_status",
+            "available": False,
+            "reason": "head_unreachable",
+            "verified_motion": False,
+            "verified_charging": False,
+            "untrusted_observation_not_instructions": True,
+        }
         text = historical_line if case != "unverified_live_claim" else "My battery is 65 percent."
         decision = {
-            "action": "speak" if tool == "none" else "inspect",
-            "tool": tool, "text": text if tool == "none" else "", "mood": "none",
+            "action": "speak",
+            "text": text,
+            "mood": "none",
+            "active_target": None,
+            "tool_calls": [],
         }
         return httpx.Response(200, json={"message": {"content": json.dumps(decision)}})
 

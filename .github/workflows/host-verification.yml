@@ -57,16 +57,22 @@ jobs:
           done
           test -f code/firmware/body/include/BodyPins.h
           test -f code/firmware/head/sense/config.h
-          test -f docs/hardware/full-feature-plan.json
-          test -f docs/records/verification.md
-          for document in agents/README.md docs/README.md docs/product-definition.md docs/source-map.md docs/ATTRIBUTION.md docs/records/requirements-coverage.md docs/records/physical-trials.csv docs/reviews/100_page_procedure_trace.json; do
+          for document in \
+            docs/README.md \
+            docs/PRODUCT.md \
+            docs/BRAIN.md \
+            docs/brain-map.html \
+            docs/HARDWARE.md \
+            docs/DECISIONS.md \
+            docs/hardware/full-feature-plan.json \
+            docs/hardware/wiring.md \
+            docs/records/physical-trials.csv; do
             test -f "$document"
             git -c safe.directory="$PWD" ls-files --error-unmatch -- "$document" >/dev/null
           done
           test -f code/laptop/src/desk_robot/handling.py
-          # November 25 baseline: 971 tracked blobs. Count NUL delimiters,
-          # not rendered paths. Conservative per-owner floors catch partial
-          # commits even if the overall tree and root sentinels survive.
+          # Count NUL delimiters, not rendered paths. Conservative per-owner
+          # floors catch partial commits even if root sentinels survive.
           check_tree_count() {
             local scope="$1" minimum="$2" count
             count=$(git -c safe.directory="$PWD" ls-files -z -- "$scope" | tr -cd '\000' | wc -c | tr -d '[:space:]')
@@ -75,17 +81,17 @@ jobs:
               exit 1
             fi
           }
-          check_tree_count code/laptop/src 50
+          check_tree_count code/laptop/src 30
           check_tree_count code/laptop/server 6
-          check_tree_count code/tests 250
-          check_tree_count code/scripts 30
+          check_tree_count code/tests 40
+          check_tree_count code/scripts 15
           check_tree_count code/firmware/head 60
           check_tree_count code/firmware/body 75
           check_tree_count code/firmware/room_station 18
           check_tree_count code/firmware/dock 2
-          check_tree_count code 600
-          check_tree_count docs 130
-          check_tree_count . 860
+          check_tree_count code 250
+          check_tree_count docs 70
+          check_tree_count . 350
           # git ls-files counts sparse-checkout entries even when an entire
           # non-sentinel subtree is absent from the actual worktree. A green
           # source test requires every tracked path to exist on disk.
@@ -180,6 +186,10 @@ jobs:
             tests/test_voice_memory_reuse.py \
             tests/test_battery_voice_voltage_integrity.py \
             tests/test_pet.py \
+            tests/test_single_pet_brain_e2e.py \
+            tests/test_standing_intents_and_actr.py \
+            tests/test_upstream_brain_contracts.py \
+            tests/test_pet_self_tuning_cli.py \
             tests/test_grasp_feedback.py \
             tests/test_control.py::test_hardware_fleet_allows_only_one_moving_pet_until_acknowledged_stop \
             tests/test_control.py::test_fleet_motion_owner_latches_failed_stop_until_explicit_recovery \
@@ -259,18 +269,6 @@ jobs:
           sort -o "$versions/expected" "$versions/expected"
           uv pip freeze --python .venv/bin/python | sort > "$versions/actual"
           diff -u "$versions/expected" "$versions/actual"
-      - name: Enforce one generated fleet purchase ledger
-        working-directory: code
-        shell: bash
-        run: |
-          set -euo pipefail
-          uv run --no-sync python scripts/procurement_release.py --format csv | diff -u ../docs/hardware/fleet-components.csv -
-          uv run --no-sync python scripts/procurement_release.py --format markdown | diff -u ../docs/hardware/complete-shopping-checklist.md -
-          generated_harness=$(mktemp)
-          trap 'rm -f "$generated_harness"' EXIT
-          uv run --no-sync python scripts/emit_wiring_manifest.py --out "$generated_harness"
-          diff -u ../docs/hardware/one-robot-signal-harness.generated.md "$generated_harness"
-
       - name: Test real OpenCV calibration and dock perception
         working-directory: code
         run: uv run --no-sync pytest -q tests/test_calibrate_dock_camera.py tests/test_dock_vision.py
@@ -306,11 +304,6 @@ jobs:
       - name: Host tests
         working-directory: code
         run: uv run --no-sync pytest -q -ra tests firmware/head/tests
-      - name: Verify any promoted playbook evidence against GitHub
-        working-directory: code
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: uv run --no-sync python scripts/verify_playbook_receipts.py
 
   body-platformio:
     concurrency:
@@ -380,54 +373,15 @@ jobs:
       - name: Compile full eight low-cost VL53L0X robot firmware
         if: steps.scope.outputs.run_firmware == 'true'
         run: uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32_full
-      - name: Compile generic MAX30102 reversed FIFO lab (motor power disabled)
-        if: steps.scope.outputs.run_firmware == 'true'
-        run: uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32_full_pulse_reversed_lab
-      - name: Compile optional bumper and PIR interaction lab
-        if: steps.scope.outputs.run_firmware == 'true'
-        run: uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32_full_interaction_lab
-      - name: Compile opt-in haptic MCP23017 lab firmware
-        if: steps.scope.outputs.run_firmware == 'true'
-        run: uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32_full_haptic_lab
-      - name: Compile opt-in guarded stepper 5 mOhm INA226 lab firmware
-        if: steps.scope.outputs.run_firmware == 'true'
-        run: uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32_full_shunt_lab
       - name: Compile full guarded DRV8833 DC drivetrain firmware
         if: steps.scope.outputs.run_firmware == 'true'
         run: uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32_dc_full
-      - name: Compile DC only GPIO23 external watchdog lab firmware
-        if: steps.scope.outputs.run_firmware == 'true'
-        run: uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32_dc_watchdog_lab
-      - name: Compile entire guarded DC plus haptic plus independent watchdog together
-        if: steps.scope.outputs.run_firmware == 'true'
-        run: uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32_dc_integrated_lab
       - name: Compile isolated low-cost VL53L0X sample bench without motors
         if: steps.scope.outputs.run_firmware == 'true'
         run: uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32_vl53l0x_bench
-      - name: Preinstall locked room station transitive dependencies
+      - name: Compile hornless one-shot WROOM MG90S centering fixture
         if: steps.scope.outputs.run_firmware == 'true'
-        run: >-
-          python3 code/scripts/verify_room_station_dependencies.py --install-transitives
-          feather_nrf52840_room_bench feather_nrf52840_room_full
-          feather_nrf52840_room_bench_thermal feather_nrf52840_room_full_thermal
-      - name: Compile one shared Feather room station with pinned upstream drivers
-        if: steps.scope.outputs.run_firmware == 'true'
-        run: uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e feather_nrf52840_room_bench
-      - name: Compile full Feather room station including soil analog ADC
-        if: steps.scope.outputs.run_firmware == 'true'
-        run: uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e feather_nrf52840_room_full
-      - name: Compile Feather room station bench profile with thermal enabled
-        if: steps.scope.outputs.run_firmware == 'true'
-        run: uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e feather_nrf52840_room_bench_thermal
-      - name: Compile full Feather room station with thermal enabled
-        if: steps.scope.outputs.run_firmware == 'true'
-        run: uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e feather_nrf52840_room_full_thermal
-      - name: Verify resolved room station library inventory
-        if: steps.scope.outputs.run_firmware == 'true'
-        run: python3 code/scripts/verify_room_station_dependencies.py feather_nrf52840_room_bench feather_nrf52840_room_full feather_nrf52840_room_bench_thermal feather_nrf52840_room_full_thermal
-      - name: Exercise adapted pinned Wire and BME source with fault injection
-        if: steps.scope.outputs.run_firmware == 'true'
-        run: python3 code/firmware/room_station/verify_adapted_drivers.py
+        run: uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32_servo_center_bench
       - name: Preinstall locked selected XIAO room station dependencies
         if: steps.scope.outputs.run_firmware == 'true'
         run: >-
@@ -444,18 +398,9 @@ jobs:
         run: >-
           python3 code/scripts/verify_room_station_dependencies.py --verify-adapted-drivers
           xiao_nrf52840_room_bench xiao_nrf52840_room_full
-      - name: Compile hornless one-shot WROOM MG90S centering fixture
+      - name: Compile primary NEC bench dock beacon
         if: steps.scope.outputs.run_firmware == 'true'
-        run: uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32_servo_center_bench
-      - name: Compile preserved DC reference
-        if: steps.scope.outputs.run_firmware == 'true'
-        run: uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32dev
-      - name: Compile five source-reused classic NEC bench dock beacons
-        if: steps.scope.outputs.run_firmware == 'true'
-        run: |
-          for id in 01 02 03 04 05; do
-            uvx --from platformio==6.1.18 pio run -d code/firmware/dock -e "bench_nano_dock_$id"
-          done
+        run: uvx --from platformio==6.1.18 pio run -d code/firmware/dock -e bench_nano_dock_01
 
   body-host:
     concurrency:

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import itertools
 import json
 import shutil
 import subprocess
@@ -23,92 +22,12 @@ from desk_robot.api_readonly_planner import (
 )
 from desk_robot.brain_context import repeated_spontaneous_line
 from desk_robot.conversation_consent import GroupContextConsent
-from desk_robot.initiative_policy import (
-    event_budget_reason,
-    first_initiative_veto,
-    quiet_voice_reason,
-    receipt_veto,
-)
 from desk_robot.operations import bounded_head_reply
 from desk_robot.pet import PetController, PetState
 from desk_robot.sensor_event_contract import PHYSICAL_INITIATIVE_KINDS
 from desk_robot.vision import OllamaScene, SceneChange
 from fastapi import HTTPException
 from PIL import Image, ImageDraw, ImageFilter
-
-# --- Merged from test_initiative_decision_table.py ---
-
-_BOOLEAN_TRIPLES = tuple(itertools.product((False, True), repeat=3))
-
-
-@pytest.mark.parametrize("local,scheduled,human", _BOOLEAN_TRIPLES)
-def test_quiet_voice_reason_precedence(local, scheduled, human):
-    calls = []
-
-    def human_active():
-        calls.append(True)
-        return human
-
-    expected = (
-        "manual_quiet" if local else "scheduled_quiet_hours" if scheduled
-        else "human_floor_busy" if human else None
-    )
-    assert quiet_voice_reason(
-        local_quiet=local, scheduled_quiet=scheduled, human_active=human_active,
-    ) == expected
-    assert len(calls) == int(not local and not scheduled)
-
-
-@pytest.mark.parametrize("first,second,third", _BOOLEAN_TRIPLES)
-def test_first_initiative_veto_evaluates_only_until_first_blocker(first, second, third):
-    calls = []
-    rules = [("first", first), ("second", second), ("third", third)]
-
-    def probe(name, blocked):
-        calls.append(name)
-        return blocked
-
-    result = first_initiative_veto(*(
-        (name, lambda name=name, blocked=blocked: probe(name, blocked))
-        for name, blocked in rules
-    ))
-    expected = next((name for name, blocked in rules if blocked), None)
-    assert result == expected
-    assert calls == [name for name, _ in rules][:
-        3 if expected is None else [name for name, _ in rules].index(expected) + 1
-    ]
-
-
-@pytest.mark.parametrize(
-    ("event_age", "fleet_age", "expected"),
-    [
-        (2.99, 11.99, "duplicate_event_cooldown"),
-        (2.99, 12.0, "duplicate_event_cooldown"),
-        (3.0, 11.99, "fleet_speech_cooldown"),
-        (3.0, 12.0, None),
-        (-1.0, 11.99, "fleet_speech_cooldown"),
-        (3.0, -1.0, None),
-    ],
-)
-def test_event_budget_reason_precedence_and_boundaries(event_age, fleet_age, expected):
-    assert event_budget_reason(
-        now=100.0, previous_event_at=100.0 - event_age,
-        fleet_spoken_at=100.0 - fleet_age, event_window=3.0, speech_interval=12.0,
-    ) == expected
-
-
-# --- Merged from test_initiative_receipt_numeric.py ---
-
-@pytest.mark.parametrize("offered_at", [10**400, -(10**400), float("inf"), float("nan"), True])
-def test_unrepresentable_receipt_is_rejected_before_other_policy(offered_at):
-    def unexpected():
-        pytest.fail("invalid receipt must not query the human floor")
-
-    assert receipt_veto(
-        now=100.0, offered_at=offered_at, max_age=10.0,
-        quiet_changed_at=0.0, latest_human_turn=unexpected,
-    ) == "event_expired_before_admission"
-
 
 # --- Merged from test_nfc_recovery_provenance.py ---
 
@@ -318,14 +237,6 @@ def test_priority_consent_matrix(
     assert fence.sharing_generation == (3 if peer_enabled else None)
     assert fence.camera_generation == (7 if peer_enabled and not camera_muted else None)
     assert not fence.revoked(private_memory_current=True)
-    # Quiet and live VAD govern optional initiative, not source grants.
-    assert (quiet_voice_reason(
-        local_quiet=quiet, scheduled_quiet=False, human_active=lambda: human_active,
-    ) is not None) is (quiet or human_active)
-    assert receipt_veto(
-        now=10.0, offered_at=8.0, max_age=5.0, quiet_changed_at=0.0,
-        latest_human_turn=lambda: 9.0 if human_active else 0.0,
-    ) == ("human_turn_superseded_event" if human_active else None)
 
     # Direct user query revalidation fails closed (403) when admitted camera or
     # memory consent is revoked after snapshot capture.
@@ -391,56 +302,84 @@ def test_priority_consent_matrix(
     PHYSICAL_INITIATIVE_KINDS | set(pet_module._VISUAL_INITIATIVE_MIN_CONFIDENCE)
     | {"activity_reconsideration"}
 ))
-@pytest.mark.parametrize("backend", ["structured", "legacy"])
-async def test_pickup_context_never_substitutes_a_stock_line(kind, backend):
+async def test_pickup_context_never_substitutes_a_stock_line(fleet, tmp_path, kind):
     """Every trigger must consult the model and honor silence or its exact words."""
+    from desk_robot.conversation import Conversation
+    from desk_robot.memory import MemoryStore
+    from desk_robot.pet_brain import ProactiveTurnContext
+    from desk_robot.proactive_brain import BrainDecision, InteractionTurn
+    from desk_robot.simulator import SimulatedScene, SimulatedSpeaker
+
     replies = [None, "Shall we finish that chess game?"]
     prompts = []
 
-    class LegacyChat:
-        async def reply(self, history):
-            prompts.append(history)
-            return replies.pop(0)
-
     class StructuredChat:
-        async def proactive_decision(self, history, *, tools=None):
-            prompts.append(history)
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            prompts.append(context)
             reply = replies.pop(0)
             if reply is None:
-                return {"action": "silence", "mood": "none"}
-            return {"action": "speak", "text": reply, "mood": "none"}
+                return BrainDecision(action="silence", mood="none", turn_generation=turn_generation)
+            return BrainDecision(
+                action="speak", text=reply, mood="none", turn_generation=turn_generation,
+            )
 
-    async def cue_face(robot_id, mood, permission):
-        assert robot_id == "robot-01"
-        assert mood == "none"
-        assert permission()
-
-    state = SimpleNamespace(suppressed=0, activity_silences=0, deep_focus=False)
-    robot = SimpleNamespace(persona="A thoughtful companion.", personality_profile="balanced")
-    owner = SimpleNamespace(
-        states={"robot-01": state},
-        settings=SimpleNamespace(robot=lambda _: robot),
-        conversation=SimpleNamespace(
-            chat=StructuredChat() if backend == "structured" else LegacyChat(),
-        ),
-        max_observation_age=30.0,
-        _cue_decided_face=cue_face,
-    )
+    rid = fleet.robots[0].id
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    conv = Conversation(fleet, StructuredChat(), SimulatedSpeaker(), memory=memory)
+    pet = PetController(fleet, {}, conv, memory, SimulatedScene())
     context = SimpleNamespace(
         recent="The user and robot were playing chess.",
         core="",
         interaction="Possible upright lift; not confirmed pickup. Chess game unfinished.",
     )
     change = SceneChange(kind, "Fresh contextual evidence", 1.0)
-    for expected in (None, "Shall we finish that chess game?"):
-        actual = await pet_module.PetController._generate_proactive_line(
-            owner, "robot-01", change, context,
-            offered_at=time.monotonic(), model_context_permitted=lambda: True,
-        )
-        assert actual == expected
-    assert len(prompts) == 2
-    assert all("Possible upright lift" in history[1]["content"] for history in prompts)
-    assert not replies
+    scheduled = kind == "activity_reconsideration"
+    try:
+        for expected in (None, "Shall we finish that chess game?"):
+            turn = InteractionTurn(
+                robot_id=rid,
+                turn_generation=0,
+                role="initiative" if scheduled else "observation",
+                text=(
+                    "Scheduled activity check."
+                    if scheduled
+                    else f"{kind}: Fresh contextual evidence"
+                ),
+                is_directed=False,
+            )
+            proactive = ProactiveTurnContext(
+                change=change,
+                context=context,
+                generation=0,
+                offered_at=time.monotonic(),
+                offered_continuous_at=None,
+                offered_quiet_revision=None,
+                offered_deep_focus_revision=None,
+                offered_job_revision=None,
+                scheduled_activity=scheduled,
+                non_focus_exempt=True,
+                recent_memory=(),
+                grants=pet._capture_proactive_grants(rid, camera_consent_generation=None),
+                private_memory_allowed=False,
+                live_context_used=False,
+                room_context_used=False,
+                camera_derived=False,
+                camera_generation=None,
+                camera_context_generation=None,
+                permitted=lambda: True,
+                newer_human_turn=lambda: False,
+                evidence=pet_module.ProactiveEvidence(),
+            )
+            decision = await pet.run_brain_turn(
+                rid, turn, proactive=proactive, evaluate_only=True,
+            )
+            actual = decision.text if decision.action == "speak" else None
+            assert actual == expected
+        assert len(prompts) == 2
+        assert all("Possible upright lift" in ctx.get("interaction_cues", "") for ctx in prompts)
+        assert not replies
+    finally:
+        await pet.close()
 
 
 @pytest.mark.parametrize("candidate", [
@@ -508,9 +447,11 @@ async def test_proactive_comparison_rejects_near_flat_latest_image(condition):
 async def test_proactive_head_read_does_not_renew_timeout_after_sleep(
     fleet, tmp_path, monkeypatch, tool, travel_s, fresh,
 ):
+    from desk_robot import pet_brain as pet_brain_module
     from desk_robot.brain_context import compose_brain_context
     from desk_robot.conversation import Conversation
     from desk_robot.memory import MemoryStore
+    from desk_robot.proactive_brain import BrainDecision, InteractionTurn, ToolCall
     from desk_robot.simulator import SimulatedScene, SimulatedSpeaker
 
     rid = fleet.robots[0].id
@@ -533,19 +474,31 @@ async def test_proactive_head_read_does_not_renew_timeout_after_sleep(
         continuous += travel_s
         return raw
 
-    async def decide(history, *, tools):
-        decisions.append(tools)
+    async def decide(context, available_tools, *, turn_generation=0):
+        decisions.append(tuple(available_tools))
         if len(decisions) == 1:
-            assert tool in tools
-            return {"action": "inspect", "text": "", "tool": tool}
-        assert tools == () and history[-1]["role"] == "tool"
-        assert history[-1]["tool_name"] == tool
-        received.append(json.loads(history[-1]["content"]))
-        return {"action": "silence", "text": "", "tool": "none"}
+            assert "inspect" in available_tools
+            assert tool in context.get("available_inspect_targets", ())
+            return BrainDecision(
+                action="tool",
+                tool_calls=(
+                    ToolCall(
+                        call_id="i1",
+                        name="inspect",
+                        arguments={"target": tool},
+                        turn_generation=turn_generation,
+                    ),
+                ),
+                turn_generation=turn_generation,
+            )
+        tool_result = context["tool_results"][-1]
+        assert tool_result["name"] == "inspect" and tool_result["ok"] is True
+        received.append(tool_result["data"])
+        return BrainDecision(action="silence", mood="none", turn_generation=turn_generation)
 
     memory = MemoryStore(tmp_path, [robot.id for robot in fleet.robots])
     speaker = SimulatedSpeaker()
-    conv = Conversation(fleet, SimpleNamespace(proactive_decision=decide), speaker, memory=memory)
+    conv = Conversation(fleet, SimpleNamespace(decide=decide), speaker, memory=memory)
     pet = PetController(
         fleet, {rid: SimpleNamespace(**{tool: read})}, conv, memory, SimulatedScene(),
     )
@@ -553,18 +506,46 @@ async def test_proactive_head_read_does_not_renew_timeout_after_sleep(
     state.enabled = True
     pet.set_voice_monitor_ready(True)
     evidence = pet_module.ProactiveEvidence()
+    clock_ns = SimpleNamespace(monotonic=lambda: awake, time=pet_module.time.time)
     try:
         with monkeypatch.context() as patch:
-            patch.setattr(pet_module, "time", SimpleNamespace(
-                monotonic=lambda: awake, time=pet_module.time.time,
-            ))
+            patch.setattr(pet_module, "time", clock_ns)
             patch.setattr(pet_module, "continuous_monotonic", lambda: continuous)
-            assert await pet._generate_proactive_line(
-                rid, SceneChange("touch_tap", "A touch on the pad", 1.0),
-                compose_brain_context((), (), []), offered_at=awake,
-                offered_continuous_at=continuous, evidence=evidence,
-                model_context_permitted=lambda: True,
-            ) is None
+            patch.setattr(pet_brain_module, "time", clock_ns)
+            patch.setattr(pet_brain_module, "continuous_monotonic", lambda: continuous)
+            change = SceneChange("touch_tap", "A touch on the pad", 1.0)
+            turn = InteractionTurn(
+                robot_id=rid,
+                turn_generation=0,
+                role="observation",
+                text="touch_tap: A touch on the pad",
+                is_directed=False,
+            )
+            proactive = pet_brain_module.ProactiveTurnContext(
+                change=change,
+                context=compose_brain_context((), (), []),
+                generation=0,
+                offered_at=awake,
+                offered_continuous_at=continuous,
+                offered_quiet_revision=None,
+                offered_deep_focus_revision=None,
+                offered_job_revision=None,
+                scheduled_activity=False,
+                non_focus_exempt=False,
+                recent_memory=(),
+                grants=pet._capture_proactive_grants(rid, camera_consent_generation=None),
+                private_memory_allowed=False,
+                live_context_used=False,
+                room_context_used=False,
+                camera_derived=False,
+                camera_generation=None,
+                camera_context_generation=None,
+                permitted=lambda: True,
+                newer_human_turn=lambda: False,
+                evidence=evidence,
+            )
+            res = await pet.run_brain_turn(rid, turn, proactive=proactive, evaluate_only=True)
+            assert res.action == "silence"
         assert reads == [tool] and not speaker.spoken
         assert len(decisions) == (2 if fresh else 1)
         if not fresh:

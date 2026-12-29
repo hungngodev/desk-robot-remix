@@ -2051,7 +2051,7 @@ void BodyControl::execute(const char* line, std::size_t length,
         "\"proximity\":{\"raw\":%u,\"valid\":%s,\"saturated\":%s,\"gesture\":%u,\"gesture_events\":%lu,\"boot_id\":%lu,\"seq\":%lu,\"age_ms\":%lu,\"g_age_ms\":%lu,\"physically_qualified\":false},"
         "\"dock\":{\"present\":%s,\"valid\":%s,\"left_seated\":%s,\"right_seated\":%s,"
         "\"input_good\":%s,\"charge_indicated\":%s,\"seq\":%lu,\"age_ms\":%lu,"
-        "\"charging_verified\":false},\"nfc\":{\"v\":%s,\"t\":%lu,\"e\":%lu,\"s\":%lu}}",
+        "\"charging_verified\":false},\"nfc\":{\"v\":%s,\"t\":%lu,\"e\":%lu,\"s\":%lu},\"acc_mask\":%u}",
         raw.present ? "true" : "false",
         raw.valid && age <= 250U ? "true" : "false",
         static_cast<unsigned>(raw.part_id),
@@ -2136,7 +2136,8 @@ void BodyControl::execute(const char* line, std::size_t length,
         nfc_fresh ? "true" : "false",
         static_cast<unsigned long>(nfc_fresh && a.nfc.tag_visible ? a.nfc.tag_token : 0U),
         static_cast<unsigned long>(a.nfc.tag_events),
-        static_cast<unsigned long>(a.nfc.scan_seq));
+        static_cast<unsigned long>(a.nfc.scan_seq),
+        static_cast<unsigned>(state_.accessory_discovery_mask));
     if (!complete)
       format_reply(reply, capacity, "ERR aux response_too_long");
   } else if (status) {

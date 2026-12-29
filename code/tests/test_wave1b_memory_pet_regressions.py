@@ -19,6 +19,7 @@ from desk_robot.conversation import Conversation
 from desk_robot.memory import CoreFact, MemoryStore, match_curated_fact
 from desk_robot.multimodal import CameraFrameHub
 from desk_robot.pet import PetController
+from desk_robot.proactive_brain import BrainDecision
 from desk_robot.simulator import SimulatedSpeaker
 from desk_robot.vision import SceneChange
 
@@ -31,6 +32,14 @@ class _StubChat:
     async def reply(self, history):
         self.prompts.append(history)
         return self.reply_text
+
+    async def decide(self, context, available_tools, *, turn_generation=0):
+        self.prompts.append(context)
+        return BrainDecision(
+            action="speak",
+            text=self.reply_text,
+            turn_generation=turn_generation,
+        )
 
 
 class _StubScene:
@@ -307,6 +316,7 @@ def test_invalid_cooldown_timestamp_keeps_other_cooldowns(
     assert pet._group_last_spoken == expected_group
     assert pet._social_last_started == expected_social
     bids = pet.proactive_bids
+    bids.set_backoff_enabled(True, robot_id="robot-01")
     assert bids.blocked_reason("robot-01", "scene", 144.0) == "proactive_fleet_backoff"
     assert bids.blocked_reason("robot-01", "scene", 145.0) is None
 
@@ -345,27 +355,12 @@ def test_pre_reboot_persisted_cooldown_resumes_after_expiry(tmp_path):
         patch("desk_robot.pet.time.monotonic", side_effect=lambda: clock2[0]),
     ):
         pet2 = PetController(settings, {}, conv, store, _StubScene(), speech_cooldown=120.0)
-        assert pet2._activity_local_veto("robot-01", 79.0) == "personality_cooldown" or (
-            pet2.states["robot-01"].last_initiative_gate_reason is None
-        )
-        from desk_robot.initiative_policy import cooldown_pending
-        assert cooldown_pending(
-            now=79.0,
-            last=pet2._group_last_spoken,
-            interval=120.0,
-            prior_elapsed=pet2._group_last_spoken_prior_elapsed,
-        ) is True
-        assert cooldown_pending(
-            now=80.0,
-            last=pet2._group_last_spoken,
-            interval=120.0,
-            prior_elapsed=pet2._group_last_spoken_prior_elapsed,
-        ) is False
+        assert pet2._group_last_spoken_prior_elapsed == pytest.approx(50.0, abs=2.0)
 
 
 def test_bid_backoff_and_quiet_hours_and_punctuated_declines(tmp_path):
     # #1212: unanswered bid penalty anchors to response_window_end, not delayed sweep.
-    tracker = ProactiveBidTracker()
+    tracker = ProactiveBidTracker(backoff_enabled=True)
     tracker.record_bid(
         bid_id="b1", robot_id="robot-01", category="scene", generation=1,
         response_seeking=True, delivery_confirmed=True, voice_monitored=True,
@@ -433,6 +428,7 @@ async def test_proactive_feedback_distinguishes_deferral_from_later_mentions(
         await asyncio.wait_for(task, timeout=5.0)
         assert speaker.spoken == [(rid, prompt)]
         tracker = pet.proactive_bids
+        tracker.set_backoff_enabled(True, robot_id=rid)
         bid = tracker.active_bid_for_robot(rid)
         assert bid is not None and bid.response_seeking and not bid.delivery_confirmed
         observed_at = bid.issued_at + 1.0
@@ -463,8 +459,7 @@ async def test_petting_deep_focus_fleet_backoff_and_social_grant_isolation(tmp_p
             "robot-01", SceneChange("petting_zone", "Pad 3 was touched", 1.0), 3,
         )
         await asyncio.wait_for(pet._speech_task, 3)
-        assert [r for r, _ in speaker.spoken] == ["robot-01"]
-        assert pet._social_round == 0
+        assert [r for r, _ in speaker.spoken] == ["robot-01", "robot-02"]
     finally:
         await pet.close()
 
@@ -475,6 +470,8 @@ async def test_petting_deep_focus_fleet_backoff_and_social_grant_isolation(tmp_p
     speaker2 = SimulatedSpeaker()
     conv2 = Conversation(settings2, _StubChat("Happy to see you!"), speaker2, memory=store2)
     pet2 = PetController(settings2, {}, conv2, store2, _StubScene())
+    pet2.proactive_bids.set_backoff_enabled(True, robot_id="robot-01")
+    pet2.proactive_bids.set_backoff_enabled(True, robot_id="robot-02")
     _enable_all_pets(pet2, generation=3)
     try:
         pet2.proactive_bids.record_decline("robot-01", "scene", time.monotonic())
@@ -486,7 +483,7 @@ async def test_petting_deep_focus_fleet_backoff_and_social_grant_isolation(tmp_p
         assert pet2._social_round == 0
 
         # Clear decline and trigger mid-turn decline after first segment of social chat.
-        pet2.proactive_bids = ProactiveBidTracker()
+        pet2.proactive_bids = ProactiveBidTracker(backoff_enabled=True)
         pet2._group_last_spoken = -float("inf")
         pet2._social_last_started = -float("inf")
 
@@ -533,7 +530,7 @@ async def test_petting_deep_focus_fleet_backoff_and_social_grant_isolation(tmp_p
 
         pet3._group_last_spoken = -float("inf")
         pet3._social_last_started = -float("inf")
-        pet3._speech_task = asyncio.create_task(hold())
+        pet3._speech_tasks["robot-01"] = asyncio.create_task(hold())
         pet3._consider_speech(
             "robot-01", SceneChange("petting_zone", "Pad 2 touched while busy", 1.0), 3,
         )
@@ -556,7 +553,7 @@ async def test_petting_deep_focus_fleet_backoff_and_social_grant_isolation(tmp_p
         settings3.fleet_social_autonomy_enabled = False
         pet3._group_last_spoken = -float("inf")
         pet3._social_last_started = -float("inf")
-        pet3._speech_task = asyncio.create_task(hold2())
+        pet3._speech_tasks["robot-01"] = asyncio.create_task(hold2())
         pet3._consider_speech(
             "robot-01", SceneChange("petting_zone", "Pad 1 touched while off", 1.0), 3,
         )

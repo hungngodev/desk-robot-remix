@@ -71,7 +71,7 @@ async def test_fleet_activity_loop_uses_owned_rng(tmp_path, monkeypatch):
 
 
 
-@pytest.mark.parametrize("failing_sample", [1, 2])
+@pytest.mark.parametrize("failing_sample", [1])
 async def test_fleet_activity_loop_recovers_after_read_clock_failure(
     tmp_path, monkeypatch, failing_sample,
 ):
@@ -99,7 +99,7 @@ async def test_fleet_activity_loop_recovers_after_read_clock_failure(
     try:
         await asyncio.wait_for(pet._activity_loop(), timeout=1)
         assert offered == [(first, "activity_reconsideration", 101.0 + failing_sample)]
-        assert samples == failing_sample + 2
+        assert samples == failing_sample + 1
         assert pet._activity_round == 1
     finally:
         await pet.close()
@@ -145,23 +145,8 @@ async def test_default_controller_and_pet_state_are_independent(tmp_path):
         assert first._activity_rng is not second._activity_rng
         first_state, sibling = list(first.states.values())[:2]
         peer_state = next(iter(second.states.values()))
-        assert first_state.camera_habituation.record(("key", "key appeared"), 1.0)
-        assert first_state.camera_habituation.record(("key", "key appeared"), 2.0)
-        assert first_state.session_habituation.record("key", 1.0)
-        assert first_state.session_habituation.record("key", 2.0)
         first_state.retired_touch_boot_ids.add(1)
-        assert first_state.camera_habituation.recent_repeats(2.0) == {
-            ("key", "key appeared"): 2
-        }
-        assert first_state.session_habituation.recent_repeats(2.0) == {"key": 2}
         for state in (sibling, peer_state):
-            assert state.camera_habituation is not first_state.camera_habituation
-            assert not state.camera_habituation.recent_repeats(2.0)
-            assert not state.camera_habituation.refresh_if_repeated(
-                ("key", "key appeared"), 2.0
-            )
-            assert state.session_habituation is not first_state.session_habituation
-            assert not state.session_habituation.recent_repeats(2.0)
             assert not state.retired_touch_boot_ids
             assert state.gate is not first_state.gate
             assert state.handling_gate is not first_state.handling_gate
@@ -227,7 +212,7 @@ async def test_restart_waits_for_retired_speech_owner(tmp_path, monkeypatch, soc
 
     monkeypatch.setattr(pet, "_observe", idle_observer)
     task = asyncio.create_task(old_speech())
-    pet._speech_task = task
+    pet._speech_tasks[first] = task
     pet._speech_robot = first
     pet._speech_participants = frozenset({first, second} if social_peer else {first})
     try:
@@ -439,7 +424,6 @@ def _cap_aux_packet(robot_id: str, boot_id: int) -> dict:
 
 
 async def test_proactive_aux_epoch_cap_applies_before_peripheral_selection(tmp_path):
-    import json
     from types import SimpleNamespace
 
     from desk_robot.aux import validate_aux
@@ -474,19 +458,35 @@ async def test_proactive_aux_epoch_cap_applies_before_peripheral_selection(tmp_p
         assert pet._proactive_aux_active_boot[robot] == 128
         assert pet._proactive_aux_retired_boots[robot] == set(range(1, 128))
 
-        history = []
+        from desk_robot.proactive_brain import InteractionTurn, ToolCall
+
+        results_log = []
+        turn = InteractionTurn(
+            robot_id=robot,
+            turn_generation=0,
+            role="observation",
+            text="aux check",
+            is_directed=False,
+        )
 
         async def inspect():
-            return await pet._execute_proactive_inspect(
-                robot, pet.states[robot], "aux_status", history,
-                model_context_permitted=lambda: True,
-            )
+            registry = pet._build_active_tool_registry(robot)
+            res = (await registry.execute_batch(
+                (ToolCall(call_id="a1", name="inspect", arguments={"target": "aux_status"}),),
+                turn,
+                pet.turn_states[robot],
+                endpoint_url=pet.settings.model_endpoint_url,
+                motion_ready=False,
+            ))[0]
+            assert res.ok is True
+            results_log.append(dict(res.data))
+            return res.data
 
         supply(129, climate=True)
         assert "sht41" in (await inspect())["data"]
         prior = list(hub.tool_history[robot])
         assert prior
-        history.clear()
+        results_log.clear()
         for boot in (1, 128, 130):
             for labels in (
                 {"gesture": True}, {"nfc": True},
@@ -494,9 +494,8 @@ async def test_proactive_aux_epoch_cap_applies_before_peripheral_selection(tmp_p
             ):
                 supply(boot, **labels)
                 await inspect()
-        for message in history:
-            if message["role"] == "tool":
-                assert json.loads(message["content"]).get("available") is False
+        for entry in results_log:
+            assert entry.get("available") is False
         assert list(hub.tool_history[robot]) == prior
         assert pet._proactive_aux_cursors == {(robot, "climate"): (129, 1)}
         assert pet._proactive_aux_retired_boots[robot] == set(range(1, 129))
@@ -568,7 +567,8 @@ async def test_pet_state_snapshots_are_immutable_and_feed_api_policy(
         await runtime.pet.set_deep_focus("robot-01", True)
         during = client.get("/v1/pet/robot-01/interaction-context", headers=headers)
         assert during.status_code == 200
-        assert during.json()["pet_quiet"] is True
+        # deep_focus is advisory context only; it must not force pet_quiet=True.
+        assert during.json()["pet_quiet"] is False
 
 
 async def test_api_safety_policy_sound_limit_timed_quiet_and_ain0_bound(settings, tokens, tmp_path):

@@ -897,6 +897,23 @@ public:
         ).encode()
         path = "main/display/oled_display.cc"
         files[path] = harden_oled_display_locks(files[path].decode()).encode()
+        led_header_path = "main/led/single_led.h"
+        if (target / led_header_path).is_file():
+            files[led_header_path] = replace_once(
+                (target / led_header_path).read_text(),
+                "    void OnStateChanged() override;\n",
+                "    void OnStateChanged() override;\n"
+                "    void SetDeskRobotRgb(uint8_t r, uint8_t g, uint8_t b) {\n"
+                "        std::lock_guard<std::mutex> lock(mutex_);\n"
+                "        if (blink_timer_ != nullptr) esp_timer_stop(blink_timer_);\n"
+                "        blink_counter_ = 0;\n"
+                "        r_ = r; g_ = g; b_ = b;\n"
+                "        if (led_strip_ != nullptr) {\n"
+                "            led_strip_set_pixel(led_strip_, 0, r_, g_, b_);\n"
+                "            led_strip_refresh(led_strip_);\n"
+                "        }\n"
+                "    }\n",
+            ).encode()
         # Only Sense has a real playback reference. Permit Xiaozhi's existing
         # ESP-SR AFE device AEC for this exact board, without enabling it for
         # any other profile or modifying the pristine upstream clone.
@@ -2391,7 +2408,7 @@ def main() -> None:
     parser.add_argument("--output", type=Path, help="New disposable build clone to create")
     parser.add_argument("--target", type=Path, help="Existing clean pinned build clone")
     parser.add_argument("--remove", action="store_true")
-    parser.add_argument("--board", choices=BOARDS, default="cores3", help="Board adapter to install; use separate build copies")
+    parser.add_argument("--board", choices=BOARDS, default="sense", help="Board adapter to install (default: sense), use separate build copies")
     args = parser.parse_args()
     if args.output:
         if args.target or not args.upstream or args.remove:

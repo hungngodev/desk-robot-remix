@@ -524,6 +524,9 @@ class SceneChange:
     confidence: float
 
 
+VISION_ABSTENTION = "I can't tell from my camera right now."
+
+
 class OllamaVisionReplyError(ValueError):
     """A local Ollama vision response violates the expected output contract."""
 
@@ -642,7 +645,7 @@ class OllamaScene:
         except _InsufficientSceneDetail:
             # A clear earlier image cannot establish what is visible now.
             self._require_admission(admit)
-            return "I can't tell from my camera right now."
+            return VISION_ABSTENTION
         self._require_admission(admit)
         temporal = len(frames) == 2
         prompt = (
@@ -672,5 +675,5 @@ class OllamaScene:
                 or not valid_visual_text(answer, 1, 400)):
             raise OllamaVisionReplyError("Unbounded or malformed local vision answer")
         if not supported or confidence < 0.65:
-            return "I can't tell from my camera right now."
+            return VISION_ABSTENTION
         return answer.strip()

@@ -186,7 +186,6 @@ def _seed_safe_grid(
 
 
 def test_spatial_endpoints_and_navigation_fail_closed_by_default(settings, tokens, tmp_path):
-    """Guide 90 routes enforce auth, consent, and spatial_navigation_qualified=False default."""
     settings.memory_dir = tmp_path / "memory"
     settings.trials_file = tmp_path / "trials.jsonl"
     app = create_app(settings)
@@ -269,8 +268,6 @@ def test_api_spatial_search_navigate_and_target_confirmation(
     with TestClient(app) as client:
         rt = app.state.runtime
         robot = settings.robots[0]
-        robot.spatial_navigation_qualified = True
-        robot.object_detector_qualified = True
         robot.dock_turn_sign = 1
         robot.dock_forward_sign = 1
         head = SpatialHead("robot-01")
@@ -467,7 +464,6 @@ async def test_spatial_navigation_halts_on_pickup_invalidation_and_pose_replay(s
     settings.memory_dir = tmp_path / "memory"
     settings.trials_file = tmp_path / "trials.jsonl"
     robot = settings.robots[0]
-    robot.spatial_navigation_qualified = True
     robot.motion_enabled = True
     rt = Runtime(settings)
     head = SpatialHead("robot-01")
@@ -567,8 +563,6 @@ def test_api_navigate_defer_on_voice_and_stop_discard(settings, tokens, tmp_path
 
     with TestClient(app) as client:
         rt = app.state.runtime
-        robot = settings.robots[0]
-        robot.spatial_navigation_qualified = True
         head = SpatialHead("robot-01")
         rt.coordinator.heads["robot-01"] = head
         _seed_safe_grid(rt.spatial, "robot-01", head)
@@ -603,8 +597,6 @@ async def test_spatial_navigate_barrier_cancellation_and_pre_pickup_rejection(
     settings.memory_dir = tmp_path / "memory"
     settings.trials_file = tmp_path / "trials.jsonl"
     robot = settings.robots[0]
-    robot.spatial_navigation_qualified = True
-    robot.object_detector_qualified = True
     robot.motion_enabled = True
     async def fake_sizes(_frames, *, max_bytes):
         return ((640, 480),)
@@ -772,7 +764,6 @@ async def test_navigation_rechecks_swept_neighbor_after_pose_io(settings, tmp_pa
     settings.trials_file = tmp_path / "trials.jsonl"
     robot = settings.robots[0]
     robot.motion_enabled = True
-    robot.spatial_navigation_qualified = True
     rt = Runtime(settings)
 
     class HazardHead(SpatialHead):
@@ -919,7 +910,6 @@ async def _setup_hardware_pose_runtime(settings, tmp_path, head: _HardwarePoseHe
     robot.voice = "voice-1"
     robot.motor_backend = "stepper_28byj48"
     robot.motion_enabled = True
-    robot.spatial_navigation_qualified = True
     robot.dock_turn_sign = 1
     robot.dock_forward_sign = 1
     settings.robots = [robot]
@@ -1052,8 +1042,6 @@ async def test_hardware_navigate_refuses_missing_map_to_odom(settings, tmp_path)
 
 def test_f036_first_unit_anchoring_split_and_reanchor_replay(tmp_path):
     """F036 keeps first-unit AprilTag anchoring required while testing fail-closed re-anchor."""
-    from pathlib import Path
-
     from desk_robot.spatial_bracket import validate_stationary_bracket
     from desk_robot.spatial_frames import (
         PlanarTransform,
@@ -1062,29 +1050,6 @@ def test_f036_first_unit_anchoring_split_and_reanchor_replay(tmp_path):
     )
     from desk_robot.spatial_pose import PoseFence
     from desk_robot.spatial_runtime import SpatialRuntime
-
-    root = Path(__file__).resolve().parents[2]
-    source_map = (root / "docs/source-map.md").read_text(encoding="utf-8")
-    coverage = (root / "docs/records/requirements-coverage.md").read_text(encoding="utf-8")
-    product_def = (root / "docs/product-definition.md").read_text(encoding="utf-8")
-
-    f036_src = next(
-        line for line in source_map.splitlines() if line.startswith("| `F036` |")
-    )
-    f036_cov = next(
-        line for line in coverage.splitlines() if 'id="feature-f036"' in line
-    )
-    assert "REQUIRED FIRST-UNIT ANCHORING" in f036_src
-    assert "| EXPANSION |" not in f036_src
-    assert "REQUIRED FIRST-UNIT ANCHORING" in f036_cov
-    assert "| EXPANSION |" not in f036_cov
-    assert "9/10 reanchors within 20 mm" in product_def
-    for guide in (
-        "50-map-and-spatial-memory.md",
-        "60-object-recall-and-navigation.md",
-        "90-integration-and-release-evidence.md",
-    ):
-        assert guide in f036_src and guide in f036_cov
 
     # Trusted JPEG/pose bracket -> anchor -> pickup invalidation -> fresh re-anchor.
     class FakeSettings:
@@ -1306,7 +1271,6 @@ async def test_three_cell_straight_route_revalidates_later_edges_independently(
     settings.trials_file = tmp_path / "trials.jsonl"
     robot = settings.robots[0]
     robot.motion_enabled = True
-    robot.spatial_navigation_qualified = True
     rt = Runtime(settings)
 
     class MultiEdgeHead(SpatialHead):
@@ -1389,9 +1353,6 @@ def test_explicit_goal_report_only_target_omits_eyewitness_timestamp(
     with TestClient(app) as client:
         rt = app.state.runtime
         rt.coordinator.vision = MissingVision()
-        robot = settings.robots[0]
-        robot.spatial_navigation_qualified = True
-        robot.object_detector_qualified = True
         head = SpatialHead("robot-01")
         rt.coordinator.heads["robot-01"] = head
         _seed_safe_grid(rt.spatial, "robot-01", head)
@@ -1486,8 +1447,6 @@ async def test_navigation_cancellation_respects_map_epoch(
     robot_id = "robot-01"
     robot = settings.robots[0]
     robot.motion_enabled = True
-    robot.spatial_navigation_qualified = True
-    robot.object_detector_qualified = True
     robot.dock_turn_sign = 1
     robot.dock_forward_sign = 1
     rt = Runtime(settings)
@@ -1691,6 +1650,7 @@ async def test_hardware_guarded_navigate_refuses_turn_route_pre_drive(
         settings, tmp_path, head, PlanarTransform("map", "odom", 0.0, 0.0, 0.0),
     )
     settings.robots[0].motor_backend = motor_backend
+    rt.coordinator._last_body_status["robot-01"] = await head.status()
     try:
         with pytest.raises(
             OperationError, match="guarded WROOM profile prohibits unqualified differential turn",
@@ -1818,7 +1778,6 @@ async def test_hardware_object_search_rejects_before_any_viewpoint_drive(setting
         settings, tmp_path, head, PlanarTransform("map", "odom", 0.0, 0.0, 0.0),
     )
     settings.voice_memory_tools_enabled = True
-    settings.robots[0].object_detector_qualified = True
     try:
         st = rt.spatial.state("robot-01")
         rt.spatial.register_viewpoint(
@@ -1986,7 +1945,6 @@ async def test_unverified_traction_loss_invalidates_spatial_runtime_and_blocks_n
     settings.memory_dir = tmp_path / "memory"
     settings.trials_file = tmp_path / "trials.jsonl"
     robot = settings.robots[0]
-    robot.spatial_navigation_qualified = True
     robot.motion_enabled = True
     rt = Runtime(settings)
     head = SpatialHead("robot-01")
@@ -2279,8 +2237,6 @@ async def test_controller_navigate_advances_cursor_on_admitted_negative(
     settings.trials_file = tmp_path / "trials.jsonl"
     robot = settings.robots[0]
     robot.motion_enabled = True
-    robot.spatial_navigation_qualified = True
-    robot.object_detector_qualified = True
     rt = Runtime(settings)
     head = SpatialHead("robot-01")
     rt.coordinator.heads["robot-01"] = head

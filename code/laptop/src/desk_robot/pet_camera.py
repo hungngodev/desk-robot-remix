@@ -52,7 +52,6 @@ class CameraRobotState(Protocol):
     last_event: str | None
     last_error: str | None
     gate: VisualChangeGate
-    camera_habituation: Any
     last_person_face_cue_at: float | None
     last_person_face_attempt_at: float | None
     last_model_face_cue_at: float | None
@@ -136,6 +135,8 @@ class CameraObserverHost(Protocol):
         camera_episode_id: str | None = None,
         camera_region_key: str = "",
         person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None = None,
+        observation_event_id: str | None = None,
+        source_head: object | None = None,
     ) -> bool: ...
     def _schedule_face_cue(
         self, robot_id: str, make_coro: Callable[[], Coroutine[Any, Any, None]],
@@ -170,6 +171,7 @@ async def observe_camera_loop(
 
     while state.enabled and state.generation == generation and not host._closed:
         try:
+            source_head = host.heads.get(robot_id)
             hub_generation = host._sync_visual_generation(robot_id)
             camera_consent_generation = host.settings.camera_consent_generation
             scheduled_quiet = host._quiet_hours_active()
@@ -190,10 +192,14 @@ async def observe_camera_loop(
                 )
 
             admitted_quiet_revision = state.quiet_revision
-            if (scheduled_quiet or (host.settings.mode == "hardware"
+            desk_inactive = (
+                host.settings.virtual_interactive
+                and getattr(host, "virtual_media", None) is not None
+                and hub_generation is None
+            )
+            if (desk_inactive or scheduled_quiet or (host.settings.mode == "hardware"
                     and not host.settings.voice_vision_tools_enabled)):
                 state.gate.reset()
-                state.camera_habituation.reset()
                 state.last_scene_frame_at = None
                 await asyncio.sleep(host.interval)
                 continue
@@ -552,6 +558,7 @@ async def observe_camera_loop(
                             camera_episode_id=episode_id,
                             camera_region_key=camera_region_key,
                             person_cue_fallback=person_cue,
+                            observation_event_id=episode_id, source_head=source_head,
                         )
                         if person_cue is not None and not started_proactive:
                             host._schedule_face_cue(robot_id, person_cue)

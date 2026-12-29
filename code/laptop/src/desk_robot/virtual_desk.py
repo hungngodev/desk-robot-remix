@@ -1,0 +1,1377 @@
+"""Controllable virtual desk world, honest pixel vision, and device session manager.
+
+All geometry, floor safety, ToF ranges, camera pixels, jaw contact, dock state,
+and canonical v2 pose/aux telemetry derive from ONE world and controlled clock.
+Simulator ground truth (`truth_snapshot()`) stays strictly outside vision and
+brain inputs. Never grants physical motor or charging authority.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import time
+import uuid
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass, field, replace
+from io import BytesIO
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+from PIL import Image, ImageDraw
+from pydantic import BaseModel, ConfigDict, Field
+
+from .command_framing import drive_arguments, expected_ack, validate_command
+from .dock_ir import dock_beacon_code, validate_ir
+from .dock_timing import DOCK_OBSERVATION_MAX_AGE_MS
+from .expression_policy import simulated_face_state
+from .object_detector import DetectorFrame
+from .private_files import read_private_text, replace_private_text
+from .spatial_capture import VerifiedStationaryCapture, capture_stationary_frame
+from .spatial_pose import PoseError, PoseFence, PoseReceipt
+from .transport import HeadError
+from .vision import Detection, SceneChange
+
+ObjectShape = Literal["key", "tape", "block", "candy"]
+BODY_IDLE_WATCHDOG_MS = 500
+BODY_ACTIVE_WHEEL_WATCHDOG_MS = 200
+_WHEEL_MM_PER_PWM_MS = 0.0025
+_TURN_MRAD_PER_PWM_MS = 0.025
+_DESK_EDGE_MARGIN_MM = 30.0
+_MAX_TOF_MM = 1300
+_MIN_TOF_MM = 30
+_FUEL_CONVERSION_MS = 250  # AccessorySensors::power, MAX17048
+_DOCK_SAMPLE_MS = 100
+_SIDE_SAMPLE_MS = 60  # Minimum distinct acquisition interval in SideRangeEvents.
+_NEC_BURST_MS = 150  # Approximate classic NEC frame and the station 1 quiet gap.
+_GRIP_REACH_MM = 85.0
+_GRIP_MAX_YAW_RAD = 0.65
+
+_COLOR_RANGES: dict[str, tuple[tuple[int, int], tuple[int, int], tuple[int, int]]] = {
+    "red": ((160, 255), (0, 90), (0, 90)),
+    "blue": ((0, 90), (0, 100), (160, 255)),
+    "green": ((0, 90), (150, 255), (0, 90)),
+    "yellow": ((160, 255), (150, 255), (0, 90)),
+}
+_SHAPE_ALIASES: dict[str, ObjectShape] = {
+    "key": "key",
+    "keys": "key",
+    "tape": "tape",
+    "block": "block",
+    "cube": "block",
+    "candy": "candy",
+}
+
+
+class VirtualDeskClock:
+    """Deterministic monotonic microsecond clock for repeatable desk replays."""
+
+    def __init__(self, start_us: int = 1_000_000_000) -> None:
+        if type(start_us) is not int or start_us < 0:
+            raise ValueError("start_us must be a non-negative integer")
+        self._now_us = start_us
+
+    @property
+    def now_us(self) -> int:
+        return self._now_us
+
+    @property
+    def now_ms(self) -> int:
+        return self._now_us // 1000
+
+    @property
+    def now_s(self) -> float:
+        return self._now_us / 1_000_000.0
+
+    def advance_us(self, dt_us: int) -> int:
+        if type(dt_us) is not int or dt_us < 0:
+            raise ValueError("dt_us must be a non-negative integer")
+        self._now_us += dt_us
+        return self._now_us
+
+    def advance_ms(self, dt_ms: int) -> int:
+        if type(dt_ms) is not int or dt_ms < 0:
+            raise ValueError("dt_ms must be a non-negative integer")
+        return self.advance_us(dt_ms * 1000)
+
+
+@dataclass
+class DeskObject:
+    name: str
+    x_mm: float
+    y_mm: float
+    color_rgb: tuple[int, int, int]
+    shape: ObjectShape
+    radius_mm: float = 20.0
+    occluded: bool = False
+    weight_g: float = 15.0
+    liftable: bool = True
+
+
+@dataclass(frozen=True)
+class DeskObstacle:
+    id: str
+    x_mm: float
+    y_mm: float
+    width_mm: float
+    height_mm: float
+
+    def contains(self, px: float, py: float, *, pad: float = 0.0) -> bool:
+        return (
+            self.x_mm - pad <= px <= self.x_mm + self.width_mm + pad
+            and self.y_mm - pad <= py <= self.y_mm + self.height_mm + pad
+        )
+
+
+class SavedDesk(BaseModel):
+    """Retain the game, never the old device or any authority to move."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, strict=True)
+    robot_id: str
+    width_mm: float = Field(gt=0)
+    height_mm: float = Field(gt=0)
+    dock_xy: tuple[float, float]
+    objects: dict[str, DeskObject]
+    obstacles: dict[str, DeskObstacle]
+
+
+@dataclass
+class DockStation:
+    x_mm: float = 120.0
+    y_mm: float = 300.0
+    yaw_mrad: int = 0
+    tag_id: int = 0
+    beacon_id: int = 1
+    left_ir: bool = True
+    right_ir: bool = True
+    contact: bool = False
+    left_seated: bool = False
+    right_seated: bool = False
+    charging_current_ma: int = 0
+    observing: bool = True
+
+    @property
+    def ir_active(self) -> bool:
+        return self.left_ir and self.right_ir
+
+    @property
+    def seated(self) -> bool:
+        return self.left_seated and self.right_seated
+
+    @property
+    def verified_charging(self) -> bool:
+        """True only when IR, contact, seat, AND net positive current all hold."""
+        return (
+            self.observing
+            and self.ir_active
+            and self.contact
+            and self.seated
+            and self.charging_current_ma > 0
+        )
+
+
+def _wrap_mrad(yaw_mrad: float) -> float:
+    # Integer PWM differences and milliseconds yield 0.0125 mrad increments.
+    # Preserve that resolution without accumulating floating point error.
+    return round((yaw_mrad + 3141.5) % 6283 - 3141.5, 4)
+
+
+def _segment_intersects_aabb(
+    x0: float, y0: float, x1: float, y1: float, obs: DeskObstacle,
+) -> bool:
+    dx, dy = x1 - x0, y1 - y0
+    tmin, tmax = 0.0, 1.0
+    for p, q_min, q_max in (
+        (dx, obs.x_mm - x0, obs.x_mm + obs.width_mm - x0),
+        (dy, obs.y_mm - y0, obs.y_mm + obs.height_mm - y0),
+    ):
+        if abs(p) < 1e-9:
+            if q_min > 0 or q_max < 0:
+                return False
+        else:
+            t1, t2 = q_min / p, q_max / p
+            if t1 > t2:
+                t1, t2 = t2, t1
+            tmin = max(tmin, t1)
+            tmax = min(tmax, t2)
+            if tmin > tmax:
+                return False
+    return True
+
+
+def _ray_aabb_distance(
+    x0: float, y0: float, dx: float, dy: float, obs: DeskObstacle,
+) -> float | None:
+    tmin, tmax = 0.0, float(_MAX_TOF_MM)
+    for p, q_min, q_max in (
+        (dx, obs.x_mm - x0, obs.x_mm + obs.width_mm - x0),
+        (dy, obs.y_mm - y0, obs.y_mm + obs.height_mm - y0),
+    ):
+        if abs(p) < 1e-9:
+            if q_min > 0 or q_max < 0:
+                return None
+        else:
+            t1, t2 = q_min / p, q_max / p
+            if t1 > t2:
+                t1, t2 = t2, t1
+            tmin = max(tmin, t1)
+            tmax = min(tmax, t2)
+            if tmin > tmax:
+                return None
+    return tmin if tmin >= 0 else None
+
+
+@dataclass(slots=True)
+class _Acquisition:
+    """A device clock with a nonzero uint32 sequence, independent of polling."""
+
+    seq: int = 0
+    at_ms: int = 0
+
+    def record(self, count: int, at_ms: int) -> None:
+        self.seq = (self.seq - 1 + count) % 0xffffffff + 1
+        self.at_ms = at_ms
+
+    def advance(self, now: int, period: int, *, edge: bool = False) -> int:
+        count, age = divmod(now - self.at_ms, period)
+        if not self.seq or edge:
+            count, age = 1, 0
+        if count:
+            self.record(count, now - age)
+        return count
+
+
+@dataclass(slots=True)
+class _Instruments:
+    boot_id: int
+    fuel: _Acquisition = field(default_factory=_Acquisition)
+    cell_mv: int = 0
+    soc_centi: int = 0
+    dock: _Acquisition = field(default_factory=_Acquisition)
+    dock_pins: tuple[bool, ...] | None = None
+    pack: _Acquisition = field(default_factory=_Acquisition)
+    pack_ma: int = 0
+    beacon: _Acquisition = field(default_factory=_Acquisition)
+    left_ir: _Acquisition = field(default_factory=_Acquisition)
+    right_ir: _Acquisition = field(default_factory=_Acquisition)
+    side: _Acquisition = field(default_factory=_Acquisition)
+    sides_mm: list[int] = field(default_factory=list)
+
+
+@dataclass
+class VirtualDeskWorld:
+    """Single source of truth for desk geometry, physics, sensors, and evaluator state."""
+
+    width_mm: float = 900.0
+    height_mm: float = 600.0
+    clock: VirtualDeskClock = field(default_factory=VirtualDeskClock)
+    world_epoch: int = 1
+    body_boot: int = 1
+    head_boot: int = 1
+    origin: int = 1
+    x_mm: float = 300.0
+    y_mm: float = 300.0
+    yaw_mrad: float = 0.0
+    radius_mm: float = 55.0
+    armed: bool = False
+    lift_attached: bool = False
+    grip_attached: bool = False
+    motor: tuple[int, int] = (0, 0)
+    drive_deadline_ms: int = 0
+    last_control_ms: int = 0
+    last_motion_ms: int = 0
+    command_timeout_latched: bool = False
+    grip_angle: int = 60
+    lift_angle: int = 60
+    held_object: str | None = None
+    jaw_force_raw: int = 120
+    force_excess: bool = False
+    wheel_stalled: bool = False
+    lifted_off_desk: bool = False
+    cliff_fault_sensor: int | None = None
+    range_fault_lanes: set[int] = field(default_factory=set)
+    cell_mv: int = 3950
+    soc_centi: int = 8200
+    low_battery_event: bool = False
+    spectator_yaw_rad: float = 0.0
+    dock: DockStation = field(default_factory=DockStation)
+    objects: dict[str, DeskObject] = field(default_factory=dict)
+    obstacles: dict[str, DeskObstacle] = field(default_factory=dict)
+    _samples: _Instruments = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self.last_motion_ms = self.clock.now_ms
+        if not self.objects:
+            self._seed_default_objects()
+        self._samples = _Instruments(self.body_boot)
+        self._sample_instruments()
+
+    def _sample_instruments(self) -> None:
+        """Advance each instrument on world time. Repeated reads replay its last result."""
+        now = self.clock.now_ms
+        if self._samples.boot_id != self.body_boot:
+            self._samples = _Instruments(self.body_boot)
+        samples = self._samples
+        if samples.fuel.advance(now, _FUEL_CONVERSION_MS):
+            samples.cell_mv, samples.soc_centi = self.cell_mv, self.soc_centi
+        if samples.side.advance(now, _SIDE_SAMPLE_MS):
+            _, samples.sides_mm = self.measure_ranges_mm()
+        d = self.dock
+        bursts = samples.beacon.advance(now, _NEC_BURST_MS)
+        if not d.observing:
+            samples.dock_pins = None
+            samples.pack_ma = 0
+            return
+        # Pin changes are observable immediately. Optical changes alone cannot
+        # supply any of the three fresh clear-pin readings needed to release a latch.
+        pins = (d.left_seated, d.right_seated, d.contact, d.verified_charging)
+        samples.dock.advance(now, _DOCK_SAMPLE_MS, edge=pins != samples.dock_pins)
+        pack_ma = d.charging_current_ma if d.contact and d.seated else 0
+        samples.pack.advance(
+            now, _DOCK_SAMPLE_MS, edge=samples.dock_pins is None or pack_ma != samples.pack_ma,
+        )
+        samples.dock_pins, samples.pack_ma = pins, pack_ma
+        if bursts:
+            # A masked receiver misses this burst and keeps its last receipt.
+            if d.left_ir:
+                samples.left_ir.record(bursts, samples.beacon.at_ms)
+            if d.right_ir:
+                samples.right_ir.record(bursts, samples.beacon.at_ms)
+
+    def _seed_default_objects(self) -> None:
+        self.objects = {
+            "red keys": DeskObject("red keys", 520.0, 300.0, (235, 25, 25), "key"),
+            "blue keys": DeskObject("blue keys", 520.0, 380.0, (25, 55, 235), "key"),
+            "red tape": DeskObject("red tape", 540.0, 230.0, (235, 25, 25), "tape"),
+            "blue block": DeskObject("blue block", 420.0, 210.0, (25, 55, 235), "block"),
+            "wrapped candy": DeskObject(
+                "wrapped candy", 460.0, 410.0, (240, 210, 25), "candy", weight_g=8.0,
+            ),
+        }
+
+    @classmethod
+    def resume(cls, root: Path, robot_id: str) -> VirtualDeskWorld:
+        path = root / f"{robot_id}.desk.json"
+        try:
+            data = read_private_text(path)
+        except FileNotFoundError:
+            return cls()
+        scene = SavedDesk.model_validate_json(data)
+        if scene.robot_id != robot_id:
+            raise ValueError("Virtual desk belongs to a different pet")
+        world = cls(width_mm=scene.width_mm, height_mm=scene.height_mm)
+        world.dock.x_mm, world.dock.y_mm = scene.dock_xy
+        world.objects = scene.objects
+        world.obstacles = scene.obstacles
+        world.body_boot = uuid.uuid4().int & 0xFFFFFFFF or 1
+        world.head_boot = uuid.uuid4().int & 0xFFFFFFFF or 1
+        return world
+
+    def save(self, root: Path, robot_id: str) -> None:
+        scene = SavedDesk(
+            robot_id=robot_id, width_mm=self.width_mm, height_mm=self.height_mm,
+            dock_xy=(self.dock.x_mm, self.dock.y_mm),
+            objects=self.objects, obstacles=self.obstacles,
+        )
+        data = scene.model_dump_json()
+        if len(data.encode()) > 65536:
+            raise ValueError("Virtual desk exceeds private file size limit")
+        replace_private_text(root / f"{robot_id}.desk.json", data, fsync_dir=True)
+
+    def copy_scene_for_body(self) -> VirtualDeskWorld:
+        """Keep game geometry, not a body's pose, faults, clock, or authority."""
+        scene = type(self)(
+            width_mm=self.width_mm,
+            height_mm=self.height_mm,
+            dock=DockStation(
+                x_mm=self.dock.x_mm, y_mm=self.dock.y_mm,
+                yaw_mrad=self.dock.yaw_mrad, tag_id=self.dock.tag_id,
+                beacon_id=self.dock.beacon_id,
+            ),
+            obstacles=self.obstacles.copy(),
+        )
+        # The constructor seeds default objects; keep an explicitly empty scene
+        # empty and detach every mutable object from the retiring body.
+        scene.objects = {name: replace(obj) for name, obj in self.objects.items()}
+        return scene
+
+    def stop_motion(self) -> None:
+        self.motor = (0, 0)
+        self.drive_deadline_ms = 0
+
+    def _apply_watchdog(self, now_ms: int) -> int:
+        if not self.armed:
+            self.stop_motion()
+            return 0
+        idle_dl = self.last_control_ms + BODY_IDLE_WATCHDOG_MS
+        active_dl = self.last_control_ms + BODY_ACTIVE_WHEEL_WATCHDOG_MS
+        active_expired = (
+            any(self.motor) and self.drive_deadline_ms >= active_dl and now_ms >= active_dl
+        )
+        if active_expired or now_ms >= idle_dl:
+            self.command_timeout_latched = True
+            self.armed = False
+            self.stop_motion()
+            return 0
+        if now_ms >= self.drive_deadline_ms:
+            self.stop_motion()
+        limit = BODY_ACTIVE_WHEEL_WATCHDOG_MS if any(self.motor) else BODY_IDLE_WATCHDOG_MS
+        return max(0, limit - (now_ms - self.last_control_ms))
+
+    def step(self, dt_ms: int) -> None:
+        """Advance the clock and integrate the current bounded motion command."""
+        if type(dt_ms) is not int or dt_ms < 0:
+            raise ValueError("dt_ms must be a non-negative integer")
+        target_ms = self.clock.now_ms + dt_ms
+        if self.armed and any(self.motor):
+            active_dl = self.last_control_ms + BODY_ACTIVE_WHEEL_WATCHDOG_MS
+            idle_dl = self.last_control_ms + BODY_IDLE_WATCHDOG_MS
+            end_ms = min(target_ms, self.drive_deadline_ms, active_dl, idle_dl)
+            elapsed = max(0, end_ms - self.last_motion_ms)
+            if elapsed > 0 and not self.wheel_stalled and not self.lifted_off_desk:
+                left, right = self.motor
+                dist = ((left + right) / 2.0) * elapsed * _WHEEL_MM_PER_PWM_MS
+                dyaw = ((left - right) / 2.0) * elapsed * _TURN_MRAD_PER_PWM_MS
+                yaw_rad = self.yaw_mrad / 1000.0
+                cand_x = self.x_mm + dist * math.cos(yaw_rad)
+                cand_y = self.y_mm + dist * math.sin(yaw_rad)
+                blocked = any(
+                    obs.contains(cand_x, cand_y, pad=self.radius_mm)
+                    for obs in self.obstacles.values()
+                )
+                if not blocked:
+                    self.x_mm = cand_x
+                    self.y_mm = cand_y
+                    self.yaw_mrad = _wrap_mrad(self.yaw_mrad + dyaw)
+                    floor = self.measure_floor_safe()
+                    if not all(floor):
+                        self.cliff_fault_sensor = floor.index(False)
+                        self.armed = False
+                        self.stop_motion()
+                else:
+                    self.stop_motion()
+                if self.held_object is not None and self.held_object in self.objects:
+                    obj = self.objects[self.held_object]
+                    nyaw = self.yaw_mrad / 1000.0
+                    obj.x_mm = self.x_mm + 40.0 * math.cos(nyaw)
+                    obj.y_mm = self.y_mm + 40.0 * math.sin(nyaw)
+            self.last_motion_ms = max(self.last_motion_ms, end_ms)
+        self.clock.advance_ms(dt_ms)
+        self._sample_instruments()
+        self._apply_watchdog(self.clock.now_ms)
+        if not self.armed:
+            self.last_motion_ms = self.clock.now_ms
+
+    def measure_floor_safe(self) -> list[bool]:
+        if self.lifted_off_desk:
+            return [False, False, False, False]
+        m = _DESK_EDGE_MARGIN_MM
+        yaw = self.yaw_mrad / 1000.0
+        offsets = (
+            (self.radius_mm, self.radius_mm * 0.4),
+            (self.radius_mm, -self.radius_mm * 0.4),
+            (-self.radius_mm, self.radius_mm * 0.4),
+            (-self.radius_mm, -self.radius_mm * 0.4),
+        )
+        safe: list[bool] = []
+        for ox, oy in offsets:
+            sx = self.x_mm + ox * math.cos(yaw) - oy * math.sin(yaw)
+            sy = self.y_mm + ox * math.sin(yaw) + oy * math.cos(yaw)
+            safe.append(m <= sx <= self.width_mm - m and m <= sy <= self.height_mm - m)
+        return safe
+
+    def _raycast(self, rel_angle_rad: float) -> int:
+        angle = self.yaw_mrad / 1000.0 + rel_angle_rad
+        dx, dy = math.cos(angle), math.sin(angle)
+        best = float(_MAX_TOF_MM)
+        for obs in self.obstacles.values():
+            hit = _ray_aabb_distance(self.x_mm, self.y_mm, dx, dy, obs)
+            if hit is not None:
+                best = min(best, hit)
+        if abs(dx) > 1e-9:
+            t_wall = ((self.width_mm if dx > 0 else 0.0) - self.x_mm) / dx
+            if t_wall >= 0:
+                best = min(best, t_wall)
+        if abs(dy) > 1e-9:
+            t_wall = ((self.height_mm if dy > 0 else 0.0) - self.y_mm) / dy
+            if t_wall >= 0:
+                best = min(best, t_wall)
+        return max(_MIN_TOF_MM, min(_MAX_TOF_MM, round(best)))
+
+    def measure_ranges_mm(self) -> tuple[int, list[int]]:
+        """Return (front_mm, [left_mm, right_mm, rear_mm]) honoring injected faults."""
+        angles = (0.0, math.pi / 2.0, -math.pi / 2.0, math.pi)
+        vals = [
+            -1 if idx in self.range_fault_lanes else self._raycast(ang)
+            for idx, ang in enumerate(angles)
+        ]
+        return vals[0], vals[1:]
+
+    def _ray_blocked(self, x1: float, y1: float) -> bool:
+        return any(
+            _segment_intersects_aabb(self.x_mm, self.y_mm, x1, y1, obs)
+            for obs in self.obstacles.values()
+        )
+
+    def move_object(self, name: str, x_mm: float, y_mm: float) -> None:
+        if name not in self.objects:
+            raise KeyError(f"Unknown desk object: {name}")
+        obj = self.objects[name]
+        obj.x_mm = float(x_mm)
+        obj.y_mm = float(y_mm)
+
+    def set_occluded(self, name: str, occluded: bool) -> None:
+        if name not in self.objects:
+            raise KeyError(f"Unknown desk object: {name}")
+        self.objects[name].occluded = bool(occluded)
+
+    def add_obstacle(self, obstacle: DeskObstacle) -> None:
+        self.obstacles[obstacle.id] = obstacle
+
+    def remove_obstacle(self, obs_id: str) -> None:
+        self.obstacles.pop(obs_id, None)
+
+    def set_wheel_stall(self, stalled: bool) -> None:
+        self.wheel_stalled = bool(stalled)
+
+    def set_lifted(self, lifted: bool) -> None:
+        if lifted and not self.lifted_off_desk:
+            # Relocation retires the old frame even if no one reads while lifted.
+            self.origin += 1
+            self.world_epoch += 1
+        self.lifted_off_desk = bool(lifted)
+        if lifted:
+            self.armed = False
+            self.stop_motion()
+
+    def set_spectator_yaw(self, yaw_rad: float) -> None:
+        self.spectator_yaw_rad = float(yaw_rad)
+
+    def inject_slip(self) -> None:
+        self.held_object = None
+        self.jaw_force_raw = 120
+
+    def set_dock_state(
+        self,
+        *,
+        ir_active: bool | None = None,
+        left_ir: bool | None = None,
+        right_ir: bool | None = None,
+        contact: bool | None = None,
+        seated: bool | None = None,
+        left_seated: bool | None = None,
+        right_seated: bool | None = None,
+        charging_current_ma: int | None = None,
+        observing: bool | None = None,
+    ) -> None:
+        self._sample_instruments()
+        d = self.dock
+        if ir_active is not None:
+            d.left_ir = d.right_ir = ir_active
+        if seated is not None:
+            d.left_seated = d.right_seated = seated
+        if left_ir is not None:
+            d.left_ir = left_ir
+        if right_ir is not None:
+            d.right_ir = right_ir
+        if left_seated is not None:
+            d.left_seated = left_seated
+        if right_seated is not None:
+            d.right_seated = right_seated
+        if contact is not None:
+            d.contact = contact
+        if charging_current_ma is not None:
+            d.charging_current_ma = charging_current_ma
+        if observing is not None:
+            d.observing = observing
+        self._sample_instruments()
+
+    def reset(self, scene: str = "default") -> None:
+        self.world_epoch += 1
+        self.origin += 1
+        self.x_mm = 300.0
+        self.y_mm = 300.0
+        self.yaw_mrad = 0.0
+        self.armed = False
+        self.lift_attached = False
+        self.grip_attached = False
+        self.stop_motion()
+        self.command_timeout_latched = False
+        self.held_object = None
+        self.jaw_force_raw = 120
+        self.force_excess = False
+        self.wheel_stalled = False
+        self.lifted_off_desk = False
+        self.cliff_fault_sensor = None
+        self.range_fault_lanes.clear()
+        self.obstacles.clear()
+        self.dock = DockStation()
+        if scene == "red_tape_blue_keys":
+            self.objects = {
+                "red tape": DeskObject("red tape", 520.0, 260.0, (235, 25, 25), "tape"),
+                "blue keys": DeskObject("blue keys", 520.0, 340.0, (25, 55, 235), "key"),
+            }
+        else:
+            self._seed_default_objects()
+
+    def truth_snapshot(self) -> dict[str, object]:
+        """Evaluator/owner overhead view — NEVER passed into vision or brain."""
+        return {
+            "world_epoch": self.world_epoch,
+            "origin": self.origin,
+            "body_boot": self.body_boot,
+            "clock_ms": self.clock.now_ms,
+            "fuel": {"cell_mv": self.cell_mv, "soc_centi": self.soc_centi},
+            "robot": {
+                "x_mm": round(self.x_mm, 2),
+                "y_mm": round(self.y_mm, 2),
+                "yaw_mrad": round(self.yaw_mrad),
+                "armed": self.armed,
+                "wheel_stalled": self.wheel_stalled,
+                "lifted_off_desk": self.lifted_off_desk,
+                "held_object": self.held_object,
+                "cliff_fault_sensor": self.cliff_fault_sensor,
+            },
+            "dock": {
+                "x_mm": self.dock.x_mm,
+                "y_mm": self.dock.y_mm,
+                "tag_id": self.dock.tag_id,
+                "ir_active": self.dock.ir_active,
+                "left_ir": self.dock.left_ir,
+                "right_ir": self.dock.right_ir,
+                "contact": self.dock.contact,
+                "seated": self.dock.seated,
+                "left_seated": self.dock.left_seated,
+                "right_seated": self.dock.right_seated,
+                "charging_current_ma": self.dock.charging_current_ma,
+                "observing": self.dock.observing,
+                "verified_charging": self.dock.verified_charging,
+            },
+            "objects": {
+                name: {
+                    "x_mm": o.x_mm,
+                    "y_mm": o.y_mm,
+                    "shape": o.shape,
+                    "color_rgb": list(o.color_rgb),
+                    "occluded": o.occluded,
+                }
+                for name, o in self.objects.items()
+            },
+            "obstacles": {
+                oid: {
+                    "x_mm": ob.x_mm,
+                    "y_mm": ob.y_mm,
+                    "width_mm": ob.width_mm,
+                    "height_mm": ob.height_mm,
+                }
+                for oid, ob in self.obstacles.items()
+            },
+        }
+
+    def render_pet_camera(self, width: int = 320, height: int = 240) -> bytes:
+        """Render fixed body-camera view with pure shape/color silhouettes (no labels)."""
+        img = Image.new("RGB", (width, height), (245, 245, 245))
+        draw = ImageDraw.Draw(img)
+        if self.lifted_off_desk:
+            out = BytesIO()
+            img.save(out, "JPEG", quality=95)
+            return out.getvalue()
+        yaw = self.yaw_mrad / 1000.0
+        half_fov = math.radians(38.0)
+        visible: list[tuple[float, DeskObject, float]] = []
+        for obj in self.objects.values():
+            if obj.occluded or obj.name == self.held_object:
+                continue
+            dx, dy = obj.x_mm - self.x_mm, obj.y_mm - self.y_mm
+            dist = math.hypot(dx, dy)
+            if not 35.0 <= dist <= 750.0:
+                continue
+            rel = math.atan2(dy, dx) - yaw
+            while rel > math.pi:
+                rel -= 2.0 * math.pi
+            while rel < -math.pi:
+                rel += 2.0 * math.pi
+            if abs(rel) > half_fov:
+                continue
+            if self._ray_blocked(obj.x_mm, obj.y_mm):
+                continue
+            visible.append((dist, obj, rel))
+        visible.sort(key=lambda item: item[0], reverse=True)
+        for dist, obj, rel in visible:
+            cx = int(round((width / 2.0) - (rel / half_fov) * (width * 0.42)))
+            cy = int(round(height * 0.52))
+            scale = max(0.55, min(1.35, 240.0 / dist))
+            col = obj.color_rgb
+            if obj.shape == "key":
+                hw, hh = int(round(26 * scale)), int(round(9 * scale))
+                draw.rectangle((cx - hw, cy - hh, cx + hw, cy + hh), fill=col)
+            elif obj.shape == "tape":
+                r = int(round(20 * scale))
+                inner = int(round(10 * scale))
+                draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=col)
+                draw.ellipse(
+                    (cx - inner, cy - inner, cx + inner, cy + inner),
+                    fill=(245, 245, 245),
+                )
+            elif obj.shape == "block":
+                hs = int(round(18 * scale))
+                draw.rectangle((cx - hs, cy - hs, cx + hs, cy + hs), fill=col)
+            else:  # candy: diamond
+                hr = int(round(20 * scale))
+                draw.polygon(
+                    [(cx, cy - hr), (cx + hr, cy), (cx, cy + hr), (cx - hr, cy)],
+                    fill=col,
+                )
+        out = BytesIO()
+        img.save(out, "JPEG", quality=95)
+        return out.getvalue()
+
+
+def _parse_label(label: str) -> tuple[str | None, ObjectShape | None]:
+    tokens = label.strip().casefold().split()
+    color = next((t for t in tokens if t in _COLOR_RANGES), None)
+    shape = next((_SHAPE_ALIASES[t] for t in tokens if t in _SHAPE_ALIASES), None)
+    return color, shape
+
+
+def _connected_blobs(mask: np.ndarray) -> list[tuple[int, int, int, int, int]]:
+    h, w = mask.shape
+    visited = np.zeros_like(mask, dtype=bool)
+    blobs: list[tuple[int, int, int, int, int]] = []
+    ys, xs = np.nonzero(mask)
+    for sy, sx in zip(ys.tolist(), xs.tolist(), strict=True):
+        if visited[sy, sx]:
+            continue
+        stack = [(sy, sx)]
+        visited[sy, sx] = True
+        min_x = max_x = sx
+        min_y = max_y = sy
+        area = 0
+        while stack:
+            cy, cx = stack.pop()
+            area += 1
+            if cx < min_x:
+                min_x = cx
+            if cx > max_x:
+                max_x = cx
+            if cy < min_y:
+                min_y = cy
+            if cy > max_y:
+                max_y = cy
+            for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+                if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] and not visited[ny, nx]:
+                    visited[ny, nx] = True
+                    stack.append((ny, nx))
+        if area >= 80:
+            blobs.append((min_x, min_y, max_x + 1, max_y + 1, area))
+    return blobs
+
+
+def _classify_blob(
+    mask: np.ndarray, x0: int, y0: int, x1: int, y1: int, area: int,
+) -> ObjectShape:
+    bw, bh = x1 - x0, y1 - y0
+    aspect = bw / max(1, bh)
+    fill_ratio = area / float(max(1, bw * bh))
+    cy, cx = (y0 + y1) // 2, (x0 + x1) // 2
+    center_empty = not bool(mask[cy, cx])
+    if center_empty and 0.7 <= aspect <= 1.4:
+        return "tape"
+    if aspect >= 1.65:
+        return "key"
+    if fill_ratio >= 0.78 and 0.75 <= aspect <= 1.33:
+        return "block"
+    return "candy"
+
+
+@dataclass(frozen=True)
+class DeskDetection(Detection):
+    observed_label: str
+
+
+class HonestDeskVision:
+    """Pixel-only detector: classifies color + silhouette with zero world label access."""
+
+    async def detect(self, jpeg: bytes, label: str) -> list[Detection]:
+        want_color, want_shape = _parse_label(label)
+        words = set(label.lower().split()) - {"a", "an", "the", "my", "wrapped"}
+        if not words or words - _SHAPE_ALIASES.keys() - _COLOR_RANGES.keys():
+            return []
+        if len(words & _COLOR_RANGES.keys()) > 1 or len({
+            _SHAPE_ALIASES[w] for w in words if w in _SHAPE_ALIASES
+        }) > 1:
+            return []
+        return [
+            DeskDetection(label, 0.92, box, f"{color} {shape}")
+            for color, shape, box in self._blobs(jpeg, want_color)
+            if want_shape is None or shape == want_shape
+        ]
+
+    async def compare(self, before: bytes, after: bytes) -> SceneChange | None:
+        if before == after:
+            return None
+        previous, current = set(self._blobs(before)), set(self._blobs(after))
+        changed = sorted({color for color, _, _ in previous ^ current})
+        if not changed:
+            return None
+        return SceneChange("object", f"Visible shapes changed ({', '.join(changed)})", 0.92)
+
+    @staticmethod
+    def _blobs(
+        jpeg: bytes, want_color: str | None = None,
+    ) -> Iterator[tuple[str, ObjectShape, tuple[float, float, float, float]]]:
+        with Image.open(BytesIO(jpeg)) as src, src.convert("RGB") as rgb:
+            pixels = np.array(rgb)
+        colors = [want_color] if want_color is not None else list(_COLOR_RANGES.keys())
+        for cname in colors:
+            (rlo, rhi), (glo, ghi), (blo, bhi) = _COLOR_RANGES[cname]
+            mask = (
+                (pixels[:, :, 0] >= rlo) & (pixels[:, :, 0] <= rhi)
+                & (pixels[:, :, 1] >= glo) & (pixels[:, :, 1] <= ghi)
+                & (pixels[:, :, 2] >= blo) & (pixels[:, :, 2] <= bhi)
+            )
+            for x0, y0, x1, y1, area in _connected_blobs(mask):
+                if x0 == 0 or y0 == 0 or x1 == mask.shape[1] or y1 == mask.shape[0]:
+                    continue  # A clipped block can look like a key.
+                detected_shape = _classify_blob(mask, x0, y0, x1, y1, area)
+                yield cname, detected_shape, (float(x0), float(y0), float(x1), float(y1))
+
+
+class VirtualDeskHead:
+    """Full Head implementation emitting real-shaped v2 pose, aux, and camera evidence."""
+
+    provenance_source: str = "virtual"
+
+    def __init__(
+        self, robot_id: str, world: VirtualDeskWorld, *, clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._clock = clock
+        self._last_tick_ms = int(clock() * 1000) if clock else 0
+        self.id = robot_id
+        self.world = world
+        self.current_face: str = "neutral"
+        self.speech_envelope: float = 0.0
+        self.face_events: list[tuple[str, float]] = []
+        self.expression_style: dict[str, object] | None = None
+        self.commands: list[str] = []
+        self._pose_seq = 0
+        self.pose_fence = PoseFence(robot_id)
+        self._pose_lock = asyncio.Lock()
+        self._camera_seq = 0
+        self._aux_seq = 0
+        self._last_camera_us = 0
+        self._last_camera_jpeg: bytes | None = None
+
+    def sync_world(self) -> None:
+        # Interactive sessions use elapsed time. Replays drive the same physics explicitly.
+        if self._clock:
+            now = int(self._clock() * 1000)
+            if now > self._last_tick_ms:
+                self.world.step(now - self._last_tick_ms)
+                self._last_tick_ms = now
+                return
+        self.world._sample_instruments()  # Replays may advance the clock directly.
+
+    @property
+    def servos_attached(self) -> bool:
+        return self.world.lift_attached or self.world.grip_attached
+
+    async def status(self) -> dict[str, object]:
+        self.sync_world()
+        now_ms = self.world.clock.now_ms
+        watchdog_ms = self.world._apply_watchdog(now_ms)
+        front_mm, _ = self.world.measure_ranges_mm()
+        samples = self.world._samples
+        valid_mask = 0
+        side_mm_out = [0, 0, 0]
+        for idx, val in enumerate(samples.sides_mm):
+            if val >= _MIN_TOF_MM:
+                valid_mask |= 1 << idx
+                side_mm_out[idx] = val
+        return {
+            "robot_id": self.id,
+            "provenance_source": self.provenance_source,
+            "armed": self.world.armed,
+            "motor": {"m0": self.world.motor[0], "m1": self.world.motor[1]},
+            "drive_ms": max(0, self.world.drive_deadline_ms - now_ms),
+            "servo": {
+                "position_source": "commanded",
+                "attached": self.servos_attached,
+                "grip": self.world.grip_angle,
+                "grip_target": self.world.grip_angle,
+                "lift": self.world.lift_angle,
+                "lift_target": self.world.lift_angle,
+                "settled": True,
+            },
+            "watchdog_ms": watchdog_ms,
+            "range_front": {
+                "valid": front_mm >= _MIN_TOF_MM,
+                "mm": max(0, front_mm),
+                "age_ms": 10,
+            },
+            # Share the body epoch without inventing an inertial measurement.
+            "imu": {"boot_id": self.world.body_boot, "valid": False},
+            "side_ranges": {
+                "provenance_source": self.provenance_source,
+                "boot_id": self.world.body_boot,
+                "present_mask": 7,
+                "valid_mask": valid_mask,
+                "mm": side_mm_out,
+                "age_ms": [now_ms - samples.side.at_ms] * 3,
+                "sample_ms": [samples.side.at_ms & 0xffffffff] * 3,
+                "motion_certified": False,
+            },
+            "safety": {
+                "required": True,
+                "ready": (
+                    self.world.cliff_fault_sensor is None
+                    and not self.world.command_timeout_latched
+                    and not self.world.lifted_off_desk
+                ),
+                "fault": (
+                    "floor_out_of_range"
+                    if self.world.cliff_fault_sensor is not None
+                    else "command_timeout"
+                    if self.world.command_timeout_latched
+                    else "none"
+                ),
+                "sensor": (
+                    255
+                    if self.world.cliff_fault_sensor is None
+                    else self.world.cliff_fault_sensor
+                ),
+            },
+        }
+
+    async def pose(self) -> dict[str, object]:
+        self.sync_world()
+        self._pose_seq += 1
+        lifted = self.world.lifted_off_desk
+        return {
+            "robot_id": self.id,
+            "v": 2,
+            "body_boot": self.world.body_boot,
+            "origin": 0 if lifted else self.world.origin,
+            "seq": self._pose_seq,
+            "sample_us": self.world.clock.now_us,
+            "x_mm": round(self.world.x_mm),
+            "y_mm": round(self.world.y_mm),
+            "yaw_mrad": round(self.world.yaw_mrad),
+            "quality": "unavailable" if lifted else "valid",
+            "heading_quality": "unavailable" if lifted else "valid",
+            "xy_quality": "unavailable" if lifted else "valid",
+            "head_boot": self.world.head_boot,
+        }
+
+    async def pose_status(self) -> PoseReceipt:
+        """Admit the actual virtual body sample through the normal pose decoder."""
+        async with self._pose_lock:
+            started_at = time.monotonic()
+            generation = self.pose_fence.generation
+            previous = self.pose_fence.last
+            try:
+                self.sync_world()
+                if (
+                    self._clock is not None and previous is not None
+                    and previous.body_boot == self.world.body_boot
+                    and previous.sample_us == self.world.clock.now_us
+                ):
+                    # Interactive physics advances in milliseconds. Wait for the
+                    # next real tick, never advance the source clock to pass the fence.
+                    await asyncio.sleep(0.001)
+                data = await self.pose()
+            except (Exception, asyncio.CancelledError):
+                self.pose_fence.invalidate("pose_transport_unavailable")
+                raise
+            if (
+                previous is not None and data["body_boot"] == previous.body_boot
+                and data["sample_us"] == previous.sample_us
+            ):
+                self.pose_fence.invalidate("pose_sample_not_advanced")
+                raise HeadError("Pose sample has not advanced")
+            try:
+                return self.pose_fence.observe(
+                    data, time.monotonic(), request_started_at=started_at,
+                    expected_generation=generation,
+                )
+            except PoseError as exc:
+                raise HeadError(f"Rejected pose receipt: {exc}") from exc
+
+    async def ir_status(self) -> dict[str, object]:
+        """Read the last terminal NEC burst seen by each independent receiver."""
+        self.sync_world()
+        samples = self.world._samples
+        d = self.world.dock
+        now = self.world.clock.now_ms
+        code = dock_beacon_code(d.beacon_id)
+        data = {
+            "provenance_source": self.provenance_source,
+            "robot_id": self.id, "motor_authorized": False,
+            "charging_authorized": False, "physical_qualified": False,
+        }
+        for side, receiver, visible in (
+            ("left", samples.left_ir, d.left_ir), ("right", samples.right_ir, d.right_ir),
+        ):
+            age = min(now - receiver.at_ms, 0xffffffff) if receiver.seq else 0xffffffff
+            valid = d.observing and visible and age <= DOCK_OBSERVATION_MAX_AGE_MS
+            data[f"{side}_seq"] = receiver.seq
+            data[f"{side}_age_ms"] = age
+            data[f"{side}_valid"] = valid
+            data[f"{side}_code"] = code if valid else 0
+        match = (
+            data["left_valid"] and data["right_valid"]
+            and abs(samples.left_ir.at_ms - samples.right_ir.at_ms) <= 120
+        )
+        data.update(match=match, code=code if match else 0)
+        return validate_ir(data, self.id, require_receiver_codes=True)
+
+    async def aux_status(self) -> dict[str, object]:
+        self.sync_world()
+        self._aux_seq += 1
+        seq = self._aux_seq
+        w = self.world
+        d = w.dock
+        samples = w._samples
+        dock_age = min(w.clock.now_ms - samples.dock.at_ms, 0xffffffff)
+        # shunt_uv = pack_ma * 5 to match aux._validate_pack_current()
+        pack_ma = samples.pack_ma
+        shunt_uv = pack_ma * 5
+        dock_valid = bool(d.observing)
+        return {
+            "robot_id": self.id,
+            "provenance_source": self.provenance_source,
+            "pulse": {
+                "present": True,
+                "valid": True,
+                "part_id": 0x15,
+                "red": 1200,
+                "ir": 1400,
+                "age_ms": 20,
+                "seq": seq,
+                "bpm": None,
+                "medical": False,
+            },
+            "angles": {
+                "present_mask": 7,
+                "valid_mask": 7,
+                "raw": [2048, 2048, 2048],
+                "magnet": [0x20, 0x20, 0x20],
+                "boot_id": w.body_boot,
+                "seq": [seq, seq, seq],
+                "age_ms": [20, 20, 20],
+            },
+            "force": {
+                "adc": [150, w.jaw_force_raw],
+                "valid": True,
+                "calibrated": False,
+                "boot_id": w.body_boot,
+                "jaw_seq": seq,
+                "jaw_age_ms": 20,
+                "jaw_valid": True,
+                "belly_seq": seq,
+                "belly_age_ms": 20,
+                "belly_valid": True,
+            },
+            "climate": {
+                "temp_centi": 2350,
+                "rh_centi": 4400,
+                "valid": True,
+                "seq": seq,
+                "age_ms": 50,
+            },
+            "power": {
+                "cell_mv": samples.cell_mv,
+                "soc_centi": samples.soc_centi,
+                "bus_mv": 5000 if d.seated and d.observing else w.cell_mv,
+                "shunt_uv": shunt_uv,
+                "fuel_valid": True,
+                "monitor_valid": True,
+                "current_calibrated": False,
+                "fuel_seq": samples.fuel.seq,
+                "fuel_age_ms": w.clock.now_ms - samples.fuel.at_ms,
+                "pack_ma": pack_ma,
+                "pack_valid": dock_valid,
+                "pack_seq": samples.pack.seq,
+                "pack_age_ms": min(w.clock.now_ms - samples.pack.at_ms, 0xffffffff),
+            },
+            "proximity": {
+                "raw": 40,
+                "valid": True,
+                "saturated": False,
+                "seq": seq,
+                "age_ms": 20,
+                "gesture": 0,
+                "gesture_events": 0,
+                "g_age_ms": 20,
+                "boot_id": w.body_boot,
+            },
+            "dock": {
+                "present": dock_valid,
+                "valid": dock_valid,
+                "left_seated": d.left_seated if dock_valid else False,
+                "right_seated": d.right_seated if dock_valid else False,
+                "input_good": d.contact if dock_valid else False,
+                "charge_indicated": d.verified_charging,
+                "charging_verified": False,
+                "seq": samples.dock.seq,
+                "age_ms": dock_age,
+            },
+        }
+
+    def _find_graspable_object(self) -> DeskObject | None:
+        w = self.world
+        yaw = w.yaw_mrad / 1000.0
+        for obj in w.objects.values():
+            if obj.occluded or not obj.liftable:
+                continue
+            dx, dy = obj.x_mm - w.x_mm, obj.y_mm - w.y_mm
+            dist = math.hypot(dx, dy)
+            if dist > _GRIP_REACH_MM:
+                continue
+            rel = math.atan2(dy, dx) - yaw
+            while rel > math.pi:
+                rel -= 2.0 * math.pi
+            while rel < -math.pi:
+                rel += 2.0 * math.pi
+            if abs(rel) <= _GRIP_MAX_YAW_RAD:
+                return obj
+        return None
+
+    async def command(self, command: str) -> dict[str, object]:
+        self.sync_world()
+        op = validate_command(command)
+        self.commands.append(command)
+        del self.commands[:-1000]
+        w = self.world
+        now_ms = w.clock.now_ms
+        w._apply_watchdog(now_ms)
+        if op in {"arm", "armdrive", "armlift"}:
+            if w.command_timeout_latched or w.cliff_fault_sensor is not None or w.lifted_off_desk:
+                raise HeadError("Virtual body safety interlock latched")
+            w.armed = True
+            w.stop_motion()
+            w.last_motion_ms = now_ms
+            if op == "arm":
+                w.lift_attached = True
+                w.grip_attached = True
+            elif op == "armlift":
+                w.lift_attached = True
+        elif op in {"disarm", "halt"}:
+            w.stop_motion()
+            w.armed = False
+            if op == "disarm":
+                w.lift_attached = False
+                w.grip_attached = False
+        elif op == "stop":
+            w.stop_motion()
+        elif op in {"drive", "lift", "grip", "keepalive"} and not w.armed:
+            raise HeadError("Body disarmed")
+        if op in {"arm", "armdrive", "armlift", "drive", "lift", "grip", "keepalive"} or (
+            op == "stop" and w.armed
+        ):
+            w.last_control_ms = now_ms
+        if op == "drive":
+            left, right, duration = drive_arguments(command)
+            w.last_motion_ms = now_ms
+            w.motor = (left, right)
+            w.drive_deadline_ms = now_ms + duration
+        elif op == "grip":
+            angle = int(command.split()[1])
+            w.grip_angle = angle
+            if angle >= 95:
+                target = self._find_graspable_object()
+                if target is not None:
+                    w.held_object = target.name
+                    w.jaw_force_raw = 2400 + round(target.weight_g * 50)
+                else:
+                    w.held_object = None
+                    w.jaw_force_raw = 140
+            else:
+                w.held_object = None
+                w.jaw_force_raw = 120
+        elif op == "lift":
+            angle = int(command.split()[1])
+            w.lift_angle = angle
+            if angle >= 95 and w.force_excess:
+                raise HeadError("Excess jaw force prevents lift")
+        return {"ok": True, "reply": expected_ack(command), "robot_id": self.id}
+
+    async def snapshot(self) -> bytes:
+        self.sync_world()
+        self._camera_seq += 1
+        self._last_camera_us = self.world.clock.now_us
+        jpeg = self.world.render_pet_camera()
+        self._last_camera_jpeg = jpeg
+        return jpeg
+
+    async def capture_stationary_frame(
+        self,
+        fence: PoseFence,
+        *,
+        session_id: str,
+        turn_id: str,
+        origin_id: str,
+        epoch: int,
+        anchor_id: str,
+        calibration_id: str,
+        host_boot_id: str,
+        camera_grant: int,
+        replay_previous_jpeg: bool = False,
+    ) -> VerifiedStationaryCapture:
+        """Capture and verify a frame through production `spatial_capture`."""
+        before_raw = await self.pose()
+        before_s = self.world.clock.now_s
+        before = fence.observe(before_raw, before_s, request_started_at=before_s)
+        prev_cam = (self.world.head_boot, self._camera_seq, self._last_camera_us)
+        # Advance past optical lag window so before pose strictly precedes earliest image time.
+        self.world.clock.advance_ms(90)
+        if replay_previous_jpeg and self._last_camera_jpeg is not None:
+            jpeg = self._last_camera_jpeg
+        else:
+            jpeg = await self.snapshot()
+        cam_us = self._last_camera_us
+        cam_received_s = self.world.clock.now_s
+        # Advance past body lag window so after pose strictly bounds latest image time.
+        self.world.clock.advance_ms(130)
+        after_raw = await self.pose()
+        after_s = self.world.clock.now_s
+        after = fence.observe(after_raw, after_s, request_started_at=after_s)
+        frame = DetectorFrame(
+            robot_id=self.id,
+            session_id=session_id,
+            turn_id=turn_id,
+            origin_id=origin_id,
+            epoch=epoch,
+            anchor_id=anchor_id,
+            calibration_id=calibration_id,
+            camera_boot=self.world.head_boot,
+            host_boot_id=host_boot_id,
+            camera_grant=camera_grant,
+            frame_seq=self._camera_seq,
+            captured_us=cam_us,
+            received_us=self.world.clock.now_us,
+            seen_at_wall_s=self.world.clock.now_s,
+            jpeg=jpeg,
+        )
+        return capture_stationary_frame(
+            frame=frame,
+            fence=fence,
+            before=before,
+            after=after,
+            previous_camera=prev_cam,
+            camera=(self.world.head_boot, self._camera_seq, cam_us),
+            camera_received_at=cam_received_s,
+            stream_generation_before=1,
+            stream_generation_after=1,
+            motion_epoch_before=self.world.world_epoch,
+            motion_epoch_after=self.world.world_epoch,
+            disarmed_before=not self.world.armed,
+            disarmed_after=not self.world.armed,
+            now=after_s,
+        )
+
+    async def face_event(self, event: str) -> dict[str, object]:
+        if type(event) is not str or not event.strip():
+            raise ValueError("face_event requires a non-empty event name")
+        clean = event.strip()[:48]
+        self.current_face = simulated_face_state(clean)
+        self.face_events.append((clean, self.world.clock.now_s))
+        del self.face_events[:-1000]
+        return {"ok": True, "robot_id": self.id, "event": clean, "face": self.current_face}
+
+    async def set_expression_style(self, style: object) -> dict[str, object]:
+        if hasattr(style, "as_dict"):
+            payload = dict(style.as_dict())
+        elif isinstance(style, Mapping):
+            payload = dict(style)
+        else:
+            raise ValueError("Unsupported expression style payload")
+        self.expression_style = payload
+        return {"ok": True, "robot_id": self.id, "expression_style": dict(payload)}
+
+    def set_speech_envelope(self, level: float) -> float:
+        if type(level) not in (int, float) or not math.isfinite(float(level)):
+            raise ValueError("speech_envelope must be a finite number")
+        clamped = max(0.0, min(1.0, float(level)))
+        self.speech_envelope = clamped
+        return clamped
+
+
+@dataclass(frozen=True, slots=True)
+class ActiveDeviceSession:
+    robot_id: str
+    device_id: str
+    session_epoch: int
+    provenance_source: str
+    head: Any
+
+
+class DeviceSessionManager:
+    """Single-pet body handoff owner: swaps devices while keeping pet identity intact."""
+
+    def __init__(
+        self, initial: Mapping[str, tuple[str, str, Any]] | None = None,
+    ) -> None:
+        self._sessions: dict[str, ActiveDeviceSession] = {}
+        for robot_id, (device_id, prov, head) in (initial or {}).items():
+            self._sessions[robot_id] = ActiveDeviceSession(
+                robot_id=robot_id,
+                device_id=device_id,
+                session_epoch=1,
+                provenance_source=prov,
+                head=head,
+            )
+
+    def current(self, robot_id: str) -> ActiveDeviceSession | None:
+        return self._sessions.get(robot_id)
+
+    def is_session_current(
+        self, robot_id: str, device_id: str, session_epoch: int,
+    ) -> bool:
+        active = self._sessions.get(robot_id)
+        return (
+            active is not None
+            and active.device_id == device_id
+            and active.session_epoch == session_epoch
+        )
+
+    def swap_device(
+        self,
+        robot_id: str,
+        *,
+        new_head: Any,
+        new_device_id: str | None = None,
+        provenance_source: str = "virtual",
+        runtime: Any = None,
+    ) -> ActiveDeviceSession:
+        """Retire prior session authority, require fresh Motion tap, preserve memory."""
+        if getattr(new_head, "id", robot_id) != robot_id:
+            raise ValueError("Body belongs to a different pet")
+        prev = self._sessions.get(robot_id)
+        next_epoch = (prev.session_epoch + 1) if prev is not None else 1
+        dev_id = new_device_id or f"dev-{uuid.uuid4().hex[:8]}"
+        session = ActiveDeviceSession(
+            robot_id=robot_id,
+            device_id=dev_id,
+            session_epoch=next_epoch,
+            provenance_source=provenance_source,
+            head=new_head,
+        )
+        if runtime is not None:
+            runtime.settings.robot(robot_id).motion_enabled = False
+            spatial = getattr(runtime, "spatial", None)
+            if spatial is not None:
+                spatial.invalidate_robot(robot_id, reason="device_handoff")
+            media = getattr(runtime, "virtual_media", None)
+            if media is not None:
+                media.retire_device(robot_id)
+            pet = runtime.pet
+            turn = pet.turn_states[robot_id]
+            turn.finish(turn.on_stop().value)
+            for owner in (runtime, getattr(runtime, "coordinator", None), pet):
+                heads = getattr(owner, "heads", None)
+                if isinstance(heads, dict):
+                    heads[robot_id] = new_head
+        self._sessions[robot_id] = session
+        return session

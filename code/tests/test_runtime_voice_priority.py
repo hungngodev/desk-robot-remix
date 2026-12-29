@@ -67,15 +67,16 @@ async def test_hardware_monitor_loss_cancels_pending_pet_or_group_speech():
     pet = PetController.__new__(PetController)
     pet.settings = SimpleNamespace(mode="hardware")
     pet.voice_monitor_ready = True
-    pet._speech_task = asyncio.create_task(optional_speech())
+    speech = asyncio.create_task(optional_speech())
+    pet._speech_tasks = {"robot-01": speech}
     await asyncio.wait_for(started.wait(), timeout=1)
     pet.set_voice_monitor_ready(False)
-    assert pet._speech_task.cancelling()
-    await asyncio.gather(pet._speech_task, return_exceptions=True)
+    assert speech.cancelling()
+    await asyncio.gather(speech, return_exceptions=True)
     assert cleaned.is_set()
     # Repeated loss notifications cannot restart or repeatedly cancel speech.
     pet.set_voice_monitor_ready(False)
-    assert pet._speech_task.cancelled()
+    assert speech.cancelled()
 
 
 async def test_slow_pet_abort_does_not_delay_group_audio_stop():
@@ -621,21 +622,17 @@ def test_hardware_pet_autostart_needs_real_local_vision_and_camera_consent(setti
         robot["head_url"] = f"http://192.168.1.{100 + index}:8081"
         robot["voice"] = f"test_voice_{index}"
     fields["pet_autostart_enabled"] = True
-    with pytest.raises(ValueError, match="Proactive camera autostart"):
-        Settings.model_validate(fields)
+    # pet_autostart_enabled=True is now allowed by default; runtime gates camera
+    # autostart on voice_vision_tools_enabled + vision_model + mapped device_id.
+    assert Settings.model_validate(fields).pet_autostart_enabled is True
     fields["voice_vision_tools_enabled"] = True
-    with pytest.raises(ValueError, match="Proactive camera autostart"):
-        Settings.model_validate(fields)
     fields["vision_model"] = "local-vision-model"
-    with pytest.raises(ValueError, match="mapped Xiaozhi device_id"):
-        Settings.model_validate(fields)
     fields["robots"][0]["device_id"] = " "
     with pytest.raises(ValueError, match=r"mapped Xiaozhi device_id|String should match pattern"):
         Settings.model_validate(fields)
     fields["robots"][0]["device_id"] = "live-01"
     fields["vision_model"] = " "
-    with pytest.raises(ValueError, match="local VLM"):
-        Settings.model_validate(fields)
+    assert Settings.model_validate(fields).pet_autostart_enabled is True
     fields["vision_model"] = "local-vision-model"
     accepted = Settings.model_validate(fields)
     assert accepted.pet_autostart_enabled is True
@@ -672,6 +669,8 @@ async def test_autonomous_observation_starts_without_voice_or_motor_authority(
         speech_bridge_url="http://127.0.0.1:8766",
         speech_bridge_token_env="DESK_ROBOT_SPEECH_TOKEN",
         pet_autostart_enabled=True,
+        voice_vision_tools_enabled=True,
+        vision_model="local-vision-model",
         robots=[
             SimpleNamespace(id="robot-01", device_id="live-01"),
             SimpleNamespace(id="robot-02", device_id=""),
@@ -1163,8 +1162,10 @@ def test_room_usb_thread_callback_does_not_schedule_after_mac_shutdown():
         room_station_context_enabled=True,
         room_station_consent_generation=0,
     )
+    from desk_robot.room_station import RoomObservation
+
     events = []
-    observation = object()
+    observation = RoomObservation(1, 10, 1.0, {}, "late")
     runtime._closed = False
     def consume(value, *, epoch, grant_generation):
         events.append((value, epoch, grant_generation))
@@ -1684,7 +1685,8 @@ async def test_runtime_vad_failed_proactive_decoder_stop_blocks_successor_until_
     await asyncio.wait_for(speaker.send_started.wait(), timeout=1)
 
     owner = PetController.__new__(PetController)
-    owner._speech_task = speech
+    owner.settings = settings
+    owner._speech_tasks = {robot.id: speech}
     owner._speech_participants = {robot.id}
     owner.conversation = conversation
 
@@ -1696,7 +1698,7 @@ async def test_runtime_vad_failed_proactive_decoder_stop_blocks_successor_until_
     runtime = _runtime_for_speaker_failure(settings, conversation, Pet())
     with pytest.raises(RuntimeError, match="Unable to preempt"):
         await runtime._on_voice_interrupt(robot.id, "normal")
-    await asyncio.gather(speech, return_exceptions=True)
+    await asyncio.wait_for(asyncio.gather(speech, return_exceptions=True), timeout=2)
 
     assert conversation.speaker_stop_unconfirmed is True
     with pytest.raises(RuntimeError, match="speaker STOP unconfirmed"):
@@ -1971,7 +1973,6 @@ async def test_voice_blocks_motion_and_dispatches_deferred_fifo_after_speech_end
         trials_file=tmp_path / "trials.jsonl",
     )
     sim_settings.robots[0].motion_enabled = True
-    sim_settings.robots[0].exploration_qualified = True
 
     runtime = Runtime(sim_settings)
     commands: list[str] = []
@@ -2125,7 +2126,7 @@ async def test_background_context_preserves_speaker_floor(settings, tmp_path, fl
             group = asyncio.create_task(conversation.run(ids[:2], "Read the status", 1))
             await asyncio.wait_for(speaker.send_started.wait(), timeout=1)
             assert conversation.session_lock.locked()
-            assert conversation.speaker_lock.locked()
+            assert any(lk.locked() for lk in conversation._speaker_locks.values())
 
         voice_before = dict(hub.voice_until)
         quiet_before = dict(hub.quiet_until)
@@ -2135,7 +2136,7 @@ async def test_background_context_preserves_speaker_floor(settings, tmp_path, fl
         active_before = conversation.active
         generation_before = conversation.stop_generation
         session_before = conversation.session_lock.locked()
-        speaker_before = conversation.speaker_lock.locked()
+        speaker_before = any(lk.locked() for lk in conversation._speaker_locks.values())
         busy_before = hub.spontaneous_floor_busy(now)
 
         payload = {
@@ -2169,7 +2170,7 @@ async def test_background_context_preserves_speaker_floor(settings, tmp_path, fl
         assert conversation.active is active_before
         assert conversation.stop_generation == generation_before
         assert conversation.session_lock.locked() is session_before
-        assert conversation.speaker_lock.locked() is speaker_before
+        assert any(lk.locked() for lk in conversation._speaker_locks.values()) is speaker_before
         assert not speaker.interruptions
         assert not speaker.spoken
         if group is not None:
@@ -2425,7 +2426,10 @@ async def test_p1_barge_in_invalidates_proactive_waiting_for_audio_lock(
 
     runtime = _runtime_for_speaker_failure(settings, conversation, Pet())
     lock = ObservedLock()
-    setattr(conversation, lock_name, lock)
+    if lock_name == "speaker_lock":
+        conversation._speaker_locks[robot.device_id or robot.id] = lock
+    else:
+        setattr(conversation, lock_name, lock)
     queued = None
     try:
         async with lock:

@@ -6,17 +6,17 @@ moves intact from the canonical application without a second memory backend.
 from __future__ import annotations
 
 import asyncio
-import logging
-import secrets
-import sqlite3
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from .api_ingress import require_configured_robot
+from .api_memory_mutations import _memory_storage_errors, retire_forgotten_turns
+from .api_pet_routes import retire_review_selections
 from .brain_context import (
     UNTRACKED_VOICE_GENERATIONS,
     is_camera_derived_timeline_item,
@@ -31,14 +31,10 @@ from .memory import (
     CoreMemoryMutationSuperseded,
     EpisodeMemoryMutationSuperseded,
     Memory,
-    MemoryDatabaseMissing,
     match_curated_fact,
     voice_recall_local_window,
     voice_recall_scope,
 )
-from .memory_worker import MemoryAdmissionController, MemoryWriteBackpressure
-
-_logger = logging.getLogger(__name__)
 
 
 class CoreMemoryRequest(BaseModel):
@@ -50,6 +46,10 @@ class EpisodeMemoryCorrectionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     summary: str = Field(min_length=1, max_length=300)
 
+
+class ForgetContextRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    event_ids: list[str] = Field(min_length=1, max_length=64)
 
 
 def _episode_provenance_metadata(entry: Memory) -> dict[str, object]:
@@ -68,127 +68,6 @@ def _episode_provenance_metadata(entry: Memory) -> dict[str, object]:
     }
 
 
-def _create_memory_mutation_runner(settings: Settings, *, admission_getter=None):
-    # Serialize only the admission order, not the potentially slow writes.
-    # One lock per actual robot keeps different pets independent while a
-    # blocked SQLite BEGIN IMMEDIATE stays OFF the Mac audio event loop.
-    reservation_locks = {robot.id: asyncio.Lock() for robot in settings.robots}
-    in_flight_robots: dict[str, int] = {robot.id: 0 for robot in settings.robots}
-
-    # One owned task spans reservation, mutation and prompt invalidation.
-    # A disconnected request must not leave a committed reservation without
-    # its corresponding privacy edit. Keep a strong reference until completion.
-    pending_mutations: set[asyncio.Task] = set()
-
-    async def apply_mutation(reserve, mutate, robot_id, *args, invalidate,
-                             always_invalidate=False):
-        def storage_call(operation, **kwargs):
-            try:
-                return operation(robot_id, *args, **kwargs)
-            except MemoryDatabaseMissing as exc:
-                # A missing file detected before SQLite opens is not a commit failure.
-                raise HTTPException(503, "Local memory unavailable") from exc
-
-        async def owned_mutation():
-            lock = reservation_locks[robot_id]
-            admission = admission_getter() if callable(admission_getter) else None
-            if isinstance(admission, MemoryAdmissionController):
-                outcome: list[object] = []
-                failure: list[BaseException] = []
-
-                loop = asyncio.get_running_loop()
-                released = False
-
-                def release_reservation() -> None:
-                    nonlocal released
-                    if not released:
-                        released = True
-                        lock.release()
-
-                def _run_required_mutation() -> None:
-                    try:
-                        # A rejected edit must not supersede an admitted write.
-                        # Release ordering on the loop as soon as SQLite reserves it.
-                        generation = storage_call(reserve)
-                        loop.call_soon_threadsafe(release_reservation)
-                        outcome.append(
-                            storage_call(mutate, mutation_generation=generation)
-                        )
-                    except BaseException as exc:
-                        failure.append(exc)
-                        raise
-
-                await lock.acquire()
-                try:
-                    receipt = await admission.submit_required(
-                        request_id=f"op:{secrets.token_hex(16)}",
-                        robot_id=robot_id,
-                        write=_run_required_mutation,
-                    )
-                except MemoryWriteBackpressure as exc:
-                    raise HTTPException(503, str(exc)) from exc
-                finally:
-                    # No worker callback on rejection, submission or reservation failure.
-                    release_reservation()
-                if failure:
-                    raise failure[0]
-                if not receipt.committed:
-                    raise RuntimeError(
-                        receipt.error or "Required operator memory mutation failed"
-                    )
-                changed = outcome[0]
-            else:
-                async with lock:
-                    generation = await asyncio.to_thread(storage_call, reserve)
-                changed = await asyncio.to_thread(
-                    storage_call, mutate, mutation_generation=generation,
-                )
-            if changed or always_invalidate:
-                invalidate()
-            return changed
-
-        # Fence voice reads while this pet waits for its reservation, too.
-        in_flight_robots[robot_id] += 1
-        operation = owned_mutation()
-        try:
-            worker = asyncio.create_task(operation)
-        except BaseException:
-            in_flight_robots[robot_id] -= 1
-            operation.close()
-            raise
-        pending_mutations.add(worker)
-
-        def finished(done):
-            pending_mutations.discard(done)
-            in_flight_robots[robot_id] -= 1
-            if not done.cancelled():
-                done.exception()
-
-        worker.add_done_callback(finished)
-        try:
-            return await asyncio.shield(worker)
-        except asyncio.CancelledError:
-            def report_detached_failure(done):
-                if not done.cancelled() and done.exception() is not None:
-                    _logger.warning("Detached operator memory mutation failed")
-
-            worker.add_done_callback(report_detached_failure)
-            raise
-
-    def has_pending(robot_id: str | None = None) -> bool:
-        if robot_id is not None:
-            return in_flight_robots.get(robot_id, 0) > 0
-        return bool(pending_mutations) or any(v > 0 for v in in_flight_robots.values())
-
-    async def drain_pending() -> None:
-        while pending_mutations:
-            await asyncio.wait(tuple(pending_mutations))
-
-    apply_mutation.has_pending = has_pending
-    apply_mutation.drain_pending = drain_pending
-    return apply_mutation
-
-
 def _invalidate_private_prompt(app: FastAPI, robot_id: str) -> None:
     """Revoke group prompts that may contain a changed private fact."""
     conversation = getattr(app.state.runtime, "conversation", None)
@@ -201,6 +80,13 @@ def _invalidate_private_prompt(app: FastAPI, robot_id: str) -> None:
     discard = getattr(hub, "discard_memory_tools", None)
     if callable(discard):
         discard(robot_id)
+
+
+def _retire_standing_source(app: FastAPI, robot_id: str, event_id: str) -> None:
+    pet = getattr(app.state.runtime, "pet", None)
+    retire = getattr(pet, "discard_standing_episode", None)
+    if callable(retire):
+        retire(robot_id, event_id)
 
 
 def _retract_live_episode(app: FastAPI, robot_id: str, event_id: str) -> None:
@@ -260,13 +146,8 @@ def _mutation_errors(superseded):
 
 def _register_memory_read_routes(app: FastAPI, settings: Settings, operator):
     async def read(reader, robot_id: str, *, limit: int):
-        try:
+        with _memory_storage_errors():
             return await asyncio.to_thread(reader, robot_id, limit=limit)
-        except (sqlite3.DatabaseError, OSError) as exc:
-            if (not isinstance(exc, (sqlite3.OperationalError, OSError))
-                    and getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_NOTADB):
-                raise
-            raise HTTPException(503, "Local memory unavailable") from exc
 
     @app.get("/v1/pet/{robot_id}/memories", dependencies=[Depends(operator)])
     async def pet_memories(robot_id: str, limit: int = Query(default=12, ge=1, le=50)):
@@ -348,6 +229,8 @@ def _register_episode_memory_routes(app: FastAPI, settings: Settings, operator, 
                 app.state.runtime.memory.correct_episode,
                 robot_id, event_id, request.summary,
                 invalidate=lambda: _retract_live_episode(app, robot_id, event_id),
+                episode_id=event_id,
+                retire_source=lambda: _retire_standing_source(app, robot_id, event_id),
             )
         return {
             "robot_id": robot_id,
@@ -362,39 +245,64 @@ def _register_episode_memory_routes(app: FastAPI, settings: Settings, operator, 
                 dependencies=[Depends(operator)])
     async def delete_episode(robot_id: str, event_id: str):
         require_configured_robot(settings, robot_id)
+
+        def invalidate() -> None:
+            retire_forgotten_turns(app, robot_id, (event_id,))
+            retire_review_selections(app, robot_id, {event_id})
+            _retract_live_episode(app, robot_id, event_id)
+
         with _mutation_errors(EpisodeMemoryMutationSuperseded):
             # Even a missing episode gets a durable tombstone, so retract
             # the volatile event regardless of the returned row count.
             removed = await apply_mutation(
                 app.state.runtime.memory.reserve_episode_mutation,
                 app.state.runtime.memory.forget_episode, robot_id, event_id,
-                invalidate=lambda: _retract_live_episode(app, robot_id, event_id),
-                always_invalidate=True,
+                invalidate=invalidate,
+                always_invalidate=True, episode_id=event_id,
+                retire_source=lambda: _retire_standing_source(app, robot_id, event_id),
+                target_scope=lambda: app.state.runtime.memory.begin_standing_target_mutation(
+                    robot_id, request_ids=(event_id,),
+                ),
             )
         return {"robot_id": robot_id, "event_id": event_id,
                 "removed": removed, "local_only": True}
 
+    @app.post("/v1/pet/{robot_id}/forget", dependencies=[Depends(operator)])
+    async def pet_forget_context(robot_id: str, request: ForgetContextRequest):
+        require_configured_robot(settings, robot_id)
+        runtime = getattr(app.state, "runtime", None)
+        if runtime is None:
+            raise HTTPException(503, "Runtime unavailable")
+        memory = getattr(runtime, "memory", None)
+        if memory is None:
+            raise HTTPException(503, "Local memory unavailable")
+
+        def invalidate() -> None:
+            retire_forgotten_turns(app, robot_id, request.event_ids)
+            retire_review_selections(app, robot_id, set(request.event_ids))
+            # Linked-only forgetting retains the episode itself.
+            _invalidate_private_prompt(app, robot_id)
+
+        with _memory_storage_errors():
+            try:
+                counts = await apply_mutation(
+                    None,
+                    partial(memory.forget_linked_context, event_ids=tuple(request.event_ids)),
+                    robot_id,
+                    invalidate=invalidate,
+                    always_invalidate=True,
+                    target_scope=lambda: memory.begin_standing_target_mutation(
+                        robot_id, request_ids=request.event_ids,
+                    ),
+                )
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+        return {"robot_id": robot_id, **counts, "local_only": True, "motor_authorized": False}
+
 
 def register_memory_routes(
-    app: FastAPI, settings: Settings, *, operator,
+    app: FastAPI, settings: Settings, *, operator, apply_mutation,
 ) -> None:
-    apply_mutation = _create_memory_mutation_runner(
-        settings,
-        admission_getter=lambda: getattr(
-            getattr(app.state, "runtime", None), "memory_admission", None,
-        ),
-    )
-    has_pending = apply_mutation.has_pending
-    drain_pending = apply_mutation.drain_pending
-    app.state._has_pending_memory_mutations = has_pending
-    app.state._drain_operator_memory_mutations = drain_pending
-    runtime = getattr(app.state, "runtime", None)
-    if runtime is not None:
-        try:
-            runtime._has_pending_memory_mutations = has_pending
-            runtime._drain_operator_memory_mutations = drain_pending
-        except Exception:
-            pass
     _register_memory_read_routes(app, settings, operator)
     _register_core_memory_routes(app, settings, operator, apply_mutation)
     _register_episode_memory_routes(app, settings, operator, apply_mutation)

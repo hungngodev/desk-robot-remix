@@ -21,13 +21,15 @@ ROOT = Path(__file__).resolve().parents[1]
 
 @pytest.fixture
 def native(monkeypatch):
+    locks: dict[str, asyncio.Lock] = {}
     fake_bridge = SimpleNamespace(
         connections={},
         robot_for_device=lambda dev: "robot-01" if dev == "mac-01" else None,
         lease_stopping=False,
         lease_ids=frozenset(),
         lease_until=0.0,
-        speaker_lock=asyncio.Lock(),
+        speaker_locks=locks,
+        speaker_lock_for=lambda dev: locks.setdefault(dev, asyncio.Lock()),
         human_speech_active=lambda: False,
         active_idle_speech_robots=lambda: [],
     )

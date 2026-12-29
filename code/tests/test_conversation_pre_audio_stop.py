@@ -61,7 +61,7 @@ async def test_five_talkers_cannot_overtake_unsettled_pre_audio_stop(fleet, monk
         results = await asyncio.wait_for(asyncio.gather(*contenders, return_exceptions=True), 1)
         assert not stop_finished.is_set()
         assert not conversation.session_lock.locked()
-        assert not conversation.speaker_lock.locked()
+        assert not any(lk.locked() for lk in conversation._speaker_locks.values())
         assert grants == [robots[0].id]
         assert sent == []
         assert all(isinstance(result, RuntimeError) and "STOP unconfirmed" in str(result)
@@ -72,7 +72,7 @@ async def test_five_talkers_cannot_overtake_unsettled_pre_audio_stop(fleet, monk
         assert await asyncio.wait_for(conversation.say_proactive(robots[0], "fresh"), 1)
         assert sent == [robots[0].id]
         assert not conversation.session_lock.locked()
-        assert not conversation.speaker_lock.locked()
+        assert not any(lk.locked() for lk in conversation._speaker_locks.values())
     finally:
         release_stop.set()
         await asyncio.gather(first, *contenders, return_exceptions=True)
@@ -118,7 +118,7 @@ async def test_failed_group_model_retains_pre_audio_stop_fence(settings, monkeyp
             await asyncio.wait_for(first, 1)
         assert conversation.active is None
         assert not conversation.session_lock.locked()
-        assert not conversation.speaker_lock.locked()
+        assert not any(lk.locked() for lk in conversation._speaker_locks.values())
         assert not stop_finished.is_set()
         with pytest.raises(RuntimeError, match="STOP unconfirmed"):
             await conversation.say_proactive(settings.robot(ids[0]), "fresh")

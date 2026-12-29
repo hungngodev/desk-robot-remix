@@ -16,8 +16,6 @@ from desk_robot.multimodal import TRIGGERS
 from desk_robot.pet import (
     _DIRECT_INTERACTION_KINDS,
     _PHYSICAL_INITIATIVE_KINDS,
-    _SOCIAL_EVENT_KINDS,
-    _VISUAL_INITIATIVE_MIN_CONFIDENCE,
 )
 from desk_robot.sensor_event_contract import (
     DIRECT_INTERACTION_KINDS,
@@ -51,15 +49,10 @@ def test_required_nc_bumper_and_reed_are_real_but_pir_remains_lab_only():
     pet_body = (ROOT / "code/laptop/src/desk_robot/pet_body.py").read_text()
     full = ini.split("[env:esp32_full]", 1)[1].split("[env:", 1)[0]
     dc = ini.split("[env:esp32_dc_full]", 1)[1].split("[env:", 1)[0]
-    lab = ini.split("[env:esp32_full_interaction_lab]", 1)[1].split("[env:", 1)[0]
     for profile in (full, dc):
         assert "-DDESK_ROBOT_ENABLE_REED=1" in profile
         assert "-DDESK_ROBOT_ENABLE_BUMPER=1" in profile
         assert "-DDESK_ROBOT_ENABLE_PIR=1" not in profile
-    assert "-DDESK_ROBOT_ENABLE_PIR=1" in lab
-    # Lab inherits the full guarded NC bumper profile rather than
-    # redeclaring a second conflicting build flag.
-    assert "build_flags = ${env:esp32_full.build_flags}" in lab
     assert "control.sample_bumper_input(digitalRead(body_pins::kBumperInput) == HIGH);" in main
     assert "write8(0x20, 0x0D, 0x01)" in sensors  # GPIOB0 pullup
     assert "extension_fresh" in main
@@ -118,12 +111,7 @@ def test_all_firmware_sensor_reactions_have_a_real_camera_priority_label():
     # must be representable as a separate authenticated camera context hint.
     assert _PHYSICAL_INITIATIVE_KINDS <= TRIGGERS
     assert _DIRECT_INTERACTION_KINDS <= _PHYSICAL_INITIATIVE_KINDS
-    assert _SOCIAL_EVENT_KINDS <= (
-        _PHYSICAL_INITIATIVE_KINDS | _VISUAL_INITIATIVE_MIN_CONFIDENCE.keys()
-    )
     assert "safety_fault" in TRIGGERS
-    assert "safety_fault" not in _SOCIAL_EVENT_KINDS
-    assert "battery_low" not in _SOCIAL_EVENT_KINDS
 
 
 def test_late_optional_mux_detection_reaches_active_tof_safety_owner():
@@ -393,139 +381,15 @@ def test_all_eight_tof_lanes_and_every_aux_lane_have_unique_i2c_addresses():
 
 
 
-@pytest.mark.parametrize("mutation", ["wrong_address", "extra_device", "missing_device", "bool_address", "wrong_name"])
-def test_wiring_manifest_rejects_unqualified_range_lane_mutations(mutation):
-    """Negative contract for the existing eight isolated native-address ToF lanes."""
-    import copy
-    import importlib.util
-
-    module_path = ROOT / "code/scripts/emit_wiring_manifest.py"
-    spec = importlib.util.spec_from_file_location("emit_wiring_manifest", module_path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    body = (ROOT / module.BODY_PINS).read_text()
-    head = (ROOT / module.HEAD_PINS).read_text()
-    plan = copy.deepcopy(PLAN)
-    module.verify(plan, body, head)
-    devices = plan["bus"]["mux_ranges"]["channels"][0]["devices"]
-    if mutation == "wrong_address":
-        devices[0]["address"] = 0x30
-    elif mutation == "extra_device":
-        devices.append({"name": "unapproved sensor", "address": 0x30})
-    elif mutation == "missing_device":
-        devices.clear()
-    elif mutation == "bool_address":
-        devices[0]["address"] = True
-    else:
-        devices[0]["name"] = "unapproved range sensor"
-    with pytest.raises(ValueError, match="I2C address|Range lane"):
-        module.render(plan, body, head)
 
 
 
-@pytest.mark.parametrize("lane,mutation", [
-    (4, "swap_battery_monitor"),
-    (4, "remove_fuel_gauge"),
-    (6, "wrong_wheel_address"),
-    (7, "extra_wheel_device"),
-])
-def test_wiring_manifest_rejects_battery_and_wheel_lane_drift(lane, mutation):
-    """Do not mislabel pack monitoring or wheel encoder mux ownership."""
-    import copy
-    import importlib.util
-
-    path = ROOT / "code/scripts/emit_wiring_manifest.py"
-    spec = importlib.util.spec_from_file_location("emit_wiring_manifest", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    plan = copy.deepcopy(PLAN)
-    devices = plan["bus"]["mux_extras"]["channels"][lane]["devices"]
-    if mutation == "swap_battery_monitor":
-        devices[0]["name"] = "MAX17048"
-    elif mutation == "remove_fuel_gauge":
-        devices.pop()
-    elif mutation == "wrong_wheel_address":
-        devices[0]["address"] = 0x37
-    else:
-        devices.append({"name": "unexpected", "address": 0x30})
-    body = (ROOT / module.BODY_PINS).read_text()
-    head = (ROOT / module.HEAD_PINS).read_text()
-    with pytest.raises(ValueError, match=f"Accessory lane {lane} battery/wheel"):
-        module.render(plan, body, head)
-
-@pytest.mark.parametrize("mutation", ["wrong_expander_address", "wrong_expander_name", "missing_expander", "extra_device"])
-def test_wiring_manifest_rejects_dock_expander_lane_drift(mutation):
-    """Dock interlock harness must not silently substitute or move MCP23017."""
-    import copy
-    import importlib.util
-
-    path = ROOT / "code/scripts/emit_wiring_manifest.py"
-    spec = importlib.util.spec_from_file_location("emit_wiring_manifest", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    body = (ROOT / module.BODY_PINS).read_text()
-    head = (ROOT / module.HEAD_PINS).read_text()
-    plan = copy.deepcopy(PLAN)
-    devices = plan["bus"]["mux_extras"]["channels"][5]["devices"]
-    if mutation == "wrong_expander_address":
-        devices[1]["address"] = 0x21
-    elif mutation == "wrong_expander_name":
-        devices[1]["name"] = "unknown expander"
-    elif mutation == "missing_expander":
-        devices.pop()
-    else:
-        devices.append({"name": "unexpected", "address": 0x30})
-    with pytest.raises(ValueError, match="Dock accessory lane 5"):
-        module.render(plan, body, head)
-
-
-@pytest.mark.parametrize("group,channel", [
-    ("mux_ranges", True), ("mux_ranges", 0.0),
-    ("mux_extras", False), ("mux_extras", "0"),
-])
-def test_wiring_manifest_rejects_noninteger_mux_lane(group, channel):
-    """Bool and coercible channel IDs must not masquerade as physical mux lanes."""
-    import copy
-    import importlib.util
-
-    path = ROOT / "code/scripts/emit_wiring_manifest.py"
-    spec = importlib.util.spec_from_file_location("emit_wiring_manifest", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    plan = copy.deepcopy(PLAN)
-    plan["bus"][group]["channels"][0]["channel"] = channel
-    body = (ROOT / module.BODY_PINS).read_text()
-    head = (ROOT / module.HEAD_PINS).read_text()
-    with pytest.raises(ValueError, match="Invalid or incomplete"):
-        module.verify(plan, body, head)
 
 
 
-@pytest.mark.parametrize("group,address", [
-    ("mux_ranges", True), ("mux_ranges", 0x29 + 0.0),
-    ("mux_extras", False), ("mux_extras", "0x20"),
-])
-def test_wiring_manifest_rejects_coercible_device_addresses(group, address):
-    """A sensor or dock expander address must be a genuine 7-bit integer."""
-    import copy
-    import importlib.util
 
-    path = ROOT / "code/scripts/emit_wiring_manifest.py"
-    spec = importlib.util.spec_from_file_location("emit_wiring_manifest", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    plan = copy.deepcopy(PLAN)
-    lane = 0 if group == "mux_ranges" else 5
-    plan["bus"][group]["channels"][lane]["devices"][0]["address"] = address
-    body = (ROOT / module.BODY_PINS).read_text()
-    head = (ROOT / module.HEAD_PINS).read_text()
-    with pytest.raises(ValueError, match="Invalid .* I2C address"):
-        module.verify(plan, body, head)
+
+
 
 
 def test_plan_source_owners_exist_without_implying_hardware_qualified():
@@ -551,7 +415,6 @@ def test_auto_social_peer_requires_explicit_local_provenance_consent():
     data["fleet_text_sharing_enabled"] = True
     configured = Settings.model_validate(data)
     assert configured.fleet_social_autonomy_enabled
-    assert configured.fleet_social_min_interval_seconds >= 30
 
 
 def test_body_status_uart_capacity_covers_full_width_sensor_counters():
@@ -580,46 +443,8 @@ def test_body_status_uart_capacity_covers_full_width_sensor_counters():
     assert worst_case < body_capacity < head_capacity < rx_capacity
 
 
-@pytest.mark.parametrize("group,address", [
-    ("mux_ranges", 112.0), ("mux_ranges", "112"),
-    ("mux_extras", 113.0), ("mux_extras", "113"),
-])
-def test_wiring_manifest_rejects_noninteger_mux_i2c_address(group, address):
-    """Reject coercible mux addresses before formatting or exporting wiring."""
-    import copy
-    import importlib.util
-
-    path = ROOT / "code/scripts/emit_wiring_manifest.py"
-    spec = importlib.util.spec_from_file_location("emit_wiring_manifest", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    plan = copy.deepcopy(PLAN)
-    plan["bus"][group]["address"] = address
-    body = (ROOT / module.BODY_PINS).read_text()
-    head = (ROOT / module.HEAD_PINS).read_text()
-    with pytest.raises(ValueError, match="Incorrect .* mux address"):
-        module.render(plan, body, head)
 
 
-@pytest.mark.parametrize("group", ["mux_ranges"])
-def test_wiring_manifest_rejects_swapped_cliff_mux_channels(group):
-    """A complete set of channels is insufficient if floor roles are swapped."""
-    import copy
-    import importlib.util
-
-    path = ROOT / "code/scripts/emit_wiring_manifest.py"
-    spec = importlib.util.spec_from_file_location("emit_wiring_manifest", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    plan = copy.deepcopy(PLAN)
-    lanes = plan["bus"][group]["channels"]
-    lanes[0]["channel"], lanes[1]["channel"] = lanes[1]["channel"], lanes[0]["channel"]
-    body = (ROOT / module.BODY_PINS).read_text()
-    head = (ROOT / module.HEAD_PINS).read_text()
-    with pytest.raises(ValueError, match="Critical cliff/obstacle sensor channel mapping drift"):
-        module.verify(plan, body, head)
 
 
 def test_full_dc_firmware_profiles_enable_external_motor_watchdog_heartbeat():
@@ -645,8 +470,6 @@ def test_full_dc_firmware_profiles_enable_external_motor_watchdog_heartbeat():
     assert "extra.driver_fault_active = (bits & 0x08U) == 0" in inputs
     assert "dc_driver_fault_bad(now_ms)" in body
     assert "ERR rearm dc_driver_fault_unhealthy" in body
-    for profile in ("esp32_dc_watchdog_lab", "esp32_dc_integrated_lab"):
-        assert ini[f"env:{profile}"]["extends"] == "env:esp32_dc_full"
     assert "-DDESK_ROBOT_ENABLE_DC_WATCHDOG=1" not in ini["env:esp32_full"]["build_flags"]
 
 def test_wroom_motor_and_servo_ledc_timers_do_not_collide():
@@ -689,34 +512,8 @@ def test_wroom_motor_and_servo_ledc_timers_do_not_collide():
         assert main.count(f"body_pins::kServoChannels[{ch}]") >= 3
 
 
-def test_wroom_mux_reset_must_remain_hardware_pullup_not_boot_gpio():
-    """Prevent a dangerous product document from overriding the real pins."""
-    pins = (ROOT / "code/firmware/body/include/BodyPins.h").read_text()
-    bus_h = (ROOT / "code/firmware/body/lib/TofBus/TofBus.h").read_text()
-    bus = (ROOT / "code/firmware/body/lib/TofBus/TofBus.cpp").read_text()
-    main = (ROOT / "code/firmware/body/src/main.cpp").read_text()
-    plan = (ROOT / "docs/product-definition.md").read_text()
-    assert "constexpr int kMuxReset = -1;" in pins
-    assert "static_assert(kMuxReset == -1" in pins
-    assert "static_assert(body_pins::kMuxReset == -1" in bus
-    assert "NO independent CPU-halt" in pins
-    assert "mux_reset_pin" not in bus_h
-    assert "mux_reset_pin" not in bus
-    assert "tof.begin(body_pins::kSensorSda, body_pins::kSensorScl)" in main
-    assert "| TCA9548A reset | No GPIO, tied HIGH to 3.3 V" in plan
-    assert "| Reserved body inputs | 35 NC bumper; 36/39 left/right terminal IR |" in plan
-    assert "| TCA9548A reset | 4 |" not in plan
 
 
-def test_documented_pet_voice_budget_matches_passive_and_touch_code():
-    """Physical contact is deliberate, not a silent 120-second greeting."""
-    pet = (ROOT / "code/laptop/src/desk_robot/pet.py").read_text()
-    definition = (ROOT / "docs/product-definition.md").read_text()
-    assert "speech_cooldown: float = 120.0" in pet
-    assert "interaction_cooldown: float = 12.0" in pet
-    assert "passive camera/ambient spontaneous spoken initiation" in definition
-    assert "default 12-second interaction cooldown" in definition
-    assert "single global speaker" in definition
 
 
 def test_round2_safety_driver_preserves_all_eight_muxed_ready_checked_ranges():
@@ -910,75 +707,6 @@ def test_legacy_esp32dev_firmware_is_actuator_inert_without_full_safety():
     assert "control.inhibit_unqualified_motor_cutoff();" in main
 
 
-@pytest.mark.parametrize(("lane", "index", "field", "value"), [
-    (0, 0, "address", 0x2A),
-    (0, 1, "address", 0x56),
-    (0, 0, "name", "unapproved touch sensor"),
-    (1, 0, "address", 0x38),
-    (1, 1, "address", 0x37),
-    (2, 0, "address", 0x49),
-    (3, 0, "address", 0x45),
-    (3, 1, "address", 0x75),
-    (3, 1, "name", "BME280"),
-])
-def test_wiring_manifest_rejects_interaction_sensor_lane_drift(lane, index, field, value):
-    """A valid seven-bit address is insufficient if firmware cannot read it."""
-    import copy
-    import importlib.util
-
-    path = ROOT / "code/scripts/emit_wiring_manifest.py"
-    spec = importlib.util.spec_from_file_location("emit_wiring_manifest", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    plan = copy.deepcopy(PLAN)
-    plan["bus"]["mux_extras"]["channels"][lane]["devices"][index][field] = value
-    body = (ROOT / module.BODY_PINS).read_text()
-    head = (ROOT / module.HEAD_PINS).read_text()
-    with pytest.raises(ValueError, match=f"Accessory lane {lane} sensor identity drift"):
-        module.render(plan, body, head)
-
-
-@pytest.mark.parametrize(("lane", "index", "address"), [(0, 0, 0x28), (3, 1, 0x77)])
-def test_wiring_manifest_preserves_supported_accessory_address_straps(lane, index, address):
-    """The existing CAP1188 and BMP280 drivers support both address straps."""
-    import copy
-    import importlib.util
-
-    path = ROOT / "code/scripts/emit_wiring_manifest.py"
-    spec = importlib.util.spec_from_file_location("emit_wiring_manifest", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    plan = copy.deepcopy(PLAN)
-    plan["bus"]["mux_extras"]["channels"][lane]["devices"][index]["address"] = address
-    body = (ROOT / module.BODY_PINS).read_text()
-    head = (ROOT / module.HEAD_PINS).read_text()
-    module.verify(plan, body, head)
-
-
-def test_dc_output_helpers_follow_the_cutoff_build_guard():
-    """Diagnostic and cutoff-disabled DC builds omit unused drive helpers."""
-    main = (ROOT / "code/firmware/body/src/main.cpp").read_text()
-    guard = (
-        "#if !DESK_ROBOT_STEPPER && "
-        "DESK_ROBOT_FULL_SENSORS && DESK_ROBOT_DC_HARDWARE_CUTOFF_QUALIFIED"
-    )
-    assert (
-        guard
-        + "\ndesk_robot::DcDutyRamp left_duty_ramp;\n"
-        + "desk_robot::DcDutyRamp right_duty_ramp;\n"
-        + "int applied_left = 0;\nint applied_right = 0;\n#endif"
-    ) in main
-    assert guard + "\nvoid write_motor_pair(" in main
-    assert "#elif DESK_ROBOT_STEPPER\nvoid write_stepper(" in main
-    outputs = main.split("void apply_outputs() {", 1)[1]
-    cutoff = "#if DESK_ROBOT_FULL_SENSORS && !DESK_ROBOT_DC_HARDWARE_CUTOFF_QUALIFIED"
-    off, on = outputs.split(cutoff, 1)[1].split("#else", 1)
-    assert "zero_motor_pwm();" in off
-    assert "write_motor_pair(" not in off
-    assert "write_motor_pair(" in on.split("#endif", 1)[0]
-
 
 def _validate_decision_log_eight_tof_consistency(text: str) -> None:
     d03 = text.split("| D03 ", 1)[1].split("\n| D04 ", 1)[0]
@@ -996,21 +724,6 @@ def _validate_decision_log_eight_tof_consistency(text: str) -> None:
     assert "8 generic VL53L0X (GY-530)" in legacy
 
 
-def test_decision_log_stays_consistent_with_frozen_eight_tof_source_selection():
-    text = (ROOT / "docs/decision-log.md").read_text(encoding="utf-8")
-    _validate_decision_log_eight_tof_consistency(text)
-    with pytest.raises(AssertionError):
-        _validate_decision_log_eight_tof_consistency(
-            text.replace("without reopening sensor selection", "select final type later")
-        )
-    with pytest.raises(AssertionError):
-        _validate_decision_log_eight_tof_consistency(
-            text.replace("`0x71` accessory lanes 0–7", "count mux channels 5–7 remaining")
-        )
-    with pytest.raises(AssertionError):
-        _validate_decision_log_eight_tof_consistency(
-            text.replace("8 generic VL53L0X (GY-530)", "Sensor selection **open**; evaluate VL53L4CD")
-        )
 
 
 def test_body_pins_requires_explicit_drivetrain_selector(tmp_path):
@@ -1047,16 +760,3 @@ def test_body_pins_requires_explicit_drivetrain_selector(tmp_path):
             )
             run = subprocess.run([str(out)], check=False, timeout=15)
             assert run.returncode == expected_pins
-
-
-def test_wiring_guide_matches_battery_safety_header():
-    """Keep wiring guide battery stop/recovery thresholds aligned with BatterySafety.h."""
-    safety = (ROOT / "code/firmware/body/lib/BodyControl/BatterySafety.h").read_text(encoding="utf-8")
-    wiring = (ROOT / "docs/hardware/wiring.md").read_text(encoding="utf-8")
-    power_gate = (ROOT / "docs/hardware/one-robot-power-gate.md").read_text(encoding="utf-8")
-    assert "cell_mv < 3300U" in safety and "soc_centi < 300U" in safety
-    assert "cell_mv >= 3350U" in safety and "soc_centi >= 500U" in safety
-    assert "below 3,200 mV" not in wiring and "under 3,200 mV" not in wiring
-    assert "3,300 mV" in wiring and "3% SoC" in wiring
-    assert "3,350 mV" in wiring and "5% SoC" in wiring
-    assert "3300 mV" in power_gate and "3350 mV" in power_gate

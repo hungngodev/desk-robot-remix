@@ -821,3 +821,33 @@ def test_actuator_control_duplicate_cannot_hide_failed_trial(reverse):
         controls.reverse()
     with pytest.raises(ValueError, match="at most one actuator-only"):
         evaluate([*rows, *controls])
+
+
+def test_mac_trials_score_cutoff_uncertainty_intent_echo_and_quiet_independently():
+    mac = script["evaluate_mac"]
+    rows = fake_rows()
+    for r in rows:
+        r.update(revision="a" * 40, model="local", voice="test", browser_closed=True)
+        if r["kind"] == "human":
+            r["uncertainty_ms"] = 300
+    rows[-2]["false_vad_starts"] = 0
+    rows[0]["uncertainty_ms"] += 1
+    for r in rows[:2]:
+        r["new_intent_correct"] = False
+    result = mac(rows)
+    assert result["within_500_ms"] == 19 and result["understood"] == 18
+    assert result["meets_mac_targets"] and "meets_a2" not in result
+    for idx, field, value in (
+        (1, "uncertainty_ms", 301), (2, "new_intent_correct", False),
+        (-2, "false_vad_starts", 1), (-2, "self_interruptions", 1),
+        (-1, "unsolicited_speech_events", 1), (-1, "unsolicited_motion_events", 1),
+    ):
+        modified = [dict(row) for row in rows]
+        modified[idx][field] = value
+        assert not mac(modified)["meets_mac_targets"]
+    for field, value in (
+        ("browser_closed", False), ("revision", "b" * 40), ("human_onset_ms", 1),
+        ("audible_robot_speech_at_onset", False), ("uncertainty_ms", -1),
+    ):
+        with pytest.raises(ValueError):
+            mac([rows[0], {**rows[1], field: value}, *rows[2:]])

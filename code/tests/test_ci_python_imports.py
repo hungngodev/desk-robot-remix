@@ -61,7 +61,7 @@ def test_wheel_imports_match_runtime_dependency_groups():
     lock = tomllib.loads((code / "uv.lock").read_text())
     required = _names(project["dependencies"])
     extras = project["optional-dependencies"]
-    optional = _names(extras["vision"] + extras["room"])
+    optional = _names(extras["vision"] + extras["room"] + extras["lab"])
     # FastAPI exposes Starlette as its ASGI substrate. Confirm that the
     # locked FastAPI versions actually require it before allowing its imports.
     fastapi = [package for package in lock["package"] if package["name"] == "fastapi"]
@@ -167,7 +167,7 @@ _EXTERNAL_MODULES = {
     },
     "laptop/server/overlay/desk_robot_tools.py": {"desk_robot_omni_wire", "plugins_func"},
     "laptop/server/overlay/desk_robot_voice_intents.py": {
-        "desk_robot_omni_wire", "desk_robot_personality_policy",
+        "desk_robot_brain_arbiter", "desk_robot_omni_wire",
     },
 }
 

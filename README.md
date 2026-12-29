@@ -1,24 +1,16 @@
 # Desk Robot Remix
 
-An expressive desk robot with camera, speech, OLED eyes, tracks and a lifting claw.
-A shared Mac coordinates five individual pets. The WROOM body owns local motion safety.
+Expressive desk robot with camera, speech, OLED eyes, tracks, lifting claw, dedicated dock, and shared read-only room station. **100% local Mac runtime — zero paid cloud infrastructure (`aliyun-volcengine` removed). Single-pet first. Motors boot disarmed (`motion_enabled=False`).**
 
-First-unit qualification is unfinished; complete-system purchasing and physical
-release remain on HOLD under the linked gates.
+Physical qualification and purchasing remain **HOLD**; passing host CI or firmware builds never certifies hardware safety or charging.
 
-- [Build one complete robot](docs/guides/one-complete-robot.md)
-- [Read the handbook](docs/README.md)
-- [Run and develop the code (baseline vs full CI host checks)](code/README.md)
-- [Check current work](agents/README.md)
+## Documentation
 
-The [machine plan](docs/hardware/full-feature-plan.json) owns component allocation.
-The [shopping checklist](docs/hardware/complete-shopping-checklist.md) and
-[fleet CSV](docs/hardware/fleet-components.csv) are generated from it.
-Read the [first-robot order review](docs/hardware/first-robot-order-review.md) for
-current sourcing and purchase gates.
+- [Handbook & quickstart](docs/README.md) — setup, local AI stack, tests, firmware builds, repo map
+- [Interactive brain map](docs/brain-map.html) — offline SVG explorer (Live Loop, 6 Tools, Privacy & Priority Ladder, CAS & Forgetting)
+- [Product & acceptance](docs/PRODUCT.md) — Unit 1 requirements, startup defaults, A1–A12 + spatial retrieval, safety, privacy
+- [Brain architecture](docs/BRAIN.md) — 100%-local loop, open-source patterns, privacy fence, 6 tools, `BehaviorConstraints`, CLI
+- [Hardware & commissioning](docs/HARDWARE.md) — MCUs, `ExpressionStyle` NVS, `playback_completed_seq`, WROOM auto-discovery, calibration
+- [Decisions (ADRs)](docs/DECISIONS.md) — ADR-01..08, Q1–Q43, hardware supersessions, pinned archive (`7323a2e47`)
 
-The [product definition](docs/product-definition.md) defines accepted behavior.
-Use [Host verification](https://github.com/hungngodev/desk-robot-remix/actions/workflows/host-verification.yml)
-for the revision under review. [Recorded verification](docs/records/verification.md)
-and the [physical trial ledger](docs/records/physical-trials.csv) are historical evidence.
-See [source attribution](docs/ATTRIBUTION.md) for reused code and geometry.
+Preserved references: [wiring map](docs/hardware/wiring.md) · [component plan](docs/hardware/full-feature-plan.json) · [physical trial ledger](docs/records/physical-trials.csv) · [CI workflow](.github/workflows/host-verification.yml) · [code README](code/README.md).

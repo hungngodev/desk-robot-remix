@@ -73,13 +73,15 @@ def _load_bridge(monkeypatch):
 
 def _load_native(monkeypatch, bridge=None):
     if bridge is None:
+        locks: dict[str, asyncio.Lock] = {}
         bridge = SimpleNamespace(
             connections={},
             robot_for_device=lambda dev: "robot-01" if dev == "mac-01" else None,
             lease_stopping=False,
             lease_ids=frozenset(),
             lease_until=0.0,
-            speaker_lock=asyncio.Lock(),
+            speaker_locks=locks,
+            speaker_lock_for=lambda dev: locks.setdefault(dev, asyncio.Lock()),
             human_speech_active=lambda: False,
             voice_turn_generation={"mac-01": 1},
             BRIDGE_SESSION_ID="bridge_s1",
@@ -462,8 +464,8 @@ async def test_native_stop_attempts_head_flush_when_wire_bookkeeping_fails(
     ("whistle", "receptive", 1),
     ("whistle", "refresh", 1),
     ("whistle", "peer_focus", 1),
-    ("whistle", "focus", 0),
-    ("whistle", "focus_clear", 0),
+    ("whistle", "focus", 1),
+    ("whistle", "focus_clear", 1),
     ("whistle", "dismiss", 0),
     ("whistle", "dismiss_at_send", 0),
     ("whistle", "withdraw", 0),
@@ -472,10 +474,10 @@ async def test_native_stop_attempts_head_flush_when_wire_bookkeeping_fails(
     ("whistle", "wrong_session", 0),
     ("whistle", "consent", 0),
     ("scheduled", "receptive", 1),
-    ("scheduled", "focus_clear", 0),
-    ("scheduled", "before_start", 0),
+    ("scheduled", "focus_clear", 1),
+    ("scheduled", "before_start", 1),
     ("touch", "focus", 1),
-    ("camera_touch", "focus", 0),
+    ("camera_touch", "focus", 1),
     ("battery_low", "focus", 1),
 ])
 async def test_supplied_receptivity_at_passive_delivery(
@@ -497,20 +499,28 @@ async def test_supplied_receptivity_at_passive_delivery(
     focused = replace(ready, deep_focus=True)
     dismissed = replace(ready, dismissed_until=now + 1)
 
+    from desk_robot.proactive_brain import BrainDecision
+
     class Chat:
-        async def proactive_decision(self, _history, *, tools=None):
+        async def decide(self, _context, _available_tools, *, turn_generation=0):
             entered.set()
             await release.wait()
-            return {"action": "speak", "text": "Want a tiny desk break?", "tool": "none"}
+            return BrainDecision(
+                action="speak",
+                text="Want a tiny desk break?",
+                turn_generation=turn_generation,
+            )
 
     handoff = []
 
     class Speaker(SimulatedSpeaker):
-        async def say(self, robot, text, *, permission_check=None):
+        async def say(self, robot, text, *, permission_check=None, utterance_id=None):
             if transition == "dismiss_at_send":
                 pet.update_receptivity(robot_id, dismissed)
                 handoff.append(permission_check())
-            await super().say(robot, text, permission_check=permission_check)
+            await super().say(
+                robot, text, permission_check=permission_check, utterance_id=utterance_id,
+            )
 
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
     speaker = Speaker()
@@ -556,10 +566,11 @@ async def test_supplied_receptivity_at_passive_delivery(
             now += 1.1
         if transition in {"refresh", "expired_refresh"}:
             pet.update_receptivity(robot_id, replace(ready, observed_at=now, expires_at=now + 2))
-        assert state.deferred_speech_candidate is None
+        if not (transition == "focus_clear" and event == "whistle"):
+            assert state.deferred_speech_candidate is None
         release.set()
         await asyncio.wait_for(task, timeout=2)
-        assert entered.is_set() is (transition != "before_start")
+        assert entered.is_set() is True
         assert len(speaker.spoken) == state.spoken == sends
         if transition == "dismiss_at_send":
             assert handoff == [False]
@@ -576,19 +587,21 @@ async def test_supplied_receptivity_at_passive_delivery(
 
 @pytest.mark.asyncio
 async def test_brain_arbiter_regions_receptivity_and_turn_lease_wired_in_pet(fleet, tmp_path):
+    from desk_robot.proactive_brain import BrainDecision
+
     entered_gen = asyncio.Event()
     release_gen = asyncio.Event()
 
     class ControllableChat:
-        async def proactive_decision(self, _history, *, tools=None):
+        async def decide(self, _context, _available_tools, *, turn_generation=0):
             entered_gen.set()
             await release_gen.wait()
-            return {
-                "action": "speak",
-                "text": "I spotted a shiny cup on the desk.",
-                "mood": "none",
-                "tool": "none",
-            }
+            return BrainDecision(
+                action="speak",
+                text="I spotted a shiny cup on the desk.",
+                mood="none",
+                turn_generation=turn_generation,
+            )
 
         async def reply(self, _history):
             return "Nice mug!"
@@ -618,11 +631,16 @@ async def test_brain_arbiter_regions_receptivity_and_turn_lease_wired_in_pet(fle
             reason="deep_focus_active",
         )
         pet.update_receptivity("robot-01", busy_snap)
-        assert pet.brain_region_snapshot("robot-01", now=now).allows_proactive_output() is False
+        # deep_focus is advisory context only; proactive output stays permitted.
+        assert pet.brain_region_snapshot("robot-01", now=now).allows_proactive_output() is True
         assert pet._consider_speech(
             "robot-01", SceneChange("scene", "Desk chair moved", 0.99), 3,
-        ) is False
-        assert pet.states["robot-01"].last_initiative_gate_reason == "deep_focus_active"
+        ) is True
+        await asyncio.wait_for(entered_gen.wait(), timeout=2.0)
+        release_gen.set()
+        await asyncio.wait_for(pet._speech_task, timeout=2.0)
+        entered_gen.clear()
+        release_gen.clear()
 
         # Direct touch bypasses optional receptivity; generation bump revokes lease.
         assert pet._consider_speech(

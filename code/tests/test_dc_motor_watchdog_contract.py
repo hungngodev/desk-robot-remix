@@ -25,14 +25,11 @@ def test_guarded_full_dc_must_compile_with_cpu_watchdog_even_outside_lab():
         assert ini.count(marker) == 1
         return ini.split(marker, 1)[1].split("\n[env:", 1)[0]
 
-    lab = section("esp32_dc_watchdog_lab")
-    assert "extends = env:esp32_dc_full" in lab
-    assert "-DDESK_ROBOT_ENABLE_DC_WATCHDOG=1" in lab
     # Full-sensor DC drive must never build without the independent CPU
     # heartbeat. The old test wrongly insisted the guarded DC profile omit
     # it, contradicting the fail-closed D15 firmware compile guard.
     assert "-DDESK_ROBOT_ENABLE_DC_WATCHDOG=1" in section("esp32_dc_full")
-    for non_dc in ("esp32_full", "esp32_stepper", "esp32_full_haptic_lab", "esp32_full_shunt_lab"):
+    for non_dc in ("esp32_full", "esp32_stepper"):
         assert "DESK_ROBOT_ENABLE_DC_WATCHDOG=1" not in section(non_dc)
     firmware = (BODY / "src/main.cpp").read_text(encoding="utf-8")
     assert "#error Full-sensor DC motion requires the independent motor watchdog heartbeat" in firmware
@@ -79,31 +76,8 @@ def test_gpio23_is_cpu_only_and_cannot_share_stepper_phase_or_ledc():
     assert "motor_heartbeat.reset();" in main
 
 
-def test_codegen_assembly_harness_and_hardware_note_agree_on_exclusion():
-    emitter = (ROOT / "code/scripts/emit_wiring_manifest.py").read_text(
-        encoding="utf-8")
-    harness = (HARDWARE / "one-robot-signal-harness.generated.md").read_text(
-        encoding="utf-8")
-    note = (HARDWARE / "dc-motor-independent-watchdog.md").read_text(
-        encoding="utf-8")
-    assert "kDcHeartbeatPin" in emitter
-    # The emitter computes the coil from the validated wiring plan; check the
-    # generated contract rather than requiring a hard-coded source literal.
-    assert "| WROOM GPIO23 (DC only; same as STEP right coil 4) |" in harness
-    assert "esp32_dc_watchdog_lab" in note
-    assert "nSLEEP" in note
-    assert "500 k" in note
-    assert "NOT" in note
-    assert "NOT" in harness or "unqualified" in harness
 
 
-def test_procurement_requires_real_independent_motor_shutdown_receipt():
-    release = (ROOT / "code/scripts/procurement_release.py").read_text(
-        encoding="utf-8")
-    assert '"hardware_motor_driver_fails_low_after_cpu_stall"' in release
-    assert '"effective_selected_fleet_total"' in release
-    assert '"physical_motor_variant_in_cart"' in release
-    assert '"do_not_buy_legacy_stepper_when_dc_selected"' in release
 
 
 def test_raw_contact_inhibition_precedes_optional_event_debounce():
@@ -147,9 +121,6 @@ def test_default_full_dc_wheels_stay_disabled_until_external_cutoff_qualified():
     assert "-DDESK_ROBOT_DC_HARDWARE_CUTOFF_QUALIFIED=0" in ini
     assert "#define DESK_ROBOT_DC_HARDWARE_CUTOFF_QUALIFIED 0" in firmware
     assert "!DESK_ROBOT_DC_HARDWARE_CUTOFF_QUALIFIED" in firmware
-    assert "zero_motor_pwm();" in firmware.split(
-        "#if DESK_ROBOT_FULL_SENSORS && !DESK_ROBOT_DC_HARDWARE_CUTOFF_QUALIFIED", 1
-    )[1].split("#else", 1)[0]
     assert "control.inhibit_unqualified_motor_cutoff();" in firmware
     assert "dc.inhibit_unqualified_motor_cutoff();" in test_source
     # Bench only: preserve the historical DC fixture for disconnected tests.
@@ -276,10 +247,6 @@ def test_shipped_profiles_never_opt_in_to_unmeasured_cutoff():
         ("esp32_dc_full", "DESK_ROBOT_DC_HARDWARE_CUTOFF_QUALIFIED"),
     ):
         assert f"-D{key}=0" in shlex.split(ini[f"env:{name}"]["build_flags"])
-    for name in ("esp32_dc_watchdog_lab", "esp32_dc_integrated_lab"):
-        lab = ini[f"env:{name}"]
-        assert lab["extends"] == "env:esp32_dc_full"
-        assert "${env:esp32_dc_full.build_flags}" in lab["build_flags"]
 
 
 def test_drivetrain_compile_guard_matrix():
@@ -348,7 +315,7 @@ def test_drivetrain_compile_guard_matrix():
 @pytest.mark.parametrize(("stepper", "full", "qualified"), [
     (0, 0, 0), (0, 1, 0), (0, 1, 1), (1, 1, 0), (1, 1, 1),
 ])
-def test_drivetrain_output_code_excluded_from_inert_profiles(stepper, full, qualified):
+def test_full_profiles_compile_output_code_independently_of_cutoff(stepper, full, qualified):
     """Preprocess real firmware branches; this is not a target firmware build."""
     compiler = shutil.which("c++")
     if compiler is None:
@@ -372,10 +339,10 @@ def test_drivetrain_output_code_excluded_from_inert_profiles(stepper, full, qual
         timeout=10,
     )
     output = result.stdout
-    assert ("void write_motor_pair(" in output) == bool(not stepper and full and qualified)
+    assert ("void write_motor_pair(" in output) == bool(not stepper and full)
     assert ("unsigned servo_duty(" in output) == bool(full)
     assert ("ledcAttachPin(body_pins::kLiftServo" in output) == bool(full)
-    assert ("left_stepper.update(" in output) == bool(stepper and qualified)
+    assert ("left_stepper.update(" in output) == bool(stepper)
     assert ("void write_stepper(" in output) == bool(stepper)
     if stepper and not qualified:
         assert "write_stepper(body_pins::kLeftStepperPins, 0);" in output

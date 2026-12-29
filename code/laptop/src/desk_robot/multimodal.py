@@ -8,17 +8,18 @@ are never persisted, never authorize motors and expire on disconnect/close.
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import re
 import threading
 import time
 import weakref
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import aclosing
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from io import BytesIO
 from typing import TYPE_CHECKING
 
@@ -49,22 +50,21 @@ from .scene_motion import scene_change_mask as scene_change_mask
 from .sensor_event_contract import (  # public names
     DIRECT_INTERACTION_KINDS,
     EXTERNAL_SOUND_REPORT,
+    SENSOR_CURRENT_MAX_AGE_S,
     SOUND_EVENT_KINDS,
     TOUCH_BURST_WINDOW_S,
     TOUCH_EVENT_KINDS,
     TRIGGERS,
     is_finite_number,
+    project_current_aux_quantities,
     touch_burst_representative,
-)
-from .sensor_event_contract import (
-    FUEL_SAMPLE_MAX_AGE_MS as _FUEL_SAMPLE_MAX_AGE_MS,
 )
 from .sleep_clock import (
     continuous_monotonic,
     is_valid_clock_sample,
     validate_elapsed_with_sleep,
 )
-from .vision import OllamaScene, OllamaVisionReplyError, valid_visual_text
+from .vision import VISION_ABSTENTION, OllamaScene, OllamaVisionReplyError, valid_visual_text
 from .vision_admission import (
     FrameAdmissionDropped,
     LatestFrameAdmission,
@@ -248,7 +248,7 @@ class CameraFrameHub:
         self.changed_streak = {robot: 0 for robot in robot_ids}
         # Provenance-tagged VAD/touch/gesture hints travel alongside visual
         # evidence. No inferred object detection, identity, raw PCM or video.
-        self.event_history = {
+        self.event_history: dict[str, deque[tuple[str, float, float | None]]] = {
             robot: deque(maxlen=12) for robot in robot_ids
         }
         # Past physical edges remain relevant during a longer conversation.
@@ -559,13 +559,13 @@ class CameraFrameHub:
             history = self.event_history[robot_id]
             items = list(history)
             for idx in range(len(items) - 1, -1, -1):
-                if items[idx] == old_entry:
-                    items[idx] = (burst["kind"], now)
+                if items[idx] == (*old_entry, None):
+                    items[idx] = (burst["kind"], now, None)
                     history.clear()
                     history.extend(items)
                     break
             else:
-                history.append((burst["kind"], now))
+                history.append((burst["kind"], now, None))
         else:
             burst = {
                 "kind": kind,
@@ -574,7 +574,7 @@ class CameraFrameHub:
                 "last_at": now,
             }
             bursts.append(burst)
-            self.event_history[robot_id].append((kind, now))
+            self.event_history[robot_id].append((kind, now, None))
         previous = self.latest_direct_interaction[robot_id]
         if burst["kind"] in DIRECT_INTERACTION_KINDS:
             if previous is None or now >= previous[1]:
@@ -602,6 +602,7 @@ class CameraFrameHub:
 
     def notify(
         self, robot_id: str, kind: str, now: float, *, detail: str | None = None,
+        received_continuous_at: float | None = None,
     ) -> None:
         self._check(robot_id)
         if type(kind) is not str or kind not in TRIGGERS or not _admissible_mac_event_clock(now):
@@ -615,7 +616,9 @@ class CameraFrameHub:
         if kind in TOUCH_EVENT_KINDS:
             self._record_touch_burst(robot_id, kind, now)
         else:
-            self.event_history[robot_id].append((kind, now))
+            self.event_history[robot_id].append((
+                kind, now, received_continuous_at if kind in SOUND_EVENT_KINDS else None,
+            ))
             if kind in DIRECT_INTERACTION_KINDS:
                 previous = self.latest_direct_interaction[robot_id]
                 if previous is None or now >= previous[1]:
@@ -840,14 +843,25 @@ class CameraFrameHub:
         prior = fresh[transition - 1]
         return [prior, latest]
 
+    def _recent_sensor_edges(
+        self, robot_id: str, now: float,
+    ) -> list[tuple[str, float, float]]:
+        events = []
+        for kind, stamp, continuous_at in self.event_history[robot_id]:
+            age_s = now - stamp
+            if continuous_at is not None:
+                age_s, _ = validate_elapsed_with_sleep(
+                    stamp, continuous_at, now_monotonic=now,
+                )
+            if age_s is not None and 0 <= age_s <= SENSOR_CURRENT_MAX_AGE_S:
+                events.append((kind, stamp, age_s))
+        return events
+
     def recent_events(self, robot_id: str, now: float) -> list[dict]:
         self._check(robot_id)
         if not _finite(now):
             raise ValueError("Invalid event context time")
-        events = [
-            (kind, stamp) for kind, stamp in self.event_history[robot_id]
-            if 0 <= now - stamp <= 8.0
-        ]
+        events = self._recent_sensor_edges(robot_id, now)
         # The small voice-context tool and the full timeline must agree on
         # physical safety priority. A burst of petting must not hide a local
         # WROOM disarm, and an authenticated human VAD must not disappear
@@ -855,15 +869,16 @@ class CameraFrameHub:
         fault_at = self.latest_safety_fault[robot_id]
         if (0 <= now - fault_at <= 8.0
                 and not any(k == "safety_fault" and t == fault_at
-                            for k, t in events)):
-            events.append(("safety_fault", fault_at))
+                            for k, t, _ in events)):
+            events.append(("safety_fault", fault_at, now - fault_at))
         voice_at = self.voice_started_at[robot_id]
         if (0 <= now - voice_at <= 8.0
                 and not any(k == "human_voice" and t == voice_at
-                            for k, t in events)):
-            events.append(("human_voice", voice_at))
-        direct = self.latest_direct_interaction[robot_id]
-        if direct is not None and 0 <= now - direct[1] <= 8 and direct not in events:
+                            for k, t, _ in events)):
+            events.append(("human_voice", voice_at, now - voice_at))
+        latest = self.latest_direct_interaction[robot_id]
+        direct = (*latest, now - latest[1]) if latest is not None else None
+        if direct is not None and 0 <= direct[2] <= 8 and direct not in events:
             events.append(direct)
         events.sort(key=lambda event: event[1])
         required: set[int] = set()
@@ -882,7 +897,7 @@ class CameraFrameHub:
         return [
             {
                 "kind": events[i][0],
-                "age_ms": round(1000 * (now - events[i][1])),
+                "age_ms": round(1000 * events[i][2]),
                 "source": ("xiaozhi_vad" if events[i][0] == "human_voice"
                            else EXTERNAL_SOUND_REPORT if events[i][0] in SOUND_EVENT_KINDS
                            else "wroom_sensed_event"),
@@ -896,16 +911,19 @@ class CameraFrameHub:
             for i in sorted(required)
         ]
 
+    @staticmethod
+    def _aux_summary(data: Mapping[str, object]) -> str:
+        return json.dumps(data, separators=(",", ":"), allow_nan=False)[:160]
+
     def remember_tool(
-        self, robot_id: str, kind: str, summary: str, received_at: float, *,
+        self, robot_id: str, kind: str, summary: str | None, received_at: float, *,
         question: str | None = None,
         camera_consent_generation: int | None = None,
         voice_turn_generation: int | None = None,
-        fuel_age_s: float | None = None,
+        aux_receipt: Mapping[str, object] | None = None,
         received_continuous_at: float | None = None,
-        without_fuel: str = "",
         oldest_camera_frame_at: float | None = None,
-    ) -> None:
+    ) -> bool:
         """Accept only completed current-turn read-only tool interpretations.
 
         Failed/cancelled output text must never enter the next interaction.
@@ -915,6 +933,16 @@ class CameraFrameHub:
         Visual guesses expire after eight seconds; status after thirty.
         """
         self._check(robot_id)
+        if aux_receipt is not None:
+            if (
+                kind != "sensor_telemetry" or aux_receipt.get("robot_id") != robot_id
+                or aux_receipt.get("received_at") != received_at
+                or not is_valid_clock_sample(aux_receipt.get("received_continuous_at"))
+                or not isinstance(aux_receipt.get("data"), Mapping)
+                or not aux_receipt["data"]
+            ):
+                raise ValueError("Invalid AUX receipt")
+            summary = self._aux_summary(aux_receipt["data"])
         if (type(kind) is not str or kind not in {
                 "visual_look", "robot_status", "pickup_status",
                 "sensor_telemetry", "memory_recall",
@@ -923,12 +951,6 @@ class CameraFrameHub:
                 or not 1 <= len(summary.strip()) <= 2000
                 or not _finite(received_at)):
             raise ValueError("Invalid read-only tool evidence")
-        if fuel_age_s is not None and (
-            kind != "sensor_telemetry" or not is_valid_clock_sample(fuel_age_s)
-            or not is_valid_clock_sample(received_continuous_at)
-            or not isinstance(without_fuel, str) or len(without_fuel) > 2000
-        ):
-            raise ValueError("Invalid fuel receipt")
         if (kind == "visual_look" and received_continuous_at is not None
                 and not is_valid_clock_sample(received_continuous_at)):
             raise ValueError("Invalid visual receipt clock")
@@ -960,7 +982,7 @@ class CameraFrameHub:
             # An older async completion must not evict a newer receipt.
             if any(old_kind == kind and old_stamp >= received_at
                    for old_kind, _, old_stamp in entries):
-                return
+                return False
             for previous in tuple(entries):
                 if previous[0] == kind:
                     entries.remove(previous)
@@ -981,15 +1003,18 @@ class CameraFrameHub:
                 item_meta["camera_consent_generation"] = camera_consent_generation
             if voice_turn_generation is not None:
                 item_meta["voice_turn_generation"] = voice_turn_generation
-            if fuel_age_s is not None:
-                item_meta["_fuel"] = (fuel_age_s, received_continuous_at, without_fuel[:160])
+            if aux_receipt is not None:
+                item_meta["_aux_receipt"] = deepcopy(dict(aux_receipt))
             if kind == "visual_look" and received_continuous_at is not None:
                 item_meta["_visual_received_continuous_at"] = received_continuous_at
             if item_meta:
                 metadata[(kind, received_at)] = item_meta
+            return True
+        return False
 
     def _tool_view(
-        self, robot_id: str, kind: str, summary: str, stamp: float, now: float,
+        self, robot_id: str, kind: str, summary: str, stamp: float, now: float, *,
+        omit_aux: Collection[str] = (),
     ) -> tuple[str, int, dict] | None:
         """Apply receipt freshness in both views without exposing private clocks."""
         meta = self.tool_metadata[robot_id].get((kind, stamp), {}).copy()
@@ -999,34 +1024,47 @@ class CameraFrameHub:
             age, _ = validate_elapsed_with_sleep(stamp, visual_at, now_monotonic=now)
         if age is None or not 0 <= age <= (8 if kind == "visual_look" else 30):
             return None
-        fuel = meta.pop("_fuel", None)
-        if fuel is not None:
-            spent, continuous, without_fuel = fuel
-            continuous_now = continuous_monotonic()
+        aux = meta.pop("_aux_receipt", None)
+        if aux is not None:
+            try:
+                continuous_now = continuous_monotonic()
+            except OSError:
+                return None
             elapsed, _ = validate_elapsed_with_sleep(
-                stamp, continuous, now_monotonic=now, now_continuous=continuous_now,
+                stamp, aux["received_continuous_at"], now_monotonic=now,
+                now_continuous=continuous_now, require_continuous=True,
             )
             if elapsed is None or elapsed > 30:
                 return None
-            # Compare deadlines directly: subtracting large clocks can round
-            # an expired sample just below the cutoff. Round for display only.
-            remaining = _FUEL_SAMPLE_MAX_AGE_MS / 1000 - spent
-            if now < stamp + remaining and continuous_now < continuous + remaining:
-                age_ms = min(_FUEL_SAMPLE_MAX_AGE_MS - 1, round((spent + elapsed) * 1000))
-                return summary, age_ms, meta
-            if not without_fuel:
+            projected, timed_age_ms = project_current_aux_quantities(
+                aux, now=now, now_continuous=continuous_now, omit=omit_aux,
+            )
+            if not projected["data"]:
                 return None
-            summary, age = without_fuel, elapsed
+            summary = self._aux_summary(projected["data"])
+            if timed_age_ms is not None:
+                return summary, timed_age_ms, meta
+            age = elapsed
         meta.pop("_oldest_camera_frame_at", None)
         return summary, round(1000 * age), meta
 
-    def fuel_cue(
+    def aux_context_projection(
+        self, robot_id: str, stamp: float, now: float, *, omit: Collection[str],
+    ) -> tuple[str, int] | None:
+        """Project a still-owned row for model-only direct ambient omission."""
+        for kind, summary, observed in self.tool_history[robot_id]:
+            if kind == "sensor_telemetry" and observed == stamp:
+                view = self._tool_view(robot_id, kind, summary, stamp, now, omit_aux=omit)
+                return view[:2] if view is not None else None
+        return None  # Never substitute a newer receipt for the admitted row.
+
+    def aux_cue(
         self, robot_id: str, stamp: float, summary: str,
     ) -> Callable[[], str | None] | None:
         """Recheck only this admitted receipt; never import a later replacement."""
         key = ("sensor_telemetry", stamp)
         original = self.tool_metadata[robot_id].get(key)
-        if not original or "_fuel" not in original:
+        if not original or "_aux_receipt" not in original:
             return None
 
         def current() -> str | None:
@@ -1329,23 +1367,22 @@ class CameraFrameHub:
         self, robot_id: str, now: float, items: list[tuple[float, dict]],
         fault_detail: str | None,
     ) -> None:
-        for kind, stamp in self.event_history[robot_id]:
-            if 0 <= now - stamp <= 8:
-                items.append((stamp, self._timeline_event_item(
-                    kind, stamp, now, voice=kind == "human_voice",
-                    fault_detail=fault_detail if kind == "safety_fault" else None,
-                    burst_extra=self._touch_burst_extra(robot_id, kind, stamp, now),
-                )))
+        for kind, stamp, age_s in self._recent_sensor_edges(robot_id, now):
+            items.append((stamp, self._timeline_event_item(
+                kind, age_s, voice=kind == "human_voice",
+                fault_detail=fault_detail if kind == "safety_fault" else None,
+                burst_extra=self._touch_burst_extra(robot_id, kind, stamp, now),
+            )))
 
     @staticmethod
     def _timeline_event_item(
-        kind: str, stamp: float, now: float, *, voice: bool = False,
+        kind: str, age_s: float, *, voice: bool = False,
         fault_detail: str | None = None, burst_extra: dict | None = None,
     ) -> dict:
         item = {
             "channel": "human_voice" if voice else "sensor",
             "kind": kind,
-            "age_ms": round(1000 * (now - stamp)),
+            "age_ms": round(1000 * age_s),
             "source": ("authenticated_xiaozhi_vad" if voice
                        else EXTERNAL_SOUND_REPORT if kind in SOUND_EVENT_KINDS
                        else "wroom_event"),
@@ -1384,18 +1421,18 @@ class CameraFrameHub:
         fault_at = self.latest_safety_fault[robot_id]
         if (0 <= now - fault_at <= 8
                 and not any(kind == "safety_fault" and stamp == fault_at
-                            for kind, stamp in self.event_history[robot_id])):
+                            for kind, stamp, _ in self.event_history[robot_id])):
             items.append((fault_at, self._timeline_event_item(
-                "safety_fault", fault_at, now, fault_detail=fault_detail,
+                "safety_fault", now - fault_at, fault_detail=fault_detail,
             )))
         # A fresh direct interaction must not be displaced by background
         # sensors before the model's modality budget even sees it.
         direct = self.latest_direct_interaction[robot_id]
         if (direct is not None and 0 <= now - direct[1] <= 8
-                and direct not in self.event_history[robot_id]):
+                and (*direct, None) not in self.event_history[robot_id]):
             kind, stamp = direct
             items.append((stamp, self._timeline_event_item(
-                kind, stamp, now,
+                kind, now - stamp,
                 burst_extra=self._touch_burst_extra(robot_id, kind, stamp, now),
             )))
         # Keep the authenticated voice-start edge for its original short TTL
@@ -1404,9 +1441,9 @@ class CameraFrameHub:
         voice_at = self.voice_started_at[robot_id]
         if (0 <= now - voice_at <= 8
                 and not any(kind == "human_voice" and stamp == voice_at
-                            for kind, stamp in self.event_history[robot_id])):
+                            for kind, stamp, _ in self.event_history[robot_id])):
             items.append((voice_at, self._timeline_event_item(
-                "human_voice", voice_at, now, voice=True,
+                "human_voice", now - voice_at, voice=True,
             )))
 
     def _timeline_camera(
@@ -1594,7 +1631,7 @@ class MultimodalOrchestrator:
     """Adapt real Xiaozhi audio events and head JPEGs into one Mac VLM owner."""
 
     def __init__(self, settings: "Settings", heads: dict[str, "Head"],
-                 scene: "OllamaScene", inference_lock: asyncio.Lock):
+                 scene: OllamaScene | None, inference_lock: asyncio.Lock):
         self.settings = settings
         # One observed camera grant per pet. A rapid OFF/ON must invalidate
         # cached JPEGs once without clearing valid frames from the new grant.
@@ -1711,7 +1748,9 @@ class MultimodalOrchestrator:
                 self.hub.frames[robot_id][-1].received_at
                 if self.hub.frames[robot_id] else None
             ),
-            "multimodal_model_configured": bool(self.settings.vision_model.strip()),
+            "multimodal_model_configured": (
+                self.scene is not None and bool(self.settings.vision_model.strip())
+            ),
             "source_exposure_time_verified": False,
             "physical_vad_video_sync_verified": False,
             "motor_authorized": False,
@@ -2056,10 +2095,9 @@ class MultimodalOrchestrator:
                             and not self._scheduled_camera_quiet("sensor")
                             and not self._any_human_active(now)
                             and any(
-                                kind != "human_voice"
-                                and 0 <= received - event_at <= 0.8
-                                for kind, event_at in
-                                self.hub.event_history[robot_id]
+                                kind != "human_voice" and age_s <= 0.8
+                                for kind, _, age_s in
+                                self.hub._recent_sensor_edges(robot_id, received)
                             )
                         )
                         # The cheap video gate must keep observing at its
@@ -2184,7 +2222,7 @@ class MultimodalOrchestrator:
 
     def sensor_event(
         self, robot_id: str, kind: str, received_at: float | None = None,
-        *, detail: str | None = None,
+        *, detail: str | None = None, received_continuous_at: float | None = None,
     ) -> None:
         """Fast event priority, separate from VLM, TTS and WROOM motion.
 
@@ -2204,7 +2242,9 @@ class MultimodalOrchestrator:
         # PetController still retains independently timestamped attention and memory.
         if now - stamp > 8:
             return
-        self.hub.notify(robot_id, kind, stamp, detail=detail)
+        self.hub.notify(
+            robot_id, kind, stamp, detail=detail, received_continuous_at=received_continuous_at,
+        )
         self._metrics[robot_id]["sensor_triggers"] += 1
         if self._scheduled_camera_quiet("sensor"):
             return  # Preserve the physical event, but do not request a camera burst.
@@ -2908,8 +2948,10 @@ class MultimodalOrchestrator:
     def _validate_look(self, robot_id: str, question: str) -> int | None:
         self.hub._check(robot_id)
         if (not self.settings.voice_vision_tools_enabled
-                or not self.settings.vision_model):
+                or not self.settings.vision_model.strip()):
             raise ValueError("Enable local voice vision and install a vision model")
+        if self.scene is None:
+            raise RuntimeError("observation_unavailable: vision needs a local model endpoint")
         # A newly granted question must never borrow a JPEG buffered under
         # the previous grant, even if no camera task saw the brief opt out.
         self._camera_grant_valid(
@@ -3196,7 +3238,7 @@ class MultimodalOrchestrator:
         # never a second camera/VLM agent or evidence of motion success.
         self.hub.remember_tool(
             robot_id, "visual_look",
-            "observation_unavailable" if answer == "I can't tell from my camera right now."
+            "observation_unavailable" if answer == VISION_ABSTENTION
             else answer, completed_at,
             oldest_camera_frame_at=min(frame.received_at for frame in chosen),
             question=question,
@@ -3229,6 +3271,7 @@ class MultimodalOrchestrator:
         self, robot_id: str, question: str, current_turn: Callable[[], bool],
         camera_consent_generation: int | None, metrics: dict,
         *, voice_turn_generation: int | None = None,
+        on_validated: Callable[[Callable[[], bool], Callable[[], bool]], None] | None = None,
     ) -> dict:
         chosen = await self._select_look_frames(robot_id, question, current_turn)
         # Camera-only loss preserves the human turn but invalidates its frames.
@@ -3248,6 +3291,30 @@ class MultimodalOrchestrator:
         completed_at, completed_cont = self._validate_look_completion(
             robot_id, chosen, current_turn, camera_consent_generation, camera_generation,
         )
+        if on_validated is not None:
+            # Carry only the receipt across model rounds, never the image.
+            frames = [replace(frame, jpeg=b"") for frame in chosen]
+            scope = self._camera_scope(
+                robot_id, consent_generation=camera_consent_generation,
+                include_connection=True, include_turn=True,
+            )
+
+            def scope_current() -> bool:
+                self._sync_camera_boot(robot_id)
+                return self._camera_scope_current(robot_id, scope)
+
+            expired = False
+
+            def frames_current() -> bool:
+                nonlocal expired
+                if not expired:
+                    try:
+                        expired = not self._look_frames_fresh(frames, time.monotonic())
+                    except OSError:
+                        expired = True
+                return not expired
+
+            on_validated(scope_current, frames_current)
         return self._publish_look(
             robot_id, answer, chosen, completed_at, metrics,
             completed_continuous_at=completed_cont,
@@ -3260,6 +3327,7 @@ class MultimodalOrchestrator:
         self, robot_id: str, question: str, *,
         turn_is_current: Callable[[], bool] | None = None,
         voice_turn_generation: int | None = None,
+        on_validated: Callable[[Callable[[], bool], Callable[[], bool]], None] | None = None,
     ) -> dict:
         # A delayed signed request must not claim the current question slot
         # or cancel a newer look, even before the Mac processes its next VAD.
@@ -3283,7 +3351,7 @@ class MultimodalOrchestrator:
         try:
             return await self._run_look(
                 robot_id, question, current_turn, camera_consent_generation, metrics,
-                voice_turn_generation=voice_turn_generation,
+                voice_turn_generation=voice_turn_generation, on_validated=on_validated,
             )
         except Exception:
             metrics["visual_errors"] += 1

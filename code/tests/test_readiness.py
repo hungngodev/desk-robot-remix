@@ -180,7 +180,7 @@ def test_status_endpoint_publishes_derived_capabilities(tmp_path):
         mode="hardware",
         voice_vision_tools_enabled=True,
         room_station_enabled=False,
-        robots=[SimpleNamespace(id="robot-01", dock_motion_qualified=False)],
+        robots=[SimpleNamespace(id="robot-01")],
     )
     register_robot_status_routes(
         app, settings,
@@ -219,7 +219,6 @@ def test_status_endpoint_publishes_derived_capabilities(tmp_path):
         robots=[
             SimpleNamespace(
                 id="robot-01",
-                dock_motion_qualified=False,
                 dock_calibration=dock_file,
                 dock_beacon_id=1,
                 dock_turn_sign=1,

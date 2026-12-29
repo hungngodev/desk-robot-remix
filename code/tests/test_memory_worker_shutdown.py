@@ -564,3 +564,252 @@ def test_runtime_close_tracks_and_drains_in_flight_group_memory_read(
 
     asyncio.run(run())
     assert diagnostics == []
+
+
+@pytest.mark.parametrize("mutation", ["set_style", "reset", "set_other"])
+async def test_detached_habit_mutation_owns_old_runtime_until_native_commit(
+    tmp_path, monkeypatch, mutation,
+):
+    import base64
+    import json
+    import wave
+    from io import BytesIO
+
+    import httpx
+    from desk_robot.api import create_app
+    from desk_robot.mac_voice import MacVoice
+    from test_phase7_virtual_sessions import _make_settings, _set_env_tokens
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = _make_settings(tmp_path, two_pets=True)
+    settings.pet_autostart_enabled = False
+    settings.camera_enabled = False
+    rid, peer = "robot-01", "robot-02"
+    path = f"/v1/pet/{rid}"
+    app = create_app(settings)
+    entered, release, returned = Event(), Event(), Event()
+    clips = asyncio.Queue()
+    pcm = b"\x10\x00" * 320
+    audio = BytesIO()
+    with wave.open(audio, "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", ""))
+        wav.writeframes(pcm)
+
+    def provider(request):
+        if request.url.path == "/api/chat":
+            return httpx.Response(200, json={"message": {"content": json.dumps({
+                "action": "speak", "text": "A fresh local answer.",
+            })}})
+        assert request.url.path == "/v1/audio/speech"
+        return httpx.Response(200, content=audio.getvalue())
+
+    def send(command):
+        if command["op"] == "play":
+            clips.put_nowait(command)
+
+    def style(runtime, robot=rid):
+        return next(
+            (habit for habit in runtime.memory.list_habits(robot)
+             if habit.key == "last_response_style"), None,
+        )
+
+    def floor(runtime, robot=rid):
+        with runtime.memory._connect(robot) as db:
+            row = db.execute(
+                "SELECT response_style_order FROM pet_settings WHERE singleton=1",
+            ).fetchone()
+            return row[0] if row else 0
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(provider), trust_env=False) as mock,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://127.0.0.1",
+            headers={"Authorization": "Bearer " + token}, trust_env=False,
+        ) as user,
+    ):
+        lifecycle = app.router.lifespan_context(app)
+        await lifecycle.__aenter__()
+        old = app.state.runtime
+        exit_started = False
+        caller = None
+        try:
+            for robot in (rid, peer):
+                (await user.post(f"/v1/pet/{robot}/habits", json={
+                    "key": "last_response_style", "value": {"choice": robot},
+                })).raise_for_status()
+            before = style(old)
+            peer_before = style(old, peer)
+            before_floor = floor(old)
+            peer_floor = floor(old, peer)
+            private_generation = dict(old.conversation._private_memory_generation)
+            pending = app.state._has_pending_memory_mutations
+            assert old._has_pending_memory_mutations is pending
+            assert not pending()
+            original = old.memory.reset_habits if mutation == "reset" else old.memory.set_habit
+
+            def held(*args, **kwargs):
+                entered.set()
+                try:
+                    assert release.wait(12)
+                    return original(*args, **kwargs)
+                finally:
+                    returned.set()
+
+            monkeypatch.setattr(
+                old.memory, "reset_habits" if mutation == "reset" else "set_habit", held,
+            )
+            suffix = "/habits/reset" if mutation == "reset" else "/habits"
+            body = None if mutation == "reset" else {
+                "key": "last_response_style" if mutation == "set_style" else "unrelated_choice",
+                "value": {"choice": "retiring"},
+            }
+            caller = asyncio.create_task(user.post(path + suffix, json=body))
+            assert await asyncio.to_thread(entered.wait, 3)
+            caller.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+            assert pending() and not pending(rid) and not pending(peer), (
+                "A detached exact habit write is owned lifecycle work, not a private read embargo"
+            )
+            assert old.conversation._private_memory_generation == private_generation
+            assert old.memory_admission.metrics()["pending_count"] >= 1
+            assert style(old, peer) == peer_before
+            exit_started = True
+            with pytest.raises(TimeoutError, match="Memory work shutdown unconfirmed"):
+                await asyncio.wait_for(lifecycle.__aexit__(None, None, None), 8)
+            assert not old.process_shutdown_confirmed and pending() and not returned.is_set()
+            with pytest.raises(RuntimeError, match="Previous runtime shutdown remains unconfirmed"):
+                async with app.router.lifespan_context(app):
+                    pytest.fail("An unconfirmed old explicit writer cannot authorize a new runtime")
+            assert app.state.runtime is old
+            release.set()
+            assert await asyncio.to_thread(returned.wait, 3)
+            await asyncio.wait_for(old.close(), 5)
+            assert old.process_shutdown_confirmed and not pending()
+            retired_floor = floor(old)
+            if mutation == "reset":
+                assert style(old) is None and retired_floor > before_floor
+            elif mutation == "set_style":
+                assert style(old).value == {"choice": "retiring"} and retired_floor > before_floor
+            else:
+                assert style(old) == before and retired_floor == before_floor
+                assert any(h.key == "unrelated_choice" for h in old.memory.list_habits(rid))
+        finally:
+            release.set()
+            if caller is not None and not caller.done():
+                caller.cancel()
+                await asyncio.gather(caller, return_exceptions=True)
+            if not exit_started:
+                await lifecycle.__aexit__(None, None, None)
+            if not old.process_shutdown_confirmed:
+                await asyncio.gather(old.close(), return_exceptions=True)
+
+        async with app.router.lifespan_context(app):
+            new = app.state.runtime
+            assert new is not old and new.memory is not old.memory
+            assert floor(new) == retired_floor and floor(new, peer) == peer_floor
+            new.conversation.chat.client = new.conversation.speaker.client = mock
+            voice = MacVoice(new, send)
+            voice.attach()
+            current = None
+            try:
+                await voice.event({
+                    "event": "mic", "status": "listening",
+                    "epoch": new.virtual_media.status(rid)["mic_epoch"],
+                })
+                (await user.post(path + "/start")).raise_for_status()
+                for event in ("fresh-native-b", "fresh-native-c"):
+                    current = asyncio.create_task(user.post(path + "/turn", json={
+                        "event_id": event, "text": "Please give a fresh reply.",
+                    }))
+                    clip = await asyncio.wait_for(clips.get(), 4)
+                    assert base64.b64decode(clip["pcm"]) == pcm
+                    receipt = new.conversation.speaker.last_playback_receipt_for(rid)
+                    await voice.event({"event": "ended", "id": clip["id"], "played": True})
+                    result = (await asyncio.wait_for(current, 4)).raise_for_status().json()
+                    assert result["action"] == "speak"
+                    assert new.conversation.speaker.last_playback_confirmed_for(
+                        rid, utterance_id=receipt.utterance_id,
+                    )
+                    row, = [
+                        item for item in new.memory.list_outcomes(rid) if item.event_id == event
+                    ]
+                    assert row.outcome == "spoken_confirmed"
+                    with new.memory._connect(rid) as db:
+                        owner, = db.execute(
+                            "SELECT source_event_id FROM learned_habits WHERE key=?",
+                            ("last_response_style",),
+                        ).fetchone()
+                    assert owner == event and floor(new) > retired_floor
+                    retired_floor = floor(new)
+                assert style(new, peer) == peer_before and floor(new, peer) == peer_floor
+                assert not new.coordinator.has_motion_authority(rid)
+            finally:
+                if current is not None and not current.done():
+                    current.cancel()
+                    await asyncio.gather(current, return_exceptions=True)
+                await voice.close()
+
+
+async def test_habit_mutations_use_bounded_required_admission_without_privacy_embargo(
+    tmp_path, monkeypatch,
+):
+    import httpx
+    from desk_robot.api import create_app
+    from test_phase7_virtual_sessions import _make_settings, _set_env_tokens
+
+    token, _ = _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path, two_pets=True)
+    settings.pet_autostart_enabled = False
+    app = create_app(settings)
+    rid, peer = "robot-01", "robot-02"
+    entered, other_entered, release = Event(), Event(), Event()
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://127.0.0.1",
+            headers={"Authorization": "Bearer " + token}, trust_env=False,
+        ) as user,
+    ):
+        runtime = app.state.runtime
+        memory = runtime.memory
+        original = memory.set_habit
+
+        def held(robot_id, *args, **kwargs):
+            (entered if robot_id == rid else other_entered).set()
+            assert release.wait(5)
+            return original(robot_id, *args, **kwargs)
+
+        monkeypatch.setattr(memory, "set_habit", held)
+        tasks = [
+            asyncio.create_task(user.post(f"/v1/pet/{robot}/habits", json={
+                "key": "last_response_style", "value": {"choice": robot},
+            }))
+            for robot in (rid, peer)
+        ]
+        pending = app.state._has_pending_memory_mutations
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            assert await asyncio.to_thread(other_entered.wait, 2)
+            assert pending() and not pending(rid) and not pending(peer)
+            refused = await asyncio.wait_for(user.post(f"/v1/pet/{rid}/habits/reset"), 1)
+            assert refused.status_code == 503
+            assert refused.json() == {"detail": "Required memory lane busy; retry"}
+            assert memory.list_habits(rid) == memory.list_habits(peer) == []
+        finally:
+            release.set()
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+        assert all(result.status_code == 200 for result in results)
+        assert not pending()
+        assert memory.list_habits(rid)[0].value == {"choice": rid}
+        peer_before = memory.list_habits(peer)
+        invalid = await user.post(f"/v1/pet/{rid}/habits", json={
+            "key": "last_response_style", "source": " ", "value": {"choice": "invalid"},
+        })
+        assert invalid.status_code == 422
+        assert memory.list_habits(rid)[0].value == {"choice": rid}
+        reset = await user.post(f"/v1/pet/{rid}/habits/reset")
+        assert reset.status_code == 200 and reset.json()["removed"] == 1
+        assert memory.list_habits(rid) == []
+        assert memory.list_habits(peer) == peer_before

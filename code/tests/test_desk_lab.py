@@ -1,0 +1,130 @@
+"""A sensor should observe the same geometry as Pip's on-board camera."""
+
+import base64
+import math
+import sys
+from io import BytesIO
+
+import pytest
+from desk_robot import cli
+from desk_robot.api import create_app
+from desk_robot.config import Settings
+from desk_robot.runtime import Runtime
+from desk_robot.virtual_desk import DeskObstacle, HonestDeskVision
+from fastapi.testclient import TestClient
+from PIL import Image
+
+
+@pytest.mark.asyncio
+async def test_onboard_sensor_fusion_and_body_handoff(tmp_path):
+    pytest.importorskip("mujoco")
+    settings = Settings(
+        mode="simulation",
+        virtual_interactive=True,
+        virtual_world="mujoco",
+        robots=[{"id": "pip", "name": "Pip", "token_env": "PIP_HEAD_TOKEN"}],
+        memory_dir=tmp_path,
+    )
+    runtime = await Runtime.create(settings)
+    try:
+        head = runtime.coordinator.heads["pip"]
+        world = runtime.world_for("pip")
+        world.objects = {"red keys": world.objects["red keys"]}
+        vision = HonestDeskVision()
+        assert await vision.detect(await head.snapshot(), "red keys")
+        assert all(world.measure_floor_safe())
+        world.move_object("red keys", 355, 300)
+        assert not await vision.detect(await head.snapshot(), "red keys")
+        world.move_object("red keys", 520, 300)
+        world.obstacles["book"] = DeskObstacle("book", 415, 230, 35, 140)
+        assert not await vision.detect(await head.snapshot(), "red keys")
+        assert (await head.status())["range_front"]["mm"] == 115
+        world.range_fault_lanes.add(0)
+        assert not (await head.status())["range_front"]["valid"]
+        world.yaw_mrad = math.pi * 1000
+        world.step(60)
+        assert (await head.status())["side_ranges"]["mm"][2] == 115
+        world.x_mm = 40
+        assert world.measure_floor_safe() == [False, False, True, True]
+        fresh = runtime.replace_virtual_body("pip")
+        assert type(fresh) is type(world)
+        assert not fresh.armed
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.parametrize("swap", [False, True])
+async def test_restart_keeps_game_without_previous_authority_or_live_evidence(tmp_path, swap):
+    settings = Settings(
+        mode="simulation",
+        virtual_interactive=True,
+        memory_dir=tmp_path,
+        robots=[{"id": "pip", "name": "Pip", "token_env": "PIP_HEAD_TOKEN"}],
+    )
+    runtime = await Runtime.create(settings)
+    try:
+        desk = runtime.world_for("pip")
+        desk.move_object("red keys", 622, 211)
+        desk.set_occluded("blue block", True)
+        desk.obstacles["cup"] = DeskObstacle("cup", 451, 146, 65, 65)
+        desk.armed = True
+        desk.motor = (55, 55)
+        desk.set_dock_state(seated=True)
+        if swap:
+            runtime.replace_virtual_body("pip")
+    finally:
+        await runtime.close()
+    reopened = await Runtime.create(settings)
+    try:
+        world = reopened.world_for("pip")
+        assert world.objects["red keys"].x_mm == 622
+        assert world.objects["blue block"].occluded
+        assert world.obstacles["cup"].height_mm == 65
+        assert not world.dock.seated and not world.armed and world.motor == (0, 0)
+        assert world.body_boot != desk.body_boot
+        assert not reopened.settings.robot("pip").motion_enabled
+    finally:
+        await reopened.close()
+
+
+@pytest.mark.parametrize("backend", ["desk", "mujoco"])
+def test_camera_preview_is_local_and_does_not_change_capture(tmp_path, monkeypatch, backend):
+    if backend == "mujoco":
+        pytest.importorskip("mujoco")
+    for key in ("API", "TOOL", "SPEECH"):
+        monkeypatch.setenv(f"DESK_ROBOT_{key}_TOKEN", key * 16)
+    settings = Settings(
+        mode="simulation",
+        virtual_interactive=True,
+        virtual_world=backend,
+        pet_autostart_enabled=False,
+        robots=[{"id": "pip", "name": "Pip", "token_env": "PIP_HEAD_TOKEN"}],
+        camera_enabled=False,
+        memory_dir=tmp_path,
+    )
+    path = "/ui/api/pet/pip/desk/preview"
+    with TestClient(create_app(settings)) as client:
+        assert client.get(path).status_code == 403
+        assert client.get("/ui").is_success
+        assert client.get(path, headers={"origin": "https://outside.example"}).status_code == 403
+        response = client.get(path)
+        assert response.headers["cache-control"] == "no-store"
+        shot = response.json()
+        for key in ("onboard", "overhead"):
+            if key == "overhead" and backend == "desk":
+                assert shot[key] is None
+                continue
+            with Image.open(BytesIO(base64.b64decode(shot[key], validate=True))) as img:
+                assert img.format == "JPEG"
+                img.verify()
+        assert shot["onboard"] != shot["overhead"]
+        assert not settings.camera_enabled
+
+
+def test_launch_reports_missing_lab_before_creating_credentials(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "mujoco", None)
+    args = cli._build_parser().parse_args(["launch", "--world", "mujoco", "--check-only"])
+    profile = cli.load_settings(cli.ROOT / "config/virtual-pet.toml")
+    with pytest.raises(ValueError, match="--extra lab"):
+        cli._launch_virtual_pet(args, profile, tmp_path / "private.env")
+    assert not (tmp_path / "private.env").exists()

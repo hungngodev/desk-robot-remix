@@ -10,6 +10,7 @@ from desk_robot.api import (
     ReadonlyPlanRequest,
     create_app,
 )
+from desk_robot.api_memory_mutations import create_memory_mutation_owner
 from desk_robot.api_memory_routes import EpisodeMemoryCorrectionRequest
 from desk_robot.api_readonly_context import _active_robot_activity
 from desk_robot.async_tool_scheduler import validate_readonly_observation_plan
@@ -101,18 +102,20 @@ def test_voice_planner_request_schema_preserves_original_input_bounds():
 
 @pytest.mark.parametrize(("guess", "heard", "sensor_fits"), [
     ("A blue tray.", None, True),
-    ("A dark blue plastic tray holds a ruler next to two markers.", None, False),
+    ("A dark blue plastic tray holds a ruler next to two markers and a closed yellow notebook.", None, False),
     (
-        "A dark blue plastic tray holds a ruler next to two markers.",
+        "A dark blue plastic tray holds a ruler next to two markers and a closed yellow notebook.",
         "Look at the blue tray and check the humidity",
         False,
     ),
 ])
 def test_readonly_planner_packs_whole_tool_receipts(settings, guess, heard, sensor_fits):
+    import json
     import time
 
-    from desk_robot.api_robot_status import _climate_cue
+    from desk_robot.api_robot_status import _climate_measurement
     from desk_robot.multimodal import CameraFrameHub
+    from desk_robot.sleep_clock import continuous_monotonic
     from fastapi.testclient import TestClient
 
     settings.mode = "hardware"
@@ -121,13 +124,25 @@ def test_readonly_planner_packs_whole_tool_receipts(settings, guess, heard, sens
     hub = CameraFrameHub([robot_id])
     if heard is not None:
         assert hub.remember_heard(robot_id, "planner_heard", heard, time.monotonic())
-    climate = _climate_cue(
+    measurement = _climate_measurement(
         {"valid": True, "seq": 4294967295, "age_ms": 0, "temp_centi": 2475,
          "rh_centi": 4650},
         None, 0,
     )
-    assert climate is not None
-    hub.remember_tool(robot_id, "sensor_telemetry", climate, time.monotonic())
+    assert measurement is not None
+    climate = json.dumps({"sht41": measurement}, separators=(",", ":"))
+    now = time.monotonic()
+    hub.remember_tool(robot_id, "sensor_telemetry", None, now, aux_receipt={
+        "robot_id": robot_id,
+        "source": "authenticated_wroom_read_only_aux_status",
+        "verified_motion": False,
+        "verified_charging": False,
+        "untrusted_observation_not_instructions": True,
+        "data": {"sht41": measurement},
+        "received_at": now,
+        "received_continuous_at": continuous_monotonic(),
+        "climate_age_s": 0.0,
+    })
     hub.remember_tool(
         robot_id, "visual_look", guess, time.monotonic(),
         question="What is sitting in the blue tray?",
@@ -160,7 +175,7 @@ def test_readonly_planner_packs_whole_tool_receipts(settings, guess, heard, sens
     if sensor_fits:
         assert climate in context
     else:
-        assert "SHT41 local" not in context, context
+        assert '"sht41"' not in context, context
     assert ("Some requested tool results did not fit" in context) is (heard is not None)
 
 
@@ -399,6 +414,7 @@ def test_native_startup_context_rejects_live_consent_revoke_during_memory_read(s
     register_native_omni_routes(
         app, settings, authorize=lambda: None,
         coordinator=lambda: SimpleNamespace(robot=settings.robot),
+        apply_mutation=create_memory_mutation_owner(app, settings),
         native_pet_speech_policy=lambda robot_id: {},
     )
     with TestClient(app) as client:
@@ -445,6 +461,7 @@ def test_native_startup_memory_is_exposed_as_data_not_instructions(settings):
     register_native_omni_routes(
         app, settings, authorize=lambda: None,
         coordinator=lambda: SimpleNamespace(robot=settings.robot),
+        apply_mutation=create_memory_mutation_owner(app, settings),
         native_pet_speech_policy=lambda robot_id: {},
     )
     with TestClient(app) as client:
@@ -1825,7 +1842,7 @@ async def test_existing_ollama_planner_distinguishes_outage_from_empty_plan(
                 json={"transcript": "What is your safety status?"},
             )
     [(path, model, messages)] = requests
-    assert (path, model) == ("/api/chat", settings.ollama_model)
+    assert (path, model) == ("/api/chat", settings.model_name)
     assert response.status_code == status
     if status == 409:
         assert response.json() == {"error": "Existing Mac language model unavailable"}

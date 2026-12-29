@@ -10,6 +10,25 @@ def test_model_mood_event(mood: str) -> None:
     assert model_mood_event(mood) == "mood:" + mood
 
 
+@pytest.mark.parametrize(("event", "state"), [
+    ("mood:neutral", "neutral"), ("mood:happy", "happy"),
+    ("mood:thinking", "thinking"), ("mood:surprised", "surprised"),
+    ("face_happy", "happy"), ("face_listening", "listening"),
+    ("face_stopped", "stopped"), ("face_quiet", "quiet"),
+    ("face_speaking", "speaking"), ("mood:unsupported", "mood:unsupported"),
+    ("person_detected", "person_detected"),
+])
+async def test_simulated_face_receipts_keep_wire_event_and_display_state(event, state):
+    from desk_robot.simulator import SimulatedHead
+    from desk_robot.virtual_desk import VirtualDeskHead, VirtualDeskWorld
+
+    for head in (SimulatedHead("robot-01"), VirtualDeskHead("robot-01", VirtualDeskWorld())):
+        receipt = await head.face_event(event)
+        assert receipt == {"ok": True, "robot_id": "robot-01", "event": event, "face": state}
+        assert head.current_face == state
+        assert head.face_events[-1][0] == event
+
+
 @pytest.mark.parametrize("mood", [None, True, 1, {}, [], "none", "Happy", "mood:drive"])
 def test_model_mood_rejects_untrusted_values(mood: object) -> None:
     assert model_mood_event(mood) is None

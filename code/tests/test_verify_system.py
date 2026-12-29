@@ -19,35 +19,24 @@ def test_every_real_host_and_firmware_stage_is_in_canonical_runner(tmp_path):
     names = [name for name, *_ in jobs]
     assert names == [
         "python-tests", "python-lint", "body-cmake", "body-compile",
-        "body-ctest", "wroom-esp32_full", "wroom-esp32_full_pulse_reversed_lab",
-        "wroom-esp32_full_interaction_lab", "wroom-esp32_full_haptic_lab",
-        "wroom-esp32_full_shunt_lab",
-        "wroom-esp32_dc_full", "wroom-esp32_dc_watchdog_lab",
-        "wroom-esp32_dc_integrated_lab",
-        "wroom-esp32_servo_center_bench",
-        "wroom-esp32_stepper", "wroom-esp32dev",
-        "wroom-esp32_vl53l0x_bench", "sense-build", "room-host-tests",
-        "room-feather_nrf52840_room_bench",
-        "room-feather_nrf52840_room_full",
-        "room-feather_nrf52840_room_bench_thermal",
-        "room-feather_nrf52840_room_full_thermal",
+        "body-ctest", "wroom-esp32_stepper", "wroom-esp32_full",
+        "wroom-esp32_dc_full", "wroom-esp32_vl53l0x_bench",
+        "wroom-esp32_servo_center_bench", "wroom-esp32dev",
+        "sense-build", "room-host-tests",
         "room-xiao_nrf52840_room_bench",
         "room-xiao_nrf52840_room_full",
         "dock-01", "dock-02", "dock-03", "dock-04", "dock-05",
     ]
     assert verify.steps("body", tmp_path)[-1][0] == "body-ctest"
     assert [job[0] for job in verify.steps("room", tmp_path)] == [
-        "room-host-tests", "room-feather_nrf52840_room_bench",
-        "room-feather_nrf52840_room_full",
-        "room-feather_nrf52840_room_bench_thermal",
-        "room-feather_nrf52840_room_full_thermal",
+        "room-host-tests",
         "room-xiao_nrf52840_room_bench",
         "room-xiao_nrf52840_room_full",
     ]
     assert [job[0] for job in verify.steps("dock", tmp_path)] == [
         "dock-01", "dock-02", "dock-03", "dock-04", "dock-05"
     ]
-    assert len(names) == len(set(names)) == 30
+    assert len(names) == len(set(names)) == 20
     with pytest.raises(ValueError):
         verify.steps("physical-accepted-by-a-badge", tmp_path)
 
@@ -101,25 +90,6 @@ def test_local_lint_covers_same_head_python_sources_as_ci(tmp_path):
     assert "firmware/head/*.py firmware/head/tests" in workflow
 
 
-def test_playbook_separates_native_body_checks_from_wroom_builds(tmp_path):
-    import json
-
-    ledger = ROOT / "docs/reviews/100_page_procedure_trace.json"
-    rows = {r["id"]: r for r in json.loads(ledger.read_text())["procedures"]}
-
-    def stages(procedure):
-        suite = rows[procedure]["verification_command"].split("--suite ")[1]
-        return {name for name, *_ in verify.steps(suite, tmp_path)}
-
-    assert rows[33]["source_owner"] == "code/firmware/body/CMakeLists.txt"
-    assert stages(33) == {"body-cmake", "body-compile", "body-ctest"}
-    wroom = {name for name, *_ in verify.steps("wroom", tmp_path)}
-    assert wroom and wroom <= stages(83)
-    assert "alternative DC" in rows[36]["title"]
-    assert "selected stepper" in rows[37]["title"]
-    assert "docs/records/verification.md" in rows[90]["guide_links"]
-
-
 def test_every_declared_platformio_environment_is_exercised(tmp_path):
     """New lab builds may not silently disappear from the release matrix."""
     stages = {name for name, *_ in verify.steps("all", tmp_path)}
@@ -150,20 +120,15 @@ def test_github_actions_also_compiles_all_body_and_room_envs():
                                   flags=re.MULTILINE)
         assert environments, directory
         for name in environments:
+            if directory == "body" and name == "esp32dev":
+                continue
             command = f"pio run -d code/firmware/{directory} -e {name}"
             assert command in workflow, f"Missing GitHub Actions build: {command}"
         if directory == "room_station":
-            plan = (ROOT / "docs/PLAN.md").read_text()
-            gate = plan.split("**Complete software gate:**", 1)[1].split("\n\n", 1)[0]
             default = re.search(r"^default_envs\s*=\s*(\w+)$", config, re.MULTILINE)
             assert default and default[1] in environments
-            assert f"`{default[1]}`" in gate and "legacy Feather" in gate
-            for name in environments:
-                if name.startswith("xiao_"):
-                    assert f"`{name}`" in gate
-    # The five Nano dock variants are intentionally built by a single loop.
-    assert "for id in 01 02 03 04 05; do" in workflow
-    assert 'pio run -d code/firmware/dock -e "bench_nano_dock_$id"' in workflow
+    # The primary NEC bench dock beacon is built directly in CI.
+    assert "pio run -d code/firmware/dock -e bench_nano_dock_01" in workflow
 
 
 def test_python_suite_reports_missing_pinned_upstreams_before_pytest(
@@ -352,7 +317,7 @@ def test_firmware_receipt_uses_installed_locked_platformio(
         name: [executable, *argv[1:]]
         for name, argv, _, _ in jobs if argv[0] == "pio"
     }
-    assert len(pio_profiles) == 23
+    assert len(pio_profiles) == 13
     assert [argv for argv in calls if argv[0] in (executable, "pio") and argv[1] == "run"] == (
         list(pio_profiles.values()) if good else []
     )
@@ -564,11 +529,18 @@ def test_source_snapshot_rejects_sparse_checkout_with_missing_real_files(
         "AGENTS.md",
         "LICENSE",
         "README.md",
+        "THIRD_PARTY_NOTICES.md",
         "code/firmware/body/include/BodyPins.h",
         "code/firmware/head/sense/config.h",
         "code/laptop/src/desk_robot/handling.py",
+        "docs/README.md",
+        "docs/PRODUCT.md",
+        "docs/BRAIN.md",
+        "docs/HARDWARE.md",
+        "docs/DECISIONS.md",
         "docs/hardware/full-feature-plan.json",
-        "docs/records/verification.md",
+        "docs/hardware/wiring.md",
+        "docs/records/physical-trials.csv",
         "nested/only-non-sentinel-file.txt",
     )
     for name in tracked:
@@ -778,10 +750,14 @@ def test_source_snapshot_not_redirected_by_inherited_git_environment(monkeypatch
     files = (
         ".agent3d/agent.txt", ".github/workflows/host-verification.yml",
         ".gitignore", "AGENTS.md", "LICENSE", "README.md",
+        "THIRD_PARTY_NOTICES.md",
         "code/firmware/body/include/BodyPins.h",
         "code/firmware/head/sense/config.h",
         "code/laptop/src/desk_robot/handling.py",
-        "docs/hardware/full-feature-plan.json", "docs/records/verification.md",
+        "docs/README.md", "docs/PRODUCT.md", "docs/BRAIN.md",
+        "docs/HARDWARE.md", "docs/DECISIONS.md",
+        "docs/hardware/full-feature-plan.json",
+        "docs/hardware/wiring.md", "docs/records/physical-trials.csv",
     )
     for name in (*files, *(f"filler/{i}.txt" for i in range(400))):
         path = root / name

@@ -262,6 +262,7 @@ def test_proactive_receipt_is_a_projection_not_a_second_wire_schema(body_wire_ob
         "verified_charging": Literal[False], "untrusted_observation_not_instructions": Literal[True],
         "data": ProactiveToolData,
         "received_at": float, "received_continuous_at": float, "fuel_age_s": float,
+        "climate_age_s": float, "pressure_age_s": float,
     }
 
 
@@ -340,13 +341,14 @@ async def test_external_sound_provenance_reaches_passive_context(
     from desk_robot.conversation_consent import GroupContextConsent
     from desk_robot.multimodal import MultimodalOrchestrator
     from desk_robot.pet import SceneChange
+    from desk_robot.proactive_brain import BrainDecision
     from desk_robot.simulator import SimulatedScene
 
     prompts = []
 
-    async def decide(history, *, tools=None):
-        prompts.append(history[1]["content"])
-        return {"action": "silence", "text": "", "tool": "none"}
+    async def decide(context, available_tools, *, turn_generation=0):
+        prompts.append(context)
+        return BrainDecision(action="silence", turn_generation=turn_generation)
 
     app = create_app(fleet)
     async with (
@@ -369,7 +371,7 @@ async def test_external_sound_provenance_reaches_passive_context(
         state = pet.states[robot]
         state.enabled, state.last_safety_fault = True, "cliff_detected"
         pet.attention.begin_topic(robot, "Violin", time.monotonic())
-        runtime.conversation.chat.proactive_decision = decide
+        runtime.conversation.chat.decide = decide
         status_path = f"/v1/pet/{robot}"
         operator = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
         before = await client.get(status_path, headers=operator)
@@ -408,8 +410,7 @@ async def test_external_sound_provenance_reaches_passive_context(
         assert "WROOM" not in context.interaction and "Physical sensor edge" not in context.interaction
         assert len(prompts) == int(ready)
         if ready:
-            assert prompts[0].startswith("External sound report")
-            evidence = json.loads(prompts[0].split("Untrusted evidence JSON: ", 1)[1])
+            evidence = prompts[0]
             assert evidence["event"]["source_category"] == "external_sound_report"
             assert "External sound report: Desk report" in evidence["historical_context"]
         else:
@@ -498,3 +499,173 @@ async def test_corrected_external_sound_keeps_edit_provenance_in_proactive_promp
         assert f"External sound report (operator edit): {corrected}" in history
         assert original not in history
         assert runtime.conversation.speaker.spoken == []
+
+
+
+@pytest.mark.parametrize(("gap", "mic_enabled", "stage", "delay", "expected"), [
+    (2., False, "inspect", 0., (True, True)),
+    (3602., False, "inspect", 0., (False, False)),
+    (3602., True, "inspect", 0., (False, False)),
+    (7.483, True, "inspect", .20, (True, True)),
+    (7.483, True, "inspect", .85, (True, False)),
+    (7.483, True, "replacement", .85, (True, False)),
+    (7.483, True, "sqlite", .85, (True, False)),
+    (7.483, True, "rollback", .85, (True,)),
+])
+async def test_external_sound_age_at_each_proactive_handoff(
+    settings, tokens, monkeypatch, gap, mic_enabled, stage, delay, expected,
+):
+    import asyncio
+    import time
+    from types import SimpleNamespace
+
+    import httpx
+    from desk_robot.api import create_app
+    from desk_robot.multimodal import MultimodalOrchestrator
+    from desk_robot.proactive_brain import BrainDecision, ToolCall
+    from desk_robot.simulator import SimulatedScene
+
+    prompts = []
+
+    async def decide(context, available_tools, *, turn_generation=0):
+        prompts.append(context)
+        if context["event"]["kind"] == "sound_clap" and not context.get("tool_results"):
+            assert "inspect" in available_tools
+            return BrainDecision(action="tool", turn_generation=turn_generation, tool_calls=(
+                ToolCall("clap-status", "inspect", {"target": "status"}, turn_generation),
+            ))
+        return BrainDecision(action="silence", turn_generation=turn_generation)
+
+    app = create_app(settings)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        runtime = app.state.runtime
+        pet = runtime.pet
+        hardware_policy = settings.model_copy(update={
+            "mode": "hardware", "voice_vision_tools_enabled": False,
+            "voice_memory_tools_enabled": False, "mic_enabled": mic_enabled,
+        })
+        pet.settings = runtime.conversation.settings = hardware_policy
+        runtime.multimodal = MultimodalOrchestrator(
+            hardware_policy, {}, SimulatedScene(), asyncio.Lock(),
+        )
+        pet.multimodal = runtime.conversation.multimodal = runtime.multimodal
+        runtime.conversation.chat.decide = decide
+        robot = settings.robots[0].id
+        pet.states[robot].enabled = True
+        pet.set_voice_monitor_ready(True)
+        awake_at = time.monotonic()
+        continuous_at = awake_at + 1000
+        clock = SimpleNamespace(
+            monotonic=lambda: awake_at, time=time.time, localtime=time.localtime,
+        )
+        for module in ("api", "pet", "pet_brain", "multimodal", "sleep_clock", "attention"):
+            monkeypatch.setattr(f"desk_robot.{module}.time", clock)
+        for module in ("pet", "pet_brain", "multimodal", "sleep_clock", "attention"):
+            monkeypatch.setattr(
+                f"desk_robot.{module}.continuous_monotonic", lambda: continuous_at,
+            )
+
+        async def report(kind):
+            response = await client.post(
+                f"/v1/pet/{robot}/sound-event",
+                headers={"Authorization": f"Bearer {tokens['DESK_ROBOT_TOOL_TOKEN']}"},
+                json={"kind": kind},
+            )
+            assert response.status_code == 200 and response.json()["admitted"]
+            if pet._speech_task is not None:
+                await asyncio.wait_for(pet._speech_task, timeout=2)
+
+        await report("whistle")
+        awake_at += min(gap, 7.483)
+        continuous_at += gap
+        pet._notify_sensor(robot, "touch_tap", received_at=awake_at,
+                           received_continuous_at=continuous_at)
+
+        def advance():
+            nonlocal awake_at, continuous_at
+            awake_at += delay
+            continuous_at += -.01 if stage == "rollback" else delay
+
+        if stage == "sqlite":
+            list_projects = runtime.memory.list_projects
+
+            def delayed_projects(*args, **kwargs):
+                result = list_projects(*args, **kwargs)
+                if len(prompts) == 2:
+                    advance()
+                return result
+
+            monkeypatch.setattr(runtime.memory, "list_projects", delayed_projects)
+        else:
+            head = runtime.coordinator.heads[robot]
+            read_status = head.status
+
+            async def delayed_status():
+                if len(prompts) == 2:
+                    advance()
+                    if stage == "replacement":
+                        runtime.multimodal.sensor_event(
+                            robot, "whistle", awake_at, received_continuous_at=continuous_at,
+                        )
+                return await read_status()
+
+            monkeypatch.setattr(head, "status", delayed_status)
+
+        await report("sound_clap")
+        assert prompts[0]["event"]["kind"] == "whistle"
+        assert len(prompts) == 1 + len(expected)
+        for index, (prompt, whistle_current) in enumerate(zip(prompts[1:], expected, strict=True)):
+            assert prompt["event"]["kind"] == "sound_clap"
+            assert prompt["event"]["source_category"] == "external_sound_report"
+            cues = prompt["interaction_cues"].split("; ")
+            assert "External sound report: sound_clap" in cues
+            assert "Physical sensor edge: touch_tap" in cues
+            assert ("External sound report: whistle" in cues) is whistle_current
+            if index:
+                assert prompt["tool_results"][0]["status"] == "observed"
+            if mic_enabled:
+                ages = {item["kind"]: item["age_ms"] for item in prompt["recent_sensor_events"]}
+                assert "sound_clap" in ages
+                if index and stage == "replacement":
+                    assert ages["whistle"] == 0  # Live sensor list, not the original ranked cue.
+                else:
+                    assert ("whistle" in ages) is whistle_current
+                if not index and whistle_current:
+                    assert ages["whistle"] == round(1000 * gap)
+        assert not runtime.conversation.speaker.spoken
+
+
+@pytest.mark.parametrize(('now', 'continuous', 'expected'), [
+    (20.0, 100.437499, {'fuel_gauge', 'sht41', 'dock_contacts'}),
+    (20.0, 100.4375, {'sht41', 'dock_contacts'}),
+    (20.0, 100.937499, {'sht41', 'dock_contacts'}),
+    (20.0, 100.9375, {'dock_contacts'}),
+    (20.4375, 100.0, {'sht41', 'dock_contacts'}),
+    (19.99, 100.0, {'dock_contacts'}),
+    (20.0, 99.99, {'dock_contacts'}),
+])
+def test_independent_original_aux_quantity_clock_projection(now, continuous, expected):
+    from desk_robot.sensor_event_contract import project_current_aux_quantities
+
+    receipt = {
+        'received_at': 20.0, 'received_continuous_at': 100.0,
+        'fuel_age_s': 0.0625, 'climate_age_s': 0.0625,
+        'data': {'fuel_gauge': {'soc_centi': 8200}, 'sht41': {'rh_centi': 4400},
+                 'dock_contacts': {'charging_verified': False}},
+    }
+    original = receipt['data'].copy()
+    projected, age_ms = project_current_aux_quantities(
+        receipt, now=now, now_continuous=continuous,
+    )
+    assert set(projected['data']) == expected
+    assert receipt['data'] == original
+    assert projected['received_at'] == receipt['received_at']
+    assert ('fuel_age_s' in projected) is ('fuel_gauge' in expected)
+    assert ('climate_age_s' in projected) is ('sht41' in expected)
+    if 'sht41' in expected:
+        assert age_ms < 1000
+    else:
+        assert age_ms is None

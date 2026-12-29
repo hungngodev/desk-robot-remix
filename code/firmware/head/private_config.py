@@ -19,7 +19,7 @@ MAX_TEMPLATE_DEPTH = 64
 _original_path = sys.path[:]
 try:
     sys.path.insert(0, str(ROOT / "laptop/src"))
-    from desk_robot.private_files import read_private_env
+    from desk_robot.private_files import is_head_token, read_private_env
 finally:
     sys.path[:] = _original_path
     del _original_path
@@ -159,10 +159,12 @@ def write_private_settings(root, relative, directory, config, parser):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--robot", required=True)
-    p.add_argument("--config", type=Path, default=ROOT / "config/fleet.example.toml")
+    p.add_argument("--config", type=Path, default=ROOT / "config/local.toml",
+                   help="Paired fleet (default: config/local.toml)")
     p.add_argument("--secrets", type=Path,
                    help="Private credentials file (default: local.env beside --config)")
-    p.add_argument("--board", choices=["cores3", "modular", "sense", "waveshare"], default="cores3")
+    p.add_argument("--board", choices=["cores3", "modular", "sense", "waveshare"], default="sense",
+                   help="Head board (default: sense)")
     p.add_argument("--aec-delay-ms", type=int, default=90,
                    help="Sense-only measured acoustic reference alignment (0..250ms)")
     p.add_argument("--continuous-audio", action="store_true",
@@ -206,7 +208,7 @@ def main():
     except (OSError, ValueError) as error:
         p.error(str(error))
     token = os.environ.get(name, values.get(name, ""))
-    if not re.fullmatch(r"[a-zA-Z0-9_-]{32,128}", token):
+    if not is_head_token(token):
         p.error("Generate local credentials first; the head token is missing/invalid")
     build, variant = {
         "cores3": ("xiaozhi", "desk-robot-core-s3"),

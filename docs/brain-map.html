@@ -1,0 +1,1295 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Desk Robot Remix — Brain Architecture Map</title>
+<style>
+  :root {
+    --bg: #0c1117;
+    --surface: #131b24;
+    --surface-2: #192431;
+    --border: #2a394b;
+    --text: #e6edf5;
+    --muted: #93a4b8;
+    --accent: #38bdf8;
+    --accent-soft: rgba(56, 189, 248, 0.14);
+    --ok: #34d399;
+    --ok-soft: rgba(52, 211, 153, 0.14);
+    --warn: #fbbf24;
+    --warn-soft: rgba(251, 191, 36, 0.14);
+    --danger: #f87171;
+    --danger-soft: rgba(248, 113, 113, 0.14);
+    --purple: #a78bfa;
+    --purple-soft: rgba(167, 139, 250, 0.14);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+  }
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) {
+      --bg: #f4f7fb;
+      --surface: #ffffff;
+      --surface-2: #eef3f9;
+      --border: #cfdbe8;
+      --text: #102033;
+      --muted: #516478;
+      --accent: #0284c7;
+      --accent-soft: rgba(2, 132, 199, 0.12);
+      --ok: #059669;
+      --ok-soft: rgba(5, 150, 105, 0.12);
+      --warn: #d97706;
+      --warn-soft: rgba(217, 119, 6, 0.12);
+      --danger: #dc2626;
+      --danger-soft: rgba(220, 38, 38, 0.11);
+      --purple: #7c3aed;
+      --purple-soft: rgba(124, 58, 237, 0.11);
+      --shadow: 0 10px 26px rgba(15, 23, 42, 0.08);
+    }
+  }
+  :root[data-theme="light"] {
+    --bg: #f4f7fb;
+    --surface: #ffffff;
+    --surface-2: #eef3f9;
+    --border: #cfdbe8;
+    --text: #102033;
+    --muted: #516478;
+    --accent: #0284c7;
+    --accent-soft: rgba(2, 132, 199, 0.12);
+    --ok: #059669;
+    --ok-soft: rgba(5, 150, 105, 0.12);
+    --warn: #d97706;
+    --warn-soft: rgba(217, 119, 6, 0.12);
+    --danger: #dc2626;
+    --danger-soft: rgba(220, 38, 38, 0.11);
+    --purple: #7c3aed;
+    --purple-soft: rgba(124, 58, 237, 0.11);
+    --shadow: 0 10px 26px rgba(15, 23, 42, 0.08);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+  }
+  .shell {
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 20px 20px 32px;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  .title-wrap h1 {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
+  .subtitle {
+    margin: 4px 0 0;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .badges {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .badge {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--muted);
+  }
+  .badge.ok { border-color: var(--ok); color: var(--ok); background: var(--ok-soft); }
+  .badge.warn { border-color: var(--warn); color: var(--warn); background: var(--warn-soft); }
+  button.theme-btn {
+    cursor: pointer;
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 5px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+  }
+  button.theme-btn:hover { border-color: var(--accent); }
+  .tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 10px;
+    margin-bottom: 16px;
+  }
+  .tab {
+    cursor: pointer;
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--muted);
+    font-family: var(--sans);
+    font-size: 13px;
+    font-weight: 600;
+    padding: 8px 13px;
+    border-radius: 8px;
+    transition: border-color 120ms, background 120ms, color 120ms;
+  }
+  .tab:hover { color: var(--text); border-color: var(--accent); }
+  .tab[aria-selected="true"] {
+    color: var(--text);
+    background: var(--accent-soft);
+    border-color: var(--accent);
+  }
+  .tab:focus-visible,
+  .theme-btn:focus-visible,
+  .node:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .workspace {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 340px;
+    gap: 16px;
+    align-items: start;
+  }
+  @media (max-width: 980px) {
+    .workspace { grid-template-columns: 1fr; }
+  }
+  .canvas-card, .inspector {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: var(--shadow);
+  }
+  .canvas-card {
+    padding: 14px;
+    overflow: hidden;
+  }
+  .canvas-hint {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--muted);
+    margin: 0 0 8px;
+  }
+  .svg-wrap {
+    width: 100%;
+    overflow-x: auto;
+  }
+  svg.diagram {
+    width: 100%;
+    min-width: 720px;
+    height: auto;
+    display: block;
+  }
+  .panel[hidden] { display: none; }
+  .inspector {
+    padding: 16px;
+    position: sticky;
+    top: 16px;
+  }
+  .inspector-kicker {
+    font-family: var(--mono);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--accent);
+    margin-bottom: 4px;
+  }
+  .inspector h2 {
+    margin: 0 0 8px;
+    font-size: 16px;
+    line-height: 1.25;
+  }
+  .inspector p {
+    margin: 0 0 12px;
+    font-size: 13px;
+    color: var(--text);
+  }
+  .kv {
+    display: grid;
+    grid-template-columns: 92px 1fr;
+    gap: 6px 10px;
+    font-size: 12px;
+    border-top: 1px solid var(--border);
+    padding-top: 10px;
+  }
+  .kv dt { color: var(--muted); font-family: var(--mono); }
+  .kv dd { margin: 0; font-family: var(--mono); word-break: break-word; }
+  .inspector ul {
+    margin: 10px 0 0;
+    padding-left: 16px;
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+  .inspector li { margin-bottom: 4px; }
+  .inspector code {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    background: var(--surface-2);
+    padding: 1px 5px;
+    border-radius: 4px;
+    color: var(--text);
+  }
+  .node { cursor: pointer; }
+  .node rect.box {
+    fill: var(--surface-2);
+    stroke: var(--border);
+    stroke-width: 1.5;
+    rx: 10;
+    transition: stroke 120ms, fill 120ms;
+  }
+  .node:hover rect.box { stroke: var(--accent); }
+  .node.active rect.box {
+    stroke: var(--accent);
+    stroke-width: 2.5;
+    fill: var(--accent-soft);
+  }
+  .node.tone-ok rect.box { stroke: var(--ok); }
+  .node.tone-ok.active rect.box { fill: var(--ok-soft); }
+  .node.tone-warn rect.box { stroke: var(--warn); }
+  .node.tone-warn.active rect.box { fill: var(--warn-soft); }
+  .node.tone-danger rect.box { stroke: var(--danger); }
+  .node.tone-danger.active rect.box { fill: var(--danger-soft); }
+  .node.tone-purple rect.box { stroke: var(--purple); }
+  .node.tone-purple.active rect.box { fill: var(--purple-soft); }
+  .node text.title {
+    fill: var(--text);
+    font-family: var(--sans);
+    font-size: 13px;
+    font-weight: 700;
+  }
+  .node text.sub {
+    fill: var(--muted);
+    font-family: var(--mono);
+    font-size: 10.5px;
+  }
+  .edge {
+    fill: none;
+    stroke: var(--muted);
+    stroke-width: 1.6;
+  }
+  .edge.accent { stroke: var(--accent); }
+  .edge.ok { stroke: var(--ok); }
+  .edge.warn { stroke: var(--warn); }
+  .edge.danger { stroke: var(--danger); }
+  .edge.purple { stroke: var(--purple); }
+  .edge.dash { stroke-dasharray: 5 4; }
+  .edge-label {
+    fill: var(--muted);
+    font-family: var(--mono);
+    font-size: 10px;
+  }
+  .arrow { fill: var(--muted); }
+  .arrow.accent { fill: var(--accent); }
+  .arrow.ok { fill: var(--ok); }
+  .arrow.warn { fill: var(--warn); }
+  .arrow.danger { fill: var(--danger); }
+  .arrow.purple { fill: var(--purple); }
+  .zone {
+    fill: none;
+    stroke: var(--border);
+    stroke-width: 1.4;
+    stroke-dasharray: 6 5;
+    rx: 12;
+  }
+  .zone.danger { stroke: var(--danger); }
+  .zone.ok { stroke: var(--ok); }
+  .zone-label {
+    fill: var(--muted);
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+  }
+  .zone-label.danger { fill: var(--danger); }
+  .zone-label.ok { fill: var(--ok); }
+  .footer-strip {
+    margin-top: 16px;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 10px;
+  }
+  .mini-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+    font-size: 12px;
+  }
+  .mini-card strong {
+    display: block;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--accent);
+    margin-bottom: 3px;
+  }
+  .mini-card span { color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header>
+    <div class="title-wrap">
+      <h1>Desk Robot Remix — Renovated Single-Pet Brain Map</h1>
+      <p class="subtitle">100% local open-source architecture · offline self-contained reference · click any node or use keyboard tabs (Arrow keys / Home / End)</p>
+    </div>
+    <div class="badges">
+      <span class="badge ok">100% Local · Zero Paid Cloud</span>
+      <span class="badge warn">motion_enabled=False on startup</span>
+      <span class="badge">pickup_authorized=False</span>
+      <button type="button" class="theme-btn" id="themeToggle" aria-label="Toggle color theme">Theme</button>
+    </div>
+  </header>
+
+  <div class="tabs" role="tablist" aria-label="Brain architecture views">
+    <button class="tab" role="tab" id="tab-loop" aria-selected="true" aria-controls="panel-loop" data-tab="loop">1. Live Loop &amp; Turn Flow</button>
+    <button class="tab" role="tab" id="tab-tools" aria-selected="false" aria-controls="panel-tools" data-tab="tools" tabindex="-1">2. 7 Active Tools</button>
+    <button class="tab" role="tab" id="tab-privacy" aria-selected="false" aria-controls="panel-privacy" data-tab="privacy" tabindex="-1">3. Privacy Fence &amp; Priority Ladder</button>
+    <button class="tab" role="tab" id="tab-cas" aria-selected="false" aria-controls="panel-cas" data-tab="cas" tabindex="-1">4. Standing-Intent CAS &amp; Forgetting</button>
+  </div>
+
+  <div class="workspace">
+    <main class="canvas-card">
+      <div class="canvas-hint">
+        <span id="viewCaption">Unified decision loop: all triggers converge on TurnState → PetBrain → 7 tools → outputs.</span>
+        <span style="font-family:var(--mono)">Single-pet first · file:// offline</span>
+      </div>
+
+      <!-- TAB 1: LIVE LOOP -->
+      <section class="panel" id="panel-loop" role="tabpanel" aria-labelledby="tab-loop">
+        <div class="svg-wrap">
+          <svg class="diagram" viewBox="0 0 880 430" aria-label="Live loop and unified turn flow diagram">
+            <rect class="zone ok" x="14" y="16" width="852" height="398"/>
+            <text class="zone-label ok" x="28" y="34">MAC LOCAL RUNTIME (NO PAID CLOUD APIs · ALIYUN-VOLCENGINE REMOVED)</text>
+
+            <!-- Connectors -->
+            <path class="edge" d="M180 98 L216 98"/>
+            <polygon class="arrow" points="216,98 208,93 208,103"/>
+
+            <path class="edge accent" d="M358 98 L394 98"/>
+            <polygon class="arrow accent" points="394,98 386,93 386,103"/>
+
+            <path class="edge accent" d="M556 98 L594 98"/>
+            <polygon class="arrow accent" points="594,98 586,93 586,103"/>
+
+            <!-- Model to Tools & back -->
+            <path class="edge purple" d="M694 140 L694 190"/>
+            <polygon class="arrow purple" points="694,190 689,182 699,182"/>
+            <text class="edge-label" x="702" y="170">TOOL_SCHEMAS</text>
+
+            <path class="edge purple dash" d="M594 232 L475 232 L475 142"/>
+            <polygon class="arrow purple" points="475,142 470,150 480,150"/>
+            <text class="edge-label" x="484" y="224">fresh gen-tagged ToolResult</text>
+
+            <!-- SQLite to PetBrain -->
+            <path class="edge ok" d="M286 205 L286 142"/>
+            <polygon class="arrow ok" points="286,142 281,150 291,150"/>
+            <text class="edge-label" x="200" y="178">2-step recall</text>
+
+            <!-- Outputs from PetBrain -->
+            <path class="edge accent" d="M430 140 L430 295 L188 295 L188 318"/>
+            <polygon class="arrow accent" points="188,318 183,310 193,310"/>
+
+            <path class="edge accent" d="M450 295 L415 295 L415 318"/>
+            <polygon class="arrow accent" points="415,318 410,310 420,310"/>
+
+            <!-- Approach tool to Coordinator -->
+            <path class="edge warn" d="M694 274 L694 318"/>
+            <polygon class="arrow warn" points="694,318 689,310 699,310"/>
+            <text class="edge-label" x="702" y="302">bounded step</text>
+
+            <!-- Playback receipt back -->
+            <path class="edge ok dash" d="M415 386 L415 404 L286 404 L286 276"/>
+            <polygon class="arrow ok" points="286,276 281,284 291,284"/>
+            <text class="edge-label" x="294" y="399">playback_completed_seq / outcome log</text>
+
+            <!-- P1 barge-in -->
+            <path class="edge danger" d="M98 205 L98 168 L286 168 L286 142"/>
+            <path class="edge danger" d="M180 238 L220 238"/>
+            <text class="edge-label" x="40" y="162" style="fill:var(--danger)">P1 kVadOnset preempt</text>
+
+            <!-- Nodes -->
+            <g class="node active" data-node="loop-inputs" tabindex="0" role="button" aria-label="Inputs node">
+              <rect class="box" x="28" y="56" width="152" height="84"/>
+              <text class="title" x="40" y="80">Inputs &amp; Triggers</text>
+              <text class="sub" x="40" y="99">voice-turn · camera</text>
+              <text class="sub" x="40" y="114">touch · body · room</text>
+              <text class="sub" x="40" y="129">activity · mac_attn</text>
+            </g>
+
+            <g class="node tone-danger" data-node="loop-bargein" tabindex="0" role="button" aria-label="Human barge-in and STOP node">
+              <rect class="box" x="28" y="205" width="152" height="68"/>
+              <text class="title" x="40" y="229">Barge-In / STOP</text>
+              <text class="sub" x="40" y="247">P0 STOP · P1 kVadOnset</text>
+              <text class="sub" x="40" y="262">mid-speech listen eyes</text>
+            </g>
+
+            <g class="node" data-node="loop-turnstate" tabindex="0" role="button" aria-label="TurnState node">
+              <rect class="box" x="216" y="56" width="142" height="84"/>
+              <text class="title" x="228" y="80">TurnState</text>
+              <text class="sub" x="228" y="99">turn_generation++</text>
+              <text class="sub" x="228" y="114">active_target</text>
+              <text class="sub" x="228" y="129">cancels in-flight</text>
+            </g>
+
+            <g class="node tone-ok" data-node="loop-memory" tabindex="0" role="button" aria-label="SQLite memory node">
+              <rect class="box" x="216" y="205" width="152" height="71"/>
+              <text class="title" x="228" y="229">Per-Pet SQLite</text>
+              <text class="sub" x="228" y="247">FTS5 + BM25 + ACT-R</text>
+              <text class="sub" x="228" y="262">CAS intents · ideas</text>
+            </g>
+
+            <g class="node" data-node="loop-petbrain" tabindex="0" role="button" aria-label="PetBrain node">
+              <rect class="box" x="394" y="56" width="162" height="84"/>
+              <text class="title" x="406" y="80">PetBrain</text>
+              <text class="sub" x="406" y="99">run_brain_turn()</text>
+              <text class="sub" x="406" y="114">privacy fence check</text>
+              <text class="sub" x="406" y="129">live constraints sync</text>
+            </g>
+
+            <g class="node tone-purple" data-node="loop-model" tabindex="0" role="button" aria-label="Model adapter node">
+              <rect class="box" x="594" y="56" width="248" height="84"/>
+              <text class="title" x="606" y="80">OllamaChat / SimulatedChat</text>
+              <text class="sub" x="606" y="99">model_endpoint_url</text>
+              <text class="sub" x="606" y="114">format: ollama | openai</text>
+              <text class="sub" x="606" y="129">shared BrainDecision contract</text>
+            </g>
+
+            <g class="node tone-purple" data-node="loop-tools" tabindex="0" role="button" aria-label="7 Active Tools node">
+              <rect class="box" x="594" y="190" width="248" height="84"/>
+              <text class="title" x="606" y="214">ActiveToolRegistry (7 Tools)</text>
+              <text class="sub" x="606" y="233">READ ||  look · inspect · recall</text>
+              <text class="sub" x="606" y="248">WRITE →  express · remind</text>
+              <text class="sub" x="606" y="263">         idea · approach</text>
+            </g>
+
+            <g class="node" data-node="loop-head" tabindex="0" role="button" aria-label="Head OLED and ExpressionStyle node">
+              <rect class="box" x="28" y="318" width="268" height="68"/>
+              <text class="title" x="40" y="341">Head OLED &amp; Mood LED</text>
+              <text class="sub" x="40" y="359">ExpressionStyle · NVS dr_expr</text>
+              <text class="sub" x="40" y="374">optional RGB separate from fault/mute</text>
+            </g>
+
+            <g class="node tone-ok" data-node="loop-speaker" tabindex="0" role="button" aria-label="Speaker and playback receipt node">
+              <rect class="box" x="312" y="318" width="250" height="68"/>
+              <text class="title" x="324" y="341">MAX98357A + Outcome Log</text>
+              <text class="sub" x="324" y="359">speaker_lock_for(device_id)</text>
+              <text class="sub" x="324" y="374">playback_completed_seq · 7d log</text>
+            </g>
+
+            <g class="node tone-warn" data-node="loop-body" tabindex="0" role="button" aria-label="Coordinator and WROOM body node">
+              <rect class="box" x="578" y="318" width="264" height="68"/>
+              <text class="title" x="590" y="341">Coordinator → WROOM32</text>
+              <text class="sub" x="590" y="359">pickup_authorized=False · &lt;1904 B</text>
+              <text class="sub" x="590" y="374">watchdog · cliff · auto-discovery</text>
+            </g>
+          </svg>
+        </div>
+      </section>
+
+      <!-- TAB 2: 7 ACTIVE TOOLS -->
+      <section class="panel" id="panel-tools" role="tabpanel" aria-labelledby="tab-tools" hidden>
+        <div class="svg-wrap">
+          <svg class="diagram" viewBox="0 0 880 430" aria-label="Seven active brain tools diagram">
+            <rect class="zone" x="18" y="18" width="406" height="392"/>
+            <text class="zone-label ok" x="32" y="38">CONCURRENT READ TOOLS (CANCELLED ON BARGE-IN)</text>
+
+            <rect class="zone" x="454" y="18" width="408" height="392"/>
+            <text class="zone-label" x="468" y="38">SERIAL WRITE TOOLS (ABORT IF turn_generation MOVES)</text>
+
+            <g class="node tone-ok active" data-node="tool-look" tabindex="0" role="button" aria-label="look tool">
+              <rect class="box" x="38" y="56" width="366" height="96"/>
+              <text class="title" x="56" y="80">1. look(focus?, question?)</text>
+              <text class="sub" x="56" y="98">freshness-checked XIAO JPEG / multimodal hub</text>
+              <text class="sub" x="56" y="114">requires active camera consent in hardware mode</text>
+              <text class="sub" x="56" y="130">returns: source, captured, received_at</text>
+              <text class="sub" x="56" y="144">invariants: verified_motion=False</text>
+            </g>
+
+            <g class="node tone-ok" data-node="tool-inspect" tabindex="0" role="button" aria-label="inspect tool">
+              <rect class="box" x="38" y="164" width="366" height="102"/>
+              <text class="title" x="56" y="188">2. inspect(target)</text>
+              <text class="sub" x="56" y="206">target: status | aux_status | pickup_status</text>
+              <text class="sub" x="56" y="222">read-only live WROOM / battery / room telemetry</text>
+              <text class="sub" x="56" y="238">live_context &amp; room_context consent enforced</text>
+              <text class="sub" x="56" y="254">grounds proactive speech in fresh sensor truth</text>
+            </g>
+
+            <g class="node tone-ok" data-node="tool-recall" tabindex="0" role="button" aria-label="recall tool">
+              <rect class="box" x="38" y="278" width="366" height="120"/>
+              <text class="title" x="56" y="302">3. recall(mode=search|read, scope?)</text>
+              <text class="sub" x="56" y="320">scope: all | memory | spatial (OpenClaw 2-step)</text>
+              <text class="sub" x="56" y="336">FTS5 + BM25 + ACT-R Petrov O(1) + spatial map</text>
+              <text class="sub" x="56" y="352">search → snippets + intents · read → full records</text>
+              <text class="sub" x="56" y="368">Q21: remote endpoints keep recall answer LOCAL</text>
+              <text class="sub" x="56" y="384">never leaks recalled text to remote prompts</text>
+            </g>
+
+            <g class="node tone-purple" data-node="tool-express" tabindex="0" role="button" aria-label="express tool">
+              <rect class="box" x="474" y="56" width="368" height="76"/>
+              <text class="title" x="492" y="82">4. express(mood, style_update?)</text>
+              <text class="sub" x="492" y="101">/api/face + POST /api/expression_style</text>
+              <text class="sub" x="492" y="117">persists compact timing in NVS dr_expr (Q32)</text>
+            </g>
+
+            <g class="node" data-node="tool-remind" tabindex="0" role="button" aria-label="remind tool">
+              <rect class="box" x="474" y="146" width="368" height="84"/>
+              <text class="title" x="492" y="172">5. remind(op=create|update|cancel|list)</text>
+              <text class="sub" x="492" y="191">directed request only · scope: private|shared</text>
+              <text class="sub" x="492" y="207">Q10: unverified edits/cancels need Mac confirm</text>
+              <text class="sub" x="492" y="221">Q11: neutral cue on bystander presence</text>
+            </g>
+
+            <g class="node" data-node="tool-idea" tabindex="0" role="button" aria-label="idea tool">
+              <rect class="box" x="474" y="244" width="368" height="70"/>
+              <text class="title" x="492" y="270">6. idea(op=save|revisit|retire)</text>
+              <text class="sub" x="492" y="289">expiring TTL thoughts · heartbeat revisit</text>
+              <text class="sub" x="492" y="304">zero obligation or motion authority (Q2/Q33)</text>
+            </g>
+
+            <g class="node tone-warn" data-node="tool-approach" tabindex="0" role="button" aria-label="approach tool">
+              <rect class="box" x="474" y="328" width="368" height="70"/>
+              <text class="title" x="492" y="354">7. approach(target, max_steps?)</text>
+              <text class="sub" x="492" y="373">spatial.plan_navigation → Coordinator.navigate</text>
+              <text class="sub" x="492" y="388">motion_enabled=True required · pickup_authorized=False</text>
+            </g>
+          </svg>
+        </div>
+      </section>
+
+      <!-- TAB 3: PRIVACY & PRIORITY -->
+      <section class="panel" id="panel-privacy" role="tabpanel" aria-labelledby="tab-privacy" hidden>
+        <div class="svg-wrap">
+          <svg class="diagram" viewBox="0 0 880 430" aria-label="Privacy fence and numeric priority ladder diagram">
+            <!-- Left: Priority Ladder -->
+            <rect class="zone" x="14" y="16" width="388" height="398"/>
+            <text class="zone-label" x="28" y="36">PIPECAT NUMERIC PRIORITY LADDER (LOWER = HIGHER)</text>
+
+            <g class="node tone-danger active" data-node="prio-p0" tabindex="0" role="button" aria-label="P0 STOP priority">
+              <rect class="box" x="30" y="58" width="356" height="66"/>
+              <text class="title" x="46" y="84">P0 · PRIORITY_STOP = 0</text>
+              <text class="sub" x="46" y="102">STOP / local fault / latch</text>
+              <text class="sub" x="46" y="116">immediate WROOM inhibit · cancels everything</text>
+            </g>
+
+            <g class="node tone-warn" data-node="prio-p1" tabindex="0" role="button" aria-label="P1 Human speech priority">
+              <rect class="box" x="30" y="140" width="356" height="66"/>
+              <text class="title" x="46" y="166">P1 · PRIORITY_HUMAN_SPEECH = 1</text>
+              <text class="sub" x="46" y="184">kVadOnset during idle or speaking</text>
+              <text class="sub" x="46" y="198">listen eyes + DMA flush + turn_generation++</text>
+            </g>
+
+            <g class="node" data-node="prio-p2" tabindex="0" role="button" aria-label="P2 Tool reply priority">
+              <rect class="box" x="30" y="222" width="356" height="66"/>
+              <text class="title" x="46" y="248">P2 · PRIORITY_TOOL_REPLY = 2</text>
+              <text class="sub" x="46" y="266">Active tool completion</text>
+              <text class="sub" x="46" y="280">delivered only if turn_generation still matches</text>
+            </g>
+
+            <g class="node tone-ok" data-node="prio-p3" tabindex="0" role="button" aria-label="P3 Initiative priority">
+              <rect class="box" x="30" y="304" width="356" height="90"/>
+              <text class="title" x="46" y="330">P3 · PRIORITY_INITIATIVE = 3</text>
+              <text class="sub" x="46" y="348">heartbeat · ideas · ambient observations</text>
+              <text class="sub" x="46" y="364">zero "prefer silence" bias · advisory focus</text>
+              <text class="sub" x="46" y="380">BehaviorConstraints inactive by default</text>
+            </g>
+
+            <!-- Right: Privacy Fence -->
+            <rect class="zone ok" x="424" y="16" width="442" height="206"/>
+            <text class="zone-label ok" x="438" y="36">LOOPBACK TRUST ZONE (127.0.0.1 / localhost / ::1)</text>
+
+            <g class="node tone-ok" data-node="priv-local" tabindex="0" role="button" aria-label="Local endpoint zone">
+              <rect class="box" x="440" y="54" width="410" height="84"/>
+              <text class="title" x="456" y="79">Local Ollama / OpenAI-Compat Endpoint</text>
+              <text class="sub" x="456" y="98">may receive working context, preferences,</text>
+              <text class="sub" x="456" y="114">habits, ideas, recall results, advisory focus</text>
+              <text class="sub" x="456" y="129">still zero raw audio/image archives stored</text>
+            </g>
+
+            <g class="node tone-ok" data-node="priv-q21" tabindex="0" role="button" aria-label="Q21 local recall answer">
+              <rect class="box" x="440" y="150" width="410" height="58"/>
+              <text class="title" x="456" y="174">Q21 · Local Recall Answer Path</text>
+              <text class="sub" x="456" y="192">stays on Mac SQLite even if endpoint is remote</text>
+            </g>
+
+            <!-- Fence Line -->
+            <line x1="424" y1="242" x2="866" y2="242" stroke="var(--danger)" stroke-width="2.5" stroke-dasharray="8 5"/>
+            <text class="zone-label danger" x="478" y="258">HARD OUTBOUND PRIVACY FENCE (redact_context_for_endpoint)</text>
+
+            <rect class="zone danger" x="424" y="268" width="442" height="146"/>
+            <g class="node tone-danger" data-node="priv-remote" tabindex="0" role="button" aria-label="Remote endpoint fenced zone">
+              <rect class="box" x="440" y="286" width="410" height="112"/>
+              <text class="title" x="456" y="311">Non-Loopback model_endpoint_url</text>
+              <text class="sub" x="456" y="330">STRIPPED: mac_attention_advisory · preferences</text>
+              <text class="sub" x="456" y="346">STRIPPED: habits · ideas · memories</text>
+              <text class="sub" x="456" y="362">STRIPPED: standing_intents · memory_recall</text>
+              <text class="sub" x="456" y="378">NO silent fallback · privacy_fenced = True</text>
+            </g>
+          </svg>
+        </div>
+      </section>
+
+      <!-- TAB 4: STANDING-INTENT CAS & FORGETTING -->
+      <section class="panel" id="panel-cas" role="tabpanel" aria-labelledby="tab-cas" hidden>
+        <div class="svg-wrap">
+          <svg class="diagram" viewBox="0 0 880 430" aria-label="Standing-intent CAS state machine and linked forgetting diagram">
+            <rect class="zone" x="14" y="16" width="852" height="254"/>
+            <text class="zone-label" x="28" y="36">STANDING-INTENT ATOMIC SQLITE CAS STATE MACHINE (BEGIN IMMEDIATE · attempt_id)</text>
+
+            <!-- Edges -->
+            <path class="edge accent" d="M168 108 L236 108"/>
+            <polygon class="arrow accent" points="236,108 228,103 228,113"/>
+            <text class="edge-label" x="176" y="100">claim</text>
+
+            <path class="edge dash" d="M236 130 L168 130"/>
+            <polygon class="arrow" points="168,130 176,125 176,135"/>
+            <text class="edge-label" x="174" y="144">release</text>
+
+            <path class="edge ok" d="M376 92 L464 72"/>
+            <polygon class="arrow ok" points="464,72 455,69 457,79"/>
+            <text class="edge-label" x="382" y="72">confirmed</text>
+
+            <path class="edge warn" d="M376 132 L464 152"/>
+            <polygon class="arrow warn" points="464,152 457,145 455,155"/>
+            <text class="edge-label" x="378" y="158">unconfirmed</text>
+
+            <path class="edge warn" d="M608 164 L668 164"/>
+            <polygon class="arrow warn" points="668,164 660,159 660,169"/>
+            <text class="edge-label" x="615" y="155">Q8 1× max</text>
+
+            <path class="edge" d="M98 152 L98 194"/>
+            <polygon class="arrow" points="98,194 93,186 103,186"/>
+            <text class="edge-label" x="106" y="178">deadline &lt;= now</text>
+
+            <path class="edge danger dash" d="M306 152 L306 218 L244 218"/>
+            <polygon class="arrow danger" points="244,218 252,213 252,223"/>
+            <text class="edge-label" x="314" y="206">cancel (armed|claimed|ambiguous)</text>
+
+            <!-- States -->
+            <g class="node active" data-node="cas-armed" tabindex="0" role="button" aria-label="armed state">
+              <rect class="box" x="34" y="84" width="134" height="68"/>
+              <text class="title" x="68" y="112">armed</text>
+              <text class="sub" x="50" y="130">attempt_id = NULL</text>
+            </g>
+
+            <g class="node tone-purple" data-node="cas-claimed" tabindex="0" role="button" aria-label="claimed state">
+              <rect class="box" x="236" y="84" width="140" height="68"/>
+              <text class="title" x="272" y="112">claimed</text>
+              <text class="sub" x="248" y="130">CAS attempt_id lock</text>
+            </g>
+
+            <g class="node tone-ok" data-node="cas-delivered" tabindex="0" role="button" aria-label="delivered state">
+              <rect class="box" x="464" y="48" width="160" height="58"/>
+              <text class="title" x="504" y="72">delivered</text>
+              <text class="sub" x="476" y="89">or armed if count&lt;max</text>
+            </g>
+
+            <g class="node tone-warn" data-node="cas-ambiguous" tabindex="0" role="button" aria-label="ambiguous state">
+              <rect class="box" x="464" y="130" width="144" height="68"/>
+              <text class="title" x="492" y="158">ambiguous</text>
+              <text class="sub" x="476" y="176">sent != confirmed</text>
+            </g>
+
+            <g class="node tone-warn" data-node="cas-checkin" tabindex="0" role="button" aria-label="discreet check-in">
+              <rect class="box" x="668" y="130" width="180" height="68"/>
+              <text class="title" x="688" y="156">1× check-in</text>
+              <text class="sub" x="682" y="175">checkin_count: 0 → 1</text>
+            </g>
+
+            <g class="node" data-node="cas-expired" tabindex="0" role="button" aria-label="expired state">
+              <rect class="box" x="34" y="194" width="106" height="58"/>
+              <text class="title" x="56" y="219">expired</text>
+              <text class="sub" x="48" y="236">terminal</text>
+            </g>
+
+            <g class="node tone-danger" data-node="cas-canceled" tabindex="0" role="button" aria-label="canceled state">
+              <rect class="box" x="152" y="194" width="92" height="58"/>
+              <text class="title" x="164" y="219">canceled</text>
+              <text class="sub" x="168" y="236">terminal</text>
+            </g>
+
+            <!-- Bottom: Linked Forgetting Cascade -->
+            <rect class="zone danger" x="14" y="286" width="852" height="128"/>
+            <text class="zone-label danger" x="28" y="306">LINKED FORGETTING CASCADE (forget_episode / forget_linked_context · "don't remember this")</text>
+
+            <path class="edge danger" d="M264 358 L314 358"/>
+            <polygon class="arrow danger" points="314,358 306,353 306,363"/>
+
+            <path class="edge danger" d="M472 358 L516 358"/>
+            <polygon class="arrow danger" points="516,358 508,353 508,363"/>
+
+            <path class="edge danger" d="M676 358 L712 358"/>
+            <polygon class="arrow danger" points="712,358 704,353 704,363"/>
+
+            <g class="node tone-danger" data-node="forget-trigger" tabindex="0" role="button" aria-label="forget trigger">
+              <rect class="box" x="28" y="324" width="236" height="68"/>
+              <text class="title" x="42" y="349">forget_episode / /forget</text>
+              <text class="sub" x="42" y="367">_forget_linked_context_tx()</text>
+              <text class="sub" x="42" y="382">single atomic transaction</text>
+            </g>
+
+            <g class="node tone-danger" data-node="forget-ideas" tabindex="0" role="button" aria-label="short_lived_ideas deleted">
+              <rect class="box" x="314" y="324" width="158" height="68"/>
+              <text class="title" x="328" y="349">short_lived_ideas</text>
+              <text class="sub" x="328" y="367">DELETE WHERE</text>
+              <text class="sub" x="328" y="382">source_event_id IN</text>
+            </g>
+
+            <g class="node tone-danger" data-node="forget-intents" tabindex="0" role="button" aria-label="standing_intents removed">
+              <rect class="box" x="516" y="324" width="160" height="68"/>
+              <text class="title" x="530" y="349">standing_intents</text>
+              <text class="sub" x="530" y="367">DELETE WHERE</text>
+              <text class="sub" x="530" y="382">source_event_id IN</text>
+            </g>
+
+            <g class="node tone-danger" data-node="forget-outcomes" tabindex="0" role="button" aria-label="interaction_outcomes cleared">
+              <rect class="box" x="712" y="324" width="142" height="68"/>
+              <text class="title" x="724" y="349">outcomes (7d)</text>
+              <text class="sub" x="724" y="367">cue = ''</text>
+              <text class="sub" x="724" y="382">feedback = NULL</text>
+            </g>
+          </svg>
+        </div>
+      </section>
+    </main>
+
+    <aside class="inspector" aria-live="polite">
+      <div class="inspector-kicker" id="insKicker">Live Loop · Selected Node</div>
+      <h2 id="insTitle">Inputs &amp; Triggers</h2>
+      <p id="insBody">Voice utterances, fresh camera changes, touch gestures, WROOM body state, room station readings, and scheduled activity all enter the same unified decision pipeline.</p>
+      <dl class="kv">
+        <dt>Source</dt><dd id="insSource">pet.py · pet_brain.py · api_pet_routes.py</dd>
+        <dt>Contract</dt><dd id="insContract">InteractionTurn(role, text, priority, active_target, is_directed)</dd>
+        <dt>Safety</dt><dd id="insSafety">motion_enabled=False on startup (Q7 L190553)</dd>
+      </dl>
+      <ul id="insBullets">
+        <li><code>pet_autostart_enabled=True</code> never arms motors.</li>
+        <li><code>deep_focus</code> and Mac attention are advisory only.</li>
+        <li>Zero <code>"prefer silence"</code> bias in proactive prompts.</li>
+      </ul>
+    </aside>
+  </div>
+
+  <div class="footer-strip">
+    <div class="mini-card">
+      <strong>Patterns Adopted</strong>
+      <span>OpenClaw (2-step recall, CAS, heartbeat) · Hermes Agent (typed schemas, unified endpoint) · ACT-R Petrov O(1) · Pipecat (priority 0–3) · Qwen/Gemini-Live (receipts &amp; barge-in) · Reachy Mini / Microduck (NVS ExpressionStyle).</span>
+    </div>
+    <div class="mini-card">
+      <strong>Default-Inactive Constraints</strong>
+      <span><code>BehaviorConstraints</code>: <code>backoff_enabled=False</code>, <code>dedup_window_s=0.0</code>, <code>max_utterance_chars=None</code>, <code>activity_interval_s=None</code>.</span>
+    </div>
+    <div class="mini-card">
+      <strong>Private &amp; Local Defaults</strong>
+      <span><code>fleet_text_auto_fanout_enabled=False</code> (Q41), <code>mac_attention_enabled=False</code> (Q15), 7-day metadata-only outcome history, zero raw audio/image archives.</span>
+    </div>
+    <div class="mini-card">
+      <strong>CLI Entrypoint</strong>
+      <span><code>desk-robot pet list | show | history | feedback | edit | apply | undo | reset-habits | reminders | turn</code> (+ Wave 2: <code>context | ideas | habits | forget | attention | constraints</code>).</span>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  var DETAILS = {
+    "loop-inputs": {
+      kicker: "Live Loop · Triggers",
+      title: "Inputs & Triggers",
+      body: "Signed voice turns (startToChat → forward_unified_turn() → POST /v1/pet/{id}/voice-turn), camera changes, touch, body telemetry, room station readings, opt-in Mac attention, and activity reconsideration converge into one turn model.",
+      source: "pet.py · api_pet_routes.py · desk_robot_bridge.py · install_overlay.py",
+      contract: "InteractionTurn(role, text, priority, active_target, is_directed)",
+      safety: "motion_enabled=False on startup (Q7 L190553) · HMAC tool-token auth on voice-turn",
+      bullets: [
+        "pet_autostart_enabled=True never arms motors.",
+        "mac_attention_enabled=False by default (Q15); manual override expires after 300 s.",
+        "Zero 'prefer silence' bias in proactive prompts."
+      ]
+    },
+    "loop-bargein": {
+      kicker: "Live Loop · Preemption",
+      title: "Barge-In / STOP",
+      body: "Human speech onset (kVadOnset) preempts active TTS and tools immediately, shifting head eyes to attentive listening even while speaking.",
+      source: "desk_robot_sense.cc · brain_arbiter.py · proactive_brain.py",
+      contract: "P0 STOP=0 · P1 HUMAN_SPEECH=1",
+      safety: "WROOM inhibits locally on STOP/fault; never waits on Mac",
+      bullets: [
+        "FaceWakeKind::kVadOnset fires during kDeviceStateSpeaking.",
+        "Loud non-speech impulse remains gated against false wake.",
+        "Late completions with old turn_generation are dropped."
+      ]
+    },
+    "loop-turnstate": {
+      kicker: "Live Loop · Fencing",
+      title: "TurnState",
+      body: "Tracks monotonic turn_generation, preserves active_target across barge-ins, and cancels obsolete in-flight tool tasks deterministically.",
+      source: "proactive_brain.py::TurnState",
+      contract: "advance() · on_stop() · on_human_speech_onset() · accept_result()",
+      safety: "Stale ToolResult values are rejected before delivery",
+      bullets: [
+        "Every tool call binds the active turn_generation.",
+        "cancel_inflight() terminates queued/running tool tasks.",
+        "active_target survives speech onset for smooth follow-ups."
+      ]
+    },
+    "loop-memory": {
+      kicker: "Live Loop · Storage",
+      title: "Per-Pet SQLite",
+      body: "Single local SQLite DB per robot with FTS5 + BM25 + ACT-R Petrov (2006) O(1) decay, atomic standing-intent CAS, expiring ideas, habits, and 7-day metadata outcomes.",
+      source: "memory.py::petrov_base_level_activation",
+      contract: "FTS5 + log(lag_1^-d + tail) · BEGIN IMMEDIATE CAS",
+      safety: "Zero raw audio, images, or full transcripts persisted",
+      bullets: [
+        "Whole-label matching keeps drawer 1 distinct from drawer 10.",
+        "Habits reset separately from character via reset-habits.",
+        "fleet_text_auto_fanout_enabled=False (Q41 private by default)."
+      ]
+    },
+    "loop-petbrain": {
+      kicker: "Live Loop · Orchestrator",
+      title: "PetBrain (run_brain_turn)",
+      body: "Single canonical loop for directed voice/CLI, live proactive (PetController._speak()), and simulation turns. Syncs live BehaviorConstraints, refreshes opt-in mac_attention, executes up to max_tool_rounds, checks privacy fence, and verifies permission before speaking.",
+      source: "pet_brain.py::run_brain_turn · pet.py",
+      contract: "BrainDecision(action, text, mood, tool_calls, turn_generation)",
+      safety: "Rechecks quiet hours, consent, timed silence, and stop state before speech",
+      bullets: [
+        "BehaviorConstraints sync live on startup, POST /constraints, and undo (all inactive by default).",
+        "Remote endpoints strip PRIVATE_CONTEXT_KEYS; zero legacy proactive_decision() path.",
+        "Outcome recorder stores cue/action/outcome metadata only."
+      ]
+    },
+    "loop-model": {
+      kicker: "Live Loop · Endpoint",
+      title: "OllamaChat / SimulatedChat",
+      body: "Single model_endpoint_url abstraction (ollama or openai format). Live and simulated adapters share the exact same BrainDecision and tool-schema contract (Q30).",
+      source: "speech_adapters.py · simulator.py · config.py",
+      contract: "decide(context, available_tools, turn_generation)",
+      safety: "No silent provider switching; zero paid cloud profiles",
+      bullets: [
+        "Default endpoint is loopback Ollama (port 11434).",
+        "aliyun-volcengine and paid SDK profiles removed.",
+        "Unavailable endpoint leaves reminders pending (Q35)."
+      ]
+    },
+    "loop-tools": {
+      kicker: "Live Loop · Dispatch",
+      title: "ActiveToolRegistry (7 Tools)",
+      body: "Runs read-only tools (look, inspect, recall) concurrently and write tools (express, remind, idea, approach) serially, aborting if turn_generation advances.",
+      source: "proactive_brain.py::ActiveToolRegistry · pet_brain.py",
+      contract: "TOOL_SCHEMAS (Hermes-style typed JSON schemas)",
+      safety: "approach never authorizes pickup (pickup_authorized=False)",
+      bullets: [
+        "inspect grounds proactive turns in fresh body/battery/room/aux telemetry.",
+        "remind requires turn.is_directed=True; approach requires motion_enabled=True.",
+        "Q21: recall answers stay local on remote endpoints."
+      ]
+    },
+    "loop-head": {
+      kicker: "Live Loop · Expression",
+      title: "Head OLED & Mood LED",
+      body: "XIAO ESP32S3 Sense runs autonomous offline blink/gaze driven by ExpressionStyle persisted in NVS namespace dr_expr. Optional RGB mood LED stays separate from privacy/fault LEDs.",
+      source: "face_eye_animator.hpp · robot_bridge.cc · desk_robot_sense.cc",
+      contract: "GET/POST /api/expression_style (dr_expr NVS)",
+      safety: "Zero prompts or personal history stored on head (Q32)",
+      bullets: [
+        "blink_cadence_s in [1.5, 12.0], gaze_curiosity in [0.0, 1.0].",
+        "Survives Mac delay/disconnect without unintended motion (Q26).",
+        "Mic-mute/privacy and fault LEDs always take highest priority."
+      ]
+    },
+    "loop-speaker": {
+      kicker: "Live Loop · Audio & Log",
+      title: "MAX98357A + Outcome Log",
+      body: "Per-device speaker_lock_for(device_id) isolates audio across pets while strictly serializing one head. KokoroHeadSpeaker snapshots and polls playback_completed_seq (handling uint32 wrap) to detect head-wide playback progress. Only a matching utterance receipt can confirm an individual reminder.",
+      source: "speech_adapters.py::KokoroHeadSpeaker · desk_robot_bridge.py · desk_robot_sense.cc",
+      contract: "playback_completed_seq in /api/status · 7-day outcome TTL",
+      safety: "Unconfirmed delivery becomes ambiguous (never blind repeat); bridge /speak stays physical_playback_verified=False",
+      bullets: [
+        "pet._speech_tasks[robot_id] replaces single global speech task.",
+        "Kokoro local TTS at 32 kHz MAX98357A output.",
+        "Brief outcome log holds 7 days of metadata only (Q14)."
+      ]
+    },
+    "loop-body": {
+      kicker: "Live Loop · Hardware Guard",
+      title: "Coordinator → WROOM32",
+      body: "Motion proposals enter Coordinator.navigate(). WROOM32 owns local cliff/obstacle stops, NC bumper, 250 ms drive pulse cap, 500/200 ms watchdogs, optional-accessory auto-discovery, and USB-only rearm.",
+      source: "controller.py · code/firmware/body/src/main.cpp",
+      contract: "<1904-byte UART JSON (kReplyCapacity=1904)",
+      safety: "HARDWARE_CUTOFF_QUALIFIED=0 · inhibit_unqualified_motor_cutoff()",
+      bullets: [
+        "Auto-discovers BMP280, APDS9960, MCP23017, INA226 with error isolation.",
+        "Exposed as a telemetry bitmask without crashing if absent.",
+        "Ordinary arm cannot clear a latch; only local USB rearm."
+      ]
+    },
+    "tool-look": {
+      kicker: "Active Tool 1 / 7 · Read",
+      title: "look(focus?, question?)",
+      body: "Inspects the freshest frame from the multimodal hub or head snapshot endpoint, enforcing hardware camera consent and freshness checks.",
+      source: "pet_brain.py::handle_look",
+      contract: "Read-only · runs concurrently with inspect and recall",
+      safety: "verified_motion=False · requires active camera consent",
+      bullets: [
+        "Yields immediately to P1 human speech onset.",
+        "No passive background media streaming to remote hosts."
+      ]
+    },
+    "tool-inspect": {
+      kicker: "Active Tool 2 / 7 · Read",
+      title: "inspect(target)",
+      body: "Reads live freshness-checked body, battery, room-station, or optional aux_status telemetry during proactive and directed turns without mutating robot state.",
+      source: "pet_brain.py::handle_inspect · proactive_brain.py",
+      contract: "target: status | aux_status | pickup_status (concurrent read-only)",
+      safety: "Enforces live_context and room_context consent; rejects stale cache",
+      bullets: [
+        "Replaces legacy proactive inspect branch inside one canonical loop.",
+        "Grounds truthfulness vetoes so claims match observed telemetry.",
+        "Cancels immediately if turn_generation advances on barge-in."
+      ]
+    },
+    "tool-recall": {
+      kicker: "Active Tool 3 / 7 · Read",
+      title: "recall(mode=search|read, scope?)",
+      body: "OpenClaw 2-step search-then-read retrieval against per-pet SQLite (FTS5 + BM25 + ACT-R Petrov O(1) decay) plus active standing intents and spatial sightings.",
+      source: "pet_brain.py::handle_recall · memory.py",
+      contract: "mode='search'|'read' · scope='all'|'memory'|'spatial'",
+      safety: "Q21: stays strictly local even on remote endpoints",
+      bullets: [
+        "Prevents prompt bloat by fetching snippets before full records.",
+        "scope='spatial' queries anchored sightings and historical scene context.",
+        "Excludes recalled memory text from subsequent remote prompts."
+      ]
+    },
+    "tool-express": {
+      kicker: "Active Tool 4 / 7 · Write",
+      title: "express(mood, style_update?)",
+      body: "Triggers immediate head face mood via /api/face and optionally persists compact ExpressionStyle timing preferences via POST /api/expression_style (NVS dr_expr).",
+      source: "pet_brain.py::handle_express · expression_policy.py",
+      contract: "mood: neutral | happy | thinking | surprised",
+      safety: "Cosmetic only — zero motion, capture, or speech authority",
+      bullets: [
+        "Head caches ExpressionStyle locally in NVS dr_expr (Q32).",
+        "Optional RGB LED mood link stays separate from fault/mute."
+      ]
+    },
+    "tool-remind": {
+      kicker: "Active Tool 5 / 7 · Write",
+      title: "remind(op=create|update|cancel|list)",
+      body: "Full CRUD for durable standing intents persisted in SQLite. Scoped to owning robot_id; survives restart and executes via atomic CAS delivery.",
+      source: "pet_brain.py::handle_remind · memory.py",
+      contract: "scope: private | shared · deadline_at optional",
+      safety: "Directed user requests only (turn.is_directed=True)",
+      bullets: [
+        "Q10: unverified later edits/cancels require Mac confirmation.",
+        "Q11: suspected bystander shows neutral cue on head.",
+        "Q6: uncertain identity keeps reminder open until established."
+      ]
+    },
+    "tool-idea": {
+      kicker: "Active Tool 6 / 7 · Write",
+      title: "idea(op=save|revisit|retire)",
+      body: "Stores, revisits on heartbeat, or retires short-lived expiring ideas without turning curiosity into obligations or permissions.",
+      source: "pet_brain.py::handle_idea · memory.py",
+      contract: "States: active | dismissed | expired",
+      safety: "Q2/Q33: zero obligation; never presented as witnessed fact",
+      bullets: [
+        "Linked to source_event_id for clean cascade forgetting.",
+        "Stripped on non-loopback model endpoints."
+      ]
+    },
+    "tool-approach": {
+      kicker: "Active Tool 7 / 7 · Write",
+      title: "approach(target, max_steps?)",
+      body: "Plans a safe desk route via spatial.plan_navigation() and calls bounded Coordinator.navigate() when motion is active, pose anchored, and route clear.",
+      source: "pet_brain.py::handle_approach · controller.py",
+      contract: "returns route_status, progress, pickup_authorized=False",
+      safety: "motion_enabled=True required · pickup is request-only",
+      bullets: [
+        "STOP, local fault, or moved object preempts immediately.",
+        "WROOM32 enforces cliff, bumper, and watchdog protections.",
+        "Never implies grasping or autonomous pickup."
+      ]
+    },
+    "prio-p0": {
+      kicker: "Priority Ladder · Tier 0",
+      title: "P0 · PRIORITY_STOP = 0",
+      body: "Highest numeric urgency. Immediate WROOM motor inhibit and full turn_state.on_stop() cancellation across all running tasks.",
+      source: "brain_arbiter.py · TurnState.on_stop()",
+      contract: "PRIORITY_STOP = 0 (strictly preempts 1, 2, 3)",
+      safety: "Rearm never auto-resumes movement",
+      bullets: ["Cannot be suppressed by preferences or character edits."]
+    },
+    "prio-p1": {
+      kicker: "Priority Ladder · Tier 1",
+      title: "P1 · PRIORITY_HUMAN_SPEECH = 1",
+      body: "Human speech onset (kVadOnset) immediately triggers head listening eyes, flushes speaker DMA, advances turn_generation, and cancels stale tool calls.",
+      source: "desk_robot_sense.cc · brain_arbiter.py",
+      contract: "PRIORITY_HUMAN_SPEECH = 1",
+      safety: "Active target preserved for uninterrupted follow-ups",
+      bullets: ["Works mid-speech during kDeviceStateSpeaking."]
+    },
+    "prio-p2": {
+      kicker: "Priority Ladder · Tier 2",
+      title: "P2 · PRIORITY_TOOL_REPLY = 2",
+      body: "Tool completions reply only if their turn_generation still equals TurnState.generation and consent/stop checks pass.",
+      source: "brain_arbiter.py · proactive_brain.py",
+      contract: "PRIORITY_TOOL_REPLY = 2",
+      safety: "Stale replies cannot resurrect canceled turns",
+      bullets: ["Prevents duplicate or out-of-order spoken answers."]
+    },
+    "prio-p3": {
+      kicker: "Priority Ladder · Tier 3",
+      title: "P3 · PRIORITY_INITIATIVE = 3",
+      body: "Ambient ideas, heartbeat revisits, and proactive observations. Never starves P0–P2 and ships with zero behavioral cages by default.",
+      source: "brain_arbiter.py · pet_proactive.py",
+      contract: "PRIORITY_INITIATIVE = 3",
+      safety: "Explicit quiet hours & timed silence still respected",
+      bullets: [
+        "deep_focus and mac_attention_advisory are advisory only.",
+        "BehaviorConstraints backoff_enabled=False by default."
+      ]
+    },
+    "priv-local": {
+      kicker: "Privacy Zone · Loopback",
+      title: "Local Loopback Endpoint",
+      body: "is_local_endpoint() allows only localhost, 127.0.0.1 and ::1. LAN names ending in .local receive the same privacy filtering as other remote destinations.",
+      source: "config.py::is_local_endpoint",
+      contract: "DEFAULT_MODEL_ENDPOINT_URL (loopback port 11434)",
+      safety: "No raw audio/image archives saved by default",
+      bullets: ["All SQLite files remain strictly local on the Mac."]
+    },
+    "priv-q21": {
+      kicker: "Privacy Zone · Q21 Rule",
+      title: "Q21 · Local Recall Answer Path",
+      body: "When a turn invokes recall or asks about saved local memory while configured for a remote endpoint, retrieval and answer stay strictly local on Mac SQLite.",
+      source: "pet_brain.py · docs/DECISIONS.md (Q21)",
+      contract: "Recalled text never enters subsequent remote prompts",
+      safety: "No chained leakage via tool traces or spoken readbacks",
+      bullets: ["Applies cleanly even with non-loopback endpoints."]
+    },
+    "priv-remote": {
+      kicker: "Privacy Fence · Remote Block",
+      title: "Non-Loopback Endpoint Fence",
+      body: "redact_context_for_endpoint() and pet_brain.py strip all personal keys before outbound calls and mark privacy_fenced=True.",
+      source: "proactive_brain.py::PRIVATE_CONTEXT_KEYS · pet_brain.py",
+      contract: "Stripped: mac_attention_advisory, preferences, habits, ideas, memories, standing_intents",
+      safety: "No silent fallback to alternate endpoints (Q35)",
+      bullets: [
+        "Also strips memory_recall, reminders, historical_context, mac_context.",
+        "If unreachable, due reminders remain pending honestly."
+      ]
+    },
+    "cas-armed": {
+      kicker: "CAS State · Initial",
+      title: "armed",
+      body: "Durable reminder waiting for a matching cue inside SQLite. Survives restarts; expires only if an explicit deadline_at passes.",
+      source: "memory.py::create_standing_intent",
+      contract: "state='armed', attempt_id=NULL",
+      safety: "Relevance checks cannot silently delete open reminders (Q12)",
+      bullets: ["Transitioned via claim_standing_intent() when cue matches."]
+    },
+    "cas-claimed": {
+      kicker: "CAS State · In-Flight Lock",
+      title: "claimed",
+      body: "Atomic BEGIN IMMEDIATE compare-and-swap lock keyed by unique attempt_id so concurrent loops never double-deliver the same reminder.",
+      source: "memory.py::claim_standing_intent",
+      contract: "WHERE id=? AND state='armed' AND deadline not passed",
+      safety: "Preempted delivery releases cleanly or becomes ambiguous",
+      bullets: ["On pre-send block/abort: release_standing_intent_claim()."]
+    },
+    "cas-delivered": {
+      kicker: "CAS State · Confirmed",
+      title: "delivered (or re-armed)",
+      body: "Reached only when playback is confirmed (sent and last_playback_confirmed). Multi-delivery reminders re-arm until delivery_count >= max_deliveries.",
+      source: "memory.py::mark_standing_intent_delivered",
+      contract: "Requires matching attempt_id & state='claimed'",
+      safety: "Transmitted bytes alone never count as confirmed delivery",
+      bullets: ["delivery_count increments atomically inside SQLite."]
+    },
+    "cas-ambiguous": {
+      kicker: "CAS State · Unconfirmed",
+      title: "ambiguous",
+      body: "Entered when bytes were sent without playback confirmation, or delivery threw/cancelled mid-flight. Never blindly repeats the reminder.",
+      source: "memory.py::mark_standing_intent_ambiguous",
+      contract: "state='ambiguous' (preserved across restarts)",
+      safety: "Q8: allows at most one discreet check-in",
+      bullets: ["Visible in pet show / pet reminders for operator clarity."]
+    },
+    "cas-checkin": {
+      kicker: "CAS Action · Q8 Discreet Check-In",
+      title: "Max-1 Discreet Check-In",
+      body: "check_ambiguous_standing_intents() atomically flips checkin_count from 0 to 1 before asking 'Did you catch my earlier reminder?'.",
+      source: "pet_brain.py · memory.py::record_standing_intent_checkin",
+      contract: "WHERE id=? AND state='ambiguous' AND checkin_count=0",
+      safety: "Guaranteed at-most-once even across concurrent ticks",
+      bullets: ["Recorded as outcome cue reminder:ambiguous_checkin."]
+    },
+    "cas-expired": {
+      kicker: "CAS State · Terminal",
+      title: "expired",
+      body: "Entered when an explicit deadline_at <= now while still armed. Reminders without deadlines never auto-expire.",
+      source: "memory.py::expire_due_intents",
+      contract: "state='expired' (terminal)",
+      safety: "Explicit deadlines are strictly honored (Q12)",
+      bullets: ["Never blocks unrelated reminders or turns."]
+    },
+    "cas-canceled": {
+      kicker: "CAS State · Terminal",
+      title: "canceled",
+      body: "Terminal state reachable from armed, claimed, or ambiguous via operator API/CLI or authorized cancel.",
+      source: "memory.py::cancel_standing_intent",
+      contract: "state='canceled', attempt_id=NULL",
+      safety: "Q10: unverified later voice cancels require Mac confirm",
+      bullets: ["Cannot cancel an already delivered/expired reminder (HTTP 409)."]
+    },
+    "forget-trigger": {
+      kicker: "Linked Forgetting · Entry",
+      title: "forget_episode / /forget",
+      body: "Triggered by 'don't remember this', 'keep this between us', forget_episode(), or POST /v1/pet/{id}/forget. Confirms without repeating private content (Q13).",
+      source: "memory.py::_forget_linked_context_tx · api_pet_routes.py",
+      contract: "Atomic BEGIN IMMEDIATE cascade by event_ids",
+      safety: "Q24: deleting memory backing shared reminder pauses it",
+      bullets: ["Returns counts: ideas_deleted, intents_removed, outcomes_cleared."]
+    },
+    "forget-ideas": {
+      kicker: "Linked Forgetting · Cascade 1/3",
+      title: "short_lived_ideas",
+      body: "Deletes every expiring idea linked to the forgotten source_event_id so stale thoughts cannot resurface on heartbeat.",
+      source: "memory.py::_forget_linked_context_tx",
+      contract: "DELETE FROM short_lived_ideas WHERE source_event_id IN (...)",
+      safety: "Immediate purge inside the same SQLite transaction",
+      bullets: ["Scoped strictly to robot_id."]
+    },
+    "forget-intents": {
+      kicker: "Linked Forgetting · Cascade 2/3",
+      title: "standing_intents",
+      body: "Removes standing intents whose source_event_id matches the forgotten conversation event so private requests are never reminded later.",
+      source: "memory.py::_forget_linked_context_tx",
+      contract: "DELETE FROM standing_intents WHERE source_event_id IN (...)",
+      safety: "Prevents post-forget reminder leaks",
+      bullets: ["Scoped strictly to robot_id."]
+    },
+    "forget-outcomes": {
+      kicker: "Linked Forgetting · Cascade 3/3",
+      title: "interaction_outcomes (7d)",
+      body: "Clears cue and feedback text on matching 7-day outcome rows while keeping schema integrity intact.",
+      source: "memory.py::_forget_linked_context_tx",
+      contract: "UPDATE interaction_outcomes SET cue='', feedback=NULL",
+      safety: "Zero forgotten content survives in outcome history",
+      bullets: ["Applies across all linked event_ids in one commit."]
+    }
+  };
+
+  var CAPTIONS = {
+    loop: "Unified decision loop: all triggers converge on TurnState → PetBrain → 7 tools → outputs.",
+    tools: "7 canonical active tools: 3 concurrent reads (look, inspect, recall) + 4 serial writes (express, remind, idea, approach).",
+    privacy: "Pipecat numeric priority ladder (0 > 1 > 2 > 3) and hard remote-URL privacy fence with Q21 local recall.",
+    cas: "Atomic SQLite CAS state machine for standing intents and single-transaction linked forgetting cascade."
+  };
+
+  var DEFAULT_NODE = {
+    loop: "loop-inputs",
+    tools: "tool-look",
+    privacy: "prio-p0",
+    cas: "cas-armed"
+  };
+
+  var tabs = Array.prototype.slice.call(document.querySelectorAll('[role="tab"]'));
+  var panels = Array.prototype.slice.call(document.querySelectorAll('[role="tabpanel"]'));
+  var nodes = Array.prototype.slice.call(document.querySelectorAll('.node[data-node]'));
+
+  function renderDetails(id) {
+    var d = DETAILS[id];
+    if (!d) return;
+    document.getElementById("insKicker").textContent = d.kicker;
+    document.getElementById("insTitle").textContent = d.title;
+    document.getElementById("insBody").textContent = d.body;
+    document.getElementById("insSource").textContent = d.source;
+    document.getElementById("insContract").textContent = d.contract;
+    document.getElementById("insSafety").textContent = d.safety;
+    var ul = document.getElementById("insBullets");
+    while (ul.firstChild) ul.removeChild(ul.firstChild);
+    d.bullets.forEach(function (text) {
+      var li = document.createElement("li");
+      li.textContent = text;
+      ul.appendChild(li);
+    });
+    nodes.forEach(function (n) {
+      n.classList.toggle("active", n.getAttribute("data-node") === id);
+    });
+  }
+
+  function activateTab(tabKey, focusTab) {
+    tabs.forEach(function (t) {
+      var active = t.getAttribute("data-tab") === tabKey;
+      t.setAttribute("aria-selected", active ? "true" : "false");
+      t.setAttribute("tabindex", active ? "0" : "-1");
+      if (active && focusTab) t.focus();
+    });
+    panels.forEach(function (p) {
+      p.hidden = p.id !== "panel-" + tabKey;
+    });
+    document.getElementById("viewCaption").textContent = CAPTIONS[tabKey] || "";
+    renderDetails(DEFAULT_NODE[tabKey]);
+  }
+
+  tabs.forEach(function (tab, idx) {
+    tab.addEventListener("click", function () {
+      activateTab(tab.getAttribute("data-tab"), false);
+    });
+    tab.addEventListener("keydown", function (ev) {
+      var next = null;
+      if (ev.key === "ArrowRight") next = (idx + 1) % tabs.length;
+      else if (ev.key === "ArrowLeft") next = (idx - 1 + tabs.length) % tabs.length;
+      else if (ev.key === "Home") next = 0;
+      else if (ev.key === "End") next = tabs.length - 1;
+      if (next !== null) {
+        ev.preventDefault();
+        activateTab(tabs[next].getAttribute("data-tab"), true);
+      }
+    });
+  });
+
+  nodes.forEach(function (node) {
+    var id = node.getAttribute("data-node");
+    node.addEventListener("click", function () { renderDetails(id); });
+    node.addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        renderDetails(id);
+      }
+    });
+  });
+
+  var root = document.documentElement;
+  document.getElementById("themeToggle").addEventListener("click", function () {
+    var cur = root.getAttribute("data-theme");
+    if (!cur) {
+      cur = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+    }
+    root.setAttribute("data-theme", cur === "dark" ? "light" : "dark");
+  });
+
+  renderDetails("loop-inputs");
+})();
+</script>
+</body>
+</html>

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from desk_robot.config import ModelEndpointConfig
 from desk_robot.conversation import Conversation, KokoroHeadSpeaker, OllamaChat
 from desk_robot.simulator import SimulatedSpeaker
 from desk_robot.streamed_ollama import join_spoken_segments, ollama_speech_segments
@@ -65,15 +66,17 @@ async def test_streamed_speech_never_relabels_tool_or_nonassistant_content(frame
 
 
 async def test_actual_ollama_http_stream_is_sentence_incremental():
-    settings = SimpleNamespace(ollama_url="http://ollama.local:23174", ollama_model="desk-text")
+    settings = SimpleNamespace(
+        model_endpoint=ModelEndpointConfig(url="http://ollama.local:23174", model="desk-text"),
+    )
     history = [{"role": "system", "content": "Reply briefly."}, {"role": "user", "content": "Hi!"}]
     seen = []
 
     def respond(request):
         assert request.method == "POST"
-        assert str(request.url) == f"{settings.ollama_url}/api/chat"
+        assert str(request.url) == f"{settings.model_endpoint.url}/api/chat"
         payload = json.loads(request.content)
-        assert payload["model"] == settings.ollama_model
+        assert payload["model"] == settings.model_endpoint.model
         assert payload["messages"] == history
         assert payload["stream"] is True and payload["think"] is False
         seen.append("request")
@@ -301,7 +304,7 @@ async def test_retired_group_streams_leave_room_for_an_operator(settings, monkey
             assert not await asyncio.wait_for(invite(), 1)
         with pytest.raises(RuntimeError, match="cleanup pending"):
             await asyncio.wait_for(c.run(ids, "another", 1), 1)
-        assert invitations == [True] and c._group_budget.remaining(2) == 4
+        assert invitations == [True]
         assert not c.session_lock.locked() and not closed
     finally:
         release.set()
@@ -516,81 +519,98 @@ async def test_ollama_proactive_uses_real_json_schema_and_one_model_call():
         payload = json.loads(request.content)
         captured.append(payload)
         return httpx.Response(200, json={
-            "message": {"role": "assistant", "content": json.dumps({
-                "action": "inspect", "text": "", "tool": "status"
-            })}
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "function": {"name": "inspect", "arguments": {"target": "status"}},
+                }],
+            },
         })
 
+    from desk_robot.proactive_brain import ACTIVE_TOOLS
+
     settings = SimpleNamespace(
-        ollama_url="http://ollama.local:11434",
-        ollama_model="local",
+        model_endpoint=ModelEndpointConfig(url="http://127.0.0.1:11434", model="local"),
     )
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(handle)
     ) as client:
-        result = await OllamaChat(settings, client).proactive_decision([
-            {"role": "system", "content": "Private pet initiative policy"},
-            {"role": "user", "content": "Fresh authenticated sensor change"},
-        ])
-    assert result == {"action": "inspect", "text": "", "tool": "status"}
+        result = await OllamaChat(settings, client).decide(
+            {"robot_id": "robot-01", "role": "observation", "text": "Fresh sensor change"},
+            ACTIVE_TOOLS,
+            turn_generation=3,
+        )
+    assert result.action == "tool"
+    assert len(result.tool_calls) == 1
+    assert result.tool_calls[0].name == "inspect"
+    assert result.tool_calls[0].arguments == {"target": "status"}
+    assert result.turn_generation == 3
     assert len(captured) == 1
     query = captured[0]
-    assert query["format"]["properties"]["tool"]["enum"] == [
-        "none", "status", "aux_status"
-    ]
-    assert "drive" not in str(query["format"])
+    sent_tools = {t["function"]["name"] for t in query["tools"]}
+    assert sent_tools == set(ACTIVE_TOOLS)
+    assert "drive" not in sent_tools
     assert query["stream"] is False
     assert query["think"] is False
     assert query["messages"][0]["role"] == "system"
     assert query["messages"][1]["role"] == "user"
 
 
-@pytest.mark.parametrize("output", [
-    {"action": "inspect", "text": "Run motor!", "tool": "status"},
-    {"action": "inspect", "text": "", "tool": "drive"},
-    {"action": "speak", "text": "", "tool": "none"},
-    {"action": "silence", "text": "Something!", "tool": "none"},
-    {"action": "speak", "text": "Okay", "tool": "aux_status"},
-    {"action": "silence", "text": "", "tool": "drive"},
-    {"action": "speak", "text": "X" * 201, "tool": "none"},
+@pytest.mark.parametrize("message_payload", [
+    {"content": None},
+    {"content": 42},
+    {"content": json.dumps({"action": "drive", "text": "go"})},
+    {"content": json.dumps({"action": "speak", "text": 123})},
+    {"content": json.dumps([1, 2, 3])},
+    {"content": "", "tool_calls": "not-a-list"},
+    {"content": "", "tool_calls": [{"function": {"name": "drive", "arguments": {}}}]},
+    {"content": "", "tool_calls": [{"function": {"name": "inspect", "arguments": "bad-json"}}]},
 ])
-async def test_ollama_proactive_refuses_invalid_actions_and_tool_requests(output):
+async def test_ollama_proactive_refuses_invalid_actions_and_tool_requests(message_payload):
+    from desk_robot.proactive_brain import ACTIVE_TOOLS
+
     def handle(request):
-        return httpx.Response(200, json={
-            "message": {"content": json.dumps(output)}
-        })
+        return httpx.Response(200, json={"message": message_payload})
 
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(handle)
     ) as client:
         chat = OllamaChat(SimpleNamespace(
-            ollama_url="http://ollama.local:11434",
-            ollama_model="local",
+            model_endpoint=ModelEndpointConfig(url="http://ollama.local:11434", model="local"),
         ), client)
-        with pytest.raises(RuntimeError, match="Invalid proactive model decision"):
-            await chat.proactive_decision([
-                {"role": "user", "content": "A genuine visual change"}
-            ])
+        with pytest.raises(RuntimeError):
+            await chat.decide(
+                {"robot_id": "robot-01", "role": "observation", "text": "A genuine visual change"},
+                ACTIVE_TOOLS,
+            )
 
 
 @pytest.mark.parametrize(
     "raw_json",
     [
-        '{"action":"silence","action":"speak","text":"hi","tool":"none"}',
-        '{"action":"silence","text":"NaN","tool":"none","extra":NaN}',
+        '{"action":"silence","action":"speak","text":"hi"}',
+        '{"action":"silence","text":"NaN","extra":NaN}',
     ],
 )
 async def test_ollama_proactive_refuses_duplicate_keys_and_nonfinite_json(raw_json):
+    from desk_robot.proactive_brain import ACTIVE_TOOLS
+
     def handle(request):
         return httpx.Response(200, json={"message": {"content": raw_json}})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         chat = OllamaChat(
-            SimpleNamespace(ollama_url="http://ollama.local:11434", ollama_model="local"),
+            SimpleNamespace(
+                model_endpoint=ModelEndpointConfig(url="http://ollama.local:11434", model="local"),
+            ),
             client,
         )
-        with pytest.raises(RuntimeError, match="Malformed proactive model decision"):
-            await chat.proactive_decision([{"role": "user", "content": "A genuine visual change"}])
+        with pytest.raises(RuntimeError, match="Malformed model decision"):
+            await chat.decide(
+                {"robot_id": "robot-01", "role": "observation", "text": "A genuine visual change"},
+                ACTIVE_TOOLS,
+            )
 
 
 async def test_existing_xiaozhi_speaker_keeps_human_barge_distinct_from_operator_quiet(
@@ -853,9 +873,13 @@ async def test_group_stream_does_not_complete_a_punctuation_only_turn(
         async def interrupt(self, _robot):
             pass
 
+    from desk_robot.config import ModelEndpointConfig
+
     ids = ["robot-01", "robot-02"]
     store = MemoryStore(tmp_path, ids)
-    model = SimpleNamespace(ollama_url="http://ollama.local:11434", ollama_model="local")
+    model = SimpleNamespace(
+        model_endpoint=ModelEndpointConfig(url="http://ollama.local:11434", model="local"),
+    )
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         c = Conversation(settings, OllamaChat(model, client), Speaker(), memory=store)
         if expected:
@@ -952,7 +976,7 @@ async def test_failed_ollama_terminal_aborts_head_and_keeps_only_sent_private_te
 
     store = MemoryStore(tmp_path, [robot.id for robot in settings.robots])
     model_settings = SimpleNamespace(
-        ollama_url="http://ollama.local:11434", ollama_model="qwen3",
+        model_endpoint=ModelEndpointConfig(url="http://ollama.local:11434", model="qwen3"),
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         chat = OllamaChat(model_settings, client)

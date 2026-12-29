@@ -26,7 +26,7 @@ CODE = ROOT / "code"
 
 
 def steps(suite: str, build: Path) -> list[tuple[str, list[str], Path, int]]:
-    if suite not in ("python", "body", "wroom", "sense", "room", "dock", "all"):
+    if suite not in ("python", "body", "wroom", "sense", "room", "dock", "virtual", "all"):
         raise ValueError("Unknown verification suite")
     jobs: list[tuple[str, list[str], Path, int]] = []
     if suite in ("python", "all"):
@@ -59,12 +59,12 @@ def steps(suite: str, build: Path) -> list[tuple[str, list[str], Path, int]]:
                              str(CODE / "firmware/body"), "-e", env],
              ROOT, 900)
             for env in (
-                "esp32_full", "esp32_full_pulse_reversed_lab",
-                "esp32_full_interaction_lab", "esp32_full_haptic_lab",
-                "esp32_full_shunt_lab",
-                "esp32_dc_full", "esp32_dc_watchdog_lab",
-                "esp32_dc_integrated_lab", "esp32_servo_center_bench",
-                "esp32_stepper", "esp32dev", "esp32_vl53l0x_bench",
+                "esp32_stepper",
+                "esp32_full",
+                "esp32_dc_full",
+                "esp32_vl53l0x_bench",
+                "esp32_servo_center_bench",
+                "esp32dev",
             )
         ]
     if suite in ("sense", "all"):
@@ -82,11 +82,7 @@ def steps(suite: str, build: Path) -> list[tuple[str, list[str], Path, int]]:
             (f"room-{env}", ["pio", "run", "-d",
                              str(CODE / "firmware/room_station"), "-e", env],
              ROOT, 900)
-            for env in ("feather_nrf52840_room_bench",
-                        "feather_nrf52840_room_full",
-                        "feather_nrf52840_room_bench_thermal",
-                        "feather_nrf52840_room_full_thermal",
-                        "xiao_nrf52840_room_bench",
+            for env in ("xiao_nrf52840_room_bench",
                         "xiao_nrf52840_room_full")
         ]
     if suite in ("dock", "all"):
@@ -95,6 +91,40 @@ def steps(suite: str, build: Path) -> list[tuple[str, list[str], Path, int]]:
                                 str(CODE / "firmware/dock"), "-e",
                                 f"bench_nano_dock_{num:02d}"], ROOT, 600)
             for num in range(1, 6)
+        ]
+    if suite == "virtual":
+        phases = [
+            "tests/test_phase1_brain_reconciliation.py",
+            "tests/test_phase2_virtual_pet.py",
+            "tests/test_phase3_voice_and_initiative.py",
+            "tests/test_phase4_tools_and_memory.py",
+            "tests/test_phase5_virtual_desk_and_handoff.py",
+            "tests/test_phase6_device_interfaces_and_docs.py",
+            "tests/test_phase7_virtual_sessions.py",
+            "tests/test_virtual_dashboard.py",
+            "tests/test_mac_voice.py",
+        ]
+        jobs += [
+            (
+                "virtual-sessions",
+                [
+                    sys.executable, "-m", "pytest", "-q", "-ra",
+                    *phases,
+                ],
+                CODE,
+                300,
+            ),
+            (
+                "virtual-lint",
+                [
+                    sys.executable, "-m", "ruff", "check", "--no-cache",
+                    "laptop/src",
+                    *phases,
+                    "scripts/verify_system.py",
+                ],
+                CODE,
+                120,
+            ),
         ]
     return jobs
 
@@ -193,8 +223,9 @@ def run(name: str, argv: list[str], cwd: Path, timeout: int) -> dict:
         "elapsed_s": None, "output_tail": "",
     }
     env = {**_verification_git_env(), "PYTHONUNBUFFERED": "1"}
-    if name == "python-tests":
+    if name in ("python-tests", "virtual-sessions"):
         env.pop("PYTEST_ADDOPTS", None)
+    if name == "python-tests":
         try:
             fixture_errors = required_upstream_fixture_errors()
         except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -263,17 +294,24 @@ def source_snapshot() -> dict:
             (ROOT / name).exists() or (ROOT / name).is_symlink()
             for name in tracked
         )
-        # Mirror CI's root sentinels and 400-file conservative floor.
+        # Mirror CI's root sentinels and 350-file conservative floor.
         # A valid-looking commit can still refer to a truncated Git tree.
         directories = (".agent3d", ".github", "code", "docs")
         files = (".gitignore", "AGENTS.md", "LICENSE", "README.md",
+                 "THIRD_PARTY_NOTICES.md",
                  "code/firmware/body/include/BodyPins.h",
                  "code/firmware/head/sense/config.h",
                  "code/laptop/src/desk_robot/handling.py",
+                 "docs/README.md",
+                 "docs/PRODUCT.md",
+                 "docs/BRAIN.md",
+                 "docs/HARDWARE.md",
+                 "docs/DECISIONS.md",
                  "docs/hardware/full-feature-plan.json",
-                 "docs/records/verification.md")
+                 "docs/hardware/wiring.md",
+                 "docs/records/physical-trials.csv")
         snapshot["root_tree_intact"] = (
-            len(tracked) >= 400
+            len(tracked) >= 350
             and tracked_present
             and all((ROOT / name).is_dir() for name in directories)
             and all((ROOT / name).is_file() for name in files)
@@ -414,7 +452,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--suite",
-        choices=["python", "body", "wroom", "sense", "room", "dock", "all"],
+        choices=["python", "body", "wroom", "sense", "room", "dock", "virtual", "all"],
         default="body",
     )
     parser.add_argument("--report", type=Path,

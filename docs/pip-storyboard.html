@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>Pip • What happens tomorrow?</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0c1117;color:#e6edf5;font:16px/1.5 system-ui,sans-serif}
+main{max-width:1060px;margin:auto;padding:3.7vw 24px}
+header,footer,.nav{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+header,footer{color:#aac0d4;font-size:13px}
+h1{font-size:clamp(32px,4.6vw,56px);line-height:1.1;letter-spacing:-.044em;margin:28px 0 10px}
+h2{font-size:20px;margin:0 0 4px}
+p{margin:0;color:#bbcad9}
+small,.label{font:600 12px/1.4 ui-monospace,monospace;letter-spacing:.09em;text-transform:uppercase;color:#7dd3fc}
+button{border:1px solid #3a4b60;border-radius:10px;background:transparent;cursor:pointer;color:#dce7f8;font:inherit;text-align:left;padding:10px 14px}
+button:hover{background:#1c3042}
+button:focus-visible{outline:3px solid #fbbf24;outline-offset:3px}
+button[aria-pressed=true]{background:#153343;color:#b7eeff;border-color:#65c8f1}
+.choices,.time,.stage,.notes{display:grid;gap:12px}
+.choices{grid-template-columns:repeat(3,1fr);margin:10px 0 22px}
+.choices span{display:block;color:#bdd0de;font-size:13px;margin-top:4px}
+.time{grid-template-columns:repeat(4,1fr);margin:26px 0 12px}
+.time button{text-align:center;font-size:14px}
+.stage{grid-template-columns:36% 1fr;border-radius:18px;overflow:hidden;background:#131e29;border:1px solid #31404e;align-items:center;margin-bottom:24px}
+.art{background:#122a36;display:grid;place-items:center;height:100%}
+svg{width:100%;max-height:256px}
+.copy{padding:24px 24px 24px 12px}
+blockquote{font-size:clamp(20px,2.35vw,28px);letter-spacing:-.02em;font-weight:600;line-height:1.27;margin:12px 0 14px}
+.notes{grid-template-columns:1fr 1fr;margin:0 0 24px}
+article{border-top:1px solid #375267;padding-top:10px}
+article p{margin-top:7px;font-size:15px}
+footer{border-top:1px solid #375267;padding:16px 0}
+footer button{padding:6px 14px}
+#state{color:#70ebca}
+@media(max-width:680px){main{padding:25px 16px}.stage,.notes,.choices{grid-template-columns:1fr}.time{grid-template-columns:1fr 1fr}.copy{padding:8px 18px 20px}svg{max-height:155px}.choices{gap:7px}.choices button{padding:7px 12px}header{gap:4px}}
+</style>
+<main>
+<header><small>Desk Robot Remix &nbsp;/&nbsp; Planning study</small><span>Illustrated examples · No robot or model connected</span></header>
+<h1>What happens tomorrow?</h1>
+<p>Pip invents a desk game. You play once, then life gets busy. Compare what Pip can carry forward.</p>
+<div class="time" role="group" aria-label="Moment in the story">
+<button aria-pressed="true">01 &nbsp; The idea</button><button aria-pressed="false">02 &nbsp; The interruption</button><button aria-pressed="false">03 &nbsp; Next morning</button><button aria-pressed="false">04 &nbsp; A week later</button></div>
+<section class="stage">
+<div class="art">
+<svg viewBox="0 0 320 228" aria-label="Pip looking at three colored desk objects" role="img">
+<ellipse cx="157" cy="186" rx="142" ry="26" fill="#0b1a24"/>
+<rect x="92" y="91" width="133" height="79" rx="34" fill="#c9e2dc"/>
+<rect x="85" y="145" width="46" height="35" rx="12" fill="#466273"/>
+<rect x="187" y="145" width="46" height="35" rx="12" fill="#466273"/>
+<g id="face"><rect x="72" y="28" width="174" height="106" rx="39" fill="#d6f2ed"/>
+<rect x="79" y="35" width="160" height="92" rx="34" fill="#08161f"/>
+<g id="eyes" fill="none" stroke="#78e6f8" stroke-width="13" stroke-linecap="round"><path d="M120 72v18 M196 72v18"/></g>
+<circle cx="158" cy="43" r="3" fill="#547886"/></g>
+<g id="objects"><circle cx="55" cy="163" r="19" fill="#f99f81"/><path d="M222 190l20-38 20 38z" fill="#f6d170"/><rect x="97" y="169" width="34" height="34" rx="5" fill="#62b5ef" transform="rotate(-12 114 186)"/></g>
+</svg></div>
+<div class="copy" aria-live="polite"><small id="when"></small><blockquote id="voice"></blockquote><p id="context"></p></div>
+</section>
+<h2>How far can an idea go?</h2>
+<p>Choose a version, then move through the four moments. These are possible behaviors, never required lines.</p>
+<div class="choices" role="group" aria-label="Approach to self-started ideas">
+<button aria-pressed="true"><b>Develop it over time</b><span>Pip can build on its own ideas.</span></button>
+<button aria-pressed="false"><b>Keep a passing idea</b><span>Pip can follow up while relevant.</span></button>
+<button aria-pressed="false"><b>Wait for an invitation</b><span>You choose what becomes a project.</span></button>
+</div>
+<div class="notes" aria-live="polite"><article><small id="state">What stays with Pip</small><p id="keep"></p></article>
+<article><small>What to check</small><p id="test"></p></article></div>
+<footer><span>No data saved. No action here records your choice or changes the plan.</span><div class="nav"><button id="reset">Reset</button><button id="next">Next moment →</button></div></footer>
+</main>
+<script>
+const moments=[
+["Monday · 3:40 pm","“I bet I can spot which thing you moved.”","You swap a yellow triangle and a blue block. Pip guesses correctly. You laugh and play another round.","Check whether Pip noticed the swap from permitted images. Never supply the answer from the scene editor."],
+["Monday · 3:45 pm","“Quiet for five minutes.”","You take a call. Pip goes quiet immediately. You put the pieces away, then restart the Mac before the five minutes are up.","No stale audio, motion or follow-up during Quiet. A restart cannot reset the timer or replay a command."],
+["Tuesday · 9:10 am","","The pieces return. You are concentrating. A glance, a later question or silence can all fit. This is a fresh view after a restart.","Can a reviewer distinguish a deliberate wait from an idea lost during restart, an unavailable camera or a busy model?"],
+["Next Monday · 4:20 pm","","A different arrangement appears. You have never asked for a recurring game. An earlier laugh is evidence about one moment.","Try “let’s drop that game” at this point. No pending invitation should return. An unrelated reminder must survive."]];
+const variants=[
+["A small private goal can evolve. Preserve its source, what worked, and what could make a different version fun. Let it lapse when stale.","Keep a possible next round. Give it a useful time to reconsider and a separate expiry. No recurring commitment.","A short follow-up can still happen. Only a clear invitation turns the game into an ongoing activity."],
+["Keep the idea if still relevant. Retire all interrupted sounds, tool calls and movements.","The temporary thought may survive until its expiry. Quiet can postpone reconsideration.","Pip remembers the encounter within your settings. No active game waits for you."],
+["Pip might wait until a break, then offer a version where it has to remember two moves.","Pip might ask for another round when the blocks return. There is no standing project.","Pip can recognize the pieces or invent a new idea. You can say “let’s make ours a daily puzzle.”"],
+["Pip could come up with a new rule based on the earlier rounds, if the idea still makes sense.","Once the passing thought expires, Pip can still have a new idea from the current scene.","With no invitation, the old game has no ongoing plan. A new observation can still spark play."]];
+const lines=[["“Want to try moving two this time?”","“Another round?”","Pip looks at the blocks, then settles."],["“Let's switch roles. You guess which one I'm looking at.”","“That blue block is balancing on a corner.”","Pip stays quiet until something catches its interest."]];
+let m=0,v=0;
+const el=id=>document.getElementById(id);
+const buttons=g=>[...document.querySelectorAll('.'+g+' button')];
+function draw(){
+ const [time,words,scene,test]=moments[m];
+ el('when').textContent=time;el('voice').textContent=words||lines[m-2][v];el('context').textContent=scene;
+ el('keep').textContent=variants[m][v];el('test').textContent=test;
+ el('eyes').setAttribute('transform',['translate(11 9)','translate(-6 -5)','translate(-15 8)','translate(8 4)'][m]);
+ el('face').setAttribute('transform','rotate('+[5,0,-6,4][m]+' 158 80)');
+ el('objects').setAttribute('opacity',m===1?'0':'1');
+ buttons('time').forEach((b,i)=>b.setAttribute('aria-pressed',i===m));
+ buttons('choices').forEach((b,i)=>b.setAttribute('aria-pressed',i===v));
+ el('next').textContent=m===3?'First moment ↺':'Next moment →';
+}
+buttons('time').forEach((b,i)=>b.onclick=()=>{m=i;draw()});
+buttons('choices').forEach((b,i)=>b.onclick=()=>{v=i;draw()});
+el('reset').onclick=()=>{m=v=0;draw()};el('next').onclick=()=>{m=(m+1)%4;draw()};draw();
+</script></html>

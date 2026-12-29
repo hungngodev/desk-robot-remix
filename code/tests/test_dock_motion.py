@@ -44,7 +44,6 @@ def test_dock_approach_refuses_unmeasured_hardware_and_default_config(settings):
 async def test_dock_does_not_consume_permit_without_measured_steering(settings, tmp_path):
     settings.mode = "hardware"
     robot = settings.robots[0]
-    robot.dock_motion_qualified = True
     robot.dock_turn_sign = None
     robot.dock_forward_sign = 1
     dock = tmp_path / "dock.json"
@@ -240,7 +239,6 @@ async def test_dock_motion_refuses_unmeasured_lens_distortion_before_permit(
     settings.mode = "hardware"
     robot = settings.robots[0]
     robot.motion_enabled = True
-    robot.dock_motion_qualified = True
     robot.dock_turn_sign = 1
     robot.dock_forward_sign = 1
     path = tmp_path / "dock.json"
@@ -272,7 +270,6 @@ async def test_dock_motion_needs_calibrated_camera_resolution_even_with_distorti
     settings.mode = "hardware"
     robot = settings.robots[0]
     robot.motion_enabled = True
-    robot.dock_motion_qualified = True
     robot.dock_turn_sign = 1
     robot.dock_forward_sign = 1
     path = tmp_path / "dock.json"
@@ -305,7 +302,6 @@ async def test_dock_refuses_motion_without_measured_camera_mount_before_permit(
     settings.mode = "hardware"
     robot = settings.robots[0]
     robot.motion_enabled = True
-    robot.dock_motion_qualified = True
     robot.dock_turn_sign = 1
     robot.dock_forward_sign = 1
     path = tmp_path / "dock.json"
@@ -404,7 +400,6 @@ async def test_dock_approach_requires_operator_permit_after_qualification(settin
     settings.mode = "hardware"
     settings.voice_vision_tools_enabled = True
     robot = settings.robots[0]
-    robot.dock_motion_qualified = True
     robot.dock_turn_sign = 1
     robot.dock_forward_sign = 1
     path = tmp_path / "dock.json"
@@ -967,7 +962,6 @@ async def test_second_pet_cannot_use_first_pet_dock_intrinsics_to_move(
     first.device_id, second.device_id = "xiaozhi-01", "xiaozhi-02"
     for robot in (first, second):
         robot.motion_enabled = True
-        robot.dock_motion_qualified = True
         robot.dock_turn_sign = 1
         robot.dock_forward_sign = 1
         robot.dock_beacon_id = 1 if robot.id == first.id else 2
@@ -1022,7 +1016,6 @@ async def test_public_dock_replay_stops_without_unqualified_recovery(
     robot = settings.robots[0]
     robot.motion_enabled = True
     robot.motor_backend = "dc_pwm_guarded"
-    robot.dock_motion_qualified = True
     robot.dock_turn_sign = robot.dock_forward_sign = 1
     robot.dock_beacon_id = 1
     robot.device_id = "xiaozhi-01"
@@ -1297,8 +1290,6 @@ async def test_autonomous_low_battery_dock_and_charge_inhibition_lifecycle(
     robot.device_id = "xiaozhi-01"
     robot.motor_backend = "stepper_28byj48"
     robot.motion_enabled = True
-    robot.exploration_qualified = True
-    robot.dock_motion_qualified = True
     robot.dock_beacon_id = 1
     robot.dock_turn_sign = 1
     robot.dock_forward_sign = 1
@@ -1720,7 +1711,6 @@ async def test_dock_reverse_polarity_refused_before_permit_or_head_io(settings):
     settings.mode = "hardware"
     robot = settings.robots[0]
     robot.motion_enabled = True
-    robot.dock_motion_qualified = True
     robot.dock_turn_sign = 1
     robot.dock_forward_sign = -1
     controller, head = make(settings)
@@ -1796,7 +1786,6 @@ async def test_dock_rejects_missing_forward_offset_and_missing_ir_receiver_codes
     settings.voice_vision_tools_enabled = True
     settings.robots[0].device_id = "xiaozhi-01"
     settings.robots[0].motion_enabled = True
-    settings.robots[0].dock_motion_qualified = True
     settings.robots[0].dock_beacon_id = 4
     settings.robots[0].dock_turn_sign = 1
     settings.robots[0].dock_forward_sign = 1
@@ -1899,7 +1888,6 @@ async def test_mismatched_dock_marker_beacon_pair_refuses_before_drive(settings,
         entry["voice"] = f"voice_{index}"
     raw["robots"][0]["device_id"] = "xiaozhi-01"
     raw["robots"][0]["motion_enabled"] = True
-    raw["robots"][0]["dock_motion_qualified"] = True
     raw["robots"][0]["dock_beacon_id"] = 1
     raw["robots"][0]["dock_marker_id"] = 13  # Station 2's marker paired with station 1's beacon.
     raw["robots"][0]["dock_turn_sign"] = 1
@@ -2078,7 +2066,6 @@ async def test_dock_progress_tracks_chassis_forward_and_rejects_pre_stop_frame(
 async def test_dock_approach_proceeds_without_legacy_flag_and_marks_unseated(
     settings, tmp_path, monkeypatch,
 ):
-    """#1114: dock() no longer requires legacy dock_motion_qualified when live evidence holds."""
     from desk_robot.controller import Job
     from desk_robot.dock_vision import DockCameraCalibration, DockPose
 
@@ -2086,7 +2073,6 @@ async def test_dock_approach_proceeds_without_legacy_flag_and_marks_unseated(
     settings.voice_vision_tools_enabled = True
     robot = settings.robots[0]
     robot.motion_enabled = True
-    robot.dock_motion_qualified = False
     robot.dock_turn_sign = 1
     robot.dock_forward_sign = 1
     robot.dock_beacon_id = 1

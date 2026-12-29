@@ -365,8 +365,3 @@ def test_1254_english_tts_defaults_override_chinese_after_upstream_merge(monkeyp
         and t2["params"]["lang_code"] == "a"
         and t2["params"]["voice"] == "am_adam"
     )
-
-    guide = (REPO_ROOT / "docs/guides/local-ai.md").read_text(encoding="utf-8")
-    assert "TTS.CustomTTS.language: English" in guide
-    assert "TTS.CustomTTS.params.lang_code: a" in guide
-    assert "VLLM: null" in guide

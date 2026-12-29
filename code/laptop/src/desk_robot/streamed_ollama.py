@@ -49,6 +49,11 @@ def _first_speech_char(text: str) -> int | None:
     )
 
 
+def has_speech_content(text: str) -> bool:
+    """True when text contains at least one speakable letter, number, or symbol."""
+    return isinstance(text, str) and _first_speech_char(text) is not None
+
+
 def _cut(buffer: str, target: int, first_speech: int | None) -> tuple[str, str] | None:
     if first_speech is None:
         return None

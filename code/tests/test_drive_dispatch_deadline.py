@@ -190,7 +190,6 @@ async def test_coordinator_stop_acknowledges_halt_and_retires_route_before_repla
     fleet.memory_dir = tmp_path / "memory"
     fleet.trials_file = tmp_path / "trials.jsonl"
     robot = fleet.robots[0]
-    robot.spatial_navigation_qualified = True
     robot.motion_enabled = True
     rt = Runtime(fleet)
     head = ControlledHead("robot-01")

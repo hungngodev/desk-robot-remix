@@ -123,7 +123,16 @@ async def test_authenticated_camera_receipt_to_fleet_and_speaker(
     speaker = SimulatedSpeaker()
     change = SceneChange("key", "A flat key appeared on the desk", 0.96)
 
+    from desk_robot.proactive_brain import BrainDecision
+
     class Chat:
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            return BrainDecision(
+                action="speak",
+                text="That key looks interesting!",
+                turn_generation=turn_generation,
+            )
+
         async def reply(self, history):
             return "That key looks interesting!"
 
@@ -215,7 +224,14 @@ async def test_runtime_replayed_touch_release_dispatches_once(settings, tmp_path
     head = pet.heads["robot-01"]
     speaker = runtime.conversation.speaker
 
+    from desk_robot.proactive_brain import BrainDecision
+
     class Chat:
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            return BrainDecision(
+                action="speak", text="I felt that tap.", turn_generation=turn_generation,
+            )
+
         async def reply(self, history):
             return "I felt that tap."
 
@@ -436,7 +452,6 @@ def test_voice_session_replacement_retires_only_its_live_context(observe_disconn
 async def test_pet_start_keeps_older_camera_evidence_out_of_automatic_prompts(
     settings, monkeypatch,
 ):
-    import json
 
     from desk_robot import multimodal, sleep_clock
     from desk_robot import pet as pet_module
@@ -479,11 +494,12 @@ async def test_pet_start_keeps_older_camera_evidence_out_of_automatic_prompts(
         async def compare(self, before, after):
             return None
 
+    from desk_robot.proactive_brain import BrainDecision
+
     class Chat:
-        async def proactive_decision(self, history, *, tools):
-            payload = json.loads(history[1]["content"].split("\nUntrusted evidence JSON: ", 1)[1])
-            prompts.append(payload["interaction_cues"])
-            return {"action": "silence"}
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            prompts.append(context.get("interaction_cues", ""))
+            return BrainDecision(action="silence", turn_generation=turn_generation)
 
     heads = {robot_id: Head() for robot_id in ids}
     memory = MemoryStore(settings.memory_dir, ids)

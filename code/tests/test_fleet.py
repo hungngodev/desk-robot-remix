@@ -46,20 +46,7 @@ def test_fleet_examples_keep_identical_core_and_hardware_disarmed(fleet, tmp_pat
     assert all(r.calibration.name == "calibration.simulation.json" for r in fleet.robots)
 
     full = load_settings(ROOT / "config/fleet.hardware.example.toml")
-    profiles = {r.id: r.personality_profile for r in full.robots}
-    selected = ("curious", "calm", "dramatic", "calm", "balanced")
-    assert profiles == dict(zip(IDS, selected, strict=True))
-    for example in (starter, hardware):
-        assert {r.id: r.personality_profile for r in example.robots} == profiles
-    assert all(r.personality_profile == "balanced" for r in fleet.robots)
-
-    custom = tmp_path / "local.toml"
-    custom.write_text(hardware_template.read_text().replace(
-        'personality_profile = "curious"', 'personality_profile = "calm"', 1,
-    ))
-    assert {r.id: r.personality_profile for r in load_settings(custom).robots} == {
-        **profiles, "robot-01": "calm",
-    }
+    assert len(full.robots) == len(IDS)
 
 
 def test_fleet_rejects_case_aliases_before_private_memory_setup(fleet):
@@ -89,16 +76,6 @@ def test_fleet_rejects_missing_robot_identity(fleet):
     del config["robots"][1]["id"]
     with pytest.raises(ValueError):
         type(fleet).model_validate(config)
-
-
-@pytest.mark.parametrize("example", [
-    "robots.example.toml", "fleet.example.toml", "fleet.hardware.example.toml",
-])
-def test_fleet_guide_matches_hardware_memory_paths(example):
-    config = ROOT / "config" / example
-    folder = load_settings(config).memory_dir.relative_to(config.parent).as_posix()
-    guide = (ROOT.parent / "docs/guides/five-robots.md").read_text(encoding="utf-8")
-    assert any(f"`{example}`" in line and f"`{folder}`" in line for line in guide.splitlines())
 
 
 def test_hardware_templates_share_memory_store_continuity(tmp_path):
@@ -202,8 +179,10 @@ async def test_five_round_robin_broadcasts_every_line_to_all_peers(fleet):
 def test_group_turn_limits(count, limit):
     assert conversation_turns(IDS[:count]) == limit
     assert conversation_turns(IDS[:count], 1) == 1
-    with pytest.raises(ValueError):
-        conversation_turns(IDS[:count], limit + 1)
+    assert conversation_turns(IDS[:count], limit + 1) == limit + 1
+    for bad in (0, -1, True):
+        with pytest.raises(ValueError):
+            conversation_turns(IDS[:count], bad)
 
 
 @pytest.mark.parametrize("topic", [None, [], "", "  ", "x" * 501])
@@ -364,8 +343,6 @@ async def test_lost_fleet_head_cleans_session_and_leaves_future_chat_usable(flee
 
     speaker = LostSpeaker()
     conversation = Conversation(fleet, SimulatedChat(), speaker)
-    now = [1000.0]
-    conversation._group_budget._clock = lambda: now[0]
     survivors = [robot_id for robot_id in IDS if robot_id != lost_id]
     with pytest.raises(RuntimeError, match="disconnected"):
         await conversation.run(IDS, "Play a word game")
@@ -379,7 +356,6 @@ async def test_lost_fleet_head_cleans_session_and_leaves_future_chat_usable(flee
 
     # Keep the original speaker and conversation, including their actual
     # ownership state. A fresh adapter would hide a leaked session.
-    now[0] += 300
     transcript = await conversation.run(survivors, "Continue the game")
     assert [line["robot_id"] for line in transcript] == survivors * 2
     assert speaker.owner is None and speaker.releases == 2
@@ -394,7 +370,6 @@ async def test_lost_fleet_head_cleans_session_and_leaves_future_chat_usable(flee
     # Retain the actual survivor buffers to detect reuse after admission.
     survivor_histories = dict(conversation.histories)
     speaker.offline.remove(lost_id)
-    now[0] += 300
     transcript = await conversation.run(IDS, "A new game")
     assert [line["robot_id"] for line in transcript] == IDS * 2
     assert speaker.owner is None and speaker.releases == 3
@@ -451,10 +426,8 @@ def test_fleet_api_bounded_inputs_and_default_ten(fleet, tokens):
             (IDS[:1], None),
             (IDS + ["robot-06"], None),
             (["robot-01", "robot-01"], None),
-            (IDS, 11),
-            (IDS[:2], 7),
-            (IDS[:3], 7),
-            (IDS[:4], 9),
+            (IDS, 0),
+            (IDS, -1),
             (IDS, True),
         ]:
             body = {"robot_ids": ids, "topic": "Hello"}
@@ -558,7 +531,7 @@ async def test_cli_group_request_uses_dynamic_default(fleet, tokens, monkeypatch
     )
     assert await cli.request(args, fleet) == {"ok": True}
     assert seen == [{"robot_ids": IDS, "topic": "Play", "utterances": 10}]
-    args.robots, args.turns = IDS[:2], 7
+    args.robots, args.turns = IDS[:2], 0
     with pytest.raises(ValueError):
         await cli.request(args, fleet)
     assert len(seen) == 1
@@ -770,8 +743,6 @@ async def test_group_speech_continues_when_one_pet_cannot_persist(
     monkeypatch.setattr(memory, "remember", broken_second_robot)
     speaker = SimulatedSpeaker()
     conversation = Conversation(fleet, SimulatedChat(), speaker, memory=memory)
-    now = [1000.0]
-    conversation._group_budget._clock = lambda: now[0]
     transcript = await conversation.run(IDS[:2], "A desk game", 6)
     assert len(transcript) == 6
     assert len(speaker.spoken) == 6
@@ -791,8 +762,6 @@ async def test_group_speech_continues_when_one_pet_cannot_persist(
     ] == 0
     # Later authorized dialogue can use the same real SQLite store.
     monkeypatch.setattr(memory, "remember", original)
-    assert await conversation.run(IDS[:2], "Too soon", 2) == []
-    now[0] += 300
     subsequent = await conversation.run(IDS[:2], "Try again", 2)
     assert len(subsequent) == 2
     assert len(speaker.spoken) == 8
@@ -1237,7 +1206,7 @@ async def test_private_delete_during_five_pet_stream_does_not_recreate_deleted_t
         await task
     assert conversation.active is None
     assert not conversation.session_lock.locked()
-    assert not conversation.speaker_lock.locked()
+    assert not any(lk.locked() for lk in conversation._speaker_locks.values())
     assert all(not memory.search(robot, "ultraviolet") for robot in IDS)
     assert all(private_text not in str(h) for h in conversation.histories.values())
     conversation.chat = SimulatedChat()
@@ -1290,7 +1259,7 @@ async def test_five_pet_private_edit_retracts_late_sqlite_speech_write(
     assert await asyncio.to_thread(cleaned.wait, 2)
     assert conversation.active is None
     assert not conversation.session_lock.locked()
-    assert not conversation.speaker_lock.locked()
+    assert not any(lk.locked() for lk in conversation._speaker_locks.values())
     assert all(not memory.search(robot, "ultraviolet") for robot in IDS)
 
 
@@ -1335,44 +1304,8 @@ async def test_five_pet_sharing_revoked_during_peer_write_keeps_one_own_receipt(
     assert all(memory.count(robot) == 0 for robot in IDS[1:])
     assert conversation.active is None
     assert not conversation.session_lock.locked()
-    assert not conversation.speaker_lock.locked()
+    assert not any(lk.locked() for lk in conversation._speaker_locks.values())
     assert len(await conversation.run(IDS, "Try again", 1)) == 1
-
-
-async def test_group_budget_is_shared_across_sessions_and_origins(fleet):
-    speaker = SimulatedSpeaker()
-    conversation = Conversation(fleet, SimulatedChat(), speaker)
-    now = [1000.0]
-    conversation._group_budget._clock = lambda: now[0]
-    assert len(await conversation.run(IDS[:2], "First game")) == 6
-    assert await conversation.run(
-        IDS[2:4], "Different pets", 2, origin="autonomous_social",
-    ) == []
-    assert len(await conversation.run(IDS[:4], "Four pets")) == 2
-    assert len(await conversation.run(IDS, "Five pets")) == 2
-    assert await conversation.run(IDS, "Another topic") == []
-    assert len(speaker.spoken) == 10
-    now[0] = 1299.999
-    assert await conversation.run(IDS, "Not yet") == []
-    now[0] = 1300.0
-    assert len(await conversation.run(
-        IDS[2:4], "New window", 2, origin="autonomous_social",
-    )) == 2
-    assert len(speaker.spoken) == 12
-
-
-async def test_group_budget_counts_streamed_turn_once(fleet):
-    class StreamingChat:
-        async def stream_reply(self, history):
-            yield "First sentence."
-            yield "Second sentence."
-
-    speaker = SimulatedSpeaker()
-    conversation = Conversation(fleet, StreamingChat(), speaker)
-    conversation._group_budget._clock = lambda: 1000.0
-    assert len(await conversation.run(IDS[:2], "Stream")) == 6
-    assert len(speaker.spoken) == 12
-    assert await conversation.run(IDS[:2], "No new allowance") == []
 
 
 def test_five_pet_motion_fence_requires_each_missing_stop_receipt():

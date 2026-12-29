@@ -149,9 +149,19 @@ static void CheckMoodAndGazeComposition() {
 
 static void CheckDeviceSpeech(uint32_t start) {
     enum DeviceState { kDeviceStateSpeaking, kDeviceStateListening };
+    struct Bridge {
+        uint32_t playback_completed = 0;
+        desk_robot::ExpressionStyle expr_style{};
+        void NotePlaybackCompleted() { ++playback_completed; }
+        desk_robot::ExpressionStyle GetExpressionStyle() const { return expr_style; }
+    };
     struct Board {
         HsmBehavior face_behavior_{3340260338U};  // FNV seed for robot-04
+        FaceEyeAnimator eye_animator_{};
+        Bridge bridge_{};
+        Bridge* body_bridge_ = &bridge_;
         bool face_was_speaking_ = false;
+        bool speech_barge_in_active = false;
         Board() { """ + board_timing + r""" }
         Action step(uint32_t now_ms, DeviceState device_state) {
             auto* board = this;

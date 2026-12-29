@@ -18,6 +18,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from desk_robot.api_memory_mutations import create_memory_mutation_owner
 from desk_robot.attention import AttentionLedger
 from desk_robot.duplex_turn_arbiter import (
     MicPreRollBuffer,
@@ -82,13 +83,15 @@ def _load_bridge(monkeypatch):
 
 def _load_native(monkeypatch, bridge=None):
     if bridge is None:
+        locks: dict[str, asyncio.Lock] = {}
         bridge = SimpleNamespace(
             connections={},
             robot_for_device=lambda dev: "robot-01" if dev == "mac-01" else None,
             lease_stopping=False,
             lease_ids=frozenset(),
             lease_until=0.0,
-            speaker_lock=asyncio.Lock(),
+            speaker_locks=locks,
+            speaker_lock_for=lambda dev: locks.setdefault(dev, asyncio.Lock()),
             human_speech_active=lambda: False,
             voice_turn_generation={"mac-01": 1},
             BRIDGE_SESSION_ID="bridge_s1",
@@ -409,6 +412,7 @@ def test_native_spoken_route_rejects_stale_turn_and_attention_clear_owner_token(
         settings,
         authorize=lambda: None,
         coordinator=lambda: SimpleNamespace(robot=lambda _r: None),
+        apply_mutation=create_memory_mutation_owner(app, settings),
         native_pet_speech_policy=lambda *_a: {},
     )
     client = TestClient(app)
@@ -1874,6 +1878,7 @@ async def test_native_overlap_reconnect_revoke_regrant_and_timer_retirement(monk
     ("What is your humidity reading?", "valid"),
     ("How humid is it near you?", "valid"),
     ("Hey Pip, how humid is it around you right now?", "valid"),
+    ("How humid is it near you?", "unsequenced"),
     ("How humid is it near you?", "invalid"),
     ("How humid is it around you?", "unavailable"),
     ("How humid is it right now?", None),
@@ -1898,7 +1903,8 @@ async def test_local_humidity_question_uses_measured_aux_read(monkeypatch, words
         return {
             "robot_id": "robot-01", "power": {},
             "climate": {
-                "valid": reading == "valid", "temp_centi": 2210,
+                "valid": reading in {"valid", "unsequenced"}, "temp_centi": 2210,
+                **({} if reading == "unsequenced" else {"seq": 7}),
                 "rh_centi": 4825, "age_ms": 40,
             },
         }

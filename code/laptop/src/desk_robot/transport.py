@@ -4,7 +4,7 @@ import asyncio
 import math
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import NamedTuple, Protocol
 
 import httpx
@@ -461,6 +461,28 @@ class HttpHead:
         if (data.get("ok") is not True or data.get("robot_id") != self.config.id
                 or data.get("reply") != reply):
             raise HeadError("Cosmetic face cue not acknowledged by this robot")
+
+    async def set_expression_style(
+        self, style: object,
+    ) -> dict[str, object]:
+        """Push compact head-local idle timing preferences (POST /api/expression_style)."""
+        if hasattr(style, "as_dict"):
+            payload = style.as_dict()
+        elif isinstance(style, Mapping):
+            payload = {
+                "blink_cadence_s": float(style["blink_cadence_s"]),
+                "gaze_curiosity": float(style["gaze_curiosity"]),
+                "resting_mood": str(style["resting_mood"]),
+            }
+        else:
+            raise ValueError("Unsupported expression style payload")
+        response = await self._request(
+            "POST", "/api/expression_style", json=payload,
+        )
+        data = _response_object(response)
+        if data.get("ok") is not True or data.get("robot_id") != self.config.id:
+            raise HeadError("Expression style not acknowledged by this robot")
+        return data
 
     async def status(self) -> dict:
         async with self.lock:

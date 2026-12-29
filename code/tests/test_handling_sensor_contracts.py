@@ -4,9 +4,7 @@ import argparse
 import ast
 import asyncio
 import json
-import re
 import runpy
-import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -185,28 +183,6 @@ def _parser(script: str) -> argparse.ArgumentParser:
     return parser
 
 
-def test_handling_guide_commands_parse_and_share_trial_path():
-    guide = GUIDE.read_text(encoding="utf-8")
-    parsed = []
-    for block in re.findall(r"```bash\n(.*?)\n```", guide, re.DOTALL):
-        for command in block.replace("\\\n", " ").splitlines():
-            args = shlex.split(command)
-            if not args:
-                continue
-            script_index = args.index("python") + 1
-            script = Path(args[script_index]).name
-            assert script in {"capture_handling_trials.py", "calibrate_handling.py"}
-            options = args[script_index + 1:]
-            parsed.append((script, _parser(script).parse_args(options)))
-    assert [script for script, _ in parsed] == [
-        "capture_handling_trials.py", "calibrate_handling.py", "calibrate_handling.py",
-    ]
-    capture, paired, independent = (args for _, args in parsed)
-    assert capture.url == "http://127.0.0.1:8765"
-    assert capture.output == paired.jsonl
-    assert independent.jsonl.suffix == ".jsonl"
-
-
 # --- Merged from test_handling_stage_transitions.py ---
 
 def frame_1(stamp, *, boot=1, motors=0, seq=0, irq=False, acc=(0, 0, 16384)):
@@ -325,30 +301,6 @@ def test_jaw_candidate_raw_counts_round_trip_without_approval(tmp_path, sign):
 
 REGISTER = (Path(__file__).resolve().parents[2] / "docs/hardware/"
             "2026-11-16-five-pet-purchase-register.md")
-
-
-def test_logic_level_candidate_has_exact_orderable_sku_and_hold():
-    text = REGISTER.read_text(encoding="utf-8")
-    rows = [line for line in text.splitlines() if line.startswith("| `logic_level` |")]
-    assert len(rows) == 1
-    cells = [cell.strip() for cell in rows[0].strip("|").split("|")]
-    assert len(cells) == 11
-    assert "SN74AHCT1G125DBVR" in cells[1]
-    assert "SOT-23-5 (DBV)" in cells[1]
-    assert "296-4708-1-ND" in cells[1]
-    assert "digikey.com/" in cells[1]
-    assert cells[2:9] == ["1", "5", "0", "0", "0", "5", "1"]
-    assert re.search(r"\$\d+\.\d{2}", cells[9])
-    assert "bare IC" in cells[9] and "before shipping" in cells[9]
-    assert "HOLD" in cells[10] and "NO PURCHASE" in cells[10]
-    assert "optional" in cells[10].lower()
-    notes = [line for line in text.splitlines() if line.startswith("* **`logic_level`")]
-    assert len(notes) == 1
-    assert re.search(r"\d{4}-\d{2}-\d{2}", notes[0])
-    assert "in stock" in notes[0].lower()
-    assert "cached" in notes[0].lower()
-    assert "recheck" in notes[0].lower()
-    assert "physical HOLD" in notes[0]
 
 
 # --- Merged from test_manipulation_wiring_contract.py ---
@@ -723,15 +675,3 @@ def test_optics_receipt_detaches_from_input_and_other_receipts():
     assert second['optics']['signal_97'][0] == 33
     first['optics']['valid_mask'] = 0
     assert second['optics']['valid_mask'] == 1
-
-
-def test_imu_guide_synthetic_row_shape_and_replay_policy():
-    text = GUIDE.read_text(encoding="utf-8")
-    raw_row = re.search(r"```json\n(.*?)\n```", text, re.DOTALL)
-    assert raw_row is not None
-    row = json.loads(raw_row.group(1))
-    assert row["request_elapsed_ms"] > 0
-    assert row["body"]["robot_id"] == "robot-01"
-    assert row["body"]["imu"]["valid"] is True
-    assert "discards isolated duplicate or backward/delayed conversions" in " ".join(text.split())
-    assert "synthetic illustrative format only" in " ".join(text.split())

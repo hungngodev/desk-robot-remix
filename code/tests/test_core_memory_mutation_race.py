@@ -9,10 +9,13 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from desk_robot.api import create_app
+from desk_robot.api_memory_mutations import (
+    _create_memory_mutation_runner,
+    create_memory_mutation_owner,
+)
 from desk_robot.api_memory_routes import (
     CoreMemoryRequest,
     EpisodeMemoryCorrectionRequest,
-    _create_memory_mutation_runner,
     register_memory_routes,
 )
 from desk_robot.memory import CoreMemoryMutationSuperseded, MemoryStore
@@ -164,7 +167,10 @@ def test_cancelled_dispatched_memory_edit_still_retracts_prompt(
             memory=store, multimodal=SimpleNamespace(hub=hub),
             conversation=SimpleNamespace(invalidate_private_memory=invalidate),
         )
-        register_memory_routes(app, settings, operator=lambda: None)
+        register_memory_routes(
+            app, settings, operator=lambda: None,
+            apply_mutation=create_memory_mutation_owner(app, settings),
+        )
         endpoints = {route.name: route.endpoint for route in app.routes}
         if action == "core_put":
             method, route_name = "set_core_fact", "set_core_memory"

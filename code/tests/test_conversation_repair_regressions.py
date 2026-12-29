@@ -13,6 +13,7 @@ from desk_robot.conversation import Conversation
 from desk_robot.memory import MemoryStore
 from desk_robot.multimodal import CameraFrameHub
 from desk_robot.pet import PetController, PetState, ProactiveEvidence
+from desk_robot.proactive_brain import BrainDecision, InteractionTurn, ToolCall
 from desk_robot.simulator import SimulatedScene, SimulatedSpeaker
 from desk_robot.vision import SceneChange
 
@@ -38,6 +39,7 @@ async def test_completed_fuel_transmission_remains_deduped_after_receipt_expiry(
     fleet, tmp_path, monkeypatch, barrier, retirement, keep_dedup, keep_memory,
 ):
     from desk_robot import pet as pet_module
+    from desk_robot import pet_brain as pet_brain_module
 
     fleet.mode = "hardware"
     fleet.voice_memory_tools_enabled = True
@@ -45,6 +47,8 @@ async def test_completed_fuel_transmission_remains_deduped_after_receipt_expiry(
     offsets = [0.0, 0.0]
     monkeypatch.setattr(pet_module.time, "monotonic", lambda: monotonic() + offsets[0])
     monkeypatch.setattr(pet_module, "continuous_monotonic", lambda: monotonic() + offsets[1])
+    monkeypatch.setattr(pet_brain_module.time, "monotonic", lambda: monotonic() + offsets[0])
+    monkeypatch.setattr(pet_brain_module, "continuous_monotonic", lambda: monotonic() + offsets[1])
     entered, release = asyncio.Event(), asyncio.Event()
     phrase = "My battery is at 12%."
 
@@ -58,18 +62,33 @@ async def test_completed_fuel_transmission_remains_deduped_after_receipt_expiry(
             }
 
     class Chat:
-        async def proactive_decision(self, history, *, tools=None):
-            if tools:
-                return {"action": "inspect", "text": "", "tool": "aux_status"}
-            return {"action": "speak", "text": phrase, "tool": "none"}
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            if not context.get("tool_results") and "inspect" in available_tools:
+                return BrainDecision(
+                    action="tool",
+                    tool_calls=(
+                        ToolCall(
+                            call_id="aux1",
+                            name="inspect",
+                            arguments={"target": "aux_status"},
+                            turn_generation=turn_generation,
+                        ),
+                    ),
+                    turn_generation=turn_generation,
+                )
+            return BrainDecision(action="speak", text=phrase, turn_generation=turn_generation)
 
     class Speaker(SimulatedSpeaker):
         supports_passive_speech_budget = True
         supports_claim_deadlines = True
 
-        async def say(self, robot, text, *, permission_check=None, claim_deadline=None):
+        async def say(
+            self, robot, text, *, permission_check=None, claim_deadline=None, utterance_id=None,
+        ):
             _ = claim_deadline
-            await super().say(robot, text, permission_check=permission_check)
+            await super().say(
+                robot, text, permission_check=permission_check, utterance_id=utterance_id,
+            )
 
         @asynccontextmanager
         async def session(self, robots, *, passive=False):
@@ -189,6 +208,7 @@ async def test_proactive_history_requires_current_turn_after_transmission(
     fleet, tmp_path, monkeypatch, retire_at, invalidate,
 ):
     from desk_robot import pet as pet_module
+    from desk_robot import pet_brain as pet_brain_module
 
     fleet.mode = "hardware"
     fleet.voice_memory_tools_enabled = True
@@ -199,8 +219,11 @@ async def test_proactive_history_requires_current_turn_after_transmission(
         cam_grant = fleet.camera_consent_generation
 
     class Chat:
-        async def proactive_decision(self, history, *, tools=None):
-            return {"action": "speak", "text": "A quiet moment.", "mood": "none"}
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            return BrainDecision(
+                action="speak", text="A quiet moment.", mood="none",
+                turn_generation=turn_generation,
+            )
 
     sent, allow_session_exit, writing = (asyncio.Event() for _ in range(3))
     allow_write = threading.Event()
@@ -209,6 +232,9 @@ async def test_proactive_history_requires_current_turn_after_transmission(
     cont_offset = [0.0]
     base_cont = pet_module.continuous_monotonic
     monkeypatch.setattr(pet_module, "continuous_monotonic", lambda: base_cont() + cont_offset[0])
+    monkeypatch.setattr(
+        pet_brain_module, "continuous_monotonic", lambda: base_cont() + cont_offset[0],
+    )
 
     class Speaker(SimulatedSpeaker):
         supports_passive_speech_budget = True
@@ -322,8 +348,11 @@ async def test_pet_close_cancels_pending_proactive_write_bounded_and_blocks_post
     fleet.voice_memory_tools_enabled = True
 
     class Chat:
-        async def proactive_decision(self, history, *, tools=None):
-            return {"action": "speak", "text": "A quiet moment.", "mood": "none"}
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            return BrainDecision(
+                action="speak", text="A quiet moment.", mood="none",
+                turn_generation=turn_generation,
+            )
 
     writing = asyncio.Event()
     allow_write = threading.Event()
@@ -434,32 +463,62 @@ def test_matching_measurements_and_social_language_remain_usable(text, receipt):
 
 @pytest.mark.asyncio
 async def test_late_tool_does_not_replace_current_decision_evidence():
+    from desk_robot.pet_brain import build_active_tool_registry
+    from desk_robot.proactive_brain import TurnState
+
     entered = asyncio.Event()
     release = asyncio.Event()
     current = [True]
     old_evidence, new_evidence = ProactiveEvidence(), ProactiveEvidence()
     state = PetState()
-    saved_history = [{"role": "system", "content": "decide"}]
+    turn_state = TurnState()
 
     async def read(_robot, _tool):
         entered.set()
         await release.wait()
         return {"robot_id": "robot-01", "data": {"battery": {"percent": 10}}}
 
-    owner = SimpleNamespace(_proactive_tool_receipt=read)
-    old = asyncio.create_task(PetController._execute_proactive_inspect(
-        owner, "robot-01", state, "status", saved_history,
-        model_context_permitted=lambda: current[0], evidence=old_evidence,
+    owner = SimpleNamespace(
+        settings=SimpleNamespace(
+            mode="simulation",
+            model_endpoint_url="http://127.0.0.1:11434",
+            voice_vision_tools_enabled=False,
+        ),
+        states={"robot-01": state},
+        turn_states={"robot-01": turn_state},
+        multimodal=None,
+        _proactive_tool_receipt=read,
+    )
+    proactive = SimpleNamespace(
+        evidence=old_evidence,
+        permitted=lambda: current[0],
+        exclude_event_id="",
+    )
+    registry = build_active_tool_registry(owner, "robot-01", proactive=proactive)
+    turn = InteractionTurn(
+        robot_id="robot-01",
+        turn_generation=turn_state.generation,
+        role="observation",
+        text="check battery",
+        is_directed=False,
+    )
+    old = asyncio.create_task(registry.execute_batch(
+        (ToolCall(call_id="s1", name="inspect", arguments={"target": "status"}),),
+        turn,
+        turn_state,
+        endpoint_url="http://127.0.0.1:11434",
+        motion_ready=False,
     ))
     await entered.wait()
     current[0] = False
     new_receipt = {"robot_id": "robot-01", "data": {"battery": {"percent": 80}}}
     new_evidence.receipt = new_receipt
     release.set()
-    assert await old is None
+    results = await old
+    assert len(results) == 1 and results[0].ok is False
+    assert "superseded" in (results[0].error or "")
     assert old_evidence.receipt is None
     assert new_evidence.receipt is new_receipt
-    assert len(saved_history) == 1
 
 
 def test_visual_grant_requires_camera_candidate_and_keeps_capture_expiry():
@@ -539,11 +598,16 @@ async def test_fuel_claim_keeps_source_deadline_through_speaker_wait(
     text, expected,
 ):
     from desk_robot import pet as pet_module
+    from desk_robot import pet_brain as pet_brain_module
 
     monotonic = time.monotonic
     offsets = [0.0, 0.0]
     monkeypatch.setattr(pet_module.time, "monotonic", lambda: monotonic() + offsets[0])
     monkeypatch.setattr(pet_module, "continuous_monotonic", lambda: monotonic() + offsets[1])
+    monkeypatch.setattr(pet_brain_module.time, "monotonic", lambda: monotonic() + offsets[0])
+    monkeypatch.setattr(
+        pet_brain_module, "continuous_monotonic", lambda: monotonic() + offsets[1],
+    )
     entered, release = asyncio.Event(), asyncio.Event()
 
     class Head:
@@ -561,12 +625,18 @@ async def test_fuel_claim_keeps_source_deadline_through_speaker_wait(
             }
 
     class Chat:
-        async def proactive_decision(self, history, *, tools=None):
-            if tools:
-                return {"action": "inspect", "text": "", "tool": "aux_status"}
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            if not context.get("tool_results"):
+                return BrainDecision(
+                    action="tool",
+                    tool_calls=(
+                        ToolCall("c1", "inspect", {"target": "aux_status"}, turn_generation),
+                    ),
+                    turn_generation=turn_generation,
+                )
             offsets[0] += model_s
             offsets[1] += model_s
-            return {"action": "speak", "text": text, "tool": "none"}
+            return BrainDecision(action="speak", text=text, turn_generation=turn_generation)
 
     class Speaker(SimulatedSpeaker):
         @asynccontextmanager
@@ -636,10 +706,20 @@ async def test_fresh_fuel_claim_still_yields_to_vad_and_stop(
         }
 
     class Chat:
-        async def proactive_decision(self, history, *, tools=None):
-            if tools:
-                return {"action": "inspect", "text": "", "tool": "aux_status"}
-            return {"action": "speak", "text": "My battery is at 12%.", "tool": "none"}
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            if not context.get("tool_results"):
+                return BrainDecision(
+                    action="tool",
+                    tool_calls=(
+                        ToolCall("c1", "inspect", {"target": "aux_status"}, turn_generation),
+                    ),
+                    turn_generation=turn_generation,
+                )
+            return BrainDecision(
+                action="speak",
+                text="My battery is at 12%.",
+                turn_generation=turn_generation,
+            )
 
     class Speaker(SimulatedSpeaker):
         @asynccontextmanager
@@ -692,8 +772,13 @@ async def test_proactive_entrypoint_keeps_grounded_sight_and_blocks_wrong_range(
     from desk_robot.simulator import SimulatedScene, SimulatedSpeaker
 
     class Chat:
-        async def proactive_decision(self, history, *, tools=None):
-            return {"action": "speak", "text": phrase, "mood": "none"}
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            return BrainDecision(
+                action="speak",
+                text=phrase,
+                mood="none",
+                turn_generation=turn_generation,
+            )
 
     speaker = SimulatedSpeaker()
     memory = MemoryStore(tmp_path, [robot.id for robot in fleet.robots])
@@ -731,10 +816,20 @@ async def test_b03_hardware_speaker_without_claim_deadline_fails_closed(fleet, t
             }
 
     class Chat:
-        async def proactive_decision(self, history, *, tools=None):
-            if tools:
-                return {"action": "inspect", "text": "", "tool": "aux_status"}
-            return {"action": "speak", "text": "My battery is at 12%.", "tool": "none"}
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            if not context.get("tool_results"):
+                return BrainDecision(
+                    action="tool",
+                    tool_calls=(
+                        ToolCall("c1", "inspect", {"target": "aux_status"}, turn_generation),
+                    ),
+                    turn_generation=turn_generation,
+                )
+            return BrainDecision(
+                action="speak",
+                text="My battery is at 12%.",
+                turn_generation=turn_generation,
+            )
 
     class UnawareSpeaker(SimulatedSpeaker):
         supports_passive_speech_budget = True
@@ -798,6 +893,7 @@ async def test_b03_end_to_end_pet_to_bridge_decoder_claim_deadline(
     from aiohttp import web
     from aiohttp.test_utils import TestServer
     from desk_robot import pet as pet_module
+    from desk_robot import pet_brain as pet_brain_module
     from desk_robot.speech_adapters import KokoroHeadSpeaker
 
     overlay_dir = Path(__file__).resolve().parents[1] / "laptop/server/overlay"
@@ -874,7 +970,7 @@ async def test_b03_end_to_end_pet_to_bridge_decoder_claim_deadline(
     base_cont = pet_module.continuous_monotonic()
     offsets = [0.0, 0.0]
     clock = SimpleNamespace(monotonic=lambda: base_mono + offsets[0], time=time.time)
-    for module in (pet_module, bridge, omni):
+    for module in (pet_module, pet_brain_module, bridge, omni):
         monkeypatch.setattr(module, "time", clock)
         monkeypatch.setattr(module, "continuous_monotonic", lambda: base_cont + offsets[1])
 
@@ -933,10 +1029,16 @@ async def test_b03_end_to_end_pet_to_bridge_decoder_claim_deadline(
     )
 
     class Chat:
-        async def proactive_decision(self, history, *, tools=None):
-            if tools and scenario != "non_measured_slow":
-                return {"action": "inspect", "text": "", "tool": "aux_status"}
-            return {"action": "speak", "text": phrase, "tool": "none"}
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            if not context.get("tool_results") and scenario != "non_measured_slow":
+                return BrainDecision(
+                    action="tool",
+                    tool_calls=(
+                        ToolCall("c1", "inspect", {"target": "aux_status"}, turn_generation),
+                    ),
+                    turn_generation=turn_generation,
+                )
+            return BrainDecision(action="speak", text=phrase, turn_generation=turn_generation)
 
     async with (
         TestServer(kokoro_app) as kokoro_srv,

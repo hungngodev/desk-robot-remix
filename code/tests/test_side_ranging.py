@@ -241,12 +241,13 @@ async def test_side_offers_keep_the_packet_receipt_through_storage(
 
     async def delayed_store(robot_id, change):
         nonlocal continuous, turn
-        await store(robot_id, change)
+        stored = await store(robot_id, change)
         if memory.count(robot) == 1:
             if reason == "event_expired_before_admission":
                 continuous += 30
             else:
                 turn += 1  # Same awake timestamp as the packet.
+        return stored
 
     monkeypatch.setattr(pet, "_store_observation", delayed_store)
     try:
@@ -282,8 +283,12 @@ async def test_side_arrivals_only_habituate_the_same_direction(
     from desk_robot.attention import AttentionLedger
 
     now = 1000.0
+    import json
+
+    from desk_robot.proactive_brain import BrainDecision
+
     clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
-    for module in ("pet", "conversation", "attention"):
+    for module in ("pet", "pet_brain", "conversation", "attention"):
         monkeypatch.setattr(f"desk_robot.{module}.time", clock)
         monkeypatch.setattr(f"desk_robot.{module}.continuous_monotonic", clock.monotonic)
 
@@ -295,9 +300,9 @@ async def test_side_arrivals_only_habituate_the_same_direction(
             started.set()
             await asyncio.Event().wait()
 
-        async def proactive_decision(self, history, *, tools=None):
-            prompts.append((now, history[1]["content"]))
-            return {"action": "silence", "text": "", "tool": "none"}
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            prompts.append((now, json.dumps(context, ensure_ascii=True)))
+            return BrainDecision(action="silence", turn_generation=turn_generation)
 
     ids = [r.id for r in side_settings.robots]
     memory = MemoryStore(tmp_path, ids)
@@ -331,6 +336,11 @@ async def test_side_arrivals_only_habituate_the_same_direction(
         assert state.last_initiative_gate_reason == "conversation_active"
         await conversation.stop()
         assert turn.cancelled()
+        # With default backoff/cooldown cages removed, a simultaneous multi-lane
+        # arrival queued as deferred speech replays cleanly once the floor clears.
+        while pet._speech_task is not None:
+            await pet._speech_task
+        prompts.clear()
 
         previous = pet._group_last_spoken
         start = now
@@ -339,10 +349,10 @@ async def test_side_arrivals_only_habituate_the_same_direction(
             pet._reconsider_activity()
             if pet._speech_task:
                 await pet._speech_task
-        expected = [900] if between else list(range(45, 901, 45))
+        expected = list(range(45, 901, 45))
         assert [at - start for at, _ in prompts] == pytest.approx(expected)
         topics = [at - start for at, text in prompts if "violin" in text]
-        assert topics == pytest.approx([] if between else [45, 90])
+        assert topics == pytest.approx([45, 90])
         assert pet._group_last_spoken == previous
         assert not speaker.spoken
     finally:
@@ -767,8 +777,10 @@ def test_deadband_never_establishes_far_baseline(hardware, reset):
 
 
 @pytest.mark.parametrize("lane", range(5))
-@pytest.mark.parametrize("age", [-1, 199, 200, 201, True])
-async def test_critical_lane_age_controls_operator_permit(lane, age, monkeypatch):
+@pytest.mark.parametrize(
+    "age,delay_ms", [(-1, 0), (199, 0), (199, 2), (200, 0), (201, 0), (True, 0)],
+)
+async def test_critical_lane_age_controls_operator_permit(lane, age, delay_ms, monkeypatch):
     from pathlib import Path
 
     from desk_robot.config import load_settings
@@ -783,11 +795,15 @@ async def test_critical_lane_age_controls_operator_permit(lane, age, monkeypatch
     robot.motion_enabled = True
     ages = [30] * 5
     ages[lane] = age
-    # Hold transport time at zero to test the sensor age boundary in isolation.
+    # Exclude host scheduling jitter but account for a sleep during the request.
+    elapsed = 0.0
     monkeypatch.setattr("desk_robot.controller.time", SimpleNamespace(monotonic=lambda: 100.0))
+    monkeypatch.setattr("desk_robot.controller.continuous_monotonic", lambda: 200.0 + elapsed)
 
     class Head:
         async def status(self):
+            nonlocal elapsed
+            elapsed += delay_ms / 1000
             return {
                 "robot_id": robot.id,
                 "backend": robot.motor_backend,
@@ -804,7 +820,7 @@ async def test_critical_lane_age_controls_operator_permit(lane, age, monkeypatch
             }
 
     coordinator = Coordinator(settings, {robot.id: Head()}, None)
-    if type(age) is int and age == 199:
+    if type(age) is int and age == 199 and not delay_ms:
         receipt = await coordinator.operator_arm(robot.id)
         assert receipt["operator_permit"] is True
         assert receipt["physical_armed"] is False

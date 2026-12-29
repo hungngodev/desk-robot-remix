@@ -28,8 +28,10 @@ def test_latest_mood_survives_transient_render_contention(tmp_path):
                   face.index("// Idle gaze yields")]
     source = tmp_path / "mood.cc"
     source.write_text(r'''
+#include "face_eye_animator.hpp"
 #include "robot_protocol.h"
 #include <cassert>
+#include <cstring>
 using namespace desk_robot;
 struct Bridge {
     CosmeticMoodCue mailbox;
@@ -59,6 +61,7 @@ struct Face {
     Bridge* body_bridge_;
     Display* display_;
     struct { const char* mood() const { return "neutral"; } } face_behavior_{};
+    FaceEyeAnimator eye_animator_{};
 };
 static const char* MoodName(const char* mood) { return mood; }
 static void CheckHold(uint32_t start) {

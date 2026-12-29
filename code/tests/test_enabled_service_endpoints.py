@@ -16,7 +16,7 @@ def _configuration(tmp_path, mode="hardware", *, device_id="voice-pip"):
 
 
 @pytest.mark.parametrize("mode", ["hardware", "simulation"])
-@pytest.mark.parametrize("field", ["ollama_url", "kokoro_url", "speech_bridge_url"])
+@pytest.mark.parametrize("field", ["model_endpoint_url", "kokoro_url", "speech_bridge_url"])
 @pytest.mark.parametrize("url", [
     "", " \t\n", "http://", "http://:80", "http:///private-host",
     "http://private-host:wrong", "http://private-host:65536", "http://private-host:0",
@@ -75,9 +75,9 @@ def test_mixed_voice_fleet_requires_bridge_endpoint(tmp_path, mode, device_ids):
 ])
 def test_enabled_service_urls_accept_supported_address_forms(tmp_path, url):
     settings = load_settings(_configuration(tmp_path), overrides={
-        field: url for field in ("ollama_url", "kokoro_url", "speech_bridge_url")
+        field: url for field in ("model_endpoint_url", "kokoro_url", "speech_bridge_url")
     })
-    assert settings.ollama_url == settings.kokoro_url == settings.speech_bridge_url == url
+    assert settings.model_endpoint_url == settings.kokoro_url == settings.speech_bridge_url == url
 
 
 @pytest.mark.parametrize("minimum,maximum", [(5, 5), (5, 600), (600, 600)])
@@ -101,7 +101,7 @@ def test_reversed_activity_intervals_fail_during_load(tmp_path, minimum, maximum
 
 @pytest.mark.parametrize("field,lower", [
     ("max_job_seconds", 1), ("pet_activity_min_interval_seconds", 5),
-    ("pet_activity_max_interval_seconds", 5), ("fleet_social_min_interval_seconds", 30),
+    ("pet_activity_max_interval_seconds", 5),
 ])
 @pytest.mark.parametrize("invalid", [0, -1])
 def test_positive_intervals_reject_zero_and_negative_in_model_and_loader(

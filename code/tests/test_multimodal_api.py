@@ -2943,8 +2943,8 @@ def test_sensor_tool_receipt_enters_same_mac_history_only_from_current_voice_too
         assert len(hub.tool_history[robot]) == 1
         kind, summary, when = hub.tool_history[robot][0]
         assert kind == "sensor_telemetry"
-        assert "temp_centi=2210" in summary
-        assert "pressure_pa=101312" in summary
+        assert '"temp_centi":2210' in summary
+        assert '"pressure_pa":101312' in summary
         assert 0 <= time.monotonic() - when <= 2
         for other in settings.robots[1:]:
             assert not hub.tool_history[other.id]

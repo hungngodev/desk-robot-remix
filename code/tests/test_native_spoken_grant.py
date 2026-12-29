@@ -3,6 +3,7 @@
 import time
 from types import SimpleNamespace
 
+from desk_robot.api_memory_mutations import create_memory_mutation_owner
 from desk_robot.api_native_omni_routes import register_native_omni_routes
 from desk_robot.attention import AttentionLedger
 from desk_robot.config import Settings
@@ -34,6 +35,7 @@ def test_native_spoken_receipt_cannot_cross_live_regrant(settings):
     )
     register_native_omni_routes(
         app, settings, authorize=lambda: None,
+        apply_mutation=create_memory_mutation_owner(app, settings),
         coordinator=lambda: SimpleNamespace(robot=settings.robot),
         native_pet_speech_policy=lambda _robot_id: {},
     )
@@ -91,6 +93,7 @@ def test_native_spoken_cannot_restore_previous_topic_after_operator_correction(s
     app.state.runtime = SimpleNamespace(multimodal=SimpleNamespace(hub=hub), attention=attention)
     register_native_omni_routes(
         app, settings, authorize=lambda: None,
+        apply_mutation=create_memory_mutation_owner(app, settings),
         coordinator=lambda: SimpleNamespace(robot=settings.robot),
         native_pet_speech_policy=lambda _robot_id: {},
     )

@@ -1,0 +1,190 @@
+"""The launch diagnostic reports HTTP responses, not installed model or voice readiness."""
+
+import json
+import sys
+from pathlib import Path
+
+import httpx
+import pytest
+from desk_robot import api, cli
+
+_VIRTUAL_CONFIG = Path(__file__).resolve().parents[1] / "config/virtual-pet.toml"
+
+
+@pytest.mark.parametrize(
+    ("api_format", "model_http", "speech_http", "starts_ollama", "rechecked_model_http"),
+    [
+        ("ollama", 401, 404, False, None),
+        ("openai", 404, 401, False, None),
+        ("ollama", 200, 200, False, None),
+        ("ollama", 302, 503, False, None),
+        ("ollama", None, None, True, None),
+        ("ollama", 503, 200, True, 503),
+        ("ollama", None, 200, True, 200),
+        ("openai", 503, 200, False, None),
+    ],
+)
+def test_launch_reports_probe_results_not_model_or_voice_readiness(
+    tmp_path, monkeypatch, api_format, model_http, speech_http, starts_ollama,
+    rechecked_model_http,
+):
+    settings = cli.load_settings(_VIRTUAL_CONFIG)
+    settings.model_api_format = api_format
+    args = cli._build_parser().parse_args(["launch", "--check-only", "--start-ollama"])
+    model_path = "/api/tags" if api_format == "ollama" else "/v1/models"
+    speech_path = "/v1/audio/voices"
+    requests = []
+    status_by_path = {model_path: model_http, speech_path: speech_http}
+
+    def get(request):
+        requests.append((request.method, request.url.path))
+        code = status_by_path[request.url.path]
+        if request.url.path == model_path and requests.count(("GET", model_path)) > 1:
+            code = rechecked_model_http
+        if code is None:
+            raise httpx.ConnectError("Local test endpoint unavailable", request=request)
+        return httpx.Response(
+            code,
+            headers={"Location": "https://unexpected.invalid/other"} if code == 302 else {},
+            json={"models": [{"name": "other_model"}], "voices": ["other_voice"]},
+        )
+
+    def smoke(request):
+        if request.url.path in ("/api/chat", "/v1/chat/completions"):
+            assert json.loads(request.content)["model"] == settings.model_name
+        else:
+            assert request.url.path == "/v1/audio/speech"
+            assert json.loads(request.content)["voice"] == settings.robots[0].voice
+        return httpx.Response(404)
+
+    async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        cli.httpx, "AsyncClient",
+        lambda **kwargs: async_client(transport=httpx.MockTransport(smoke), **kwargs),
+    )
+    client = httpx.Client
+    monkeypatch.setattr(
+        cli.httpx, "Client", lambda **kwargs: client(transport=httpx.MockTransport(get), **kwargs),
+    )
+    monkeypatch.setattr(cli, "_check_port_available", lambda *_args: None)
+    monkeypatch.setattr(cli.shutil, "which", lambda _name: "/test/bin/ollama")
+    process = object()
+    launched = []
+    retired = []
+
+    def popen(command, **_kwargs):
+        launched.append(command)
+        return process
+
+    monkeypatch.setattr(cli.subprocess, "Popen", popen)
+    monkeypatch.setattr(cli, "_terminate_managed_procs", retired.extend)
+
+    report = cli._launch_virtual_pet(args, settings, tmp_path / "local.env")
+    expected = [("GET", model_path), ("GET", speech_path)]
+    if starts_ollama:
+        expected.append(("GET", model_path))
+    assert requests == expected
+    checked_model_http = rechecked_model_http if starts_ollama else model_http
+    assert report["model_decision"] == ("failed" if checked_model_http == 200 else "unavailable")
+    assert report["voice_synthesis"] == ("failed" if speech_http == 200 else "unavailable")
+    if starts_ollama:
+        assert report["model_status"] == "started_by_session"
+        assert launched == [["/test/bin/ollama", "serve"]]
+        assert retired == [process]
+    else:
+        assert report["model_status"] == f"http_{model_http}"
+        assert launched == retired == []
+    assert report["speech_status"] == (
+        "unavailable" if speech_http is None else f"http_{speech_http}"
+    )
+    assert report["cloud_fallback"] is False
+
+
+@pytest.mark.parametrize(
+    ("profile", "action", "check_only", "rejected"),
+    [
+        ("hardware", "launch", False, True),
+        ("hardware", "launch", True, True),
+        ("simulation", "launch", False, True),
+        ("simulation", "launch", True, True),
+        ("default", "launch", False, False),
+        ("default", "launch", True, False),
+        ("interactive", "launch", False, False),
+        ("hardware", "serve", False, False),
+        ("simulation", "serve", False, False),
+    ],
+)
+def test_cli_launch_profile_ownership(
+    tmp_path, monkeypatch, capsys, profile, action, check_only, rejected,
+):
+    """The virtual launcher never selects a hardware or noninteractive runtime."""
+    config_args = []
+    config = _VIRTUAL_CONFIG
+    mode = "hardware" if profile == "hardware" else "simulation"
+    interactive = profile in {"default", "interactive"}
+    if profile != "default":
+        config = tmp_path / "fixture.toml"
+        config.write_text(
+            f'mode = "{mode}"\nvirtual_interactive = {str(interactive).lower()}\n'
+            '[[robots]]\nid = "robot-01"\nname = "Pip"\n'
+            'token_env = "DESK_ROBOT_HEAD_01_TOKEN"\nvoice = "af_heart"\n'
+            'head_url = "http://10.0.0.7:8081"\ndevice_id = "84:fc:e6:12:34:56"\n',
+            encoding="utf-8",
+        )
+        config_args = ["--config", str(config)]
+
+    secrets_path = tmp_path / "local.env"
+    if action == "serve":
+        cli.write_secrets(secrets_path, cli.load_settings(config))
+
+    argv = ["desk-robot", *config_args, "--secrets", str(secrets_path), action]
+    if action == "launch":
+        argv.append("--no-browser")
+        if check_only:
+            argv.append("--check-only")
+    monkeypatch.setattr(sys, "argv", argv)
+
+    effects = []
+    load_env = cli.load_env
+
+    def record_credentials(*args, **kwargs):
+        effects.append("credentials")
+        load_env(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "load_env", record_credentials)
+    monkeypatch.setattr(cli, "_check_port_available", lambda *_args: effects.append("port"))
+    monkeypatch.setattr(cli, "_probe_local_http", lambda _url: effects.append("probe"))
+    monkeypatch.setattr(
+        api, "create_app",
+        lambda settings, **kw: effects.append(
+            ("app", settings.mode, settings.virtual_interactive),
+        ),
+    )
+    monkeypatch.setattr(
+        cli, "_run_uvicorn_server", lambda *_args, **_kwargs: effects.append("serve"),
+    )
+
+    if rejected:
+        with pytest.raises(SystemExit) as error:
+            cli.main()
+        assert error.value.code == 1
+        err = capsys.readouterr().err
+        assert "virtual interactive simulation profile" in err
+        assert "serve" in err
+        assert not secrets_path.exists()
+        assert effects == []
+        return
+
+    cli.main()
+    expected = ["credentials"]
+    if action == "launch":
+        expected += ["port", "probe", "probe"]
+    if check_only:
+        report = json.loads(capsys.readouterr().out)
+        assert report["mode"] == "simulation"
+        assert report["virtual_interactive"] is True
+        assert report["motion_enabled"] is False
+    else:
+        expected += [("app", mode, interactive), "serve"]
+    assert effects == expected
+    assert secrets_path.is_file()

@@ -9,11 +9,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any, Literal, TypedDict
 
+from .brain_arbiter import (
+    PRIORITY_HUMAN_SPEECH,
+    PRIORITY_INITIATIVE,
+    PRIORITY_STOP,
+    PRIORITY_TOOL_REPLY,
+)
 from .brain_context import latest_pickup_job, memory_provenance_label
+from .config import is_local_endpoint
 from .json_strict import is_nonnegative_finite_number
 from .memory import (
     FICTIONAL_MEMORY_KINDS,
@@ -50,6 +59,853 @@ PROACTIVE_EXTENDED_TOOLS: tuple[str, ...] = (
     "pickup_status",
     "spatial_recall",
 )
+
+# --- Unified Single-Pet Brain Core Contracts ---
+
+ActiveToolName = Literal[
+    "look", "inspect", "recall", "express", "remind", "idea", "approach",
+]
+ACTIVE_TOOLS: tuple[ActiveToolName, ...] = (
+    "look",
+    "inspect",
+    "recall",
+    "express",
+    "remind",
+    "idea",
+    "approach",
+)
+READ_ONLY_ACTIVE_TOOLS: frozenset[str] = frozenset({"look", "inspect", "recall"})
+PRIVATE_CONTEXT_KEYS: frozenset[str] = frozenset({
+    "memories",
+    "memory_recall",
+    "historical_context",
+    "conversation_history",
+    "prior_dialogue",
+    "habits",
+    "standing_intents",
+    "reminders",
+    "ideas",
+    "preferences",
+    "operator_curated_preferences",
+    "mac_context",
+    "mac_attention_advisory",
+    "interaction_cues",
+    "recent_sensor_events",
+    "recent_user_actions",
+    "active_projects",
+    "projects",
+})
+PRIVATE_HISTORY_MARKERS: tuple[str, ...] = (
+    "opt-in private past memory",
+    *sorted(PRIVATE_CONTEXT_KEYS),
+)
+
+TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
+    "look": {
+        "description": (
+            "Find, see or identify an object with a fresh image. "
+            'For example, look for a blue mug with {"focus":"blue mug"}. '
+            "Use view=virtual_desk for simulated objects."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "view": {
+                    "type": "string",
+                    "enum": ["selected", "virtual_desk", "webcam"],
+                    "description": (
+                        "Use virtual_desk for a game, webcam for real surroundings in "
+                        "simulation, or selected for the current camera. Never mix locations."
+                    ),
+                },
+                "focus": {
+                    "type": ["string", "null"],
+                    "maxLength": 80,
+                    "description": (
+                        "Object label only, including color and noun. "
+                        "Exclude possessives and location clues."
+                    ),
+                },
+                "question": {
+                    "type": ["string", "null"],
+                    "maxLength": 280,
+                    "description": "Optional visual question for the local VLM.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    "inspect": {
+        "description": (
+            "Read telemetry only. Battery percentage, voltage, temperature, humidity "
+            'or accessory readings require {"target":"aux_status"}. '
+            "Use status for safety and ranges, pickup_status for the gripper. "
+            "For objects in view use look."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "enum": ["status", "aux_status", "pickup_status"],
+                    "description": "Bounded read-only telemetry target to inspect.",
+                },
+            },
+            "required": ["target"],
+            "additionalProperties": False,
+        },
+    },
+    "recall": {
+        "description": (
+            "Two-step local memory lookup: search returns compact snippets, "
+            "standing intents, and sightings; read fetches full episode details."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "op": {"type": "string", "enum": ["search", "read"], "default": "search"},
+                "scope": {
+                    "type": "string",
+                    "enum": ["all", "memory", "spatial"],
+                    "default": "all",
+                    "description": (
+                        "Recall scope: all (memory + spatial), memory only, or spatial only."
+                    ),
+                },
+                "query": {
+                    "type": ["string", "null"],
+                    "maxLength": 240,
+                    "description": "Search query for op='search'.",
+                },
+                "event_ids": {
+                    "type": "array",
+                    "items": {"type": "string", "maxLength": 96},
+                    "maxItems": 10,
+                    "description": "Episode IDs to expand for op='read'.",
+                },
+                "limit": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5},
+            },
+            "additionalProperties": False,
+        },
+    },
+    "express": {
+        "description": (
+            "Update the robot's OLED face mood and optionally push compact "
+            "idle expression timing."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "mood": {
+                    "type": "string",
+                    "enum": ["neutral", "happy", "thinking", "surprised"],
+                },
+                "style_update": {
+                    "type": ["object", "null"],
+                    "properties": {
+                        "blink_cadence_s": {"type": "number", "minimum": 1.5, "maximum": 12.0},
+                        "gaze_curiosity": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                        "resting_mood": {
+                            "type": "string",
+                            "enum": ["neutral", "happy", "thinking", "surprised"],
+                        },
+                    },
+                    "additionalProperties": False,
+                },
+            },
+            "required": ["mood"],
+            "additionalProperties": False,
+        },
+    },
+    "remind": {
+        "description": (
+            "Manage standing reminders (create, update, cancel, or list). "
+            "Requires a directed user request."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "op": {
+                    "type": "string",
+                    "enum": ["create", "update", "cancel", "list"],
+                    "default": "create",
+                },
+                "intent_id": {"type": ["string", "null"], "maxLength": 96},
+                "trigger_kind": {"type": "string", "maxLength": 64, "default": "observation"},
+                "trigger_query": {"type": ["string", "null"], "maxLength": 240},
+                "message": {"type": ["string", "null"], "maxLength": 240},
+                "deadline_at": {"type": ["number", "null"], "minimum": 0},
+                "scope": {"type": "string", "enum": ["private", "shared"], "default": "private"},
+                "identity_uncertain": {"type": "boolean", "default": False},
+                "bystander_present": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+    },
+    "idea": {
+        "description": (
+            "Save, revisit, or retire a short-lived local idea, or promote/update/"
+            "pause/retire a long-lived project."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "op": {
+                    "type": "string",
+                    "enum": [
+                        "save",
+                        "revisit",
+                        "retire",
+                        "promote_project",
+                        "update_project",
+                        "pause_project",
+                        "retire_project",
+                    ],
+                    "default": "save",
+                },
+                "idea_id": {"type": ["string", "null"], "maxLength": 96},
+                "summary": {"type": ["string", "null"], "maxLength": 240},
+                "context_tags": {
+                    "type": "array",
+                    "items": {"type": "string", "maxLength": 32},
+                    "maxItems": 8,
+                },
+                "extend_ttl_s": {"type": ["number", "null"], "minimum": 60, "maximum": 86400},
+                "reconsider_at": {"type": ["number", "null"], "minimum": 0},
+                "ttl_s": {"type": ["number", "null"], "minimum": 60, "maximum": 604800},
+                "project_id": {"type": ["string", "null"], "maxLength": 96},
+                "title": {"type": ["string", "null"], "maxLength": 120},
+                "last_verified_step": {"type": ["string", "null"], "maxLength": 240},
+                "next_experiment": {"type": ["string", "null"], "maxLength": 240},
+                "expected_revision": {"type": ["integer", "null"], "minimum": 0},
+            },
+            "additionalProperties": False,
+        },
+    },
+    "approach": {
+        "description": (
+            "Plan and, when motion is active with an anchored pose, run a "
+            "bounded navigation approach to a target. Never authorizes pickup."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "maxLength": 80},
+                "max_steps": {"type": ["integer", "null"], "minimum": 1, "maximum": 12},
+            },
+            "required": ["target"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
+@dataclass(frozen=True, slots=True)
+class TurnGeneration:
+    """Monotonic turn fence preserving active interaction target across barge-in."""
+
+    value: int
+    active_target: str | None = None
+    priority: int = PRIORITY_INITIATIVE
+
+
+@dataclass(frozen=True, slots=True)
+class InteractionTurn:
+    """One normalized human, pet, tool, or sensory turn."""
+
+    robot_id: str
+    turn_generation: int
+    role: Literal["human", "observation", "initiative", "pet", "tool", "event"]
+    text: str
+    priority: int = PRIORITY_HUMAN_SPEECH
+    active_target: str | None = None
+    is_directed: bool = False
+    source_event_id: str | None = None
+    device_session_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ToolCall:
+    """Structured call targeting one of the 7 active brain tools."""
+
+    call_id: str
+    name: ActiveToolName
+    arguments: Mapping[str, object] = field(default_factory=dict)
+    turn_generation: int = 0
+
+    def __post_init__(self) -> None:
+        if self.name not in ACTIVE_TOOLS:
+            raise ValueError(f"Unsupported active tool: {self.name!r}")
+
+
+ToolResultStatus = Literal["observed", "queued", "refused", "failed", "canceled"]
+
+
+@dataclass(frozen=True, slots=True)
+class ToolResult:
+    """Generation-tagged tool output; stale generations must be discarded."""
+
+    call_id: str
+    name: ActiveToolName
+    turn_generation: int
+    ok: bool
+    data: Mapping[str, object] = field(default_factory=dict)
+    error: str | None = None
+    local_only: bool = False
+    verified_motion: bool = False
+    verified_charging: bool = False
+    pickup_authorized: bool = False
+    status: ToolResultStatus = "observed"
+
+
+def _validate_schema_value(key: str, value: object, spec: Mapping[str, object]) -> None:
+    raw_type = spec.get("type")
+    allowed_types = (
+        tuple(raw_type) if isinstance(raw_type, list) else ((raw_type,) if raw_type else ())
+    )
+    if value is None:
+        if "null" in allowed_types:
+            return
+        raise ValueError(f"{key} must not be null")
+    if allowed_types:
+        ok_type = False
+        for expected in allowed_types:
+            if expected == "string" and type(value) is str:
+                ok_type = True
+            elif expected == "boolean" and type(value) is bool:
+                ok_type = True
+            elif expected == "integer" and type(value) is int:
+                ok_type = True
+            elif expected == "number" and type(value) in (int, float):
+                ok_type = True
+            elif expected == "array" and isinstance(value, list):
+                ok_type = True
+            elif expected == "object" and isinstance(value, Mapping):
+                ok_type = True
+        if not ok_type:
+            raise ValueError(f"{key} has invalid type")
+    if type(value) in (int, float):
+        if not math.isfinite(float(value)):
+            raise ValueError(f"{key} must be finite")
+        if "minimum" in spec and float(value) < float(spec["minimum"]):  # type: ignore[arg-type]
+            raise ValueError(f"{key} below minimum")
+        if "maximum" in spec and float(value) > float(spec["maximum"]):  # type: ignore[arg-type]
+            raise ValueError(f"{key} above maximum")
+    if type(value) is str and "maxLength" in spec and len(value) > int(spec["maxLength"]):  # type: ignore[arg-type]
+        raise ValueError(f"{key} exceeds maxLength")
+    if "enum" in spec and value not in spec["enum"]:  # type: ignore[operator]
+        raise ValueError(f"{key} not in allowed enum values")
+    if isinstance(value, list):
+        if "maxItems" in spec and len(value) > int(spec["maxItems"]):  # type: ignore[arg-type]
+            raise ValueError(f"{key} exceeds maxItems")
+        item_spec = spec.get("items")
+        if isinstance(item_spec, Mapping):
+            for idx, item in enumerate(value):
+                _validate_schema_value(f"{key}[{idx}]", item, item_spec)
+    if isinstance(value, Mapping) and isinstance(spec.get("properties"), Mapping):
+        nested_props: Mapping[str, object] = spec["properties"]  # type: ignore[assignment]
+        if spec.get("additionalProperties") is False:
+            extra = set(value.keys()) - set(nested_props.keys())
+            if extra:
+                raise ValueError(f"{key} has unexpected properties: {sorted(extra)}")
+        for nkey, nval in value.items():
+            nspec = nested_props.get(nkey)
+            if isinstance(nspec, Mapping):
+                _validate_schema_value(f"{key}.{nkey}", nval, nspec)
+
+
+def _require_nonblank(args: Mapping[str, object], key: str, label: str) -> None:
+    val = args.get(key)
+    if type(val) is not str or not val.strip():
+        raise ValueError(f"{label} requires non-empty {key}")
+
+
+def validate_tool_arguments(
+    name: ActiveToolName, arguments: Mapping[str, object],
+) -> dict[str, object]:
+    """Validate tool arguments against TOOL_SCHEMAS and per-operation requirements."""
+    if name not in TOOL_SCHEMAS:
+        raise ValueError(f"Unsupported active tool: {name!r}")
+    if not isinstance(arguments, Mapping):
+        raise ValueError("arguments must be an object")
+    schema: Mapping[str, object] = TOOL_SCHEMAS[name]["parameters"]  # type: ignore[assignment]
+    props: Mapping[str, object] = schema["properties"]  # type: ignore[assignment]
+    if schema.get("additionalProperties") is False:
+        extra = set(arguments.keys()) - set(props.keys())
+        if extra:
+            raise ValueError(f"Unexpected properties: {sorted(extra)}")
+    for req_key in schema.get("required", ()):  # type: ignore[union-attr]
+        if req_key not in arguments or arguments[req_key] is None:
+            raise ValueError(f"Missing required field: {req_key}")
+    cleaned = dict(arguments)
+    for key, value in cleaned.items():
+        field_spec = props.get(key)
+        if isinstance(field_spec, Mapping):
+            _validate_schema_value(key, value, field_spec)
+    if name == "recall":
+        op = str(cleaned.get("op") if cleaned.get("op") is not None else "search")
+        if op == "read":
+            ev_ids = cleaned.get("event_ids")
+            if (
+                not isinstance(ev_ids, list)
+                or not ev_ids
+                or not all(type(eid) is str and eid.strip() for eid in ev_ids)
+            ):
+                raise ValueError("recall op='read' requires non-empty event_ids")
+    elif name == "remind":
+        op = str(cleaned.get("op") if cleaned.get("op") is not None else "create")
+        if op == "create":
+            _require_nonblank(cleaned, "trigger_query", "remind op='create'")
+            _require_nonblank(cleaned, "message", "remind op='create'")
+        elif op in ("update", "cancel"):
+            _require_nonblank(cleaned, "intent_id", f"remind op='{op}'")
+    elif name == "idea":
+        op = str(cleaned.get("op") if cleaned.get("op") is not None else "save")
+        if op == "save":
+            _require_nonblank(cleaned, "summary", "idea op='save'")
+        elif op in ("revisit", "retire"):
+            _require_nonblank(cleaned, "idea_id", f"idea op='{op}'")
+        elif op == "promote_project":
+            _require_nonblank(cleaned, "title", "idea op='promote_project'")
+        elif op in ("update_project", "pause_project", "retire_project"):
+            _require_nonblank(cleaned, "project_id", f"idea op='{op}'")
+    elif name == "approach":
+        _require_nonblank(cleaned, "target", "approach")
+    return cleaned
+
+
+def active_tool_inventory() -> list[dict[str, object]]:
+    """Derive the canonical 7-tool inventory directly from ACTIVE_TOOLS and TOOL_SCHEMAS."""
+    privacy_scopes: dict[ActiveToolName, str] = {
+        "look": "camera_consent",
+        "inspect": "local_telemetry",
+        "recall": "private_local_memory",
+        "express": "display_only",
+        "remind": "private_local_memory",
+        "idea": "private_local_memory",
+        "approach": "motion_authority",
+    }
+    return [
+        {
+            "name": name,
+            "read_only": name in READ_ONLY_ACTIVE_TOOLS,
+            "privacy_scope": privacy_scopes[name],
+            "description": TOOL_SCHEMAS[name]["description"],
+            "parameters": TOOL_SCHEMAS[name]["parameters"],
+        }
+        for name in ACTIVE_TOOLS
+    ]
+
+
+@dataclass(frozen=True, slots=True)
+class BrainDecision:
+    """Unified output contract shared by real model endpoints and SimulatedChat."""
+
+    action: Literal["silence", "speak", "tool"]
+    text: str = ""
+    mood: str = "none"
+    tool_calls: tuple[ToolCall, ...] = ()
+    active_target: str | None = None
+    turn_generation: int = 0
+    tool_results: tuple[dict[str, object], ...] = ()
+
+
+def redact_context_for_endpoint(
+    context: Mapping[str, object],
+    *,
+    endpoint_url: str,
+) -> dict[str, object]:
+    """Strip private memories, habits, and Mac context for remote model endpoints."""
+    if is_local_endpoint(endpoint_url):
+        return dict(context)
+    cleaned = {
+        key: value
+        for key, value in context.items()
+        if key not in PRIVATE_CONTEXT_KEYS
+    }
+    cleaned["privacy_fenced"] = True
+    return cleaned
+
+
+class TurnState:
+    """Tracks monotonic turn_generation, active target, and in-flight tool cancellation."""
+
+    def __init__(self) -> None:
+        self._generation = 0
+        self._active_target: str | None = None
+        self.pending_target: str | None = None
+        self._priority: int = PRIORITY_INITIATIVE
+        self._active_turn_priority: int | None = None
+        self._active_turn_gen: int = 0
+        self._inflight: dict[str, asyncio.Task[ToolResult]] = {}
+
+    @property
+    def generation(self) -> int:
+        return self._generation
+
+    @property
+    def active_target(self) -> str | None:
+        return self._active_target
+
+    @property
+    def priority(self) -> int:
+        return self._priority
+
+    def snapshot(self) -> TurnGeneration:
+        return TurnGeneration(
+            value=self._generation,
+            active_target=self._active_target,
+            priority=self._priority,
+        )
+
+    def advance(
+        self,
+        *,
+        priority: int,
+        active_target: str | None = None,
+        preserve_target: bool = True,
+    ) -> TurnGeneration:
+        """Increment generation, cancel obsolete in-flight calls, optionally keep target."""
+        # Initiative cannot spend a human correction left by a signal-only interruption.
+        if priority != PRIORITY_INITIATIVE:
+            self.pending_target = None
+        self._generation += 1
+        self._priority = priority
+        self._active_turn_priority = priority
+        self._active_turn_gen = self._generation
+        if active_target is not None:
+            self._active_target = active_target
+        elif not preserve_target:
+            self._active_target = None
+        self.cancel_inflight()
+        return self.snapshot()
+
+    def try_advance(
+        self,
+        *,
+        priority: int,
+        active_target: str | None = None,
+        preserve_target: bool = True,
+    ) -> TurnGeneration | None:
+        """Advance only if no higher-priority turn is currently active."""
+        if self._active_turn_priority is not None and priority > self._active_turn_priority:
+            return None
+        return self.advance(
+            priority=priority,
+            active_target=active_target,
+            preserve_target=preserve_target,
+        )
+
+    def finish(self, generation: int) -> None:
+        """Release the active-turn priority lock once `generation` exits."""
+        if self._active_turn_gen == generation:
+            if self._priority != PRIORITY_INITIATIVE:
+                self.pending_target = None
+            self._active_turn_priority = None
+
+    def set_active_target(self, generation: int, target: str | None) -> None:
+        """Update active target only if `generation` is still current."""
+        if self._generation == generation:
+            self._active_target = target
+
+    def on_stop(self) -> TurnGeneration:
+        """PRIORITY_STOP (0): cancel all in-flight work immediately."""
+        return self.advance(priority=PRIORITY_STOP, preserve_target=True)
+
+    def on_human_speech_onset(self) -> TurnGeneration:
+        """PRIORITY_HUMAN_SPEECH (1): cut obsolete audio/tools, preserve active target."""
+        pending = self.pending_target
+        onset = self.advance(priority=PRIORITY_HUMAN_SPEECH, preserve_target=True)
+        self.pending_target = pending
+        return onset
+
+    def interrupt_for_human(self) -> None:
+        """Cancel obsolete work without reserving a reply for a signal-only interruption."""
+        self.on_human_speech_onset()
+        self._active_turn_priority = None
+
+    def on_tool_reply(self, *, active_target: str | None = None) -> TurnGeneration:
+        return self.advance(
+            priority=PRIORITY_TOOL_REPLY,
+            active_target=active_target,
+            preserve_target=True,
+        )
+
+    def register_task(self, call_id: str, task: asyncio.Task[ToolResult]) -> None:
+        self._inflight[call_id] = task
+
+        def _cleanup(done: asyncio.Task[ToolResult]) -> None:
+            if self._inflight.get(call_id) is done:
+                self._inflight.pop(call_id, None)
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(_cleanup)
+
+    def cancel_inflight(self) -> int:
+        tasks = list(self._inflight.values())
+        self._inflight.clear()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        return len(tasks)
+
+    def accept_result(self, result: ToolResult) -> bool:
+        """Strictly discard late results from superseded turn generations."""
+        return result.turn_generation == self._generation
+
+
+ActiveToolHandler = Callable[[ToolCall, InteractionTurn], Awaitable[Mapping[str, object]]]
+
+
+class ActiveToolRegistry:
+    """Unified registry and concurrent read executor for the 7 active brain tools."""
+
+    def __init__(self, handlers: Mapping[ActiveToolName, ActiveToolHandler] | None = None) -> None:
+        self._handlers: dict[ActiveToolName, ActiveToolHandler] = dict(handlers or {})
+
+    def register(self, name: ActiveToolName, handler: ActiveToolHandler) -> None:
+        if name not in ACTIVE_TOOLS:
+            raise ValueError(f"Unsupported active tool: {name!r}")
+        self._handlers[name] = handler
+
+    @property
+    def available(self) -> tuple[ActiveToolName, ...]:
+        return tuple(name for name in ACTIVE_TOOLS if name in self._handlers)
+
+    def read_only_view(self) -> ActiveToolRegistry:
+        return ActiveToolRegistry({
+            name: handler for name, handler in self._handlers.items()
+            if name in READ_ONLY_ACTIVE_TOOLS
+        })
+
+    async def _run_one(
+        self,
+        call: ToolCall,
+        turn: InteractionTurn,
+        turn_state: TurnState,
+        *,
+        endpoint_url: str,
+        motion_ready: bool,
+        owner_current: Callable[[], bool] | None = None,
+    ) -> ToolResult:
+        if owner_current is not None and not owner_current():
+            return ToolResult(
+                call_id=call.call_id, name=call.name,
+                turn_generation=call.turn_generation, ok=False,
+                error="turn_owner_superseded", status="canceled",
+            )
+        if call.name == "remind" and not turn.is_directed:
+            return ToolResult(
+                call_id=call.call_id,
+                name=call.name,
+                turn_generation=call.turn_generation,
+                ok=False,
+                error="remind_requires_directed_user_request",
+                status="refused",
+            )
+        if call.name == "approach" and not motion_ready:
+            return ToolResult(
+                call_id=call.call_id,
+                name=call.name,
+                turn_generation=call.turn_generation,
+                ok=False,
+                error="approach_requires_active_motion_and_pose",
+                pickup_authorized=False,
+                status="refused",
+            )
+        local_only = call.name == "recall" and not is_local_endpoint(endpoint_url)
+        try:
+            validated_args = validate_tool_arguments(call.name, call.arguments)
+        except ValueError as exc:
+            return ToolResult(
+                call_id=call.call_id,
+                name=call.name,
+                turn_generation=call.turn_generation,
+                ok=False,
+                error=f"invalid_arguments:{exc}"[:160],
+                local_only=local_only,
+                status="refused",
+            )
+        call = ToolCall(
+            call_id=call.call_id,
+            name=call.name,
+            arguments=validated_args,
+            turn_generation=call.turn_generation,
+        )
+        handler = self._handlers.get(call.name)
+        if handler is None:
+            return ToolResult(
+                call_id=call.call_id,
+                name=call.name,
+                turn_generation=call.turn_generation,
+                ok=False,
+                error=f"tool_unavailable:{call.name}",
+                local_only=local_only,
+                status="failed",
+            )
+        try:
+            payload = await handler(call, turn)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            err_msg = str(exc)[:160]
+            err_status: ToolResultStatus = (
+                "canceled" if "superseded" in err_msg else "failed"
+            )
+            return ToolResult(
+                call_id=call.call_id,
+                name=call.name,
+                turn_generation=call.turn_generation,
+                ok=False,
+                error=err_msg,
+                local_only=local_only,
+                status=err_status,
+            )
+        data = dict(payload) if isinstance(payload, Mapping) else {}
+        result_status: ToolResultStatus = "observed"
+        if call.name == "approach":
+            # Navigation proposals NEVER authorize pickup or grasping.
+            data["pickup_authorized"] = False
+            if data.get("dispatched") is True:
+                result_status = "queued"
+            elif data.get("proposal") is False:
+                result_status = "refused"
+        elif data.get("requires_mac_confirmation") is True or data.get("status") == "rejected":
+            result_status = "refused"
+        return ToolResult(
+            call_id=call.call_id,
+            name=call.name,
+            turn_generation=call.turn_generation,
+            ok=True,
+            data=data,
+            local_only=local_only,
+            verified_motion=False,
+            verified_charging=False,
+            pickup_authorized=False,
+            status=result_status,
+        )
+
+    async def execute_batch(
+        self,
+        calls: Sequence[ToolCall],
+        turn: InteractionTurn,
+        turn_state: TurnState,
+        *,
+        seen_call_ids: set[str] | None = None,
+        endpoint_url: str = "http://127.0.0.1:11434",
+        motion_ready: bool = False,
+        owner_current: Callable[[], bool] | None = None,
+    ) -> tuple[ToolResult, ...]:
+        """Run read-only tools concurrently; discard stale and repeated call IDs."""
+        results: list[ToolResult] = []
+        bound: list[ToolCall] = []
+        if seen_call_ids is None:
+            seen_call_ids = set()
+        for c in calls:
+            if c.call_id in seen_call_ids:
+                results.append(
+                    ToolResult(
+                        call_id=c.call_id,
+                        name=c.name,
+                        turn_generation=turn_state.generation,
+                        ok=False,
+                        error="duplicate_call_id",
+                        status="refused",
+                    )
+                )
+                continue
+            seen_call_ids.add(c.call_id)
+            bound.append(
+                ToolCall(
+                    call_id=c.call_id,
+                    name=c.name,
+                    arguments=c.arguments,
+                    turn_generation=turn_state.generation,
+                )
+            )
+        reads = [c for c in bound if c.name in READ_ONLY_ACTIVE_TOOLS]
+        writes = [c for c in bound if c.name not in READ_ONLY_ACTIVE_TOOLS]
+        if reads and (owner_current is None or owner_current()):
+            tasks = []
+
+            def start_read(call: ToolCall) -> asyncio.Task[ToolResult]:
+                task = asyncio.create_task(
+                    self._run_one(
+                        call,
+                        turn,
+                        turn_state,
+                        endpoint_url=endpoint_url,
+                        motion_ready=motion_ready,
+                        owner_current=owner_current,
+                    )
+                )
+                turn_state.register_task(call.call_id, task)
+                return task
+
+            # Status and AUX share the pet's one bounded head-read owner. Other
+            # read-only tools do not use that owner and can run concurrently.
+            head_reads = [
+                call for call in reads
+                if call.name == "inspect"
+                and call.arguments.get("target") in ("status", "aux_status")
+            ]
+            if len(head_reads) < 2:
+                head_reads = []
+
+            async def read_head_in_order() -> tuple[ToolResult, ...]:
+                group: list[ToolResult] = []
+                for call in head_reads:
+                    if call.turn_generation != turn_state.generation:
+                        break
+                    outcome = await start_read(call)
+                    group.append(outcome)
+                    if outcome.status == "canceled":
+                        break
+                return tuple(group)
+
+            for call in reads:
+                if call not in head_reads:
+                    tasks.append(start_read(call))
+            if head_reads:
+                tasks.append(asyncio.create_task(read_head_in_order()))
+            outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+            accepted: dict[str, ToolResult] = {}
+            for outcome in outcomes:
+                for result in outcome if isinstance(outcome, tuple) else (outcome,):
+                    if isinstance(result, ToolResult) and turn_state.accept_result(result):
+                        accepted[result.call_id] = result
+            results.extend(accepted[call.call_id] for call in reads if call.call_id in accepted)
+        for call in writes:
+            if call.turn_generation != turn_state.generation or (
+                owner_current is not None and not owner_current()
+            ):
+                break
+            task = asyncio.create_task(
+                self._run_one(
+                    call,
+                    turn,
+                    turn_state,
+                    endpoint_url=endpoint_url,
+                    motion_ready=motion_ready,
+                    owner_current=owner_current,
+                )
+            )
+            turn_state.register_task(call.call_id, task)
+            try:
+                outcome = await task
+            except asyncio.CancelledError:
+                # A caller can cancel after the child returned a real receipt,
+                # before the await resumes. Preserve only an accepted result;
+                # the turn owner propagates caller cancellation after accounting.
+                if task.done() and not task.cancelled() and task.exception() is None:
+                    completed = task.result()
+                    if isinstance(completed, ToolResult) and turn_state.accept_result(completed):
+                        results.append(completed)
+                break
+            if turn_state.accept_result(outcome):
+                results.append(outcome)
+        return tuple(results)
 
 
 def _is_hardware(settings: Any) -> bool:
@@ -253,8 +1109,10 @@ def proactive_pickup_status_receipt(owner: Any, robot_id: str) -> ProactiveConte
     )
 
 
-def proactive_spatial_recall_receipt(owner: Any, robot_id: str) -> ProactiveContextReceipt:
-    """Return origin-scoped non-navigational sighting summaries for proactive speech."""
+def proactive_spatial_recall_receipt(
+    owner: Any, robot_id: str, *, captured_since_us: int | None = None,
+) -> ProactiveContextReceipt:
+    """Return origin-scoped sightings; a capture floor requires a current camera stamp."""
     settings = getattr(owner, "settings", None)
     if (
         _is_hardware(settings)
@@ -271,6 +1129,12 @@ def proactive_spatial_recall_receipt(owner: Any, robot_id: str) -> ProactiveCont
     camera_grant = getattr(settings, "camera_consent_generation", 0)
     host_boot = getattr(spatial, "host_boot_id", None)
     hardware = _is_hardware(settings)
+    require_capture = captured_since_us is not None
+    # The first simulated Camera regrant can advance time without changing generation.
+    capture_floor_us = (
+        captured_since_us if captured_since_us is not None
+        else int(getattr(settings, "camera_consent_started_at", 0) * 1_000_000)
+    )
     seen: dict[str, dict[str, object]] = {}
     newer_not_seen: dict[str, float] = {}
     observations = []
@@ -281,13 +1145,21 @@ def proactive_spatial_recall_receipt(owner: Any, robot_id: str) -> ProactiveCont
             or ev.origin_id != origin_id
             or (ev.epoch is not None and ev.epoch != epoch)
             or (ev.host_boot_id is not None and ev.host_boot_id != host_boot)
+            or (ev.camera_grant is not None and (
+                type(ev.camera_grant) is not int or ev.camera_grant != camera_grant
+            ))
             or (hardware and (
                 not valid_object_evidence(ev)
-                or ev.camera_grant != camera_grant
                 or ev.camera_boot != getattr(rstate, "camera_boot", None)
             ))
             or not is_nonnegative_finite_number(ev.seen_at_wall_s)
         ):
+            continue
+        captured_us = ev.captured_us if ev.camera_grant is not None else None
+        if type(captured_us) is int:
+            if (require_capture or not hardware) and captured_us < capture_floor_us:
+                continue
+        elif require_capture:
             continue
         observations.append(ev)
 

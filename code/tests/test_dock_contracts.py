@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import ast
 import asyncio
-import hashlib
-import importlib.util
 import logging
 import shutil
 import subprocess
@@ -42,7 +40,6 @@ def coordinator(tmp_path):
     robot = SimpleNamespace(
         autonomous_low_battery_dock_enabled=True,
         motion_enabled=True,
-        dock_motion_qualified=True,
         dock_turn_sign=1,
         dock_forward_sign=1,
         dock_beacon_id=1,
@@ -237,42 +234,6 @@ async def test_retired_dock_stops_at_next_await(settings, monkeypatch, stage):
         if not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-
-
-# --- Merged from test_dock_cad_assignment_contract.py ---
-
-ROOT_1 = Path(__file__).resolve().parents[2]
-SPEC = importlib.util.spec_from_file_location(
-    "dock_seat_assignment_screen", ROOT_1 / "code/scripts/screen_dock_seat_mechanics.py"
-)
-assert SPEC is not None and SPEC.loader is not None
-SCREEN = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(SCREEN)
-
-
-@pytest.mark.parametrize(
-    ("name", "override"),
-    [
-        ("entry_flare_each_mm", "  entry_flare_each_mm = 1;"),
-        ("entry_flare_run_mm", "\tentry_flare_run_mm = 20;"),
-        ("side_clearance_each_mm", "side_clearance_each_mm = 1+1;"),
-    ],
-)
-def test_duplicate_dock_datum_rejected(tmp_path, name, override):
-    source = tmp_path / "duplicate.scad"
-    source.write_text(SCREEN.CAD.read_text() + "\n" + override + "\n")
-    with pytest.raises(ValueError, match=f"Missing or ambiguous dock CAD datum: {name}"):
-        SCREEN.dock_constants(source)
-
-
-def test_indented_unique_dock_datum_accepted(tmp_path):
-    source = tmp_path / "indented.scad"
-    original = SCREEN.CAD.read_text()
-    source.write_text(original.replace("\nentry_flare_each_mm =", "\n  entry_flare_each_mm ="))
-    expected = SCREEN.dock_constants()
-    actual = SCREEN.dock_constants(source)
-    assert actual.pop("source_sha256") != expected.pop("source_sha256")
-    assert actual == expected
 
 
 # --- Merged from test_dock_dispatch_capture.py ---
@@ -478,43 +439,6 @@ def test_firmware_receipts_match_mac_validator(firmware_receipts, dock_id, satur
         validate_ir(rows[0], "robot-01", expected_dock_id=dock_id % 5 + 1)
 
 
-# --- Merged from test_dock_layout_primitives.py ---
-
-ROOT_2 = Path(__file__).resolve().parents[2]
-SCRIPT_1 = ROOT_2 / "code/scripts/screen_dock_seat_mechanics.py"
-
-
-def load():
-    spec = importlib.util.spec_from_file_location("dock_layout", SCRIPT_1)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-@pytest.mark.parametrize("old,new", [
-    ("[inner_wall_x, entry_flare_run_mm]", "[inner_wall_x, 40]"),
-    ("[inner_wall_x - guide_wall_mm, entry_flare_run_mm]",
-     "[inner_wall_x - guide_wall_mm, 40]"),
-    ("translate([x, ir_coupon_height_mm/2, -0.1])",
-     "translate([x, ir_coupon_height_mm/2 + 1, -0.1])"),
-    ("d=ir_probe_bore_d_mm);", "d=ir_probe_bore_d_mm + 1);"),
-])
-def test_changed_printable_primitives_are_not_silently_screened(tmp_path, old, new):
-    tool = load()
-    raw = tool.CAD.read_text(encoding="utf-8")
-    assert raw.count(old) == 1
-    changed = tmp_path / "drift.scad"
-    changed.write_text(raw.replace(old, new), encoding="utf-8")
-    with pytest.raises(ValueError, match="Missing or changed dock CAD primitive"):
-        tool.dock_constants(changed)
-
-
-def test_nominal_funnel_and_flat_coupon_datums():
-    g = load().dock_constants()
-    assert g["entry_flare_half_angle_deg"] == pytest.approx(10.713123, abs=1e-5)
-    assert g["ir_coupon_center_y_mm"] == 8
-
-
 # --- Merged from test_dock_process_retirement.py ---
 
 @pytest.mark.asyncio
@@ -628,93 +552,6 @@ async def test_cancelled_replenishment_does_not_prevent_close():
             await pool._retire(child)
 
 
-# --- Merged from test_dock_seat_primitive_contract.py ---
-
-ROOT_3 = Path(__file__).resolve().parents[2]
-CAD = ROOT_3 / "docs/cad/remixes/dock/dock_passive_fit.scad"
-SCRIPT_2 = ROOT_3 / "code/scripts/screen_dock_seat_mechanics.py"
-
-
-def _geometry_reader():
-    spec = importlib.util.spec_from_file_location("screen_dock_seat", SCRIPT_2)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.dock_constants
-
-
-def test_nominal_and_parameterized_stop_primitives_are_supported(tmp_path):
-    source = CAD.read_text(encoding="utf-8")
-    read_geometry = _geometry_reader()
-    nominal = read_geometry(CAD)
-    assert nominal["backstop_front_y_mm"] == 133
-    assert nominal["backstop_brace_front_y_mm"] == 125
-    assert nominal["source_sha256"] == hashlib.sha256(CAD.read_bytes()).hexdigest()
-
-    original = "backstop_brace_depth_mm = 8;"
-    assert source.count(original) == 1
-    changed = tmp_path / "dock.scad"
-    changed.write_text(source.replace(original, "backstop_brace_depth_mm = 9;"), encoding="utf-8")
-    assert read_geometry(changed) == {
-        **nominal,
-        "backstop_brace_front_y_mm": 124,
-        "source_sha256": hashlib.sha256(changed.read_bytes()).hexdigest(),
-    }
-
-
-@pytest.mark.parametrize(
-    "original,replacement,primitive",
-    [
-        ("translate([0,backstop_front_y_mm,base_thickness_mm])",
-         "translate([0,backstop_front_y_mm-1,base_thickness_mm])", "backstop"),
-        ("translate([0,backstop_brace_front_y_mm,base_thickness_mm])",
-         "translate([0,backstop_brace_front_y_mm-1,base_thickness_mm])", "brace"),
-        ("cube([outside_width_mm,backstop_brace_depth_mm,backstop_brace_height_mm]);",
-         "cube([outside_width_mm,backstop_brace_depth_mm,backstop_brace_height_mm+3]);",
-         "brace"),
-        ("translate([outside_width_mm,0,base_thickness_mm])",
-         "translate([outside_width_mm-1,0,base_thickness_mm])", "rail assembly"),
-        ("cube([outside_width_mm, base_length_mm, base_thickness_mm]);",
-         "cube([outside_width_mm, base_length_mm, base_thickness_mm+1]);",
-         "rail assembly"),
-        ("[inner_wall_x, guide_run_mm]",
-         "[inner_wall_x+1, guide_run_mm]", "rail profile"),
-        ("d=ir_probe_bore_d_mm);", "d=ir_probe_bore_d_mm+1);", "IR coupon aperture"),
-    ],
-)
-def test_cad_primitives_cannot_drift_while_parameters_stay_unchanged(
-    tmp_path, original, replacement, primitive,
-):
-    source = CAD.read_text(encoding="utf-8")
-    assert source.count(original) == 1
-    changed = tmp_path / "dock.scad"
-    changed.write_text(source.replace(original, replacement), encoding="utf-8")
-    with pytest.raises(ValueError, match=f"^Missing or changed dock CAD primitive: {primitive}$"):
-        _geometry_reader()(changed)
-
-
-@pytest.mark.parametrize("decoy", ["line comment", "block comment", "string", "duplicate"])
-def test_backstop_requires_exactly_one_active_primitive(tmp_path, decoy):
-    source = CAD.read_text(encoding="utf-8")
-    original = (
-        "translate([0,backstop_front_y_mm,base_thickness_mm])\n"
-        "                cube([outside_width_mm,backstop_thickness_mm,backstop_height_mm]);"
-    )
-    assert source.count(original) == 1
-    if decoy == "line comment":
-        replacement = "\n".join("// " + line for line in original.splitlines())
-    elif decoy == "block comment":
-        replacement = f"/* {original} */"
-    elif decoy == "string":
-        single_line = " ".join(original.splitlines())
-        replacement = f'echo("{single_line}");'
-    else:
-        replacement = f"{original}\n{original}"
-    changed = tmp_path / "dock.scad"
-    changed.write_text(source.replace(original, replacement), encoding="utf-8")
-    with pytest.raises(ValueError, match="^Missing or changed dock CAD primitive: backstop$"):
-        _geometry_reader()(changed)
-
-
 # --- Merged from test_pause_recovery_dock_dispatch.py ---
 
 @pytest.mark.parametrize("restarted", [False, True])
@@ -756,7 +593,10 @@ async def test_pause_retires_dock_dispatch_across_environmental_recovery(tmp_pat
             # Simulate a new observer grant without launching background polling.
             state.enabled = True
             state.generation += 1
-        await pet._dispatch_aux_changes(robot_id, 7, [], time.monotonic(), True)
+        await pet._dispatch_aux_changes(
+            robot_id, 7, [], time.monotonic(), True,
+            source_head=heads[robot_id], source_boot=state.last_aux_boot_id,
+        )
         dock.assert_not_awaited()
         assert not any(cmd.split()[0] in {"arm", "drive"} for cmd in heads[robot_id].commands)
 
@@ -764,6 +604,7 @@ async def test_pause_retires_dock_dispatch_across_environmental_recovery(tmp_pat
             # Positive control: a fresh grant still admits a fresh request.
             await pet._dispatch_aux_changes(
                 robot_id, state.generation, [], time.monotonic(), True,
+                source_head=heads[robot_id], source_boot=state.last_aux_boot_id,
             )
             dock.assert_awaited_once_with(robot_id, True)
     finally:

@@ -88,36 +88,6 @@ def test_manager_settings_are_not_published(configure, configuration_paths, caps
     assert not target.exists()
 
 
-@pytest.mark.parametrize("value", [None, 0, False, [], " \t"])
-def test_streaming_credentials_reject_invalid_values(configure, value):
-    env = {
-        "DASHSCOPE_API_KEY": value,
-        "VOLCENGINE_TTS_APPID": "test-app",
-        "VOLCENGINE_TTS_ACCESS_TOKEN": "test-token",
-        "VOLCENGINE_TTS_SPEAKER": "test-speaker",
-    }
-    with pytest.raises(ValueError, match="DASHSCOPE_API_KEY"):
-        configure.enable_streaming_voice({}, env)
-
-
-@pytest.mark.parametrize("config", [None, [], {}, {"selected_module": None}])
-def test_streaming_requires_configuration_mappings(configure, config):
-    env = {
-        "DASHSCOPE_API_KEY": "test-key",
-        "VOLCENGINE_TTS_APPID": "test-app",
-        "VOLCENGINE_TTS_ACCESS_TOKEN": "test-token",
-        "VOLCENGINE_TTS_SPEAKER": "test-speaker",
-    }
-    with pytest.raises(ValueError, match="configuration mappings"):
-        configure.enable_streaming_voice(config, env)
-
-
-@pytest.mark.parametrize("env", [None, []])
-def test_streaming_requires_environment_mapping(configure, env):
-    with pytest.raises(ValueError, match="environment mapping"):
-        configure.enable_streaming_voice({}, env)
-
-
 @pytest.mark.parametrize("contents", [None, b"\xff", b"server: [private-test-marker"])
 def test_template_read_errors_hide_contents(configure, configuration_paths, capsys, contents):
     template, target = configuration_paths

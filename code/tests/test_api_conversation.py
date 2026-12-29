@@ -17,6 +17,7 @@ from desk_robot.config import load_settings
 from desk_robot.conversation import Conversation, KokoroHeadSpeaker, conversation_turns
 from desk_robot.memory import MemoryStore
 from desk_robot.multimodal import CameraFrameHub
+from desk_robot.proactive_brain import BrainDecision
 from desk_robot.simulator import SimulatedChat, SimulatedSpeaker
 from desk_robot.vision import SceneChange
 from fastapi.testclient import TestClient
@@ -889,7 +890,7 @@ async def test_conversation_six_total_alternating_independent_histories(settings
         for entry in c.histories["robot-02"]
     )
     with pytest.raises(ValueError):
-        await c.run(["robot-01", "robot-02"], "hello", 7)
+        await c.run(["robot-01", "robot-02"], "hello", 0)
 
 
 async def test_group_chat_uses_each_pet_own_live_audio_sensor_and_tool_context(settings):
@@ -1273,13 +1274,14 @@ async def test_group_stop_keeps_live_memory_read_slot_until_worker_exits(setting
     slot = asyncio.Semaphore(1)
     acquire = slot.acquire
     attempts = 0
+    reads_per_run = 2 * len(pets)
 
     async def signal_waiters():
         nonlocal attempts
         attempts += 1
-        if attempts == 2:
+        if attempts == reads_per_run:
             old_queued.set()
-        elif attempts == 4:
+        elif attempts == 2 * reads_per_run:
             current_queued.set()
         return await acquire()
 
@@ -1297,7 +1299,7 @@ async def test_group_stop_keeps_live_memory_read_slot_until_worker_exits(setting
         current = asyncio.create_task(c.run(pets, "Current topic", 1))
         await asyncio.wait_for(current_queued.wait(), 5)
         assert started == pets[:1]
-        assert c._memory_read_pending == 3
+        assert c._memory_read_pending == 1 + reads_per_run
         assert not speaker.spoken
 
         release_old.set()
@@ -1348,7 +1350,7 @@ async def test_cancelled_reply_stream_bounds_aclose_and_releases_session(setting
         await asyncio.wait_for(c.stop(), timeout=1.0)
         assert close_started.is_set()
         assert not c.session_lock.locked()
-        assert not c.speaker_lock.locked()
+        assert not any(lk.locked() for lk in c._speaker_locks.values())
         assert c.active is None
     finally:
         if not task.done():
@@ -1390,7 +1392,7 @@ async def test_cancelled_say_bounds_suspended_stream_aclose_and_releases_session
         await asyncio.wait_for(c.stop(), timeout=1.0)
         assert close_started.is_set()
         assert not c.session_lock.locked()
-        assert not c.speaker_lock.locked()
+        assert not any(lk.locked() for lk in c._speaker_locks.values())
         assert c.active is None
     finally:
         if not task.done():
@@ -1421,7 +1423,7 @@ async def test_failing_reply_stream_closes_generator_cleanly(settings):
         await c.run(["robot-01", "robot-02"], "hello", 2)
     assert closed.is_set()
     assert not c.session_lock.locked()
-    assert not c.speaker_lock.locked()
+    assert not any(lk.locked() for lk in c._speaker_locks.values())
     assert c.active is None
 
 
@@ -1465,7 +1467,7 @@ async def test_conversation_cancellation_releases_session(settings):
         assert cancelled.is_set()
         assert task.cancelled() and c.active is None
         assert not c.session_lock.locked()
-        assert not c.speaker_lock.locked()
+        assert not any(lk.locked() for lk in c._speaker_locks.values())
     finally:
         if not task.done():
             task.cancel()
@@ -1748,11 +1750,16 @@ async def test_proactive_consent_revoked_while_waiting_for_speech_lease(settings
     speaker = SimulatedSpeaker()
     conversation = Conversation(settings, SimulatedChat(), speaker)
     allowed = True
-    lock = getattr(conversation, lease)
+    robot = settings.robot("robot-01")
+    lock = (
+        conversation.speaker_lock_for(robot.device_id or robot.id)
+        if lease == "speaker_lock"
+        else getattr(conversation, lease)
+    )
     await lock.acquire()
     try:
         task = asyncio.create_task(conversation.say_proactive(
-            settings.robot("robot-01"), "Stale unsolicited remark",
+            robot, "Stale unsolicited remark",
             permission_check=lambda: allowed,
         ))
         await asyncio.sleep(0)
@@ -1768,7 +1775,8 @@ async def test_proactive_group_activated_while_waiting_for_speaker_lock(settings
     """A group that starts while a remark waits must win the shared floor."""
     speaker = SimulatedSpeaker()
     conversation = Conversation(settings, SimulatedChat(), speaker)
-    await conversation.speaker_lock.acquire()
+    lock = conversation.speaker_lock_for("robot-01")
+    await lock.acquire()
     pending_group = None
     try:
         remark = asyncio.create_task(conversation.say_proactive(
@@ -1781,7 +1789,7 @@ async def test_proactive_group_activated_while_waiting_for_speaker_lock(settings
         pending_group = asyncio.create_task(asyncio.sleep(60))
         conversation.active = pending_group
     finally:
-        conversation.speaker_lock.release()
+        lock.release()
     try:
         assert await asyncio.wait_for(remark, timeout=1) is False
         assert speaker.spoken == []
@@ -1798,11 +1806,12 @@ async def test_proactive_remark_yields_to_real_conversation_run_owner(settings):
     group_waiting = asyncio.Event()
     speaker = SimulatedSpeaker()
     conversation = Conversation(settings, SimulatedChat(), speaker)
-    orig_speaker_acquire = conversation.speaker_lock.acquire
+    lock = conversation.speaker_lock_for("robot-01")
+    orig_speaker_acquire = lock.acquire
     orig_session_acquire = conversation.session_lock.acquire
 
     async def tracked_speaker_acquire():
-        if conversation.speaker_lock.locked():
+        if lock.locked():
             remark_waiting.set()
         return await orig_speaker_acquire()
 
@@ -1811,9 +1820,9 @@ async def test_proactive_remark_yields_to_real_conversation_run_owner(settings):
             group_waiting.set()
         return await orig_session_acquire()
 
-    conversation.speaker_lock.acquire = tracked_speaker_acquire
+    lock.acquire = tracked_speaker_acquire
     conversation.session_lock.acquire = tracked_session_acquire
-    await conversation.speaker_lock.acquire()
+    await lock.acquire()
     group_task = None
     remark = None
     try:
@@ -1827,7 +1836,7 @@ async def test_proactive_remark_yields_to_real_conversation_run_owner(settings):
         await asyncio.wait_for(group_waiting.wait(), timeout=2)
         assert conversation.active is group_task
     finally:
-        conversation.speaker_lock.release()
+        lock.release()
     try:
         assert await asyncio.wait_for(remark, timeout=2) is False
         turns = await asyncio.wait_for(group_task, timeout=2)
@@ -1944,7 +1953,7 @@ async def test_proactive_consent_revoked_during_alternate_speaker_send(settings)
         await asyncio.wait_for(task, timeout=1)
     assert speaker.interruptions == [robot.id]
     assert not conversation.session_lock.locked()
-    assert not conversation.speaker_lock.locked()
+    assert not any(lk.locked() for lk in conversation._speaker_locks.values())
 
 
 @pytest.mark.parametrize("robot_ids", [
@@ -1965,15 +1974,15 @@ def test_conversation_turns_rejects_unhashable_or_invalid_robot_ids(robot_ids):
 @pytest.mark.parametrize("count,limit", [(2, 6), (3, 6), (4, 8), (5, 10)])
 def test_conversation_turns_fleet_bounds(count, limit):
     ids = [f"robot-{i:02}" for i in range(1, count + 1)]
-    for requested, expected in [(None, limit), (1, 1), (limit, limit)]:
+    for requested, expected in [(None, limit), (1, 1), (limit, limit), (limit + 1, limit + 1)]:
         turns = conversation_turns(ids, requested)
         assert type(turns) is int and turns == expected
-    for invalid in (0, -1, limit + 1, True, False, 1.0, "1"):
-        with pytest.raises(ValueError, match="utterances"):
+    for invalid in (0, -1, True, False, 1.0, "1"):
+        with pytest.raises(ValueError, match="utterance"):
             conversation_turns(ids, invalid)
 
 
-@pytest.mark.parametrize("second,turns", [("", 1), ("robot-01", 1), ("robot-02", True), ("robot-02", 7)])
+@pytest.mark.parametrize("second,turns", [("", 1), ("robot-01", 1), ("robot-02", True), ("robot-02", 0)])
 async def test_invalid_group_run_never_starts_session(settings, second, turns):
     chat = create_autospec(SimulatedChat, instance=True)
     speaker = create_autospec(SimulatedSpeaker, instance=True)
@@ -1996,7 +2005,7 @@ async def test_invalid_group_run_never_starts_session(settings, second, turns):
     ({"robot_ids": ["robot-01", "robot-01"]}, 422, True),
     ({"robot_ids": ["robot-01", "missing"]}, 404, True),
     ({"utterances": True}, 422, True),
-    ({"utterances": 7}, 422, True),
+    ({"utterances": 11}, 422, True),
     ({"topic": "Say hello".ljust(500)}, 200, True),
 ])
 async def test_group_admission_and_unrelated_pet_reply(fleet, tokens, changes, status, whistle_first):
@@ -2011,6 +2020,13 @@ async def test_group_admission_and_unrelated_pet_reply(fleet, tokens, changes, s
             await release.wait()
         return "Hello!"
 
+    async def decide(context, available_tools, *, turn_generation=0):
+        return BrainDecision(
+            action="speak",
+            text=await reply(context),
+            turn_generation=turn_generation,
+        )
+
     async with (
         app.router.lifespan_context(app),
         httpx.AsyncClient(
@@ -2020,7 +2036,7 @@ async def test_group_admission_and_unrelated_pet_reply(fleet, tokens, changes, s
     ):
         runtime = app.state.runtime
         owner = runtime.conversation
-        owner.chat.reply = reply
+        owner.chat = SimpleNamespace(reply=reply, decide=decide)
         owner.run = create_autospec(owner.run, side_effect=owner.run)
         runtime.pet.interrupt = create_autospec(runtime.pet.interrupt, side_effect=runtime.pet.interrupt)
         assert (await client.post("/v1/pet/robot-03/start")).status_code == 200
@@ -2094,7 +2110,7 @@ async def test_group_consent_revoked_during_memory_persist_never_publishes_turn(
     assert len(speaker.spoken) == 1
     assert conversation.active is None
     assert not conversation.session_lock.locked()
-    assert not conversation.speaker_lock.locked()
+    assert not any(lk.locked() for lk in conversation._speaker_locks.values())
     assert all(len(history) == 2 for history in conversation.histories.values())
 
 
@@ -2201,7 +2217,7 @@ async def test_group_stop_fences_late_cancellation_resistant_continuations(
         assert all(len(history) == 2 for history in conversation.histories.values())
         assert conversation.active is None
         assert not conversation.session_lock.locked()
-        assert not conversation.speaker_lock.locked()
+        assert not any(lk.locked() for lk in conversation._speaker_locks.values())
     finally:
         for pending in (barrier, task):
             if not pending.done():
@@ -2279,18 +2295,11 @@ async def test_proactive_speaker_abort_is_bounded_if_adapter_ignores_cancel(
         await asyncio.sleep(0)
 
 
-@pytest.mark.parametrize("stage, later, expected", [
-    ("native", (False,), 409), ("native", (False, True), 409),
-    ("native", (True,), 200), ("cancel", (), None),
-    ("failure", (), 503), ("failure", (False,), 503),
-    ("post", (False,), 409),
-])
-async def test_focus_intent_precedes_cleanup_and_survives_supersession(
-    fleet, tokens, monkeypatch, stage, later, expected,
+async def test_deep_focus_records_advisory_state_without_canceling_speech(
+    fleet, tokens, monkeypatch,
 ):
     from desk_robot.runtime import Runtime
 
-    # Only the route sees a native speaker. All runtime owners stay simulated.
     runtime = Runtime(fleet)
     settings = fleet.model_copy(deep=True)
     app = create_app(settings, runtime)
@@ -2304,26 +2313,17 @@ async def test_focus_intent_precedes_cleanup_and_survives_supersession(
         settings.mode = "hardware"
         robot, peer = settings.robots[:2]
         robot.device_id, peer.device_id = "mock-1", "mock-2"
-        entered, release = asyncio.Event(), asyncio.Event()
         pet = runtime.pet
         cancel = pet._cancel_speech
-        cancels = 0
+        cancels: list[str] = []
+        stops: list[str] = []
 
         async def cancel_speech(robot_id):
-            nonlocal cancels
-            if robot_id == robot.id:
-                cancels += 1
-                if stage == "post" and cancels == 2:
-                    entered.set()
-                    await release.wait()
+            cancels.append(robot_id)
             await cancel(robot_id)
 
         async def operator_stop(target):
-            if target.id == robot.id and stage != "post" and not entered.is_set():
-                entered.set()
-                await release.wait()
-                if stage == "failure":
-                    raise TimeoutError("Native STOP unconfirmed")
+            stops.append(target.id)
 
         monkeypatch.setattr(pet, "_cancel_speech", cancel_speech)
         monkeypatch.setattr(runtime.conversation.speaker, "operator_stop", operator_stop, raising=False)
@@ -2331,31 +2331,20 @@ async def test_focus_intent_precedes_cleanup_and_survives_supersession(
         def focus(target, active):
             return client.post(f"/v1/pet/{target.id}/deep-focus", json={"active": active})
 
-        first = asyncio.create_task(focus(robot, True))
-        try:
-            await asyncio.wait_for(entered.wait(), timeout=1)
-            assert pet.state_snapshot(robot.id).deep_focus
-            assert (await focus(peer, True)).status_code == 200
-            for active in later:
-                result = await focus(robot, active)
-                assert result.status_code == 200 and result.json()["deep_focus"] is active
-            if stage == "cancel":
-                first.cancel()
-        finally:
-            release.set()
-            outcome, = await asyncio.gather(first, return_exceptions=True)
+        result = await focus(robot, True)
+        assert result.status_code == 200 and result.json()["deep_focus"] is True
+        assert pet.state_snapshot(robot.id).deep_focus is True
+        assert pet.state_snapshot(peer.id).deep_focus is False
+        assert cancels == [] and stops == []
 
-        assert pet.state_snapshot(robot.id).deep_focus is (later[-1] if later else True)
-        assert pet.state_snapshot(peer.id).deep_focus
-        if stage == "cancel":
-            assert isinstance(outcome, asyncio.CancelledError)
-        else:
-            assert outcome.status_code == expected
-            if expected == 503:
-                assert outcome.json()["error"] == "Native STOP unconfirmed"
-        if stage == "native" and False in later:
-            # A superseded ON must not cancel the successor again after STOP.
-            assert cancels == 1 + 2 * later.count(True)
+        result = await focus(robot, False)
+        assert result.status_code == 200 and result.json()["deep_focus"] is False
+        assert pet.state_snapshot(robot.id).deep_focus is False
+        assert cancels == [] and stops == []
+
+        quiet = await client.post(f"/v1/pet/{robot.id}/quiet", json={"quiet": True})
+        assert quiet.status_code == 200 and quiet.json()["quiet"] is True
+        assert robot.id in cancels and robot.id in stops
 
 
 async def test_pet_pause_stall_cannot_skip_native_operator_speech_stop(
@@ -3034,9 +3023,13 @@ async def test_operator_group_reports_backend_unavailable_and_releases_speaker(
     submitted_first = failure == "ollama_error_after_speech"
     provider_detail = "private provider detail"
 
+    playback_seq = 0
+
     async def backend(request):
-        nonlocal lease
+        nonlocal lease, playback_seq
         path = request.url.path
+        if path == "/api/status":
+            return httpx.Response(200, json={"playback_completed_seq": playback_seq})
         routes.append(path)
         payload = json.loads(request.content)
         if path == "/api/chat":
@@ -3087,6 +3080,7 @@ async def test_operator_group_reports_backend_unavailable_and_releases_speaker(
             })
         if path == "/speak":
             assert payload["lease_id"] == lease
+            playback_seq += 1
             return httpx.Response(200, json={
                 "device_id": payload["device_id"], "transmitted": True,
                 "physical_playback_verified": False,
@@ -3209,8 +3203,10 @@ async def test_operator_takes_only_pending_social_floor(fleet, tokens, monkeypat
     sessions = []
 
     class Chat:
-        async def proactive_decision(self, history, *, tools=None):
-            return {"action": "speak", "text": "Look at that key!", "tool": "none"}
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            return BrainDecision(
+                action="speak", text="Look at that key!", turn_generation=turn_generation,
+            )
 
         async def stream_reply(self, history):
             if body["topic"] in history[1]["content"]:
@@ -3347,7 +3343,7 @@ def test_operator_group_api_allows_explicit_request_while_pet_stays_quiet(
         assert allowed.json()["physical_playback_verified"] is False
         assert runtime.conversation.active is None
         assert not runtime.conversation.session_lock.locked()
-        assert not runtime.conversation.speaker_lock.locked()
+        assert not any(lk.locked() for lk in runtime.conversation._speaker_locks.values())
         for robot_id in body["robot_ids"]:
             receipt, = runtime.conversation.group_activity_timeline(robot_id)
             assert receipt["status"] == "completed"
@@ -3402,7 +3398,7 @@ def test_group_api_partial_stream_failure_releases_real_runtime_and_retries(
         assert speaker.interruptions == ["robot-01"]
         assert conversation.active is None
         assert not conversation.session_lock.locked()
-        assert not conversation.speaker_lock.locked()
+        assert not any(lk.locked() for lk in conversation._speaker_locks.values())
         assert not conversation.speaker_stop_unconfirmed
         assert "One transmitted fragment." not in str(conversation.histories)
         # SQLite work may legitimately finish after the response.
@@ -3433,7 +3429,7 @@ def test_group_api_partial_stream_failure_releases_real_runtime_and_retries(
         assert recovered.json()["physical_playback_verified"] is False
         assert conversation.active is None
         assert not conversation.session_lock.locked()
-        assert not conversation.speaker_lock.locked()
+        assert not any(lk.locked() for lk in conversation._speaker_locks.values())
 
 
 def test_operator_group_api_refuses_revoke_regrant_during_preemption(
@@ -3489,7 +3485,7 @@ def test_operator_group_api_refuses_revoke_regrant_during_preemption(
         ]
         assert runtime.conversation.active is None
         assert not runtime.conversation.session_lock.locked()
-        assert not runtime.conversation.speaker_lock.locked()
+        assert not any(lk.locked() for lk in runtime.conversation._speaker_locks.values())
         assert accepted.json()["physical_playback_verified"] is False
 
 
@@ -3908,7 +3904,7 @@ async def test_blocked_speak_enforces_revocation_stop_and_lease_release(
         try:
             await asyncio.wait_for(speak_entered.wait(), timeout=3)
             assert conversation.session_lock.locked()
-            assert conversation.speaker_lock.locked()
+            assert any(lk.locked() for lk in conversation._speaker_locks.values())
             speaks_while_blocked = sum(1 for route, _ in calls if route == "/speak")
             assert speaks_while_blocked == 1
 
@@ -3956,7 +3952,7 @@ async def test_blocked_speak_enforces_revocation_stop_and_lease_release(
             await asyncio.gather(primary, return_exceptions=True)
 
         assert not conversation.session_lock.locked()
-        assert not conversation.speaker_lock.locked()
+        assert not any(lk.locked() for lk in conversation._speaker_locks.values())
         assert calls[-1][0] == "/session" and calls[-1][1]["enabled"] is False
         assert conversation.speaker_stop_unconfirmed is False
         assert any(route == "/interrupt" for route, _ in calls)
@@ -3974,7 +3970,7 @@ async def test_blocked_speak_enforces_revocation_stop_and_lease_release(
             timeout=3,
         ) is True
         assert not conversation.session_lock.locked()
-        assert not conversation.speaker_lock.locked()
+        assert not any(lk.locked() for lk in conversation._speaker_locks.values())
         assert any(
             payload.get("text") == "Fresh successor remark"
             for route, payload in calls if route == "/speak"
@@ -4027,9 +4023,10 @@ async def test_group_completion_after_speaker_release(settings, monkeypatch, eve
         finally:
             release.set()
             await asyncio.gather(group, return_exceptions=True)
+            await asyncio.sleep(0)
 
         assert conversation.active is None and not conversation.session_lock.locked()
-        assert not conversation.speaker_lock.locked()
+        assert not any(lk.locked() for lk in conversation._speaker_locks.values())
         assert [route for route, _ in calls] == [
             "/session", "kokoro", "/speak", "kokoro", "/speak", "/session",
         ]
@@ -4362,7 +4359,8 @@ async def test_group_tracks_transmission_when_its_diagnostic_stamp_fails(
         rows = [owner.group_activity_timeline(robot_id)[0] for robot_id in ids]
         assert [row["sent_segments"] for row in rows] == counts
         assert all(row["playback_verified"] is False for row in rows)
-        assert not owner.session_lock.locked() and not owner.speaker_lock.locked()
+        assert not owner.session_lock.locked()
+        assert not any(lock.locked() for lock in owner._speaker_locks.values())
         assert calls[-1][0] == "/session" and calls[-1][1]["enabled"] is False
 
         text = "First transmitted phrase. Second transmitted phrase."

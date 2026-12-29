@@ -3,7 +3,6 @@ import math
 from decimal import Decimal
 
 import pytest
-from desk_robot.habituation import HabituationWindow
 from desk_robot.sensor_event_contract import is_finite_number, is_int_in_range, is_uint
 
 
@@ -26,12 +25,6 @@ def test_native_finite_numbers(value):
 ])
 def test_invalid_sensor_numbers_do_not_coerce_or_escape(value):
     assert not is_finite_number(value)
-    window = HabituationWindow[str]()
-    assert not window.record("touch", value)
-    assert window.refresh_if_repeated("touch", value)
-    assert window.recent_repeats(value) == {}
-    with pytest.raises(ValueError):
-        HabituationWindow(window_s=value)
 
 
 @pytest.mark.parametrize("value", [-32768, 0, 32767])

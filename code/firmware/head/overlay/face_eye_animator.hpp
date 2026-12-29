@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include "stackchan_behavior.hpp"
 #include "face_eye_geometry.hpp"
 
@@ -8,6 +9,46 @@
 // and transcript; Stackchan owns optional idle gaze. Pixels render only under
 // the existing LVGL lock, never via the body motor or camera API.
 namespace desk_robot {
+// Compact, prompt-free idle expression tuning persisted in head NVS ("dr_expr").
+struct ExpressionStyle {
+    uint16_t blink_cadence_ms = 4000U;   // [1500..12000]
+    uint8_t gaze_curiosity_pct = 50U;    // [0..100]
+    uint8_t resting_mood = 0U;           // [0..3]: neutral, happy, thinking, surprised
+
+    constexpr ExpressionStyle() noexcept = default;
+    constexpr ExpressionStyle(
+        uint16_t blink_ms, uint8_t curiosity_pct, uint8_t mood) noexcept
+        : blink_cadence_ms(blink_ms),
+          gaze_curiosity_pct(curiosity_pct),
+          resting_mood(mood) {}
+};
+
+inline ExpressionStyle ClampExpressionStyle(ExpressionStyle style) noexcept {
+    if (style.blink_cadence_ms < 1500U) style.blink_cadence_ms = 1500U;
+    else if (style.blink_cadence_ms > 12000U) style.blink_cadence_ms = 12000U;
+    if (style.gaze_curiosity_pct > 100U) style.gaze_curiosity_pct = 100U;
+    if (style.resting_mood > 3U) style.resting_mood = 3U;
+    return style;
+}
+
+inline const char* ExpressionRestingMoodName(uint8_t mood) noexcept {
+    switch (mood) {
+        case 1U: return "happy";
+        case 2U: return "thinking";
+        case 3U: return "surprised";
+        default: return "neutral";
+    }
+}
+
+inline bool TryParseExpressionRestingMood(const char* name, uint8_t& out) noexcept {
+    if (!name) return false;
+    if (std::strcmp(name, "neutral") == 0) { out = 0U; return true; }
+    if (std::strcmp(name, "happy") == 0) { out = 1U; return true; }
+    if (std::strcmp(name, "thinking") == 0) { out = 2U; return true; }
+    if (std::strcmp(name, "surprised") == 0) { out = 3U; return true; }
+    return false;
+}
+
 struct EyeFrame {
     bool visible = false;
     bool closed = false;
@@ -49,6 +90,17 @@ public:
     // Independent per-pet xorshift stream, as used by the existing HSM.
     // Zero must not be allowed to lock the generator into a constant cadence.
     void Seed(uint32_t seed) noexcept { rng_ = seed ? seed : 1U; }
+
+    void SetExpressionStyle(ExpressionStyle style) noexcept {
+        const ExpressionStyle clamped = ClampExpressionStyle(style);
+        const bool cadence_changed = clamped.blink_cadence_ms != style_.blink_cadence_ms;
+        style_ = clamped;
+        if (cadence_changed && started_ && !blink_active_) {
+            next_blink_ms_ = NextBlinkDelay();
+        }
+    }
+
+    ExpressionStyle GetExpressionStyle() const noexcept { return style_; }
 
     EyeFrame Step(uint32_t now_ms, stackchan::behavior::Motion motion, bool allowed,
                   bool priority_or_rest = false) {
@@ -102,9 +154,10 @@ public:
             frame.x = EaseAxis(frame.x, 0, gaze_age - 800U, 300U);
             frame.y = EaseAxis(frame.y, 0, gaze_age - 800U, 300U);
         }
-        if (retarget_ && gaze_ != Motion::kNone && gaze_age < kRetargetMs) {
-            frame.x = EaseAxis(from_x_, frame.x, gaze_age, kRetargetMs);
-            frame.y = EaseAxis(from_y_, frame.y, gaze_age, kRetargetMs);
+        const uint32_t retarget_ms = RetargetMs();
+        if (retarget_ && gaze_ != Motion::kNone && gaze_age < retarget_ms) {
+            frame.x = EaseAxis(from_x_, frame.x, gaze_age, retarget_ms);
+            frame.y = EaseAxis(from_y_, frame.y, gaze_age, retarget_ms);
         }
         last_x_ = frame.x;
         last_y_ = frame.y;
@@ -127,6 +180,7 @@ private:
                 // interrupts an existing one. Duplicate commands cannot
                 // restart an active gesture, even at the retarget boundary.
                 // Step clears expired gestures before accepting a new one.
+                if (style_.gaze_curiosity_pct == 0U) break;
                 if (motion == gaze_) break;
                 retarget_ = gaze_ != Motion::kNone;
                 from_x_ = last_x_;
@@ -163,8 +217,23 @@ private:
         rng_ ^= rng_ << 5;
         return rng_;
     }
-    uint32_t NextBlinkDelay() noexcept { return 3000U + Random() % 3001U; }
+    uint32_t RetargetMs() const noexcept {
+        if (style_.gaze_curiosity_pct == 50U) return kRetargetMs;
+        return 300U - (static_cast<uint32_t>(style_.gaze_curiosity_pct) * 180U) / 100U;
+    }
 
+    uint32_t NextBlinkDelay() noexcept {
+        if (style_.blink_cadence_ms == 4000U) {
+            return 3000U + Random() % 3001U;
+        }
+        const uint32_t base = style_.blink_cadence_ms;
+        const uint32_t min_ms = (base * 3U) / 4U;
+        const uint32_t max_ms = (base * 5U) / 4U;
+        const uint32_t span = (max_ms > min_ms) ? (max_ms - min_ms + 1U) : 1U;
+        return min_ms + (Random() % span);
+    }
+
+    ExpressionStyle style_{};
     uint32_t rng_ = 1;
     bool started_ = false;
     bool blink_active_ = false;

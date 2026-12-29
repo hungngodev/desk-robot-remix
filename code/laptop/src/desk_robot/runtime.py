@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import threading
 import time
+import uuid
+from collections.abc import Callable
 from contextlib import contextmanager
+from typing import Literal
 
 import httpx
 
@@ -12,16 +16,17 @@ from .async_tool_scheduler import AsyncToolScheduler
 from .attention import AttentionLedger
 from .calibration import Calibration
 from .config import Settings, secret
-from .controller import Coordinator
+from .controller import Coordinator, OperationError
 from .conversation import Conversation, KokoroHeadSpeaker, OllamaChat
 from .live_voice_events import VoiceEventListener
 from .memory import MemoryStore
-from .memory_worker import MemoryAdmissionController
+from .memory_worker import MemoryAdmissionController, MemoryWriteBackpressure
 from .multimodal import MultimodalOrchestrator
 from .operations import bounded_head_reply as _bounded_head_reply
 from .pet import PetController
 from .room_station import RoomObservation, RoomSerialFeed, fresh_room_summary
 from .simulator import (
+    LocalVirtualSpeaker,
     SimulatedChat,
     SimulatedHead,
     SimulatedScene,
@@ -32,6 +37,8 @@ from .sleep_clock import continuous_monotonic, validate_elapsed_with_sleep
 from .soil_calibration import SoilCalibration
 from .spatial_runtime import SpatialRuntime
 from .transport import HttpHead
+from .virtual_desk import DeviceSessionManager, HonestDeskVision, VirtualDeskHead, VirtualDeskWorld
+from .virtual_media import VirtualMediaHub
 from .vision import OllamaScene, YoloWorldVision
 
 _MONITOR_STOP_TIMEOUT_S = 0.35
@@ -49,6 +56,10 @@ async def _bounded_monitor_stop(coro, *, on_task=None) -> None:
         task, seconds=_MONITOR_STOP_TIMEOUT_S,
         timeout_message="Physical XIAO STOP unconfirmed on monitor loss",
     )
+
+
+class InputPermissionSaveError(RuntimeError):
+    """A requested input choice could not be saved."""
 
 
 class Runtime:
@@ -85,21 +96,56 @@ class Runtime:
     tool_scheduler: AsyncToolScheduler | None = None
 
     @classmethod
-    async def create(cls, settings: Settings) -> Runtime:
+    async def create(
+        cls,
+        settings: Settings,
+        *,
+        heads: dict | None = None,
+        chat=None,
+        speaker=None,
+        scene=None,
+        vision=None,
+    ) -> Runtime:
         """Initialize durable memory off-loop before constructing async owners."""
         memory = await asyncio.to_thread(
             MemoryStore, settings.memory_dir, [r.id for r in settings.robots],
         )
-        return cls(settings, memory=memory)
+        return cls(
+            settings,
+            memory=memory,
+            heads=heads,
+            chat=chat,
+            speaker=speaker,
+            scene=scene,
+            vision=vision,
+        )
 
-    def __init__(self, settings: Settings, *, memory: MemoryStore | None = None):
-        self.settings = settings
-        # This shared client carries head, voice and model credentials.
-        # Ambient system proxies must not intercept private Mac/LAN traffic.
-        self.client = httpx.AsyncClient(trust_env=False)
-        self._camera_permission_tasks: set[asyncio.Task] = set()
-        self._camera_revoke_unconfirmed: set[str] = set()
+    @staticmethod
+    def virtual_desk_type(settings: Settings) -> type[VirtualDeskWorld]:
+        if settings.virtual_world == "desk":
+            return VirtualDeskWorld
+        from importlib.util import find_spec
+
+        from .desk_lab import LabDesk
+
+        if find_spec("mujoco") is None:
+            raise ValueError(
+                "For the 3D desk run uv sync --extra dev --extra lab --python 3.11 --locked"
+            )
+        return LabDesk
+
+    @staticmethod
+    def _build_heads(settings: Settings, client: httpx.AsyncClient) -> dict:
         if settings.mode == "simulation":
+            if settings.virtual_interactive:
+                world = Runtime.virtual_desk_type(settings)
+                return {
+                    r.id: VirtualDeskHead(
+                        r.id, world.resume(settings.memory_dir, r.id), clock=time.monotonic,
+                    )
+                    for r in settings.robots
+                }
+
             def _sim_head(robot) -> SimulatedHead:
                 if robot.calibration is None:
                     return SimulatedHead(robot.id)
@@ -117,39 +163,128 @@ class Runtime:
                     lift_up=cal.lift_up,
                 )
 
-            heads = {r.id: _sim_head(r) for r in settings.robots}
-            vision, chat, speaker = SimulationVision(), SimulatedChat(), SimulatedSpeaker()
-            scene = SimulatedScene()
-        else:
-            heads = {
-                r.id: HttpHead(
-                    r, self.client, strict_capture=True, require_body_protocol=True,
-                    camera_grant=lambda: (
-                        settings.camera_consent_generation, settings.voice_vision_tools_enabled,
-                    ),
-                )
-                for r in settings.robots
-            }
-            vision = YoloWorldVision(
+            return {r.id: _sim_head(r) for r in settings.robots}
+        return {
+            r.id: HttpHead(
+                r, client, strict_capture=True, require_body_protocol=True,
+                camera_grant=lambda: (
+                    settings.camera_consent_generation, settings.voice_vision_tools_enabled,
+                ),
+            )
+            for r in settings.robots
+        }
+
+    @staticmethod
+    def _build_chat(settings: Settings, client: httpx.AsyncClient):
+        choice = settings.chat_backend
+        if choice == "local_model" or (
+            choice == "auto" and (settings.mode == "hardware" or settings.virtual_interactive)
+        ):
+            return OllamaChat(settings, client)
+        return SimulatedChat()
+
+    @staticmethod
+    def _build_speaker(settings: Settings, client: httpx.AsyncClient, heads: dict):
+        choice = settings.speaker_backend
+        if choice == "kokoro" or (choice == "auto" and settings.mode == "hardware"):
+            return KokoroHeadSpeaker(
+                settings,
+                client,
+                require_head_drain_receipt=True,
+                heads=heads,
+                playback_confirm_timeout_s=1.5,
+            )
+        if choice == "virtual" or (
+            choice == "auto" and settings.mode == "simulation" and settings.virtual_interactive
+        ):
+            return LocalVirtualSpeaker(settings, client)
+        return SimulatedSpeaker()
+
+    @staticmethod
+    def _build_scene(settings: Settings, client: httpx.AsyncClient):
+        choice = settings.scene_backend
+        if choice == "local_vlm" or (
+            choice == "auto"
+            and (
+                settings.mode == "hardware"
+                or (settings.virtual_interactive and bool(settings.vision_model.strip()))
+            )
+        ):
+            if not settings.local_vision_model.strip():
+                return None
+            return OllamaScene(
+                client, url=settings.model_endpoint_url, model=settings.vision_model,
+            )
+        return HonestDeskVision() if settings.virtual_interactive else SimulatedScene()
+
+    @staticmethod
+    def _build_vision(settings: Settings):
+        choice = settings.vision_backend
+        if choice == "yolo" or (choice == "auto" and settings.mode == "hardware"):
+            return YoloWorldVision(
                 settings.vision_weights,
                 expected_sha256=getattr(settings, "vision_weights_sha256", None),
             )
-            chat = OllamaChat(settings, self.client)
-            speaker = KokoroHeadSpeaker(
-                settings, self.client, require_head_drain_receipt=True,
-            )
-            scene = OllamaScene(self.client, url=settings.ollama_url, model=settings.vision_model)
+        if settings.virtual_interactive:
+            return HonestDeskVision()
+        return SimulationVision()
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        memory: MemoryStore | None = None,
+        heads: dict | None = None,
+        chat=None,
+        speaker=None,
+        scene=None,
+        vision=None,
+    ):
+        self.settings = settings
         self.memory = (
             memory if memory is not None
             else MemoryStore(settings.memory_dir, [r.id for r in settings.robots])
         )
+        # The current interactive product has one pet and global Settings grants.
+        # Never apply one pet's persisted input choices to another robot's runtime.
+        self._input_permission_owner = (
+            settings.robots[0].id
+            if settings.virtual_interactive and len(settings.robots) == 1
+            else None
+        )
+        self._input_permission_requests: dict[str, str] = {}
+        self.mic_permission_choice: Callable[
+            [str, bool, Literal["requested", "committed"]], None
+        ] | None = None
+        if self._input_permission_owner is not None:
+            camera, mic = self.memory.initial_input_permissions.get(
+                self._input_permission_owner, (None, None),
+            )
+            if camera is not None:
+                settings.camera_enabled = camera
+                settings.voice_vision_tools_enabled = camera
+            if mic is not None:
+                settings.mic_enabled = mic
+        # This shared client carries head, voice and model credentials.
+        # Ambient system proxies must not intercept private Mac/LAN traffic.
+        self.client = httpx.AsyncClient(trust_env=False)
+        self._camera_permission_tasks: set[asyncio.Task] = set()
+        self._camera_revoke_unconfirmed: set[str] = set()
+        self._save_games = heads is None and settings.virtual_interactive
+        heads = heads if heads is not None else self._build_heads(settings, self.client)
+        vision = vision if vision is not None else self._build_vision(settings)
+        chat = chat if chat is not None else self._build_chat(settings, self.client)
+        speaker = (
+            speaker if speaker is not None else self._build_speaker(settings, self.client, heads)
+        )
+        scene = scene if scene is not None else self._build_scene(settings, self.client)
         self.attention = AttentionLedger([r.id for r in settings.robots])
         self.tool_scheduler = AsyncToolScheduler()
         self.memory_admission = MemoryAdmissionController(
             optional_workers=8, per_robot_optional_limit=4,
         )
         self.coordinator = Coordinator(settings, heads, vision)
-        self.coordinator.on_robot_stop = self.tool_scheduler.p0_preempt_robot
+        self.coordinator.on_robot_stop = self._preempt_robot_turn
         if callable(getattr(settings, "register_camera_revocation", None)):
             # Settings keeps only a weak reference. Retain the actual callback
             # object for this runtime's lifetime, including rapid OFF/ON edges.
@@ -176,6 +311,7 @@ class Runtime:
         self.coordinator.spatial = self.spatial
         self.coordinator.is_quiet = self.pet.is_quiet
         self.pet.spatial = self.spatial
+        self.pet.coordinator = self.coordinator
         # Shared read-only activity context for the pet; the Coordinator
         # still exclusively owns the job, permits and physical commands.
         self.pet.coordinator_jobs = self.coordinator.jobs
@@ -184,6 +320,23 @@ class Runtime:
             lambda: self._voice_turn_generations
         )
         self.pet.attention = self.attention
+        self.virtual_media: VirtualMediaHub | None = None
+        self.device_sessions: DeviceSessionManager | None = None
+        self._suspended_virtual_games: dict[str, VirtualDeskWorld] = {}
+        if settings.mode == "simulation":
+            self.virtual_media = VirtualMediaHub(
+                [r.id for r in settings.robots],
+                camera_enabled=settings.camera_enabled,
+                mic_enabled=settings.mic_enabled,
+            )
+            self.pet.virtual_media = self.virtual_media
+            if settings.virtual_interactive:
+                self.device_sessions = DeviceSessionManager(
+                    {
+                        r.id: (r.device_id or r.id, "virtual", heads[r.id])
+                        for r in settings.robots
+                    }
+                )
         self.multimodal: MultimodalOrchestrator | None = None
         if settings.mode == "hardware":
             # One lock serves background visual comparison and user question
@@ -232,6 +385,8 @@ class Runtime:
         self._voice_stop_attempt = 0
         self._voice_stop_unconfirmed = False
         self._voice_speech_active: set[str] = set()
+        self._virtual_started: bool = False
+        self.local_voice = False
 
     def _on_room_observation(
         self, observation: RoomObservation, *, epoch: int | None = None,
@@ -387,7 +542,7 @@ class Runtime:
             ):
                 return
             self._room_dispatch_pending = (
-                observation, grant_after, True, conn_epoch,
+                observation.admit(), grant_after, True, conn_epoch,
             )
             if self._room_dispatch_enqueued:
                 return
@@ -407,6 +562,95 @@ class Runtime:
         setter = getattr(self.coordinator, "set_dock_charge_inhibition", None)
         if callable(setter):
             setter(robot_id, inhibited)
+
+    def _apply_input_permissions(
+        self, robot_id: str, camera_enabled: bool | None, mic_enabled: bool | None,
+    ) -> None:
+        if camera_enabled is not None:
+            self.settings.camera_enabled = camera_enabled
+            self.settings.voice_vision_tools_enabled = camera_enabled
+            if self.virtual_media is not None:
+                self.virtual_media.set_camera_enabled(robot_id, camera_enabled)
+        if mic_enabled is not None:
+            self.settings.mic_enabled = mic_enabled
+            if self.virtual_media is not None:
+                self.virtual_media.set_mic_enabled(robot_id, mic_enabled)
+
+    async def apply_owner_permissions(
+        self, robot_id: str, *, camera_enabled: bool | None = None,
+        mic_enabled: bool | None = None, motion_enabled: bool | None = None,
+    ) -> None:
+        if self._closed:
+            raise OperationError("Runtime no longer active")
+        robot = self.settings.robot(robot_id)
+        requested = tuple(
+            field for field, value in (
+                ("camera_enabled", camera_enabled), ("mic_enabled", mic_enabled),
+            ) if value is not None
+        )
+        request_id = None
+        if robot_id == self._input_permission_owner and requested:
+            request_id = uuid.uuid4().hex
+            for field in requested:
+                self._input_permission_requests[field] = request_id
+            # A requested denial is immediate, even while SQLite is busy.
+            self._apply_input_permissions(
+                robot_id, False if camera_enabled is False else None,
+                False if mic_enabled is False else None,
+            )
+            if mic_enabled is not None and self.mic_permission_choice is not None:
+                self.mic_permission_choice(robot_id, mic_enabled, "requested")
+        else:
+            self._apply_input_permissions(robot_id, camera_enabled, mic_enabled)
+
+        # Motion is never part of the durable input preference transaction.
+        # A mixed operation may not wait for SQLite before stopping motion.
+        if motion_enabled is not None:
+            robot.motion_enabled = motion_enabled
+            if not motion_enabled:
+                await self.coordinator.stop_motion_only(robot_id)
+        if request_id is None:
+            return
+
+        def current(field: str) -> bool:
+            return self._input_permission_requests.get(field) == request_id
+
+        loop = asyncio.get_running_loop()
+
+        def grant_committed(camera: bool | None, mic: bool | None) -> None:
+            if not self._closed:
+                try:
+                    self._apply_input_permissions(
+                        robot_id,
+                        True if camera is True and current("camera_enabled") else None,
+                        True if mic is True and current("mic_enabled") else None,
+                    )
+                finally:
+                    # This acknowledges SQLite's commit, not native capture.
+                    if (mic is not None and current("mic_enabled")
+                            and self.mic_permission_choice is not None):
+                        self.mic_permission_choice(robot_id, mic, "committed")
+
+        def save() -> None:
+            camera, mic = self.memory.save_input_permissions(
+                robot_id, camera_enabled, mic_enabled, can_commit=current,
+            )
+            # The admitted write may outlive a disconnected request. Only its
+            # current committed grants can run on the owner loop.
+            loop.call_soon_threadsafe(grant_committed, camera, mic)
+
+        if self._closed:
+            raise InputPermissionSaveError("Input permissions could not be saved")
+        try:
+            receipt = await self.memory_admission.submit_required(
+                request_id=request_id, robot_id=robot_id, write=save,
+            )
+        except MemoryWriteBackpressure as exc:
+            raise InputPermissionSaveError("Input permissions could not be saved") from exc
+        if not all(current(field) for field in requested):
+            raise OperationError("Input permission request superseded")
+        if not receipt.committed:
+            raise InputPermissionSaveError("Input permissions could not be saved")
 
     def _camera_permission_revoked(self, _settings) -> None:
         if self._closed:
@@ -466,11 +710,101 @@ class Runtime:
         if callable(requester):
             await requester(robot_id, initial_low=initial_low)
 
+    def _on_optional_voice_done(self, task: asyncio.Task) -> None:
+        if self._closed:
+            return
+        cause = None if task.cancelled() else task.exception()
+        if cause is not None:
+            logging.getLogger(__name__).warning(
+                "Optional virtual voice listener stopped (%s); typed chat continues",
+                type(cause).__name__,
+            )
+
+    def world_for(self, robot_id: str) -> VirtualDeskWorld | None:
+        head = self.coordinator.heads.get(robot_id)
+        if isinstance(head, VirtualDeskHead):
+            head.sync_world()
+            return head.world
+        return None
+
+    def replace_virtual_body(self, robot_id: str) -> VirtualDeskWorld:
+        active = self.world_for(robot_id)
+        if self.device_sessions is None or active is None:
+            raise ValueError("No interactive virtual body")
+        saved = self._suspended_virtual_games.get(robot_id)
+        if saved is None:
+            suspended = active.copy_scene_for_body()
+            world = type(active)()
+            world.objects.clear()
+        else:
+            suspended = None
+            world = saved.copy_scene_for_body()
+        # Each activation has a fresh head and world, even when resuming a game.
+        # A retired head must never mutate the scene the current body observes.
+        world.head_boot = (active.head_boot + 1) & 0xFFFFFFFF or 1
+        world.body_boot = (active.body_boot + 1) & 0xFFFFFFFF or 1
+        self.device_sessions.swap_device(
+            robot_id,
+            new_head=VirtualDeskHead(robot_id, world, clock=time.monotonic),
+            runtime=self,
+        )
+        if suspended is not None:
+            self._suspended_virtual_games[robot_id] = suspended
+        else:
+            self._suspended_virtual_games.pop(robot_id, None)
+        return world
+
+    def _start_virtual_interactive(self) -> None:
+        """Start the single virtual interactive pet loop without touching hardware."""
+        if self._virtual_started:
+            return
+        self._virtual_started = True
+        has_bridge_token = bool(os.environ.get(self.settings.speech_bridge_token_env, "").strip())
+        configured = (
+            not self.local_voice and has_bridge_token
+            and any(r.device_id for r in self.settings.robots)
+        )
+        self.pet.set_voice_monitor_ready(not configured)
+        if configured and self._voice_task is None:
+            self.coordinator.set_voice_state(monitor_enforced=True, monitor_ready=False)
+            self.voice_events = VoiceEventListener(
+                self.client,
+                url=self.settings.speech_bridge_url,
+                token=secret(self.settings.speech_bridge_token_env),
+                robot_ids={robot.id for robot in self.settings.robots},
+                on_interrupt=self._on_voice_interrupt,
+                on_global_interrupt=self._on_voice_global,
+                on_monitor_ready=self._on_voice_monitor_ready,
+                on_speech_snapshot=self._on_voice_snapshot,
+                on_voice_generations=self._on_voice_generations,
+                require_snapshot=True,
+                require_turn_generations=True,
+            )
+            self._voice_task = asyncio.create_task(self.voice_events.run())
+            self._voice_task.add_done_callback(self._on_optional_voice_done)
+        if self.settings.pet_autostart_enabled:
+            for robot in self.settings.robots:
+                self.pet.start(robot.id)
+
+    def _preempt_robot_turn(self, robot_id: str) -> None:
+        try:
+            self.tool_scheduler.p0_preempt_robot(robot_id)
+        finally:
+            turn = self.pet.turn_states[robot_id]
+            turn.finish(turn.on_stop().value)
+            self.pet._cancel_owned_tasks(
+                robot_id=robot_id, kinds=frozenset({"mac_voice_turn"}),
+            )
+
     async def start(self):
         """Bridge Xiaozhi's real voice interruption into Mac speech cancellation."""
         if self._closed:
             raise RuntimeError("Closed runtime cannot restart voice listeners")
-        if self.settings.mode != "hardware" or self._voice_task is not None:
+        if self.settings.mode == "simulation":
+            if self.settings.virtual_interactive:
+                self._start_virtual_interactive()
+            return
+        if self._voice_task is not None:
             return
         if any(getattr(robot, "dock_calibration", None) is not None
                for robot in self.settings.robots):
@@ -549,13 +883,16 @@ class Runtime:
         if self.settings.pet_autostart_enabled:
             self.pet.on_low_battery_dock = self._on_low_battery_dock
             self.pet.on_dock_inhibit_changed = self._on_dock_inhibit_changed
-            # Boot into autonomous observation only after explicit local
-            # operator consent. Current voice monitor is NOT ready yet, so
-            # any camera/sensor events remain silent until Xiaozhi's live
-            # authenticated VAD snapshot has been established.
-            for robot in self.settings.robots:
-                if robot.device_id:
-                    self.pet.start(robot.id)
+            # Boot into autonomous observation when camera consent, local VLM,
+            # and a mapped Xiaozhi device_id are configured. Current voice monitor
+            # is NOT ready yet, so events stay silent until VAD is live.
+            if (
+                self.settings.voice_vision_tools_enabled
+                and self.settings.vision_model.strip()
+            ):
+                for robot in self.settings.robots:
+                    if robot.device_id:
+                        self.pet.start(robot.id)
 
 
     def _clear_ephemeral_heard(self, robot_id: str | None = None) -> None:
@@ -662,37 +999,21 @@ class Runtime:
         if self._closed:
             return
         visual = self.multimodal
-        if visual is None:
-            if self._voice_stop_unconfirmed:
-                raise RuntimeError("Unconfirmed speaker STOP without voice owner")
-            return
         # The authenticated snapshot describes the server state before
         # asynchronous decoder STOP. Later live VAD edges supersede it.
         voice_edges_at_snapshot = self._voice_edge_generation
         # A start may be missing from the replay ring after reconnect.
         # Active VAD from the authenticated server is enough to stop any
         # currently playing unsolicited or group speech before reconciliation.
+        # A finite visual barge hold is not an explicit VAD start. Without
+        # hardware vision, the runtime's existing speech-floor set owns VAD.
+        previously_active = (
+            {rid for rid in visual.hub.robots if visual.hub.voice_until[rid] == float("inf")}
+            if visual is not None else set(self._voice_speech_active or ())
+        )
         recovered_starts = self._recovered_voice_starts(active)
-        missing_starts = [
-            robot_id for robot_id in active
-            # A finite seven-second AEC barge hold is NOT an explicit VAD
-            # start. An authenticated active snapshot must upgrade it to
-            # a real turn, preempt old camera work and start speech frames.
-            if visual.hub.voice_until[robot_id] != float("inf")
-            or robot_id in recovered_starts
-        ]
-        # Reconnect must also reconcile the volatile conversation turn
-        # clock, so a delayed transmitted sentence cannot revive after barge.
-        # This is read-only state, independent of the urgent physical STOP.
-        # A reconnect snapshot can contain speech edges missed by the
-        # ordered event stream. Merely setting hub.voice_until did not cancel
-        # other pets' optional JPEGs or prime the speaking head's camera.
-        # Reuse the exact live VAD owner after the urgent audio abort.
-        missing_ends = [
-            robot_id for robot_id in visual.hub.robots
-            if robot_id not in active
-            and visual.hub.voice_until[robot_id] == float("inf")
-        ]
+        missing_starts = (active - previously_active) | recovered_starts
+        missing_ends = previously_active - active
         preempt_error = None
         prepared_epochs: dict[str, int] = {}
         # Camera preparation already set voice_until=inf on a failed STOP.
@@ -764,25 +1085,26 @@ class Runtime:
                 if preempt_error is not None:
                     raise preempt_error
                 return
-            for robot_id in sorted(set(missing_starts) | prepared_epochs.keys()):
-                if callable(prepare):
-                    token = prepared_epochs.get(robot_id)
-                    if type(token) is int:
-                        visual.start_speech_frames(
-                            robot_id, prepared_epoch=token,
-                        )
+            if visual is not None:
+                for robot_id in sorted(missing_starts | prepared_epochs.keys()):
+                    if callable(prepare):
+                        token = prepared_epochs.get(robot_id)
+                        if type(token) is int:
+                            visual.start_speech_frames(
+                                robot_id, prepared_epoch=token,
+                            )
+                        else:
+                            visual.start_speech_frames(robot_id)
                     else:
-                        visual.start_speech_frames(robot_id)
-                else:
-                    visual.voice_started(robot_id)
-        # A lost speech_end must stop that head's optional 1 FPS sampler,
-        # not just clear the speaker lease in the hub.
+                        visual.voice_started(robot_id)
+        # A lost speech_end also stops an optional camera sampler, if present.
         for robot_id in sorted(missing_ends):
-            attention = self.attention
             if attention is not None:
                 attention.human_ended(robot_id, time.monotonic())
-            visual.voice_ended(robot_id)
-        visual.hub.reconcile_speech_snapshot(active, time.monotonic())
+            if visual is not None:
+                visual.voice_ended(robot_id)
+        if visual is not None:
+            visual.hub.reconcile_speech_snapshot(active, time.monotonic())
         # A transport outage cancels optional camera workers without
         # pretending a still-active human stopped speaking. Resume their
         # sampler ONLY after the authenticated monitor is healthy again.
@@ -993,6 +1315,11 @@ class Runtime:
         self._cancel_deferred_voice_dispatch()
         if kind == "speech_start":
             speech_active.add(robot_id)
+        if kind in ("speech_start", "normal", "group"):
+            pet_turn_state = getattr(getattr(self, "pet", None), "turn_states", {}).get(robot_id)
+            if pet_turn_state is not None:
+                with report(optional=True):
+                    pet_turn_state.interrupt_for_human()
         prepare = getattr(visual, "prepare_human_turn", None)
         # The VAD producer is authenticated already. Fence old camera/tool
         # work synchronously BEFORE awaiting slow audio STOP. This does not
@@ -1163,6 +1490,7 @@ class Runtime:
 
     def _begin_shutdown(self) -> asyncio.Task:
         self._closed = True
+        self._virtual_started = False
         self._voice_turn_generations = None
         self._clear_ephemeral_heard()
         task = self._close_task
@@ -1398,6 +1726,14 @@ class Runtime:
             if room_task.done():
                 self._room_task = None
         await step("Pet observer", self.pet.close, _RUNTIME_PET_STOP_TIMEOUT_S)
+        if getattr(self, "_save_games", False):
+            async def save_virtual_games():
+                for robot in self.settings.robots:
+                    world = self._suspended_virtual_games.get(robot.id) or self.world_for(robot.id)
+                    if world is not None:
+                        await asyncio.to_thread(world.save, self.settings.memory_dir, robot.id)
+
+            await step("Virtual desk", save_virtual_games, 2.0)
         camera = self.multimodal
         if camera is not None:
             await step("Camera orchestration", camera.close, 3.0)

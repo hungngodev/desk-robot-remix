@@ -7,12 +7,23 @@ pet controller has already accepted. No third audio, VLM or motor owner.
 """
 from __future__ import annotations
 
-from typing import Literal, NotRequired, TypedDict, TypeGuard
+from collections.abc import Collection, Mapping
+from typing import Literal, NamedTuple, NotRequired, TypedDict, TypeGuard
 
 from .json_strict import is_finite_number as is_finite_number
+from .sleep_clock import is_valid_clock_sample, validate_elapsed_with_sleep
 
 SOUND_EVENT_KINDS = frozenset({"sound_clap", "whistle"})
 EXTERNAL_SOUND_REPORT = "external_sound_report"
+SENSOR_CURRENT_MAX_AGE_S = 8.0
+
+
+class ExternalSoundReport(NamedTuple):
+    kind: str
+    description: str
+    received_at: float
+    received_continuous_at: float | None
+    generation: int
 
 PHYSICAL_INITIATIVE_KINDS = frozenset({
     "touch", "touch_tap", "touch_double", "touch_hold", "petting_zone",
@@ -127,8 +138,10 @@ def has_fresh_floor_support(
     return len(distances) == 4 and all(0 < mm <= 120 for mm in distances)
 
 
-# Match the WROOM MAX17048 acquisition lifetime, not the motor watchdog.
+# Match the WROOM MAX17048 and SHT41 acquisition bounds, not the motor watchdog.
 FUEL_SAMPLE_MAX_AGE_MS = 500
+CLIMATE_SAMPLE_MAX_AGE_MS = 1000
+PRESSURE_SAMPLE_MAX_AGE_MS = 2000
 
 
 def fuel_sample_is_fresh(age_ms: object, elapsed_ms: object = 0) -> bool:
@@ -225,4 +238,78 @@ class ProactiveToolReceipt(TypedDict):
     received_at: NotRequired[float]
     received_continuous_at: NotRequired[float]
     fuel_age_s: NotRequired[float]
+    climate_age_s: NotRequired[float]
+    pressure_age_s: NotRequired[float]
+
+
+_AUX_QUANTITY_TIMING = {
+    "fuel_gauge": ("fuel_age_s", FUEL_SAMPLE_MAX_AGE_MS / 1000),
+    "sht41": ("climate_age_s", CLIMATE_SAMPLE_MAX_AGE_MS / 1000),
+    "bmp280": ("pressure_age_s", PRESSURE_SAMPLE_MAX_AGE_MS / 1000),
+}
+
+
+def aux_claim_quantity(receipt: Mapping[str, object], field: int) -> str | None:
+    """Resolve the arbiter's SOC, voltage or RH field to its actual AUX quantity."""
+    data = receipt.get("data")
+    if not isinstance(data, Mapping):
+        return None
+    quantity = "sht41" if field == 2 else "fuel_gauge"
+    return quantity if quantity in data else None
+
+
+def aux_quantity_timing(
+    receipt: Mapping[str, object], quantity: str,
+) -> tuple[float, float] | None:
+    """Return original spent lifetime and its bound, never a refreshed sample."""
+    age_key, max_age = _AUX_QUANTITY_TIMING[quantity]
+    spent = receipt.get(age_key)
+    if not is_valid_clock_sample(spent) or spent >= max_age:
+        return None
+    return float(spent), max_age
+
+
+def current_aux_quantity_age(
+    receipt: Mapping[str, object], quantity: str, *, now: float, now_continuous: float,
+) -> float | None:
+    timing = aux_quantity_timing(receipt, quantity)
+    if timing is None:
+        return None
+    spent, max_age = timing
+    at = receipt.get("received_at")
+    cont = receipt.get("received_continuous_at")
+    elapsed, reason = validate_elapsed_with_sleep(
+        at, cont, now_monotonic=now, now_continuous=now_continuous,
+        require_continuous=True,
+    )
+    if elapsed is None or reason is not None:
+        return None
+    # Use original deadlines, not a rounded elapsed subtraction near cutoff.
+    remaining = max_age - spent
+    if now >= at + remaining or now_continuous >= cont + remaining:
+        return None
+    return spent + elapsed
+
+
+def project_current_aux_quantities(
+    receipt: Mapping[str, object], *, now: float, now_continuous: float,
+    omit: Collection[str] = (),
+) -> tuple[dict[str, object], int | None]:
+    """Project current quantities and oldest remaining displayed sample age (ms)."""
+    data = dict(receipt["data"])
+    projected = dict(receipt)
+    ages = []
+    for quantity, (age_key, limit) in _AUX_QUANTITY_TIMING.items():
+        if quantity not in data:
+            continue
+        age = (None if quantity in omit else current_aux_quantity_age(
+            receipt, quantity, now=now, now_continuous=now_continuous,
+        ))
+        if age is None:
+            data.pop(quantity)
+            projected.pop(age_key, None)
+        else:
+            ages.append(min(round(1000 * age), int(1000 * limit) - 1))
+    projected["data"] = data
+    return projected, max(ages, default=None)
 

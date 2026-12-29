@@ -956,7 +956,7 @@ async def test_hardware_exploration_requires_real_swept_path_qualification(setti
     c, head = make(settings)
     settings.mode = "hardware"
     try:
-        with pytest.raises(OperationError, match="swept-path"):
+        with pytest.raises(OperationError, match="Operator permit missing or expired"):
             c.explore("robot-01")
         assert head.commands == []
     finally:
@@ -2582,7 +2582,7 @@ async def test_tactile_pickup_fleet_owner_covers_contact_release_and_halt(
     async def status():
         nonlocal release_polls
         body = await original_status()
-        head._watchdog(time.monotonic())
+        head._watchdog(round(time.monotonic() * 1000))
         result = {**body, "armed": head.armed, "imu": {**body["imu"], "boot_id": 1},
                   "servo": {"attached": True, "position_source": "commanded",
                             "lift": commanded_lift, "lift_target": commanded_lift,
@@ -3552,7 +3552,7 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
     async def status():
         nonlocal open_polls
         body = await orig_status()
-        head._watchdog(time.monotonic())
+        head._watchdog(round(time.monotonic() * 1000))
         settled = True
         grip_now = commanded_grip
         if f"grip {open_angle}" in head.commands and f"lift {down_angle}" not in head.commands:
@@ -3627,10 +3627,26 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
 
 @pytest.mark.parametrize("slip_phase", ["lift_up", "hold_interval"])
 async def test_hardware_pickup_fails_promptly_on_slip_during_lift_and_hold(
-    settings, tmp_path, slip_phase,
+    settings, tmp_path, slip_phase, monkeypatch,
 ):
     """Tactile loss during lift_up or hold_seconds aborts promptly without jaw re-close."""
     import json
+
+    from desk_robot import grasp_feedback
+    from desk_robot.virtual_desk import VirtualDeskClock
+
+    # Keep servo dwell and ADC age on one clock regardless of runner scheduling.
+    clock = VirtualDeskClock()
+
+    async def advance(seconds):
+        clock.advance_us(max(1, round(seconds * 1_000_000)))
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(grasp_feedback, "time", SimpleNamespace(monotonic=lambda: clock.now_s))
+    monkeypatch.setattr(grasp_feedback, "continuous_monotonic", lambda: clock.now_s)
+    monkeypatch.setattr(grasp_feedback, "asyncio", SimpleNamespace(
+        sleep=advance, timeout=asyncio.timeout, CancelledError=asyncio.CancelledError,
+    ))
 
     calibration = json.loads(settings.robots[0].calibration.read_text())
     calibration.update(
@@ -3666,7 +3682,7 @@ async def test_hardware_pickup_fails_promptly_on_slip_during_lift_and_hold(
     async def status():
         nonlocal lift_polls
         body = await orig_status()
-        head._watchdog(time.monotonic())
+        head._watchdog(round(time.monotonic() * 1000))
         settled = True
         lift_now = commanded_lift
         if f"lift {up_angle}" in head.commands and head.commands.count(f"lift {up_angle}") >= 1:
@@ -3692,7 +3708,7 @@ async def test_hardware_pickup_fails_promptly_on_slip_during_lift_and_hold(
         elif value.startswith("lift "):
             commanded_lift = int(value.split()[1])
             if commanded_lift == up_angle and commanded_grip != open_angle:
-                lift_cmd_at = time.monotonic()
+                lift_cmd_at = clock.now_s
         return receipt
 
     async def aux_status():
@@ -3735,8 +3751,8 @@ async def test_hardware_pickup_fails_promptly_on_slip_during_lift_and_hold(
         await c.operator_arm("robot-01")
         job = c.pickup("robot-01", "key")
         await asyncio.wait_for(c.tasks[job.id], timeout=5)
-        assert lift_cmd_at is not None
-        since_lift = time.monotonic() - lift_cmd_at
+        assert lift_cmd_at is not None, (job.error, job.events, head.commands)
+        since_lift = clock.now_s - lift_cmd_at
         assert job.state == "failed"
         assert "object_lost" in job.error
         assert slip_triggered

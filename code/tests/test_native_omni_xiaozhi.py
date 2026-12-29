@@ -76,11 +76,21 @@ class _JsonResponseBody:
 
 @pytest.fixture
 def native(monkeypatch):
+    locks: dict[str, asyncio.Lock] = {}
+
+    def _lock_for(device_id: str) -> asyncio.Lock:
+        lock = locks.get(device_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            locks[device_id] = lock
+        return lock
+
     fake_bridge = SimpleNamespace(
         connections={},
         robot_for_device=lambda dev: "robot-01" if dev == "mac-01" else None,
         lease_stopping=False, lease_ids=frozenset(), lease_until=0.0,
-        speaker_lock=asyncio.Lock(),
+        speaker_locks=locks,
+        speaker_lock_for=_lock_for,
         human_speech_active=lambda: False,
         active_idle_speech_robots=lambda: [],
     )
@@ -4498,7 +4508,7 @@ async def test_native_barge_drops_old_queued_tools_without_physical_retry(native
                           "reported_soc_centi": "99",
                           "reported_cell_mv": 3700}, None),
         ("aux-status", {"robot_id": "robot-01", "climate": {
-            "valid": True, "temp_centi": 2150, "rh_centi": 4400
+            "valid": True, "temp_centi": 2150, "rh_centi": 4400, "seq": 12, "age_ms": 40,
         }, "power": {"fuel_valid": False}}, "validated_wroom_raw_aux_not_calibrated"),
         ("aux-status", {"robot_id": "robot-01", "available": False},
          "wroom_aux"),
@@ -4534,7 +4544,7 @@ def test_native_aux_sensor_facts_are_only_bounded_typed_physical_values(native):
         "robot_id": "robot-01",
         "climate": {
             "valid": True, "temp_centi": 2150, "rh_centi": 4400,
-            "age_ms": hostile,
+            "seq": 12, "age_ms": hostile,
         },
         "power": {
             "fuel_valid": True, "soc_centi": hostile, "cell_mv": 3740,
@@ -4556,7 +4566,7 @@ def test_native_aux_sensor_facts_are_only_bounded_typed_physical_values(native):
     assert "sht41" not in result
     assert "fuel_gauge" not in result
     assert "bmp280" not in result
-    assert "apds9960" not in result
+    assert "apds9960_proximity" not in result and "apds9960_gesture" not in result
     assert "dock_pins" not in result
     assert "nfc" not in result
     assert hostile not in json.dumps(result)
@@ -4566,7 +4576,7 @@ def test_native_aux_sensor_facts_are_only_bounded_typed_physical_values(native):
         "robot_id": "robot-01",
         "climate": {
             "valid": True, "temp_centi": 2150, "rh_centi": 4400,
-            "age_ms": 40,
+            "seq": 12, "age_ms": 40,
         },
         "power": {
             "fuel_valid": True, "fuel_seq": 7, "fuel_age_ms": 25,
@@ -4577,7 +4587,11 @@ def test_native_aux_sensor_facts_are_only_bounded_typed_physical_values(native):
             "present": True, "chip_id": 0x58, "seq": 71, "age_ms": 200,
         },
         "force": {"boot_id": 123},
-        "proximity": {"boot_id": 123, "valid": True, "raw": 12, "gesture": 3},
+        "proximity": {
+            "boot_id": 123, "valid": True, "saturated": False, "raw": 12,
+            "seq": 10, "age_ms": 20, "gesture": 3,
+            "gesture_events": 5, "g_age_ms": 40,
+        },
         "dock": {
             "present": True, "valid": True, "charging_verified": False,
             "seq": 19, "age_ms": 85,
@@ -4588,7 +4602,14 @@ def test_native_aux_sensor_facts_are_only_bounded_typed_physical_values(native):
     })
     assert clean["sht41"]["age_ms"] == 40
     assert clean["bmp280"]["pressure_pa"] == 101325
-    assert clean["apds9960"]["gesture"] == 3
+    assert clean["apds9960_proximity"] == {
+        "raw": 12, "boot_id": 123, "seq": 10,
+        "source_age_ms": 20, "physically_qualified": False,
+    }
+    assert clean["apds9960_gesture"] == {
+        "direction": 3, "boot_id": 123, "gesture_events": 5,
+        "source_age_ms": 40, "physically_qualified": False,
+    }
     assert clean["fuel_gauge"]["reported_soc_centi"] == 5100
     assert clean["dock_pins"]["charging_verified"] is False
     for stale in (
@@ -4628,13 +4649,13 @@ def test_native_aux_sensor_facts_are_only_bounded_typed_physical_values(native):
     ],
 )
 def test_native_ambient_tool_rejects_invalid_sample_age(native, sensor, age):
-    """An optional age, when supplied, cannot excuse stale sensor speech."""
+    """Only a bounded acquisition age can certify current ambient speech."""
     module, _ = native
     response = {
         "robot_id": "robot-01",
         "climate": {
             "valid": True, "temp_centi": 2250, "rh_centi": 5400,
-            "age_ms": 25,
+            "seq": 12, "age_ms": 25,
         },
         "power": {"fuel_valid": False},
         "bmp280": {
@@ -5957,6 +5978,9 @@ async def test_native_response_replacement_retires_dequeued_pcm(
                         reached.set()
                         await release.wait()
                 holders.append(asyncio.create_task(hold()))
+                # Let hold() enqueue on _device_send_lock before START releases it;
+                # Python 3.12's inline wait_for() otherwise re-acquires for frame 1.
+                await asyncio.sleep(0)
         conn.websocket.send = hold_after_start
 
     chunk = bytes(1200) if boundary in ("tail", "tail_send") else bytes(96000)
@@ -6785,7 +6809,9 @@ async def test_native_sensor_exclusion_in_answer(
         calls.append(route)
         return {
             "robot_id": "robot-01",
-            "climate": {"valid": valid, "temp_centi": 2150, "rh_centi": 4400, "age_ms": 10},
+            "climate": {
+                "valid": valid, "temp_centi": 2150, "rh_centi": 4400, "seq": 12, "age_ms": 10,
+            },
             "power": {"fuel_valid": True, "fuel_seq": 7, "fuel_age_ms": 125,
                       "soc_centi": 7850, "cell_mv": 3980},
         }
@@ -7409,7 +7435,8 @@ async def test_split_camera_targets_share_one_grounded_reply(native, monkeypatch
             await started.wait()
             release.set()
             return {"robot_id": "robot-01", "climate": {
-                "valid": True, "temp_centi": 2000, "rh_centi": 4400}, "power": {}}
+                "valid": True, "temp_centi": 2000, "rh_centi": 4400, "seq": 12, "age_ms": 50,
+            }, "power": {}}
         question = payload["question"]
         looks.append(question)
         started.set()
@@ -11597,7 +11624,9 @@ async def test_native_plan_reports_bounded_unavailable_requested_clauses(
         if route == "aux-status":
             return {
                 "robot_id": session.robot,
-                "climate": {"valid": True, "temp_centi": 2300, "rh_centi": 4200},
+                "climate": {
+                    "valid": True, "temp_centi": 2300, "rh_centi": 4200, "seq": 12, "age_ms": 50,
+                },
                 "power": {},
             }
         assert route == "voice-context" and selection == "both"
@@ -12822,7 +12851,7 @@ async def test_native_defers_while_expired_mac_lease_still_transmits(
         module._sessions["mac-01"] = SimpleNamespace(
             conn=conn, closed=False, queue_mic=lambda *_: calls.append("pcm"),
         )
-    async with bridge.speaker_lock:
+    async with bridge.speaker_lock_for("mac-01"):
         assert module.route_audio(conn, b"\0" * 1920, True) is True
         assert calls == []
         # A renewed lease must survive release of the physical send lock.
@@ -14063,7 +14092,7 @@ async def test_native_pressure_at_prompt(
     from contextlib import asynccontextmanager
     from unittest.mock import AsyncMock, Mock
 
-    from desk_robot import api_robot_status
+    from desk_robot import api_readonly_context, api_robot_status, multimodal
     from desk_robot.api import create_app
     from desk_robot.aux import validate_aux
     from desk_robot.multimodal import CameraFrameHub
@@ -14106,9 +14135,11 @@ async def test_native_pressure_at_prompt(
     monkeypatch.setattr(
         api_robot_status.sleep_clock, "continuous_monotonic", lambda: next(continuous_ticks),
     )
+    monkeypatch.setattr(api_readonly_context, "time", SimpleNamespace(monotonic=lambda: 0.010))
+    monkeypatch.setattr(multimodal, "continuous_monotonic", lambda: 0.010)
     session = make_session()
     session.token = tokens["DESK_ROBOT_TOOL_TOKEN"]
-    session._tool_question = "What is the current pressure?"
+    session._tool_question = "What is the current pressure and humidity?"
     session._live_transcript_enabled = True
     http = make_http("I checked.")
     http.post = Mock(wraps=http.post)
@@ -14148,12 +14179,13 @@ async def test_native_pressure_at_prompt(
         assert fact["bmp280"] == {"available": False}
     content = http.post.call_args.kwargs["json"]["messages"][1]["content"]
     assert content.count("101325") == int(fresh)
-    assert "humidity_centi=4420" in content
+    assert '\\"rh_centi\\":4420' not in content  # No duplicate ambient scene cue.
+    assert '"humidity_centi":4420' in content
 
 
 async def test_native_aux_tool_speech(native_sensor_speech, monkeypatch):
     make_session, make_http, clock, prompts = native_sensor_speech
-    climate = {"valid": True, "temp_centi": 2100, "rh_centi": 4600, "age_ms": 50}
+    climate = {"valid": True, "temp_centi": 2100, "rh_centi": 4600, "seq": 12, "age_ms": 50}
     gauge = {"fuel_valid": True, "fuel_seq": 7, "fuel_age_ms": 125,
              "soc_centi": 7850, "cell_mv": 3980}
     humidity = "It is 46% humidity."
@@ -14227,6 +14259,7 @@ async def test_native_force_sensor_at_prompt(native_sensor_speech, monkeypatch):
 
     async def answer(text=question, *, scene_ms=244, **channels):
         data = sample()
+        data["climate"].update(seq=12, age_ms=50)
         data["proximity"]["boot_id"] = 123
         data["force"].update(boot_id=123, adc=[13579, -55], belly_valid=True,
                              belly_seq=17, belly_age_ms=5, jaw_valid=True, jaw_age_ms=6)
@@ -14514,7 +14547,8 @@ async def test_native_recall_excludes_two_late_same_turn_chunks(
     bridge.lease_stopping = native_bridge.lease_stopping
     bridge.lease_ids = native_bridge.lease_ids
     bridge.lease_until = native_bridge.lease_until
-    bridge.speaker_lock = native_bridge.speaker_lock
+    bridge.speaker_locks = native_bridge.speaker_locks
+    bridge.speaker_lock_for = native_bridge.speaker_lock_for
     monkeypatch.setitem(sys.modules, "plugins_func.functions.desk_robot_tools", tools)
     whisper = tokens["DESK_ROBOT_TOOL_TOKEN"]
     monkeypatch.setenv("DESK_ROBOT_SPEECH_TOKEN", "s" * 40)

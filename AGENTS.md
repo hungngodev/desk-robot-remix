@@ -1,116 +1,39 @@
 # Working on Desk Robot Remix
 
-Start with [the handbook](docs/README.md), [requirements](docs/product-definition.md),
-[decisions](docs/decision-log.md), and the [build plan](docs/PLAN.md).
-Current work and completion evidence live in [GitHub Issues](https://github.com/hungngodev/desk-robot-remix/issues).
-The [source map](docs/source-map.md) identifies implementation owners and upstream licenses.
+Canonical docs: [handbook](docs/README.md) · [interactive brain map](docs/brain-map.html) · [product](docs/PRODUCT.md) · [brain](docs/BRAIN.md) · [hardware](docs/HARDWARE.md) · [decisions](docs/DECISIONS.md).
+Preserved hardware data: [full-feature-plan.json](docs/hardware/full-feature-plan.json) · [wiring.md](docs/hardware/wiring.md) · [physical-trials.csv](docs/records/physical-trials.csv).
+Retired research/audit docs live in Git history at [`7323a2e47`](https://github.com/hungngodev/desk-robot-remix/tree/7323a2e477a59699e3b51a78c74e65644c2b40bc).
 
-## Changes
+## Core rules
 
-- Refresh the actual base and PR head. Preserve existing edits and local commits.
-- Use an isolated branch. Inspect callers before deleting or moving a public interface.
-- Reuse the existing implementation and pinned upstream before adding a dependency.
-- Keep one coherent change per commit. Record the actual command, source SHA and result.
-- Preserve the full Git tree, hidden files, source licenses and required build inputs.
-  Before publication, fetch the live head and root tree. A Git Database update must
-  use that root as `base_tree`; a Contents update must use the current file blob SHA.
-  Inspect the candidate root and compare every changed path, mode and deletion
-  against the authorized changes before committing. Advance refs without force and
-  with expected-head protection where supported; abort and reconcile if head moves.
-  Read back the published commit and verify no unintended removals or mode changes.
-  Preserve the [partial-tree recovery reference](https://github.com/hungngodev/desk-robot-remix/commit/46561a373011be5eaa4fd184e9832de2c3225294).
-- Check all required CI jobs against the proposed head. A historical pass establishes
-  evidence for its recorded revision.
-- Update the canonical record when a fact changes. Retired source material remains
-  available through pinned history links in the decision log and coverage record.
-- **One canonical implementation per feature.** Remove superseded v1/v2/legacy paths
-  instead of keeping them side-by-side.
-- **No unsolicited backward-compatibility shims.** This project has not shipped yet;
-  delete dead flags, aliases, and legacy format branches and update callers and tests
-  in the same change.
-- **Subtract before you add.** Remove dead code and redundant checks first; validate
-  external data once at the seam into typed models and prefer early returns or
-  dispatch tables over deep `if/elif` trees.
+- **100% local infra, zero paid cloud APIs/SDKs.** `aliyun-volcengine` and cloud streaming profiles are removed. Default `model_endpoint_url` is `http://127.0.0.1:11434` (`ollama | openai` format). Non-loopback endpoints enforce the strict memory privacy fence (`mac_attention_advisory`, `preferences`, `habits`, `ideas`, `memories`, `standing_intents` + Q21 local recall answer; see [BRAIN.md](docs/BRAIN.md#single-model-endpoint--remote-url-privacy-fence)). Never silently switch providers.
+- **Single-pet first.** Build and qualify one complete pet before multi-pet scheduling. Preserve per-pet seams (`robot_id`, separate SQLite file, `speaker_lock_for(device_id)`, `pet._speech_tasks[robot_id]`).
+- **Default to discretion, zero behavioral cages.** `pet_autostart_enabled=True`, `fleet_text_auto_fanout_enabled=False` (Q41 private by default), `mac_attention_enabled=False` (Q15 opt-in). `deep_focus` and Mac attention are **advisory only**; zero `"prefer silence"` prompt bias. `BehaviorConstraints` ships all inactive by default (`backoff_enabled=False`, `dedup_window_s=0.0`, `max_utterance_chars=None`, `activity_interval_s=None`).
+- **One canonical path, zero compat shims.** Delete superseded v1/v2 code, aliases, legacy flags, and fallback branches; update all callers, siblings, and tests together.
+- **Subtract before you add.** Validate external data once at the boundary into typed models (`NamedTuple` / `@dataclass(frozen=True, slots=True)`). Avoid deep `if/elif` trees and micro-churn PRs.
+- **Mandatory sibling & caller sweep:** grep every caller and duplicate helper across `code/` before editing any signature, return shape, regex, CLI option, or error string.
+- **Deterministic tests only:** no real wall-clock `asyncio.sleep`, tight sub-second timeouts, or un-mocked disk latency in unit tests.
+- **Full-tree Git hygiene:** work on an isolated branch, inspect every changed/deleted path before committing, preserve hidden files, licenses, and [partial-tree recovery reference](https://github.com/hungngodev/desk-robot-remix/commit/46561a373011be5eaa4fd184e9832de2c3225294).
 
-## Automated PR & Code Quality Guardrails
+## Runtime & hardware boundaries
 
-- **One canonical path, zero compat shims:** Do not introduce legacy aliases, fallback
-  branches, or default-kwarg compatibility parameters (e.g. `missing_ok=True`) unless
-  an active caller requires that contract. Delete superseded code and update all callers
-  and tests together.
-- **Mandatory sibling & caller sweep:** Before editing any function signature, return
-  shape, regex, error string, CLI option, or helper, grep every caller, duplicate helper,
-  and assertion across `code/` and update all siblings in the same PR (do not patch one
-  script or one regex while leaving identical copies behind).
-- **Typed boundaries over positional tuples & substrings:** Prefer `NamedTuple` or
-  `@dataclass(frozen=True, slots=True)` over 3+ element tuple returns; validate types
-  (e.g. `isinstance`) at module boundaries before string operations; keep error handling
-  structured instead of matching prose substrings where practical.
-- **No low-leverage micro-churn:** Batch related edits within a subsystem instead of
-  emitting single-line wording or formatting PRs. Every PR should fix a real bug,
-  close a safety/contract gap, remove dead code, or deduplicate logic shared by 2+ files.
-- **Mandatory local gate before pushing:** Rebase on latest `origin/codex/initial-remix`,
-  run `ruff check --no-cache` on changed files plus
-  `ruff check --no-cache --select F401,F821 laptop/src` (from `code/`), and run **every**
-  test file matching any touched symbol, helper, or error message before pushing.
-- **Deterministic tests only:** Do not rely on real wall-clock `asyncio.sleep`, tight
-  sub-second timeouts, or un-mocked disk latency in unit tests; freeze clocks or
-  coordinate tasks with explicit `asyncio.Event` / `threading.Event` barriers.
-
-## Runtime ownership
-
-- The Mac owns orchestration, per-robot SQLite memory, tool scheduling and speech priority.
-- Xiaozhi and the XIAO ESP32S3 Sense own the microphone, AEC, camera and physical speaker path.
-- WROOM32 owns local motor inhibition, bounded motion, watchdogs and explicit rearm.
-- Local safety and STOP preempt human turns, current tools and optional initiative.
-  Human speech preempts optional speech and camera work across the fleet.
-- Preserve robot identity, connection, consent and turn generations through every await.
-  Check source freshness at consumption and before delivering speech or movement.
-- Keep one physical speech owner and camera hub. Follow current module owners in
-  [the multimodal guide](docs/guides/multimodal-voice-video-orchestration.md).
-- Keep the MAX98357A head output at 32 kHz and the PDM/AEC path at 16 kHz.
-  Reuse pinned Xiaozhi resampling and generation cancellation.
-
-## Hardware and evidence
-
-- Use [the machine plan](docs/hardware/full-feature-plan.json) for selected hardware.
-  Shopping views and harness exports derive from it.
-- Treat `code/scripts/procurement_release.py --format ...` outputs (including
-  `--format first-robot-markdown` and `--format order-review-markdown`) as read-only
-  planning/review projections, never buying or safety approval. Only strict
-  `--require-first-robot` or `--require-release` with verified live receipts enforce
-  purchasing gates. See [the first-robot order review](docs/hardware/first-robot-order-review.md)
-  for battery packaging warnings: 86 × 35 × 14 mm denotes nominal provisional
-  fit-coupon parameters (not a final CAD cavity); battery pack, NTC, and enclosure
-  qualification remain HOLD.
-- Retain the selected 28BYJ-48 and ULN2003 first-robot drivetrain. DC profile
-  watchdog coverage does not establish stepper cutoff protection.
-- Buy only cost-justified generic VL53L0X variants qualified by the machine plan.
-  Budget, prior spend and current totals belong in the canonical procurement records.
-- Preserve all eight isolated VL53L0X lanes and the selected profile's local safety gates.
-  A known accessory mux must be isolated before critical ranging.
-- Preserve cutoff, bumper, fuel, dock, force and cliff requirements of each profile.
-  Record optional hardware degradation explicitly.
-- Models and read-only tools supply evidence. Only the existing operator-authorized
-  controller may request physical actions.
-- Keep operator and tool permissions distinct. Preserve per-robot private memory,
-  deletion fences and consent. Raw microphone/video persistence requires explicit consent.
-- Source checks, compiled firmware and physical measurements have different evidence.
-  Record measurements in [verification](docs/records/verification.md) and
-  [the trial ledger](docs/records/physical-trials.csv).
-- Preserve the complete first-unit robot, dock and shared station boundary.
-  Full buying and release decisions use the current procurement and acceptance records.
+- **Mac** owns the single canonical `PetBrain` orchestration loop (`TurnState`, 7-tool `ActiveToolRegistry`: `look`, `inspect`, `recall`, `express`, `remind`, `idea`, `approach`), per-pet SQLite memory (FTS5 + ACT-R Petrov O(1) + standing-intent CAS), opt-in `collect_mac_attention()` advisory polling, live `BehaviorConstraints` sync, speech priority (`STOP 0 > human speech 1 > tool reply 2 > initiative 3`), live `KokoroHeadSpeaker` playback-receipt tracking (`last_playback_confirmed` / `playback_completed_seq` with uint32 wrap), tool-authenticated voice-turn routing (`POST /v1/pet/{robot_id}/voice-turn`), and operator permissions.
+- **XIAO ESP32S3 Sense** owns camera, PDM mic/AEC (16 kHz), MAX98357A speaker (32 kHz), OLED eyes (`GET/POST /api/expression_style` NVS `dr_expr`, mid-speech `kVadOnset` listening eyes, optional RGB mood LED separate from privacy/fault LED), `playback_completed_seq` in `/api/status`, and UART bridge.
+- **ESP32-WROOM-32** owns local motor inhibition, watchdogs (500 ms / 200 ms moving), 250 ms drive pulse cap, NC bumper, fuel/dock lockouts, safe optional-accessory auto-discovery, `<1904`-byte UART status frames (`kReplyCapacity=1904`), and USB-only `rearm`.
+- **Startup motion invariant (Q7 `L190553`):** `motion_enabled=False` on startup; pickup is always request-only (`pickup_authorized=False`).
+- **Drivetrain:** retain **28BYJ-48 + ULN2003** with `DESK_ROBOT_STEPPER_HARDWARE_CUTOFF_QUALIFIED=0` (and DC cutoff flag `0`) until independent fail-low rail cutoff is physically measured. All 8 `VL53L0X` lanes (`0x70`) and `0x71` accessory separation stay intact.
+- **No new Adafruit hardware purchases.** Unit 1 delivered cap is `$300.00` USD.
+- **Privacy:** raw audio/video persistence OFF by default; `"don't remember this"` cascades `forget_linked_context` (`short_lived_ideas`, `standing_intents`, `interaction_outcomes`); 7-day brief outcome history; models supply evidence only, never motor authority.
 
 ## Verification
 
-Run commands from `code/`. Install the locked development dependencies with
-`uv sync --extra dev --python 3.11 --locked`, then run the **baseline** host suite
-with `uv run --no-sync pytest -q -ra`. Full fixture-complete CI also requires
-restoring both pinned Xiaozhi checkouts (`scripts/restore_upstreams.py`), OpenSCAD,
-cJSON headers, pkg-config, Linux-only hash-pinned headless OpenCV (`requirements-ci-opencv.txt`),
-and repo-root Body CMake / station checks.
-Use [the CI workflow](.github/workflows/host-verification.yml) and
-[the code README](code/README.md#host-test-coverage) for exact lint, host,
-firmware and pinned OpenCV commands. Run focused regressions before broader suites.
-Keep safety, interruption, stale data, retry, cancellation and identity checks at real entry points.
-Update [the source inventory](docs/source-map.md) when source modules change.
+From `code/`:
+
+```sh
+uv sync --extra dev --python 3.11 --locked
+uv run --no-sync ruff check --no-cache <changed-files>
+uv run --no-sync ruff check --no-cache --select F401,F821 laptop/src
+uv run --no-sync pytest -q -ra <affected-tests>
+```
+
+Full CI matrix (including Xiaozhi checkouts, OpenSCAD, cJSON, pinned headless OpenCV, Body CMake UBSan, PlatformIO, and ESP-IDF 6.1 Sense build) is defined in [.github/workflows/host-verification.yml](.github/workflows/host-verification.yml). Distinguish source/compile evidence from physical measurements in [physical-trials.csv](docs/records/physical-trials.csv).

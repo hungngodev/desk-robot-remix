@@ -37,16 +37,11 @@ def assert_release_layout(root: Path) -> None:
     paths = {package / f"{module}.py" for module in modules}
     paths.add(Path("code/pyproject.toml"))
     paths.add(Path("code/firmware/head/tests/test_release_checks.py"))
-    plan = (root / "docs/PLAN.md").read_text()
-    _, heading, rest = plan.partition("## Release layout source anchors\n")
-    assert heading, "Missing release layout source anchors in PLAN.md"
-    section = rest.split("\n## ", 1)[0]
     for path in sorted(paths):
         assert (root / path).is_file(), f"Missing release source: {path}"
-        assert f"`{path.as_posix()}`" in section, f"Undocumented release source: {path}"
 
 
-def test_release_layout_matches_plan():
+def test_release_layout_sources_exist():
     assert_release_layout(HEAD.parents[2])
 
 

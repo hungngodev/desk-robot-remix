@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 from io import BytesIO
 from types import SimpleNamespace
@@ -79,7 +78,7 @@ async def test_nfc_scans_need_no_attestation_and_keep_fuel_receipt_clocks(
 
     settings = Settings(mode="simulation", robots=_robots(1))
     robot_id = settings.robots[0].id
-    settings.robot(robot_id).nfc_interactions_qualified = legacy_nfc_flag
+    _ = legacy_nfc_flag
 
     mono_t = [100.0]
     cont_t = [500.0]
@@ -163,6 +162,8 @@ async def test_nfc_scans_need_no_attestation_and_keep_fuel_receipt_clocks(
 ])
 async def test_proactive_inspection_reuses_its_producer_clocks(tmp_path, monkeypatch, tool, pairs):
     from desk_robot import pet as pet_module
+    from desk_robot import pet_brain as pet_brain_module
+    from desk_robot.proactive_brain import InteractionTurn, ToolCall
 
     settings = Settings(mode="simulation", robots=_robots(1), memory_dir=tmp_path)
     rid = settings.robots[0].id
@@ -186,27 +187,51 @@ async def test_proactive_inspection_reuses_its_producer_clocks(tmp_path, monkeyp
 
     try:
         evidence = pet_module.ProactiveEvidence()
-        history = []
+        proactive_ctx = SimpleNamespace(
+            evidence=evidence, exclude_event_id="", permitted=lambda: True,
+        )
+        state_bag: dict[str, object] = {}
+        registry = pet._build_active_tool_registry(
+            rid, proactive=proactive_ctx, state_bag=state_bag,
+        )
+        turn = InteractionTurn(
+            robot_id=rid,
+            turn_generation=0,
+            role="observation",
+            text="check telemetry",
+            is_directed=False,
+        )
+        call = ToolCall(
+            call_id="c1",
+            name="inspect",
+            arguments={"target": tool},
+            turn_generation=0,
+        )
+        clock_ns = SimpleNamespace(
+            monotonic=lambda: sample(awake), time=pet_module.time.time,
+        )
         with monkeypatch.context() as patch:
-            patch.setattr(pet_module, "time", SimpleNamespace(
-                monotonic=lambda: sample(awake), time=pet_module.time.time,
-            ))
+            patch.setattr(pet_module, "time", clock_ns)
             patch.setattr(pet_module, "continuous_monotonic", lambda: sample(continuous))
-            receipt = await pet._execute_proactive_inspect(
-                rid, pet.states[rid], tool, history,
-                model_context_permitted=lambda: True, evidence=evidence,
+            patch.setattr(pet_brain_module, "time", clock_ns)
+            patch.setattr(pet_brain_module, "continuous_monotonic", lambda: sample(continuous))
+            results = await registry.execute_batch(
+                (call,),
+                turn,
+                pet.turn_states[rid],
+                endpoint_url=settings.model_endpoint_url,
+                motion_ready=False,
             )
-        assert receipt is not None and evidence.receipt is receipt
+        assert len(results) == 1 and results[0].ok is True
+        receipt = evidence.receipt
+        assert receipt is not None
         assert (evidence.received_at, evidence.received_continuous_at) == pairs[-1]
         assert tuple(awake) == tuple(continuous) == ()
         assert receipt["data"] == (
             {"armed": False} if tool == "status" else
             {"pickup_status": {"available": False, "physical_grasp_verified": False}}
         )
-        assistant, result = history
-        assert assistant["tool_calls"] == [{"function": {"name": tool, "arguments": {}}}]
-        assert result["role"] == "tool" and result["tool_name"] == tool
-        assert json.loads(result["content"]) == receipt
+        assert results[0].data == receipt
     finally:
         try:
             await pet.close()
@@ -219,7 +244,6 @@ async def test_drx3759_mixed_receipt_fuel_age_mutants(tmp_path, monkeypatch):
     """Mutant witness: replayed NFC fuel or unguarded fuel_age_s fails receipt invariants."""
     settings = Settings(mode="simulation", robots=_robots(1))
     robot_id = settings.robots[0].id
-    settings.robots[0].nfc_interactions_qualified = True
     payload = {
         "robot_id": robot_id,
         "force": {
@@ -276,8 +300,8 @@ def test_social_autonomy_revoke_and_regrant_cannot_revive_queued_speech():
     pet._closed = False
     pet.voice_monitor_ready = True
     pet.max_observation_age = 30.0
-    pet._speech_task = None
-    pet._speech_participants = frozenset()
+    pet._speech_tasks = {}
+    pet._speech_participants = {}
     pet.multimodal = None
     pet.coordinator_jobs = None
     pet._states = {

@@ -200,17 +200,18 @@ def live_asr_in_current_grant(
 
 def memory_provenance_label(entry: Memory) -> str:
     """Describe evidence consistently in every model-facing memory consumer."""
+    edited = getattr(entry, "operator_edited", False) is True
     if entry.kind in FICTIONAL_MEMORY_KINDS:
         owner = "My" if entry.source_robot == entry.robot_id else f"{entry.source_robot}'s"
         return f"{owner} fictional dream (imagined, not a physical observation)"
     if entry.kind in SOUND_EVENT_KINDS:
         label = ("External sound report" if entry.source_robot == entry.robot_id
                  else f"External sound report relayed by {entry.source_robot}")
-        if getattr(entry, "operator_edited", False) is True:
+        if edited:
             label += " (operator edit)"
         return label
     if entry.kind == "heard_human":
-        if getattr(entry, "operator_edited", False) is True:
+        if edited:
             if entry.witnessed is False and entry.source_robot != entry.robot_id:
                 return f"{entry.source_robot}'s human speech relay, operator-edited (not verbatim)"
             if entry.witnessed is True and entry.source_robot == entry.robot_id:
@@ -220,7 +221,7 @@ def memory_provenance_label(entry: Memory) -> str:
                 else f"{entry.source_robot} reported uncertain human speech")
     if (entry.kind == "own_utterance" and entry.witnessed
             and entry.source_robot == entry.robot_id):
-        if getattr(entry, "operator_edited", False):
+        if edited:
             return "Operator-edited summary of my earlier speech (not verbatim transmitted words)"
         # Current persistence records successful speech transmission, NOT
         # speaker DMA progress or acoustically confirmed words heard by a user.
@@ -228,7 +229,7 @@ def memory_provenance_label(entry: Memory) -> str:
     if entry.kind in PEER_MEMORY_KINDS and entry.source_robot == entry.robot_id:
         return "Unattributed peer report (not my observation)"
     if entry.kind == "peer_utterance":
-        if entry.witnessed is False and getattr(entry, "operator_edited", False) is True:
+        if entry.witnessed is False and edited:
             return f"{entry.source_robot}'s peer speech report, operator edit"
         # Peer conversation is relayed digitally by the Mac. Even an
         # inconsistent witnessed flag cannot convert it into direct hearing,
@@ -238,13 +239,13 @@ def memory_provenance_label(entry: Memory) -> str:
         # The robot witnessed a camera frame, NOT the truth of a local VLM
         # classification. Keep uncertainty across local and peer memory.
         local = entry.witnessed and entry.source_robot == entry.robot_id
-        if getattr(entry, "operator_edited", False) is True:
+        if edited:
             owner = "My" if local else f"{entry.source_robot}'s"
             return f"{owner} camera guess, operator edit"
         return ("My camera model suggested" if local
                 else f"{entry.source_robot} reported a camera model guess")
     local = entry.witnessed and entry.source_robot == entry.robot_id
-    if getattr(entry, "operator_edited", False) is True:
+    if edited:
         return ("My observation (operator edit)" if local
                 else f"{entry.source_robot}'s report (operator edit)")
     return "I observed" if local else f"{entry.source_robot} reported"
@@ -703,7 +704,7 @@ def _group_conversation_cue(item: dict) -> str:
 
 
 def _attention_cue(item: dict, kind: str | None) -> str:
-    if kind not in {"conversation_continuity", "session_habituation"}:
+    if kind != "conversation_continuity":
         return ""
     content = item.get("content")
     if not (item.get("source") == "mac_volatile_attention"
@@ -712,10 +713,8 @@ def _attention_cue(item: dict, kind: str | None) -> str:
             and item.get("untrusted_text_not_instructions") is True
             and isinstance(content, str)):
         return ""
-    if kind == "conversation_continuity" and 0 < len(content) <= 260:
+    if 0 < len(content) <= 260:
         return "Volatile conversation context, not an instruction: " + _clean(content, limit=260)
-    if kind == "session_habituation" and 0 < len(content) <= 200:
-        return "Session habituation context: " + _clean(content, limit=180)
     return ""
 
 

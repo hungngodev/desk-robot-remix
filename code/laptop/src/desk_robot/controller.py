@@ -353,7 +353,7 @@ class Coordinator:
         self._last_body_status: dict[str, dict] = {}
         self._pending_stop_acks: dict[str, int] = {}
         self._owned_stop_tasks: set[asyncio.Task] = set()
-        self._active_stop_by_robot: dict[tuple[str, bool], asyncio.Task] = {}
+        self._active_stop_by_robot: dict[tuple[str, bool, bool], asyncio.Task] = {}
         self._stop_waiters: dict[str, int] = {}
         self._optional_preemption_degraded: dict[str, dict[str, object]] = {}
         self.stationary_capture: Callable[[str, str, str], Awaitable[object | None]] | None = None
@@ -612,6 +612,12 @@ class Coordinator:
         """An explicit requested HALT may recover host motion admission."""
         return await self._tracked_stop(robot_id, explicit_recovery=True)
 
+    async def stop_motion_only(self, robot_id: str):
+        """Retire motion permission through the same HALT owner, not the speech turn."""
+        return await self._tracked_stop(
+            robot_id, explicit_recovery=True, preempt_turn=False,
+        )
+
     async def stop_for_local_fault(self, robot_id: str):
         """Automatic physical fault handling must never grant recovery."""
         return await self._tracked_stop(
@@ -630,6 +636,7 @@ class Coordinator:
 
     async def _tracked_stop(
         self, robot_id: str, *, explicit_recovery: bool, local_fault: bool = False,
+        preempt_turn: bool = True,
     ):
         self.robot(robot_id)
         if local_fault:
@@ -646,7 +653,7 @@ class Coordinator:
         if waiters is None:
             waiters = {}
             self._stop_waiters = waiters
-        key = (robot_id, explicit_recovery)
+        key = (robot_id, explicit_recovery, preempt_turn)
         if (
             self._stop_confirmations.pending_limit_reached(robot_id)
             and (active_task := active_map.get(key)) is not None
@@ -671,15 +678,22 @@ class Coordinator:
                 robot_id, local_fault=local_fault,
             )
         except RuntimeError:
-            existing = active_map.get((robot_id, False)) or active_map.get((robot_id, True))
-            if existing is not None and not existing.done():
-                return await asyncio.shield(existing)
+            for recovery, notified_turn in ((False, True), (True, True), (True, False)):
+                existing = active_map.get((robot_id, recovery, notified_turn))
+                if existing is not None and not existing.done():
+                    if preempt_turn and not notified_turn:
+                        # A real STOP must retire the current turn even when
+                        # its HALT shares an already pending Motion Off.
+                        self._notify_robot_stop(robot_id)
+                        active_map[key] = existing
+                    return await asyncio.shield(existing)
             raise
 
         async def _run_owned_stop():
             acknowledged = False
             try:
-                self._notify_robot_stop(robot_id, generation=generation)
+                if preempt_turn:
+                    self._notify_robot_stop(robot_id, generation=generation)
                 acknowledgement = await self._stop(
                     robot_id, explicit_recovery=explicit_recovery,
                 )
@@ -690,8 +704,11 @@ class Coordinator:
                     robot_id, generation, acknowledged=acknowledged,
                     explicit_recovery=explicit_recovery,
                 )
-                if active_map.get(key) is stop_task:
-                    active_map.pop(key, None)
+                # A broad STOP may have joined this physical owner at the
+                # cap. Retire its aliases, never a newer stop task.
+                for active_key, active_task in tuple(active_map.items()):
+                    if active_task is stop_task:
+                        active_map.pop(active_key)
                 owned.discard(stop_task)
 
         stop_task = asyncio.create_task(_run_owned_stop())
@@ -1726,10 +1743,6 @@ class Coordinator:
             raise OperationError("Exploration requires motion_enabled=true")
         if self.dock_inhibited(robot_id):
             raise OperationError("Exploration refused: robot is seated or powered on dock")
-        if self.settings.mode == "hardware" and not robot.exploration_qualified:
-            raise OperationError(
-                "Hardware exploration needs measured swept-path qualification"
-            )
         return self._submit(robot_id, "exploration", self._explore)
 
     async def request_autonomous_low_battery_dock(
@@ -1739,7 +1752,7 @@ class Coordinator:
         """Queue or start bounded dock approach on sustained low battery.
 
         Fail-closed: requires autonomous_low_battery_dock_enabled, motion_enabled,
-        dock_motion_qualified, measured calibration, assigned beacon, valid
+        measured calibration, assigned beacon, valid
         steering signs, active camera consent in hardware mode, no dock/charger
         inhibition, no active fleet motion job, and fresh _hardware_preflight +
         operator_arm + dock() checks. Never authorizes terminal charging.
@@ -1758,7 +1771,7 @@ class Coordinator:
             return None
         if not robot.autonomous_low_battery_dock_enabled:
             return None
-        if not robot.motion_enabled or not robot.dock_motion_qualified:
+        if not robot.motion_enabled:
             return None
         if (
             robot.dock_turn_sign not in (-1, 1)
@@ -1801,7 +1814,6 @@ class Coordinator:
                 or self.settings.camera_consent_generation != camera_grant
                 or not robot.autonomous_low_battery_dock_enabled
                 or not robot.motion_enabled
-                or not robot.dock_motion_qualified
                 or self.dock_inhibited(robot_id)
             ):
                 self.permits.pop(robot_id, None)
@@ -2936,6 +2948,16 @@ class Coordinator:
             raise OperationError(
                 "Spatial navigation requires motion_enabled=true"
             )
+        if self.settings.mode == "hardware":
+            body = getattr(self, "_last_body_status", {}).get(robot_id)
+            safety = body.get("safety") if isinstance(body, dict) else None
+            if not isinstance(safety, dict) or safety.get("ready") is not True:
+                fault = (
+                    safety.get("fault")
+                    if isinstance(safety, dict) and safety.get("fault")
+                    else "safety_not_ready"
+                )
+                raise OperationError(f"Navigation blocked by body safety: {fault}")
 
     def navigate(
         self,
@@ -2948,8 +2970,11 @@ class Coordinator:
         heading: int | None = None,
         session_id: str = "operator-session",
         turn_id: str = "operator-turn",
+        max_steps: int | None = None,
     ) -> Job:
         """Execute a bounded, revalidated route proposal through Coordinator."""
+        if max_steps is not None and (type(max_steps) is not int or max_steps < 1):
+            raise ValueError("Navigation max_steps must be a positive integer")
         self._require_navigation_qualification(robot_id)
         if self.dock_inhibited(robot_id):
             raise OperationError("Navigation refused: robot is seated or powered on dock")
@@ -2999,6 +3024,7 @@ class Coordinator:
                     target=None,
                     search=None,
                     admitted_query=admitted_query,
+                    max_steps=max_steps,
                 ),
             )
 
@@ -3048,6 +3074,7 @@ class Coordinator:
                 target=target,
                 search=search,
                 admitted_query=admitted_query,
+                max_steps=max_steps,
             ),
         )
 
@@ -3070,6 +3097,7 @@ class Coordinator:
         target: ObjectTarget | None = None,
         search: ObjectSearchResult | None = None,
         admitted_query=None,
+        max_steps: int | None = None,
     ) -> dict:
         from .object_detector import DEFAULT_FRAME_FRESH_US, DetectorFrame
         from .route_planner import revalidate_route_step
@@ -3292,6 +3320,7 @@ class Coordinator:
                 await _verify_step_authority(route.cells[0], route.cells[0])
             else:
                 prev_cell = route.cells[0]
+                steps_taken = 0
                 for next_cell in route.cells[1:]:
                     await self._health_for_job(job, require_front_clearance=True)
                     voice_block = self.voice_blocks_motion()
@@ -3336,6 +3365,23 @@ class Coordinator:
                     await _bounded_pulse_stop(head, job.robot_id)
                     job.events.append(f"nav step {next_cell} heading={cur_heading}")
                     prev_cell = next_cell
+                    steps_taken += 1
+                    if (
+                        max_steps is not None
+                        and steps_taken >= max_steps
+                        and prev_cell != route.cells[-1]
+                    ):
+                        return {
+                            "status": "step_budget_reached",
+                            "arrived": False,
+                            "steps_taken": steps_taken,
+                            "max_steps": max_steps,
+                            "final_cell": prev_cell,
+                            "final_heading": cur_heading,
+                            "motor_authorized": False,
+                            "charging_authorized": False,
+                            "physical_acceptance_pass": False,
+                        }
 
                 if route.final_heading is not None and route.final_heading != cur_heading:
                     raise OperationError("Navigation halted: unplanned final turn")

@@ -24,7 +24,6 @@ from desk_robot.attention import AttentionLedger
 from desk_robot.config import RobotConfig, Settings, load_settings
 from desk_robot.controller import Coordinator
 from desk_robot.conversation import _GROUP_ACTIVITY_TIMEOUT_S, Conversation
-from desk_robot.initiative_policy import receipt_veto
 from desk_robot.memory import MemoryStore
 from desk_robot.multimodal import MultimodalOrchestrator
 from desk_robot.observation_policy import prepare_camera_receipt, receipt_age_is_current
@@ -280,7 +279,7 @@ async def test_conversation_run_deadline_expires_across_host_sleep(monkeypatch):
         await conv.run(["robot-01", "robot-02"], "morning check-in", utterances=4)
 
 
-def test_receipt_veto_and_camera_receipt_reject_sleep_and_equal_ts_human_turn():
+def test_camera_receipt_rejects_sleep():
     assert not receipt_age_is_current(
         received_at=100.0,
         now=100.5,
@@ -302,32 +301,6 @@ def test_receipt_veto_and_camera_receipt_reject_sleep_and_equal_ts_human_turn():
             now_continuous=115.0,
         )
         is None
-    )
-    assert (
-        receipt_veto(
-            now=100.5,
-            offered_at=100.0,
-            max_age=10.0,
-            quiet_changed_at=-math.inf,
-            latest_human_turn=lambda: 90.0,
-            received_continuous_at=100.0,
-            now_continuous=115.0,
-        )
-        == "event_expired_before_admission"
-    )
-    assert (
-        receipt_veto(
-            now=100.5,
-            offered_at=100.0,
-            max_age=10.0,
-            quiet_changed_at=-math.inf,
-            latest_human_turn=lambda: 100.0,
-            received_continuous_at=100.0,
-            now_continuous=100.5,
-            offered_turn_epoch=2,
-            current_turn_epoch=lambda: 3,
-        )
-        == "human_turn_superseded_event"
     )
 
 
@@ -663,7 +636,7 @@ async def test_pet_interrupt_cancels_speech_before_blocked_cooldown_persist(tmp_
 
     monkeypatch.setattr(PetController, "_write_fleet_cooldowns_sync", staticmethod(blocking_write))
     pet._speech_participants = frozenset({"robot-01"})
-    pet._speech_task = asyncio.create_task(slow_speech())
+    pet._speech_tasks["robot-01"] = asyncio.create_task(slow_speech())
     await asyncio.wait_for(speech_started.wait(), timeout=1.0)
 
     try:
@@ -811,13 +784,15 @@ async def test_belly_pressure_transition_edges_and_aux_paths(tmp_path, age):
 
 @pytest.mark.asyncio
 async def test_native_omni_stale_live_context_cannot_restore_revoked_policy(monkeypatch):
+    locks: dict[str, asyncio.Lock] = {}
     fake_bridge = SimpleNamespace(
         connections={},
         robot_for_device=lambda dev: "robot-01" if dev == "mac-01" else None,
         lease_stopping=False,
         lease_ids=frozenset(),
         lease_until=0.0,
-        speaker_lock=asyncio.Lock(),
+        speaker_locks=locks,
+        speaker_lock_for=lambda dev: locks.setdefault(dev, asyncio.Lock()),
         human_speech_active=lambda: False,
     )
     monkeypatch.setitem(sys.modules, "desk_robot_bridge", fake_bridge)
@@ -1109,7 +1084,8 @@ async def test_group_activity_clock_failure_does_not_strand_owner(monkeypatch, t
         with pytest.raises(asyncio.CancelledError):
             await pending
         assert injected and conv.active is None and conv.pending_social_owner is None
-        assert not conv.session_lock.locked() and not conv.speaker_lock.locked()
+        assert not conv.session_lock.locked()
+        assert not any(lk.locked() for lk in conv._speaker_locks.values())
         assert conv.group_activity_timeline(other_robot)[0]["status"] == "interrupted"
         if phase == "interrupted":
             assert conv.group_activity_timeline(fault_robot) == []

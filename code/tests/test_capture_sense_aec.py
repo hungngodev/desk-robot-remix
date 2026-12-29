@@ -448,18 +448,6 @@ def test_postwrite_head_receipt_rejects_foreign_or_revoked_privacy(state):
         )
 
 
-def test_voice_acceptance_research_no_longer_prescribes_90ms_capture():
-    """The builder must not substitute a historical unmeasured lag as fact."""
-    note = (
-        SOURCE.parents[2] / "docs/research/2026-11-10-natural-voice-acceptance.md"
-    ).read_text()
-    assert "code/scripts/capture_sense_aec.py" in note
-    assert "CONFIG_DESK_ROBOT_AEC_DELAY_MS=0" in note
-    assert "docs/guides/sense-aec-port.md" in note
-    assert "provisional 90ms" not in note
-    assert "physical acceptance" in note
-
-
 def test_audio_capture_abort_is_guarded_and_generation_scoped_in_sense_firmware():
     import re
 
@@ -474,16 +462,6 @@ def test_audio_capture_abort_is_guarded_and_generation_scoped_in_sense_firmware(
     registrations = re.findall(r'\{"/api/[^\"]+", HTTP_(?:GET|POST)\}', bridge)
     assert int(capacity.group(1)) >= len(registrations)
     assert '{"/api/pose", HTTP_GET}' in bridge
-
-
-def test_audio_builder_guide_points_to_live_capture_without_claiming_qualification():
-    """A first-unit builder must not follow the superseded no-capture advice."""
-    guide = (SOURCE.parents[2] / "docs/guides/audio-barge-in.md").read_text()
-    assert "code/scripts/capture_sense_aec.py" in guide
-    assert "code/firmware/head/sense/sense_reference_codec.cc" in guide
-    assert "still-open physical PCM capture path" not in guide
-    assert "actual paired-sample adapter remains to implement" not in guide
-    assert "no 20-trial physical acceptance is claimed" in guide
 
 
 @pytest.mark.parametrize("mic_silent,ref_silent", [

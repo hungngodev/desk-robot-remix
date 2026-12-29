@@ -412,7 +412,7 @@ async def test_pickup_body_memory_failure_does_not_strand_touch_or_voice(
 
         # Admit real Conversation speech and let the touch hold cancel its owner.
         speech = asyncio.create_task(conversation.say_proactive(robot, "A long remark"))
-        pet._speech_task = speech
+        pet._speech_tasks[robot.id] = speech
         pet._speech_participants = frozenset({robot.id})
         await asyncio.wait_for(speaker.started.wait(), timeout=2.0)
 
@@ -425,7 +425,7 @@ async def test_pickup_body_memory_failure_does_not_strand_touch_or_voice(
         assert speech.cancelled()
         assert speaker.interrupts == 1 and speaker.sessions == 0
         assert not conversation.session_lock.locked()
-        assert not conversation.speaker_lock.locked()
+        assert not any(lk.locked() for lk in conversation._speaker_locks.values())
         assert not conversation.speaker_stop_unconfirmed
         assert not conversation._has_unsettled_speaker_abort()
         assert state.last_error == f"Body observation {failed_kind}: OperationalError"

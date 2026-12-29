@@ -11,6 +11,7 @@ from .controller import OperationError
 from .dock_evidence import observe_dock_evidence
 from .dock_runtime import observe_actual_dock
 from .operations import bounded_head_reply
+from .virtual_desk import VirtualDeskHead
 
 
 def register_dock_routes(
@@ -94,14 +95,17 @@ def register_dock_routes(
     async def dock_ir(robot_id: str):
         """Observe two independent NEC receivers, never move or charge."""
         coordinator().robot(robot_id)
-        if settings.mode != "hardware":
+        interactive = getattr(settings, "virtual_interactive", False)
+        hardware = settings.mode == "hardware"
+        head = coordinator().heads.get(robot_id) if hardware or interactive else None
+        if not hardware and (not isinstance(head, VirtualDeskHead) or head.id != robot_id):
             return {
                 "robot_id": robot_id, "available": False,
                 "physical_qualified": False,
                 "motor_authorized": False,
                 "charging_authorized": False,
             }
-        getter = getattr(coordinator().heads[robot_id], "ir_status", None)
+        getter = getattr(head, "ir_status", None)
         if not callable(getter):
             raise OperationError("This head has no direct dual NEC receiver")
         return await bounded_head_reply(

@@ -1,7 +1,7 @@
-"""Operator-only read-only diagnostics for the versioned WROOM pose stream.
+"""Operator-only read-only diagnostics for the versioned body pose stream.
 
 A body pose is local odometry evidence, not an anchored map or a grant to move.
-The existing authenticated HttpHead/PoseFence own the source validation.
+The configured Head/PoseFence own source validation.
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ from .api_memory_routes import _require_no_pending_memory_mutation
 from .operations import OperationError, bounded_head_reply
 from .spatial_pose import PoseFence, PoseReceipt
 from .transport import HeadError, PoseUnsupported
+from .virtual_desk import VirtualDeskHead
 
 # SpatialGrid admits at most 64 cells per axis. Reject coercions before
 # submitting or deferring any job; the planner still checks the actual grid.
@@ -76,6 +77,10 @@ def register_spatial_pose_route(
             raise HTTPException(501, "Pose unsupported by configured head")
         if robot_id in pose_reads:
             raise HTTPException(503, "Pose diagnostic already in progress")
+        virtual_source = (
+            (head.world.world_epoch, head.world.lifted_off_desk)
+            if isinstance(head, VirtualDeskHead) else None
+        )
 
         try:
             # A cancelled adapter may still hold the shared status lock.
@@ -96,8 +101,17 @@ def register_spatial_pose_route(
                 raise HTTPException(501, "Pose unsupported by head/body firmware") from exc
             raise
 
+        if coordinator().heads.get(robot_id) is not head:
+            raise HTTPException(409, "Pose head changed during read")
         if type(receipt) is not PoseReceipt or receipt.robot_id != robot_id:
             raise HeadError("Pose receipt robot identity mismatch")
+        if isinstance(head, VirtualDeskHead) and virtual_source != (
+            head.world.world_epoch, head.world.lifted_off_desk,
+        ):
+            # An old waiter may not retire a newer, already admitted pose.
+            if head.pose_fence.last is receipt:
+                head.pose_fence.invalidate("virtual_origin_changed")
+            raise HTTPException(409, "Virtual pose origin changed during read")
         fence = getattr(head, "pose_fence", None)
         now = time.monotonic()
         current = fence.current(now) if isinstance(fence, PoseFence) else None
@@ -252,13 +266,10 @@ def register_spatial_pose_route(
                         and settings.voice_memory_tools_enabled
                         and settings.voice_memory_consent_generation == memory_grant
                         and robot.motion_enabled
-                        and robot.spatial_navigation_qualified
                     )
             else:
                 def consent_check() -> bool:
-                    return (
-                        robot.motion_enabled and robot.spatial_navigation_qualified
-                    )
+                    return robot.motion_enabled
             deferred = coord.defer_motion(
                 robot_id,
                 "navigate",

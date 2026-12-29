@@ -62,9 +62,6 @@ def test_full_hardware_fleet_example_is_valid_and_disarmed():
     assert len({robot.id for robot in settings.robots}) == 5
     for robot in settings.robots:
         assert not robot.motion_enabled
-        assert not robot.dock_motion_qualified
-        assert not robot.exploration_qualified
-        assert not robot.gesture_interactions_qualified
 
 
 def test_legacy_hardware_example_does_not_contain_removed_unknown_flags():

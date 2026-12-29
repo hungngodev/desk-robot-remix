@@ -135,7 +135,8 @@ def test_demo_cli_with_private_file_still_runs_offline(demo_config, monkeypatch,
 
 
 def test_demo_rejects_hardware_before_env_or_runtime(monkeypatch, capsys):
-    monkeypatch.setattr(sys, "argv", ["desk-robot", "demo"])
+    config = cli.ROOT / "config/robots.example.toml"
+    monkeypatch.setattr(sys, "argv", ["desk-robot", "--config", str(config), "demo"])
     monkeypatch.setattr(cli, "read_private_env", lambda _: pytest.fail("demo read credentials"))
     monkeypatch.setattr(cli.Runtime, "create", lambda _: pytest.fail("demo started hardware"))
     with pytest.raises(SystemExit) as exc:
@@ -368,14 +369,13 @@ def test_cli_serve_bounds_request_drain_before_runtime_cleanup(monkeypatch, port
     import uvicorn
     from desk_robot import api, cli
 
-    settings = SimpleNamespace(mode="hardware")
+    config = cli.ROOT / "config/simulation.toml"
     app = object()
     calls = []
-    monkeypatch.setattr(cli, "load_settings", lambda path: settings)
     monkeypatch.setattr(cli, "load_env", lambda _path, *, missing_ok: None)
     monkeypatch.setattr(api, "create_app", lambda config: app)
     monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: calls.append((args, kwargs)))
-    argv = ["desk-robot", "serve"]
+    argv = ["desk-robot", "--config", str(config), "serve"]
     if port is not None:
         argv.extend(["--port", str(port)])
     monkeypatch.setattr(sys, "argv", argv)
@@ -393,7 +393,6 @@ _SIGNAL_CHILD = '''
 import asyncio
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 from desk_robot import api, cli
 
 trace = Path(sys.argv[1])
@@ -415,10 +414,10 @@ async def app(scope, receive, send):
         finally:
             record("cancelled")
 
-cli.load_settings = lambda path: SimpleNamespace(mode="hardware")
+config = cli.ROOT / "config/simulation.toml"
 cli.load_env = lambda _path, *, missing_ok: None
 api.create_app = lambda settings: app
-sys.argv = ["desk-robot", "serve", "--port", "0"]
+sys.argv = ["desk-robot", "--config", str(config), "serve", "--port", "0"]
 cli.main()
 '''
 

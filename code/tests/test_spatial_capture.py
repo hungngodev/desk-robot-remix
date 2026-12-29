@@ -314,7 +314,6 @@ def test_hardware_navigate_records_verified_stationary_capture_evidence(
         )
         settings.voice_memory_tools_enabled = True
         settings.voice_vision_tools_enabled = True
-        settings.robots[0].object_detector_qualified = True
 
         class StubVision:
             async def detect(self, _jpeg, label):

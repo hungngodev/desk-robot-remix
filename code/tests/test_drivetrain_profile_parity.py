@@ -45,13 +45,7 @@ def _defines(config, section):
 
 @pytest.mark.parametrize("section", [
     "env:esp32_full",
-    "env:esp32_full_pulse_reversed_lab",
-    "env:esp32_full_interaction_lab",
-    "env:esp32_full_haptic_lab",
-    "env:esp32_full_shunt_lab",
     "env:esp32_dc_full",
-    "env:esp32_dc_watchdog_lab",
-    "env:esp32_dc_integrated_lab",
 ])
 def test_full_drivetrain_profiles_keep_shared_safety(section):
     config = _config()
@@ -71,9 +65,7 @@ def test_full_drivetrain_profiles_keep_shared_safety(section):
 def test_all_environments_classified_and_bench_sources_isolated():
     config = _config()
     expected = {
-        "esp32_full", "esp32_full_pulse_reversed_lab", "esp32_full_interaction_lab",
-        "esp32_full_haptic_lab", "esp32_full_shunt_lab", "esp32_dc_full", "esp32_dc_watchdog_lab",
-        "esp32_dc_integrated_lab", "esp32dev", "esp32_stepper",
+        "esp32_full", "esp32_dc_full", "esp32dev", "esp32_stepper",
         "esp32_servo_center_bench", "esp32_vl53l0x_bench",
     }
     assert {s[4:] for s in config.sections() if s.startswith("env:")} == expected

@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .api_dock_routes import register_dock_routes
 from .api_ingress import APIIngress, authorized_token, require_configured_robot, token_matches
 from .api_lifecycle import require_runtime_ready, runtime_lifespan, runtime_ready
+from .api_memory_mutations import create_memory_mutation_owner
 from .api_memory_routes import (
     CoreMemoryRequest as CoreMemoryRequest,
 )
@@ -37,6 +38,7 @@ from .api_native_omni_routes import (
 from .api_native_omni_routes import (
     register_native_omni_routes,
 )
+from .api_pet_routes import register_pet_routes
 from .api_readonly_context import register_readonly_context_routes
 from .api_readonly_planner import (
     ReadonlyPlanRequest as ReadonlyPlanRequest,
@@ -46,12 +48,13 @@ from .api_readonly_planner import (
 )
 from .api_robot_status import register_robot_status_routes
 from .api_spatial_pose import register_spatial_pose_route
+from .api_virtual_ui import register_virtual_ui_routes
 from .brain_context import latest_pickup_job
 from .config import Settings, api_credentials, secret
 from .controller import OperationError
 from .conversation import Conversation, conversation_turns
 from .operations import bounded_head_reply as _bounded_head_reply
-from .runtime import Runtime
+from .runtime import InputPermissionSaveError, Runtime
 from .streamed_ollama import OllamaStreamProviderError
 from .transport import HeadError
 
@@ -151,7 +154,9 @@ async def _bounded_cleanup(coro, *, seconds: float, message: str):
     return await _bounded_head_reply(coro, seconds=seconds, timeout_message=message)
 
 
-def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
+def create_app(
+    settings: Settings, runtime: Runtime | None = None, *, local_voice: bool = False,
+) -> FastAPI:
     security = HTTPBearer(auto_error=False)
 
     @asynccontextmanager
@@ -160,6 +165,12 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
             # Separate operator and model credentials: models cannot mint motion permits.
             app.state.operator_token, app.state.tool_token = api_credentials(settings)
             owner = runtime if runtime is not None else await Runtime.create(settings)
+            if local_voice:
+                owner.local_voice = True
+            # The actual lifespan owner may be constructed after route
+            # registration. Bind the same required mutation/drain owner here.
+            owner._has_pending_memory_mutations = app.state._has_pending_memory_mutations
+            owner._drain_operator_memory_mutations = app.state._drain_operator_memory_mutations
             conversation = inspect.getattr_static(owner, "conversation", None)
             if isinstance(conversation, Conversation):
                 conversation._has_pending_memory_mutations = (
@@ -168,7 +179,13 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
             return owner
 
         async with runtime_lifespan(app.state, create_runtime=create_runtime):
-            yield
+            if local_voice:
+                from .mac_voice import mac_voice_session
+
+                async with mac_voice_session(app.state.runtime, stop_pet_and_audio):
+                    yield
+            else:
+                yield
 
     app = FastAPI(title="Desk robot controls", version="0.1.0", lifespan=lifespan)
     app.add_middleware(
@@ -252,6 +269,12 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
             for error in exc.errors()
         ]
         return JSONResponse(status_code=422, content={"detail": errors})
+
+    @app.exception_handler(InputPermissionSaveError)
+    async def input_permission_save_error(request, exc):
+        return JSONResponse(
+            status_code=503, content={"detail": "Input permissions could not be saved"},
+        )
 
     @app.exception_handler(OperationError)
     async def operation_error(request, exc):
@@ -431,11 +454,17 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
         ):
             raise HTTPException(409, message)
 
-    def remember_tool_context(owner, robot_id: str, kind: str, summary: str) -> bool:
+    def remember_tool_context(
+        owner, robot_id: str, kind: str, summary: str | None, *, aux_receipt=None,
+    ) -> bool:
         if owner is None:
             return False
         current_tool_context(owner, robot_id, "Voice tool result superseded")
         visual = owner[0]
+        if aux_receipt is not None:
+            return visual.hub.remember_tool(
+                robot_id, kind, None, aux_receipt["received_at"], aux_receipt=aux_receipt,
+            )
         visual.hub.remember_tool(robot_id, kind, summary, time.monotonic())
         return True
 
@@ -505,9 +534,7 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
             "body_safety_ready": body_safety_ready,
             "body_safety_generation": body_safety_generation,
             "pet_autonomy_enabled": state.enabled is True and ready and body_safety_ready,
-            "pet_quiet": (
-                is_quiet(robot_id) is not False or getattr(state, "deep_focus", False) is True
-            ),
+            "pet_quiet": is_quiet(robot_id) is not False,
         }
 
     register_robot_status_routes(
@@ -580,7 +607,7 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
                 submit_fn=lambda: coord.explore(robot_id),
                 consent_check=lambda: (
                     not app.state.runtime.pet.is_quiet(robot_id)
-                    and coord.robot(robot_id).exploration_qualified
+                    and coord.robot(robot_id).motion_enabled
                 ),
             ).data()
         return coord.explore(robot_id).data()
@@ -803,11 +830,13 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
             "safety_latch_cleared": False,
         }
 
-    register_memory_routes(app, settings, operator=operator)
+    apply_memory_mutation = create_memory_mutation_owner(app, settings)
+    register_memory_routes(app, settings, operator=operator, apply_mutation=apply_memory_mutation)
 
     register_native_omni_routes(
         app, settings, authorize=authorize, coordinator=coordinator,
         native_pet_speech_policy=native_pet_speech_policy,
+        apply_mutation=apply_memory_mutation,
     )
 
     @app.get("/v1/pet/{robot_id}/vision-status", dependencies=[Depends(authorize)])
@@ -1062,4 +1091,55 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
             return {"stopped": True, "speaker_release_unconfirmed": True}
         return {"stopped": True}
 
+    register_pet_routes(
+        app,
+        runtime,
+        None,
+        settings=settings,
+        operator=operator,
+        authorize=authorize,
+        requested_tool_context=requested_tool_context,
+        current_tool_context=current_tool_context,
+        apply_mutation=apply_memory_mutation,
+    )
+
+    async def apply_permissions(
+        robot_id: str,
+        *,
+        camera_enabled: bool | None = None,
+        mic_enabled: bool | None = None,
+        motion_enabled: bool | None = None,
+    ) -> dict[str, object]:
+        active_rt = app.state.runtime
+        robot = settings.robot(robot_id)
+        media = getattr(active_rt, "virtual_media", None)
+        await active_rt.apply_owner_permissions(
+            robot_id, camera_enabled=camera_enabled, mic_enabled=mic_enabled,
+            motion_enabled=motion_enabled,
+        )
+        media_status = (
+            media.status(robot_id, vision_model=settings.local_vision_model)
+            if media is not None
+            else {
+                "camera_enabled": bool(settings.camera_enabled),
+                "mic_enabled": bool(settings.mic_enabled),
+            }
+        )
+        return {
+            "robot_id": robot_id,
+            "camera_enabled": bool(settings.camera_enabled),
+            "mic_enabled": bool(settings.mic_enabled),
+            "motion_enabled": bool(robot.motion_enabled),
+            "motion_resets_on_restart": True,
+            "quiet": bool(active_rt.pet.is_quiet(robot_id)),
+            "media": media_status,
+        }
+
+    register_virtual_ui_routes(
+        app,
+        settings,
+        operator=operator,
+        stop_pet_and_audio=stop_pet_and_audio,
+        apply_permissions=apply_permissions,
+    )
     return app

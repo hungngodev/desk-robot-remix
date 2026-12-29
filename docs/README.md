@@ -1,35 +1,89 @@
-# Handbook
+# Desk Robot Remix — Handbook
 
-Start with [the complete robot builder route](guides/one-complete-robot.md).
-The first complete unit includes one robot, its dock and one shared station.
+One complete expressive desk pet first (camera, speech, OLED eyes, tracks, lifting claw, dedicated dock, shared read-only room station). **100% local Mac runtime — zero paid cloud infrastructure (`aliyun-volcengine` removed).** Multi-pet scaling is deferred until Unit 1 passes physical acceptance.
 
-**Not assembled or certified.** Check the [live host verification workflow](https://github.com/hungngodev/desk-robot-remix/actions/workflows/host-verification.yml).
-CI must be assessed at the exact PR head. A passed host job cannot qualify
-physical hardware. Keep bulk purchases, loaded robot movement and powered charging on HOLD
-until their independent physical gates pass.
+## Canonical docs
 
-| Need | Current source |
+| Doc | Scope |
 | --- | --- |
-| Requirements and accepted features | [Product definition](product-definition.md) |
-| Build order and open release gates | [Project plan](PLAN.md) |
-| Component choices, wiring and shopping | [Machine plan](hardware/full-feature-plan.json), [shopping checklist](hardware/complete-shopping-checklist.md), [wiring](hardware/wiring.md) |
-| First-unit buying decision | [Order review](hardware/first-robot-order-review.md) |
-| Firmware and Mac setup | [Build guide](guides/build.md), [developer entry point](../code/README.md) |
-| Printable source and fit | [CAD guide](cad/README.md) |
-| Voice, vision and initiative ownership | [Multimodal guide](guides/multimodal-voice-video-orchestration.md) |
-| Measured acceptance | [Verification](records/verification.md), [physical trials](records/physical-trials.csv) |
-| Upstream and feature provenance | [Source map](source-map.md), [attribution](ATTRIBUTION.md), [requirements coverage](records/requirements-coverage.md) |
-| Design decisions and history | [Decision log](decision-log.md) |
-| Remaining work | [GitHub issue index](../agents/README.md) |
+| [PRODUCT.md](PRODUCT.md) | Unit 1 requirements, startup defaults (`motion_enabled=False`), A1–A12 + spatial retrieval acceptance, safety, privacy |
+| [BRAIN.md](BRAIN.md) | 100%-local brain architecture, open-source patterns, privacy fence, 7 tools, `BehaviorConstraints`, CAS state machine, CLI |
+| [brain-map.html](brain-map.html) | Offline interactive SVG brain map (Live Loop, 7 Tools, Privacy & Priority Ladder, Standing-Intent CAS & Forgetting) |
+| [HARDWARE.md](HARDWARE.md) | Unit 1 BOM/MCU roles, head `ExpressionStyle`/NVS `dr_expr`/`playback_completed_seq`, WROOM auto-discovery, calibration |
+| [DECISIONS.md](DECISIONS.md) | Settled ADRs (ADR-01..08, Q1–Q43, 100%-local policy, zero shims, Great Cut, pinned history at `7323a2e47`) |
 
-## Full final project contract and scope
+Preserved non-prose assets: [hardware/full-feature-plan.json](hardware/full-feature-plan.json) (component allocation), [hardware/wiring.md](hardware/wiring.md) (pin/bus/power wiring reference), [records/physical-trials.csv](records/physical-trials.csv) (physical trial ledger), `cad/` (meshes/STL/3MF/renders/reviews), `licenses/`.
 
-The [product definition](product-definition.md) includes the complete robot, dock,
-shared station, five-pet behavior and A1–A12 acceptance criteria.
-The [200 feature register](source-map.md#original-html-feature-and-sensor-idea-register)
-retains accepted requirements and historical ideas with their dispositions.
-Use the [build sequence](PLAN.md) to work toward the complete first unit.
+[Try the 3D desk](../code/README.md#inspect-the-3d-desk) · [Check the first-unit cart](hardware/pip-cart.md) · [Pair a Sense](../code/README.md#pair-and-start-one-physical-pip)
 
-[Verification](records/verification.md) records source checks and physical
-measurements at their recorded revisions. Current buying decisions come from
-the machine plan and generated order review.
+## Quickstart
+
+All Python commands run from `code/`:
+
+```sh
+cd code
+uv sync --extra dev --python 3.11 --locked
+
+# Restore pinned Xiaozhi checkouts (required for full host tests & Sense builds)
+uv run --no-sync python scripts/restore_upstreams.py
+
+# Run baseline host tests & lint
+uv run --no-sync pytest -q -ra tests firmware/head/tests
+uv run --no-sync ruff check laptop/src laptop/server/overlay laptop/server/*.py tests scripts firmware/head/*.py firmware/head/tests
+```
+
+### Local AI stack (100% local, zero paid APIs)
+
+- **LLM / VLM:** Ollama at `http://127.0.0.1:11434` (configured via `model_endpoint_url` / `model_api_format = "ollama" | "openai"`).
+- **STT:** FunASR or local Whisper.
+- **TTS:** Kokoro local synthesis.
+- **CLI:** `uv run --no-sync desk-robot launch` (single virtual pet, `/ui` face & desk controls, Motion off) or `uv run --no-sync desk-robot --config config/local.toml pet list` (self-tuning, `pet projects`, `pet inspect-outcome` in [BRAIN.md](BRAIN.md#cli--api-self-tuning)).
+- **Startup defaults:** `motion_enabled=False` (Q7 `L190553`), `pet_autostart_enabled=True`, `fleet_text_auto_fanout_enabled=False` (Q41), `mac_attention_enabled=False` (Q15).
+
+### Firmware builds (from repo root)
+
+```sh
+# WROOM32 body (Unit 1 targets)
+uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32_full
+uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32_stepper
+uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32_dc_full
+uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32_vl53l0x_bench
+uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32_servo_center_bench
+
+# XIAO nRF52840 shared room station
+python3 code/scripts/verify_room_station_dependencies.py --install-transitives xiao_nrf52840_room_bench xiao_nrf52840_room_full
+uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e xiao_nrf52840_room_bench
+uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e xiao_nrf52840_room_full
+python3 code/scripts/verify_room_station_dependencies.py --verify-adapted-drivers xiao_nrf52840_room_bench xiao_nrf52840_room_full
+
+# Dock IR beacon
+uvx --from platformio==6.1.18 pio run -d code/firmware/dock -e bench_nano_dock_01
+
+# XIAO ESP32S3 Sense head (requires pinned ESP-IDF 6.1 environment)
+bash code/scripts/build_head.sh --board sense
+
+# Body & room station C++ host sanitizer checks
+cmake -S code/firmware/body -B /tmp/body-host -DBODY_SANITIZERS=ON -DCMAKE_BUILD_TYPE=Debug
+cmake --build /tmp/body-host --parallel 2 && ctest --test-dir /tmp/body-host --output-on-failure --no-tests=error
+python3 code/scripts/verify_room_station_host.py
+```
+
+Read-only WROOM USB inspection (motors disconnected/on stand):
+`uv run --extra dev python scripts/serial_bench.py --port /dev/ttyUSB0 --inspect --samples 10`
+
+## Repo map
+
+| Path | Responsibility |
+| --- | --- |
+| `code/laptop/src/desk_robot/` | Unified `PetBrain`, `TurnState`, `ActiveToolRegistry`, SQLite FTS5/ACT-R memory, `mac_attention`, vision, route planner, API, CLI |
+| `code/laptop/server/` | 100%-local Xiaozhi server overlay, per-`device_id` speaker lock bridge, Kokoro binding |
+| `code/firmware/head/` | XIAO ESP32S3 Sense ESP-IDF 6.1 overlay (OLED eyes, `dr_expr` NVS `ExpressionStyle`, `kVadOnset`, `playback_completed_seq`, PDM/AEC, MAX98357A, camera, UART) |
+| `code/firmware/body/` | ESP32-WROOM-32 PlatformIO firmware (28BYJ-48/ULN2003, 2×MG90S, 8×VL53L0X, MPU6050, optional-accessory auto-discovery, safety latch) |
+| `code/firmware/room_station/` | Shared read-only XIAO nRF52840 station (SCD40, BME688, LD2410C, optional soil) |
+| `code/firmware/dock/` | Classic NEC IR dock beacon (`bench_nano_dock_01..05`) |
+| `code/scripts/` | Hardware bench, calibration, capture, upstream restore, verification scripts |
+| `code/tests/` | Host pytest suite (unit, integration, concurrency, CI invariants) |
+| `.github/workflows/host-verification.yml` | CI: mac-fast, python-and-head-host, body-platformio, body-host, sense-idf |
+| `docs/` | 5 canonical docs + offline `brain-map.html` + `hardware/`, `records/`, `cad/`, `licenses/` |
+
+Historical research, audits, procurement scripts, and retired guides live in Git history at [`7323a2e47`](https://github.com/hungngodev/desk-robot-remix/tree/7323a2e477a59699e3b51a78c74e65644c2b40bc).

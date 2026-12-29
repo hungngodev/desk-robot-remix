@@ -180,7 +180,7 @@ class BuildSelectionTests(unittest.TestCase):
                 # Repair only the local source; the pin need not be on its current branch.
                 git(upstream, "fetch", "-q", "--", str(repaired), "HEAD:refs/heads/restored-pin")
                 overlay.main()
-                apply.assert_called_once_with(output, "cores3")
+                apply.assert_called_once_with(output, "sense")
                 self.assertEqual(git(output, "rev-parse", "HEAD"), pin)
                 self.assertEqual(git(upstream, "rev-parse", "HEAD"), starting_head)
 
@@ -226,7 +226,7 @@ class BuildSelectionTests(unittest.TestCase):
             )
             trace = root / "args.json"
             env = dict(os.environ, TRACE_PATH=str(trace))
-            subprocess.run(["bash", str(script)], env=env, check=True)
+            subprocess.run(["bash", str(script), "--board", "cores3"], env=env, check=True)
             args = json.loads(trace.read_text())
             self.assertEqual(args[0], "firmware/head/build/xiaozhi/scripts/build.py")
             self.assertIn("desk-robot/desk-robot-core-s3", args)

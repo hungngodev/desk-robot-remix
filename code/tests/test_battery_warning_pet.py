@@ -10,6 +10,7 @@ from desk_robot.config import load_settings
 from desk_robot.conversation import Conversation
 from desk_robot.memory import MemoryStore
 from desk_robot.pet import PetController
+from desk_robot.proactive_brain import BrainDecision
 from desk_robot.simulator import SimulatedChat, SimulatedSpeaker
 from desk_robot.vision import SceneChange
 
@@ -162,11 +163,13 @@ async def test_low_warning_belongs_to_its_confirmed_episode(tmp_path, monkeypatc
             await next_low()  # Same wording, new evidence before the old decision returns.
 
     class Chat:
-        async def proactive_decision(self, history, *, tools=None):
+        async def decide(self, context, available_tools, *, turn_generation=0):
             decisions.append(state.last_fuel_seq)
             if len(decisions) == 1 and stage in {"model", "new_low", "still_low", "one_sample"}:
                 await advance()
-            return {"action": "speak", "text": "My battery is low."}
+            return BrainDecision(
+                action="speak", text="My battery is low.", turn_generation=turn_generation,
+            )
 
     class Client:
         async def post(self, url, **kwargs):
@@ -245,8 +248,10 @@ async def test_battery_warning_cooldown_survives_description_and_generation_chan
     fleet, tmp_path,
 ):
     class BatteryChat:
-        async def proactive_decision(self, _history, *, tools=None):
-            return {"action": "speak", "text": "My charge is getting low."}
+        async def decide(self, _context, _available_tools, *, turn_generation=0):
+            return BrainDecision(
+                action="speak", text="My charge is getting low.", turn_generation=turn_generation,
+            )
 
     class NoScene:
         async def compare(self, before, after):
@@ -296,7 +301,6 @@ async def test_deferred_low_battery_dock_rechecks_voltage_after_voice(monkeypatc
     robot = SimpleNamespace(
         autonomous_low_battery_dock_enabled=True,
         motion_enabled=True,
-        dock_motion_qualified=True,
         dock_turn_sign=1,
         dock_forward_sign=1,
         dock_beacon_id=1,
@@ -378,7 +382,6 @@ async def test_schedule_deferred_dispatch_wakes_autonomous_dock_without_manual_q
     robot = SimpleNamespace(
         autonomous_low_battery_dock_enabled=True,
         motion_enabled=True,
-        dock_motion_qualified=True,
         dock_turn_sign=1,
         dock_forward_sign=1,
         dock_beacon_id=1,

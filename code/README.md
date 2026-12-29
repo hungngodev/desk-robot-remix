@@ -12,7 +12,127 @@ Run development commands from this folder. From the repository root, use
 `uv sync --extra dev --python 3.11 --locked`, then run the local baseline with
 `uv run --no-sync pytest -q -ra`. The summary shows skip reasons; it does not
 make skipped tests fail.
-See the [firmware build guide](../docs/guides/build.md) for board-specific steps.
+See the [handbook](../docs/README.md) and [hardware reference](../docs/HARDWARE.md) for board-specific steps.
+
+## Launch one virtual pet locally
+
+Run the single local virtual pet (`robot-01`, Pip) with no physical hardware,
+Motion defaulting **off** on startup, and 100% local defaults (`config/virtual-pet.toml`):
+
+```sh
+uv run --no-sync desk-robot launch
+```
+
+Useful options:
+- `--check-only` — probe local model/speech readiness, auto-create missing `0600` credentials, and print status JSON without starting the server.
+- `--port <port>` — bind to another loopback port if `8765` is busy.
+- `--memory-dir <path>` — isolate virtual replay data from your owner profile.
+- `--no-browser` — start the server without opening the `/ui` view automatically.
+- `--start-ollama` — optionally start local `ollama serve` if unreachable (only session-started processes stop on exit).
+
+### Inspect the 3D desk
+
+Install the optional lab once. Run these commands in `code/` with the same
+local model and speech services as the normal pet.
+
+```sh
+uv sync --extra dev --extra lab --python 3.11 --locked
+uv run --no-sync desk-robot launch --world mujoco --check-only
+uv run --no-sync desk-robot launch --world mujoco
+```
+
+The check renders a disposable desk, requests a model decision and synthesizes
+a sample without opening the microphone. Look for `virtual_world=mujoco`, a
+model decision and `voice_synthesis=wav`. This does not test audible playback.
+With the UI open, choose **Inspect simulated cameras**. Compare Pip's view with
+the operator's overhead image, move or hide the keys and inspect again. Leave
+the real Camera off to try this with no webcam. Only the onboard view feeds
+simulated vision. The Mac voice session can run with `--no-browser`.
+
+For isolated experiments add `--memory-dir data/private/lab` to both launches.
+After a normal shutdown the desk restores its objects and obstacles. Previous
+motion, sensor evidence and docking state expire. MuJoCo supplies the images
+and eight range rays. Motion uses the bounded virtual controller. Grip forces,
+slip, electrical loads and stopping distances still require independent checks.
+
+## Pair and start one physical Pip
+
+Run these commands from `code/`. Use the actual Sense Wi-Fi **station** MAC and
+its reserved private LAN IPv4 address. Set `SENSE_MAC` and `SENSE_IP` to those
+values. Set `MAC_LAN_IP` to the Mac’s LAN IPv4 address. The two addresses have
+different jobs. The Mac contacts the Sense on port 8081. The Sense gets
+Xiaozhi connection settings from the Mac on port 8003.
+
+### Prepare the local profile offline
+
+```sh
+uv run --no-sync desk-robot pair --check-only \
+  --head-ip "${SENSE_IP:?Set SENSE_IP}" --device-id "${SENSE_MAC:?Set SENSE_MAC}"
+uv run --no-sync desk-robot pair --head-ip "$SENSE_IP" --device-id "$SENSE_MAC"
+uv run --no-sync desk-robot serve --check-only
+```
+
+The first check writes nothing. Pairing creates an owner-only `config/local.toml`
+for `robot-01` and adds missing generated credentials to `config/local.env`.
+It preserves existing tokens and refuses to replace an existing profile.
+If already paired, skip both pair commands. Review the existing profile and
+run `serve --check-only`. This validates local configuration and credentials
+without opening a socket, starting the server, probing the head or verifying
+physical connectivity. Keep both files private. Always boot with `motion_enabled = false`.
+Leave the motor backend unset until the physical checks in the
+[hardware guide](../docs/HARDWARE.md) are complete.
+
+### Prepare the Sense and speech server
+
+Restore the pinned upstreams once. The firmware wrapper uses a clean ESP-IDF
+checkout at the [locked revision](toolchain-lock.json) and the project-local
+`.tools/esp-idf`, `.tools/idf-tools` and `.tools/sdk-bootstrap/bin/python`
+under the repository root. For fresh build directories, run
+
+```sh
+uv run --no-sync python scripts/restore_upstreams.py
+uv run --no-sync python firmware/head/install_overlay.py \
+  --upstream upstream/xiaozhi-esp32 --output firmware/head/build/xiaozhi-sense
+uv run --no-sync python laptop/server/install_overlay.py \
+  --upstream upstream/xiaozhi-esp32-server --output laptop/server/build/xiaozhi
+uv run --no-sync python laptop/server/configure.py --server-ip "${MAC_LAN_IP:?Set MAC_LAN_IP}"
+uv run --no-sync python firmware/head/private_config.py \
+  --robot robot-01 --server-ip "${MAC_LAN_IP:?Set MAC_LAN_IP}"
+bash scripts/build_head.sh --private
+```
+
+Sense is the default for all three head commands. Other boards need an
+explicit `--board` at each step and their own build copies. For an existing
+Sense copy, [check the overlay](firmware/head/sense/README.md#build-only)
+and preserve any private settings before refreshing it. Skip `configure.py`
+if the server’s private `data/.config.yaml` already exists. Keep device
+authentication enabled with an empty bypass list and verify the Mac’s LAN IPv4
+in its WebSocket URL. The server’s private auth key is separate from the
+head bearer in `local.env`. The private image embeds that bearer. Keep the
+image and build tree private. This command compiles only. Continuous microphone
+and raw PCM capture remain off. A public build without `--private` lacks
+Pip’s bearer.
+
+### Start and check the coordinator
+
+After separate hardware commissioning, start the local model and voice
+services described in the [handbook](../docs/README.md#local-ai-stack-100-local-zero-paid-apis).
+Use the Xiaozhi environment containing its server dependencies, Silero VAD and
+SenseVoiceSmall models. Set `XIAOZHI_PYTHON` to that environment’s Python
+executable. Run the first two commands in separate terminals and keep both
+running. The last command requests live status.
+
+```sh
+"${XIAOZHI_PYTHON:?Set XIAOZHI_PYTHON}" laptop/server/run_server.py
+uv run --no-sync desk-robot serve
+uv run --no-sync desk-robot status robot-01
+```
+
+Bare `serve` requires a single paired hardware profile. Use `--config PATH`
+before `serve` to select an explicit fleet or simulation. Remove unbuilt
+heads from hardware profiles. Never use an example file as a live fleet.
+Stop the coordinator first so it can request motor halt and speaker flush
+while the speech bridge is still available.
 
 ## Host test coverage
 
@@ -32,52 +152,32 @@ From `code/`, run `uv run --no-sync pytest -q -ra tests firmware/head/tests`.
 Report missing fixtures and skipped checks. A skipped required test leaves
 that coverage unverified. Host results do not cover the firmware builds.
 
-Read the [handbook](../docs/README.md) for the build order, parts and
-[physical trial records](../docs/records/verification.md).
+Read the [handbook](../docs/README.md) for the build order, parts, [brain guide](../docs/BRAIN.md), and
+[physical trial records](../docs/records/physical-trials.csv).
 
-## Generated records
+## Verification & hardware checks
 
-After the locked setup above, run these from `code/` for read-only views.
-
-```sh
-uv run --no-sync python scripts/procurement_release.py --format first-robot-markdown
-uv run --no-sync python scripts/procurement_release.py --format pilot-cart-markdown
-uv run --no-sync python scripts/procurement_release.py --format markdown
-uv run --no-sync python scripts/procurement_release.py --format csv
-uv run --no-sync python scripts/emit_wiring_manifest.py
-```
-
-The machine plan owns component allocation. CI compares the generated shopping
-views with their tracked copies. Follow the current [verification workflow](../.github/workflows/host-verification.yml)
-for the locked dependencies, OpenCV fixture, sanitizer and firmware commands.
-
-## Updating generated shopping views
-
-After the locked setup above, run from `code/`.
-Generate both views before replacing either tracked output; a generator failure
-keeps the existing records intact.
+After the locked setup above, run these from `code/`:
 
 ```sh
-(
-set -eu
-tmp_md=''
-tmp_csv=''
-trap 'rm -f "$tmp_md" "$tmp_csv"' EXIT
-tmp_md="$(mktemp ../docs/hardware/.complete-shopping-checklist.md.XXXXXX)"
-tmp_csv="$(mktemp ../docs/hardware/.fleet-components.csv.XXXXXX)"
-uv run --no-sync python scripts/procurement_release.py --format markdown > "$tmp_md"
-uv run --no-sync python scripts/procurement_release.py --format csv > "$tmp_csv"
-if mv "$tmp_md" ../docs/hardware/complete-shopping-checklist.md &&
-   mv "$tmp_csv" ../docs/hardware/fleet-components.csv &&
-   uv run --no-sync python -m pytest tests/test_procurement_release.py; then
-    :
-else
-    printf '%s\n' 'Review both generated files; restore or regenerate the pair before committing.' >&2
-    exit 1
-fi
-)
+# Restore pinned Xiaozhi source checkouts (required for full host tests & Sense builds)
+uv run --no-sync python scripts/restore_upstreams.py
+
+# Run verification suites (python, body, wroom, sense, room, dock, virtual, or all)
+uv run --no-sync python scripts/verify_system.py --suite body --report /tmp/body-report.json
+
+# Run deterministic hardware-free whole-session virtual replay (S01–S15 + Phases 2–6)
+uv run --no-sync python scripts/verify_system.py --suite virtual --report "$(cd "$(mktemp -d)" && pwd -P)/virtual-report.json"
+
+# Read-only WROOM USB inspection (motors disconnected / on stand)
+uv run --no-sync python scripts/serial_bench.py --port /dev/ttyUSB0 --inspect --samples 10
+
+# Inspect selected interaction outcomes and long-term projects
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet projects robot-01
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet inspect-outcome robot-01 <outcome_id>
 ```
 
-Each replacement is atomic separately; the pair is not a transaction. A move or
-post-replacement validation failure requires reviewing both files. Preserve intended
-edits before restoring from Git, or fix the cause and rerun the complete block.
+The machine plan [full-feature-plan.json](../docs/hardware/full-feature-plan.json) and
+[wiring.md](../docs/hardware/wiring.md) own component allocation and pin/bus/power wiring.
+Follow the current [verification workflow](../.github/workflows/host-verification.yml)
+for the locked dependencies, OpenCV fixture, sanitizer, and firmware build commands.

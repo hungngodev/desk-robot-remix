@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from desk_robot.api import _tool_receipt_message, create_app
+from desk_robot.api_memory_mutations import create_memory_mutation_owner
 from desk_robot.api_memory_routes import (
     register_memory_routes,
     register_voice_context_route,
@@ -173,6 +174,203 @@ async def test_async_tool_scheduler_delivery_dedup_exit_and_progress():
         current_connection_id="conn-a", current_consent_epoch=2,
         human_speaking=False, floor_idle=False, safety_stop_active=True,
     ) is False
+
+
+@pytest.mark.parametrize(("route", "collision"), [
+    ("linked", "none"), ("episode", "none"),
+    ("linked", "same_value"), ("episode", "same_value"),
+    ("linked", "different_value"), ("episode", "different_value"),
+    ("linked_batch", "same_value"),
+])
+async def test_forgetting_feedback_retires_only_its_semantic_support(
+    settings, tokens, route, collision,
+):
+    settings.pet_autostart_enabled = False
+    robot = settings.robots[0].id
+    prefix = "Feedback-Key-ABCDEFGHIJK"
+    first = prefix + "-A"
+    second = (
+        "separate-feedback" if collision == "none"
+        else prefix.lower().replace("-", "_") + "-B"
+    )
+    values = {first: "Helpful", second: "Helpful" if collision == "same_value" else "Not helpful"}
+
+    def key(event_id):
+        return "feedback_" + event_id[:24].lower().replace("-", "_")
+
+    first_key, second_key = key(first), key(second)
+    assert (first_key == second_key) is (collision != "none")
+    removed_first = second if collision == "different_value" else first
+    auth = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
+    pet_path = f"/v1/pet/{robot}"
+    app = create_app(settings)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        memory = app.state.runtime.memory
+
+        def feedback_facts():
+            return {row.fact_key: (row.value, row.observation_count)
+                    for row in memory.active_semantic_facts(robot, predicate="operator_feedback")}
+
+        async def feedback(event_id):
+            response = await client.post(f"{pet_path}/feedback", headers=auth, json={
+                "event_id": event_id, "feedback": values[event_id],
+            })
+            assert response.status_code == 200
+            return response.json()["updated"]
+
+        async def forget(*event_ids):
+            previous = {event_id: memory.get_episode(robot, event_id) for event_id in event_ids}
+            assert all(previous.values())
+            if route != "episode":
+                response = await client.post(f"{pet_path}/forget", headers=auth,
+                                             json={"event_ids": list(event_ids)})
+            else:
+                (event_id,) = event_ids
+                response = await client.delete(f"{pet_path}/memories/{event_id}", headers=auth)
+                assert response.json()["removed"]
+            assert response.status_code == 200
+            for event_id in previous:
+                assert memory.get_episode(robot, event_id) == (
+                    previous[event_id] if route != "episode" else None
+                )
+                assert await feedback(event_id) == 0
+                # A retained witnessed episode cannot renew forgotten feedback
+                # through an ordinary deferred consolidation.
+                assert memory.consolidate_semantic_fact(
+                    robot, fact_key="forgotten.feedback.retry", predicate="operator_feedback",
+                    value=values[event_id], source_event_ids=[event_id], confidence=.9,
+                    consent_epoch=0, verified_at=time.time(),
+                ) is None
+
+        for event_id in values:
+            memory.remember(
+                robot, event_id=event_id, source_robot=robot, witnessed=True,
+                kind="user_statement", summary="The keys are on the desk",
+                observed_at=time.time(), confidence=.9,
+            )
+            memory.record_outcome(
+                robot, event_id=event_id, cue="directed", chosen_action="speak",
+                outcome="spoken_confirmed",
+            )
+            assert await feedback(event_id) == 1
+        initial = {first_key: ("Helpful", 2 if collision == "same_value" else 1)}
+        if collision == "none":
+            initial[second_key] = ("Not helpful", 1)
+        assert feedback_facts() == initial
+        ordinary = memory.consolidate_semantic_fact(
+            robot, fact_key="keys.location", predicate="location", value="desk",
+            source_event_ids=[removed_first], confidence=.9, consent_epoch=0,
+            verified_at=time.time(),
+        )
+        assert ordinary is not None
+        assert memory.set_core_fact(robot, "favorite_color", "blue")
+        core = memory.core_facts(robot)
+
+        if route == "linked_batch":
+            await forget(first, second, first)
+        else:
+            await forget(removed_first)
+            expected = (
+                {second_key: ("Not helpful", 1)} if collision == "none"
+                else {first_key: ("Helpful", 1)}
+            )
+            assert feedback_facts() == expected
+            await forget(first if removed_first == second else second)
+        assert feedback_facts() == {}
+        assert memory.active_semantic_facts(robot, predicate="location") == (
+            [ordinary] if route != "episode" else []
+        )
+        assert memory.core_facts(robot) == core
+
+
+@pytest.mark.parametrize("seal", [False, True])
+@pytest.mark.parametrize("route", ["keep", "linked", "episode"])
+async def test_deferred_feedback_consolidation_rechecks_source_admission(
+    settings, tokens, monkeypatch, seal, route,
+):
+    from desk_robot import api_pet_routes
+    from desk_robot import memory as memory_module
+
+    monkeypatch.setattr(memory_module, "_MAX_DELETED_EPISODE_IDS", 2 if seal else 100)
+    settings.pet_autostart_enabled = False
+    robot = settings.robots[0].id
+    target = "feedback-in-flight"
+    old = ("older-one", "older-two")
+    independent = "retained-ordinary-observation"
+    auth = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
+    pet_path = f"/v1/pet/{robot}"
+    app = create_app(settings)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        memory = app.state.runtime.memory
+        for event_id in (target, independent, *old):
+            assert memory.remember(
+                robot, event_id=event_id, source_robot=robot, witnessed=True,
+                kind="user_statement", summary="A witnessed observation",
+                observed_at=time.time(), confidence=.9,
+            )
+        selected = memory.record_outcome(
+            robot, event_id=target, cue="directed", chosen_action="speak",
+            outcome="spoken_confirmed",
+        )
+        entered, release = threading.Event(), threading.Event()
+        original = api_pet_routes.record_feedback_fact
+
+        def defer_fact(*args, **kwargs):
+            entered.set()
+            assert release.wait(10), "deferred feedback was not released"
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(api_pet_routes, "record_feedback_fact", defer_fact)
+        pending = asyncio.create_task(client.post(f"{pet_path}/feedback", headers=auth, json={
+            "event_id": target, "outcome_id": selected.id, "feedback": "Helpful",
+        }))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            # The authorized annotation really committed before the writer paused.
+            assert memory.get_outcome(robot, selected.id).feedback == "Helpful"
+            assert memory.active_semantic_facts(robot, predicate="operator_feedback") == []
+            for old_event in old:
+                response = await client.delete(f"{pet_path}/memories/{old_event}", headers=auth)
+                assert response.status_code == 200 and response.json()["removed"]
+            with memory._connect(robot) as db:
+                assert db.execute("SELECT writes_sealed FROM deletion_fence_guard").fetchone() == (
+                    int(seal),
+                )
+            if route == "linked":
+                response = await client.post(f"{pet_path}/forget", headers=auth,
+                                             json={"event_ids": [target]})
+                assert response.status_code == 200
+            elif route == "episode":
+                response = await client.delete(f"{pet_path}/memories/{target}", headers=auth)
+                assert response.status_code == 200 and response.json()["removed"]
+            assert (memory.get_episode(robot, target) is not None) is (route != "episode")
+
+            # The seal must not disable independently sourced ordinary facts or
+            # operator-curated memory edits.
+            ordinary = memory.consolidate_semantic_fact(
+                robot, fact_key="retained.location", predicate="location", value="desk",
+                source_event_ids=[independent], confidence=.9, consent_epoch=0,
+                verified_at=time.time(),
+            )
+            assert ordinary is not None
+            assert memory.set_core_fact(robot, "favorite_color", "blue")
+            core = memory.core_facts(robot)
+        finally:
+            release.set()
+            completed = await asyncio.wait_for(pending, timeout=5)
+        assert completed.status_code == 200 and completed.json()["updated"] == 1
+        current = memory.active_semantic_facts(robot, predicate="operator_feedback")
+        assert [(fact.value, fact.observation_count) for fact in current] == (
+            [("Helpful", 1)] if not seal and route == "keep" else []
+        )
+        assert memory.active_semantic_facts(robot, predicate="location") == [ordinary]
+        assert memory.core_facts(robot) == core
 
 
 def test_semantic_consolidation_triggers_and_curated_slot_lookup(tmp_path):
@@ -494,7 +692,10 @@ async def test_memory_commit_invalidation_barrier_and_agm_belief_revision(tmp_pa
         room_station_context_enabled=False,
         room_station_consent_generation=0,
     )
-    register_memory_routes(app, settings, operator=lambda: None)
+    register_memory_routes(
+        app, settings, operator=lambda: None,
+        apply_mutation=create_memory_mutation_owner(app, settings),
+    )
     register_voice_context_route(
         app,
         settings,

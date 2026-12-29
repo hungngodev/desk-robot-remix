@@ -3,7 +3,7 @@
 This does not perform AEC and does not imply a physically qualified robot.
 Speaker and microphone WAV files must represent aligned actual board capture.
 For the Sense, use capture_sense_aec.py with the private zero-delay bench image;
-see docs/guides/audio-barge-in.md for acquisition and physical acceptance.
+see docs/PRODUCT.md for acquisition and physical acceptance.
 """
 from __future__ import annotations
 

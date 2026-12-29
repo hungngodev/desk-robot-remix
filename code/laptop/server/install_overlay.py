@@ -277,7 +277,7 @@ def overlay_sources() -> dict[str, str]:
         if (
             path.parent != overlay
             or not path.name.startswith("desk_robot_")
-            or path.name in {"desk_robot_omni_wire.py", "desk_robot_personality_policy.py"}
+            or path.name in {"desk_robot_omni_wire.py", "desk_robot_brain_arbiter.py"}
         ):
             raise ValueError(f"Unexpected server overlay module: {path.relative_to(overlay)}")
         names.add(path.name)
@@ -417,6 +417,24 @@ def files(root):
         '    if _desk_generation is None:\n'
         '        conn.executor.submit(conn.chat, actual_text)\n'
         '        return\n'
+        '    _desk_robot = desk_robot_bridge.robot_for_device(_desk_device)\n'
+        '    _desk_unified_ready = getattr(\n'
+        '        desk_robot_bridge, "unified_turn_configured", None,\n'
+        '    )\n'
+        '    if (\n'
+        '        _desk_robot is not None\n'
+        '        and callable(_desk_unified_ready)\n'
+        '        and _desk_unified_ready()\n'
+        '    ):\n'
+        '        if current_utterance():\n'
+        '            await desk_robot_bridge.forward_unified_turn(\n'
+        '                _desk_robot,\n'
+        '                actual_text,\n'
+        '                device_id=_desk_device,\n'
+        '                voice_turn_generation=_desk_generation,\n'
+        '                current_check=current_utterance,\n'
+        '            )\n'
+        '        return\n'
         '    def chat_current():\n'
         '        if current_utterance():\n'
         '            return conn.chat(actual_text)\n'
@@ -443,10 +461,12 @@ def files(root):
     changes["desk_robot_omni_wire.py"] = (
         HERE.parent / "src/desk_robot/realtime_omni_protocol.py"
     ).read_text(encoding="utf-8")
-    changes["desk_robot_personality_policy.py"] = once(
-        (HERE.parent / "src/desk_robot/personality_policy.py").read_text(encoding="utf-8"),
-        "from .sensor_event_contract import is_finite_number",
-        "from desk_robot_json_strict import is_finite_number",
+    changes["desk_robot_brain_arbiter.py"] = once(
+        (HERE.parent / "src/desk_robot/brain_arbiter.py").read_text(encoding="utf-8"),
+        "from .json_strict import is_finite_number\n"
+        "from .json_strict import is_nonnegative_finite_number as _valid_stamp",
+        "from desk_robot_json_strict import is_finite_number\n"
+        "from desk_robot_json_strict import is_nonnegative_finite_number as _valid_stamp",
     )
     # A transient failure must not block other sockets or voice turns.
     path = "core/providers/asr/fun_local.py"
@@ -461,22 +481,6 @@ def files(root):
     changes[path] = patch_unified_tool_handler((root / path).read_text(encoding="utf-8"))
     path = "core/handle/intentHandler.py"
     changes[path] = patch_intent_speech_guard((root / path).read_text(encoding="utf-8"))
-    # Pinned Xiaozhi (MIT) reuses the ASR instance across listen modes.
-    # Snapshot the mode before connecting; never change later tasks' silence.
-    path = "core/providers/asr/aliyunbl_stream.py"
-    source = once(
-        (root / path).read_text(encoding="utf-8"),
-        '            if conn.client_listen_mode == "manual":\n'
-        '                self.max_sentence_silence = 6000',
-        '            manual = conn.client_listen_mode == "manual"',
-    )
-    changes[path] = once(
-        source,
-        "            run_task_msg = self._build_run_task_message()",
-        "            run_task_msg = self._build_run_task_message()\n"
-        "            if manual:\n"
-        '                run_task_msg["payload"]["parameters"]["max_sentence_silence"] = 6000',
-    )
     # Verify syntax before modifying any build source.
     for name, source in changes.items():
         compile(source, name, "exec")

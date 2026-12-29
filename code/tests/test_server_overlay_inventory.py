@@ -23,9 +23,6 @@ def installer(tmp_path, monkeypatch):
     spec.loader.exec_module(module)
     overlay = tmp_path / "server/overlay"
     overlay.mkdir(parents=True)
-    policy = Path("src/desk_robot/personality_policy.py")
-    (overlay.parent.parent / policy).parent.mkdir(parents=True)
-    (overlay.parent.parent / policy).write_bytes((ROOT / "laptop" / policy).read_bytes())
     for name in (
         "desk_robot_bridge.py",
         "desk_robot_native_omni.py",
@@ -63,7 +60,6 @@ def test_required_overlay_module_cannot_silently_disappear(installer, name):
 @pytest.mark.parametrize(
     "name", [
         "other.py", "nested/desk_robot_helper.py", "desk_robot_omni_wire.py",
-        "desk_robot_personality_policy.py",
     ],
 )
 def test_unsupported_overlay_layout_fails_closed(installer, name):
@@ -104,7 +100,10 @@ def test_generated_omni_wire_matches_mac_protocol_and_manifest(installer, tmp_pa
     expected = (ROOT / "laptop/src/desk_robot/realtime_omni_protocol.py").read_bytes()
     # Mirror the laptop layout without editing the real canonical source.
     canonical = overlay.parent.parent / "src/desk_robot/realtime_omni_protocol.py"
+    canonical.parent.mkdir(parents=True, exist_ok=True)
     canonical.write_bytes(expected)
+    brain_arbiter = overlay.parent.parent / "src/desk_robot/brain_arbiter.py"
+    brain_arbiter.write_bytes((ROOT / "laptop/src/desk_robot/brain_arbiter.py").read_bytes())
     # Isolate unrelated upstream anchor substitutions, not the wire generation,
     # inventory, installation, hashing or verification paths under test.
     monkeypatch.setattr(module, "once", lambda source, old, new: source)
@@ -120,7 +119,6 @@ def test_generated_omni_wire_matches_mac_protocol_and_manifest(installer, tmp_pa
         "core/providers/tools/server_plugins/plugin_executor.py",
         "core/providers/tools/unified_tool_handler.py",
         "core/handle/intentHandler.py",
-        "core/providers/asr/aliyunbl_stream.py",
     ):
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -165,7 +163,10 @@ def _setup_overlay_repo(tmp_path: Path, installer, monkeypatch) -> tuple[object,
     module, overlay = installer
     expected = (ROOT / "laptop/src/desk_robot/realtime_omni_protocol.py").read_bytes()
     canonical = overlay.parent.parent / "src/desk_robot/realtime_omni_protocol.py"
+    canonical.parent.mkdir(parents=True, exist_ok=True)
     canonical.write_bytes(expected)
+    brain_arbiter = overlay.parent.parent / "src/desk_robot/brain_arbiter.py"
+    brain_arbiter.write_bytes((ROOT / "laptop/src/desk_robot/brain_arbiter.py").read_bytes())
     monkeypatch.setattr(module, "once", lambda source, old, new: source)
     upstream = tmp_path / "upstream"
     root = upstream / "main/xiaozhi-server"
@@ -180,7 +181,6 @@ def _setup_overlay_repo(tmp_path: Path, installer, monkeypatch) -> tuple[object,
         "core/providers/tools/server_plugins/plugin_executor.py",
         "core/providers/tools/unified_tool_handler.py",
         "core/handle/intentHandler.py",
-        "core/providers/asr/aliyunbl_stream.py",
     ):
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)

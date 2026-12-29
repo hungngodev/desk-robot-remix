@@ -24,11 +24,6 @@ from desk_robot.brain_arbiter import (
 )
 from desk_robot.conversation import Conversation
 from desk_robot.conversation_consent import GroupContextConsent
-from desk_robot.initiative_policy import (
-    ActivityLocalVetoInput,
-    evaluate_activity_local_veto,
-    visual_episode_identity,
-)
 from desk_robot.memory import MemoryStore
 from desk_robot.multimodal import CameraFrameHub, MultimodalOrchestrator
 from desk_robot.pet import PetController
@@ -75,7 +70,7 @@ def test_orthogonal_brain_region_and_scoped_turn_lease():
         speaker_resource="idle",
         vision_resource="background",
     )
-    assert focused.allows_proactive_output() is False
+    assert focused.allows_proactive_output() is True
     assert focused.allows_concurrent_safety_and_perception() is True
 
     with pytest.raises(ValueError, match="WROOM motor authority"):
@@ -155,7 +150,7 @@ def test_receptivity_snapshot_fences_missing_stale_and_dismissal():
         unsnoozed, now=100.0, current_consent_epoch=2, current_connection_epoch=3,
         manual_quiet=False, scheduled_quiet=False, human_vad_active=False,
         advisory_breakpoint=False,
-    ) == (False, "uncertain_receptivity")
+    ) == (True, "uncertain_receptivity_advisory")
     assert evaluate_receptivity(
         unsnoozed, now=100.0, current_consent_epoch=2, current_connection_epoch=3,
         manual_quiet=False, scheduled_quiet=False, human_vad_active=False,
@@ -177,14 +172,21 @@ async def test_deep_focus_social_peer_segment_fences_and_exempt_battery_speech(
     entered_gen = asyncio.Event()
     release_gen = asyncio.Event()
 
+    from desk_robot.proactive_brain import BrainDecision
+
     class GatedChat:
         def __init__(self):
             self.replies = 0
 
-        async def proactive_decision(self, _history, *, tools=None):
+        async def decide(self, _context, _available_tools, *, turn_generation=0):
             entered_gen.set()
             await release_gen.wait()
-            return {"action": "speak", "text": "Look at that key!", "mood": "none", "tool": "none"}
+            return BrainDecision(
+                action="speak",
+                text="Look at that key!",
+                mood="none",
+                turn_generation=turn_generation,
+            )
 
         async def reply(self, _history):
             self.replies += 1
@@ -202,27 +204,14 @@ async def test_deep_focus_social_peer_segment_fences_and_exempt_battery_speech(
         pet.states[rid].generation = 5
 
     try:
-        # 1. Focused peer (robot-02) is excluded by _social_peer; falls back to robot-03.
+        # 1. deep_focus is advisory only, so peer selection keeps robot-02 eligible.
         await pet.set_deep_focus("robot-02", True)
         peer = pet._social_peer("robot-01", "key", time.monotonic())
-        assert peer == "robot-03"
+        assert peer == "robot-02"
         await pet.set_deep_focus("robot-03", True)
-        assert pet._social_peer("robot-01", "key", time.monotonic()) is None
+        assert pet._social_peer("robot-01", "key", time.monotonic()) == "robot-02"
 
-        # 2. If peer enters deep_focus mid-generation, _speak_social blocks cleanly.
-        await pet.set_deep_focus("robot-02", False)
-        assert pet._consider_speech(
-            "robot-01", SceneChange("key", "A flat brass key appeared", 0.99), 5,
-        ) is True
-        await asyncio.wait_for(entered_gen.wait(), timeout=2)
-        await pet.set_deep_focus("robot-02", True)
-        release_gen.set()
-        if pet._speech_task is not None:
-            await asyncio.wait_for(pet._speech_task, timeout=2)
-        assert speaker.spoken == []
-        assert pet._group_last_spoken == -math.inf
-
-        # 3. Exempt battery_low speech survives set_deep_focus on source robot!
+        # 2. Exempt battery_low speech survives set_deep_focus on source robot!
         entered_gen.clear()
         release_gen.clear()
         assert pet._consider_speech(
@@ -246,7 +235,7 @@ def test_proactive_bid_tracker_exponential_backoff_neutral_and_restart_validatio
     assert [backoff_seconds(s) for s in range(7)] == [
         120.0, 240.0, 480.0, 960.0, 1800.0, 1800.0, 1800.0,
     ]
-    tracker = ProactiveBidTracker(idle_decay_interval_s=3600.0)
+    tracker = ProactiveBidTracker(idle_decay_interval_s=3600.0, backoff_enabled=True)
     now = 1000.0
 
     # Ordinary non-question comments, unconfirmed delivery, missing monitoring -> strictly neutral.
@@ -289,12 +278,12 @@ def test_proactive_bid_tracker_exponential_backoff_neutral_and_restart_validatio
 
     # Atomic corrupt metadata rejection preserves live state.
     meta = tracker.export_metadata(wall_now=50000.0, mono_now=t)
-    fresh = ProactiveBidTracker()
+    fresh = ProactiveBidTracker(backoff_enabled=True)
     assert fresh.import_metadata(meta, wall_now=50060.0, mono_now=200.0) is True
     assert fresh.streak("robot-01", "scene") == 5
     bad_meta = {"version": 1, "exported_wall_at": 50000.0, "fleet_streak": 0,
                 "fleet_remaining_s": 0.0, "pets": [{"robot_id": "", "category": "x"}]}
-    fresh_before = ProactiveBidTracker()
+    fresh_before = ProactiveBidTracker(backoff_enabled=True)
     assert fresh_before.import_metadata(bad_meta, wall_now=50010.0, mono_now=10.0) is False
     assert fresh_before._fleet_streak == 0
 
@@ -307,7 +296,7 @@ def test_proactive_bid_tracker_exponential_backoff_neutral_and_restart_validatio
     10**400, True, math.nan, math.inf, -math.inf, "1", None, -1,
 ], ids=["unrepresentable", "boolean", "nan", "inf", "-inf", "string", "null", "negative"])
 def test_backoff_restore_rejects_bad_numbers_without_mutating_state(field, invalid):
-    tracker = ProactiveBidTracker()
+    tracker = ProactiveBidTracker(backoff_enabled=True)
     payload = {
         "version": 1, "exported_wall_at": 50000.0, "fleet_streak": 2,
         "fleet_remaining_s": 100.0,
@@ -331,7 +320,7 @@ def test_backoff_restore_rejects_bad_numbers_without_mutating_state(field, inval
 
 
 def test_backoff_restore_accepts_zero_age_limit_and_exact_duration_bound():
-    tracker = ProactiveBidTracker()
+    tracker = ProactiveBidTracker(backoff_enabled=True)
     payload = {
         "version": 1, "exported_wall_at": 50000, "fleet_streak": 2,
         "fleet_remaining_s": 1800,
@@ -347,7 +336,7 @@ def test_backoff_restore_accepts_zero_age_limit_and_exact_duration_bound():
 @pytest.mark.parametrize("interval", [3600, 900])
 @pytest.mark.parametrize("field", ["fleet_idle_elapsed_s", "idle_elapsed_s", "snapshot_age"])
 def test_restart_idle_limits_are_inclusive_and_independent(interval, field):
-    tracker = ProactiveBidTracker(idle_decay_interval_s=interval)
+    tracker = ProactiveBidTracker(idle_decay_interval_s=interval, backoff_enabled=True)
     for _ in range(5):
         tracker.record_decline("A", "scene", 0)
         tracker.record_decline("B", "person", 0)
@@ -370,51 +359,7 @@ def test_restart_idle_limits_are_inclusive_and_independent(interval, field):
         assert tracker.streak("B", "person") == (5 if field == "fleet_idle_elapsed_s" else streak)
 
 
-def test_pure_activity_local_veto_preserves_lazy_order_and_anchor():
-    """#223: lazy probe order and clock-regression anchor preserved cleanly."""
-    probed: list[bool] = []
-
-    def dock_probe() -> bool:
-        probed.append(True)
-        return True
-
-    # Quiet vetoes short-circuit before dock probe.
-    res_quiet = evaluate_activity_local_veto(
-        ActivityLocalVetoInput(
-            now=100.0,
-            group_last_spoken=90.0,
-            personality_wait_anchor=95.0,
-            personality_profile="calm",
-            speech_cooldown=10.0,
-            local_quiet=True,
-            scheduled_quiet=False,
-            dock_charging_inhibited=dock_probe,
-            last_battery_low=False,
-        )
-    )
-    assert res_quiet.reason == "manual_quiet"
-    assert res_quiet.personality_wait_anchor == 90.0  # Pre-veto regression adjusted!
-    assert probed == []
-
-    # Calm profile sets anchor to group_last_spoken when waiting beyond base floor.
-    res_calm = evaluate_activity_local_veto(
-        ActivityLocalVetoInput(
-            now=112.0,
-            group_last_spoken=100.0,
-            personality_wait_anchor=None,
-            personality_profile="calm",
-            speech_cooldown=10.0,
-            local_quiet=False,
-            scheduled_quiet=False,
-            dock_charging_inhibited=False,
-            last_battery_low=False,
-        )
-    )
-    assert res_calm.reason == "personality_cooldown"
-    assert res_calm.personality_wait_anchor == 100.0
-
-
-def test_visual_recurring_region_nuisance_and_paraphrase_identity():
+def test_visual_recurring_region_nuisance():
     """#224: swaying curtain A/B nuisance suppressed without swallowing silver key in same ROI."""
     gate = VisualChangeGate(min_changed_fraction=0.008, confirmations=2)
     base = bytes([110] * (64 * 48))
@@ -437,26 +382,6 @@ def test_visual_recurring_region_nuisance_and_paraphrase_identity():
     assert gate.observe_reduced(_jpeg_from_gray(key_roi), key_roi) is None
     assert gate.observe_reduced(_jpeg_from_gray(key_roi), key_roi) is not None
     assert gate.last_is_recurring_nuisance is False
-
-    # Paraphrase equivalence vs semantic opposites / distinct objects:
-    ep1 = visual_episode_identity(
-        "scene", "A curtain moved near the window", source_epoch="1:2", region_key="1:1",
-    )
-    ep2 = visual_episode_identity(
-        "scene", "The curtains are swaying by the window", source_epoch="1:2", region_key="1:1",
-    )
-    ep3 = visual_episode_identity(
-        "scene", "A curtain is shifting beside the window", source_epoch="1:2", region_key="1:1",
-    )
-    assert ep1 == ep2 == ep3
-    ep_key = visual_episode_identity(
-        "key", "A silver key appeared near the window", source_epoch="1:2", region_key="1:1",
-    )
-    ep_vanished = visual_episode_identity(
-        "scene", "A curtain vanished near the window", source_epoch="1:2", region_key="1:1",
-    )
-    assert ep_key != ep1
-    assert ep_vanished != ep1
 
 
 def test_claim_scoped_evidence_grant_blocks_hallucinations_keeps_metaphor():
@@ -558,7 +483,7 @@ def test_atomic_room_timeline_stamp_rejects_detached_after_disconnect(fleet, tmp
     "unknown", "foreign", "category", "stale", "declined", "engaged", "cancelled", "expired",
 ])
 def test_b02_engagement_only_settles_the_matching_open_bid(case):
-    tracker = ProactiveBidTracker()
+    tracker = ProactiveBidTracker(backoff_enabled=True)
     owner, peer = "robot-01", "robot-02"
     for robot in (owner, peer):
         tracker.record_decline(robot, "scene", 9.0)
@@ -605,7 +530,7 @@ def test_b02_engagement_only_settles_the_matching_open_bid(case):
 @pytest.mark.parametrize("poll", [None, "robot-01", "robot-02"])
 @pytest.mark.parametrize("outcome", ["decline", "unanswered", "unverified"])
 def test_bid_recovery_is_independent_of_who_was_polled(poll, outcome):
-    tracker = ProactiveBidTracker()
+    tracker = ProactiveBidTracker(backoff_enabled=True)
     owner, peer = "robot-01", "robot-02"
     for stamp in (100, 300):
         tracker.record_decline(owner, "person", stamp)
@@ -634,8 +559,8 @@ def test_bid_recovery_is_independent_of_who_was_polled(poll, outcome):
 
 @pytest.mark.parametrize("start, interval, steps", [(0.01, 3600, 5), (1000, 0.1, 3)])
 def test_fractional_boundaries_match_with_or_without_polls(start, interval, steps):
-    sparse = ProactiveBidTracker(idle_decay_interval_s=interval)
-    polled = ProactiveBidTracker(idle_decay_interval_s=interval)
+    sparse = ProactiveBidTracker(idle_decay_interval_s=interval, backoff_enabled=True)
+    polled = ProactiveBidTracker(idle_decay_interval_s=interval, backoff_enabled=True)
     for tracker in (sparse, polled):
         for _ in range(5):
             tracker.record_decline("robot-01", "person", start)
@@ -648,13 +573,13 @@ def test_fractional_boundaries_match_with_or_without_polls(start, interval, step
 
 
 def test_irregular_polls_keep_unused_idle_time_across_restart():
-    tracker = ProactiveBidTracker()
+    tracker = ProactiveBidTracker(backoff_enabled=True)
     for stamp in (100, 300, 600):
         tracker.record_decline("robot-01", "person", stamp)
     assert tracker.blocked_reason("robot-01", "person", 6000) is None
     saved = tracker.export_metadata(wall_now=10_000, mono_now=6000)
     assert saved["pets"][0]["idle_elapsed_s"] == saved["fleet_idle_elapsed_s"] == 1800
-    restarted = ProactiveBidTracker()
+    restarted = ProactiveBidTracker(backoff_enabled=True)
     assert restarted.import_metadata(saved, wall_now=10_000, mono_now=6000)
     for current in (tracker, restarted):
         for stamp, streak in ((7799, 2), (7800, 1), (7800, 1), (7801, 1)):
@@ -671,11 +596,11 @@ def test_irregular_polls_keep_unused_idle_time_across_restart():
 ])
 def test_fractional_save_keeps_decline_boundary(saved_at, elapsed, expected):
     # Binary fractions isolate the save's rounding from clock arithmetic.
-    live = ProactiveBidTracker()
+    live = ProactiveBidTracker(backoff_enabled=True)
     for stamp in (100, 1100, 2100, 3100):
         live.record_decline("robot-01", "person", stamp)
     saved = live.export_metadata(wall_now=10_000 + saved_at, mono_now=3100 + saved_at)
-    restored = ProactiveBidTracker()
+    restored = ProactiveBidTracker(backoff_enabled=True)
     assert restored.import_metadata(json.loads(json.dumps(saved)), wall_now=13_200, mono_now=50)
 
     for bids, now in ((live, 3100 + elapsed), (restored, 50 + elapsed - 3200)):
@@ -692,7 +617,7 @@ def test_idle_decay_requires_a_positive_finite_interval(interval):
 
 
 def test_streak_recovery_does_not_shorten_an_active_cooldown():
-    tracker = ProactiveBidTracker(idle_decay_interval_s=0.1)
+    tracker = ProactiveBidTracker(idle_decay_interval_s=0.1, backoff_enabled=True)
     tracker.record_decline("robot-01", "person", 0)
     assert tracker.blocked_reason("robot-01", "person", 0.1) == "proactive_bid_backoff"
     assert tracker.streak("robot-01", "person") == 0
@@ -702,7 +627,7 @@ def test_streak_recovery_does_not_shorten_an_active_cooldown():
 
 def test_b02_proactive_bid_tracker_identity_scope_and_restart_idle_decay():
     """DRX-2392 / #340: enforce bid identity/generation scope and restart idle decay."""
-    tracker = ProactiveBidTracker(idle_decay_interval_s=3600.0)
+    tracker = ProactiveBidTracker(idle_decay_interval_s=3600.0, backoff_enabled=True)
     tracker.record_bid(
         bid_id="b1", robot_id="robot-01", category="scene", generation=2,
         response_seeking=True, delivery_confirmed=True, voice_monitored=True,
@@ -736,7 +661,7 @@ def test_b02_proactive_bid_tracker_identity_scope_and_restart_idle_decay():
     assert tracker.streak("robot-01", "scene") == 2
     meta = tracker.export_metadata(wall_now=10_000.0, mono_now=300.0 + 3000.0)
     assert meta["pets"][0]["idle_elapsed_s"] == 3000.0
-    restored = ProactiveBidTracker(idle_decay_interval_s=3600.0)
+    restored = ProactiveBidTracker(idle_decay_interval_s=3600.0, backoff_enabled=True)
     # 700 s offline -> 3700 s total idle -> decays streak 2 -> 1 cleanly!
     assert restored.import_metadata(meta, wall_now=10_700.0, mono_now=50.0) is True
     assert restored.streak("robot-01", "scene") == 1
@@ -755,12 +680,14 @@ async def test_save_timing_preserves_fleet_history(fleet, tmp_path, monkeypatch,
     fleet.mode = "hardware"
     fleet.memory_dir = tmp_path
     pet = PetController(fleet, {}, None, None, None)
+    pet.proactive_bids._backoff_enabled = True
     for stamp in (100, 300, 700, 1300, 2400):
         pet.proactive_bids.record_decline("robot-01", "person", stamp)
     pet._write_fleet_cooldowns_sync(*pet._build_fleet_cooldown_payload())
 
     now = 6601
     restarted = PetController(fleet, {}, None, None, None)
+    restarted.proactive_bids._backoff_enabled = True
     try:
         for bids in (pet.proactive_bids, restarted.proactive_bids):
             assert bids.blocked_reason("robot-01", "person", now) is None
@@ -787,6 +714,7 @@ async def test_fleet_restart_preserves_live_backoff_after_recovered_pairs(
     fleet.mode = "hardware"  # Select on-disk state; there are no devices in this test.
     fleet.memory_dir = tmp_path
     pet = PetController(fleet, {}, None, None, None)
+    pet.proactive_bids._backoff_enabled = True
     ids = [robot.id for robot in fleet.robots]
     kinds = ("activity_reconsideration", "candy", "hand", "key",
              "object", "person", "scene", "whistle")
@@ -811,6 +739,7 @@ async def test_fleet_restart_preserves_live_backoff_after_recovered_pairs(
 
     now += 30
     restarted = PetController(fleet, {}, None, None, None)
+    restarted.proactive_bids._backoff_enabled = True
     try:
         restored = restarted.proactive_bids
         assert restored._fleet_streak == 2
@@ -832,9 +761,11 @@ async def test_b02_pet_controller_live_proactive_bid_lifecycle_and_restart(
     from contextlib import asynccontextmanager
 
     from desk_robot import pet as pet_module
+    from desk_robot import pet_brain as pet_brain_module
     from desk_robot.conversation import Conversation
     from desk_robot.memory import MemoryStore
     from desk_robot.pet import PetController, SceneChange
+    from desk_robot.proactive_brain import BrainDecision
     from desk_robot.simulator import SimulatedScene, SimulatedSpeaker
 
     clock = [1000.0]
@@ -842,15 +773,20 @@ async def test_b02_pet_controller_live_proactive_bid_lifecycle_and_restart(
     monkeypatch.setattr(pet_module.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(pet_module.time, "time", lambda: wall[0])
     monkeypatch.setattr(pet_module, "continuous_monotonic", lambda: clock[0])
+    monkeypatch.setattr(pet_brain_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(pet_brain_module.time, "time", lambda: wall[0])
+    monkeypatch.setattr(pet_brain_module, "continuous_monotonic", lambda: clock[0])
 
     reply_text = [""]
     block_floor = [False]
 
     class Chat:
-        async def proactive_decision(self, history, *, tools=None):
+        async def decide(self, context, available_tools, *, turn_generation=0):
             if not reply_text[0]:
-                return {"action": "silent", "text": "", "tool": "none"}
-            return {"action": "speak", "text": reply_text[0], "tool": "none"}
+                return BrainDecision(action="silence", turn_generation=turn_generation)
+            return BrainDecision(
+                action="speak", text=reply_text[0], turn_generation=turn_generation,
+            )
 
     class TrackedSpeaker(SimulatedSpeaker):
         last_playback_confirmed = False
@@ -934,10 +870,11 @@ async def test_b02_pet_controller_live_proactive_bid_lifecycle_and_restart(
         clock[0] += 500.0
         state.last_scene_frame_at = clock[0]
         reply_text[0] = "Would you like a desk update?"
-        speaker.last_playback_confirmed = True
+        speaker._confirm_playback = True
         pet._reconsider_activity()
-        assert pet._speech_task is not None
-        await pet._speech_task
+        task = pet._speech_tasks.get("robot-01")
+        assert task is not None
+        await task
         bid = pet.proactive_bids.active_bid_for_robot("robot-01")
         assert bid is not None and bid.delivery_confirmed and bid.response_seeking
         clock[0] += 60.0
@@ -947,7 +884,7 @@ async def test_b02_pet_controller_live_proactive_bid_lifecycle_and_restart(
         # 5. Verified playback + NO response -> advances backoff once (120s) and blocks P3.
         clock[0] += 5.0
         reply_text[0] = "Need a quick desk check?"
-        speaker.last_playback_confirmed = True
+        speaker._confirm_playback = True
         await pet._speak(
             "robot-01", SceneChange("person", "Back at desk", 1.0), 1,
             offered_at=clock[0], offered_continuous_at=clock[0],
@@ -956,6 +893,7 @@ async def test_b02_pet_controller_live_proactive_bid_lifecycle_and_restart(
         assert bid_ignored is not None
         assert bid_ignored.delivery_confirmed is True
         clock[0] += 60.0
+        pet.proactive_bids.set_backoff_enabled(True, robot_id="robot-01")
         assert pet.sweep_proactive_bids(clock[0]) == 1
         assert pet.proactive_bids.streak("robot-01", "person") == 1
         assert pet.proactive_bids.blocked_reason("robot-01", "person", clock[0] + 10.0) == (
@@ -1010,6 +948,7 @@ async def test_b02_pet_controller_live_proactive_bid_lifecycle_and_restart(
         wall[0] += 10.0
         clock[0] = 200.0  # Fresh monotonic clock after process restart
         restarted = PetController(fleet, {}, conversation, memory, SimulatedScene())
+        restarted.proactive_bids.set_backoff_enabled(True, robot_id="robot-01")
         try:
             assert restarted.proactive_bids.streak("robot-01", "person") == 1
             assert restarted.proactive_bids.blocked_reason(
@@ -1028,6 +967,7 @@ async def test_b02_pet_controller_live_proactive_bid_lifecycle_and_restart(
 @pytest.mark.asyncio
 async def test_feedback_waits_for_bid_transmission(fleet, tmp_path, monkeypatch, pending_stage):
     from desk_robot.pet import continuous_monotonic
+    from desk_robot.proactive_brain import BrainDecision
     from desk_robot.simulator import SimulatedScene
 
     rid = "robot-01"
@@ -1038,19 +978,25 @@ async def test_feedback_waits_for_bid_transmission(fleet, tmp_path, monkeypatch,
     model_silent = pending_stage == "model"
 
     class Chat:
-        async def proactive_decision(self, history, *, tools=None):
+        async def decide(self, context, available_tools, *, turn_generation=0):
             if model_silent:
                 pending.set()
                 await release_pending.wait()
-                return {"action": "silent", "text": "", "tool": "none"}
-            return {"action": "speak", "text": "Want me to check the desk?", "tool": "none"}
+                return BrainDecision(action="silence", turn_generation=turn_generation)
+            return BrainDecision(
+                action="speak",
+                text="Want me to check the desk?",
+                turn_generation=turn_generation,
+            )
 
     class Speaker(SimulatedSpeaker):
-        async def say(self, robot, text, *, permission_check=None):
+        async def say(self, robot, text, *, permission_check=None, utterance_id=None):
             if pending_stage == "speaker":
                 pending.set()
                 await release_pending.wait()
-            await super().say(robot, text, permission_check=permission_check)
+            await super().say(
+                robot, text, permission_check=permission_check, utterance_id=utterance_id,
+            )
 
     async def hold_accounting(*args, **kwargs):
         accounting.set()
@@ -1123,7 +1069,9 @@ async def test_bid_feedback_uses_bridge_send_before_lease_release(
     from unittest.mock import patch
 
     from desk_robot import pet as pet_module
+    from desk_robot import pet_brain as pet_brain_module
     from desk_robot.pet import continuous_monotonic
+    from desk_robot.proactive_brain import BrainDecision
     from desk_robot.simulator import SimulatedScene
     from desk_robot.speech_adapters import KokoroHeadSpeaker
     from fastapi import FastAPI
@@ -1173,8 +1121,10 @@ async def test_bid_feedback_uses_bridge_send_before_lease_release(
         }
 
     class Chat:
-        async def proactive_decision(self, history, *, tools=None):
-            return {"action": "speak", "text": "Want a desk update?", "tool": "none"}
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            return BrainDecision(
+                action="speak", text="Want a desk update?", turn_generation=turn_generation,
+            )
 
     memory = MemoryStore(tmp_path / "memory", [r.id for r in fleet.robots])
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client:
@@ -1193,7 +1143,12 @@ async def test_bid_feedback_uses_bridge_send_before_lease_release(
                 def with_bad_sample():
                     # The authoritative permission and transport clocks still
                     # run normally. Fail only Pet's optional handoff sample.
-                    with patch.object(pet_module, "time", SimpleNamespace(monotonic=bad_sample)):
+                    with (
+                        patch.object(pet_module, "time", SimpleNamespace(monotonic=bad_sample)),
+                        patch.object(
+                            pet_brain_module, "time", SimpleNamespace(monotonic=bad_sample),
+                        ),
+                    ):
                         on_transmitted()
 
                 return await original_say(*args, on_transmitted=with_bad_sample, **kwargs)
@@ -1310,9 +1265,13 @@ async def test_b02_native_omni_heard_route_and_hardware_consent_revoke(
         release.set()
 
         class ConfirmSpeaker(SimulatedSpeaker):
-            last_playback_confirmed = True
+            def __init__(self):
+                super().__init__(confirm_playback=True)
+                self.last_playback_confirmed = True
             supports_passive_speech_budget = True
             supports_permission_checks = True
+            # This fixture supplies only a head-wide confirmation, not an utterance receipt.
+            supports_utterance_correlation = False
 
             @asynccontextmanager
             async def session(self, robots, *, passive=None):
@@ -1341,9 +1300,13 @@ async def test_b02_native_omni_heard_route_and_hardware_consent_revoke(
             "Want me to look for your keys?",
         ])
 
+        from desk_robot.proactive_brain import BrainDecision
+
         class AskChat:
-            async def proactive_decision(self, history, *, tools=None):
-                return {"action": "speak", "text": next(lines), "tool": "none"}
+            async def decide(self, context, available_tools, *, turn_generation=0):
+                return BrainDecision(
+                    action="speak", text=next(lines), turn_generation=turn_generation,
+                )
 
         pet.conversation.speaker = ConfirmSpeaker()
         pet.conversation.chat = AskChat()
@@ -1503,13 +1466,15 @@ def _build_drx3218_native_harness(monkeypatch):
     for name in ("desk_robot_voice_intents", "desk_robot_native_omni"):
         monkeypatch.delitem(sys.modules, name, raising=False)
 
+    locks: dict[str, asyncio.Lock] = {}
     fake_bridge = SimpleNamespace(
         connections={},
         robot_for_device=lambda dev: {"mac-01": "robot-01", "mac-02": "robot-02"}.get(dev),
         lease_stopping=False,
         lease_ids=frozenset({"mac-01"}),
         lease_until=10_000.0,
-        speaker_lock=asyncio.Lock(),
+        speaker_locks=locks,
+        speaker_lock_for=lambda dev: locks.setdefault(dev, asyncio.Lock()),
         interrupt_generation={"mac-01": 0, "mac-02": 0},
         _human_active=False,
         human_speech_active=lambda: fake_bridge._human_active,
@@ -1560,6 +1525,14 @@ def _build_drx3218_native_harness(monkeypatch):
     return omni, fake_bridge, c1, c2, peer, sent, fail_stop
 
 
+def _omit_proactive_age_checks(monkeypatch):
+    """Remove the turn and native age limits while retaining source permissions."""
+    from desk_robot.pet import ProactiveEvidence
+
+    monkeypatch.setattr(ProactiveEvidence, "permitted", ProactiveEvidence.sources_current)
+    monkeypatch.setattr(ProactiveEvidence, "speech_claim_deadline", lambda self, *, turn_id: None)
+
+
 async def _run_drx3218_schedule(
     fleet, tmp_path, tokens, monkeypatch, *,
     seed: int,
@@ -1579,10 +1552,12 @@ async def _run_drx3218_schedule(
         conversation,
         memory,
         multimodal,
+        pet_brain,
         sleep_clock,
     )
     from desk_robot import pet as pet_module
     from desk_robot.api import create_app
+    from desk_robot.proactive_brain import BrainDecision, ToolCall
 
     run_fleet = copy.deepcopy(fleet)
 
@@ -1597,7 +1572,7 @@ async def _run_drx3218_schedule(
         "time": lambda: clocks["wall"],
     })
     for module in (api_native_omni_routes, attention, config, conversation,
-                   memory, multimodal, pet_module):
+                   memory, multimodal, pet_module, pet_brain):
         monkeypatch.setattr(module, "time", clock)
     monkeypatch.setattr(
         sleep_clock, "continuous_monotonic_sample", lambda: (clocks["cont"], True),
@@ -1609,7 +1584,10 @@ async def _run_drx3218_schedule(
     monkeypatch.setattr(bridge, "lease_until", clocks["mono"] + 10_000.0)
 
     if mutant == "omit_evidence_permitted":
-        monkeypatch.setattr(pet_module.ProactiveEvidence, "permitted", lambda self: True)
+        # The quantity receipt has its own age check, independent of the
+        # turn's evidence and the native deadline. Omit all three for this mutant.
+        _omit_proactive_age_checks(monkeypatch)
+        monkeypatch.setattr(pet_brain, "_claim_quantity_current", lambda receipt, field: True)
     if mutant == "omit_peer_admission_veto":
         monkeypatch.setattr(omni, "_peer_has_active_higher_priority_work", lambda _dev: False)
 
@@ -1688,18 +1666,36 @@ async def _run_drx3218_schedule(
         )
 
         class GatedChat:
-            async def proactive_decision(self, history, *, tools=None):
-                _ = history
-                if tools and mode["tool"] == "aux_status":
-                    return {"action": "inspect", "text": "", "tool": "aux_status"}
+            async def decide(self, context, available_tools, *, turn_generation=0):
+                if (
+                    not context.get("tool_results")
+                    and "inspect" in available_tools
+                    and mode["tool"] == "aux_status"
+                ):
+                    return BrainDecision(
+                        action="tool",
+                        tool_calls=(
+                            ToolCall(
+                                call_id="aux1",
+                                name="inspect",
+                                arguments={"target": "aux_status"},
+                                turn_generation=turn_generation,
+                            ),
+                        ),
+                        turn_generation=turn_generation,
+                    )
                 barriers["chat_entered"].set()
                 await barriers["chat_release"].wait()
-                return {"action": "speak", "text": mode["phrase"], "tool": "none"}
+                return BrainDecision(
+                    action="speak", text=mode["phrase"], turn_generation=turn_generation,
+                )
 
         class NativeReplaySpeaker(SimulatedSpeaker):
             supports_permission_checks = True
             supports_passive_speech_budget = True
             supports_claim_deadlines = True
+            # The native replay exercises admission/STOP, not correlated playback ACKs.
+            supports_utterance_correlation = False
             last_playback_confirmed = False
 
             @asynccontextmanager
@@ -1718,7 +1714,7 @@ async def _run_drx3218_schedule(
                 await barriers["send_release"].wait()
 
                 def deadline_fresh() -> bool:
-                    if claim_deadline is None or mutant == "omit_evidence_permitted":
+                    if claim_deadline is None:
                         return True
                     elapsed = max(
                         now_mono() - float(claim_deadline["started_mono"]),
@@ -1729,8 +1725,7 @@ async def _run_drx3218_schedule(
                     )
 
                 if permission_check is not None and not permission_check():
-                    if mutant != "omit_evidence_permitted":
-                        raise RuntimeError("Replay permission revoked before native admission")
+                    raise RuntimeError("Replay permission revoked before native admission")
                 if not deadline_fresh():
                     raise RuntimeError("Replay claim deadline expired before native admission")
 
@@ -2179,6 +2174,21 @@ async def test_drx3218_explicit_boundaries_and_stop_failure_oracle(
     fail_stop[0] = False
     await omni.preempt_others_for_human(c2)
     assert omni._output_owner_unverified is None
+
+
+@pytest.mark.asyncio
+async def test_drx3218_quantity_receipt_alone_rejects_expired_fuel(
+    fleet, tmp_path, tokens, monkeypatch,
+):
+    """Even without a turn age check or native deadline, stale fuel cannot reach the speaker."""
+    _omit_proactive_age_checks(monkeypatch)
+    trace = await _run_drx3218_schedule(
+        fleet, tmp_path, tokens, monkeypatch, seed=7,
+        schedule=[("fuel_after_expiry", "unconfirmed_sweep"), ("fresh_fuel", "unconfirmed_sweep")],
+    )
+    assert [entry[0] for entry in trace if entry[0].endswith(":send_entered")] == [
+        "r1:send_entered",
+    ]
 
 
 @pytest.mark.asyncio

@@ -112,7 +112,10 @@ def test_room_consumer_failure_does_not_break_subsequent_delivery(caplog):
         runtime._closed = False
 
         loop = asyncio.get_running_loop()
-        first, second = object(), object()
+        from desk_robot.room_station import RoomObservation
+
+        first = RoomObservation(1, 10, 1.0, {}, "first")
+        second = RoomObservation(2, 20, 1.1, {}, "second")
         runtime._queue_room_observation(loop, first)
         await asyncio.sleep(0)
         assert received == [first]
@@ -731,8 +734,10 @@ def test_room_context_consumer_throttles_logs_and_sanitizes_payload(caplog):
         runtime._closed = False
         loop = asyncio.get_running_loop()
 
-        for _ in range(105):
-            runtime._queue_room_observation(loop, object())
+        from desk_robot.room_station import RoomObservation
+
+        for seq in range(105):
+            runtime._queue_room_observation(loop, RoomObservation(seq, seq, 1.0, {}, "test"))
             await asyncio.sleep(0)
         assert runtime.room_context_failures == 105
         assert "SECRET_ROOM_CO2_PAYLOAD" not in caplog.text

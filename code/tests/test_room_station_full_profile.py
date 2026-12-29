@@ -44,19 +44,12 @@ def test_station_has_both_full_soil_and_safe_bench_profiles():
     assert config["platformio"]["default_envs"] == "xiao_nrf52840_room_bench"
     for profile, soil in (("bench", 0), ("full", 1)):
         selected = config[f"env:xiao_nrf52840_room_{profile}"]
-        assert selected["extends"] == "xiao_nrf52840"
         flags = selected["build_flags"].split()
         assert f"-DROOM_SOIL_FITTED={soil}" in flags
         assert "-DROOM_AMG_FITTED=0" in flags
-    assert ini.count("[env:feather_nrf52840_room_full]") == 1
-    assert ini.count("[env:feather_nrf52840_room_bench]") == 1
     assert "[env]\n" in ini
-    full = ini.split("[env:feather_nrf52840_room_full]", 1)[1].split(
-        "[env:feather_nrf52840_room_bench]", 1)[0]
-    bench = ini.split("[env:feather_nrf52840_room_bench]", 1)[1].split(
-        "[env:feather_nrf52840_room_bench_thermal]", 1)[0]
-    assert "build_flags = ${env.build_flags} -DROOM_SOIL_FITTED=1 -DROOM_AMG_FITTED=0" in full
-    assert "build_flags = ${env.build_flags} -DROOM_SOIL_FITTED=0 -DROOM_AMG_FITTED=0" in bench
+    assert ini.count("[env:xiao_nrf52840_room_bench]") == 1
+    assert ini.count("[env:xiao_nrf52840_room_full]") == 1
     assert ini.count(
         "https://github.com/Sensirion/arduino-i2c-scd4x.git#fd169d39a3dd342ba05feef92d69c36fb3a340ee"
     ) == 1
@@ -210,15 +203,12 @@ def test_bme688_gas_conversion_never_blocks_radar_uart_or_fakes_sample_age():
 
 def test_ci_builds_complete_station_not_just_sensor_disabled_stub():
     ci = (ROOT / ".github/workflows/host-verification.yml").read_text()
-    assert "pio run -d code/firmware/room_station -e feather_nrf52840_room_full" in ci
-    assert "pio run -d code/firmware/room_station -e feather_nrf52840_room_bench" in ci
     for profile in ("bench", "full"):
         assert f"pio run -d code/firmware/room_station -e xiao_nrf52840_room_{profile}" in ci
     note = (ROOT / "code/firmware/room_station/README.md").read_text()
-    selected, legacy = note.split("## Legacy Feather wiring reference", 1)
+    selected = note.split("## Legacy Feather wiring reference", 1)[0]
     assert "## Selected XIAO station wiring" in selected
     assert "seeed-xiao-afruitnrf52-nrf52840" in selected
-    assert "historical Feather design" in legacy
     assert "A0" in note
     assert "3.3V" in note
     assert "room_full" in note
@@ -1307,7 +1297,6 @@ def test_selected_xiao_soil_guide_requires_continuity_and_avoids_feather_flash()
     assert "raw ADC" in selected
     assert "D351" in selected
     assert "feather_nrf52840_room_full" not in selected
-    assert "feather_nrf52840_room_full" in readme
 
 
 def test_prepare_drivers_and_radar_gap_invalidation_contracts(tmp_path):

@@ -217,7 +217,11 @@ async def test_social_turn_using_room_context_is_not_cached_as_spoken_history(ca
 
 
 async def test_scheduled_activity_inspection_drops_scheduler_label_from_query(tmp_path):
-    # #1282: "Scheduled activity reconsideration with no new perception" must not search "new".
+    # #1282: scheduled activity ticks must not feed synthetic scheduler text into recall search.
+    from desk_robot.pet import ProactiveEvidence
+    from desk_robot.pet_brain import ProactiveTurnContext
+    from desk_robot.proactive_brain import BrainDecision, InteractionTurn, ToolCall
+
     settings = _make_settings()
     robot = settings.robots[0].id
     mem = MemoryStore(tmp_path, [robot])
@@ -227,11 +231,22 @@ async def test_scheduled_activity_inspection_drops_scheduler_label_from_query(tm
     calls: list[dict] = []
 
     class _InspectChat(SimulatedChat):
-        async def proactive_decision(self, history, *, tools=()):
-            calls.append({"history": list(history), "tools": tools})
+        async def decide(self, context, available_tools, *, turn_generation=0):
+            calls.append({"context": dict(context), "tools": tuple(available_tools)})
             if len(calls) == 1:
-                return {"action": "inspect", "tool": "memory_recall", "mood": "none"}
-            return {"action": "silence", "mood": "none"}
+                return BrainDecision(
+                    action="tool",
+                    tool_calls=(
+                        ToolCall(
+                            call_id="r1",
+                            name="recall",
+                            arguments={"op": "search"},
+                            turn_generation=turn_generation,
+                        ),
+                    ),
+                    turn_generation=turn_generation,
+                )
+            return BrainDecision(action="silence", mood="none", turn_generation=turn_generation)
 
     conv = Conversation(settings, _InspectChat(), SimulatedSpeaker(), memory=mem)
     pet = PetController(settings, {}, conv, mem, SimulatedScene())
@@ -241,18 +256,42 @@ async def test_scheduled_activity_inspection_drops_scheduler_label_from_query(tm
             "Scheduled activity reconsideration with no new perception",
             1.0,
         )
-        await pet._generate_proactive_line(
-            robot,
-            change,
-            SimpleContext(),
-            offered_at=time.monotonic(),
-            model_context_permitted=lambda: True,
+        turn = InteractionTurn(
+            robot_id=robot,
+            turn_generation=0,
+            role="initiative",
+            text="Scheduled activity check.",
+            is_directed=False,
         )
+        proactive = ProactiveTurnContext(
+            change=change,
+            context=SimpleContext(),
+            generation=0,
+            offered_at=time.monotonic(),
+            offered_continuous_at=None,
+            offered_quiet_revision=None,
+            offered_deep_focus_revision=None,
+            offered_job_revision=None,
+            scheduled_activity=True,
+            non_focus_exempt=True,
+            recent_memory=(),
+            grants=pet._capture_proactive_grants(robot, camera_consent_generation=None),
+            private_memory_allowed=False,
+            live_context_used=False,
+            room_context_used=False,
+            camera_derived=False,
+            camera_generation=None,
+            camera_context_generation=None,
+            permitted=lambda: True,
+            newer_human_turn=lambda: False,
+            evidence=ProactiveEvidence(),
+        )
+        await pet.run_brain_turn(robot, turn, proactive=proactive, evaluate_only=True)
         assert len(calls) == 2
-        tool_msg = next(m for m in calls[1]["history"] if m.get("role") == "tool")
-        data = json.loads(tool_msg["content"])["data"]["memory_recall"]
-        # Empty-hint recent fallback runs; NOT topical search on "new" unless recent rows fit.
-        assert "query_hint" not in data
+        tool_summary = calls[1]["context"]["tool_results"][0]
+        assert tool_summary["name"] == "recall" and tool_summary["ok"] is True
+        # Recent-memory fallback returned the saved mug row without searching synthetic text.
+        assert any(m["event_id"] == "mug_old" for m in tool_summary["data"]["memories"])
     finally:
         await pet.close()
 
@@ -311,8 +350,9 @@ async def test_current_tap_excluded_from_own_proactive_recall(tmp_path):
     pet = PetController(settings, {}, conv, mem, SimulatedScene())
     try:
         tap = SceneChange("touch_tap", "Someone has tapped me", 1.0)
-        assert await pet._persist_body_observation(robot, tap) is True
-        exclude_id = pet._stored_change_event_ids[(robot, id(tap))]
+        exclude_id = await pet._persist_body_observation(robot, tap)
+        assert exclude_id is not None
+        assert exclude_id == pet._stored_change_event_ids[(robot, id(tap))]
 
         receipt = await proactive_memory_recall_receipt(
             pet, robot, tap.description, exclude_event_id=exclude_id,

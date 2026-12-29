@@ -2,15 +2,27 @@
 
 from __future__ import annotations
 
+import asyncio
+import math
 import time
+import uuid
+import wave
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from copy import deepcopy
+from dataclasses import dataclass, replace
 from io import BytesIO
+from logging import getLogger
 
+import httpx
 import numpy as np
 from PIL import Image, ImageDraw
 
 from .command_framing import drive_arguments, expected_ack, validate_command
+from .config import Settings, is_local_endpoint
+from .expression_policy import simulated_face_state
+from .proactive_brain import ACTIVE_TOOLS, BrainDecision, ToolCall
+from .speech_adapters import PlaybackReceipt, PlaybackStatus
 from .transport import HeadError
 from .vision import Detection, SceneChange
 
@@ -69,6 +81,11 @@ class SimulatedHead:
         self.fail_snapshot = False
         self.fail_status = False
         self.show_target = True
+        self.expression_style: dict[str, object] | None = None
+        self.provenance_source: str = "virtual"
+        self.current_face: str = "neutral"
+        self.speech_envelope: float = 0.0
+        self.face_events: list[tuple[str, float]] = []
         self._body_replay: dict | None = None
         # Synthetic floor classifications, not calibrated VL53L0X measurements.
         self._floor_safe = [True] * 4
@@ -248,6 +265,35 @@ class SimulatedHead:
             image.save(out, "JPEG")
             return out.getvalue()
 
+    async def set_expression_style(self, style: object) -> dict[str, object]:
+        if hasattr(style, "as_dict"):
+            payload = dict(style.as_dict())
+        elif isinstance(style, Mapping):
+            payload = {
+                "blink_cadence_s": float(style["blink_cadence_s"]),
+                "gaze_curiosity": float(style["gaze_curiosity"]),
+                "resting_mood": str(style["resting_mood"]),
+            }
+        else:
+            raise ValueError("Unsupported expression style payload")
+        self.expression_style = payload
+        return {"ok": True, "robot_id": self.id, "expression_style": dict(payload)}
+
+    async def face_event(self, event: str) -> dict[str, object]:
+        if type(event) is not str or not event.strip():
+            raise ValueError("face_event requires a non-empty event name")
+        clean = event.strip()[:48]
+        self.current_face = simulated_face_state(clean)
+        _append_bounded(self.face_events, (clean, time.monotonic()), self._max_history)
+        return {"ok": True, "robot_id": self.id, "event": clean, "face": self.current_face}
+
+    def set_speech_envelope(self, level: float) -> float:
+        if type(level) not in (int, float) or not math.isfinite(float(level)):
+            raise ValueError("speech_envelope must be a finite number")
+        clamped = max(0.0, min(1.0, float(level)))
+        self.speech_envelope = clamped
+        return clamped
+
 
 class SimulationVision:
     async def detect(self, jpeg, label):
@@ -269,24 +315,421 @@ class SimulatedSpeaker:
     # Test-only capability: mirrors checks at the nonblocking simulated send.
     # It does not assert any physical decoder, DMA, or loudspeaker state.
     supports_permission_checks = True
+    supports_utterance_correlation = True
 
-    def __init__(self, *, max_history: int | None = DEFAULT_MAX_SIMULATOR_HISTORY):
+    def __init__(
+        self,
+        *,
+        max_history: int | None = DEFAULT_MAX_SIMULATOR_HISTORY,
+        confirm_playback: bool = False,
+    ):
         self._max_history = _validate_max_history(max_history)
+        self._confirm_playback = bool(confirm_playback)
+        self.last_playback_confirmed = False
+        self._last_playback_confirmed: dict[str, bool] = {}
+        self._last_playback_receipt: dict[str, PlaybackReceipt] = {}
         self.spoken = []
+
+    def last_playback_receipt_for(self, robot_id: str) -> PlaybackReceipt | None:
+        return self._last_playback_receipt.get(robot_id)
+
+    def last_playback_confirmed_for(
+        self, robot_id: str, *, utterance_id: str | None = None,
+    ) -> bool:
+        if utterance_id is not None:
+            receipt = self._last_playback_receipt.get(robot_id)
+            return (
+                receipt is not None
+                and receipt.utterance_id == utterance_id
+                and receipt.status == "completed"
+                and receipt.confirmed is True
+            )
+        return self._last_playback_confirmed.get(robot_id, self.last_playback_confirmed) is True
 
     @asynccontextmanager
     async def session(self, robots):
         yield
 
-    async def say(self, robot, text, *, permission_check=None):
+    async def say(self, robot, text, *, permission_check=None, utterance_id: str | None = None):
+        self.last_playback_confirmed = False
+        self._last_playback_confirmed[robot.id] = False
+        utt_id = (
+            utterance_id
+            if isinstance(utterance_id, str) and utterance_id
+            else f"utt_{uuid.uuid4().hex[:12]}"
+        )
         if permission_check is not None and not permission_check():
+            self._last_playback_receipt[robot.id] = PlaybackReceipt(
+                utterance_id=utt_id,
+                robot_id=robot.id,
+                device_id=getattr(robot, "device_id", "") or robot.id,
+                boot_id=None,
+                before_seq=None,
+                after_seq=None,
+                status="aborted",
+                confirmed=False,
+            )
             raise RuntimeError("Simulated speech permission revoked")
         _append_bounded(self.spoken, (robot.id, text), self._max_history)
+        self.last_playback_confirmed = self._confirm_playback
+        self._last_playback_confirmed[robot.id] = self._confirm_playback
+        self._last_playback_receipt[robot.id] = PlaybackReceipt(
+            utterance_id=utt_id,
+            robot_id=robot.id,
+            device_id=getattr(robot, "device_id", "") or robot.id,
+            boot_id=None,
+            before_seq=None,
+            after_seq=None,
+            status="completed" if self._confirm_playback else "uncertain",
+            confirmed=self._confirm_playback,
+        )
+
+
+@dataclass
+class _LocalPlayback:
+    key: str
+    audio: bytes
+    finished: asyncio.Future[bool]
+    permitted: Callable[[], bool] | None
+    may_take: Callable[[], bool] | None
+    owner: str | None = None
+
+
+class LocalVirtualSpeaker:
+    """Synthesize locally. Only the audio device playing this clip may confirm delivery."""
+
+    supports_permission_checks = True
+    supports_utterance_correlation = True
+
+    def __init__(
+        self,
+        settings: Settings,
+        client: httpx.AsyncClient | None = None,
+        *,
+        max_history: int | None = DEFAULT_MAX_SIMULATOR_HISTORY,
+    ):
+        self.settings = settings
+        self.client = client
+        self._max_history = _validate_max_history(max_history)
+        self._receipts: dict[str, PlaybackReceipt] = {}
+        self._pending: dict[str, _LocalPlayback] = {}
+        self.output = None
+        self.spoken: list[dict[str, object]] = []
+        self.active_robot: str | None = None
+        self.audio_available = False
+        self.muted = False
+        self.disconnected = False
+
+    def last_playback_receipt_for(self, robot_id: str) -> PlaybackReceipt | None:
+        return self._receipts.get(robot_id)
+
+    def last_playback_confirmed_for(
+        self, robot_id: str, *, utterance_id: str | None = None,
+    ) -> bool:
+        receipt = self._receipts.get(robot_id)
+        return bool(
+            receipt and receipt.confirmed
+            and (utterance_id is None or receipt.utterance_id == utterance_id)
+        )
+
+    def playback_key(self, robot_id: str) -> str | None:
+        clip = self._pending.get(robot_id)
+        if clip is None or clip.finished.done():
+            return None
+        if (
+            self.muted or self.disconnected or (clip.permitted and not clip.permitted())
+            or (clip.owner is None and clip.may_take and not clip.may_take())
+        ):
+            self.cancel_local_playback(robot_id)
+            return None
+        return clip.key
+
+    def take_audio(self, robot_id: str, key: str, session: str) -> bytes | None:
+        if key != self.playback_key(robot_id):
+            return None
+        clip = self._pending[robot_id]
+        if clip.owner is not None:
+            return None
+        clip.owner = session
+        self._receipts[robot_id] = replace(self._receipts[robot_id], status="transmitted")
+        return clip.audio
+
+    def finish_playback(self, robot_id: str, key: str, session: str, played: bool) -> bool:
+        if key != self.playback_key(robot_id):
+            return False
+        clip = self._pending[robot_id]
+        if clip.owner != session:
+            return False
+        clip.finished.set_result(played)
+        return True
+
+    @asynccontextmanager
+    async def session(self, robots, *, passive: bool = False):
+        yield
+
+    def cancel_local_playback(self, rid: str) -> None:
+        clip = self._pending.pop(rid, None)
+        if clip and not clip.finished.done():
+            clip.finished.set_result(False)
+            if clip.owner and self.output:
+                self.output.stop(clip.key)
+        receipt = self._receipts.get(rid)
+        if receipt and receipt.status in ("admitted", "transmitted"):
+            self._receipts[rid] = replace(receipt, status="aborted", confirmed=False)
+        if self.active_robot == rid:
+            self.active_robot = None
+
+    async def interrupt(self, robot) -> None:
+        self.cancel_local_playback(robot.id if hasattr(robot, "id") else str(robot))
+
+    async def synthesize(self, robot, text: str) -> bytes:
+        url = self.settings.kokoro_url.strip().rstrip("/")
+        if self.client is None or not is_local_endpoint(url):
+            return b""
+        try:
+            resp = await self.client.post(
+                f"{url}/v1/audio/speech",
+                json={
+                    "model": "kokoro", "voice": getattr(robot, "voice", "af_heart"),
+                    "input": text, "response_format": "wav", "stream": False,
+                },
+                timeout=15.0,
+            )
+            if resp.status_code != 200 or not 44 < len(resp.content) <= 8_000_000:
+                return b""
+            with wave.open(BytesIO(resp.content), "rb") as wav:
+                if wav.getnchannels() != 1 or wav.getsampwidth() != 2:
+                    return b""
+                n = wav.getnframes()
+                if not 0 < n <= wav.getframerate() * 60:
+                    return b""
+                if len(wav.readframes(n)) != n * wav.getnchannels() * wav.getsampwidth():
+                    return b""
+            return resp.content
+        except (httpx.HTTPError, TimeoutError, OSError, wave.Error, EOFError):
+            return b""
+
+    async def say(
+        self,
+        robot,
+        text: str,
+        *,
+        permission_check: Callable[[], bool] | None = None,
+        on_transmitted: Callable[[], None] | None = None,
+        claim_deadline: object = None,
+        utterance_id: str | None = None,
+        admission_check: Callable[[], bool] | None = None,
+    ) -> bool:
+        rid = robot.id
+        self.cancel_local_playback(rid)
+        receipt = PlaybackReceipt(
+            utterance_id=utterance_id or f"utt_{uuid.uuid4().hex}",
+            robot_id=rid, device_id=getattr(robot, "device_id", "") or rid,
+            boot_id=None, before_seq=None, after_seq=None, status="admitted", confirmed=False,
+        )
+        self._receipts[rid] = receipt
+        self.active_robot = rid
+        clip = None
+        status: PlaybackStatus = "aborted"
+        try:
+            if self.muted or self.disconnected or (permission_check and not permission_check()):
+                return False
+            synthesis_requested = (
+                self.client is not None and is_local_endpoint(self.settings.kokoro_url)
+            )
+            audio = await self.synthesize(robot, text)
+            if self._receipts.get(rid) is not receipt:
+                return False
+            if permission_check and not permission_check():
+                return False
+            self.audio_available = bool(audio)
+            if not audio:
+                if (
+                    synthesis_requested and not self.muted and not self.disconnected
+                    and (admission_check is None or admission_check())
+                ):
+                    getLogger(__name__).warning(
+                        "Local voice synthesis unavailable. Check Kokoro and the selected voice. "
+                        "Typed chat is still available."
+                    )
+                return False
+            clip = _LocalPlayback(
+                uuid.uuid4().hex, audio, asyncio.get_running_loop().create_future(),
+                permission_check, admission_check,
+            )
+            self._pending[rid] = clip
+            if self.output is None:
+                return False
+            self.output.submit(rid, clip.key)
+            deadline = time.monotonic() + 65
+            while not clip.finished.done():
+                if self.playback_key(rid) is None or time.monotonic() >= deadline:
+                    self.cancel_local_playback(rid)
+                    break
+                await asyncio.wait({clip.finished}, timeout=0.1)
+            if clip.owner is None:
+                return False
+            played = clip.finished.result()
+            if on_transmitted:
+                on_transmitted()
+            if played and (not permission_check or permission_check()):
+                status = "completed"
+                _append_bounded(self.spoken, {
+                    "robot_id": rid, "utterance_id": receipt.utterance_id, "text": text,
+                    "audio_synthesized": True, "at": time.monotonic(),
+                }, self._max_history)
+            else:
+                status = "uncertain"
+            return True
+        finally:
+            if self._receipts.get(rid) is receipt or (
+                clip is not None and self._pending.get(rid) is clip
+            ):
+                if clip and not clip.finished.done():
+                    self.cancel_local_playback(rid)
+                self._pending.pop(rid, None)
+                self._receipts[rid] = replace(
+                    receipt, status=status, confirmed=status == "completed",
+                )
+                if self.active_robot == rid:
+                    self.active_robot = None
 
 
 class SimulatedChat:
+    """Deterministic local chat matching the real BrainDecision endpoint contract."""
+
+    def __init__(self, *, decisions: Sequence[BrainDecision] | None = None):
+        self._decisions: list[BrainDecision] = list(decisions or ())
+
     async def reply(self, history):
-        return "I see a candy on the desk." if len(history) <= 2 else "Let us take turns exploring."
+        return "I see a candy on the desk." if len(history) <= 2 else "That looks interesting."
+
+    @staticmethod
+    def _default_tool_call(
+        text: str,
+        active_target: str | None,
+        tools: Sequence[str],
+        turn_generation: int,
+    ) -> ToolCall | None:
+        lowered = text.casefold()
+        if "look" in tools and any(k in lowered for k in ("look", "see what", "check camera")):
+            return ToolCall(
+                call_id=f"sim-look-{turn_generation}",
+                name="look",
+                arguments={"focus": active_target, "question": text[:280]},
+                turn_generation=turn_generation,
+            )
+        if "recall" in tools and any(k in lowered for k in ("remember", "recall", "last time")):
+            return ToolCall(
+                call_id=f"sim-recall-{turn_generation}",
+                name="recall",
+                arguments={"op": "search", "query": active_target or text[:120], "limit": 5},
+                turn_generation=turn_generation,
+            )
+        if "remind" in tools and "remind" in lowered:
+            return ToolCall(
+                call_id=f"sim-remind-{turn_generation}",
+                name="remind",
+                arguments={
+                    "op": "list" if "list" in lowered else "create",
+                    "trigger_query": active_target or "observation",
+                    "message": text[:240],
+                },
+                turn_generation=turn_generation,
+            )
+        if "idea" in tools and "idea" in lowered:
+            return ToolCall(
+                call_id=f"sim-idea-{turn_generation}",
+                name="idea",
+                arguments={"op": "save", "summary": text[:240]},
+                turn_generation=turn_generation,
+            )
+        if "approach" in tools and any(k in lowered for k in ("approach", "go to", "move to")):
+            return ToolCall(
+                call_id=f"sim-approach-{turn_generation}",
+                name="approach",
+                arguments={"target": active_target or "target"},
+                turn_generation=turn_generation,
+            )
+        if "inspect" in tools and any(
+            k in lowered for k in ("battery", "voltage", "aux", "sensor", "pickup status", "status")
+        ):
+            aux_hit = any(k in lowered for k in ("battery", "voltage", "aux", "sensor"))
+            target = (
+                "pickup_status" if "pickup" in lowered
+                else "aux_status" if aux_hit
+                else "status"
+            )
+            return ToolCall(
+                call_id=f"sim-inspect-{turn_generation}",
+                name="inspect",
+                arguments={"target": target},
+                turn_generation=turn_generation,
+            )
+        if "express" in tools and any(k in lowered for k in ("smile", "happy", "express")):
+            return ToolCall(
+                call_id=f"sim-express-{turn_generation}",
+                name="express",
+                arguments={"mood": "happy"},
+                turn_generation=turn_generation,
+            )
+        return None
+
+    async def decide(
+        self,
+        context: Mapping[str, object],
+        tools: Sequence[str] = ACTIVE_TOOLS,
+        *,
+        turn_generation: int = 0,
+        images: Sequence[bytes] | None = None,
+    ) -> BrainDecision:
+        if self._decisions:
+            nxt = self._decisions.pop(0)
+            return BrainDecision(
+                action=nxt.action,
+                text=nxt.text,
+                mood=nxt.mood,
+                tool_calls=tuple(
+                    ToolCall(
+                        call_id=c.call_id,
+                        name=c.name,
+                        arguments=c.arguments,
+                        turn_generation=c.turn_generation or turn_generation,
+                    )
+                    for c in nxt.tool_calls
+                ),
+                active_target=nxt.active_target,
+                turn_generation=nxt.turn_generation or turn_generation,
+            )
+        target = context.get("active_target")
+        active_target = target if isinstance(target, str) and target.strip() else None
+        text = str(context.get("text", "")).strip()
+        if not text:
+            return BrainDecision(
+                action="silence", active_target=active_target, turn_generation=turn_generation,
+            )
+        tool_results = context.get("tool_results")
+        if not tool_results:
+            auto_call = self._default_tool_call(text, active_target, tools, turn_generation)
+            if auto_call is not None:
+                return BrainDecision(
+                    action="tool",
+                    tool_calls=(auto_call,),
+                    active_target=active_target,
+                    turn_generation=turn_generation,
+                )
+        reply_text = (
+            "I see a candy on the desk."
+            if active_target is None
+            else f"Checking {active_target}."
+        )
+        return BrainDecision(
+            action="speak",
+            text=reply_text,
+            mood="neutral",
+            active_target=active_target,
+            turn_generation=turn_generation,
+        )
 
 
 

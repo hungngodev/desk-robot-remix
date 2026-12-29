@@ -54,10 +54,11 @@ def _route(initial, *, before_reply=None):
         robots=[SimpleNamespace(id="robot-01", name="Pet", motion_enabled=False)],
     )
     app = FastAPI()
-    def remember(owner, rid, kind, summary):
+    def remember(owner, rid, kind, summary, *, aux_receipt=None):
         if owner[1] != current_turn.epoch:
             return False
-        heard.append((owner, rid, kind, summary))
+        assert summary is None and aux_receipt is not None
+        heard.append((owner, rid, kind, aux_receipt))
         return True
 
     def current_tool_context(owner, robot_id, message):
@@ -75,6 +76,25 @@ def _route(initial, *, before_reply=None):
         current_tool_context=current_tool_context,
     )
     return app, data, heard, (current_turn, 1)
+
+
+_AMBIENT_FIELDS = {"climate": ("sht41", "climate_age_s"),
+                   "bmp280": ("bmp280", "pressure_age_s")}
+
+
+def _assert_receipt(entry, sensor, raw, *, age_s=None):
+    receipt = entry[3]
+    quantity, age_key = _AMBIENT_FIELDS[sensor]
+    assert receipt["source"] == "virtual_read_only_aux_status"
+    assert receipt["robot_id"] == "robot-01"
+    assert receipt["verified_motion"] is receipt["verified_charging"] is False
+    assert receipt["data"][quantity] == (
+        {"temp_centi": raw["temp_centi"], "rh_centi": raw["rh_centi"]}
+        if sensor == "climate" else {"pressure_pa": raw["pressure_pa"], "physically_verified": False}
+    )
+    assert receipt[age_key] >= raw["age_ms"] / 1000
+    if age_s is not None:
+        assert receipt[age_key] == pytest.approx(age_s)
 
 
 @pytest.mark.parametrize("sensor,missing", [
@@ -120,11 +140,13 @@ def test_fresh_ambient_once_then_duplicate_and_replay_remain_silent(sensor, init
                 "/v1/robots/robot-01/aux",
                 headers={"x-test-turn": "active", "x-desk-robot-tool-receipt": "1"},
             )
-        assert request().status_code == 200
+        response = request()
+        assert response.status_code == 200
+        assert response.json()[sensor]["seq"] == first["seq"]
+        assert response.json()[sensor]["age_ms"] == first["age_ms"]
         assert len(heard) == 1
         assert heard[0][:3] == (owner, "robot-01", "sensor_telemetry")
-        assert f"seq={first['seq']}" in heard[0][3]
-        assert f"age_ms={first['age_ms']}" in heard[0][3]
+        _assert_receipt(heard[0], sensor, first)
         for rejected in (initial, 0, (initial + 0x80000000) & 0xffffffff):
             data[sensor]["seq"] = rejected
             assert request().status_code == 200  # Raw diagnostics remain available.
@@ -157,13 +179,13 @@ def test_ambient_provenance_is_source_scoped_and_aggregates_one_receipt():
         url = "/v1/robots/robot-01/aux"
         assert client.get(url, headers={"x-test-turn": "active", "x-desk-robot-tool-receipt": "1"}).status_code == 200
         assert len(heard) == 1
-        assert "SHT41" in heard[0][3] and "BMP280" in heard[0][3]
+        assert set(heard[0][3]["data"]) == {"sht41", "bmp280"}
         assert client.get(url, headers={"x-test-turn": "active", "x-desk-robot-tool-receipt": "1"}).status_code == 200
         assert len(heard) == 1
         data["bmp280"]["seq"] += 1
         assert client.get(url, headers={"x-test-turn": "active", "x-desk-robot-tool-receipt": "1"}).status_code == 200
         assert len(heard) == 2
-        assert "BMP280" in heard[-1][3] and "SHT41" not in heard[-1][3]
+        assert set(heard[-1][3]["data"]) == {"bmp280"}
 
 
 @pytest.mark.parametrize("sensor,field,bad", [
@@ -204,9 +226,10 @@ def test_new_wroom_boot_resets_sensor_cursor_without_replaying_retired_boot(sens
         assert len(heard) == 1
         data["force"]["boot_id"] = data["proximity"]["boot_id"] = 124
         data[sensor]["seq"] = 1
-        assert request().status_code == 200
+        response = request()
+        assert response.status_code == 200 and response.json()[sensor]["seq"] == 1
         assert len(heard) == 2
-        assert "seq=1" in heard[-1][3]
+        _assert_receipt(heard[-1], sensor, data[sensor])
 
         # A delayed old boot cannot reclaim a retired source epoch.
         data["force"]["boot_id"] = data["proximity"]["boot_id"] = 123
@@ -259,9 +282,10 @@ def test_canceled_turn_does_not_consume_sensor_acquisition():
 
         assert request().status_code == 409
         assert heard == []
-        assert request().status_code == 200
+        response = request()
+        assert response.status_code == 200 and response.json()["climate"]["seq"] == 51
         assert len(heard) == 1
-        assert "seq=51" in heard[0][3]
+        _assert_receipt(heard[0], "climate", _data["climate"])
         assert request().status_code == 200
         assert len(heard) == 1
 
@@ -277,9 +301,10 @@ def test_non_true_valid_flag_rejected_and_does_not_burn_sequence(sensor, invalid
         assert client.get("/v1/robots/robot-01/aux", headers=headers).status_code == 200
         assert heard == []
         data[sensor]["valid"] = True
-        assert client.get("/v1/robots/robot-01/aux", headers=headers).status_code == 200
+        response = client.get("/v1/robots/robot-01/aux", headers=headers)
+        assert response.status_code == 200 and response.json()[sensor]["seq"] == 19
         assert len(heard) == 1
-        assert "seq=19" in heard[0][3]
+        _assert_receipt(heard[0], sensor, data[sensor])
 
 
 @pytest.mark.parametrize("present_value", [False, 1, None, "missing"])
@@ -346,7 +371,7 @@ def test_positive_max_age_boundaries_are_accepted(monkeypatch, sensor, max_valid
     with TestClient(app) as client:
         assert client.get("/v1/robots/robot-01/aux", headers=headers).status_code == 200
     assert len(heard) == 1
-    assert "seq=99" in heard[0][3]
+    _assert_receipt(heard[0], sensor, payload, age_s=max_valid_age / 1000)
 
 
 @pytest.mark.parametrize("sensor,ttl", [("climate", 1000), ("bmp280", 2000)])
@@ -376,7 +401,7 @@ def test_transport_elapsed_expires_ambient_without_consuming_sequence(
         assert heard == []
         assert client.get(url, headers=headers).status_code == 200
         assert len(heard) == 1
-        assert "seq=99" in heard[0][3]
+        _assert_receipt(heard[0], sensor, payload, age_s=(ttl - 1) / 1000)
         assert client.get(url, headers=headers).status_code == 200
         assert len(heard) == 1
 
@@ -410,6 +435,8 @@ def test_unavailable_aux_freshness_clock_preserves_raw_and_sequence(
 
         retry = client.get(url, headers=headers)
         assert retry.status_code == 200 and retry.json() == data
-        assert len(heard) == 1 and "seq=99" in heard[0][3]
+        assert len(heard) == 1
+        assert retry.json()[sensor]["seq"] == 99
+        _assert_receipt(heard[0], sensor, data[sensor], age_s=0.05)
         assert client.get(url, headers=headers).status_code == 200
         assert len(heard) == 1
