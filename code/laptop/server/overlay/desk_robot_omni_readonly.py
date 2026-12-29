@@ -11,6 +11,8 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 
 from desk_robot_voice_intents import (
+    _AUX_SOURCE,
+    _FUEL_MAX_AGE_S,
     _INTENT_RULES,
     RAW_AUX_MAX_AGE_S,
     _advice_only_request,
@@ -29,8 +31,24 @@ from desk_robot_voice_intents import (
 
 PLANNER_SOURCE = "existing_mac_ollama_readonly_route_selection"
 READONLY_BATCH_MAX_AGE_S = 24.0
-SampleDeadline = tuple[float, float, float]
+
+
+@dataclass(frozen=True)
+class SampleDeadline:
+    source_age_s: float
+    started_mono: float
+    started_cont: float | None
+    max_age_s: float
+
+    def fresh(self, now_mono: float, now_cont: float | None) -> bool:
+        return fuel_sample_fresh(
+            self.source_age_s, self.started_mono, self.started_cont,
+            max_age_s=self.max_age_s, now_mono=now_mono, now_cont=now_cont,
+        )
+
+
 SampleEntry = tuple[dict, SampleDeadline]
+_AMBIENT_FIELDS = frozenset({"sht41", "bmp280"})
 
 _VISUAL_FOLLOWUP_START = re.compile(
     r"^(?:and |but )?(?:what (?:about|colou?r|shape|size)|"
@@ -200,27 +218,34 @@ def filter_fresh_facts_for_speech(
     *,
     now_mono: float,
     now_cont: float | None,
+    pressure_only: bool = False,
 ) -> tuple[list[dict], list[SampleDeadline]]:
-    """Keep the unavailable fact even when the gauge was the only requested read."""
+    """Project original timed readings without refreshing their acquisition age."""
     fresh_deadlines: list[SampleDeadline] = []
     filtered: list[dict] = []
     for fact in facts:
         sample = sample_times.get(id(fact))
         if sample is not None and sample[0] is fact:
-            if fuel_sample_fresh(*sample[1], now_mono=now_mono, now_cont=now_cont):
+            if sample[1].fresh(now_mono, now_cont):
                 fresh_deadlines.append(sample[1])
             else:
                 fact = strip_expired_fuel_from_fact(fact)
+        sht = fact.get("sht41")
+        if sht is not None:
+            sample = sample_times.get(id(sht))
+            if (not pressure_only and sample is not None and sample[0] is sht
+                    and sample[1].fresh(now_mono, now_cont)):
+                fresh_deadlines.append(sample[1])
+            else:
+                # A different valid AUX reading can remain available.
+                fact = {key: value for key, value in fact.items() if key != "sht41"}
+                _with_aux_availability(fact)
         bmp = fact.get("bmp280")
         if bmp is not None:
             sample = sample_times.get(id(bmp))
-            fresh = False
-            if sample is not None and sample[0] is bmp:
-                remaining, start, continuous = sample[1]
-                fresh = fuel_sample_fresh(
-                    0, start, continuous, max_age_s=remaining,
-                    now_mono=now_mono, now_cont=now_cont,
-                )
+            fresh = sample is not None and sample[0] is bmp and sample[1].fresh(
+                now_mono, now_cont,
+            )
             if not fresh:
                 fact["bmp280"] = {"available": False}
                 _with_aux_availability(fact)
@@ -228,15 +253,23 @@ def filter_fresh_facts_for_speech(
         for key in raw_keys:
             reading = fact[key]
             sample = sample_times.get(id(reading))
-            if (sample is None or sample[0] is not reading or not fuel_sample_fresh(
-                *sample[1], max_age_s=RAW_AUX_MAX_AGE_S[key],
-                now_mono=now_mono, now_cont=now_cont,
-            )):
+            if (sample is None or sample[0] is not reading
+                    or not sample[1].fresh(now_mono, now_cont)):
                 fact[key] = {"available": False}
         if raw_keys:
             _with_aux_availability(fact)
         filtered.append(fact)
     return filtered, fresh_deadlines
+
+
+def direct_ambient_fields(facts: list[dict]) -> frozenset[str]:
+    """Do not also carry older ambient probes in the auxiliary scene text."""
+    if any(
+        fact.get("source") in {_AUX_SOURCE, "wroom_aux"} or fact.get("route") == "aux-status"
+        for fact in facts
+    ):
+        return _AMBIENT_FIELDS
+    return frozenset()
 
 
 def validate_private_memory_revisions(facts: list[dict]) -> tuple[bool, int | None]:
@@ -415,12 +448,19 @@ def build_grounded_readonly_fact(
         fact = strip_expired_fuel_from_fact(fact)
     fuel_age_ms = tool_receipt_fuel_age_ms(route, result)
     if fuel_age_ms is not None and (route != "aux-status" or "fuel_gauge" in fact):
-        sample_entries.append((fact, (fuel_age_ms / 1000.0, started_mono, started_cont)))
+        sample_entries.append((fact, SampleDeadline(
+            fuel_age_ms / 1000.0, started_mono, started_cont, _FUEL_MAX_AGE_S,
+        )))
     if route == "aux-status":
+        sht = fact.get("sht41")
+        if sht is not None:
+            sample_entries.append((sht, SampleDeadline(
+                sht["age_ms"] / 1000.0, started_mono, started_cont, 1.0,
+            )))
         bmp = fact.get("bmp280")
         if bmp is not None:
             remaining = (2000 - result["bmp280"]["age_ms"]) / 1000
-            sample_entries.append((bmp, (remaining, started_mono, started_cont)))
+            sample_entries.append((bmp, SampleDeadline(0, started_mono, started_cont, remaining)))
         elif "bmp280" in result or _PRESSURE_HINT.search(question):
             fact["bmp280"] = {"available": False}
         readings = requested_raw_aux_readings(question, result)
@@ -428,6 +468,9 @@ def build_grounded_readonly_fact(
             fact[key] = reading
             if "source_age_ms" in reading:
                 sample_entries.append(
-                    (reading, (reading["source_age_ms"] / 1000, started_mono, started_cont))
+                    (reading, SampleDeadline(
+                        reading["source_age_ms"] / 1000, started_mono, started_cont,
+                        RAW_AUX_MAX_AGE_S[key],
+                    ))
                 )
     return fact, sample_entries

@@ -6,7 +6,6 @@ not a second API or a new sensor, memory or motion owner.
 """
 from __future__ import annotations
 
-import re
 import time
 
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -237,23 +236,34 @@ def register_readonly_context_routes(
         # summary through its existing authenticated Mac context endpoint.
         # Neither raw media nor historical SQLite memory enters this view.
         model_timeline = timeline
-        if request.headers.get("x-desk-robot-omit-bmp280") == "1":
-            # The native answer has its own timed pressure fact. Omit just the
-            # duplicate _bmp_cue from this scene, not from the original timeline.
+        # Direct timed AUX facts own ambient values for the native answer.
+        # Omit only their canonical probe segments, never the original timeline.
+        ambient = {
+            "sht41": "SHT41 local temp_centi=",
+            "bmp280": "BMP280 local pressure_pa=",
+        }
+        omitted = tuple(
+            ambient[key] for key in ambient.keys() & set(
+                request.headers.get("x-desk-robot-omit-ambient", "").split(",")
+            )
+        )
+        if omitted:
             model_timeline = []
             for item in timeline:
                 if (item.get("channel") == "tool" and item.get("kind") == "sensor_telemetry"
                         and item.get("source") == "mac_read_only_tool_receipt"
                         and isinstance(item.get("content"), str)):
-                    content = item["content"]
-                    bmp = re.search(
-                        r"(?:^|; )BMP280 local pressure_pa=[0-9]{5,6}, "
-                        r"seq=[0-9]{1,10}, age_ms=[0-9]{1,4}(?=; raw local probe)", content,
-                    )
-                    if bmp:
-                        if not bmp.start():  # Pressure was the only observation.
+                    parts = item["content"].split("; ")
+                    retained = [part for part in parts if not part.startswith(omitted)]
+                    if len(retained) != len(parts):
+                        # The bounded hub summary may clip the last segment or
+                        # suffix. A suffix by itself is not a measurement.
+                        if not retained or (
+                            len(retained) == 1
+                            and "raw local probe, not calibrated".startswith(retained[0])
+                        ):
                             continue
-                        item = {**item, "content": content[:bmp.start()] + content[bmp.end():]}
+                        item = {**item, "content": "; ".join(retained)}
                 model_timeline.append(item)
         model_context = compose_brain_context(
             [], [], model_timeline, requested_tools=requested,
