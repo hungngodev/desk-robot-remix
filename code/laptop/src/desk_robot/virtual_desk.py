@@ -28,8 +28,10 @@ from .dock_timing import DOCK_OBSERVATION_MAX_AGE_MS
 from .expression_policy import simulated_face_state
 from .object_detector import DetectorFrame
 from .private_files import read_private_text, replace_private_text
+from .sensor_event_contract import is_uint
 from .spatial_capture import VerifiedStationaryCapture, capture_stationary_frame
 from .spatial_pose import PoseError, PoseFence, PoseReceipt
+from .tof_optics import CRITICAL_EXPIRY_MS, MIN_SIGNAL_97, SIDE_EXPIRY_MS, validate_optics
 from .transport import HeadError
 from .vision import Detection, SceneChange
 
@@ -57,6 +59,7 @@ _MAX_TOF_MM = 1300
 _MIN_TOF_MM = 30
 _FUEL_CONVERSION_MS = 250  # AccessorySensors::power, MAX17048
 _DOCK_SAMPLE_MS = 100
+CRITICAL_SAMPLE_MS = 33  # TofBus.cpp timing budget, idealized without bus contention.
 _SIDE_SAMPLE_MS = 60  # Minimum distinct acquisition interval in SideRangeEvents.
 _NEC_BURST_MS = 150  # Approximate classic NEC frame and the station 1 quiet gap.
 # Shared with the MuJoCo jaw boxes. Stroke is a synthetic fixture until measured.
@@ -287,6 +290,30 @@ class _Acquisition:
         return count
 
 
+@dataclass(frozen=True, slots=True)
+class _Conversion:
+    at_ms: int
+    mm: int
+    signal_97: int = 64
+    ambient_97: int = 0
+    range_status: int = 11
+
+    def fault(self, lane: int, now: int, *, optical: bool = False) -> str | None:
+        if (self.range_status != 11 or self.signal_97 < MIN_SIGNAL_97
+                or not _MIN_TOF_MM <= self.mm <= _MAX_TOF_MM):
+            return "invalid_sample"
+        # CliffGuard::diagnostic also checks the local geometry. Optical
+        # diagnostics retain chip-valid returns outside this virtual fixture.
+        if not optical:
+            if lane < 4 and abs(self.mm - FLOOR_TOF_HEIGHT_MM) >= 5:
+                return "floor_out_of_range"
+            if lane == 4 and self.mm <= _MIN_TOF_MM:
+                return "front_obstacle"
+        if now - self.at_ms >= (CRITICAL_EXPIRY_MS if lane < 5 else SIDE_EXPIRY_MS):
+            return "stale_sample"
+        return None
+
+
 @dataclass(slots=True)
 class _Instruments:
     boot_id: int
@@ -301,7 +328,20 @@ class _Instruments:
     left_ir: _Acquisition = field(default_factory=_Acquisition)
     right_ir: _Acquisition = field(default_factory=_Acquisition)
     side: _Acquisition = field(default_factory=_Acquisition)
-    sides_mm: list[int] = field(default_factory=list)
+    critical: _Acquisition = field(default_factory=_Acquisition)
+    tof: list[_Conversion | None] = field(default_factory=lambda: [None] * 8)
+    replayed: set[int] = field(default_factory=set)
+    ray_faults: frozenset[int] = frozenset()
+
+    def range_fields(self, now: int, start: int, stop: int, *, optical: bool = False) -> dict:
+        readings = self.tof[start:stop]
+        return {
+            "present_mask": sum(1 << i for i, r in enumerate(readings) if r is not None),
+            "valid_mask": sum(1 << i for i, r in enumerate(readings)
+                              if r and not r.fault(start + i, now, optical=optical)),
+            "mm": [r.mm if r else 0 for r in readings],
+            "age_ms": [min(now - r.at_ms, 0xffffffff) if r else 0 for r in readings],
+        }
 
 
 @dataclass
@@ -341,6 +381,7 @@ class VirtualDeskWorld:
     wheel_stalled: bool = False
     lifted_off_desk: bool = False
     cliff_fault_sensor: int | None = None
+    _cliff_reason: str = field(default="floor_out_of_range", init=False)
     range_fault_lanes: set[int] = field(default_factory=set)
     cell_mv: int = 3950
     soc_centi: int = 8200
@@ -366,8 +407,25 @@ class VirtualDeskWorld:
         samples = self._samples
         if samples.fuel.advance(now, _FUEL_CONVERSION_MS):
             samples.cell_mv, samples.soc_centi = self.cell_mv, self.soc_centi
-        if samples.side.advance(now, _SIDE_SAMPLE_MS):
-            _, samples.sides_mm = self.measure_ranges_mm()
+        critical = samples.critical.advance(now, CRITICAL_SAMPLE_MS)
+        sides = samples.side.advance(now, _SIDE_SAMPLE_MS)
+        changed = samples.ray_faults ^ self.range_fault_lanes
+        if critical or sides or changed:
+            samples.ray_faults = frozenset(self.range_fault_lanes)
+            front, side_mm = self.measure_ranges_mm()
+            if critical:
+                floors = [FLOOR_TOF_HEIGHT_MM if ok else 0 for ok in self.measure_floor_safe()]
+                for i, mm in enumerate(floors):
+                    if i not in samples.replayed:
+                        samples.tof[i] = _Conversion(samples.critical.at_ms, mm)
+            # An injected loss or reconnection affects only that horizontal ray.
+            for ray, mm in enumerate((front, *side_mm)):
+                if ray + 4 in samples.replayed:
+                    continue
+                if ray in changed or (sides if ray else critical):
+                    clock = samples.side if ray else samples.critical
+                    at = now if ray in changed else clock.at_ms
+                    samples.tof[ray + 4] = _Conversion(at, max(mm, 0))
         d = self.dock
         bursts = samples.beacon.advance(now, _NEC_BURST_MS)
         if not d.observing:
@@ -467,14 +525,47 @@ class VirtualDeskWorld:
         self.grip_attached = False
         self.release_object()
 
+    def replay_tof(
+        self, lane: int, *, mm: int | None, signal_97: int = 64,
+        ambient_97: int = 0, range_status: int = 11,
+    ) -> None:
+        """Switch one mux lane to explicit conversions until reset. None disconnects it."""
+        if (not is_uint(lane, 7) or (mm is not None and not is_uint(mm, 65535))
+                or not is_uint(signal_97, 65535) or not is_uint(ambient_97, 65535)
+                or not is_uint(range_status, 15)):
+            raise ValueError("Invalid virtual VL53L0X conversion")
+        self._sample_instruments()
+        # A new healthy sample cannot erase an expired interval.
+        self._enforce_interlocks()
+        self._samples.replayed.add(lane)
+        self._samples.tof[lane] = None if mm is None else _Conversion(
+            self.clock.now_ms, mm, signal_97, ambient_97, range_status,
+        )
+        self._enforce_interlocks()
+
     def _enforce_interlocks(self) -> tuple[bool, str]:
         """Check the body independently of Mac polling. Preserve holding servo PWM."""
         if self.cliff_fault_sensor is None and not self.lifted_off_desk:
             floor = self.measure_floor_safe()
             if not all(floor):
                 self.cliff_fault_sensor = floor.index(False)
+            else:
+                for lane in range(5):
+                    # Live floor geometry is checked above. An injected ray
+                    # dropout remains recoverable via range_fault_lanes below.
+                    live_front = lane == 4 and 0 not in self.range_fault_lanes
+                    if not live_front and lane not in self._samples.replayed:
+                        continue
+                    sample = self._samples.tof[lane]
+                    reason = sample.fault(lane, self.clock.now_ms) if sample else "missing_sample"
+                    if reason:
+                        self.cliff_fault_sensor = lane
+                        self._cliff_reason = reason
+                        break
         if self.cliff_fault_sensor is not None:
-            fault = "floor_out_of_range"
+            fault = self._cliff_reason
+        elif 0 in self.range_fault_lanes:
+            fault = "invalid_sample"
         elif not self.dock.observing:
             fault = "dock_gpio_missing_or_stale"
         elif self.dock.left_seated or self.dock.right_seated or self.dock.contact:
@@ -588,20 +679,40 @@ class VirtualDeskWorld:
             raise ValueError("dt_ms must be a non-negative integer")
         target_ms = self.clock.now_ms + dt_ms
         if self.armed:
+            self._sample_instruments()
             self._enforce_interlocks()
-        if self.armed and any(self.motor):
-            active_dl = self.last_control_ms + BODY_ACTIVE_WHEEL_WATCHDOG_MS
-            # BodyControl ticks before the phase service on each deadline.
-            end_ms = min(target_ms, self.drive_deadline_ms - 1, active_dl - 1)
-            elapsed = max(0, end_ms - self.last_motion_ms)
-            if elapsed > 0:
-                self._advance_wheels(elapsed)
-            self.last_motion_ms = max(self.last_motion_ms, end_ms)
-        self.clock.advance_ms(dt_ms)
-        self._sample_instruments()
-        self._apply_watchdog(self.clock.now_ms)
-        if not self.armed:
-            self.last_motion_ms = self.clock.now_ms
+        # Integrate to each conversion while moving. A sample must describe
+        # its acquisition pose even if a single replay step spans many ticks.
+        while True:
+            now = self.clock.now_ms
+            boundary = target_ms
+            if self.armed and any(self.motor):
+                samples = self._samples
+                deadline = min(
+                    self.drive_deadline_ms, self.last_control_ms + BODY_ACTIVE_WHEEL_WATCHDOG_MS,
+                )
+                for lane in samples.replayed:
+                    sample = samples.tof[lane]
+                    if lane < 5 and sample:
+                        deadline = min(deadline, sample.at_ms + CRITICAL_EXPIRY_MS)
+                boundary = max(now, min(
+                    target_ms, deadline, samples.critical.at_ms + CRITICAL_SAMPLE_MS,
+                    samples.side.at_ms + _SIDE_SAMPLE_MS,
+                ))
+                # BodyControl ticks before the phase service on each deadline.
+                end_ms = min(boundary, deadline - 1)
+                if end_ms > self.last_motion_ms:
+                    self._advance_wheels(end_ms - self.last_motion_ms)
+                    self.last_motion_ms = end_ms
+            self.clock.advance_ms(boundary - now)
+            self._sample_instruments()
+            if self.armed or self._samples.replayed:
+                self._enforce_interlocks()
+            self._apply_watchdog(boundary)
+            if not self.armed:
+                self.last_motion_ms = boundary
+            if boundary == target_ms:
+                return
 
     def floor_sites_mm(self) -> tuple[tuple[float, float], ...]:
         # Default payloads can sweep out to ±47.3 mm in this synthetic rig.
@@ -830,6 +941,7 @@ class VirtualDeskWorld:
         self.wheel_stalled = False
         self.lifted_off_desk = False
         self.cliff_fault_sensor = None
+        self._cliff_reason = "floor_out_of_range"
         self.range_fault_lanes.clear()
         self.obstacles.clear()
         self.dock = DockStation()
@@ -840,6 +952,8 @@ class VirtualDeskWorld:
             }
         else:
             self._seed_default_objects()
+        self._samples = _Instruments(self.body_boot)
+        self._sample_instruments()
 
     def truth_snapshot(self) -> dict[str, object]:
         """Evaluator/owner overhead view — NEVER passed into vision or brain."""
@@ -1207,21 +1321,10 @@ class VirtualDeskHead:
         now_ms = self.world.clock.now_ms
         watchdog_ms = self.world._apply_watchdog(now_ms)
         ready, fault = self.world._enforce_interlocks()
-        front_mm, _ = self.world.measure_ranges_mm()
-        floor = self.world.measure_floor_safe()
-        distances = [
-            FLOOR_TOF_HEIGHT_MM if safe and i != self.world.cliff_fault_sensor else 0
-            for i, safe in enumerate(floor)
-        ] + [max(0, front_mm)]
-        if (not ready or not all(distances)) and self.world.retire_survey is not None:
-            self.world.retire_survey()
         samples = self.world._samples
-        valid_mask = 0
-        side_mm_out = [0, 0, 0]
-        for idx, val in enumerate(samples.sides_mm):
-            if val >= _MIN_TOF_MM:
-                valid_mask |= 1 << idx
-                side_mm_out[idx] = val
+        critical = samples.range_fields(now_ms, 0, 5)
+        if (not ready or critical["valid_mask"] != 31) and self.world.retire_survey is not None:
+            self.world.retire_survey()
         return {
             "robot_id": self.id,
             "provenance_source": self.provenance_source,
@@ -1238,22 +1341,14 @@ class VirtualDeskHead:
                 "settled": True,
             },
             "watchdog_ms": watchdog_ms if self.world.armed else 0,
-            "ranges": {
-                "present_mask": 31,
-                "valid_mask": sum(1 << i for i, mm in enumerate(distances) if mm > 0),
-                "mm": distances,
-                "age_ms": [0] * 5,
-            },
+            "ranges": critical,
             # Share the body epoch without inventing an inertial measurement.
             "imu": {"boot_id": self.world.body_boot, "valid": False},
             "side_ranges": {
                 "provenance_source": self.provenance_source,
                 "boot_id": self.world.body_boot,
-                "present_mask": 7,
-                "valid_mask": valid_mask,
-                "mm": side_mm_out,
-                "age_ms": [now_ms - samples.side.at_ms] * 3,
-                "sample_ms": [samples.side.at_ms & 0xffffffff] * 3,
+                **samples.range_fields(now_ms, 5, 8),
+                "sample_ms": [r.at_ms & 0xffffffff if r else 0 for r in samples.tof[5:]],
                 "motion_certified": False,
             },
             "safety": {
@@ -1267,6 +1362,19 @@ class VirtualDeskHead:
                 ),
             },
         }
+
+    async def optics_status(self) -> dict:
+        self.sync_world()
+        samples = self.world._samples
+        fields = samples.range_fields(self.world.clock.now_ms, 0, 8, optical=True)
+        fields.pop("mm")
+        fields.update(
+            signal_97=[r.signal_97 if r else 0 for r in samples.tof],
+            ambient_97=[r.ambient_97 if r else 0 for r in samples.tof],
+            motor_authorized=False, physical_qualified=False,
+        )
+        result = validate_optics({"robot_id": self.id, "optics": fields}, self.id, elapsed_ms=0)
+        return {**result, "provenance_source": self.provenance_source}
 
     async def pose(self) -> dict[str, object]:
         self.sync_world()

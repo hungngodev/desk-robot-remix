@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from desk_robot.tof_optics import validate_optics
+from desk_robot.virtual_desk import VirtualDeskHead, VirtualDeskWorld
 
 BODY = Path(__file__).resolve().parents[1] / "firmware/body"
 
@@ -75,7 +76,7 @@ int main() {
   using namespace desk_robot;
   if (!check_scan_admission()) return 4;
   if (!check_fault_rotation()) return 5;
-  for (unsigned mm : {0U, 29U, 30U, 31U, 1299U, 1300U, 1301U, 8190U, 65535U}) {
+  for (unsigned mm : {0U, 29U, 30U, 31U, 35U, 39U, 40U, 1299U, 1300U, 1301U, 8190U, 65535U}) {
     CliffConfig config{};
     config.calibrated = true;
     config.freshness_ms = 200;
@@ -83,23 +84,31 @@ int main() {
                                             static_cast<std::uint16_t>(mm)};
     config.front_obstacle_mm = 30;
     config.front_max_mm = 1300;
-    CliffGuard guard;
-    if (guard.configure(config) != (mm >= 30 && mm <= 1300)) return 1;
+    if (CliffGuard::valid_config(config) != (mm >= 30 && mm <= 1300)) return 1;
+    // Virtual fixture only. A valid optical return can still violate its clearance limits.
+    for (auto& floor : config.floor) floor = {31, 39};
     for (unsigned signal : {31U, 32U, 33U}) {
       std::uint8_t raw[12]{};
-      raw[0] = 11U << 3;
       raw[7] = static_cast<std::uint8_t>(signal);
       raw[10] = static_cast<std::uint8_t>(mm >> 8);
       raw[11] = static_cast<std::uint8_t>(mm);
-      const auto decoded = decode_tof_result(raw);
-      if (decoded.distance_mm != mm || decoded.signal_97 != signal ||
-          decoded.accepted != (mm >= 30 && mm <= 1300 && signal >= 32)) return 2;
-      for (unsigned lane = 0; lane < 8; ++lane) {
-        for (unsigned age : {0U, 199U, 200U, 350U, 351U}) {
-          const bool fresh = !range_sample_expired(true, lane < 5, age, 0);
-          if (fresh != (lane < 5 ? age < 200 : age <= 350)) return 3;
-          std::cout << mm << ' ' << signal << ' ' << lane << ' ' << age << ' '
-                    << (decoded.accepted && fresh) << '\n';
+      for (unsigned status : {10U, 11U}) {
+        raw[0] = status << 3;
+        const auto decoded = decode_tof_result(raw);
+        if (decoded.distance_mm != mm || decoded.signal_97 != signal ||
+            decoded.accepted != (mm >= 30 && mm <= 1300 && signal >= 32 && status == 11)) return 2;
+        for (unsigned lane = 0; lane < 8; ++lane) {
+          CliffGuard guard;
+          if (!guard.configure(config)) return 6;
+          if (lane < 5) guard.sample(lane, decoded.distance_mm, decoded.accepted, 0);
+          for (unsigned age : {0U, 199U, 200U, 350U, 351U}) {
+            const bool fresh = !range_sample_expired(true, lane < 5, age, 0);
+            if (fresh != (lane < 5 ? age < 200 : age <= 350)) return 3;
+            const bool optical = decoded.accepted && fresh;
+            const bool range = lane < 5 ? guard.diagnostic(lane, age).valid : optical;
+            std::cout << mm << ' ' << signal << ' ' << lane << ' ' << age << ' '
+                      << status << ' ' << optical << ' ' << range << '\n';
+          }
         }
       }
     }
@@ -108,7 +117,7 @@ int main() {
 '''
 
 
-def test_wroom_optical_wire_boundaries(tmp_path):
+async def test_wroom_optical_wire_boundaries(tmp_path):
     compiler = shutil.which("g++")
     if compiler is None:
         pytest.skip("g++ required for executable WROOM wire parity")
@@ -124,10 +133,25 @@ def test_wroom_optical_wire_boundaries(tmp_path):
         [str(executable)], check=True, capture_output=True, text=True, timeout=30,
     )
     rows = result.stdout.splitlines()
-    assert len(rows) == 9 * 3 * 8 * 5
+    assert len(rows) == 12 * 3 * 2 * 8 * 5
     for row in rows:
-        mm, signal, lane, age, accepted = map(int, row.split())
+        mm, signal, lane, age, status, accepted, range_valid = map(int, row.split())
         mask = 1 << lane
+        world = VirtualDeskWorld()
+        head = VirtualDeskHead("robot-01", world)
+        world.replay_tof(lane, mm=mm, signal_97=signal, range_status=status)
+        world.step(age)
+        observed = (await head.optics_status())["optics"]
+        assert observed["signal_97"][lane] == signal
+        assert observed["age_ms"][lane] == age
+        assert bool(observed["valid_mask"] & mask) == accepted, row
+        assert bool(observed["host_valid_mask"] & mask) == accepted, row
+        group = (await head.status())["ranges" if lane < 5 else "side_ranges"]
+        offset = lane if lane < 5 else lane - 5
+        assert group["age_ms"][offset] == age and group["mm"][offset] == mm
+        assert bool(group["valid_mask"] & (1 << offset)) == range_valid, row
+        if status != 11:
+            continue  # The diagnostic payload cannot reconstruct chip range status.
         optics = {
             "ambient_97": [0] * 8, "signal_97": [0] * 8, "age_ms": [0] * 8,
             "present_mask": mask, "valid_mask": mask if accepted else 0,

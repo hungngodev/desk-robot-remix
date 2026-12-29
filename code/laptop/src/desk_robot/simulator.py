@@ -23,6 +23,7 @@ from .config import Settings, is_local_endpoint
 from .expression_policy import simulated_face_state
 from .proactive_brain import ACTIVE_TOOLS, BrainDecision, ToolCall
 from .speech_adapters import PlaybackReceipt, PlaybackStatus
+from .tof_optics import validate_optics
 from .transport import HeadError
 from .vision import Detection, SceneChange
 
@@ -171,6 +172,16 @@ class SimulatedHead:
             self._stop_motion()
         limit = BODY_ACTIVE_WHEEL_WATCHDOG_MS if any(self._motor) else BODY_IDLE_WATCHDOG_MS
         return limit - (now - self._last_control_ms)
+
+    async def optics_status(self) -> dict:
+        # This image fixture only has classified floor inputs, no raw range conversions.
+        fields = {
+            "present_mask": 0, "valid_mask": 0, "age_ms": [0] * 8,
+            "ambient_97": [0] * 8, "signal_97": [0] * 8,
+            "motor_authorized": False, "physical_qualified": False,
+        }
+        result = validate_optics({"robot_id": self.id, "optics": fields}, self.id, elapsed_ms=0)
+        return {**result, "provenance_source": self.provenance_source}
 
     async def status(self):
         now = round(time.monotonic() * 1000)

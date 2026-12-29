@@ -25,6 +25,7 @@ from .spatial_frames import PlanarTransform, map_odom_transform
 from .spatial_grid import CELL_MM, RangeCellBatch, SpatialGrid
 from .spatial_projection import FloorProjectionCalibration, ProjectionError
 from .virtual_desk import (
+    CRITICAL_SAMPLE_MS,
     DEPTH_PITCH_MM,
     DEPTH_PIXELS,
     FLOOR_TOF_HEIGHT_MM,
@@ -103,6 +104,7 @@ def _projection(calibration: Calibration) -> FloorProjectionCalibration:
 def _healthy(body: dict, robot_id: str) -> bool:
     if not isinstance(body, dict):
         return False
+    max_age = CRITICAL_SAMPLE_MS - 1
     safety = body.get("safety")
     ranges = body.get("ranges")
     return (
@@ -113,10 +115,10 @@ def _healthy(body: dict, robot_id: str) -> bool:
         and isinstance(ranges, dict) and ranges.get("present_mask") == 31
         and ranges.get("valid_mask") == 31
         and all(
-            _valid_lane_reading(ranges, lane, 5, max_age_ms=0) == FLOOR_TOF_HEIGHT_MM
+            _valid_lane_reading(ranges, lane, 5, max_age_ms=max_age) == FLOOR_TOF_HEIGHT_MM
             for lane in range(4)
         )
-        and _valid_lane_reading(ranges, 4, 5, max_age_ms=0) is not None
+        and _valid_lane_reading(ranges, 4, 5, max_age_ms=max_age) is not None
     )
 
 
