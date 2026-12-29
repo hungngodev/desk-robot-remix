@@ -283,10 +283,8 @@ def _resolve_runtime_and_settings(
     return active_runtime, active_settings, memory
 
 
-def _default_character(robot: RobotConfig | None) -> str:
-    if robot is None:
-        return ""
-    return str(getattr(robot, "persona", "") or "")
+def _default_behavior(robot: RobotConfig | None) -> tuple[str, tuple[str, ...]]:
+    return (robot.persona, robot.preferences) if robot is not None else ("", ())
 
 
 def register_pet_routes(
@@ -321,7 +319,7 @@ def register_pet_routes(
         if configured:
             for robot in configured:
                 profile = await _run_memory(
-                    memory.get_effective_behavior, robot.id, _default_character(robot),
+                    memory.get_effective_behavior, robot.id, *_default_behavior(robot),
                 )
                 items.append({
                     "robot_id": robot.id,
@@ -345,7 +343,7 @@ def register_pet_routes(
         _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
         robot = _require_robot(active_settings, memory, robot_id)
         profile = await _run_memory(
-            memory.get_effective_behavior, robot_id, _default_character(robot),
+            memory.get_effective_behavior, robot_id, *_default_behavior(robot),
         )
         habits = await _run_memory(memory.list_habits, robot_id)
         active_intents = await _run_memory(
@@ -437,7 +435,7 @@ def register_pet_routes(
             memory.get_behavior_revision, robot_id, outcome.revision,
         )
         current_profile = await _run_memory(
-            memory.get_effective_behavior, robot_id, _default_character(robot),
+            memory.get_effective_behavior, robot_id, *_default_behavior(robot),
         )
         return {
             "robot_id": robot_id,
@@ -539,7 +537,7 @@ def register_pet_routes(
         if store.get(selection_id) is not entry:
             raise HTTPException(410, "Review selection revoked during read")
         current_profile = await _run_memory(
-            memory.get_effective_behavior, sel_robot, _default_character(robot),
+            memory.get_effective_behavior, sel_robot, *_default_behavior(robot),
         )
         # Settings reads can race revocation, forgetting or the retention deadline.
         latest = await _run_memory(memory.get_outcome, sel_robot, sel_outcome)
@@ -644,12 +642,13 @@ def register_pet_routes(
         active_runtime, active_settings, memory = _resolve_runtime_and_settings(
             app, runtime, settings,
         )
-        _require_robot(active_settings, memory, robot_id)
+        robot = _require_robot(active_settings, memory, robot_id)
         try:
             profile = await _run_memory(
                 memory.undo_behavior_revision,
                 robot_id,
                 request.target_revision,
+                *_default_behavior(robot),
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
@@ -1015,7 +1014,7 @@ def register_pet_routes(
         _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
         robot = _require_robot(active_settings, memory, robot_id)
         profile = await _run_memory(
-            memory.get_effective_behavior, robot_id, _default_character(robot),
+            memory.get_effective_behavior, robot_id, *_default_behavior(robot),
         )
         return {
             "robot_id": robot_id,
@@ -1032,7 +1031,7 @@ def register_pet_routes(
         )
         robot = _require_robot(active_settings, memory, robot_id)
         current = await _run_memory(
-            memory.get_effective_behavior, robot_id, _default_character(robot),
+            memory.get_effective_behavior, robot_id, *_default_behavior(robot),
         )
         constraints = BehaviorConstraints(
             backoff_enabled=request.backoff_enabled,
