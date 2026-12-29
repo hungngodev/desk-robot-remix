@@ -822,6 +822,13 @@ class ActiveToolRegistry:
             try:
                 outcome = await task
             except asyncio.CancelledError:
+                # A caller can cancel after the child returned a real receipt,
+                # before the await resumes. Preserve only an accepted result;
+                # the turn owner propagates caller cancellation after accounting.
+                if task.done() and not task.cancelled() and task.exception() is None:
+                    completed = task.result()
+                    if isinstance(completed, ToolResult) and turn_state.accept_result(completed):
+                        results.append(completed)
                 break
             if turn_state.accept_result(outcome):
                 results.append(outcome)
