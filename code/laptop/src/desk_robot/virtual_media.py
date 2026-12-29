@@ -64,6 +64,7 @@ class _RobotMediaState:
     mic_epoch: int = 1
     source_epoch: int = 1
     desk_view_revision: int = 0
+    desk_frame: VirtualFrame | None = None
     capture_active: bool = False
     latest_frame: VirtualFrame | None = None
     faults: dict[str, str | None] = field(
@@ -119,7 +120,7 @@ class VirtualMediaHub:
         mic_enabled: bool = True,
     ) -> None:
         self.mic_changed = None
-        initial_source: MediaSource = "virtual_desk" if camera_enabled else "none"
+        initial_source: MediaSource = "virtual_desk"
         self._states: dict[str, _RobotMediaState] = {
             rid: _RobotMediaState(
                 camera_enabled=bool(camera_enabled),
@@ -168,7 +169,7 @@ class VirtualMediaHub:
 
     def desk_epoch(self, robot_id: str) -> int | None:
         st = self._state(robot_id)
-        if st.source == "virtual_desk" and st.camera_enabled and st.faults["camera"] is None:
+        if st.source != "none":
             return st.source_epoch
         return None
 
@@ -177,7 +178,31 @@ class VirtualMediaHub:
 
     def retire_desk_view(self, robot_id: str) -> None:
         # An owner edit changes current visual evidence, not the camera source.
-        self._state(robot_id).desk_view_revision += 1
+        st = self._state(robot_id)
+        st.desk_view_revision += 1
+        st.desk_frame = None
+        if st.source == "virtual_desk":
+            st.latest_frame = None
+
+    def record_desk_view(self, robot_id: str, pixels: bytes, epoch: int) -> VirtualFrame:
+        """Only the in-process renderer can provide virtual geometry evidence."""
+        if self.desk_epoch(robot_id) != epoch:
+            raise ValueError("Stale virtual desk epoch")
+        width, height = _validate_jpeg(pixels)
+        frame = VirtualFrame(
+            robot_id, "virtual_desk", epoch, time.monotonic(), width, height, pixels,
+        )
+        st = self._state(robot_id)
+        st.desk_frame = frame
+        if st.source == "virtual_desk" and st.camera_enabled:
+            st.latest_frame = frame
+        return frame
+
+    def current_frame(self, robot_id: str, frame: VirtualFrame) -> bool:
+        st = self._state(robot_id)
+        if frame.source == "virtual_desk" and frame is st.desk_frame:
+            return frame.source_epoch == self.desk_epoch(robot_id)
+        return self.latest_frame(robot_id) is frame
 
     def set_source(self, robot_id: str, source: MediaSource) -> dict[str, object]:
         if type(source) is not str or source not in _VALID_MEDIA_SOURCES:
@@ -250,7 +275,7 @@ class VirtualMediaHub:
             jpeg_bytes=bytes(jpeg_bytes),
         )
         st.latest_frame = frame
-        st.capture_active = True
+        st.capture_active = source == "webcam"
         return frame
 
     def latest_frame(self, robot_id: str) -> VirtualFrame | None:
@@ -267,10 +292,10 @@ class VirtualMediaHub:
         if candidate is None:
             return False
         return (
-            st.camera_enabled
-            and st.faults["camera"] is None
+            candidate.robot_id == robot_id
             and candidate.source == "virtual_desk"
             and candidate.source_epoch == st.source_epoch
+            and self.current_frame(robot_id, candidate)
         )
 
     def ingest_audio_chunk(
@@ -332,6 +357,7 @@ class VirtualMediaHub:
             else None
         )
         return {
+            "virtual_desk_available": self.desk_epoch(robot_id) is not None,
             "camera_enabled": st.camera_enabled,
             "camera_capture_active": st.capture_active and st.camera_enabled and (
                 st.faults["camera"] is None

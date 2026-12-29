@@ -685,10 +685,12 @@ async def _current_input_state(client, operator):
 
 
 async def _assert_synthetic_input_admission(client, headers, state):
-    media = state["media"]
+    media = (await client.post(
+        _PERMISSION_UI + "/media/source", headers=headers, json={"source": "webcam"},
+    )).json()
     frame = await client.post(
         _PERMISSION_UI + "/media/frame", headers=headers, json={
-            "source": "virtual_desk", "expected_epoch": media["source_epoch"],
+            "source": "webcam", "expected_epoch": media["source_epoch"],
             "jpeg_base64": base64.b64encode(_make_jpeg()).decode(),
         },
     )
@@ -1280,6 +1282,11 @@ def test_http_media_endpoints_validate_and_isolate_webcam_frame(tmp_path, monkey
         )
         assert ok.status_code == 200
         assert ok.json()["can_locate_on_virtual_desk"] is False
+        forged = client.post(
+            "/v1/pet/robot-01/media/frame", headers=headers,
+            json={"source": "virtual_desk", "jpeg_base64": base64.b64encode(_make_jpeg()).decode()},
+        )
+        assert forged.status_code == 422
 
 
 @pytest.mark.parametrize(
@@ -1770,3 +1777,41 @@ def test_launch_terminates_only_session_started_processes(tmp_path, monkeypatch)
     cli._terminate_managed_procs([started])
     assert started.terminated is True
     assert already.terminated is False
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_desk_look_does_not_consume_or_replace_webcam(tmp_path, enabled):
+    rid = "robot-01"
+    settings = _virtual_settings(tmp_path)
+    settings.camera_enabled = enabled
+    settings.pet_autostart_enabled = False
+    rt = Runtime(settings, chat=SimulatedChat(), speaker=SimulatedSpeaker())
+    try:
+        hub = rt.virtual_media
+        webcam = None
+        if enabled:
+            hub.set_source(rid, "webcam")
+            webcam = hub.ingest_frame(rid, _make_jpeg(), source="webcam")
+        turn_state = rt.pet.turn_states[rid]
+        turn_state.on_human_speech_onset()
+        turn = InteractionTurn(
+            rid, turn_state.generation, "human", "Check the game", is_directed=True,
+        )
+        registry = build_active_tool_registry(rt.pet, rid)
+        call = ToolCall("game", "look", {"view": "virtual_desk", "focus": "red keys"},
+                        turn_state.generation)
+        result, = await registry.execute_batch(
+            [call], turn, turn_state, endpoint_url=settings.model_endpoint_url,
+        )
+        assert result.ok and result.data["captured"] and result.data["detected"]
+        assert result.data["source"] == "virtual_desk"
+        assert result.data["can_locate_on_virtual_desk"]
+        assert hub.latest_frame(rid) is webcam
+        assert hub.status(rid)["camera_capture_active"] is enabled
+        if webcam is not None:
+            assert not hub.can_locate_on_virtual_desk(rid, webcam)
+        hub.set_camera_enabled(rid, False)
+        with pytest.raises(PermissionError):
+            hub.ingest_frame(rid, _make_jpeg(), source="webcam")
+    finally:
+        await rt.close()

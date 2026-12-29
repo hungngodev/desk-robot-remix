@@ -2346,7 +2346,7 @@ async def test_ui_look_uses_corrected_target_in_same_turn(tmp_path, monkeypatch,
             assert state["active_target"] == "blue keys" and state["motion_enabled"] is False
 
 
-async def test_camera_switch_retires_observations_and_stops_background_desk_reads(
+async def test_camera_switch_retires_old_observations_but_keeps_simulated_vision(
     tmp_path, monkeypatch,
 ):
     from desk_robot import pet_camera
@@ -2382,12 +2382,15 @@ async def test_camera_switch_retires_observations_and_stops_background_desk_read
             media.set_source(rid, source)
             state.enabled = True
             await pet._observe(rid, state.generation)
-        assert observed == ["virtual_desk"]
+        assert observed == ["webcam", "virtual_desk"]
         assert not pet._camera_generation_current(rid, old)
+        prior = pet._sync_visual_generation(rid)
         media.set_camera_enabled(rid, False)
         state.enabled = True
         await pet._observe(rid, state.generation)
-        assert observed == ["virtual_desk"]
+        assert observed == ["webcam", "virtual_desk", "virtual_desk"]
+        assert not pet._camera_generation_current(rid, prior)
+        assert not media.status(rid)["camera_capture_active"]
 
 
 async def test_change_virtual_body_retires_pose_turn_audio_and_motion(tmp_path, monkeypatch):

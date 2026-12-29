@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import base64
 import binascii
-import contextlib
 import html
 import secrets
 import time
@@ -158,7 +157,7 @@ class _UIMediaSourcePayload(BaseModel):
 
 class _UIMediaFramePayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    source: Literal["virtual_desk", "webcam"]
+    source: Literal["webcam"]
     jpeg_base64: str = Field(min_length=4, max_length=3_000_000)
     expected_epoch: int | None = Field(default=None, strict=True, ge=1)
 
@@ -1116,12 +1115,11 @@ def register_virtual_ui_routes(
             if act == "reset" and st.get("source") == "virtual_desk":
                 # An explicit world reset retires evidence from the old virtual scene.
                 st = media.set_source(robot_id, "virtual_desk")
-            if st.get("source") == "virtual_desk" and st.get("camera_enabled"):
+            if media.desk_epoch(robot_id) is not None:
                 jpeg = world.render_pet_camera()
-                if prior_view is not None and prior_view != jpeg:
+                if act == "reset" or (prior_view is not None and prior_view != jpeg):
                     media.retire_desk_view(robot_id)
-                with contextlib.suppress(PermissionError, ValueError):
-                    media.ingest_frame(robot_id, jpeg, source="virtual_desk")
+                media.record_desk_view(robot_id, jpeg, st["source_epoch"])
         return {
             "ok": True, "robot_id": robot_id, "desk": world.truth_snapshot(),
             "pet_enabled": rt.pet.states[robot_id].enabled,

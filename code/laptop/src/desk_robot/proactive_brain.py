@@ -108,6 +108,14 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
         "parameters": {
             "type": "object",
             "properties": {
+                "view": {
+                    "type": "string",
+                    "enum": ["selected", "virtual_desk", "webcam"],
+                    "description": (
+                        "Use virtual_desk for a game, webcam for real surroundings in "
+                        "simulation, or selected for the current camera. Never mix locations."
+                    ),
+                },
                 "focus": {
                     "type": ["string", "null"],
                     "maxLength": 80,

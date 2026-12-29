@@ -1007,6 +1007,9 @@ def build_active_tool_registry(
         turn_gen = turn.turn_generation
         source_epoch = None
         desk_view_revision = None
+        requested_view = call.arguments.get("view", "selected")
+        if requested_view != "selected" and not host.settings.virtual_interactive:
+            raise RuntimeError("observation_unavailable")
         virtual_media = getattr(host, "virtual_media", None)
         session_current = (state_bag or {}).get("session_valid")
         grant = host.settings.camera_consent_generation
@@ -1034,7 +1037,11 @@ def build_active_tool_registry(
                 vst = vm.status(
                     robot_id, vision_model=getattr(host.settings, "vision_model", ""),
                 )
-                if not vst["camera_available"] or (
+                available = (
+                    vst["virtual_desk_available"]
+                    if desk_view_revision is not None else vst["camera_available"]
+                )
+                if not available or (
                     source_epoch is not None and vst["source_epoch"] != source_epoch
                 ):
                     return False
@@ -1079,7 +1086,15 @@ def build_active_tool_registry(
                 robot_id, vision_model=host.settings.local_vision_model,
             )
             source_epoch = vstatus["source_epoch"]
-            if not vstatus["camera_available"] or vstatus["source"] == "none":
+            selected = vstatus["source"] if requested_view == "selected" else requested_view
+            head = host.heads.get(robot_id)
+            onboard = selected == "virtual_desk" and getattr(
+                head, "provenance_source", None,
+            ) == "virtual"
+            if not (
+                vstatus["virtual_desk_available"] if onboard else
+                vstatus["camera_available"] and selected == vstatus["source"] and selected != "none"
+            ):
                 return {
                     "source": "none",
                     "target": focus or None,
@@ -1088,20 +1103,14 @@ def build_active_tool_registry(
                     "can_locate_on_virtual_desk": False,
                     "verified_motion": False,
                 }
-            if vstatus["source"] == "virtual_desk":
+            if selected == "virtual_desk":
                 desk_view_revision = virtual_media.desk_view_revision(robot_id)
             vframe = virtual_media.latest_frame(robot_id)
-            head = host.heads.get(robot_id)
-            if (
-                vstatus["source"] == "virtual_desk"
-                and getattr(head, "provenance_source", None) == "virtual"
-            ):
+            if onboard:
                 pixels = await head.snapshot()
                 if not _look_permitted():
                     raise RuntimeError("camera_consent_revoked_or_superseded")
-                vframe = virtual_media.ingest_frame(
-                    robot_id, pixels, source="virtual_desk", expected_epoch=source_epoch,
-                )
+                vframe = virtual_media.record_desk_view(robot_id, pixels, source_epoch)
             if vframe is None and (
                 host.settings.virtual_interactive or vstatus["source"] == "webcam"
             ):
@@ -1150,7 +1159,7 @@ def build_active_tool_registry(
                     return (
                         _look_permitted()
                         and host.scene is scene
-                        and virtual_media.latest_frame(robot_id) is vframe
+                        and virtual_media.current_frame(robot_id, vframe)
                         and virtual_media.status(
                             robot_id, vision_model=host.settings.local_vision_model,
                         )["vision_available"]
@@ -1174,7 +1183,7 @@ def build_active_tool_registry(
                         raise RuntimeError("observation_unavailable")
                     if isinstance(description, str):
                         result["description"] = description.strip()[:400]
-                if not _look_permitted() or virtual_media.latest_frame(robot_id) is not vframe:
+                if not _look_permitted() or not virtual_media.current_frame(robot_id, vframe):
                     raise RuntimeError("camera_consent_revoked_or_superseded")
                 _remember_visual_check()
                 return result

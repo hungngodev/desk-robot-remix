@@ -167,7 +167,7 @@ class MediaSourceRequest(BaseModel):
 
 class MediaFrameRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    source: Literal["virtual_desk", "webcam"]
+    source: Literal["webcam"]
     jpeg_base64: str = Field(min_length=4, max_length=3_000_000)
     expected_epoch: int | None = Field(default=None, strict=True, ge=1)
 

@@ -537,7 +537,7 @@ async def test_body_swap_twice_preserves_identity_and_virtual_ui_desk_routes(
         after_epoch = (await get_json(f"{ui}/state"))["media"]["source_epoch"]
         assert after_epoch > media_epoch
         late = await client.post(f"{ui}/media/frame", headers=csrf, json={
-            "source": "virtual_desk", "jpeg_base64": old_frame, "expected_epoch": media_epoch,
+            "source": "webcam", "jpeg_base64": old_frame, "expected_epoch": media_epoch,
         })
         assert late.status_code == 422 and "Stale media source epoch" in late.text
         # A delayed retired head must not alias the saved game layout.
