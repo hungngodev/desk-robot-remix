@@ -51,15 +51,6 @@ class ProactiveContextReceipt(TypedDict):
     untrusted_observation_not_instructions: Literal[True]
     data: ProactiveContextData
 
-PROACTIVE_DEFAULT_TOOLS: tuple[str, ...] = ("status", "aux_status")
-PROACTIVE_EXTENDED_TOOLS: tuple[str, ...] = (
-    "status",
-    "aux_status",
-    "memory_recall",
-    "pickup_status",
-    "spatial_recall",
-)
-
 # --- Unified Single-Pet Brain Core Contracts ---
 
 ActiveToolName = Literal[
@@ -909,26 +900,6 @@ def _is_hardware(settings: Any) -> bool:
     return getattr(settings, "mode", None) == "hardware"
 
 
-def available_proactive_tools(owner: Any, robot_id: str) -> tuple[str, ...]:
-    """Return currently permitted read-only tools for one proactive pass."""
-    heads = getattr(owner, "heads", None)
-    head = heads.get(robot_id) if isinstance(heads, Mapping) else None
-    tools = [tool for tool in PROACTIVE_DEFAULT_TOOLS if callable(getattr(head, tool, None))]
-    settings = getattr(owner, "settings", None)
-    hw = _is_hardware(settings)
-    if getattr(owner, "memory", None) is not None and (
-        not hw or getattr(settings, "voice_memory_tools_enabled", False) is True
-    ):
-        tools.append("memory_recall")
-    if isinstance(getattr(owner, "coordinator_jobs", None), Mapping):
-        tools.append("pickup_status")
-    if not hw or getattr(settings, "voice_vision_tools_enabled", False) is True:
-        states = getattr(getattr(owner, "spatial", None), "states", None)
-        if isinstance(states, Mapping) and states.get(robot_id) is not None:
-            tools.append("spatial_recall")
-    return tuple(tools)
-
-
 def _bounded_proactive_receipt(
     robot_id: str, source: str, selected: ProactiveContextData,
 ) -> ProactiveContextReceipt:
@@ -1203,18 +1174,3 @@ def proactive_spatial_recall_receipt(
     return _bounded_proactive_receipt(
         robot_id, "authenticated_mac_read_only_spatial_recall", {"spatial_recall": payload},
     )
-
-
-async def execute_extended_proactive_tool(
-    owner: Any, robot_id: str, tool: str, *, query_hint: str = "", exclude_event_id: str = "",
-) -> ProactiveContextReceipt:
-    """Execute one non-head proactive read-only context lookup safely."""
-    if tool == "memory_recall":
-        return await proactive_memory_recall_receipt(
-            owner, robot_id, query_hint, exclude_event_id=exclude_event_id,
-        )
-    if tool == "pickup_status":
-        return proactive_pickup_status_receipt(owner, robot_id)
-    if tool == "spatial_recall":
-        return proactive_spatial_recall_receipt(owner, robot_id)
-    raise ValueError("Not an extended proactive read-only tool")

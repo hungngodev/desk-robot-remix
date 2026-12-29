@@ -143,7 +143,7 @@ def test_targeted_voice_recall_ranks_full_curated_notebook(settings, tokens, fil
     from functools import partial
 
     from desk_robot.api import create_app
-    from desk_robot.proactive_brain import execute_extended_proactive_tool
+    from desk_robot.proactive_brain import proactive_memory_recall_receipt
 
     settings.voice_memory_tools_enabled = settings.fleet_text_sharing_enabled = True
     owner, peer = [robot.id for robot in settings.robots]
@@ -175,7 +175,7 @@ def test_targeted_voice_recall_ranks_full_curated_notebook(settings, tokens, fil
         question = "What is the campus contact name?"
         runtime = client.app.state.runtime
         proactive = client.portal.call(partial(
-            execute_extended_proactive_tool, runtime.pet, owner, "memory_recall",
+            proactive_memory_recall_receipt, runtime.pet, owner,
             query_hint=question,
         ))
         assert proactive["data"]["memory_recall"]["selected_core_fact"] == older
@@ -206,7 +206,7 @@ def test_voice_and_proactive_recall_match_explicit_favourite_colour(settings, to
     from functools import partial
 
     from desk_robot.api import create_app
-    from desk_robot.proactive_brain import execute_extended_proactive_tool
+    from desk_robot.proactive_brain import proactive_memory_recall_receipt
 
     settings = settings.model_copy(update={"robots": settings.robots[:1]})
     settings.voice_memory_tools_enabled = True
@@ -236,8 +236,8 @@ def test_voice_and_proactive_recall_match_explicit_favourite_colour(settings, to
                 assert row["summary"] == observation
                 assert row["kind"] == "object"
             proactive = client.portal.call(partial(
-                execute_extended_proactive_tool, client.app.state.runtime.pet,
-                robot, "memory_recall", query_hint=question,
+                proactive_memory_recall_receipt, client.app.state.runtime.pet,
+                robot, query_hint=question,
             ))
             assert proactive["data"]["memory_recall"]["selected_core_fact"] == expected
 
@@ -479,7 +479,7 @@ def test_recall_wrappers_leave_initial_topic_words_intact(settings, tokens, ques
     from functools import partial
 
     from desk_robot.api import create_app
-    from desk_robot.proactive_brain import execute_extended_proactive_tool
+    from desk_robot.proactive_brain import proactive_memory_recall_receipt
 
     settings.voice_memory_tools_enabled = True
     robot = settings.robots[0].id
@@ -495,7 +495,7 @@ def test_recall_wrappers_leave_initial_topic_words_intact(settings, tokens, ques
         response = client.get(f"/v1/pet/{robot}/voice-context", params={"query": question})
         assert response.status_code == 200
         receipt = client.portal.call(partial(
-            execute_extended_proactive_tool, runtime.pet, robot, "memory_recall",
+            proactive_memory_recall_receipt, runtime.pet, robot,
             query_hint=question,
         ))
         for data, key in ((response.json(), "memories"), (receipt["data"]["memory_recall"], "episodes")):

@@ -219,7 +219,7 @@ def test_earlier_today_does_not_add_a_day_filter_when_unqualified_or_negated(que
 async def test_explicit_earlier_today_does_not_recall_yesterday_or_future(
     settings, tokens, load_overlay, monkeypatch,
 ):
-    from desk_robot.proactive_brain import execute_extended_proactive_tool
+    from desk_robot.proactive_brain import proactive_memory_recall_receipt
 
     intents = load_overlay("desk_robot_voice_intents")
     _, midnight = yesterday_local_window(time.time())
@@ -263,8 +263,8 @@ async def test_explicit_earlier_today_does_not_recall_yesterday_or_future(
             )
             assert api.status_code == 200
             records = api.json()
-            receipt = await execute_extended_proactive_tool(
-                runtime.pet, robot, "memory_recall", query_hint=question,
+            receipt = await proactive_memory_recall_receipt(
+                runtime.pet, robot, query_hint=question,
             )
             recalled = receipt["data"]["memory_recall"]
             actual[question] = (records, recalled)

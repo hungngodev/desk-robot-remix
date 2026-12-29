@@ -14,10 +14,7 @@ from desk_robot.conversation import Conversation
 from desk_robot.memory import MemoryStore
 from desk_robot.multimodal import MultimodalOrchestrator
 from desk_robot.pet import PetController
-from desk_robot.proactive_brain import (
-    execute_extended_proactive_tool,
-    proactive_memory_recall_receipt,
-)
+from desk_robot.proactive_brain import proactive_memory_recall_receipt
 from desk_robot.room_station import RoomObservation, fresh_room_summary
 from desk_robot.simulator import SimulatedChat, SimulatedScene, SimulatedSpeaker
 from desk_robot.vision import SceneChange
@@ -413,8 +410,8 @@ async def test_current_tap_does_not_displace_identical_historical_recall(tmp_pat
             assert loaded is not None
             assert "I observed: Someone has tapped me (" in loaded[1].recent
         else:
-            receipt = await execute_extended_proactive_tool(
-                pet, robot, "memory_recall", query_hint=tap.description,
+            receipt = await proactive_memory_recall_receipt(
+                pet, robot, query_hint=tap.description,
                 exclude_event_id=current_id,
             )
             ids = {item["event_id"] for item in receipt["data"]["memory_recall"]["episodes"]}

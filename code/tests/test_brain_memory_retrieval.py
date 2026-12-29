@@ -827,7 +827,7 @@ def test_voice_recall_own_firsthand_not_crowded_out_by_peer_reports(
     from types import SimpleNamespace
 
     from desk_robot.multimodal import CameraFrameHub
-    from desk_robot.proactive_brain import execute_extended_proactive_tool
+    from desk_robot.proactive_brain import proactive_memory_recall_receipt
 
     settings.memory_dir = tmp_path
     settings.voice_memory_tools_enabled = True
@@ -873,7 +873,7 @@ def test_voice_recall_own_firsthand_not_crowded_out_by_peer_reports(
 
         def proactive_episodes():
             receipt = client.portal.call(partial(
-                execute_extended_proactive_tool, runtime.pet, "robot-02", "memory_recall",
+                proactive_memory_recall_receipt, runtime.pet, "robot-02",
                 query_hint=query or "",
             ))
             return receipt["data"]["memory_recall"]["episodes"]
@@ -1083,7 +1083,7 @@ def test_search_isolates_malformed_persisted_sqlite_rows_and_preserves_provenanc
 def test_capped_recall_keeps_distinct_numbered_locations(settings, tokens, entrypoint):
     from functools import partial
 
-    from desk_robot.proactive_brain import execute_extended_proactive_tool
+    from desk_robot.proactive_brain import proactive_memory_recall_receipt
 
     settings.voice_memory_tools_enabled = True
     headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
@@ -1111,7 +1111,7 @@ def test_capped_recall_keeps_distinct_numbered_locations(settings, tokens, entry
         def recall(query):
             if entrypoint == "proactive":
                 receipt = client.portal.call(partial(
-                    execute_extended_proactive_tool, runtime.pet, "robot-01", "memory_recall",
+                    proactive_memory_recall_receipt, runtime.pet, "robot-01",
                     query_hint=query,
                 ))
                 return receipt["data"]["memory_recall"]["episodes"]
@@ -1179,7 +1179,7 @@ def test_capped_recall_keeps_distinct_numbered_locations(settings, tokens, entry
 def test_explicit_english_location_survives_adjacent_time_words(settings, tokens, entrypoint):
     from functools import partial
 
-    from desk_robot.proactive_brain import execute_extended_proactive_tool
+    from desk_robot.proactive_brain import proactive_memory_recall_receipt
 
     settings.voice_memory_tools_enabled = True
     robot = "robot-01"
@@ -1197,7 +1197,7 @@ def test_explicit_english_location_survives_adjacent_time_words(settings, tokens
         def recalled(query):
             if entrypoint == "proactive":
                 receipt = client.portal.call(partial(
-                    execute_extended_proactive_tool, runtime.pet, robot, "memory_recall",
+                    proactive_memory_recall_receipt, runtime.pet, robot,
                     query_hint=query,
                 ))
                 rows = receipt["data"]["memory_recall"]["episodes"]
