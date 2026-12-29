@@ -146,7 +146,8 @@ jobs:
         run: |
           uv python install 3.11
           uv sync --extra dev --python 3.11 --locked
-      - name: Restore pinned Xiaozhi server fixture
+      - &restore_server_fixture
+        name: Restore pinned Xiaozhi server fixture
         working-directory: code
         run: |
           mkdir -p upstream
@@ -272,16 +273,7 @@ jobs:
       - name: Test real OpenCV calibration and dock perception
         working-directory: code
         run: uv run --no-sync pytest -q tests/test_calibrate_dock_camera.py tests/test_dock_vision.py
-      - name: Restore pinned Xiaozhi server fixture
-        working-directory: code
-        run: |
-          mkdir -p upstream
-          mkdir upstream/xiaozhi-esp32-server
-          git init upstream/xiaozhi-esp32-server
-          git -C upstream/xiaozhi-esp32-server remote add origin https://github.com/xinnan-tech/xiaozhi-esp32-server.git
-          git -C upstream/xiaozhi-esp32-server fetch --depth=1 origin d9c2e8c5d92627b670dec57d72a07a4226a410a3
-          git -C upstream/xiaozhi-esp32-server checkout --detach FETCH_HEAD
-          test "$(git -C upstream/xiaozhi-esp32-server rev-parse HEAD)" = "d9c2e8c5d92627b670dec57d72a07a4226a410a3"
+      - *restore_server_fixture
       - name: Restore pinned Xiaozhi device firmware fixture
         working-directory: code
         run: |
