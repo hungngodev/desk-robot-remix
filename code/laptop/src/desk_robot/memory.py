@@ -1043,7 +1043,8 @@ class MemoryStore:
         with self._connect(robot, initializing=True) as db:
             # Serialize canonical DDL, triggers and the FTS rebuild.
             db.execute("BEGIN IMMEDIATE")
-            self._initialize_episode_tables(db, robot)
+            self._bind_database_identity(db, robot)
+            self._initialize_episode_tables(db)
             self._initialize_provenance_tables(db)
             self._initialize_deletion_fence(db)
             self._initialize_mutation_tables(db)
@@ -1083,7 +1084,8 @@ class MemoryStore:
                     None if mic is None else bool(mic),
                 )
 
-    def _initialize_episode_tables(self, db: sqlite3.Connection, robot: str) -> None:
+    @staticmethod
+    def _initialize_episode_tables(db: sqlite3.Connection) -> None:
         # A deny-only safety budget, separate from recallable memories.
         db.execute(
             """CREATE TABLE IF NOT EXISTS dock_retry_budget (
@@ -1115,7 +1117,6 @@ class MemoryStore:
                          access_count INTEGER NOT NULL DEFAULT 1
                        )"""
         )
-        self._bind_database_identity(db, robot)
 
     @staticmethod
     def _initialize_provenance_tables(db: sqlite3.Connection) -> None:
@@ -1495,37 +1496,29 @@ class MemoryStore:
 
     @staticmethod
     def _bind_database_identity(db: sqlite3.Connection, robot_id: str) -> None:
-        """Bind the database to its pet inside the existing schema transaction."""
-        already_bound = db.execute(
+        """Bind only a fresh schema; verify existing ownership before any DDL."""
+        if db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_identity'"
-        ).fetchone() is not None
-        db.execute(
-            """CREATE TABLE IF NOT EXISTS memory_identity (
-                 singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-                 robot_id TEXT NOT NULL
-               )"""
-        )
-        identity = db.execute(
-            "SELECT robot_id FROM memory_identity WHERE singleton=1"
-        ).fetchone()
-        if identity is None:
-            if already_bound:
+        ).fetchone() is None:
+            if db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is not None:
                 raise ValueError("Private memory database identity unavailable")
-            # Legacy filenames are the only identity for core-only stores.
-            # At least reject a legacy episode whose provenance contradicts
-            # that filename before adopting the existing database.
-            if db.execute(
-                """SELECT 1 FROM memories WHERE
-                   (witnessed=1 AND source_robot<>?) OR
-                   (witnessed=0 AND source_robot=?) LIMIT 1""",
-                (robot_id, robot_id),
-            ).fetchone() is not None:
-                raise ValueError("Legacy memory provenance disagrees with robot identity")
+            db.execute(
+                """CREATE TABLE memory_identity (
+                     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                     robot_id TEXT NOT NULL
+                   )"""
+            )
             db.execute(
                 "INSERT INTO memory_identity(singleton,robot_id) VALUES (1,?)",
                 (robot_id,),
             )
-        elif identity != (robot_id,):
+            return
+        identity = db.execute(
+            "SELECT robot_id FROM memory_identity WHERE singleton=1"
+        ).fetchone()
+        if identity is None:
+            raise ValueError("Private memory database identity unavailable")
+        if identity != (robot_id,):
             raise ValueError("Private memory database identity mismatch")
 
     @contextmanager

@@ -559,17 +559,17 @@ def test_sqlite_existing_wal_reader_retains_committed_snapshot(tmp_path):
         assert db.execute("SELECT value FROM core_facts").fetchone() == ("checkers",)
 
 
-def test_initialization_keeps_legacy_write_seal_private_and_durable(tmp_path, monkeypatch):
-    import sqlite3
-    from contextlib import closing
-
+def test_initialization_revalidates_current_write_seal_privately(tmp_path, monkeypatch):
     import desk_robot.memory as memory_module
 
+    monkeypatch.setattr(memory_module, "_MAX_DELETED_EPISODE_IDS", 4)
+    initial = MemoryStore(tmp_path, ["pet1", "pet2"])
+    for event_id in ("one", "two"):
+        initial.forget_episode("pet1", event_id)
+    with initial._connect("pet1") as db:
+        assert db.execute("SELECT writes_sealed FROM deletion_fence_guard").fetchone() == (0,)
+        assert db.execute("SELECT COUNT(*) FROM deleted_episode_ids").fetchone() == (2,)
     monkeypatch.setattr(memory_module, "_MAX_DELETED_EPISODE_IDS", 2)
-    path = tmp_path / "pet1.sqlite3"
-    with closing(sqlite3.connect(path)) as db, db:
-        db.execute("CREATE TABLE deleted_episode_ids (event_id TEXT PRIMARY KEY)")
-        db.executemany("INSERT INTO deleted_episode_ids VALUES (?)", [("one",), ("two",)])
 
     for _ in range(2):
         store = MemoryStore(tmp_path, ["pet1", "pet2"])
