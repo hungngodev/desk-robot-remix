@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from desk_robot.api import create_app
+from desk_robot.api_memory_mutations import create_memory_mutation_owner
 from desk_robot.brain_arbiter import PRIORITY_HUMAN_SPEECH
 from desk_robot.config import RobotConfig, Settings
 from desk_robot.conversation import Conversation
@@ -512,7 +513,10 @@ async def test_directed_recall_search_inherits_corrected_target(tmp_path, case):
         app = FastAPI()
         app.state.operator_token = token = "o" * 40
         runtime = SimpleNamespace(settings=settings, memory=memory, pet=pet)
-        register_pet_routes(app, runtime, None, settings=settings)
+        register_pet_routes(
+            app, runtime, None, settings=settings,
+            apply_mutation=create_memory_mutation_owner(app, settings),
+        )
         async with (
             httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as local,
             httpx.AsyncClient(
