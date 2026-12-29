@@ -540,7 +540,8 @@ async def test_external_sound_age_at_each_proactive_handoff(
         pet = runtime.pet
         hardware_policy = settings.model_copy(update={
             "mode": "hardware", "voice_vision_tools_enabled": False,
-            "voice_memory_tools_enabled": False, "mic_enabled": mic_enabled,
+            # Only the SQLite delay case should be allowed to read projects.
+            "voice_memory_tools_enabled": stage == "sqlite", "mic_enabled": mic_enabled,
         })
         pet.settings = runtime.conversation.settings = hardware_policy
         runtime.multimodal = MultimodalOrchestrator(
