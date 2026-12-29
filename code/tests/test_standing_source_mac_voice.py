@@ -113,9 +113,15 @@ async def test_sound_report_cannot_substitute_for_sight(tmp_path, tokens, monkey
         api = f"/v1/pet/{voice.rid}"
         (await user.post(api + "/start")).raise_for_status()
         await until(lambda: rt.pet.states[voice.rid].last_safety_ready is True)
+        query = "whistle" if trigger == "sound" else "red keys"
+        if trigger == "visual":
+            from desk_robot.api_native_omni_routes import parse_spoken_reminder
+
+            trigger, query, _ = parse_spoken_reminder(
+                "Remind me when you see red keys to pack them"
+            )
         created = await user.post(api + "/reminders", json={
-            "scope": "private", "trigger_kind": trigger,
-            "trigger_query": "whistle" if trigger == "sound" else "red keys",
+            "scope": "private", "trigger_kind": trigger, "trigger_query": query,
             "message": MESSAGE,
         })
         intent_id = created.raise_for_status().json()["id"]

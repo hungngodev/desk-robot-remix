@@ -35,6 +35,7 @@ from .memory import (
     voice_recall_local_window,
     voice_recall_scope,
 )
+from .sensor_event_contract import VISUAL_EVENT_KINDS
 
 
 class CoreMemoryRequest(BaseModel):
@@ -558,7 +559,7 @@ def _voice_context_payload(robot_id, memory_revision, core, curated, records, qu
                          and entry.source_robot == robot_id)
                         or (entry.kind in ("heard_human", "peer_utterance")
                             and entry.witnessed is False and entry.source_robot != robot_id)
-                        or (entry.kind in ("person", "hand", "key", "candy", "object", "scene")
+                        or (entry.kind in VISUAL_EVENT_KINDS
                             and entry.witnessed is (entry.source_robot == robot_id))
                     )
                 ) else {}),

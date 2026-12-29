@@ -13,6 +13,7 @@ from typing import Literal, NamedTuple, NotRequired, TypedDict, TypeGuard
 from .json_strict import is_finite_number as is_finite_number
 from .sleep_clock import is_valid_clock_sample, validate_elapsed_with_sleep
 
+VISUAL_EVENT_KINDS = frozenset({"person", "hand", "key", "candy", "object", "scene"})
 SOUND_EVENT_KINDS = frozenset({"sound_clap", "whistle"})
 EXTERNAL_SOUND_REPORT = "external_sound_report"
 SENSOR_CURRENT_MAX_AGE_S = 8.0

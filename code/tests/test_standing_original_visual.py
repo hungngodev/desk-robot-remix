@@ -161,7 +161,7 @@ async def test_actual_camera_one_source_and_peer(tmp_path, monkeypatch, busy):
             for rid, message in [(A, MESSAGE_A), (B, MESSAGE_B)]:
                 await action(rid, {"action": "set_occluded", "name": "red keys", "occluded": True})
                 await action(
-                    rid, {"action": "move_object", "name": "red keys", "x_mm": 355, "y_mm": 300}
+                    rid, {"action": "move_object", "name": "red keys", "x_mm": 400, "y_mm": 300}
                 )
                 assert not await rt.coordinator.vision.detect(
                     await rt.coordinator.heads[rid].snapshot(), "red keys"

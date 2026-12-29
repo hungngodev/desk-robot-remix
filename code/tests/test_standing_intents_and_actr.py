@@ -16,13 +16,14 @@ from standing_cue_fixture import seed_witness
         ("scene", "virtual", True, {"virtual"}),
         ("touch_tap", "virtual", False, {"virtual"}),
         ("scene", None, True, {"observation", "visual", "camera", "object_seen"}),
+        ("key", None, True, {"observation", "visual", "camera", "object_seen", "key"}),
         ("touch_tap", None, False, {"observation", "touch_tap"}),
         ("whistle", EXTERNAL_SOUND_REPORT, False, {"observation", "sound", "whistle"}),
         ("whistle", None, False, set()),
         ("whistle", EXTERNAL_SOUND_REPORT, True, set()),
         ("scene", EXTERNAL_SOUND_REPORT, False, set()),
         ("scene", "unknown", True, set()),
-        ("virtual", None, True, {"observation", "visual", "camera", "object_seen"}),
+        ("virtual", None, True, set()),
         ("scene", ..., True, set()),
         ("scene", None, False, set()),
     ],
@@ -34,7 +35,7 @@ def test_automatic_source_at_insert_and_claim(tmp_path, kind, source, camera, al
         store.create_standing_intent(rid, trigger, "keys", "Pack them.")
         for trigger in (
             "observation", "virtual", "visual", "camera", "object_seen",
-            "touch_tap", "sound", "whistle", "sound_clap",
+            "touch_tap", "sound", "whistle", "sound_clap", "key",
         )
     ]
     receipt = store.remember_observation(

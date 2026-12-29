@@ -134,7 +134,7 @@ async def test_revised_target_not_eligible_from_old_camera_source(tmp_path, monk
 
         try:
             await action({"action": "set_occluded", "name": "red keys", "occluded": True})
-            await action({"action": "move_object", "name": "red keys", "x_mm": 355, "y_mm": 300})
+            await action({"action": "move_object", "name": "red keys", "x_mm": 400, "y_mm": 300})
             assert not await rt.coordinator.vision.detect(
                 await rt.coordinator.heads[RID].snapshot(), "red keys"
             )

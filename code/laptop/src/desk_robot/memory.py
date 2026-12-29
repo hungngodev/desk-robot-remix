@@ -41,6 +41,7 @@ from .sensor_event_contract import (
     EXTERNAL_SOUND_REPORT,
     PHYSICAL_INITIATIVE_KINDS,
     SOUND_EVENT_KINDS,
+    VISUAL_EVENT_KINDS,
 )
 
 _EVENT_ID = re.compile(r"[A-Za-z0-9_-]{1,96}\Z")
@@ -87,14 +88,13 @@ def _reminder_trigger_kinds(source: str | None, kind: str, camera: bool) -> set[
         return generic | {"sound", kind} if kind in SOUND_EVENT_KINDS and not camera else set()
     if source not in ("head", "virtual") or kind in SOUND_EVENT_KINDS:
         return set()
-    body = kind in PHYSICAL_INITIATIVE_KINDS
-    if (body and camera) or (not body and not camera):
-        return set()  # A body event and a camera receipt are distinct producers.
-    if source == "virtual":
-        return {"virtual"}
     if camera:
-        return generic | {"visual", "camera", "object_seen"}
-    return generic | {kind}
+        if kind not in VISUAL_EVENT_KINDS:
+            return set()
+        generic.update(("visual", "camera", "object_seen"))
+    elif kind not in PHYSICAL_INITIATIVE_KINDS:
+        return set()
+    return {"virtual"} if source == "virtual" else generic | {kind}
 
 
 # Submitted speech remains an outcome diagnostic, not proof of playback.

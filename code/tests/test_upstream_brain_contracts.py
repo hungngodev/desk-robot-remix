@@ -679,7 +679,7 @@ def test_omni_heard_privacy_revocation_and_spoken_reminders(tmp_path, monkeypatc
     assert parse_spoken_reminder(
         "Hey Mochi, remind me when you see the keys to lock the door",
         robot_name="Mochi", fleet_names=("Yuzu",),
-    ) == ("observation", "the keys", "lock the door")
+    ) == ("visual", "the keys", "lock the door")
     assert parse_spoken_reminder(
         'Remind me to "buy milk"', robot_name="Mochi", fleet_names=("Yuzu",),
     ) is None

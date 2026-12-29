@@ -26,6 +26,7 @@ from .sensor_event_contract import (
     DIRECT_INTERACTION_KINDS,
     SOUND_EVENT_KINDS,
     TOUCH_EVENT_KINDS,
+    VISUAL_EVENT_KINDS,
     is_uint,
     touch_burst_summary,
 )
@@ -235,7 +236,7 @@ def memory_provenance_label(entry: Memory) -> str:
         # inconsistent witnessed flag cannot convert it into direct hearing,
         # physical playback evidence, or this pet's own camera observation.
         return f"{entry.source_robot} sent (peer; playback unverified)"
-    if entry.kind in {"person", "hand", "key", "candy", "object", "scene"}:
+    if entry.kind in VISUAL_EVENT_KINDS:
         # The robot witnessed a camera frame, NOT the truth of a local VLM
         # classification. Keep uncertainty across local and peer memory.
         local = entry.witnessed and entry.source_robot == entry.robot_id

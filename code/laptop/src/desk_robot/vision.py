@@ -18,6 +18,7 @@ from PIL import Image
 
 from .json_strict import loads_strict, make_finite_float_parser
 from .scene_motion import consistent_change_mask, registered_scene_change_mask, scene_change_mask
+from .sensor_event_contract import VISUAL_EVENT_KINDS
 
 _MAX_RECURRING_REGIONS = 64
 
@@ -651,8 +652,7 @@ class OllamaScene:
         kind, summary, confidence = (
             value.get("kind"), value.get("description"), value.get("confidence")
         )
-        if (type(kind) is not str
-                or kind not in {"person", "hand", "key", "candy", "object", "scene"}):
+        if type(kind) is not str or kind not in VISUAL_EVENT_KINDS:
             return None
         if not valid_visual_text(summary, 5, 180):
             return None

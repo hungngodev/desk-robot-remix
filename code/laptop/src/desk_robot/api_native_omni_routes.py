@@ -145,7 +145,7 @@ def parse_spoken_reminder(
             if raw_msg and raw_msg.strip(" .,!")
             else f"Remind you when I see {query}"[:240]
         )
-        return ("observation", query, message)
+        return ("visual", query, message)
     task = _SPOKEN_REMINDER_TASK_RE.fullmatch(body)
     if task is not None:
         detail = " ".join(task.group("message").split()).strip(" .,!")[:240]
