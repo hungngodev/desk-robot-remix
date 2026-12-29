@@ -338,18 +338,18 @@ _OPTIONAL_CASES = [
 
 
 @pytest.mark.parametrize(
-    "optional,targets,status_pct,retire_aux,reply,model_delay,synth_delay,spoken",
+    "optional,case_name,targets,status_pct,retire_aux,reply,model_delay,synth_delay,spoken",
     [
-        pytest.param(False, *case[1:], id="directed-" + case[0])
+        pytest.param(False, *case, id="directed-" + case[0])
         for case in _CLAIM_CASES
     ] + [
-        pytest.param(True, *case[1:], id="optional-" + case[0])
+        pytest.param(True, *case, id="optional-" + case[0])
         for case in _CLAIM_CASES + _OPTIONAL_CASES
         if case[3] != "failed"  # Existing optional failure ends this read-only request.
     ],
 )
 async def test_current_head_claims_use_exact_source_and_original_deadline(
-    tmp_path, tokens, monkeypatch, optional, targets, status_pct, retire_aux,
+    tmp_path, tokens, monkeypatch, optional, case_name, targets, status_pct, retire_aux,
     reply, model_delay, synth_delay, spoken,
 ):
     plays = asyncio.Queue()
@@ -436,13 +436,16 @@ async def test_current_head_claims_use_exact_source_and_original_deadline(
             assert [row["call_id"] for row in model_rows] == [
                 f"{target}-{index}" for index, target in enumerate(targets)
             ]
+            expected_text = reply if spoken else ""
+            if not optional and case_name == "fuel-expired":
+                expected_text = "No current battery reading."
             if not optional:
-                assert result["text"] == (reply if spoken else "")
+                assert result["text"] == expected_text
                 assert not result["motor_authorized"]
             texts = [row["text"] for row in rt.conversation.speaker.spoken]
-            assert texts == ([reply] if spoken else [])
-            assert (clip in done) is spoken
-            assert synthesis == ([reply] if spoken or synth_delay else [])
+            assert texts == ([expected_text] if expected_text else [])
+            assert (clip in done) is bool(expected_text)
+            assert synthesis == ([expected_text or reply] if expected_text or synth_delay else [])
         finally:
             for task in (work, clip):
                 if not task.done():
