@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Literal
 from urllib.parse import urlparse
 
+import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -28,6 +29,8 @@ from .config import Settings
 from .expression_policy import derive_expression_style
 from .proactive_brain import InteractionTurn
 from .simulator import LocalVirtualSpeaker
+from .speech_adapters import ModelDecisionError
+from .streamed_ollama import OllamaStreamProviderError
 
 UI_SESSION_COOKIE = "desk_robot_ui_session"
 UI_CSRF_HEADER = "x-desk-robot-ui-csrf"
@@ -387,7 +390,15 @@ def _render_ui_html(
       headers: {{ 'Content-Type': 'application/json', 'X-Desk-Robot-UI-CSRF': csrf }},
       body: JSON.stringify(body || {{}}),
     }});
-    if (!res.ok) throw new Error(`HTTP ${{res.status}}`);
+    if (!res.ok) {{
+      if (path === '/turn' && res.status === 503) {{
+        const error = await res.json().catch(() => null);
+        if (error?.detail === 'Model backend unavailable') {{
+          throw new Error('Model backend unavailable. Check the configured model and try again.');
+        }}
+      }}
+      throw new Error(`HTTP ${{res.status}}`);
+    }}
     return res.json();
   }}
 
@@ -895,10 +906,13 @@ def register_virtual_ui_routes(
             is_directed=True,
             source_event_id=event_id,
         )
-        decision = await rt.pet.run_brain_turn(
-            robot_id, turn,
-            session_valid=(lambda: _mic_current(robot_id, epoch)) if epoch is not None else None,
-        )
+        try:
+            decision = await rt.pet.run_brain_turn(
+                robot_id, turn,
+                session_valid=(lambda: _mic_current(robot_id, epoch)) if epoch is not None else None,
+            )
+        except (ModelDecisionError, OllamaStreamProviderError, httpx.HTTPError) as exc:
+            raise HTTPException(503, "Model backend unavailable") from exc
         return {
             "robot_id": robot_id,
             "event_id": event_id,
