@@ -4061,6 +4061,7 @@ class MemoryStore:
         outcome: str,
         feedback: str | None = None,
         outcome_id: str | None = None,
+        confirmed_style_role: str | None = None,
         now: float | None = None,
     ) -> InteractionOutcome:
         self._require_robot(robot_id)
@@ -4075,6 +4076,14 @@ class MemoryStore:
         clean_outcome = self._bound_metadata_str(outcome, _MAX_OUTCOME_LEN, "outcome")
         if not clean_action or not clean_outcome:
             raise ValueError("chosen_action and outcome must be nonempty")
+        if confirmed_style_role is not None and (
+            event_id is None or clean_action != "speak" or clean_outcome != "spoken"
+            or type(confirmed_style_role) is not str
+            or confirmed_style_role not in {
+                "human", "observation", "initiative", "pet", "tool", "event",
+            }
+        ):
+            raise ValueError("Confirmed response style requires an event-linked speech outcome")
         clean_feedback = (
             None
             if feedback is None
@@ -4089,11 +4098,13 @@ class MemoryStore:
         )
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
-            if event_id is not None and db.execute(
-                "SELECT 1 FROM deleted_episode_ids WHERE event_id=?",
-                (event_id,),
-            ).fetchone() is not None:
-                raise ValueError("Event was forgotten")
+            if event_id is not None:
+                if db.execute(
+                    "SELECT 1 FROM deleted_episode_ids WHERE event_id=?",
+                    (event_id,),
+                ).fetchone() is not None:
+                    raise ValueError("Event was forgotten")
+                self._require_unsealed_event_write(db)
             db.execute(
                 "DELETE FROM interaction_outcomes WHERE robot_id=? AND created_at < ?",
                 (robot_id, cutoff),
@@ -4114,7 +4125,16 @@ class MemoryStore:
                      FROM interaction_outcomes WHERE id=?""",
                 (resolved_id,),
             ).fetchone()
-        assert row is not None
+            assert row is not None
+            if confirmed_style_role is not None:
+                self._write_habit(
+                    db, robot_id, "last_response_style",
+                    json.dumps(
+                        {"role": confirmed_style_role, "outcome": clean_outcome},
+                        separators=(",", ":"),
+                    ),
+                    "confirmed_outcome", ts, event_id,
+                )
         return self._outcome_from_row(row)
 
     def list_outcomes(
