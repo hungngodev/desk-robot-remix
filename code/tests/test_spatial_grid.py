@@ -65,6 +65,8 @@ def test_floor_unsafe_is_independent_and_overrides_free():
 
 @pytest.mark.parametrize("bad", [
     {"kind": "obstacle_clear", "lane": 5},
+    {"kind": "floor_supported", "lane": 8},
+    {"kind": "obstacle_clear", "lane": 9},
     {"kind": "floor_supported", "lane": 4},
     {"kind": "jpeg_free", "lane": 4},
     {"kind": "apriltag_clear", "lane": 4},

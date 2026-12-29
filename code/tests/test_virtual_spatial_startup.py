@@ -1,0 +1,280 @@
+"""Real virtual pet profile, no injected pose, map, envelope or safe cells."""
+
+import asyncio
+import time
+from pathlib import Path
+
+import pytest
+from desk_robot import controller, runtime, spatial_runtime, virtual_desk, virtual_spatial
+from desk_robot.config import load_settings
+from desk_robot.proactive_brain import BrainDecision, InteractionTurn, ToolCall
+from desk_robot.runtime import Runtime
+from desk_robot.virtual_desk import DeskObstacle
+
+ROBOT = "robot-01"
+
+
+@pytest.fixture(autouse=True)
+def clock(monkeypatch):
+    class Clock:
+        now = time.monotonic()
+
+        def monotonic(self):
+            return self.now
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+    clock = Clock()
+
+    class Timing:
+        def __getattr__(self, name):
+            return getattr(asyncio, name)
+
+        async def sleep(self, delay):
+            clock.now += delay
+            await asyncio.sleep(0)
+
+    for module in (runtime, virtual_desk, virtual_spatial, spatial_runtime, controller):
+        monkeypatch.setattr(module, "time", clock)
+    monkeypatch.setattr(virtual_desk, "asyncio", Timing())
+    monkeypatch.setattr(virtual_spatial, "asyncio", Timing())
+    monkeypatch.setattr(spatial_runtime, "continuous_monotonic", clock.monotonic)
+    return clock
+
+
+async def launch(tmp_path, backend):
+    if backend == "mujoco":
+        pytest.importorskip("mujoco")
+    settings = load_settings(
+        Path(__file__).resolve().parents[1] / "config" / "virtual-pet.toml",
+        overrides={
+            "memory_dir": tmp_path / "memory", "trials_file": tmp_path / "trials.csv",
+            "virtual_world": backend, "pet_autostart_enabled": False,
+        },
+    )
+    return await Runtime.create(settings)
+
+
+@pytest.mark.parametrize("backend", ["desk", "mujoco"])
+@pytest.mark.parametrize("target", ["goal", "red keys", "stalled", "brain"])
+async def test_virtual_profile_starts_unmapped_then_measures_a_step(
+    tmp_path, backend, monkeypatch, target, clock,
+):
+    rt = await launch(tmp_path, backend)
+    try:
+        head = rt.coordinator.heads[ROBOT]
+        state = rt.spatial.state(ROBOT)
+        assert not rt.settings.robot(ROBOT).motion_enabled and state.grid is None
+        assert (await head.status())["ranges"]["valid_mask"] == 31
+        await rt.apply_owner_permissions(ROBOT, camera_enabled=True, motion_enabled=True)
+        assert state.grid is not None and state.grid.anchored, state.invalidated_reason
+        assert state.map_to_odom and state.viewpoints and state.floor_projection
+        start, heading = rt.spatial.localized_pose_cell_heading(ROBOT, state.last_navigation_pose)
+        assert heading == 0
+        goal = start[0] + 1, start[1]
+        counts = rt.spatial.grid_summary(ROBOT)["cell_counts"]
+        assert counts["unknown"] > counts["safe"] > 0
+        assert state.grid.state(*goal, now_us=rt.spatial.now_us()) == "safe"
+        assert not any(cmd.startswith("drive ") for cmd in head.commands)
+        head.world.set_wheel_stall(target == "stalled")
+        clock.now += 0.01
+        initial_x = head.world.x_mm
+
+        class Clock:
+            def __getattr__(self, name):
+                return getattr(asyncio, name)
+
+            async def sleep(self, delay):
+                if delay == 0.05:
+                    clock.now += delay
+                else:
+                    await asyncio.Event().wait()
+
+        monkeypatch.setattr(controller, "asyncio", Clock())
+        if target == "brain":
+            class Planner:
+                async def decide(self, context, tools, *, turn_generation):
+                    if context.get("tool_results"):
+                        return BrainDecision(action="silence")
+                    return BrainDecision(action="tool", tool_calls=(
+                        ToolCall("see", "look", {"focus": "red keys"}),
+                        ToolCall("go", "approach", {"target": "red keys", "max_steps": 1}),
+                    ))
+
+            pet = rt.pet
+            pet.conversation.chat = Planner()
+            pet.states[ROBOT].enabled = True
+            old_anchor = state.anchor_id
+            clock.now += 301
+            await pet._touch_from_body(ROBOT, pet.states[ROBOT].generation)
+            assert state.anchor_id != old_anchor and state.grid.anchored
+            result = await pet.run_brain_turn(ROBOT, InteractionTurn(
+                ROBOT, 0, "human", "Look for and approach the red keys.", is_directed=True,
+            ))
+            look, approach = result.tool_results
+            assert look["data"]["detected"], look
+            assert approach["data"]["dispatched"] and not approach["verified_motion"], approach
+            job = rt.coordinator.jobs[approach["data"]["job_id"]]
+            assert ROBOT not in rt.coordinator.permits
+        else:
+            await rt.coordinator.operator_arm(ROBOT)
+            request = {"label": target} if target == "red keys" else {"goal": goal}
+            job = rt.coordinator.navigate(ROBOT, **request, max_steps=1)
+        await rt.coordinator.tasks[job.id]
+        if target == "stalled":
+            assert job.state == "failed" and "progress" in job.error, job.error
+            assert not any(head.world.motor) and head.world.x_mm == initial_x
+            assert state.map_to_odom is None
+            return
+        assert job.state == "succeeded", job.error
+        assert job.result["final_cell"] == goal
+        if target in {"red keys", "brain"}:
+            assert job.result["target_observed"] and not job.result["arrived"], job.result
+        else:
+            assert job.result["arrived"]
+        assert 10 <= head.world.x_mm - initial_x < 30
+        assert not any(head.world.motor)
+    finally:
+        await rt.close()
+
+
+@pytest.mark.parametrize("backend", ["desk", "mujoco"])
+async def test_lost_evidence_never_yields_free_floor(tmp_path, backend):
+    rt = await launch(tmp_path, backend)
+    try:
+        head = rt.coordinator.heads[ROBOT]
+        world = head.world
+        state = rt.spatial.state(ROBOT)
+        await rt.apply_owner_permissions(ROBOT, camera_enabled=False, motion_enabled=True)
+        assert state.grid is None
+        world.range_fault_lanes.add(0)
+        await rt.apply_owner_permissions(ROBOT, camera_enabled=True)
+        assert state.map_to_odom is None
+        world.range_fault_lanes.clear()
+        world.add_obstacle(DeskObstacle("wall", 393, 290, 20, 20))
+        await rt.spatial.observe_virtual_desk(ROBOT, head)
+        assert state.map_to_odom is not None
+        start, heading = rt.spatial.localized_pose_cell_heading(ROBOT, state.last_navigation_pose)
+        goal = start[0] + 1, start[1]
+
+        def route():
+            return rt.spatial.plan_navigation(ROBOT, start=start, heading=heading, goal=goal)[0]
+
+        assert route().status == "rejected"
+        world.remove_obstacle("wall")
+        await rt.spatial.observe_virtual_desk(ROBOT, head)
+        assert route().status == "planned"
+        world.move_object("red keys", 393, 300)
+        assert route().status == "rejected"
+        await rt.spatial.observe_virtual_desk(ROBOT, head)
+        assert route().status == "rejected"
+        world.set_lifted(True)
+        assert state.map_to_odom is None
+        assert not state.viewpoints
+        assert not head.commands
+    finally:
+        await rt.close()
+
+
+@pytest.mark.parametrize("backend", ["desk", "mujoco"])
+async def test_supported_floor_cannot_be_inferred_from_clear_rays(tmp_path, backend):
+    rt = await launch(tmp_path, backend)
+    try:
+        head = rt.coordinator.heads[ROBOT]
+        head.world.width_mm = 430
+        assert all(head.world.measure_floor_safe())
+        await rt.apply_owner_permissions(ROBOT, camera_enabled=True, motion_enabled=True)
+        summary = rt.spatial.grid_summary(ROBOT)
+        assert summary["source"] == "virtual_local_depth" and not summary["dock_localized"]
+        assert summary["blocked_reason"] == "no_supported_forward_step"
+        assert not summary["physical_acceptance_pass"] and not summary["motor_authorized"]
+        state = rt.spatial.state(ROBOT)
+        start, heading = rt.spatial.localized_pose_cell_heading(ROBOT, state.last_navigation_pose)
+        route, _, _ = rt.spatial.plan_navigation(
+            ROBOT, start=start, heading=heading, goal=(start[0] + 1, start[1]),
+        )
+        assert route.status == "rejected"
+    finally:
+        await rt.close()
+
+
+async def test_survey_retires_with_source_origin_boot_and_stop(tmp_path, clock):
+    rt = await launch(tmp_path, "desk")
+    try:
+        head = rt.coordinator.heads[ROBOT]
+        await rt.apply_owner_permissions(ROBOT, camera_enabled=True, motion_enabled=True)
+        state = rt.spatial.state(ROBOT)
+        first_epoch = state.epoch
+        await rt.spatial.observe_virtual_desk(ROBOT, head)
+        assert first_epoch == state.epoch
+        clock.now += 5.1
+        assert rt.spatial.grid_summary(ROBOT)["cell_counts"].get("safe", 0) == 0
+        await rt.spatial.observe_virtual_desk(ROBOT, head)
+        assert state.epoch > first_epoch and state.viewpoints
+        rt.virtual_media.set_source(ROBOT, "none")
+        assert rt.spatial.state(ROBOT).map_to_odom is None
+        rt.virtual_media.set_source(ROBOT, "virtual_desk")
+        await rt.spatial.observe_virtual_desk(ROBOT, head)
+        assert state.map_to_odom and state.viewpoints
+        head.world.set_lifted(True)
+        head.world.set_lifted(False)
+        # First receipt of a different origin retires the old fence.
+        await rt.spatial.observe_virtual_desk(ROBOT, head)
+        assert state.map_to_odom is None
+        await rt.spatial.observe_virtual_desk(ROBOT, head)
+        assert state.origin_id == str(head.world.origin) and state.viewpoints
+        await rt.coordinator.stop(ROBOT)
+        assert state.map_to_odom is None and not state.viewpoints
+        new_world = rt.replace_virtual_body(ROBOT)
+        assert not rt.settings.robot(ROBOT).motion_enabled
+        await rt.spatial.observe_virtual_desk(ROBOT, head)
+        assert state.map_to_odom is None
+        await rt.apply_owner_permissions(ROBOT, motion_enabled=True)
+        assert state.body_boot == new_world.body_boot and state.camera_boot == new_world.head_boot
+        assert state.viewpoints
+        assert not rt.spatial.plan_navigation(
+            ROBOT, start=state.viewpoints[0].cell, heading=0, label="red keys",
+        )[0].cells
+    finally:
+        await rt.close()
+
+
+@pytest.mark.parametrize("fault", ["camera", "boot", "missing_pixel", "old_depth", "shape"])
+async def test_survey_rejects_changes_and_missing_measurements(tmp_path, clock, monkeypatch, fault):
+    rt = await launch(tmp_path, "desk")
+    try:
+        head = rt.coordinator.heads[ROBOT]
+        original = head.depth_frame
+
+        def depth():
+            sample = original()
+            if fault == "camera":
+                rt.virtual_media.report_fault(ROBOT, "camera", "interrupted")
+            elif fault == "boot":
+                head.world.head_boot += 1
+            elif fault == "missing_pixel":
+                pixels = list(sample.depth_mm)
+                pixels[virtual_desk.DEPTH_PIXELS.index((0, 0))] = None
+                return virtual_desk.VirtualDepthFrame(
+                    sample.sample_us, sample.received_us, tuple(pixels),
+                )
+            elif fault == "old_depth":
+                clock.now += 1
+            elif fault == "shape":
+                return virtual_desk.VirtualDepthFrame(
+                    sample.sample_us, sample.received_us, sample.depth_mm[:-1],
+                )
+            return sample
+
+        monkeypatch.setattr(head, "depth_frame", depth)
+        await rt.apply_owner_permissions(ROBOT, camera_enabled=True, motion_enabled=True)
+        state = rt.spatial.state(ROBOT)
+        assert not state.viewpoints and not head.commands
+        if fault == "missing_pixel":
+            start, _ = rt.spatial.localized_pose_cell_heading(ROBOT, state.last_navigation_pose)
+            assert state.grid.state(*start, now_us=rt.spatial.now_us()) == "unknown"
+        else:
+            assert state.map_to_odom is None
+    finally:
+        await rt.close()

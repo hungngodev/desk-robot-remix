@@ -72,6 +72,10 @@ class _Cell:
 class SpatialGrid:
     """A bounded single-origin spatial evidence cache, not a safety layer."""
 
+    # Physical admission is limited to the WROOM lanes. A virtual rig can
+    # identify independent additional channels without impersonating lane 4.
+    _extra_channels: frozenset[tuple[int, str]] = frozenset()
+
     def __init__(self, robot_id: str, body_boot: int, origin_id: str,
                  anchor_id: str, calibration_id: str, width: int, height: int,
                  *, epoch: int = 0, ttl_us: int = 1_000_000):
@@ -135,7 +139,7 @@ class SpatialGrid:
                 or batch.calibration_id != self.calibration_id
                 or batch.geometry_qualified is not True
                 or type(batch.kind) is not str
-                or type(batch.lane) is not int or not 0 <= batch.lane <= 7
+                or type(batch.lane) is not int
                 or type(batch.sequence) is not int or not 1 <= batch.sequence <= 0xffffffff
                 or type(batch.sample_us) is not int or not 1 <= batch.sample_us < (1 << 63)
                 or type(batch.received_us) is not int
@@ -148,7 +152,10 @@ class SpatialGrid:
             raise GridEvidenceError("Invalid grid source, calibration, timestamp, or cell")
         if len(set(batch.cells)) != len(batch.cells):
             raise GridEvidenceError("Invalid grid source, calibration, timestamp, or cell")
-        if batch.kind in _FLOOR_KINDS:
+        if not 0 <= batch.lane <= 7:
+            if (batch.lane, batch.kind) not in self._extra_channels:
+                raise GridEvidenceError("Invalid grid source, calibration, timestamp, or cell")
+        elif batch.kind in _FLOOR_KINDS:
             if batch.lane > 3:
                 raise GridEvidenceError("Only downward ToF may update floor support")
         elif batch.kind in _OBSTACLE_WEIGHT:

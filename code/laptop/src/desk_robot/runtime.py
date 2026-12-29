@@ -338,6 +338,8 @@ class Runtime:
             )
             self.pet.virtual_media = self.virtual_media
             if settings.virtual_interactive:
+                self.spatial.virtual_stream = self._virtual_survey_stream
+                self.spatial.virtual_busy = self.coordinator._robot_busy
                 self.device_sessions = DeviceSessionManager(
                     {
                         r.id: (r.device_id or r.id, "virtual", heads[r.id])
@@ -570,6 +572,15 @@ class Runtime:
         if callable(setter):
             setter(robot_id, inhibited)
 
+    def _virtual_survey_stream(self, robot_id: str, head: object) -> int | None:
+        if (self._closed or self.virtual_media is None
+                or self.coordinator.heads.get(robot_id) is not head):
+            return None
+        media = self.virtual_media.status(robot_id)
+        if not media["camera_available"] or media["source"] != "virtual_desk":
+            return None
+        return self.virtual_media.desk_epoch(robot_id)
+
     def _apply_input_permissions(
         self, robot_id: str, camera_enabled: bool | None, mic_enabled: bool | None,
     ) -> None:
@@ -638,9 +649,19 @@ class Runtime:
             robot.motion_enabled = motion_enabled
             if not motion_enabled:
                 await self.coordinator.stop_motion_only(robot_id)
+        if (self.settings.virtual_interactive and self.spatial is not None
+                and (motion_enabled is False or camera_enabled is False)):
+            self.spatial.invalidate_robot(robot_id, reason="virtual_permission_revoked")
+
+        async def survey_on_grant() -> None:
+            if (self.settings.virtual_interactive and self.spatial is not None
+                    and (motion_enabled or camera_enabled)):
+                await self.spatial.observe_virtual_desk(robot_id, self.coordinator.heads[robot_id])
+
         if request_id is None:
             if unsupported:
                 raise OperationError(unsupported)
+            await survey_on_grant()
             return
 
         def current(field: str) -> bool:
@@ -684,6 +705,7 @@ class Runtime:
             raise InputPermissionSaveError("Input permissions could not be saved")
         if unsupported:
             raise OperationError(unsupported)
+        await survey_on_grant()
 
     def _camera_permission_revoked(self, _settings) -> None:
         if self._closed:
@@ -820,6 +842,8 @@ class Runtime:
                 self.pet.start(robot.id)
 
     def _preempt_robot_turn(self, robot_id: str) -> None:
+        if self.settings.virtual_interactive and self.spatial is not None:
+            self.spatial.invalidate_robot(robot_id, reason="virtual_stop")
         try:
             self.tool_scheduler.p0_preempt_robot(robot_id)
         finally:

@@ -45,6 +45,11 @@ PET_CAMERA_WIDTH = 320
 PET_CAMERA_HEIGHT = 240
 PET_CAMERA_X_MM = 38
 PET_CAMERA_Z_MM = 93
+FLOOR_TOF_HEIGHT_MM = 22
+# Synthetic underbody range raster. The 20 mm pixels cover the resting
+# footprint and one step ahead. These are not physical VL53L0X capabilities.
+DEPTH_PITCH_MM = 20
+DEPTH_PIXELS = tuple((x, y) for x in range(-4, 6) for y in range(-4, 5))
 PET_CAMERA_FOV_Y = 94
 PET_CAMERA_PITCH = math.atan2(.423, .906)
 _MAX_TOF_MM = 1300
@@ -306,6 +311,8 @@ class VirtualDeskWorld:
     height_mm: float = 600.0
     clock: VirtualDeskClock = field(default_factory=VirtualDeskClock)
     world_epoch: int = 1
+    survey_revision: int = field(default=0, init=False)
+    retire_survey: Callable[[], None] | None = field(default=None, init=False, repr=False)
     body_boot: int = 1
     head_boot: int = 1
     origin: int = 1
@@ -612,6 +619,48 @@ class VirtualDeskWorld:
             safe.append(m <= sx <= self.width_mm - m and m <= sy <= self.height_mm - m)
         return safe
 
+    def measure_local_depth(self) -> tuple[int | None, ...]:
+        """Conservative first returns of a virtual distributed downward ToF array.
+
+        Each pixel covers its entire square. Partial desk coverage, an intervening
+        object (even one hidden from RGB), or a missing return cannot see floor.
+        Both rigs share this additional simulated instrument and its geometry.
+        """
+        if self.lifted_off_desk or self.held_object is not None:
+            return (None,) * len(DEPTH_PIXELS)
+        yaw = self.yaw_mrad / 1000
+        c, s = math.cos(yaw), math.sin(yaw)
+        pad = DEPTH_PITCH_MM / 2 * (abs(c) + abs(s))
+        margin = _DESK_EDGE_MARGIN_MM + pad
+        dock = DeskObstacle("dock", self.dock.x_mm - 18, self.dock.y_mm - 60, 36, 120)
+        # Use the actual oriented block extents, not its circumscribed
+        # circle. On a cell boundary a box occupies the pixel on its own
+        # side only. The planner separately inflates the robot envelope.
+        blockers = []
+        for obj in self.objects.values():
+            angle = obj.yaw_mrad / 1000
+            extent = obj.radius_mm
+            if obj.shape == "block":
+                extent *= abs(math.cos(angle)) + abs(math.sin(angle))
+            elif obj.shape == "key":
+                extent = max(28.0, math.hypot(4, extent))
+            elif obj.shape == "candy":
+                extent = 14.0
+            blockers.append((obj.x_mm, obj.y_mm, extent + pad))
+        depths = []
+        for col, row in DEPTH_PIXELS:
+            x = self.x_mm + DEPTH_PITCH_MM * (col * c - row * s)
+            y = self.y_mm + DEPTH_PITCH_MM * (col * s + row * c)
+            if (not (margin <= x <= self.width_mm - margin
+                     and margin <= y <= self.height_mm - margin)
+                    or dock.contains(x, y, pad=pad)
+                    or any(obs.contains(x, y, pad=pad) for obs in self.obstacles.values())
+                    or any(abs(x - bx) < r and abs(y - by) < r for bx, by, r in blockers)):
+                depths.append(None)
+            else:
+                depths.append(FLOOR_TOF_HEIGHT_MM)
+        return tuple(depths)
+
     def _raycast(self, rel_angle_rad: float) -> int:
         angle = self.yaw_mrad / 1000.0 + rel_angle_rad
         dx, dy = math.cos(angle), math.sin(angle)
@@ -645,6 +694,12 @@ class VirtualDeskWorld:
             for obs in self.obstacles.values()
         )
 
+    def _scene_changed(self) -> None:
+        # An external edit can veto a survey. It supplies no mapping evidence.
+        self.survey_revision += 1
+        if self.retire_survey is not None:
+            self.retire_survey()
+
     def move_object(self, name: str, x_mm: float, y_mm: float) -> None:
         if name not in self.objects:
             raise KeyError(f"Unknown desk object: {name}")
@@ -653,17 +708,21 @@ class VirtualDeskWorld:
             self.release_object()
         obj.x_mm = float(x_mm)
         obj.y_mm = float(y_mm)
+        self._scene_changed()
 
     def set_occluded(self, name: str, occluded: bool) -> None:
         if name not in self.objects:
             raise KeyError(f"Unknown desk object: {name}")
         self.objects[name].occluded = bool(occluded)
+        self._scene_changed()
 
     def add_obstacle(self, obstacle: DeskObstacle) -> None:
         self.obstacles[obstacle.id] = obstacle
+        self._scene_changed()
 
     def remove_obstacle(self, obs_id: str) -> None:
         self.obstacles.pop(obs_id, None)
+        self._scene_changed()
 
     def set_wheel_stall(self, stalled: bool) -> None:
         self.wheel_stalled = bool(stalled)
@@ -673,6 +732,7 @@ class VirtualDeskWorld:
             # Relocation retires the old frame even if no one reads while lifted.
             self.origin += 1
             self.world_epoch += 1
+            self._scene_changed()
         self.lifted_off_desk = bool(lifted)
         if lifted:
             self.armed = False
@@ -755,6 +815,7 @@ class VirtualDeskWorld:
     def reset(self, scene: str = "default") -> None:
         self.force_disarm()
         self.world_epoch += 1
+        self._scene_changed()
         self.origin += 1
         self.x_mm = 300.0
         self.y_mm = 300.0
@@ -994,6 +1055,13 @@ class HonestDeskVision:
                 yield cname, detected_shape, (float(x0), float(y0), float(x1), float(y1))
 
 
+@dataclass(frozen=True, slots=True)
+class VirtualDepthFrame:
+    sample_us: int
+    received_us: int
+    depth_mm: tuple[int | None, ...]
+
+
 class VirtualDeskHead:
     """Full Head implementation emitting real-shaped v2 pose, aux, and camera evidence."""
 
@@ -1015,6 +1083,7 @@ class VirtualDeskHead:
         self.pose_fence = PoseFence(robot_id)
         self._pose_lock = asyncio.Lock()
         self._camera_seq = 0
+        self.motion_epoch = 0
         self._aux_seq = 0
         self._last_camera_us = 0
         self._last_camera_jpeg: bytes | None = None
@@ -1039,6 +1108,13 @@ class VirtualDeskHead:
         watchdog_ms = self.world._apply_watchdog(now_ms)
         ready, fault = self.world._enforce_interlocks()
         front_mm, _ = self.world.measure_ranges_mm()
+        floor = self.world.measure_floor_safe()
+        distances = [
+            FLOOR_TOF_HEIGHT_MM if safe and i != self.world.cliff_fault_sensor else 0
+            for i, safe in enumerate(floor)
+        ] + [max(0, front_mm)]
+        if (not ready or not all(distances)) and self.world.retire_survey is not None:
+            self.world.retire_survey()
         samples = self.world._samples
         valid_mask = 0
         side_mm_out = [0, 0, 0]
@@ -1062,10 +1138,11 @@ class VirtualDeskHead:
                 "settled": True,
             },
             "watchdog_ms": watchdog_ms if self.world.armed else 0,
-            "range_front": {
-                "valid": front_mm >= _MIN_TOF_MM,
-                "mm": max(0, front_mm),
-                "age_ms": 10,
+            "ranges": {
+                "present_mask": 31,
+                "valid_mask": sum(1 << i for i, mm in enumerate(distances) if mm > 0),
+                "mm": distances,
+                "age_ms": [0] * 5,
             },
             # Share the body epoch without inventing an inertial measurement.
             "imu": {"boot_id": self.world.body_boot, "valid": False},
@@ -1284,6 +1361,7 @@ class VirtualDeskHead:
                 op == "armlift" and w.grip_attached
             ):
                 raise HeadError("Body retains actuator PWM; preserve its hold")
+            self.motion_epoch += 1
             w.armed = True
             w.stop_motion()
             if op == "arm":
@@ -1321,6 +1399,23 @@ class VirtualDeskHead:
         if control or (op == "stop" and w.armed):
             w.last_control_ms = now_ms
         return {"ok": True, "reply": expected_ack(command), "robot_id": self.id}
+
+    @property
+    def survey_revision(self) -> int:
+        return self.world.survey_revision
+
+    def on_survey_retired(self, callback: Callable[[], None] | None) -> None:
+        self.world.retire_survey = callback
+
+    def depth_frame(self) -> VirtualDepthFrame:
+        self.sync_world()
+        sample_us = self.world.clock.now_us
+        depths = self.world.measure_local_depth()
+        return VirtualDepthFrame(sample_us, int(time.monotonic() * 1_000_000), depths)
+
+    @property
+    def camera_identity(self) -> tuple[int, int, int]:
+        return self.world.head_boot, self._camera_seq, self._last_camera_us
 
     async def snapshot(self) -> bytes:
         self.sync_world()

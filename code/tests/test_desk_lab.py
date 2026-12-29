@@ -38,9 +38,9 @@ async def test_onboard_sensor_fusion_and_body_handoff(tmp_path):
         world.move_object("red keys", 520, 300)
         world.obstacles["book"] = DeskObstacle("book", 415, 230, 35, 140)
         assert not await vision.detect(await head.snapshot(), "red keys")
-        assert (await head.status())["range_front"]["mm"] == 115
+        assert (await head.status())["ranges"]["mm"][4] == 115
         world.range_fault_lanes.add(0)
-        assert not (await head.status())["range_front"]["valid"]
+        assert not (await head.status())["ranges"]["valid_mask"] & 16
         world.yaw_mrad = math.pi * 1000
         world.step(60)
         assert (await head.status())["side_ranges"]["mm"][2] == 115

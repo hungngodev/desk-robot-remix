@@ -1634,7 +1634,7 @@ async def test_s13_optional_input_fault_isolation_and_reconnect():
     world.range_fault_lanes.add(0)
     world.set_dock_state(observing=False)
     st = await head.status()
-    assert st["range_front"]["valid"] is False
+    assert st["ranges"]["valid_mask"] & 16 == 0
     # Unrelated face cues remain completely responsive during peripheral faults.
     face = await head.face_event("face_happy")
     assert face["ok"] is True and head.current_face == "happy"
@@ -1642,7 +1642,7 @@ async def test_s13_optional_input_fault_isolation_and_reconnect():
     world.range_fault_lanes.clear()
     world.set_dock_state(observing=True)
     st2 = await head.status()
-    assert st2["range_front"]["valid"] is True
+    assert st2["ranges"]["valid_mask"] & 16 == 16
     aux2 = validate_aux(await head.aux_status(), "robot-01")
     assert aux2["dock"]["valid"] is True
 

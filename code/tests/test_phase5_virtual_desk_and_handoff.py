@@ -309,7 +309,7 @@ async def test_virtual_desk_pose_aux_cliff_and_ranges_validate_cleanly():
     # Faulted range lane returns invalid (-1) and status clears valid_mask bit.
     w.range_fault_lanes.add(0)
     st = await h.status()
-    assert st["range_front"]["valid"] is False
+    assert st["ranges"]["valid_mask"] & 16 == 0
 
     # Lifted off desk invalidates pose (quality=unavailable, origin=0) and disarms.
     w.set_lifted(True)

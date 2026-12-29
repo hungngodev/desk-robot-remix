@@ -2773,6 +2773,13 @@ class PetController:
             offered_turn_gen=batch.offered_turn_gen, source_head=source_head,
         )
 
+        if (
+            self.settings.virtual_interactive and state.enabled and state.generation == generation
+            and self.heads[robot_id] is source_head and self._recent_body_ready(robot_id)
+            and (spatial := getattr(self, "spatial", None)) is not None
+        ):
+            await spatial.observe_virtual_desk(robot_id, source_head)
+
     async def _observe_touch(
         self, robot_id: str, generation: int, body: dict, *, received_at: float,
         batch: _BodyBatch | None = None,

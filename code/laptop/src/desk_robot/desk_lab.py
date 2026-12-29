@@ -11,6 +11,7 @@ from PIL import Image
 from .virtual_desk import (
     _MAX_TOF_MM,
     _MIN_TOF_MM,
+    FLOOR_TOF_HEIGHT_MM,
     JAW_CENTER_MM,
     JAW_HALF_LENGTH_MM,
     JAW_HALF_WIDTH_MM,
@@ -216,7 +217,7 @@ class LabDesk(VirtualDeskWorld):
             SubElement(sensors, "rangefinder", site=name)
         for i, (x, y) in enumerate(self.floor_sites_mm()):
             name = f"floor{i}"
-            pos = _metres(x, y, 22)
+            pos = _metres(x, y, FLOOR_TOF_HEIGHT_MM)
             SubElement(rig, "site", name=name, pos=pos, zaxis="0 0 -1", rgba="0 0 0 0")
             SubElement(sensors, "rangefinder", site=name)
         return self._mj.MjModel.from_xml_string(tostring(scene, encoding="unicode"))
@@ -236,7 +237,7 @@ class LabDesk(VirtualDeskWorld):
     def measure_floor_safe(self) -> list[bool]:
         lanes = self._scene().sensordata[4:]
         return [
-            safe and abs(float(distance) - 0.022) < 0.005
+            safe and abs(float(distance) * 1000 - FLOOR_TOF_HEIGHT_MM) < 5
             for safe, distance in zip(super().measure_floor_safe(), lanes, strict=True)
         ]
 
