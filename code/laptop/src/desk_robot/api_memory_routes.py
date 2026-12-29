@@ -17,6 +17,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from .api_ingress import require_configured_robot
+from .api_pet_routes import retire_review_selections
 from .brain_context import (
     UNTRACKED_VOICE_GENERATIONS,
     is_camera_derived_timeline_item,
@@ -362,13 +363,18 @@ def _register_episode_memory_routes(app: FastAPI, settings: Settings, operator, 
                 dependencies=[Depends(operator)])
     async def delete_episode(robot_id: str, event_id: str):
         require_configured_robot(settings, robot_id)
+
+        def invalidate() -> None:
+            retire_review_selections(app, robot_id, {event_id})
+            _retract_live_episode(app, robot_id, event_id)
+
         with _mutation_errors(EpisodeMemoryMutationSuperseded):
             # Even a missing episode gets a durable tombstone, so retract
             # the volatile event regardless of the returned row count.
             removed = await apply_mutation(
                 app.state.runtime.memory.reserve_episode_mutation,
                 app.state.runtime.memory.forget_episode, robot_id, event_id,
-                invalidate=lambda: _retract_live_episode(app, robot_id, event_id),
+                invalidate=invalidate,
                 always_invalidate=True,
             )
         return {"robot_id": robot_id, "event_id": event_id,
