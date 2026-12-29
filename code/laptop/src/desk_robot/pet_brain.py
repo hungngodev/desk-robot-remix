@@ -30,6 +30,7 @@ from .memory import (
     voice_recall_local_window,
     voice_recall_scope,
 )
+from .memory_worker import MemoryWriteBackpressure
 from .pet_proactive import (
     PROACTIVE_DEFAULT_TOOLS,
     NoFreshProactiveEvidence,
@@ -3066,49 +3067,97 @@ async def check_ambiguous_standing_intents(
     """Allow at most one discreet check-in for an ambiguous standing intent (Q8)."""
     if host._closed or robot_id not in host.states or host.memory is None:
         return []
-    list_fn = getattr(host.memory, "list_standing_intents", None)
-    checkin_fn = getattr(host.memory, "record_standing_intent_checkin", None)
-    if not (callable(list_fn) and callable(checkin_fn)):
-        return []
+    memory, conversation = host.memory, host.conversation
 
     def _current_ts() -> float:
         return time.time() if now is None else float(now)
 
     robot = host.settings.robot(robot_id)
     state = host.states[robot_id]
+    generation, quiet_revision = state.generation, state.quiet_revision
+    stop_generation = conversation.stop_generation
+    group_changed = conversation.active_changed
 
     def _blocked(deadline_at: float | None) -> bool:
-        return _standing_intent_blocked(host, robot_id, state, deadline_at, _current_ts())
+        # These are the pre-worker owners, not the state of a later speech
+        # attempt after a queued SQLite transaction finally completes.
+        return (
+            state.generation != generation or state.quiet_revision != quiet_revision
+            or conversation.stop_generation != stop_generation or group_changed.is_set()
+            or _standing_intent_blocked(host, robot_id, state, deadline_at, _current_ts())
+        )
+
+    async def write_optional(write: Callable[[], Any], kind: str) -> bool:
+        try:
+            receipt = await conversation.memory_admission.submit_optional(
+                request_id=uuid.uuid4().hex, robot_id=robot_id, source="standing_intent",
+                kind=kind, consent_epoch=0, observed_at=time.monotonic(),
+                write=write, coalescable=False,
+            )
+        except (MemoryWriteBackpressure, sqlite3.Error, OSError, ValueError):
+            return False
+        return receipt.committed
+
+    try:
+        ambiguous = await conversation._run_tracked_memory_read(
+            memory.list_standing_intents, robot_id, states=("ambiguous",),
+        )
+    except (RuntimeError, sqlite3.Error, OSError, ValueError):
+        return []
 
     checked_in: list[str] = []
-    for intent in list_fn(robot_id, states=("ambiguous",)):
+    for intent in ambiguous:
         if intent.checkin_count > 0 or _blocked(intent.deadline_at):
             continue
-        if not checkin_fn(intent.id, now=_current_ts()):
+
+        take_refund: Callable[[float], Callable[[], bool] | None] | None = None
+
+        def reserve(item=intent) -> None:
+            nonlocal take_refund
+            take_refund = memory.reserve_standing_intent_checkin(item, now=_current_ts())
+
+        # A canceled or unacknowledged reservation may still commit in its own
+        # worker. Do not send or refund without its exact successful receipt.
+        if not await write_optional(reserve, "reserve_checkin") or take_refund is None:
             continue
+        attempted = False
+        sent = False
+
+        def mark_attempted() -> None:
+            nonlocal attempted
+            attempted = True
+
         try:
-            sent = await host.conversation.say_proactive(
+            sent = await conversation.say_proactive(
                 robot,
                 _DISCREET_CHECKIN_MESSAGE,
                 permission_check=lambda d=intent.deadline_at: not _blocked(d),
+                on_transmission_attempted=mark_attempted,
                 deliberate=False,
             )
         except asyncio.CancelledError:
             raise
         except Exception:
             sent = False
-        recorder = getattr(host.memory, "record_outcome", None)
-        if callable(recorder):
-            try:
-                recorder(
-                    robot_id,
-                    revision=0,
-                    cue="reminder:ambiguous_checkin",
-                    chosen_action="checkin",
-                    outcome="spoken" if sent else "suppressed",
-                )
-            except Exception:
-                pass
+        finally:
+            # A false or canceled result after the actual speaker call is
+            # uncertain. Only refund if that boundary was never entered,
+            # after the conversation has already released its speech floor.
+            if not sent and not attempted:
+                refund = take_refund(_current_ts())
+                if refund is not None:
+                    await write_optional(refund, "refund_checkin")
+
+        def record(delivered=sent) -> None:
+            memory.record_outcome(
+                robot_id,
+                revision=0,
+                cue="reminder:ambiguous_checkin",
+                chosen_action="checkin",
+                outcome="spoken" if delivered else "suppressed",
+            )
+
+        await write_optional(record, "checkin_outcome")
         if sent:
             checked_in.append(intent.id)
     return checked_in
