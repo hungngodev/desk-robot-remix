@@ -510,7 +510,8 @@ async def test_approach_validates_max_steps_strictly(tmp_path):
             return (SimpleNamespace(status="planned", reason=None), None, None)
 
     class FakeCoord:
-        def navigate(self, robot_id, *, label, session_id, turn_id, max_steps=None):
+        def navigate(self, robot_id, *, label, session_id, turn_id, turn_current, max_steps=None):
+            assert turn_current()
             nav_calls.append(max_steps)
             return SimpleNamespace(id="job-1", state="queued")
 
@@ -741,3 +742,62 @@ def test_memory_provenance_label_uses_strict_bool_for_operator_edited():
         operator_edited="yes",  # type: ignore[arg-type]
     )
     assert memory_provenance_label(entry) == "I sent for speech (playback unverified)"
+
+
+@pytest.mark.parametrize("edge", ["correction", "stop", "initiative"])
+async def test_brain_route_ownership_follows_directed_turn(tmp_path, edge):
+    cfg = _make_settings(tmp_path)
+    cfg.robots[0].motion_enabled = True
+    rt = Runtime(cfg)
+    rid = "robot-01"
+    head = SpatialHead(rid)
+    rt.coordinator.heads[rid] = rt.pet.heads[rid] = head
+    _seed_safe_grid(rt.spatial, rid, head)
+    jobs = []
+    navigate = rt.coordinator.navigate
+
+    def route(robot_id, *, label, session_id, turn_id, max_steps, **kwargs):
+        assert label == "red keys"
+        job = navigate(robot_id, goal=(4, 2), start=(2, 2), heading=0,
+                       max_steps=max_steps, **kwargs)
+        jobs.append(job)
+        return job
+
+    rt.coordinator.navigate = route
+    ts = rt.pet.turn_states[rid]
+    gen = ts.advance(priority=PRIORITY_HUMAN_SPEECH).value
+    turn = InteractionTurn(rid, gen, "human", "Look closer", is_directed=True)
+    original = head.command
+
+    async def command(cmd):
+        result = await original(cmd)
+        if cmd.startswith("drive ") and head.x_mm == 20:
+            if edge == "correction":
+                ts.interrupt_for_human()
+            elif edge == "stop":
+                ts.on_stop()
+            else:
+                ts.advance(priority=PRIORITY_INITIATIVE)
+        return result
+
+    head.command = command
+    try:
+        await rt.coordinator.operator_arm(rid)
+        registry = build_active_tool_registry(rt.pet, rid)
+        await registry.execute_batch(
+            [ToolCall("go", "approach", {"target": "red keys", "max_steps": 2}, gen)],
+            turn, ts, motion_ready=True,
+        )
+        job, = jobs
+        await rt.coordinator.tasks[job.id]
+        assert head.commands[-1] == "halt"
+        assert not head.armed
+        if edge == "initiative":
+            assert job.state == "succeeded" and head.x_mm == 40
+        else:
+            assert head.x_mm == 20
+            assert job.state == "cancelled" and job.result is None
+            assert "turn" in job.error
+        assert not any(k.startswith("_") for k in job.data())
+    finally:
+        await rt.close()

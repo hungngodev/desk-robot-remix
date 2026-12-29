@@ -256,6 +256,7 @@ class Job:
     _body_boot: int | None = field(default=None, repr=False)
     _motion_toggle_generation: int | None = field(default=None, repr=False)
     _origin: str | None = field(default=None, repr=False)
+    _turn_current: Callable[[], bool] | None = field(default=None, repr=False)
     _terminal_stop: Literal["pending", "acknowledged", "unconfirmed"] | None = field(
         default=None, repr=False,
     )
@@ -266,6 +267,7 @@ class Job:
         data.pop("_body_boot")
         data.pop("_motion_toggle_generation")
         data.pop("_origin")
+        data.pop("_turn_current")
         data.pop("_terminal_stop")
         return data
 
@@ -1241,6 +1243,7 @@ class Coordinator:
     def _submit(
         self, robot_id: str, kind: str, work: Callable[[Job], Awaitable[dict]],
         *, requires_servos: bool = False, origin: str | None = None,
+        turn_current: Callable[[], bool] | None = None,
     ) -> Job:
         self.robot(robot_id)
         self._require_live_permit(robot_id)
@@ -1275,6 +1278,7 @@ class Coordinator:
             _motion_epoch=epoch,
             _motion_toggle_generation=toggle_generation,
             _origin=origin,
+            _turn_current=turn_current,
         )
         if self.settings.mode == "hardware" and kind == "navigate":
             job._body_boot = self.spatial.state(robot_id).body_boot
@@ -1311,6 +1315,9 @@ class Coordinator:
             self._permit_epoch[job.robot_id] != job._motion_epoch
             or self._fleet_motion_owner != job.id
         ):
+            raise asyncio.CancelledError
+        if job._turn_current is not None and not job._turn_current():
+            job.error = "Navigation cancelled by a superseding turn"
             raise asyncio.CancelledError
         # An admitted job must recheck the operator toggle at the actual
         # transport boundary, including ARM and KEEPALIVE queued behind I/O.
@@ -1438,6 +1445,7 @@ class Coordinator:
                 )
             finally:
                 job._terminal_stop = "pending"
+                job._turn_current = None
                 # Fence children before cancellation or any awaited terminal HALT.
                 if (job._motion_epoch is not None
                         and self._permit_epoch[job.robot_id] == job._motion_epoch):
@@ -2963,6 +2971,7 @@ class Coordinator:
         session_id: str = "operator-session",
         turn_id: str = "operator-turn",
         max_steps: int | None = None,
+        turn_current: Callable[[], bool] | None = None,
     ) -> Job:
         """Execute a bounded, revalidated route proposal through Coordinator."""
         if max_steps is not None and (type(max_steps) is not int or max_steps < 1):
@@ -3020,6 +3029,7 @@ class Coordinator:
                     admitted_query=admitted_query,
                     max_steps=max_steps,
                 ),
+                turn_current=turn_current,
             )
 
         chosen_start = (0, 0) if start is None else start
@@ -3070,6 +3080,7 @@ class Coordinator:
                 admitted_query=admitted_query,
                 max_steps=max_steps,
             ),
+            turn_current=turn_current,
         )
 
     async def _navigate(

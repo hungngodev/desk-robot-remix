@@ -1684,7 +1684,17 @@ def build_active_tool_registry(
         if not target or not callable(navigate):
             out["reason"] = "missing_target" if not target else "spatial_planner_unavailable"
             return out
-        # Only the coordinator can establish the live start pose and spend a search attempt.
+        # The tool returns while the coordinator still owns future drive commands.
+        turns = host.turn_states[robot_id]
+        generation, priority = turn.turn_generation, turn.priority
+        source_current = (state_bag or {}).get("source_current")
+
+        def turn_current() -> bool:
+            return (
+                not turns.superseded_since(generation, priority=priority)
+                and (source_current is None or source_current())
+            )
+
         try:
             job = navigate(
                 robot_id,
@@ -1692,6 +1702,7 @@ def build_active_tool_registry(
                 session_id=f"brain-{robot_id}",
                 turn_id=f"turn-{turn.turn_generation}",
                 max_steps=max_steps,
+                turn_current=turn_current,
             )
         except (OperationError, ValueError) as exc:
             out["dispatch_error"] = str(exc)[:160]
@@ -2470,6 +2481,7 @@ async def run_brain_turn(
             "local_recall_permissions": local_recall_permissions,
             "visual_checks": pending_looks,
             "session_valid": session_valid,
+            "source_current": _source_current,
             "motion_toggle_generation": motion_generation,
             "last_inspect_receipt": None,
             "head_unreachable_seen": False,
