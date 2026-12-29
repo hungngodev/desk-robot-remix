@@ -950,11 +950,31 @@ class VirtualDeskWorld:
         return out.getvalue()
 
 
-def _parse_label(label: str) -> tuple[str | None, ObjectShape | None]:
-    tokens = label.strip().casefold().split()
-    color = next((t for t in tokens if t in _COLOR_RANGES), None)
-    shape = next((_SHAPE_ALIASES[t] for t in tokens if t in _SHAPE_ALIASES), None)
-    return color, shape
+def _parse_label(label: str) -> tuple[str | None, ObjectShape | None] | None:
+    words = set(label.casefold().split()) - {"a", "an", "the", "my", "wrapped"}
+    if not words or words - _SHAPE_ALIASES.keys() - _COLOR_RANGES.keys():
+        return None
+    colors = words & _COLOR_RANGES.keys()
+    shapes = {_SHAPE_ALIASES[w] for w in words if w in _SHAPE_ALIASES}
+    if len(colors) > 1 or len(shapes) > 1:
+        return None
+    return next(iter(colors), None), next(iter(shapes), None)
+
+
+def survey_label(label: str, seen: set[str]) -> str:
+    """Resolve only an unambiguous visual alias, never a relation or unknown word."""
+    parsed = _parse_label(label)
+    if parsed is None or label in seen:
+        return label
+    color, shape = parsed
+    if shape is None:
+        return label
+    candidates = set()
+    for name in seen:
+        match = _parse_label(name)
+        if match and match[1] == shape and color in (None, match[0]):
+            candidates.add(name)
+    return candidates.pop() if len(candidates) == 1 else label
 
 
 def _connected_blobs(mask: np.ndarray) -> list[tuple[int, int, int, int, int]]:
@@ -1011,14 +1031,10 @@ class HonestDeskVision:
     """Pixel-only detector: classifies color + silhouette with zero world label access."""
 
     async def detect(self, jpeg: bytes, label: str) -> list[Detection]:
-        want_color, want_shape = _parse_label(label)
-        words = set(label.lower().split()) - {"a", "an", "the", "my", "wrapped"}
-        if not words or words - _SHAPE_ALIASES.keys() - _COLOR_RANGES.keys():
+        parsed = _parse_label(label)
+        if parsed is None:
             return []
-        if len(words & _COLOR_RANGES.keys()) > 1 or len({
-            _SHAPE_ALIASES[w] for w in words if w in _SHAPE_ALIASES
-        }) > 1:
-            return []
+        want_color, want_shape = parsed
         return [
             Detection(label, 0.92, box, observed_label=f"{color} {shape}")
             for color, shape, box in self._blobs(jpeg, want_color)

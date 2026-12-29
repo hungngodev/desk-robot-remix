@@ -2296,6 +2296,10 @@ async def run_brain_turn(
         seen_call_ids: set[str] = set()
         local_recall_permissions: dict[str, Callable[[], bool]] = {}
         scene_context: SceneCheckpoint | None = None
+        sighting_current: Callable[[], bool] | None = None
+
+        def has_visual_context() -> bool:
+            return scene_context is not None or sighting_current is not None
 
         def _cache(resolved: BrainDecision | None) -> None:
             if explicit_event_id is not None and proactive is None and not evaluate_only:
@@ -2305,7 +2309,7 @@ async def run_brain_turn(
                     completed_map, robot_id, explicit_event_id,
                     BrainDecision(action="silence", turn_generation=resolved.turn_generation)
                     if resolved is not None and (
-                        scene_context is not None or inherited_private_target
+                        has_visual_context() or inherited_private_target
                         or executed_tools & READ_ONLY_ACTIVE_TOOLS
                     )
                     else resolved,
@@ -2321,7 +2325,7 @@ async def run_brain_turn(
                 # Concurrent retries cannot reuse the original caller's private evidence.
                 owned_future.set_result(
                     BrainDecision(action="silence", turn_generation=resolved.turn_generation)
-                    if scene_context is not None or "look" in executed_tools
+                    if has_visual_context() or "look" in executed_tools
                     or inherited_private_target or (local_model and local_recall_permissions)
                     else resolved
                 )
@@ -2605,9 +2609,16 @@ async def run_brain_turn(
                 and (session_valid is None or session_valid())
             )
 
+        def has_visual_evidence() -> bool:
+            return has_visual_context() or bool(look_summaries or pending_looks)
+
         def _vision_current(
             *, require_freshness: bool = True, require_current_view: bool = True,
         ) -> bool:
+            if sighting_current is not None and (
+                not host.settings.camera_enabled or not sighting_current()
+            ):
+                return False
             if scene_context is not None and not scene_context.permitted(host, robot_id):
                 return False
             return all(
@@ -2640,7 +2651,11 @@ async def run_brain_turn(
             )
 
         def _build_context() -> dict[str, object]:
-            return build_working_context(
+            nonlocal sighting_current
+            spatial_grant = sighting_current
+            if spatial_grant is None and local_model and getattr(host, "spatial", None) is not None:
+                spatial_grant = host._extended_tool_permission(robot_id, "spatial_recall")
+            context = build_working_context(
                 host,
                 robot_id,
                 role=active_turn.role,
@@ -2653,6 +2668,12 @@ async def run_brain_turn(
                 local_time_override=turn_local_time,
                 effective_behavior=(_character, _prefs, _habits, behavior_rev),
             )
+            observations = context["observations"]
+            if observations.get("recent_sightings") and sighting_current is None:
+                sighting_current = spatial_grant
+                if sighting_current is None:
+                    observations.pop("recent_sightings")
+            return context
 
         def _silence_result(
             tool_results: tuple[dict[str, object], ...] = (),
@@ -2737,7 +2758,7 @@ async def run_brain_turn(
                 available_tools = _round_available_tools(allow_tools)
                 # Working context can spend the remaining Look lifetime in SQLite.
                 if (
-                    (scene_context or look_summaries or pending_looks or local_recall_permissions)
+                    (has_visual_evidence() or local_recall_permissions)
                     and not _turn_permitted()
                 ):
                     return None
@@ -2756,6 +2777,9 @@ async def run_brain_turn(
                     return None
                 available = _round_available_tools(allow_tools)
                 model_context = _build_context()
+                if sighting_current is not None and not _turn_permitted():
+                    declined_turn = True
+                    return None
                 if evidence is not None and not evidence.permitted():
                     declined_evidence = True
                     return None
@@ -3249,7 +3273,7 @@ async def run_brain_turn(
                         or proactive.camera_derived
                         or proactive.scheduled_activity
                         or proactive.change.kind == "battery_low"
-                        or (local_speech and (scene_context or look_summaries or pending_looks))
+                        or (local_speech and has_visual_evidence())
                     )
                     else None
                 ),
@@ -3364,7 +3388,7 @@ async def run_brain_turn(
                     admission_check=(
                         admission_valid
                         if required_claims or limitation_reply
-                        or (visual_admission and (scene_context or look_summaries or pending_looks))
+                        or (visual_admission and has_visual_evidence())
                         else None
                     ),
                     deliberate=active_turn.is_directed,

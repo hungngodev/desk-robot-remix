@@ -376,6 +376,8 @@ async def test_interactive_profile_observes_lift_and_replacement(
             assert job.state == "failed" and "appearance" in job.error, job.error
             assert job.result is None and head.commands[-1] == "halt"
             assert world.held_object == ("blue keys" if swap == "grip" else None)
+            if swap == "grip":
+                assert "lift 110" not in head.commands
             return
         if target == "key":
             ambiguous = await attempt()

@@ -57,7 +57,7 @@ async def launch(tmp_path, backend):
 
 
 @pytest.mark.parametrize("backend", ["desk", "mujoco"])
-@pytest.mark.parametrize("target", ["goal", "red keys", "stalled", "brain"])
+@pytest.mark.parametrize("target", ["goal", "red keys", "stalled", "brain", "wrapped candy"])
 async def test_virtual_profile_starts_unmapped_then_measures_a_step(
     tmp_path, backend, monkeypatch, target, clock,
 ):
@@ -66,6 +66,9 @@ async def test_virtual_profile_starts_unmapped_then_measures_a_step(
         head = rt.coordinator.heads[ROBOT]
         state = rt.spatial.state(ROBOT)
         assert not rt.settings.robot(ROBOT).motion_enabled and state.grid is None
+        if target == "wrapped candy":
+            head.world.objects = {target: head.world.objects[target]}
+            head.world.move_object(target, 520, 300)
         assert (await head.status())["ranges"]["valid_mask"] == 31
         await rt.apply_owner_permissions(ROBOT, camera_enabled=True, motion_enabled=True)
         assert state.grid is not None and state.grid.anchored, state.invalidated_reason
@@ -99,7 +102,7 @@ async def test_virtual_profile_starts_unmapped_then_measures_a_step(
                         return BrainDecision(action="silence")
                     return BrainDecision(action="tool", tool_calls=(
                         ToolCall("see", "look", {"focus": "red keys"}),
-                        ToolCall("go", "approach", {"target": "red keys", "max_steps": 1}),
+                        ToolCall("go", "approach", {"target": "red key", "max_steps": 1}),
                     ))
 
             pet = rt.pet
@@ -114,12 +117,15 @@ async def test_virtual_profile_starts_unmapped_then_measures_a_step(
             ))
             look, approach = result.tool_results
             assert look["data"]["detected"], look
+            assert look["data"]["visible_matches"] == ["red key"]
             assert approach["data"]["dispatched"] and not approach["verified_motion"], approach
             job = rt.coordinator.jobs[approach["data"]["job_id"]]
             assert ROBOT not in rt.coordinator.permits
         else:
             await rt.coordinator.operator_arm(ROBOT)
-            request = {"label": target} if target == "red keys" else {"goal": goal}
+            request = (
+                {"label": target} if target in {"red keys", "wrapped candy"} else {"goal": goal}
+            )
             job = rt.coordinator.navigate(ROBOT, **request, max_steps=1)
         await rt.coordinator.tasks[job.id]
         if target == "stalled":
@@ -129,7 +135,7 @@ async def test_virtual_profile_starts_unmapped_then_measures_a_step(
             return
         assert job.state == "succeeded", job.error
         assert job.result["final_cell"] == goal
-        if target in {"red keys", "brain"}:
+        if target in {"red keys", "brain", "wrapped candy"}:
             assert job.result["target_observed"] and not job.result["arrived"], job.result
         else:
             assert job.result["arrived"]
@@ -278,3 +284,49 @@ async def test_survey_rejects_changes_and_missing_measurements(tmp_path, clock, 
             assert state.map_to_odom is None
     finally:
         await rt.close()
+
+
+@pytest.mark.parametrize("change", ["off", "regrant", "stable"])
+async def test_survey_context_cannot_outlive_camera_grant(tmp_path, change, clock):
+    rt = await launch(tmp_path, "desk")
+    submitted, spoken = [], []
+
+    class Planner:
+        async def decide(self, context, tools, *, turn_generation):
+            submitted.append(context["observations"])
+            if change != "stable":
+                await rt.apply_owner_permissions(ROBOT, camera_enabled=False)
+                if change == "regrant":
+                    await rt.apply_owner_permissions(ROBOT, camera_enabled=True)
+            return BrainDecision(action="speak", text="Red keys.", turn_generation=turn_generation)
+
+    async def say(robot, text, **kwargs):
+        spoken.append(text)
+        return True
+
+    clock.now = time.monotonic() + 0.1
+    try:
+        await rt.apply_owner_permissions(ROBOT, camera_enabled=True, motion_enabled=True)
+        pet = rt.pet
+        pet.states[ROBOT].enabled = True
+        pet.conversation.chat = Planner()
+        pet.conversation.say_proactive = say
+        turn = InteractionTurn(
+            ROBOT, 0, "human", "What's nearby?", is_directed=True, source_event_id="desk-qa",
+        )
+        result = await pet.run_brain_turn(ROBOT, turn)
+        assert len(submitted) == 1 and submitted[0].get("recent_sightings")
+        assert "latest_change" not in submitted[0]
+        assert spoken == (["Red keys."] if change == "stable" else [])
+        assert result.action == ("speak" if change == "stable" else "silence")
+        await rt.apply_owner_permissions(ROBOT, camera_enabled=False)
+        assert (await pet.run_brain_turn(ROBOT, turn)).action == "silence"
+        assert len(submitted) == 1
+    finally:
+        await rt.close()
+
+
+def test_survey_alias_never_guesses_among_labels_or_discards_qualifiers():
+    seen = {"red keys", "blue keys", "yellow candy"}
+    for target in ("keys", "red blue keys", "green key", "key near laptop", "red"):
+        assert virtual_desk.survey_label(target, seen) == target

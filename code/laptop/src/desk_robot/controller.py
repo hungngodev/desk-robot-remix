@@ -2787,6 +2787,12 @@ class Coordinator:
             )
         await self._health_for_job(job)
         await check_hold()
+        if observed_label is not None:
+            # The object can change between alignment and jaw closure.
+            fence_observation()
+            await observe()
+            await self._health_for_job(job)
+            await check_hold()
         self._require_camera_motion_grant(camera_grant)
         await send_command(
             f"lift {c.lift_up}",
@@ -3041,6 +3047,15 @@ class Coordinator:
         if label is None and goal is None:
             raise OperationError("Navigation refused: missing_goal_or_target")
 
+        if label and self.settings.mode == "simulation" and self.settings.virtual_interactive:
+            from .virtual_desk import survey_label
+
+            label = survey_label(label, {
+                item.label for item in st.observations
+                if item.source == "camera_seen" and item.epoch == st.epoch
+                and item.origin_id == st.origin_id and item.anchor_id == st.anchor_id
+                and item.camera_grant == self.settings.camera_consent_generation
+            })
         admitted_query = (
             spatial.make_query(
                 robot_id, label=label, session_id=session_id, turn_id=turn_id,
