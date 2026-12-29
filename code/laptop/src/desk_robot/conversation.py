@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import math
-import re
 import sqlite3
 import threading
 import time
@@ -28,7 +27,6 @@ from .json_strict import is_finite_number
 from .memory import Memory, MemoryStore, MemoryWriteSealed
 from .memory_worker import MemoryAdmissionController, MemoryWriteBackpressure
 from .private_files import read_private_text, replace_private_text
-from .realtime_omni_protocol import MAX_PET_NAME_INPUT, pet_name_key
 from .sensor_event_contract import is_independent_nonvisual_observation
 from .simulator import LocalVirtualSpeaker
 from .sleep_clock import (
@@ -52,112 +50,6 @@ _SPEAKER_ABORT_TIMEOUT_S = 2.0
 _CONVERSATION_STOP_TIMEOUT_S = 2.5
 _STREAM_CLOSE_TIMEOUT_S = 0.4
 _GROUP_ACTIVITY_TIMEOUT_S = 300.0
-
-
-_TIMED_QUIET_WORD_ONES = {
-    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
-    "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
-    "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16,
-    "seventeen": 17, "eighteen": 18, "nineteen": 19,
-}
-_TIMED_QUIET_WORD_TENS = {
-    "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60,
-}
-_TIMED_QUIET_NUM_PAT = (
-    r"(?:half\s+an?\s+(?P<half_unit>minute|hour)"
-    r"|(?P<num>(?:\d+(?:\.\d+)?|a|an|zero|one|two|three|four|five|six|seven|eight|nine|"
-    r"ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|"
-    r"(?:twenty|thirty|forty|fifty|sixty)(?:[-\s]+(?:one|two|three|four|five|six|seven|"
-    r"eight|nine))?))\s+(?P<unit>seconds?|secs?|minutes?|mins?|hours?|hrs?))"
-)
-_TIMED_QUIET_RE = re.compile(
-    r"^(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?|please\s+)?"
-    r"(?:be\s+quiet|stay\s+quiet|quiet|hush|shush|stop\s+talking|shut\s+up)"
-    r"\s+for\s+(?P<duration>.+?)(?:[,\s]+please)?$",
-    re.IGNORECASE,
-)
-
-
-def strip_spoken_address(
-    text: str, *, robot_name: str, fleet_names: tuple[str, ...] = (),
-) -> str | None:
-    """Match the longest named pet, with or without a greeting."""
-    body = " ".join(text.split())
-    if not body or len(body) > 240:
-        return None
-    greeting = re.match(r"hey[,.!]?\s+", body, re.IGNORECASE)
-    tail = body[greeting.end():] if greeting else body
-    own = pet_name_key(robot_name)
-    names = {pet_name_key(name) for name in fleet_names}
-    names.add(own)
-    for end in range(min(len(tail), MAX_PET_NAME_INPUT), 0, -1):
-        if end < len(tail) and tail[end] not in " ,!.?:":
-            continue
-        key = pet_name_key(tail[:end])
-        if key is None:
-            continue
-        if key == own or (greeting and key == "robot"):
-            return tail[end:].lstrip(" ,!.:")
-        if key in names:
-            return None
-    return None if greeting else body
-
-
-def parse_timed_quiet_duration_s(
-    text: str, *, robot_name: str, fleet_names: tuple[str, ...] = (),
-) -> float | None:
-    """Parse an explicit, unquoted, addressed timed-quiet duration in (0, 86400] s."""
-    if not isinstance(text, str) or not text.strip() or "?" in text:
-        return None
-    if any(ch in text for ch in ('"', "“", "”", "‘", "’", "'")):
-        return None
-    collapsed = strip_spoken_address(text, robot_name=robot_name, fleet_names=fleet_names)
-    if collapsed is None:
-        return None
-    body = collapsed.strip(" .,!")
-    match = _TIMED_QUIET_RE.fullmatch(body)
-    return parse_spoken_duration_s(match.group("duration")) if match else None
-
-
-def parse_spoken_duration_s(text: str) -> float | None:
-    """Shared bounded delay for timed Quiet and spoken reminders."""
-    match = re.fullmatch(_TIMED_QUIET_NUM_PAT, text, re.IGNORECASE)
-    if match is None:
-        return None
-    half_unit = match.group("half_unit")
-    if half_unit:
-        return 1800.0 if half_unit.lower() == "hour" else 30.0
-    raw_num = match.group("num").strip().lower()
-    if raw_num in ("a", "an"):
-        value = 1.0
-    elif raw_num[0].isdigit():
-        value = float(raw_num)
-    else:
-        tokens = [t for t in re.split(r"[-\s]+", raw_num) if t]
-        if len(tokens) == 1:
-            if tokens[0] in _TIMED_QUIET_WORD_ONES:
-                value = float(_TIMED_QUIET_WORD_ONES[tokens[0]])
-            elif tokens[0] in _TIMED_QUIET_WORD_TENS:
-                value = float(_TIMED_QUIET_WORD_TENS[tokens[0]])
-            else:
-                return None
-        elif (
-            len(tokens) == 2
-            and tokens[0] in _TIMED_QUIET_WORD_TENS
-            and tokens[1] in _TIMED_QUIET_WORD_ONES
-            and 1 <= _TIMED_QUIET_WORD_ONES[tokens[1]] <= 9
-        ):
-            value = float(_TIMED_QUIET_WORD_TENS[tokens[0]] + _TIMED_QUIET_WORD_ONES[tokens[1]])
-        else:
-            return None
-    unit = match.group("unit").lower()
-    scale = 3600.0 if unit.startswith(("hour", "hr")) else (
-        60.0 if unit.startswith(("minute", "min")) else 1.0
-    )
-    duration_s = value * scale
-    if not math.isfinite(duration_s) or not 0.0 < duration_s <= 86400.0:
-        return None
-    return duration_s
 
 
 async def _bounded_speaker_abort(

@@ -121,7 +121,9 @@ Each pet owns one SQLite file (`FTS5` + `BM25` + ACT-R Petrov O(1) decay, single
 
 - A timer has a `due_at` in Unix seconds. An optional `deadline_at` sets the expiry. A prior record with only an expiry must be given a due time before it can fire.
 - The activity loop checks for due timers about once a second. It can recover an overdue timer after restart. Human speech, Quiet and STOP take priority. A canceled, changed or expired reminder cannot use an older delivery attempt.
-- See the [timer replay](../code/tests/test_standing_intents_and_actr.py) for delivery, interrupted playback and linked deletion. The native endpoint returns a clarification for unclear timing. The Xiaozhi bridge still needs an audible clarification path. Test an outage of the chosen model separately from a failed speaker.
+- Before claiming a due timer, the local HTTP adapter checks the selected model in the provider’s catalog. If the endpoint is remote, unreachable or missing that model, the timer stays armed. A listing cannot guarantee that inference will succeed. See the [outage and restart tests](../code/tests/test_standing_intents_and_actr.py).
+- The [Xiaozhi bridge](../code/laptop/server/overlay/desk_robot_native_omni.py) and Mac use the [same request parser](../code/laptop/src/desk_robot/spoken_requests.py). Only a complete request can create a reminder. A matching Mac receipt lets the native voice confirm the save or ask for missing timing. After a clarification, repeat the complete request with the duration.
+- A new voice turn retires the old readback through queued playback. The [bridge replay](../code/tests/test_native_omni_xiaozhi.py) checks which packets would be sent. The selected reply text must match the save or clarification result. These checks do not establish what came out of the physical speaker.
 
 ### Standing-intent atomic CAS state machine
 

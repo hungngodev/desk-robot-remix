@@ -16,10 +16,6 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from desk_robot.api import create_app
-from desk_robot.api_native_omni_routes import (
-    is_privacy_revocation_utterance,
-    parse_spoken_reminder,
-)
 from desk_robot.brain_arbiter import PRIORITY_HUMAN_SPEECH, PRIORITY_STOP, MacAttentionSignal
 from desk_robot.cli import _build_parser
 from desk_robot.config import RobotConfig, Settings
@@ -41,6 +37,10 @@ from desk_robot.proactive_brain import (
 )
 from desk_robot.simulator import SimulatedChat, SimulatedHead, SimulatedScene, SimulatedSpeaker
 from desk_robot.speech_adapters import OllamaChat
+from desk_robot.spoken_requests import (
+    is_privacy_revocation_utterance,
+    parse_spoken_reminder,
+)
 from fastapi.testclient import TestClient
 from standing_cue_fixture import match_stored_standing_cue
 
@@ -767,7 +767,7 @@ def test_omni_heard_privacy_revocation_and_spoken_reminders(tmp_path, monkeypatc
         assert rt.memory.get_standing_intent(target.id) is None
         assert rt.memory.get_standing_intent(unrelated.id) == unrelated
 
-        def heard(number, words):
+        def heard(number, words, *, fragment=False):
             stamp = _time.monotonic_ns() // 1000
             response = client.post(
                 "/v1/pet/robot-01/omni-heard",
@@ -775,7 +775,7 @@ def test_omni_heard_privacy_revocation_and_spoken_reminders(tmp_path, monkeypatc
                 json={
                     "native_turn": number,
                     "event_id": f"omni_111111111111_{number:020d}",
-                    "transcript": words,
+                    "transcript": words, "fragment": fragment,
                     "voice_turn_generation": 5,
                     "accepted_at_us": stamp,
                     "audio_committed_at_us": stamp,
@@ -784,6 +784,8 @@ def test_omni_heard_privacy_revocation_and_spoken_reminders(tmp_path, monkeypatc
             assert response.status_code == 200
             return response.json()
 
+        fragment = heard(3, "Remind me in five minutes to leave", fragment=True)
+        assert "reminder_created" not in fragment
         unclear = heard(4, "Remind me in a bit to leave")
         assert "reminder_created" not in unclear
         assert "How long" in unclear["reminder_clarification"]

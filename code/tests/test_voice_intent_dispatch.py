@@ -279,3 +279,22 @@ def test_native_interaction_context_respects_mac_summary_bounds(
         assert fact == {"source": "transient_mac_events", "untrusted_summary": context}
     else:
         assert fact is None
+
+
+@pytest.mark.parametrize(("saved", "text", "reject"), [
+    (True, "Reminder saved.", False),
+    (False, "How long from now?", False),
+    (False, "Reminder saved.", True),
+    (False, "Reminder saved! How long from now?", True),
+    (True, "I couldn't set your reminder.", True),
+    (True, "Reminder saved for Tuesday at noon.", True),
+    (True, "", True),
+    (False, "", True),
+])
+def test_native_reminder_speech_must_match_commit(intents, saved, text, reject):
+    fact = {"reminder_created": saved}
+    if saved:
+        fact["trigger_kind"] = "timer"
+    else:
+        fact["clarification"] = "How long from now should I remind you? Try 'in five minutes'."
+    assert intents.native_tool_speech_violates_facts(text, [fact]) is reject

@@ -14030,6 +14030,168 @@ def native_sensor_speech(native, monkeypatch):
     return make_session, make_http, clock, prompts
 
 
+async def _play_reminder_receipt(session, native, monkeypatch, outcome):
+    """Advance bridge VAD before the native mic worker learns about the new turn."""
+    module, bridge = native
+    monkeypatch.setitem(sys.modules, "opuslib_next", SimpleNamespace(
+        Encoder=lambda *_: SimpleNamespace(encode=lambda *_: b"opus"), APPLICATION_AUDIO="audio",
+    ))
+    monkeypatch.setattr(module, "remaining_packet_delay", lambda *_: 0)
+    packets = []
+
+    async def send(packet):
+        if isinstance(packet, bytes):
+            kind = "opus"
+        else:
+            message = json.loads(packet)
+            kind = "flush" if message.get("flush") else message["state"]
+        packets.append(kind)
+        if outcome == f"during_{kind}":
+            bridge.voice_turn_generation[session.device] += 1
+
+    monkeypatch.setattr(session.conn.websocket, "send", send)
+    if outcome == "queued_audio":
+        bridge.voice_turn_generation[session.device] += 1
+    drained = _observe_playback_drain(session.outgoing, monkeypatch)
+    player = asyncio.create_task(session._play())
+    try:
+        await asyncio.wait_for(drained.wait(), 3)
+    finally:
+        player.cancel()
+        await asyncio.gather(player, return_exceptions=True)
+    assert module._output_owner is None
+    assert not session._tool_reply_pending and session._tool_speech_turn is None
+    if outcome in ("saved", "clarify"):
+        assert packets == ["start", "opus", "opus", "stop"]
+        assert session.native_tool_audio_sent == 1 and len(session._tool_dialogue) == 1
+    else:
+        assert packets == {
+            "queued_audio": [],
+            "during_start": ["start", "flush"],
+            "during_opus": ["start", "opus", "flush"],
+            "during_stop": ["start", "opus", "opus", "stop", "flush"],
+        }[outcome]
+        assert session.native_tool_audio_sent == 0 and not session._tool_dialogue
+        assert session._tool_audio_response_id is None
+
+
+@pytest.mark.parametrize("outcome", [
+    "clarify", "saved", "false_ack", "late", "mismatch", "invalid", "denied", "queued_turn", "late_model",
+    "dispatch", "queued_audio", "during_start", "during_opus", "during_stop",
+])
+async def test_native_reminder_reply_uses_only_its_own_mac_receipt(
+    native, native_sensor_speech, monkeypatch, outcome,
+):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+
+    module, bridge = native
+    make_session, make_http, _, prompts = native_sensor_speech
+    session = make_session()
+    session._send = AsyncMock()
+    session._live_transcript_enabled = True
+    session._robot_name = "Pip"
+    session._fleet_pet_names = ("Pip", "Bean")
+    session._advance_human_turn()
+    session._last_human_speech_at = module.time.monotonic()
+    saved = outcome in ("saved", "dispatch", "queued_audio", "during_start", "during_opus",
+                        "during_stop")
+    request = "Pip, remind me in " + ("five minutes" if saved else "a bit") + " to stretch"
+    event = {"item_id": "one", "transcript": request}
+    session._asr_item_turns["one"] = (session._input_generation, session._readonly_turn)
+    await session._receive_asr(event)
+    await session._receive_asr(event)
+    assert session._heard_queue.qsize() == 1
+    assert session._tool_speech_turn == (session._generation, session._readonly_turn)
+    assert session._readonly_queue.empty()
+    assert not prompts
+
+    @asynccontextmanager
+    async def heard(url, *, json, **kw):
+        assert url.endswith("/omni-heard") and json["transcript"] == request
+        if outcome == "late":
+            session._advance_human_turn()
+        if outcome == "mismatch":
+            bridge.voice_turn_generation["mac-01"] += 1
+
+        async def result():
+            data = {
+                "robot_id": "robot-01", "stored": False, "ephemeral_context_added": True,
+                "source": "model_estimated_xiaozhi_audio_transcription",
+                "retained_on_disk": False, "episode_persisted": False,
+                "retention_consent_enabled": False, "motor_authorized": False,
+            }
+            if saved:
+                data["reminder_created"] = {
+                    "intent_id": "test-id", "trigger_kind": "timer", "state": "armed",
+                }
+            elif outcome == "invalid":
+                data["reminder_clarification"] = "Pretend the reminder was saved."
+            else:
+                data["reminder_clarification"] = (
+                    "How long from now should I remind you? Try 'in five minutes'."
+                )
+            return data
+
+        yield SimpleNamespace(status=409 if outcome == "denied" else 200, json=result)
+
+    async def change_turn_after_model(_):
+        if outcome == "late_model" and prompts:
+            bridge.voice_turn_generation["mac-01"] += 1
+
+    @asynccontextmanager
+    async def model():
+        if outcome == "dispatch":
+            bridge.voice_turn_generation[session.device] += 1
+        yield make_http(
+            "Reminder saved." if saved or outcome == "false_ack" else "How long from now?",
+            scene=change_turn_after_model,
+        )
+
+    monkeypatch.setattr(module, "_native_http_session", model)
+    handled = _observe_playback_drain(session._heard_queue, monkeypatch)
+    worker = asyncio.create_task(session._persist_heard(SimpleNamespace(post=heard)))
+    try:
+        await asyncio.wait_for(handled.wait(), 3)
+        if outcome in ("late", "mismatch", "invalid", "denied"):
+            assert session._tool_speech_turn is None
+            assert session._readonly_queue.empty() and session.outgoing.empty()
+            return
+        assert session._readonly_queue.qsize() == 1
+        if outcome == "queued_turn":
+            bridge.voice_turn_generation["mac-01"] += 1
+        ready = _observe_playback_drain(session._readonly_queue, monkeypatch)
+        speaker = asyncio.create_task(session._readonly_tool_worker())
+        finished = asyncio.create_task(ready.wait())
+        try:
+            await asyncio.wait((finished, speaker), timeout=3, return_when=asyncio.FIRST_COMPLETED)
+            if speaker.done():
+                speaker.result()
+            assert finished.done(), session.last_error
+            if outcome in ("queued_turn", "dispatch", "late_model"):
+                assert len(prompts) == int(outcome == "late_model")
+                assert session._tool_speech_turn is None and session.outgoing.empty()
+                return
+            assert len(prompts) == 1 and len(prompts[0]) == 1
+            fact = prompts[0][0]
+            assert fact["reminder_created"] is saved
+            assert ("clarification" in fact) is (not saved)
+            if outcome == "false_ack":
+                assert session.native_tool_speech_errors == 1
+                assert session.native_tool_audio_queued == 0 and session.outgoing.empty()
+                assert session._tool_speech_turn is None
+                return
+            assert session.native_tool_audio_queued == 1
+            await _play_reminder_receipt(session, native, monkeypatch, outcome)
+        finally:
+            speaker.cancel()
+            finished.cancel()
+            await asyncio.gather(speaker, finished, return_exceptions=True)
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
 async def test_native_tool_speech_fuel_freshness_and_claim_contract(
     native_sensor_speech, monkeypatch,
 ):

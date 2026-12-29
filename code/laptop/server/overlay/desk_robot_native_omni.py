@@ -53,6 +53,7 @@ from desk_robot_omni_mac import (
     parse_camera_stream_event,
     parse_omni_context_policy,
     parse_ws_output_delta,
+    reminder_receipt_fact,
     resolve_live_context_policy,
     validate_live_context_response,
     validate_tool_scene_response,
@@ -93,6 +94,7 @@ from desk_robot_voice_intents import (
     native_tool_speech_violates_facts,
     pack_grounded_facts,
     prompt_data_json,
+    reminder_readbacks,
     routed_question_text,
     withdraws_readonly_request,
 )
@@ -116,6 +118,12 @@ try:
         valid_voice_turn_generation,
         verify_native_server,
     )
+    from desk_robot.spoken_requests import (
+        SpokenTimer,
+        UnclearReminderTime,
+        is_privacy_revocation_utterance,
+        parse_spoken_reminder,
+    )
 except ModuleNotFoundError:
     from desk_robot_omni_wire import (
         I2sTransmissionPrefix,
@@ -123,6 +131,12 @@ except ModuleNotFoundError:
         coordinator_base_url,
         valid_voice_turn_generation,
         verify_native_server,
+    )
+    from desk_robot_spoken_requests import (
+        SpokenTimer,
+        UnclearReminderTime,
+        is_privacy_revocation_utterance,
+        parse_spoken_reminder,
     )
 
 try:
@@ -794,6 +808,7 @@ class NativeOmniSession:
         self.native_readonly_tools_completed = 0
         self.native_readonly_tools_dropped = 0
         self._tool_speech_turn: tuple[int, int] | None = None
+        self._tool_speech_voice: int | None = None
         self._tool_answer_started_turn: tuple[int, int] | None = None
         self._tool_question = ""
         self._tool_audio_response_id: str | None = None
@@ -825,6 +840,7 @@ class NativeOmniSession:
         ] = {}
         self.native_spoken_context_delivered = 0
         self.native_spoken_context_dropped = 0
+        self._pending_reminder: tuple[str, str] | None = None
         self._heard_seen: deque[str] = deque(maxlen=128)
         self.heard_memories_stored = 0
         self.heard_memories_dropped = 0
@@ -1409,7 +1425,7 @@ class NativeOmniSession:
         gen = getattr(bridge, "voice_turn_generation", {}).get(self.device)
         return gen if valid_voice_turn_generation(gen) else None
 
-    def _accept_heard_transcript(self, event: dict) -> None:
+    def _accept_heard_transcript(self, event: dict) -> str | None:
         """Queue optional completed ASR without ever blocking mic or Opus."""
         if not (self._live_transcript_enabled
                 or self._transcript_memory_enabled):
@@ -1441,15 +1457,58 @@ class NativeOmniSession:
                 audio_committed_at_us=self._accepted_audio_committed_at_us or accepted_at_us,
                 voice_turn_generation=turn_generation,
                 native_turn=self._readonly_turn,
+                fragment=len(chunks) > 1,
             ))
             self._heard_seen.append(event_id)
+        return pending[0][0] if len(pending) == 1 else None
+
+    def _reserve_reminder_receipt(self, event_id: str, transcript: str) -> bool:
+        if (not self._live_transcript_enabled or not self._direct_reply_available
+                or self._tool_speech_turn is not None or self._tool_answer_started_turn):
+            return False
+        owner = dict(robot_name=self._robot_name or "", fleet_names=self._fleet_pet_names or ())
+        if is_privacy_revocation_utterance(transcript, **owner):
+            return False
+        try:
+            spec = parse_spoken_reminder(transcript, **owner)
+        except UnclearReminderTime as error:
+            expected = str(error)
+        else:
+            if spec is None:
+                return False
+            expected = "timer" if isinstance(spec, SpokenTimer) else spec[0]
+        self._pending_reminder = (event_id, expected)
+        self._tool_question = transcript
+        return True
+
+    def _finish_reminder_receipt(self, chunk: NativeHeardChunk, data: dict | None) -> None:
+        pending = self._pending_reminder
+        if pending is None or pending[0] != chunk.event_id:
+            return
+        self._pending_reminder = None
+        turn = self._generation, chunk.native_turn
+        if self._tool_speech_turn != turn:
+            return
+        if (data is not None and data.get("motor_authorized") is False
+                and chunk.voice_turn_generation == self._voice_turn_generation()
+                and self._direct_reply_available and not self._user_was_talking
+                and not self._readonly_queue.full()):
+            fact = reminder_receipt_fact(data, expected=pending[1])
+            if fact:
+                payload = {"fact": fact, "voice": chunk.voice_turn_generation}
+                self._readonly_queue.put_nowait(("reminder-receipt", payload, *turn))
+                return
+        self._tool_speech_turn = None
+        self._tool_question = ""
 
     async def _persist_heard(self, http: aiohttp.ClientSession) -> None:
         """Deliver uncertain ASR for live RAM context or opt-in disk memory."""
         url = _pet_coordinator_url(self.robot, "omni-heard")
         while not self.closed:
             chunk = await self._heard_queue.get()
+            accepted = None
             if self._voice_turn_generation() != chunk.voice_turn_generation:
+                self._finish_reminder_receipt(chunk, None)
                 self.heard_memories_dropped += 1
                 continue
             try:
@@ -1469,8 +1528,9 @@ class NativeOmniSession:
                         self.heard_memories_dropped += 1
                         continue
                     if response.status == 200:
+                        data = await response.json()
                         outcome = classify_heard_response(
-                            await response.json(),
+                            data,
                             robot_id=self.robot,
                             transcript_memory_enabled=self._transcript_memory_enabled,
                         )
@@ -1484,11 +1544,14 @@ class NativeOmniSession:
                             if outcome in ("stored", "stored_live"):
                                 self.heard_memories_stored += 1
                             if outcome in ("live", "stored_live"):
+                                accepted = data
                                 self.heard_live_delivered += 1
                                 self._context_wakeup.set()
                             continue
             except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
                 pass
+            finally:
+                self._finish_reminder_receipt(chunk, accepted)
             # No retry of uncertain memory HTTP writes; SQLite is idempotent
             # if a later retransmission of this exact backend item occurs.
             self.heard_memories_dropped += 1
@@ -1732,11 +1795,13 @@ class NativeOmniSession:
     def _clear_obsolete_tool_turn(self) -> None:
         """Forget superseded turn work without changing committed dialogue."""
         self._voice_timing = _VoiceStageTiming()
+        self._pending_reminder = None
         self._readonly_requests.clear()
         self._turn_sample_times.clear()
         self._discard_queued_readonly()
         self._readonly_capacity_exceeded = None
         self._tool_speech_turn = None
+        self._tool_speech_voice = None
         self._tool_answer_started_turn = None
         self._tool_audio_response_id = None
         self._tool_reply_pending.clear()
@@ -1774,6 +1839,7 @@ class NativeOmniSession:
                 self._generation, self._readonly_turn,
             )
         self._tool_speech_turn = (self._generation, self._readonly_turn)
+        self._tool_speech_voice = None
         self._tool_answer_started_turn = None
         self._tool_audio_response_id = None
         pending = self._readonly_inflight
@@ -1950,6 +2016,17 @@ class NativeOmniSession:
                 self._turn_sample_times.pop((epoch, request_turn), None)
             return
         self._tool_answer_started_turn = (epoch, request_turn)
+        voice = self._voice_turn_generation()
+        if self._tool_speech_voice is not None and voice != self._tool_speech_voice:
+            return
+
+        def current() -> bool:
+            return (
+                self._tool_speech_turn == (epoch, request_turn)
+                and self._tool_head_current() and not self.closed and self.connected
+                and self._voice_turn_generation() == voice
+            )
+
         audio_queued = False
         sample_times = self._turn_sample_times.pop((epoch, request_turn), {})
         endpoint = chat_completion_endpoint(self.url)
@@ -1965,8 +2042,7 @@ class NativeOmniSession:
             expected_private_memory_generation=expected_revision,
             omit_ambient=direct_ambient_fields(facts),
         )
-        if (not self._tool_head_current() or self.closed
-                or self._tool_speech_turn != (epoch, request_turn)):
+        if not current():
             return
         # The scene check can outlive a reading. Use the original receipts, not a new clock.
         facts, fresh_sample_deadlines = self._fresh_facts_for_speech(
@@ -1994,6 +2070,11 @@ class NativeOmniSession:
             scene_json=prompt_data_json(live_scene[:400]),
             dialogue_json=prompt_data_json(previous_dialogue),
         )
+        if readbacks := reminder_readbacks(facts):
+            payload["messages"][0]["content"] += (
+                " Choose one of these receipt lines and say only that line verbatim. "
+                + json.dumps(readbacks)
+            )
         model_started = time.monotonic()
         try:
             async with http.post(
@@ -2010,8 +2091,7 @@ class NativeOmniSession:
                     response.content.iter_chunked(64 * 1024)
                 )
                 pcm_ready_at = time.monotonic()
-            if (not self._tool_head_current() or self.closed or not self.connected
-                    or self._tool_speech_turn != (epoch, request_turn)):
+            if not current():
                 return
             # The 24s model generation may outlive live camera/ASR consent
             # even when no persistent memory was requested. All tool speech
@@ -2023,8 +2103,7 @@ class NativeOmniSession:
                 require_live_consent=True,
                 expected_private_memory_generation=expected_revision,
             )
-            if (not self._tool_head_current() or self.closed or not self.connected
-                    or self._tool_speech_turn != (epoch, request_turn)):
+            if not current():
                 return
             if self._sample_deadlines_expired(fresh_sample_deadlines):
                 self.native_tool_speech_errors += 1
@@ -2049,8 +2128,7 @@ class NativeOmniSession:
                 visual_target,
             )
             for offset in range(0, len(pcm), 9600):
-                if (not self._tool_head_current()
-                        or self._tool_speech_turn != (epoch, request_turn)):
+                if not current():
                     return
                 if self._sample_deadlines_expired(fresh_sample_deadlines):
                     self.native_tool_speech_errors += 1
@@ -2070,7 +2148,10 @@ class NativeOmniSession:
             # fence; never retry stale tools or claim phantom audio.
             if (not audio_queued
                     and self._tool_speech_turn == (epoch, request_turn)):
+                if self._tool_audio_response_id is not None:
+                    self._tool_reply_pending.pop(self._tool_audio_response_id, None)
                 self._tool_speech_turn = None
+                self._tool_speech_voice = None
                 self._tool_audio_response_id = None
 
     def _discard_queued_readonly(self) -> None:
@@ -2667,6 +2748,11 @@ class NativeOmniSession:
             collected: list[dict] = []
             try:
                 while not self.closed:
+                    if first[0] == "reminder-receipt":
+                        # The authenticated ASR request already performed the only write.
+                        reads.voice = first[1]["voice"]
+                        collected = [first[1]["fact"]]
+                        break
                     batch = [first]
                     joined_look = None
                     look_index = 0 if first[0] == "look" else None
@@ -2743,6 +2829,9 @@ class NativeOmniSession:
                         and self._tool_answer_started_turn != (epoch, request_turn)):
                     # Close collection before yielding to the sole synthesis task.
                     self._tool_answer_started_turn = (epoch, request_turn)
+                    # Bridge VAD can advance before either the model task or the
+                    # native mic worker runs. Keep the source turn through Opus.
+                    self._tool_speech_voice = reads.voice
                     async with _native_http_session() as chat_http:
                         # A human can barge while the SAME MiniCPM model is
                         # producing 24s of optional tool speech. The VAD owner
@@ -2776,6 +2865,7 @@ class NativeOmniSession:
             if (self._tool_speech_turn == (epoch, request_turn)
                     and self._tool_audio_response_id is None):
                 self._tool_speech_turn = None
+                self._tool_speech_voice = None
                 self._tool_question = ""
 
     async def _camera_stream(self, http: aiohttp.ClientSession) -> None:
@@ -3243,8 +3333,11 @@ class NativeOmniSession:
                 return
         if heard:
             self._last_human_transcript = heard if complete else ""
-        self._accept_heard_transcript(event)
-        if self._queue_readonly_tool(event):
+        event_id = self._accept_heard_transcript(event)
+        if self._pending_reminder:
+            return
+        if ((event_id and self._reserve_reminder_receipt(event_id, event["transcript"]))
+                or self._queue_readonly_tool(event)):
             self._voice_timing.intent(
                 self._accepted_audio_committed_at_us, time.monotonic(),
             )
@@ -3313,10 +3406,22 @@ class NativeOmniSession:
         )
 
     def _audio_response_current(self, response_id: str, generation: int) -> bool:
-        return (
-            not self.closed and generation == self._generation
-            and response_id in (self.wire.response_id, self._tool_audio_response_id)
-        )
+        if self.closed or generation != self._generation:
+            return False
+        if response_id == self._tool_audio_response_id:
+            return (self._tool_speech_voice is None
+                    or self._tool_speech_voice == self._voice_turn_generation())
+        return response_id == self.wire.response_id
+
+    def _discard_obsolete_tool_audio(self, response_id: str) -> None:
+        """Release only the superseded answer, after any required decoder STOP."""
+        if response_id != self._tool_audio_response_id:
+            return
+        self._tool_reply_pending.pop(response_id, None)
+        self._tool_audio_response_id = None
+        self._tool_speech_turn = None
+        self._tool_speech_voice = None
+        self._tool_question = ""
 
     def accept_head_i2s_progress(self, event: dict) -> bool:
         """Admit current digital telemetry, never physical speaker playback."""
@@ -3397,6 +3502,7 @@ class NativeOmniSession:
                     if generation == self._generation:
                         if await self._send_replacement_stop_state(generation) is False:
                             raise RuntimeError("Superseded native audio could not stop")
+                    self._discard_obsolete_tool_audio(response_id)
                     framer.reset()
                     current_response = None
                     sent_audio = False
@@ -3423,6 +3529,7 @@ class NativeOmniSession:
                             and generation == self._generation):
                         if await self._send_replacement_stop_state(generation) is False:
                             raise RuntimeError("Superseded native audio could not stop")
+                        self._discard_obsolete_tool_audio(response_id)
                     if (stop_sent is not False
                             and self._audio_response_current(response_id, generation)
                             and current_response):
@@ -3498,6 +3605,8 @@ class NativeOmniSession:
                     "start", generation, response_id=response_id,
                 )
                 if started is False:
+                    if not self._audio_response_current(response_id, generation):
+                        self._discard_obsolete_tool_audio(response_id)
                     if playback is not None and self._head_playback is playback:
                         self._clear_head_playback()
                     dropped_response_id = response_id
@@ -3529,6 +3638,7 @@ class NativeOmniSession:
                             stopped = await self._send_replacement_stop_state(generation)
                             if stopped is False:
                                 raise RuntimeError("Superseded native audio could not stop")
+                            self._discard_obsolete_tool_audio(response_id)
                         else:
                             stopped = await self._send_device_state("stop", generation)
                         if (stopped is not False

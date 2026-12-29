@@ -116,7 +116,7 @@ async def test_sound_report_cannot_substitute_for_sight(tmp_path, tokens, monkey
         await until(lambda: rt.pet.states[voice.rid].last_safety_ready is True)
         query = "whistle" if trigger == "sound" else "red keys"
         if trigger == "visual":
-            from desk_robot.api_native_omni_routes import parse_spoken_reminder
+            from desk_robot.spoken_requests import parse_spoken_reminder
 
             trigger, query, _ = parse_spoken_reminder(
                 "Remind me when you see red keys to pack them"

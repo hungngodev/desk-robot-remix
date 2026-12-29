@@ -32,7 +32,6 @@ from .brain_arbiter import (
 )
 from .brain_context import memory_provenance_label
 from .config import is_local_endpoint, mac_local_hhmm
-from .conversation import parse_timed_quiet_duration_s
 from .expression_policy import ExpressionStyle, model_mood_event
 from .memory import (
     CONFIRMED_SPEECH_OUTCOMES,
@@ -77,6 +76,12 @@ from .sensor_event_contract import (
 from .simulator import LocalVirtualSpeaker
 from .sleep_clock import continuous_monotonic, is_valid_clock_sample, validate_elapsed_with_sleep
 from .speech_adapters import KokoroHeadSpeaker, OllamaChat, SpeechPermissionRevoked
+from .spoken_requests import (
+    SpokenTimer,
+    UnclearReminderTime,
+    parse_spoken_reminder,
+    parse_timed_quiet_duration_s,
+)
 from .transport import HeadError
 from .vision import VISION_ABSTENTION, Detection, OllamaScene, SceneChange
 
@@ -1598,8 +1603,6 @@ def build_active_tool_registry(
             raise ValueError("remind op='create' requires non-empty trigger_query and message")
         trigger_kind = str(call.arguments.get("trigger_kind") or "observation").strip()
         # Preserve explicit timing and visual qualifiers across model paraphrases.
-        from .api_native_omni_routes import SpokenTimer, UnclearReminderTime, parse_spoken_reminder
-
         robots = getattr(host.settings, "robots", ())
         try:
             spoken = parse_spoken_reminder(

@@ -1479,13 +1479,30 @@ def _synthetic_fuel_receipt(facts: list[dict]) -> dict | None:
     }
 
 
+def reminder_readbacks(facts: list[dict]) -> tuple[str, ...]:
+    """Only the Mac can attest to a write. The voice model chooses how to read it back."""
+    if len(facts) != 1:
+        return ()
+    if facts[0].get("reminder_created") is True:
+        return ("Reminder saved.", "Got it, I'll remind you.", "I've set your reminder.")
+    if facts[0].get("reminder_created") is False:
+        return ("How long from now?", "When should I remind you?", "How long should I wait?")
+    return ()
+
+
 def native_tool_speech_violates_facts(
     text: str, facts: list[dict],
 ) -> bool:
-    """Check native fuel and humidity claims against the corresponding tool facts."""
+    """Check the proposed transcript before transmitting native audio."""
     if not isinstance(text, str):
         return True
     cleaned = " ".join(text.split())
+    readbacks = reminder_readbacks(facts)
+    if readbacks:
+        def words(value: str) -> str:
+            return value.casefold().replace("’", "'").rstrip(".!?")
+
+        return all(words(cleaned) != words(reply) for reply in readbacks)
     if not cleaned:
         return False
     receipt = _synthetic_fuel_receipt(facts)

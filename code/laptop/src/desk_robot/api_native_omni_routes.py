@@ -9,11 +9,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-import re
 import sqlite3
 import time
 import uuid
-from typing import Annotated, NamedTuple
+from typing import Annotated
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
@@ -24,139 +23,18 @@ from .api_memory_mutations import retire_forgotten_turns
 from .brain_context import compose_brain_context
 from .config import Settings
 from .controller import OperationError
-from .conversation import (
-    parse_spoken_duration_s,
-    parse_timed_quiet_duration_s,
-    strip_spoken_address,
-)
 from .sensor_event_contract import is_finite_number
 from .sleep_clock import continuous_monotonic, validate_elapsed_with_sleep
+from .spoken_requests import (
+    SpokenTimer,
+    UnclearReminderTime,
+    is_privacy_revocation_utterance,
+    parse_spoken_reminder,
+    parse_timed_quiet_duration_s,
+)
 
 _wall_time = time.time
 _UNTRACKED_GENERATIONS = object()
-
-_PRIVACY_REVOCATION_RE = re.compile(
-    r"\b(?:don['\u2019]?t\s+remember\s+this"
-    r"|do\s+not\s+remember\s+this"
-    r"|forget\s+what\s+i\s+just\s+said"
-    r"|keep\s+this\s+between\s+us)\b",
-    re.IGNORECASE,
-)
-_SPOKEN_REMINDER_SIGHT_RE = re.compile(
-    r"^(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?|please\s+)?"
-    r"remind\s+me\s+when\s+you\s+see\s+(?P<query>.+?)"
-    r"(?:\s+(?:to|that)\s+(?P<message>.+))?$",
-    re.IGNORECASE,
-)
-_SPOKEN_REMINDER_TASK_RE = re.compile(
-    r"^(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?|please\s+)?"
-    r"remind\s+me\s+(?P<task>.+)$",
-    re.IGNORECASE,
-)
-_UNRESOLVED_TIME_RE = re.compile(
-    r"\b(?:today\b|tomorrow\b|tonight\b|later\b|soon\b|next week\b|at (?:\d|noon|midnight)|"
-    r"in (?:a (?:bit|while)|.*\b(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?)\b))",
-    re.IGNORECASE,
-)
-_INDIRECT_OR_TOOL_RE = re.compile(
-    r"\b(?:tool\s+output|quote:|said\s+(?:to\s+say|me)|wrote|according\s+to)\b",
-    re.IGNORECASE,
-)
-
-
-def is_privacy_revocation_utterance(
-    text: str, *, robot_name: str = "", fleet_names: tuple[str, ...] = (),
-) -> bool:
-    """Detect explicit, unquoted human requests not to retain or to forget this turn."""
-    if not isinstance(text, str) or not text.strip() or "?" in text:
-        return False
-    if any(ch in text for ch in ('"', "\u201c", "\u201d")):
-        return False
-    collapsed = " ".join(text.split())
-    if not collapsed or len(collapsed) > 240:
-        return False
-    if collapsed[0] in ("'", "\u2018") and collapsed[-1] in ("'", "\u2019"):
-        return False
-    if robot_name:
-        stripped = strip_spoken_address(
-            collapsed, robot_name=robot_name, fleet_names=fleet_names,
-        )
-        if stripped is None:
-            return False
-        collapsed = stripped
-    return _PRIVACY_REVOCATION_RE.search(collapsed) is not None
-
-
-class SpokenTimer(NamedTuple):
-    delay_s: float
-    query: str
-    message: str
-
-
-class UnclearReminderTime(ValueError):
-    """Ask for a single delay before storing this reminder."""
-
-
-def parse_spoken_reminder(
-    text: str, *, robot_name: str = "", fleet_names: tuple[str, ...] = (),
-) -> tuple[str, str, str] | SpokenTimer | None:
-    """Parse an event reminder or an explicit, bounded relative timer.
-
-    Rejects quoted text, indirect speech, questions, and tool-output phrasing.
-    """
-    if not isinstance(text, str) or not text.strip() or "?" in text:
-        return None
-    if any(ch in text for ch in ('"', "\u201c", "\u201d")):
-        return None
-    if _INDIRECT_OR_TOOL_RE.search(text):
-        return None
-    raw = " ".join(text.split())
-    if not raw or len(raw) > 240:
-        return None
-    if raw[0] in ("'", "\u2018") and raw[-1] in ("'", "\u2019"):
-        return None
-    if robot_name:
-        stripped = strip_spoken_address(
-            raw, robot_name=robot_name, fleet_names=fleet_names,
-        )
-        if stripped is None:
-            return None
-        raw = stripped
-    body = raw.strip(" .,!")
-    if not body:
-        return None
-    sight = _SPOKEN_REMINDER_SIGHT_RE.fullmatch(body)
-    if sight is not None:
-        query = " ".join(sight.group("query").split()).strip(" .,!")[:240]
-        raw_msg = sight.group("message")
-        if not query:
-            return None
-        message = (
-            " ".join(raw_msg.split()).strip(" .,!")[:240]
-            if raw_msg and raw_msg.strip(" .,!")
-            else f"Remind you when I see {query}"[:240]
-        )
-        return ("visual", query, message)
-    task = _SPOKEN_REMINDER_TASK_RE.fullmatch(body)
-    if not task:
-        return None
-    request = task.group("task")
-    prefix = re.fullmatch(r"in (.+?) to (.+)", request, re.I)
-    suffix = re.fullmatch(r"to (.+) in (.+)", request, re.I)
-    if prefix or suffix:
-        duration, detail = prefix.groups() if prefix else (suffix[2], suffix[1])
-        delay = parse_spoken_duration_s(duration)
-        if delay is not None and not _UNRESOLVED_TIME_RE.search(detail):
-            return SpokenTimer(delay, duration, f"Remind you to {detail}"[:240])
-    lower = request.casefold()
-    if lower.startswith(("when ", "if ", "once ")):
-        return None
-    if lower.startswith(("in ", "at ")) or _UNRESOLVED_TIME_RE.search(request):
-        raise UnclearReminderTime("How long from now should I remind you? Try 'in five minutes'.")
-    if lower.startswith("to "):
-        detail = request[3:]
-        return ("spoken_reminder", detail, f"Remind you to {detail}"[:240])
-
 
 def _voice_turn_generation_current(
     runtime_owner: object, robot_id: str, claimed_generation: int | None,
@@ -196,6 +74,7 @@ class NativeHeardRequest(BaseModel):
     native_turn: int = Field(ge=0, le=9_223_372_036_854_775_807, strict=True)
     event_id: str = Field(pattern=r"^omni_[0-9a-f]{12}_[0-9a-f]{20}$")
     transcript: str = Field(min_length=1, max_length=240)
+    fragment: bool = Field(default=False, strict=True)
     # Mac-host monotonic time when the current native audio item completed.
     # Optional only for older authenticated clients; the selected overlay
     # always supplies it. This is not a device microphone capture clock.
@@ -592,7 +471,7 @@ def register_native_omni_routes(
                         pass
         reminder_created: dict[str, object] | None = None
         clarification = None
-        if ephemeral or (hub is None and live_source_current):
+        if not request.fragment and (ephemeral or (hub is None and live_source_current)):
             robot_cfg = settings.robot(robot_id)
             fleet_names = tuple(r.name for r in settings.robots if r.id != robot_id)
             try:

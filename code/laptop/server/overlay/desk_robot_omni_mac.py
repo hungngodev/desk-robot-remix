@@ -171,6 +171,7 @@ class NativeHeardChunk:
     audio_committed_at_us: int
     voice_turn_generation: int
     native_turn: int
+    fragment: bool
 
     def payload(self) -> dict[str, object]:
         return {
@@ -180,6 +181,7 @@ class NativeHeardChunk:
             "audio_committed_at_us": self.audio_committed_at_us,
             "voice_turn_generation": self.voice_turn_generation,
             "native_turn": self.native_turn,
+            "fragment": self.fragment,
         }
 
 
@@ -216,6 +218,20 @@ def classify_heard_response(
     if live:
         return "live"
     return "ok"
+
+
+def reminder_receipt_fact(data: dict, *, expected: str) -> dict | None:
+    """Only speak the Mac outcome for the admitted request. Never forward its stored ID."""
+    receipt = data.get("reminder_created")
+    if expected not in {"timer", "visual", "spoken_reminder"}:
+        if receipt is None and data.get("reminder_clarification") == expected:
+            return {"reminder_created": False, "clarification": expected}
+    elif (isinstance(receipt, dict) and receipt.get("state") == "armed"
+            and receipt.get("trigger_kind") == expected
+            and isinstance(receipt.get("intent_id"), str) and receipt["intent_id"].strip()
+            and "reminder_clarification" not in data):
+        return {"reminder_created": True, "trigger_kind": expected}
+    return None
 
 
 def build_spoken_payload(

@@ -33,6 +33,9 @@ def installer(tmp_path, monkeypatch):
         "desk_robot_json_strict.py",
     ):
         (overlay / name).write_text(f"# {name}\n")
+    shared = overlay.parent.parent / "src/desk_robot/spoken_requests.py"
+    shared.parent.mkdir(parents=True)
+    shared.write_bytes((ROOT / "laptop/src/desk_robot/spoken_requests.py").read_bytes())
     monkeypatch.setattr(module, "HERE", overlay.parent)
     return module, overlay
 
@@ -60,6 +63,7 @@ def test_required_overlay_module_cannot_silently_disappear(installer, name):
 @pytest.mark.parametrize(
     "name", [
         "other.py", "nested/desk_robot_helper.py", "desk_robot_omni_wire.py",
+        "desk_robot_spoken_requests.py",
     ],
 )
 def test_unsupported_overlay_layout_fails_closed(installer, name):

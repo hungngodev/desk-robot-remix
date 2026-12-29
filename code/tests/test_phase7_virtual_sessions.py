@@ -496,7 +496,7 @@ async def test_typed_explicit_quiet_survives_restart_without_model_or_peer_effec
     tmp_path, monkeypatch, entry,
 ):
     import desk_robot.conversation as conversation_module
-    from desk_robot.conversation import parse_timed_quiet_duration_s
+    from desk_robot.spoken_requests import parse_timed_quiet_duration_s
 
     op, _ = _set_env_tokens(monkeypatch)
     rid, peer = "robot-01", "robot-02"
