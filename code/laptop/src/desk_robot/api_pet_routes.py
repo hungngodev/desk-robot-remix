@@ -975,7 +975,7 @@ def register_pet_routes(
         _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
         _require_robot(active_settings, memory, robot_id)
         try:
-            dismissed = await _run_memory(memory.dismiss_idea, idea_id)
+            dismissed = await _run_memory(memory.dismiss_idea, idea_id, robot_id=robot_id)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         if dismissed is None or dismissed.robot_id != robot_id:
