@@ -1016,6 +1016,10 @@ def _launch_virtual_pet(
     secrets_path: Path,
 ) -> dict[str, object]:
     """Check local readiness, auto-create private secrets, and serve one virtual pet."""
+    if settings.mode != "simulation" or not settings.virtual_interactive:
+        raise ValueError(
+            "launch requires a virtual interactive simulation profile; use serve for other profiles"
+        )
     managed_procs: list[subprocess.Popen] = []
     browser_timer: threading.Timer | None = None
     try:
