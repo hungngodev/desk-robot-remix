@@ -989,6 +989,8 @@ def build_active_tool_registry(
     async def handle_look(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
         turn_gen = turn.turn_generation
         source_epoch = None
+        desk_view_revision = None
+        virtual_media = getattr(host, "virtual_media", None)
         session_current = (state_bag or {}).get("session_valid")
         grant = host.settings.camera_consent_generation
         camera_scope: Callable[[], bool] | None = None
@@ -1027,6 +1029,10 @@ def build_active_tool_registry(
         def _look_permitted() -> bool:
             if not _look_scope_current():
                 return False
+            if desk_view_revision is not None and (
+                virtual_media.desk_view_revision(robot_id) != desk_view_revision
+            ):
+                return False
             if camera_age is not None:
                 return camera_age()
             elapsed = host._observation_age_s(received, continuous)
@@ -1051,7 +1057,6 @@ def build_active_tool_registry(
                 if focus
                 else "Briefly describe what is currently visible."
             )
-        virtual_media = getattr(host, "virtual_media", None)
         if virtual_media is not None:
             vstatus = virtual_media.status(
                 robot_id, vision_model=host.settings.local_vision_model,
@@ -1066,6 +1071,8 @@ def build_active_tool_registry(
                     "can_locate_on_virtual_desk": False,
                     "verified_motion": False,
                 }
+            if turn.is_directed and vstatus["source"] == "virtual_desk":
+                desk_view_revision = virtual_media.desk_view_revision(robot_id)
             vframe = virtual_media.latest_frame(robot_id)
             head = host.heads.get(robot_id)
             if (

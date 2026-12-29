@@ -63,6 +63,7 @@ class _RobotMediaState:
     source: MediaSource
     mic_epoch: int = 1
     source_epoch: int = 1
+    desk_view_revision: int = 0
     capture_active: bool = False
     latest_frame: VirtualFrame | None = None
     faults: dict[str, str | None] = field(
@@ -170,6 +171,13 @@ class VirtualMediaHub:
         if st.source == "virtual_desk" and st.camera_enabled and st.faults["camera"] is None:
             return st.source_epoch
         return None
+
+    def desk_view_revision(self, robot_id: str) -> int:
+        return self._state(robot_id).desk_view_revision
+
+    def retire_desk_view(self, robot_id: str) -> None:
+        # An owner edit changes current visual evidence, not the camera source.
+        self._state(robot_id).desk_view_revision += 1
 
     def set_source(self, robot_id: str, source: MediaSource) -> dict[str, object]:
         if type(source) is not str or source not in _VALID_MEDIA_SOURCES:
