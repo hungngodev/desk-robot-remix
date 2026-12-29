@@ -1956,7 +1956,9 @@ async def run_brain_turn(
         )
 
     explicit_event_id = _valid_event_id(turn.source_event_id)
-    completed_map: dict[str, dict[str, BrainDecision]] | None = getattr(
+    # A present None retires a turn that applied a tool effect but failed
+    # before its reply. Never retain the original exception or replay the work.
+    completed_map: dict[str, dict[str, BrainDecision | None]] | None = getattr(
         host, "_completed_turns", None,
     )
     inflight_map: dict[tuple[str, str], asyncio.Future[BrainDecision]] | None = getattr(
@@ -1976,8 +1978,11 @@ async def run_brain_turn(
             pass
     inflight_key = (robot_id, explicit_event_id) if explicit_event_id is not None else None
     if explicit_event_id is not None and proactive is None and not evaluate_only:
-        cached = completed_map.get(robot_id, {}).get(explicit_event_id)
-        if cached is not None:
+        robot_cache = completed_map.get(robot_id, {})
+        if explicit_event_id in robot_cache:
+            cached = robot_cache[explicit_event_id]
+            if cached is None:
+                raise RuntimeError("Previous turn applied a tool effect before its reply failed")
             return cached
         existing_future = inflight_map.get(inflight_key) if inflight_key is not None else None
         if existing_future is not None and not existing_future.done():
@@ -2076,14 +2081,14 @@ async def run_brain_turn(
         executed_tools: set[str] = set()
         local_recall_permissions: dict[str, Callable[[], bool]] = {}
 
-        def _cache(resolved: BrainDecision) -> None:
+        def _cache(resolved: BrainDecision | None) -> None:
             if explicit_event_id is not None and proactive is None and not evaluate_only:
                 robot_cache = completed_map.setdefault(robot_id, {})
                 # A retry can acknowledge a finished read, but cannot renew its
                 # camera grant, sensor lifetime or access to a forgotten memory.
                 robot_cache[explicit_event_id] = (
                     BrainDecision(action="silence", turn_generation=resolved.turn_generation)
-                    if executed_tools & READ_ONLY_ACTIVE_TOOLS
+                    if resolved is not None and executed_tools & READ_ONLY_ACTIVE_TOOLS
                     else resolved
                 )
                 while len(robot_cache) > _MAX_COMPLETED_TURNS_PER_ROBOT:
@@ -2895,9 +2900,13 @@ async def run_brain_turn(
         )
         return _settle(resolved)
     except BaseException as exc:
-        if completed_effect and local_recall_permissions:
-            # Retrying failed playback must not repeat a write from the same tool batch.
-            _cache(BrainDecision(action="silence", turn_generation=start_gen))
+        if completed_effect:
+            # The model or delivery may fail after a real tool effect completed.
+            # Keep the event settled; a retry must not repeat that effect.
+            _cache(
+                BrainDecision(action="silence", turn_generation=start_gen)
+                if local_recall_permissions else None
+            )
         if owned_future is not None and not owned_future.done():
             owned_future.set_exception(exc)
         raise
