@@ -391,8 +391,20 @@ async def test_interactive_profile_observes_lift_and_replacement(
         assert distant.state == "failed" and "outside calibrated" in distant.error, distant.error
         assert "grip 110" not in head.commands
         world.move_object(label, 380, 300)
+        raised_frames = []
+        capture = head.snapshot
+
+        async def snapshot():
+            jpeg = await capture()
+            if world.held_object == label and world.jaw_lift_mm >= 10:
+                raised_frames.append(world.clock.now_ms)
+            return jpeg
+
+        monkeypatch.setattr(head, "snapshot", snapshot)
         job = await attempt()
         assert job.state == "succeeded", job.error
+        assert len(raised_frames) >= 2
+        assert raised_frames[-1] - raised_frames[0] >= 3000
         assert job.result["placed_visually_verified"]
         assert job.result["physical_acceptance_pass"] is False
         assert world.held_object is None and world.objects[label].x_mm == pytest.approx(380)

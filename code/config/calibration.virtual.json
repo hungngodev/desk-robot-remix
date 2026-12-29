@@ -11,7 +11,7 @@
   "alignment_tolerance_mm": 1.7,
   "min_lift_displacement_px": 8,
   "servo_settle_seconds": 0.5,
-  "hold_seconds": 0.5,
+  "hold_seconds": 3.0,
   "grip_open": 60,
   "grip_closed": 110,
   "lift_down": 60,
