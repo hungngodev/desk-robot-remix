@@ -124,8 +124,15 @@ class Runtime:
     def _build_heads(settings: Settings, client: httpx.AsyncClient) -> dict:
         if settings.mode == "simulation":
             if settings.virtual_interactive:
+                world = VirtualDeskWorld
+                if settings.virtual_world == "mujoco":
+                    from .desk_lab import LabDesk
+
+                    world = LabDesk
                 return {
-                    r.id: VirtualDeskHead(r.id, VirtualDeskWorld(), clock=time.monotonic)
+                    r.id: VirtualDeskHead(
+                        r.id, world.resume(settings.memory_dir, r.id), clock=time.monotonic,
+                    )
                     for r in settings.robots
                 }
 
@@ -253,6 +260,7 @@ class Runtime:
         self.client = httpx.AsyncClient(trust_env=False)
         self._camera_permission_tasks: set[asyncio.Task] = set()
         self._camera_revoke_unconfirmed: set[str] = set()
+        self._save_games = heads is None and settings.virtual_interactive
         heads = heads if heads is not None else self._build_heads(settings, self.client)
         vision = vision if vision is not None else self._build_vision(settings)
         chat = chat if chat is not None else self._build_chat(settings, self.client)
@@ -716,7 +724,7 @@ class Runtime:
         saved = self._suspended_virtual_games.get(robot_id)
         if saved is None:
             suspended = active.copy_scene_for_body()
-            world = VirtualDeskWorld()
+            world = type(active)()
             world.objects.clear()
         else:
             suspended = None
@@ -1708,6 +1716,14 @@ class Runtime:
             if room_task.done():
                 self._room_task = None
         await step("Pet observer", self.pet.close, _RUNTIME_PET_STOP_TIMEOUT_S)
+        if getattr(self, "_save_games", False):
+            async def save_virtual_games():
+                for robot in self.settings.robots:
+                    world = self._suspended_virtual_games.get(robot.id) or self.world_for(robot.id)
+                    if world is not None:
+                        await asyncio.to_thread(world.save, self.settings.memory_dir, robot.id)
+
+            await step("Virtual desk", save_virtual_games, 2.0)
         camera = self.multimodal
         if camera is not None:
             await step("Camera orchestration", camera.close, 3.0)

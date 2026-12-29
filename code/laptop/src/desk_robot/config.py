@@ -302,6 +302,7 @@ class Settings(BaseModel):
     robots: list[RobotConfig]
     mode: Literal["hardware", "simulation"] = "hardware"
     virtual_interactive: StrictBool = False
+    virtual_world: Literal["desk", "mujoco"] = "desk"
     chat_backend: Literal["auto", "simulated", "local_model"] = "auto"
     speaker_backend: Literal["auto", "simulated", "kokoro", "virtual"] = "auto"
     scene_backend: Literal["auto", "simulated", "local_vlm"] = "auto"
@@ -393,6 +394,10 @@ class Settings(BaseModel):
 
     @model_validator(mode="after")
     def unique_ids(self):
+        if self.virtual_world == "mujoco" and not (
+            self.mode == "simulation" and self.virtual_interactive
+        ):
+            raise ValueError("MuJoCo requires an interactive simulation profile")
         _require_service_url(self.model_endpoint_url, "model_endpoint_url")
         if self.mode == "hardware":
             if (

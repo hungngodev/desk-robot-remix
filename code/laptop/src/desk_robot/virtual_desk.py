@@ -15,14 +15,17 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from io import BytesIO
+from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
 from PIL import Image, ImageDraw
+from pydantic import BaseModel, ConfigDict, Field
 
 from .command_framing import drive_arguments, expected_ack, validate_command
 from .expression_policy import simulated_face_state
 from .object_detector import DetectorFrame
+from .private_files import read_private_text, replace_private_text
 from .spatial_capture import VerifiedStationaryCapture, capture_stationary_frame
 from .spatial_pose import PoseError, PoseFence, PoseReceipt
 from .transport import HeadError
@@ -113,6 +116,18 @@ class DeskObstacle:
             self.x_mm - pad <= px <= self.x_mm + self.width_mm + pad
             and self.y_mm - pad <= py <= self.y_mm + self.height_mm + pad
         )
+
+
+class SavedDesk(BaseModel):
+    """Retain the game, never the old device or any authority to move."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, strict=True)
+    robot_id: str
+    width_mm: float = Field(gt=0)
+    height_mm: float = Field(gt=0)
+    dock_xy: tuple[float, float]
+    objects: dict[str, DeskObject]
+    obstacles: dict[str, DeskObstacle]
 
 
 @dataclass
@@ -246,9 +261,38 @@ class VirtualDeskWorld:
             ),
         }
 
+    @classmethod
+    def resume(cls, root: Path, robot_id: str) -> VirtualDeskWorld:
+        path = root / f"{robot_id}.desk.json"
+        try:
+            data = read_private_text(path)
+        except FileNotFoundError:
+            return cls()
+        scene = SavedDesk.model_validate_json(data)
+        if scene.robot_id != robot_id:
+            raise ValueError("Virtual desk belongs to a different pet")
+        world = cls(width_mm=scene.width_mm, height_mm=scene.height_mm)
+        world.dock.x_mm, world.dock.y_mm = scene.dock_xy
+        world.objects = scene.objects
+        world.obstacles = scene.obstacles
+        world.body_boot = uuid.uuid4().int & 0xFFFFFFFF or 1
+        world.head_boot = uuid.uuid4().int & 0xFFFFFFFF or 1
+        return world
+
+    def save(self, root: Path, robot_id: str) -> None:
+        scene = SavedDesk(
+            robot_id=robot_id, width_mm=self.width_mm, height_mm=self.height_mm,
+            dock_xy=(self.dock.x_mm, self.dock.y_mm),
+            objects=self.objects, obstacles=self.obstacles,
+        )
+        data = scene.model_dump_json()
+        if len(data.encode()) > 65536:
+            raise ValueError("Virtual desk exceeds private file size limit")
+        replace_private_text(root / f"{robot_id}.desk.json", data, fsync_dir=True)
+
     def copy_scene_for_body(self) -> VirtualDeskWorld:
         """Keep game geometry, not a body's pose, faults, clock, or authority."""
-        scene = VirtualDeskWorld(
+        scene = type(self)(
             width_mm=self.width_mm,
             height_mm=self.height_mm,
             dock=DockStation(
