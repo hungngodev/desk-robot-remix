@@ -206,7 +206,7 @@ def test_cap_and_delivered_destination_cannot_drift(plan):
         pip_cart.render(plan)
 
 
-def test_power_sweep_detects_combined_demand_and_dock_deficit(plan):
+def test_power_sweep_detects_combined_demand(plan):
     import pip_power
 
     points = pip_power.sweep(plan)
@@ -225,22 +225,101 @@ def test_power_sweep_detects_combined_demand_and_dock_deficit(plan):
     assert overload.pack_a == pytest.approx(4.716, abs=0.0005)
     worst = max(points, key=lambda p: p.pack_a)
     assert worst.rail_v == pytest.approx(2.712, abs=0.0005)
-    assert pip_power.dock_headroom(plan, 1.3, active=True) < 0
-    assert pip_power.dock_headroom(plan, 1.5, active=False) == pytest.approx(0.603, abs=0.001)
     # Stop on changed speaker impedance instead of silently reusing 8-ohm assumptions.
     plan["audio_output_power_contract"]["speaker_nominal_impedance_ohm"] = 4
     with pytest.raises(ValueError, match="8"):
         pip_power.sweep(plan)
 
 
-def test_ngspice_reproduces_dc_sweep(plan):
+@pytest.mark.parametrize(
+    "coils,speech,failures,pack_a,hold_limit,low_vin_hold",
+    [
+        (True, True, 18, 5.598, 0.291, 0.084),
+        (True, False, 6, 5.019, 0.398, 0.192),
+        (False, True, 1, 4.545, 0.491, 0.284),
+        (False, False, 0, 4.018, 0.598, 0.392),
+    ],
+)
+def test_capture_profiles_keep_both_holds(
+    plan, coils, speech, failures, pack_a, hold_limit, low_vin_hold
+):
+    import pip_power
+
+    points = pip_power.sweep(plan, coils=coils, speech=speech)
+    assert sum(p.pack_a > 4.5 or p.rail_v < 2.8 for p in points) == failures
+    worst = max(points, key=lambda p: p.pack_a)
+    assert worst.hold_a == 0.5
+    assert worst.pack_a == pytest.approx(pack_a, abs=0.0005)
+    assert worst.hold_limit_a() == pytest.approx(hold_limit, abs=0.0005)
+    # A flat, illustrative 5 V output cap further constrains every schedule.
+    assert worst.hold_limit_a(pip_power.LOW_VIN_OUTPUT_A) == pytest.approx(
+        low_vin_hold, abs=0.0005
+    )
+    assert worst.load_a > pip_power.LOW_VIN_OUTPUT_A
+
+
+def test_stationary_idle_audio_still_requires_a_converter_and_bq_drop_check(plan):
+    import pip_power
+
+    points = pip_power.sweep(plan, coils=False, speech=False)
+    peak = max(points, key=lambda p: p.pack_a)
+    assert pip_power.BQ_SC_MIN_V / peak.pack_a == pytest.approx(0.04977, abs=1e-5)
+    within_screen = {p.hold_a for p in points if p.load_a <= pip_power.LOW_VIN_OUTPUT_A}
+    assert within_screen == {0.0, 0.1, 0.2, 0.3}
+
+
+def test_path_redesign_can_be_current_or_voltage_limited(plan):
+    from dataclasses import replace
+
+    import pip_power
+
+    points = pip_power.sweep(plan)
+    worst = max(points, key=lambda p: p.pack_a)
+    # Even zero resistance cannot fit the 4.5 A budget at 85% efficiency.
+    assert worst.max_path_ohm(4.5) is None
+    assert replace(worst, path_ohm=0).hold_limit_a() < 0.5
+    # At 125 mΩ, the 2.8 V floor binds at 4 A before the 4.5 A ceiling.
+    sag = replace(worst, path_ohm=0.125)
+    assert sag.load_a + 2 * (sag.hold_limit_a() - sag.hold_a) == pytest.approx(4 * 2.8 * 0.85 / 5)
+    nominal = max((p for p in points if p.efficiency == 0.90), key=lambda p: p.pack_a)
+    assert nominal.max_path_ohm(4.5) == pytest.approx(0.02522, abs=1e-5)
+    for rating, expected_v in [(5, worst.load_a / 0.85), (6, 2.8)]:
+        limit = worst.max_path_ohm(rating)
+        required_a = worst.load_a * 5 / (0.85 * expected_v)
+        assert required_a <= rating
+        assert 3.30 - limit * required_a == pytest.approx(expected_v)
+        assert 3.30 - (limit + 0.001) * required_a < expected_v
+
+
+def test_dock_limit_tolerance_and_dppm_sensitivity(plan):
+    import pip_power
+
+    def headroom(limit, capture, speech, **kwargs):
+        return pip_power.dock_headroom(plan, limit, capture=capture, speech=speech, **kwargs)
+
+    assert headroom(1.3, True, True) == pytest.approx(-0.096, abs=0.0005)
+    assert headroom(1.5, False, False) == pytest.approx(0.603, abs=0.0005)
+    low, high = pip_power.dock_limits(1180, 0.01)
+    assert low == pytest.approx(1.259, abs=0.0005)
+    assert high == pytest.approx(1.472, abs=0.0005)
+    assert headroom(low, True, True) < 0 < headroom(low, True, False)
+    corner = dict(out_v=4.3, efficiency=0.85)
+    assert headroom(low, True, False, **corner) == pytest.approx(-0.063, abs=0.0005)
+    assert headroom(low, False, False, **corner) == pytest.approx(0.220, abs=0.0005)
+    with pytest.raises(ValueError, match="ILIM"):
+        pip_power.dock_limits(1150, 0.01)  # K and resistor tolerances allow >1.5 A
+
+
+@pytest.mark.parametrize("coils", [True, False])
+@pytest.mark.parametrize("speech", [True, False])
+def test_ngspice_reproduces_dc_sweep(plan, coils, speech):
     import shutil
 
     import pip_power
 
     if shutil.which("ngspice") is None:
         pytest.skip("optional independent ngspice check")
-    points = pip_power.sweep(plan)
+    points = pip_power.sweep(plan, coils=coils, speech=speech)
     assert pip_power.verify_spice(points) == 144
 
 

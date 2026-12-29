@@ -254,11 +254,53 @@ before servos is 1.581 A using the following inputs.
 | 3.30 V | 90% | 55 mΩ | 0.50 A | 2.581 A | 3.041 V | **4.716 A** |
 | 3.30 V | 85% | 105 mΩ | 0.50 A | 2.581 A | **2.712 V** | **5.598 A** |
 
-Of 144 points, 18 exceed 4.5 A and four fall below 2.8 V, with overlap.
-At 3.30 V, 90% and 55 mΩ the current ceiling leaves 0.446 A per servo before
-any margin. At 85% and 105 mΩ it leaves 0.291 A. These are DC estimates.
-Actual holding, stall, transient, pack protection and thermal behavior remain
-unknown. Measure or redesign the shared path before enabling actuators.
+#### Can load scheduling keep this path?
+
+Each row repeats 144 constant-power DC points with camera capture and both
+servos holding. Idle audio draws 2.4 mA. Coils off requires zero phase current
+and safe stationary support. A stop command alone cannot establish either.
+Failures count each point once if demand exceeds 4.5 A or VIN falls below
+2.8 V. All four low-VIN cases in the first row also exceed 4.5 A.
+
+| Coils | Speech | Failures | Pack A at 0.50 A per servo¹ | Equal hold ceiling¹ | With 1.75 A output cap² |
+| --- | --- | ---: | ---: | ---: | ---: |
+| On | On | 18/144 | 5.598 | 0.291 A | 0.084 A |
+| On | Idle | 6/144 | 5.019 | 0.398 A | 0.192 A |
+| Off | On | 1/144 | 4.545 | 0.491 A | 0.284 A |
+| Off | Idle | 0/144 | 4.018 | 0.598 A | 0.392 A |
+
+1. At 3.30 V, 85% and 105 mΩ total series resistance, the 5 V budget is
+   2.163 A before margin. Use the smaller of 4.5 A and the current that drops
+   VIN to 2.8 V, multiply by loaded VIN and efficiency, then divide by 5 V.
+   Subtract the base for that row and split the remainder between two servos.
+   The ceilings are algebraic estimates, including values above the sweep.
+2. The [#4082 continuous-current curve](https://a.pololu-files.com/picture/0J11559.600.png)
+   shows roughly 1.75 A at 2.8 V in room-temperature still air. Apply this
+   flat cap as a sensitivity check only. The last row still needs **1.966 A
+   at 5 V from 2.878 V** at the highest hold setting. If sustained, this
+   implies 1.70 W lost along the path plus 1.73 W in the converter. At
+   0.30 A per servo the load falls to 1.566 A and clears both screens.
+   Verify sustained output at actual VIN, enclosure temperature and airflow.
+
+**Check the charger separately.** [TI SLUS810N §9.3.4.2](https://www.ti.com/lit/ds/symlink/bq24075.pdf#page=24)
+describes BAT-to-OUT short detection and retries even without an input supply.
+[§8.5](https://www.ti.com/lit/ds/symlink/bq24075.pdf#page=12) lists 200–300 mV
+in supplement mode and a typical 250 µs deglitch time. Screening sustained
+BAT-to-OUT drop below 200 mV requires **under 44.4 mΩ inside the IC at 4.5 A**
+or under 49.77 mΩ at 4.018 A. Measure that pin differential separately from
+the shunt, harness and cell. The published 50 mV typical, 100 mV maximum
+drop at 1 A with BAT above 3 V and IN at 0 V cannot establish the high-current
+drop or battery-only trip margin.
+
+**Full overlap requires a redesign** if 0.50 A per servo is reachable.
+At 3.30 V and 85%, even zero resistance requires 4.60 A. At 90% only
+25.22 mΩ total fits 4.5 A. Hypothetical complete 5 A and 6 A paths at 85%
+allow at most 52.69 and 92.21 mΩ respectively before margin. The latter
+hits the 2.8 V floor first. Both require a converter supporting 2.581 A
+at the loaded input. A 5 A pack protector alone leaves the BQ limit in place.
+Before release, verify the full cell-to-load path, temperatures, inrush,
+stall, reverse paths, brownout and independent cutoff. Any scheduling must
+preserve holding force and remain effective on stalls, crashes and resets.
 
 For the [INA226](https://www.ti.com/lit/ds/symlink/ina226.pdf#page=31), review
 a single Kelvin-sensed 5 mΩ shunt between the protected pack and BAT, IN+
@@ -279,7 +321,24 @@ active-low PGOOD and CHG with 3.3 V pull-ups. Neither signal proves positive
 net charge. With actuators off, 4.7 V at OUT and 90% conversion, capture and
 speech draw 1.396 A of a 1.5 A input budget before losses. At a 1.3 A limit
 this leaves a 96 mA deficit. Using 140 mA average camera and 2.4 mA idle
-amplifier gives about 603 mA headroom at 1.5 A. Verify reduced-load charging.
+amplifier gives about 603 mA headroom at 1.5 A.
+
+For a tolerance check only, [TI Eq. 1](https://www.ti.com/lit/ds/symlink/bq24075.pdf#page=21)
+and [§8.5](https://www.ti.com/lit/ds/symlink/bq24075.pdf#page=12) give
+ILIM = K/R in resistor mode. With K = 1500–1720 A·Ω in the 0.5–1.5 A band,
+1.18 kΩ ±1% gives 1.259–1.472 A. At the low limit the following headroom
+remains before charger consumption, wiring, thermal regulation or charging.
+
+| OUT and conversion | Capture + speech | Capture + idle amp | Average camera + idle amp |
+| --- | ---: | ---: | ---: |
+| 4.7 V, 90% | −137 mA | +117 mA | +361 mA |
+| 4.3 V, 85% | −357 mA | −63 mA | +220 mA |
+
+4.3 V is the typical threshold for reducing charge current. Neither OUT
+voltage is assured. Even an exact resistor keeping peak ILIM at 1.5 A gives
+at most 1.308 A at minimum K, short of 1.396 A. Test a reduced-load dock
+mode through capture peaks and measure signed battery current, termination
+and temperature before accepting any setting.
 
 Keep the USB room station separate. Use XIAO nRF52840 D4/D5 for I²C and
 D6 TX / D7 RX crossed to LD2410C RX / TX at 3.3 V. Match the

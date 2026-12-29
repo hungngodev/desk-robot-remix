@@ -10,7 +10,9 @@ from itertools import groupby, product
 from pip_cart import PLAN
 
 BAT_MAX_A = 4.5  # BQ24075 SLUS810N section 8.3, recommended discharge and OUT
+BQ_SC_MIN_V = 0.200  # BAT minus OUT only. SLUS810N sections 8.5 and 9.3.4.2
 CONVERTER_MIN_V = 2.8  # Pololu S13V30F5, #4082
+LOW_VIN_OUTPUT_A = 1.75  # approximate graph 0J11559 near 2.8 V, not a guaranteed rating
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,8 +25,26 @@ class Point:
     rail_v: float  # converter input
     pack_a: float
 
+    def hold_limit_a(self, output_cap_a=math.inf):
+        """Equal per-servo budget before margin. Negative means even the base fails."""
+        current = BAT_MAX_A
+        if self.cell_v - current * self.path_ohm < CONVERTER_MIN_V:
+            current = (self.cell_v - CONVERTER_MIN_V) / self.path_ohm
+        rail = self.cell_v - current * self.path_ohm
+        available = min(output_cap_a, self.efficiency * current * rail / 5)
+        return (available - (self.load_a - 2 * self.hold_a)) / 2
 
-def _logic_load(plan, active):
+    def max_path_ohm(self, current_limit_a):
+        """Necessary total resistance ceiling for this load on a candidate path."""
+        watts = 5 * self.load_a / self.efficiency
+        # On the high-voltage root, raising R lowers VIN until a limit is reached.
+        min_rail = max(CONVERTER_MIN_V, watts / current_limit_a, self.cell_v / 2)
+        if min_rail > self.cell_v:
+            return None
+        return (self.cell_v - min_rail) * min_rail / watts
+
+
+def _logic_load(plan, *, capture, speech):
     audio = plan["audio_output_power_contract"]
     ranges = plan["range_breakout_power_contract"]
     if (audio["amplifier_vdd_v"], audio["speaker_nominal_impedance_ohm"]) != (5, 8):
@@ -33,11 +53,11 @@ def _logic_load(plan, active):
         raise ValueError("Recalculate for a changed 8-lane 3.3 V range supply")
     # All modules remain powered even while the two muxes are closed.
     sensors = 3.3 * (8 * 0.040 + 0.180) / (0.90 * 5)
-    head_audio = 0.347 + 1 / (0.92 * 5) if active else 0.140 + 0.0024
+    head_audio = (0.347 if capture else 0.140) + (1 / (0.92 * 5) if speech else 0.0024)
     return head_audio + 0.200 + 0.050 + sensors
 
 
-def sweep(plan) -> list[Point]:
+def sweep(plan, *, coils=True, speech=True) -> list[Point]:
     """Solve Vrail = Vcell - I*R and input power = output power / efficiency."""
     qty = {p["id"]: p["per_robot"] for p in plan["parts"]}
     links = {p["id"]: p["order_review"] for p in plan["linked_subassemblies"]}
@@ -46,7 +66,9 @@ def sweep(plan) -> list[Point]:
             or links["boost_5v_candidate"]["sku"] != "4082"
             or "bq24075_charger_candidate" not in links):
         raise ValueError("Review the motor, sensing, charger and converter model")
-    base = _logic_load(plan, True) + qty["stepper"] * 2 * 5 / 50
+    base = _logic_load(plan, capture=True, speech=speech)
+    if coils:
+        base += qty["stepper"] * 2 * 5 / 50
     points = []
     # Include both the motion floor and the distinct recovery threshold in BatterySafety.h.
     for cell, eff, path, step in product(
@@ -59,9 +81,21 @@ def sweep(plan) -> list[Point]:
     return points
 
 
-def dock_headroom(plan, input_limit_a, *, active):
-    """Actuators off, 4.7 V at OUT, 90% conversion. Upper bound before other losses."""
-    return input_limit_a - 5 * _logic_load(plan, active) / (4.7 * 0.90)
+def dock_limits(ohm, tolerance):
+    """BQ24075 resistor-programmed ILIM range, SLUS810N §8.5 and Eq. 1."""
+    if not 0 <= tolerance < 1 or ohm <= 0:
+        raise ValueError("Invalid ILIM resistance or tolerance")
+    low = 1500 / (ohm * (1 + tolerance))
+    high = 1720 / (ohm * (1 - tolerance))
+    if not 0.5 <= low <= high <= 1.5:
+        raise ValueError("Outside the modeled 0.5–1.5 A ILIM band")
+    return low, high
+
+
+def dock_headroom(plan, input_limit_a, *, capture, speech, out_v=4.7, efficiency=0.90):
+    """Actuators off. Upper bound before other losses, not net battery current."""
+    load = _logic_load(plan, capture=capture, speech=speech)
+    return input_limit_a - 5 * load / (out_v * efficiency)
 
 
 def verify_spice(points: list[Point]) -> int:
@@ -97,18 +131,52 @@ Breg rail 0 I=5*({expected[0].load_a}+2*V(hold))/({eff}*max(.5,V(rail)))
     return checked
 
 
+def report_mobile(plan):
+    simulate = shutil.which("ngspice")
+    checked = 0
+    print(f"Capture with both servos held. Extra flat output screen {LOW_VIN_OUTPUT_A} A.")
+    for coils, speech in product((True, False), repeat=2):
+        points = sweep(plan, coils=coils, speech=speech)
+        if simulate:
+            checked += verify_spice(points)
+        worst = max(points, key=lambda p: p.pack_a)
+        failures = sum(p.pack_a > BAT_MAX_A or p.rail_v < CONVERTER_MIN_V for p in points)
+        print(f"Coils={coils}, speech={speech}, {failures}/{len(points)} outside bounds "
+              f"({sum(p.pack_a > BAT_MAX_A for p in points)} above {BAT_MAX_A} A, "
+              f"{sum(p.rail_v < CONVERTER_MIN_V for p in points)} below {CONVERTER_MIN_V} V)")
+        print(f"  Worst at {worst.cell_v:.2f} V, {worst.efficiency:.0%}, "
+              f"{worst.path_ohm * 1000:.0f} mΩ, {worst.hold_a:.2f} A/servo. "
+              f"Load {worst.load_a:.3f} A, VIN {worst.rail_v:.3f} V, pack {worst.pack_a:.3f} A")
+        print(f"  Path loss {worst.pack_a**2 * worst.path_ohm:.2f} W, "
+              f"converter loss {worst.rail_v * worst.pack_a - 5 * worst.load_a:.2f} W")
+        print(f"  Hold ceiling {worst.hold_limit_a():.3f} A/servo, "
+              f"{worst.hold_limit_a(LOW_VIN_OUTPUT_A):.3f} A/servo with output screen. "
+              f"200 mV BAT–OUT screen at {1000 * BQ_SC_MIN_V / worst.pack_a:.2f} mΩ")
+        if coils and speech:
+            for eff in sorted({p.efficiency for p in points}):
+                peak = max((p for p in points if p.efficiency == eff), key=lambda p: p.pack_a)
+                for rating in (BAT_MAX_A, 5, 6):
+                    path = peak.max_path_ohm(rating)
+                    bound = "infeasible even at 0 Ω" if path is None else f"≤{path * 1000:.2f} mΩ"
+                    print(f"  {eff:.0%}, {rating} A path, total resistance {bound}")
+    print(f"ngspice matched {checked} points" if simulate else "Analytical only, no ngspice.")
+
+
+def report_dock(plan):
+    low, high = dock_limits(1180, 0.01)
+    print(f"Illustrative dock ILIM for 1.18 kΩ ±1% spans {low:.3f}–{high:.3f} A.")
+    for out_v, eff in ((4.7, 0.90), (4.3, 0.85)):
+        for capture, speech in ((True, True), (True, False), (False, False)):
+            margin = dock_headroom(
+                plan, low, capture=capture, speech=speech, out_v=out_v, efficiency=eff
+            )
+            print(f"  OUT {out_v} V, {eff:.0%}, capture={capture}, speech={speech}, "
+                  f"need {low - margin:.3f} A, low-limit headroom {margin:+.3f} A, "
+                  f"at 1.3 A {1.3 - low + margin:+.3f} A, at 1.5 A {1.5 - low + margin:+.3f} A")
+
+
 if __name__ == "__main__":
     plan = json.loads(PLAN.read_text())
-    points = sweep(plan)
-    if shutil.which("ngspice"):
-        print(f"ngspice matched {verify_spice(points)} points")
-    else:
-        print("Analytical results only. ngspice unavailable.")
-    print(f"{len(points)} DC cases, "
-          f"{sum(p.pack_a > BAT_MAX_A for p in points)} above {BAT_MAX_A} A, "
-          f"{sum(p.rail_v < CONVERTER_MIN_V for p in points)} below {CONVERTER_MIN_V} V")
-    print("Largest demand", max(points, key=lambda p: p.pack_a))
-    for limit, active in product((1.3, 1.5), (True, False)):
-        print(f"Dock {limit} A, active={active}, "
-              f"headroom {dock_headroom(plan, limit, active=active):+.3f} A")
+    report_mobile(plan)
+    report_dock(plan)
     print("Demand model only. Portable power and charging remain on HOLD.")
