@@ -941,7 +941,7 @@ def _synthesize_local_recall_reply(data: Mapping[str, object]) -> str:
             parts.append(f"From your saved information: {value.strip()}")
     if isinstance(memories, list) and memories:
         first = memories[0]
-        snippet = str(first.get("snippet") or first.get("summary") or "").strip()
+        snippet = str(first.get("snippet") or "").strip()
         if snippet:
             parts.append(f"From local memory: {snippet}")
     if isinstance(intents, list) and intents:
