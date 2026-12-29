@@ -885,6 +885,7 @@ def test_signed_native_recall_preserves_edits_to_relayed_human_speech(
     import httpx
     from desk_robot.api import create_app
     from desk_robot.memory import MemoryStore
+    from desk_robot.memory_worker import MemoryAdmissionController
     from desk_robot.pet import PetController
     from fastapi.testclient import TestClient
     from test_tool_receipt_bridge_signature import _load_tools
@@ -912,12 +913,19 @@ def test_signed_native_recall_preserves_edits_to_relayed_human_speech(
     )
     receipts = []
 
+    admission = MemoryAdmissionController()
+
     async def noop():
         pass
+
+    async def close():
+        await admission.seal_and_drain(extra_drain=runtime._drain_operator_memory_mutations)
+        admission.close()
 
     host = SimpleNamespace(settings=fleet, memory=memory)
     runtime = SimpleNamespace(
         coordinator=SimpleNamespace(robot=fleet.robot), memory=memory,
+        memory_admission=admission,
         multimodal=SimpleNamespace(
             _turn_epoch={recipient: 3},
             hub=SimpleNamespace(
@@ -930,7 +938,7 @@ def test_signed_native_recall_preserves_edits_to_relayed_human_speech(
         ),
         _voice_turn_generations={recipient: generation},
         voice_events=SimpleNamespace(monitor_ready=True, _event_generation=1),
-        start=noop, close=noop,
+        start=noop, close=close,
     )
     operator = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
     tool = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}

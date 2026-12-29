@@ -674,9 +674,11 @@ async def test_memory_commit_invalidation_barrier_and_agm_belief_revision(tmp_pa
             priv_gens[rid] += 1
 
     app = FastAPI()
+    admission = MemoryAdmissionController()
     app.state.runtime = SimpleNamespace(
         memory=store,
         conversation=FakeConv(),
+        memory_admission=admission,
         multimodal=SimpleNamespace(hub=SimpleNamespace(
             recent_events=lambda *_a: [],
             recent_tool_context=lambda *_a: [],
@@ -714,20 +716,26 @@ async def test_memory_commit_invalidation_barrier_and_agm_belief_revision(tmp_pa
         put_task = asyncio.create_task(
             client.put("/v1/pet/robot-01/core-memory/favorite_tea", json={"value": "oolong"})
         )
-        # Wait until SQLite COMMIT happened in thread while invalidate() has NOT run yet!
-        while not committed_barrier.is_set():
-            await asyncio.sleep(0.01)
+        try:
+            # Wait until SQLite COMMIT happened in thread while invalidate() has NOT run yet!
+            while not committed_barrier.is_set():
+                await asyncio.sleep(0.01)
 
-        race_read = await client.get("/v1/pet/robot-01/voice-context")
-        assert race_read.status_code == 409
-        allow_return.set()
-        put_res = await put_task
-        assert put_res.status_code == 200
-        assert priv_gens["robot-01"] == 2
+            race_read = await client.get("/v1/pet/robot-01/voice-context")
+            assert race_read.status_code == 409
+            allow_return.set()
+            put_res = await put_task
+            assert put_res.status_code == 200
+            assert priv_gens["robot-01"] == 2
 
-        clean_read = await client.get("/v1/pet/robot-01/voice-context")
-        assert clean_read.status_code == 200
-        assert clean_read.json()["private_memory_generation"] == 2
+            clean_read = await client.get("/v1/pet/robot-01/voice-context")
+            assert clean_read.status_code == 200
+            assert clean_read.json()["private_memory_generation"] == 2
+        finally:
+            allow_return.set()
+            await asyncio.gather(put_task, return_exceptions=True)
+            await admission.seal_and_drain(extra_drain=app.state._drain_operator_memory_mutations)
+            admission.close()
 
     # AGM contraction & supersession retain episode provenance without inventing values.
     store.remember(

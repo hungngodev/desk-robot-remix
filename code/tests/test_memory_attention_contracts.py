@@ -384,8 +384,12 @@ def test_tool_format_rejects_unknown_or_empty_evidence(kind, content):
 
 @pytest.mark.asyncio
 async def test_detached_mutation_failure_is_reported_without_private_detail(monkeypatch):
+    from desk_robot.memory_worker import MemoryAdmissionController
+
+    admission = MemoryAdmissionController()
     runner = _create_memory_mutation_runner(
         SimpleNamespace(robots=[SimpleNamespace(id="robot-01")]),
+        admission_getter=lambda: admission,
     )
     entered, release = Event(), Event()
     reported = asyncio.Event()
@@ -421,6 +425,8 @@ async def test_detached_mutation_failure_is_reported_without_private_detail(monk
         if not request.done():
             request.cancel()
             await asyncio.gather(request, return_exceptions=True)
+        await admission.seal_and_drain(extra_drain=runner.drain_pending)
+        admission.close()
 
 
 # --- Merged from test_memory_fixture_isolation.py ---

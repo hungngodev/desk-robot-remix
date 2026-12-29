@@ -2203,6 +2203,7 @@ def test_native_asr_delete_keeps_live_ordering_fence(settings, tokens, tmp_path)
 
     from desk_robot.attention import AttentionLedger
     from desk_robot.memory import MemoryStore
+    from desk_robot.memory_worker import MemoryAdmissionController
     from desk_robot.multimodal import CameraFrameHub
 
     settings.mode = "hardware"
@@ -2215,13 +2216,20 @@ def test_native_asr_delete_keeps_live_ordering_fence(settings, tokens, tmp_path)
     attention = AttentionLedger(ids)
     memory = MemoryStore(tmp_path / "private", ids)
 
+    admission = MemoryAdmissionController()
+
     async def noop():
         pass
 
+    async def close():
+        await admission.seal_and_drain(extra_drain=runtime._drain_operator_memory_mutations)
+        admission.close()
+
     runtime = SimpleNamespace(
         coordinator=SimpleNamespace(robot=settings.robot), memory=memory,
+        memory_admission=admission,
         multimodal=SimpleNamespace(hub=hub), attention=attention,
-        start=noop, close=noop,
+        start=noop, close=close,
     )
     tool = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
     operator = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}

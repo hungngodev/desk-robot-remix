@@ -33,9 +33,11 @@ def route_app():
     conversation = create_autospec(Conversation, instance=True)
     hub = create_autospec(CameraFrameHub, instance=True)
     attention = create_autospec(AttentionLedger, instance=True)
+    admission = MemoryAdmissionController()
     app.state.runtime = SimpleNamespace(
         memory=memory, conversation=conversation,
         multimodal=SimpleNamespace(hub=hub), attention=attention,
+        memory_admission=admission,
     )
     settings = SimpleNamespace(
         robots=[SimpleNamespace(id="robot-01"), SimpleNamespace(id="robot-02")],
@@ -49,7 +51,64 @@ def route_app():
         app, settings, operator=operator,
         apply_mutation=create_memory_mutation_owner(app, settings),
     )
-    return app, memory, conversation, hub, attention
+    try:
+        yield app, memory, conversation, hub, attention
+    finally:
+        admission.close()
+
+
+@pytest.mark.asyncio
+async def test_injected_runtime_without_required_owner_cannot_write_memory(
+    settings, tokens, tmp_path, monkeypatch,
+):
+    # A missing required controller is only a deliberately injected test
+    # runtime, not an alternate production storage owner.
+    robot_ids = [robot.id for robot in settings.robots]
+    robot_id = robot_ids[0]
+    memory = MemoryStore(tmp_path / "no-owner-private", robot_ids)
+    slot = "favorite_color"
+    assert memory.set_core_fact(robot_id, slot, "original")
+    reserve = memory.reserve_core_fact_mutation
+    mutate = memory.set_core_fact
+    calls, invalidations = [], []
+
+    def observe_reserve(*args, **kwargs):
+        calls.append("reserve")
+        return reserve(*args, **kwargs)
+
+    def observe_mutate(*args, **kwargs):
+        calls.append("mutate")
+        return mutate(*args, **kwargs)
+
+    monkeypatch.setattr(memory, "reserve_core_fact_mutation", observe_reserve)
+    monkeypatch.setattr(memory, "set_core_fact", observe_mutate)
+
+    async def noop():
+        pass
+
+    runtime = SimpleNamespace(
+        memory=memory, start=noop, close=noop,
+        conversation=SimpleNamespace(invalidate_private_memory=invalidations.append),
+    )
+    app = create_app(settings, runtime=runtime)
+    path = f"/v1/pet/{robot_id}/core-memory/{slot}"
+    auth = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app, raise_app_exceptions=False),
+        base_url="http://127.0.0.1", trust_env=False,
+    ) as client:
+        denied = await client.put(path, json={"value": "unauthorized"})
+        assert denied.status_code == 401
+        wrong_token = await client.put(path, headers={
+            "Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"],
+        }, json={"value": "unauthorized"})
+        assert wrong_token.status_code == 403
+        result = await client.put(path, headers=auth, json={"value": "new"})
+        assert not app.state._has_pending_memory_mutations()
+        assert result.status_code == 503, (result.status_code, calls)
+        assert result.json() == {"detail": "Runtime unavailable"}
+        assert calls == invalidations == []
+        assert memory.core_facts(robot_id)[0].value == "original"
 
 
 OPERATIONS = [
