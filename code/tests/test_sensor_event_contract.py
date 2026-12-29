@@ -501,13 +501,18 @@ async def test_corrected_external_sound_keeps_edit_provenance_in_proactive_promp
 
 
 
-@pytest.mark.parametrize(("elapsed_s", "mic_enabled", "whistle_current"), [
-    (2.0, False, True),
-    (3602.0, False, False),
-    (3602.0, True, False),
+@pytest.mark.parametrize(("gap", "mic_enabled", "stage", "delay", "expected"), [
+    (2., False, "inspect", 0., (True, True)),
+    (3602., False, "inspect", 0., (False, False)),
+    (3602., True, "inspect", 0., (False, False)),
+    (7.483, True, "inspect", .20, (True, True)),
+    (7.483, True, "inspect", .85, (True, False)),
+    (7.483, True, "replacement", .85, (True, False)),
+    (7.483, True, "sqlite", .85, (True, False)),
+    (7.483, True, "rollback", .85, (True,)),
 ])
-async def test_external_sound_age_before_a_new_proactive_turn(
-    settings, tokens, monkeypatch, elapsed_s, mic_enabled, whistle_current,
+async def test_external_sound_age_at_each_proactive_handoff(
+    settings, tokens, monkeypatch, gap, mic_enabled, stage, delay, expected,
 ):
     import asyncio
     import time
@@ -573,19 +578,60 @@ async def test_external_sound_age_before_a_new_proactive_turn(
                 await asyncio.wait_for(pet._speech_task, timeout=2)
 
         await report("whistle")
-        awake_at += 2.0
-        continuous_at += elapsed_s
-        await report("sound_clap")
+        awake_at += min(gap, 7.483)
+        continuous_at += gap
+        pet._notify_sensor(robot, "touch_tap", received_at=awake_at,
+                           received_continuous_at=continuous_at)
 
-        assert [p["event"]["kind"] for p in prompts] == ["whistle", "sound_clap", "sound_clap"]
-        assert prompts[-1]["tool_results"][0]["status"] == "observed"
-        for prompt in prompts[1:]:
+        def advance():
+            nonlocal awake_at, continuous_at
+            awake_at += delay
+            continuous_at += -.01 if stage == "rollback" else delay
+
+        if stage == "sqlite":
+            list_projects = runtime.memory.list_projects
+
+            def delayed_projects(*args, **kwargs):
+                result = list_projects(*args, **kwargs)
+                if len(prompts) == 2:
+                    advance()
+                return result
+
+            monkeypatch.setattr(runtime.memory, "list_projects", delayed_projects)
+        else:
+            head = runtime.coordinator.heads[robot]
+            read_status = head.status
+
+            async def delayed_status():
+                if len(prompts) == 2:
+                    advance()
+                    if stage == "replacement":
+                        runtime.multimodal.sensor_event(
+                            robot, "whistle", awake_at, received_continuous_at=continuous_at,
+                        )
+                return await read_status()
+
+            monkeypatch.setattr(head, "status", delayed_status)
+
+        await report("sound_clap")
+        assert prompts[0]["event"]["kind"] == "whistle"
+        assert len(prompts) == 1 + len(expected)
+        for index, (prompt, whistle_current) in enumerate(zip(prompts[1:], expected, strict=True)):
+            assert prompt["event"]["kind"] == "sound_clap"
             assert prompt["event"]["source_category"] == "external_sound_report"
-            cues = prompt["interaction_cues"]
+            cues = prompt["interaction_cues"].split("; ")
             assert "External sound report: sound_clap" in cues
+            assert "Physical sensor edge: touch_tap" in cues
             assert ("External sound report: whistle" in cues) is whistle_current
+            if index:
+                assert prompt["tool_results"][0]["status"] == "observed"
             if mic_enabled:
-                kinds = [item["kind"] for item in prompt["recent_sensor_events"]]
-                assert "sound_clap" in kinds
-                assert ("whistle" in kinds) is whistle_current
+                ages = {item["kind"]: item["age_ms"] for item in prompt["recent_sensor_events"]}
+                assert "sound_clap" in ages
+                if index and stage == "replacement":
+                    assert ages["whistle"] == 0  # Live sensor list, not the original ranked cue.
+                else:
+                    assert ("whistle" in ages) is whistle_current
+                if not index and whistle_current:
+                    assert ages["whistle"] == round(1000 * gap)
         assert not runtime.conversation.speaker.spoken
