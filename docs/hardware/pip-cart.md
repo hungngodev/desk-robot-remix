@@ -2,7 +2,7 @@
 
 **Purchasing HOLD** · One robot, one dock and one shared station. Delivered cap **$300.00** (USD).
 
-**$302.20 accounted for** = $288.53 in 50 listing lines + $13.67 prior spend including Sense. This basket is **$2.20 over the cap** before 22 open rows, shipping, sales tax, duties, fees and any other prior receipts.
+**$304.19 accounted for** = $290.52 in 51 listing lines + $13.67 prior spend including Sense. This basket is **$4.19 over the cap** before 21 open rows, shipping, sales tax, duties, fees and any other prior receipts.
 
 Listings are dated price observations. Recheck stock, exact options, seller minima and checkout totals. Unpriced rows can overlap quoted components. Quote only the missing material or work. No order, fit or power approval follows from this sheet.
 
@@ -27,6 +27,7 @@ The same lines grouped by store, before shipping and tax. Count each line once.
 | seeedstudio.com | 2 | $26.49 |
 | sparkfun.com | 6 | $39.39 |
 | store-usa.arduino.cc | 1 | $25.70 |
+| superstitionhobbies.com | 1 | $1.99 |
 | trcelectronics.com | 2 | $24.97 |
 | waveshare.com | 1 | $21.99 |
 
@@ -39,11 +40,11 @@ These replace individual listings only if the checks pass. The selected basket a
 | [ElectroPeak ARD-01-052](https://electropeak.com/nano-ch340g-arduino-usb-type-c-interface) · 1 × $2.50 · 2026-12-29 | $2.50 | $23.20 | Confirm ATmega328P, 16 MHz, 5 V, CH340G bootloader, pinout, USB isolation, fit and NEC timing. |
 | [ElectroPeak COM-05-067](https://electropeak.com/tca9548a-1-to-8-i2c-8-way-multi-channel-expansion-board) · 2 × $0.47 · 2026-12-29 | $0.94 | $12.96 | Check both 3.3 V boards, 0x70 and 0x71, reset, pull-ups, connectors and all sixteen lanes. |
 | [7Semi ES-12170](https://7semi.com/bme688-environmental-sensor-nano-breakout-qwiic/) · 1 × $14.86 · 2026-12-29 | $14.86 | $7.13 | Check address, heater load, pull-ups, connector pitch and fit. |
-| [RobotShop 34-00015](https://www.robotshop.com/products/interlink-electronics-circular-fsr-short-34-00015) · 2 × $7.30 · 2026-12-29 | $14.60 | $4.10 | Match short tails and terminations. Reprice additional freight before switching. |
+| [RobotShop 34-00015](https://www.robotshop.com/products/interlink-electronics-circular-fsr-short-34-00015) · 2 × $7.30 · 2026-12-29 | $14.60 | $4.10 | Confirm 34-00015 solder tabs and 12.7 mm active diameter against the Interlink drawing. Reprice additional freight before switching. |
 
-With all these changes the same partial basket including prior spend would be **$254.81** ($47.39 saved). Cap minus that subtotal is $45.19. Include the extra shipment if testing one range two-pack before the other three. The complete delivered total and the minimum overrun remain unknown.
+With all these changes the same partial basket including prior spend would be **$256.80** ($47.39 saved). Cap minus that subtotal is $43.20. Include the extra shipment if testing one range two-pack before the other three. The complete delivered total and the minimum overrun remain unknown.
 
-## Pip · $151.67 listed
+## Pip · $153.66 listed
 
 | Part | Need | Listing, order size and observation date | USD |
 | --- | ---: | --- | ---: |
@@ -65,6 +66,7 @@ With all these changes the same partial basket including prior spend would be **
 | 5 mOhm shunt, 2512, 1%, 2 W | 1 | [Vishay WSL25125L000FEA18](https://www.lcsc.com/product-detail/C844694.html) · 1 × $0.52 · 2026-12-29 | $0.52 |
 | MAX17048 single cell fuel gauge | 1 | [7Semi BO-10143](https://7semi.com/max17048-lipoly-liion-fuel-gauge-mini-breakout/) · 1 × $4.70 · 2026-12-29 | $4.70 |
 | Dedicated regulated 3.3V expansion sensor supply | 1 | [Pololu 2873](https://www.pololu.com/product/2873) · 1 × $5.95 · 2026-12-29 | $5.95 |
+| MAX98357A VIN branch, one keyed mating pair with 20 AWG leads for the shared #4082 rail | 1 | [Superstition Hobbies SSH094](https://superstitionhobbies.com/products/ssh094-jst-2pin-male-female-plug-connector) · 1 × $1.99 · 2026-12-29 | $1.99 |
 | 470 uF, 10 V servo bulk capacitor | 1 | [Panasonic EEU-FR1A471](https://www.digikey.com/en/products/detail/panasonic-electronic-components/EEU-FR1A471/9921021) · 1 × $0.71 · 2026-12-29 | $0.71 |
 | 1N5817 Schottky for head isolation review | 1 | [Diotec 1N5817](https://www.digikey.com/en/products/detail/diotec-semiconductor/1N5817/22599051) · 1 × $0.30 · 2026-12-29 | $0.30 |
 | 10 kOhm 5% bias resistors (10 actuator, 1 bumper, 1 haptic) | 12 | [Stackpole CF14JT10K0](https://www.digikey.com/en/products/detail/stackpole-electronics-inc/CF14JT10K0/1830374) · 12 × $0.0270 · 2026-12-29 | $0.32 |
@@ -115,13 +117,12 @@ With all these changes the same partial basket including prior spend would be **
 | Pip | MG90S positional servo | 2 | Recount, 1 documented |
 | Pip | MAX30102 optical heartbeat paw pad breakout | 1 | Recount, 0 documented |
 | Pip | Copper tape touch electrode and insulating backing set | 1 | Eight electrode zones. Check scrap first. Allow one roll of each listed tape, then size pads and quote eight insulated leads with the shell. |
-| Pip | 3.3 V FSR resistance-divider assembly (belly AIN0) | 1 | Quote one two-pin mate and measuring resistor. Calibrate 3.3 V AIN0 separately. Existing bias resistors are allocated. |
-| Pip | 3.3 V FSR resistance-divider assembly (jaw AIN1) | 1 | Quote second two-pin mate and jaw measuring resistor. Calibrate 3.3 V AIN1 independently. |
+| Pip | 3.3 V FSR resistance-divider assembly (belly AIN0) | 1 | Quote solder-tab termination, strain relief and a measuring resistor. Calibrate 3.3 V AIN0 separately. Existing bias resistors are allocated. |
+| Pip | 3.3 V FSR resistance-divider assembly (jaw AIN1) | 1 | Quote a second solder-tab termination, strain relief and a jaw measuring resistor. Calibrate 3.3 V AIN1 independently. |
 | Pip | RGB buffer mounting and enable wiring | 1 | Quote assembly and default-disabled OE control. Adapter and third 100 nF capacitor listed separately. |
 | Pip | INA226 current monitor | 1 | Quote the rated carrier and Kelvin routing. Shunt listed separately. |
 | Pip | Matched protected rechargeable 1S power assembly with charge and load sharing | 1 | Review integrator quote. Deduct included pack, charger, regulator and gauge lines. |
-| Pip | Rated switch, fuse, power leads, JST style keyed connectors, decoupling | 1 | Quote wiring, fuse, switch and independent fail-low cutoff |
-| Pip | MAX98357A VIN branch >=22 AWG leads and keyed connector (from Pololu #4082 5 V rail) | 1 | Include a keyed 22 AWG or thicker pair with the power harness. One shared #4082 converter. |
+| Pip | Rated switch, fuse, power leads, JST style keyed connectors, decoupling | 1 | Quote remaining wiring, fuse, switch and independent fail-low cutoff. Exclude the listed amplifier lead pair. |
 | Pip | MAX98357A VIN branch overcurrent protection | 1 | Include a coordinated branch fuse or limiter with the power harness. |
 | Pip | Amplifier bypass mounting and layout (capacitors listed separately) | 1 | Include mounting for the listed 100 nF and 10 uF capacitors with the harness. |
 | Pip | AO3400 haptic driver with CD74HC123 hardware one-shot, flyback and pulldown | 1 | Replace obsolete AO3400 after review. Quote carrier and switched supply. |

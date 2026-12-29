@@ -62,6 +62,12 @@ def test_recount_unknowns_and_whole_seller_minima(plan):
 
 def test_checkout_uses_seller_quantities_for_packages_and_loose_pieces(plan):
     stores = pip_cart.checkout_template(plan)["stores"]
+    assert stores["superstitionhobbies.com"]["items"] == {
+        "amp_vin_branch_leads_connector": {
+            "sku": "SSH094", "order_quantity": 1, "units_per_order": 1,
+            "line_total_usd": "1.99",
+        },
+    }
     assert stores["aliexpress.com"]["items"] == {
         "cliff_obstacle": {
             "sku": "CJVL53L0XV2", "order_quantity": 4, "units_per_order": 2,
@@ -123,15 +129,15 @@ def test_reject_double_counting_and_orphaned_bindings(plan):
 def test_published_buyer_view_tracks_plan_and_never_grants_release(plan):
     sheet = pip_cart.render(plan)
     assert sheet == (HARDWARE / "pip-cart.md").read_text()
-    assert "$288.53" in sheet and "$302.20" in sheet and "$2.20 over" in sheet
-    assert "$254.81" in sheet and "$47.39 saved" in sheet and "22 open rows" in sheet
+    assert "$290.52" in sheet and "$304.19" in sheet and "$4.19 over" in sheet
+    assert "$256.80" in sheet and "$47.39 saved" in sheet and "21 open rows" in sheet
     assert "Quote needed" not in sheet
     assert "delivery ZIP" not in sheet and "HOLD" in sheet
     # Show the selected basket difference separately from the incomplete alternatives.
     imu = next(p for p in plan["parts"] if p["id"] == "imu")
     imu["order_review"]["quote"]["unit_price_usd"] = "31.94"
     updated = pip_cart.render(plan)
-    assert "$332.20" in updated and "$32.20 over" in updated and "$284.81" in updated
+    assert "$334.19" in updated and "$34.19 over" in updated and "$286.80" in updated
     assert "HOLD" in updated
 
 
@@ -184,6 +190,7 @@ def test_reject_duplicate_or_unrecognized_support_role(plan, role):
     ("logic_level", "rgb_adapter"),
     ("switch_power", "servo_bulk"),
     ("switch_power", "head_block"),
+    ("switch_power", "amp_vin_branch_leads_connector"),
     ("switch_power", "amp_10uf"),
     ("haptic_driver", "timer_ic"),
     ("haptic_driver", "timer_r"),
@@ -233,7 +240,7 @@ def test_partial_order_requires_its_paid_total_and_prices_only_the_balance(plan)
     assert row.paid == Decimal("2.99")
     store = pip_cart.checkout_template(plan)["stores"]["aliexpress.com"]
     assert store["items"]["cliff_obstacle"]["order_quantity"] == 3
-    assert "$302.20 accounted for" in pip_cart.render(plan)
+    assert "$304.19 accounted for" in pip_cart.render(plan)
 
 
 def test_seller_minima_hold_when_stock_covers_part_of_a_pack(plan):
@@ -471,3 +478,37 @@ def test_missing_seller_or_unreviewed_payment_fails_closed(plan, quoted):
     quoted["stores"].clear()
     with pytest.raises(ValueError, match="seller"):
         pip_cart.render(plan, checkout=quoted)
+
+
+def test_changing_the_range_map_cannot_remove_a_required_sensor(plan):
+    channels = plan["bus"]["mux_ranges"]["channels"]
+    channels.pop()
+    next(part for part in plan["parts"] if part["id"] == "cliff_obstacle")["per_robot"] = 7
+    with pytest.raises(ValueError, match="cliff_obstacle"):
+        pip_cart.project(plan)
+
+
+def test_all_ten_actuator_bias_paths_are_required(plan):
+    paths = plan["actuator_reset_bias_profiles"]["stepper"]["paths"]
+    paths.pop()
+    switch = next(part for part in plan["parts"] if part["id"] == "switch_power")
+    parts = switch["order_review"]["required_subcomponents"]
+    next(c for c in parts if c["id"] == "bias_10k").update(quantity_per_unit=11, fleet_quantity=55)
+    with pytest.raises(ValueError, match="bias_10k"):
+        pip_cart.project(plan)
+
+
+def test_amplifier_links_cannot_disappear_while_owners_remain(plan):
+    amp = next(part for part in plan["parts"] if part["id"] == "amp")
+    amp["order_review"]["required_subcomponents"].clear()
+    with pytest.raises(ValueError, match="amp"):
+        pip_cart.project(plan)
+
+
+def test_comparison_prices_only_the_shortfall_after_stock(plan):
+    mux = next(part for part in plan["parts"] if part["id"] == "i2c_mux")
+    mux["reported_owned_total"] = 1
+    mux["order_review"]["quote"]["minimum_order_units"] = 5
+    assert next(row for row in pip_cart.project(plan) if row.role == "i2c_mux").order == 5
+    report = pip_cart.render(plan)
+    assert "1 × $0.47" in report and "$34.28" in report

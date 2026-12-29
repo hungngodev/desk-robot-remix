@@ -25,6 +25,7 @@ class Line:
     seller: str = ""
     sku: str = ""
     units_per_order: int = 1
+    shortfall: int = 0  # Pieces needed before applying a seller’s packs or minimum.
 
 
 def _count(role, value, minimum=1):
@@ -72,7 +73,7 @@ def _listing(line, offer, missing):
         label = f"[{label}]({quote['price_url']})"
     seller = url.hostname.removeprefix("www.")
     return replace(
-        line, order=lots * size, units_per_order=size, cost=cost,
+        line, order=lots * size, units_per_order=size, cost=cost, shortfall=missing,
         evidence=f"{link} · {label} · {observed}", seller=seller, sku=offer["sku"],
     )
 
@@ -117,7 +118,11 @@ def _check_wiring(plan, by_role):
             "gate_pd", "gate_r", "flyback")
     require(2, "i2c_mux", "stepper", "uln2003", "mg90s", "fsr")
     require(3, "as5600", "encoder_magnets")
-    require(len(bus["mux_ranges"]["channels"]), "cliff_obstacle")
+    lanes = bus["mux_ranges"]["channels"]
+    if (len(lanes) != 8 or {lane["channel"] for lane in lanes} != set(range(8))
+            or plan["range_breakout_power_contract"]["modules_per_robot"] != 8):
+        raise ValueError("cliff_obstacle: require all eight range lanes")
+    require(8, "cliff_obstacle")
     # The NC bumper loop and independent dock seat inputs use the same switch
     # SKU, but each requires its own pair. Both emitter branches need drivers.
     require(2, "bumper", "dock_seat_switches", "dock_spring_contacts", "dock_contact_targets",
@@ -133,7 +138,10 @@ def _check_wiring(plan, by_role):
             "amp_vin_branch_protection", "amp_local_decoupling")
     paths = plan["actuator_reset_bias_profiles"]["stepper"]["paths"]
     # Separate GPIO35 pull-up and haptic trigger pulldown in addition to the actuators.
-    require(sum(path["per_robot_qty"] for path in paths) + 2, "bias_10k")
+    if (len(paths) != 10 or len({path["net"] for path in paths}) != 10
+            or any(_count("bias_10k", path["per_robot_qty"]) != 1 for path in paths)):
+        raise ValueError("bias_10k: require eight distinct stepper and two servo inputs")
+    require(12, "bias_10k")
     require(3, "bypass_100nf")  # amplifier, one-shot and RGB buffer
     require(0, "soil_probe", "nfc_game_props", "amg8833", "n20_motor_candidate",
             "drv8833_driver_candidate")
@@ -173,6 +181,8 @@ def project(plan) -> list[Line]:
                 owners[key] = item["id"]
                 rows.append(_line(extra, scope, units, extra))
             elif extra["cost_binding"] in ("linked_existing_role", "linked_existing_decision"):
+                if item["id"] != "amp" or _count(key, extra["quantity_per_unit"]) != 1:
+                    raise ValueError(f"{key}: expected one amplifier link")
                 references.append(extra)
             else:
                 raise ValueError(f"{key}: unsupported cost binding")
@@ -229,6 +239,12 @@ def project(plan) -> list[Line]:
             magnets, cost=Decimal(0),
             evidence=f"Included in {encoders.sku} pricing. Check diametric field, gap and fit.",
         )
+    amp_links = {
+        "amp_vin_shared_5v_rail", "amp_vin_branch_leads_connector",
+        "amp_vin_branch_protection", "amp_local_decoupling",
+    }
+    if len(references) != len(amp_links) or {ref["id"] for ref in references} != amp_links:
+        raise ValueError("amp: require one link to each shared supply and branch component")
     for ref in references:
         if ref["cost_binding"] == "linked_existing_role":
             valid = owners.get(ref["id"]) == ref["linked_role_id"]
@@ -254,7 +270,7 @@ def _comparison(rows, offers, subtotal, cap):
         line = lines[role]
         if not line.order:
             continue
-        alternate = _listing(line, offer, line.order)
+        alternate = _listing(line, offer, line.shortfall)
         saving = line.cost - alternate.cost
         savings += saving
         out.append(

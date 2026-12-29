@@ -349,7 +349,7 @@
             "sku": null,
             "unit_price_usd": null,
             "qualification_status": "HOLD",
-            "notes": "Exact keyed connector, lead length and gauge rating unresolved; owned under switch_power (no double count)."
+            "notes": "One SSH094 pair priced under switch_power. Check lead length, contact ratings and fit before use."
           },
           {
             "id": "amp_vin_branch_protection",
@@ -562,7 +562,7 @@
         ],
         "published_compatibility": "Interlink identifies the exact MPN as FSR402 short tail with a 12.7 mm active circle. This is the documented FSR402 form factor for the existing jaw pocket and two ADS1115 resistance-divider inputs.",
         "sourcing_blockers": [
-          "Recheck DigiKey 1027-1018-ND and quote the mating two-pin termination for each pad."
+          "Interlink p. 7 specifies solder tabs on 34-00015. Confirm the pad drawing, tab footprint, strain relief and divider assembly for each channel. The housed variant is 34-00018."
         ],
         "post_delivery_checks": [
           "Verify both mounts and tail routing on the fitted parts, then record independent baseline and loaded calibration."
@@ -570,7 +570,7 @@
         "required_subcomponents": [
           {
             "id": "fsr_divider_belly_ain0",
-            "quote_gap": "Quote one two-pin mate and measuring resistor. Calibrate 3.3 V AIN0 separately. Existing bias resistors are allocated.",
+            "quote_gap": "Quote solder-tab termination, strain relief and a measuring resistor. Calibrate 3.3 V AIN0 separately. Existing bias resistors are allocated.",
             "name": "3.3 V FSR resistance-divider assembly (belly AIN0)",
             "quantity_per_unit": 1,
             "fleet_quantity": 5,
@@ -585,13 +585,13 @@
             "voltage_range_v": "0.0..3.3 (ADS1115 VDD=3.3 V; input must stay <= VDD+0.3 V)",
             "measuring_resistor_ohm": null,
             "measuring_resistor_status": "UNQUALIFIED_HOLD",
-            "termination": "two_pin_mating_breakout_unresolved",
+            "termination": "solder_tab_assembly_unresolved",
             "calibration_qualified": false,
             "qualification_status": "HOLD"
           },
           {
             "id": "fsr_divider_jaw_ain1",
-            "quote_gap": "Quote second two-pin mate and jaw measuring resistor. Calibrate 3.3 V AIN1 independently.",
+            "quote_gap": "Quote a second solder-tab termination, strain relief and a jaw measuring resistor. Calibrate 3.3 V AIN1 independently.",
             "name": "3.3 V FSR resistance-divider assembly (jaw AIN1)",
             "quantity_per_unit": 1,
             "fleet_quantity": 5,
@@ -606,7 +606,7 @@
             "voltage_range_v": "0.0..3.3 (ADS1115 VDD=3.3 V; input must stay <= VDD+0.3 V)",
             "measuring_resistor_ohm": null,
             "measuring_resistor_status": "UNQUALIFIED_HOLD",
-            "termination": "two_pin_mating_breakout_unresolved",
+            "termination": "solder_tab_assembly_unresolved",
             "calibration_qualified": false,
             "qualification_status": "HOLD"
           }
@@ -928,20 +928,21 @@
         "selection_summary": "One rated assembly kit; no high current DuPont wires. Must include: 1N5817 Schottky (head 5V backfeed block), 470uF >=10V servo bulk cap, MAX98357A 0.1uF + 10uF bypass caps, main power switch, fuse + holder, GPIO35 bumper pull-up resistor, per-profile actuator reset-bias pulldowns, and Kapton insulating backing for touch foil.",
         "disposition": "subassembly",
         "sourcing_blockers": [
-          "Price switch, fuse, holder, keyed leads and independent fail-low rail cutoff. Electrode backing is already counted under touch_electrodes. Check conductor ratings, head diode current and drop, actual external bias and capacitor derating. The 12-piece 10 kOhm line uses the DigiKey 10+ tier."
+          "Price switch, fuse, holder, remaining keyed leads and independent fail-low rail cutoff. Deduct the SSH094 amplifier pair if included. Electrode backing is already counted under touch_electrodes. Check conductor ratings, head diode current and drop, actual external bias and capacitor derating. The 12-piece 10 kOhm line uses the DigiKey 10+ tier."
         ],
         "required_subcomponents": [
           {
             "id": "amp_vin_branch_leads_connector",
-            "quote_gap": "Include a keyed 22 AWG or thicker pair with the power harness. One shared #4082 converter.",
-            "name": "MAX98357A VIN branch >=22 AWG leads and keyed connector (from Pololu #4082 5 V rail)",
+            "name": "MAX98357A VIN branch, one keyed mating pair with 20 AWG leads for the shared #4082 rail",
             "quantity_per_unit": 1,
             "fleet_quantity": 5,
-            "cost_binding": "separate_unresolved",
+            "cost_binding": "separate_candidate",
             "linked_role_id": "amp",
-            "vendor": null,
-            "sku": null,
-            "unit_price_usd": null,
+            "vendor": "Superstition Hobbies",
+            "sku": "SSH094",
+            "product_url": "https://superstitionhobbies.com/products/ssh094-jst-2pin-male-female-plug-connector",
+            "quote": {"unit_price_usd": "1.99", "observed_on": "2026-12-29", "evidence_kind": "seller_listing", "checkout_verified": false},
+            "notes": "One set includes both keyed halves with about 10 cm per side. Verify routed length, current rating, crimp, polarity, contact drop, strain relief and fit. Branch protection and capacitor mounting remain separate.",
             "qualification_status": "HOLD"
           },
           {
@@ -1031,7 +1032,7 @@
             "quote": {"unit_price_usd": "0.26", "observed_on": "2026-12-29", "evidence_kind": "indexed_seller_listing", "checkout_verified": false}
           }
         ],
-        "quote_gap": "Quote wiring, fuse, switch and independent fail-low cutoff"
+        "quote_gap": "Quote remaining wiring, fuse, switch and independent fail-low cutoff. Exclude the listed amplifier lead pair."
       }
     },
     {
@@ -2452,7 +2453,7 @@
           "observed_on": "2026-12-29",
           "checkout_verified": false
         },
-        "checks": "Match short tails and terminations. Reprice additional freight before switching."
+        "checks": "Confirm 34-00015 solder tabs and 12.7 mm active diameter against the Interlink drawing. Reprice additional freight before switching."
       }
     },
     "scope": "one_robot_one_dock_one_shared_station",
