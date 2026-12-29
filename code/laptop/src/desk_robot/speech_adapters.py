@@ -195,6 +195,36 @@ class OllamaChat:
                 return {"Authorization": f"Bearer {key}"}
         return {}
 
+    async def local_model_available(self) -> bool:
+        """Check the selected model without sending a prompt or loading weights."""
+        ep = self._endpoint()
+        if not ep.is_local or not ep.model.strip():
+            return False
+        ollama = ep.api_format == "ollama"
+        path = "/api/tags" if ollama else "/v1/models"
+        try:
+            async with asyncio.timeout(1.0):
+                response = await self.client.get(
+                    ep.url.rstrip("/") + path, headers=self._headers(), follow_redirects=False,
+                )
+                response.raise_for_status()
+                payload = response.json()
+        except (httpx.HTTPError, OSError, ValueError, RecursionError):
+            return False
+        if not isinstance(payload, dict):
+            return False
+        models = payload.get("models" if ollama else "data")
+        if not isinstance(models, list):
+            return False
+        names = {ep.model}
+        if ollama and ":" not in ep.model.rsplit("/", 1)[-1]:
+            names.add(ep.model + ":latest")
+        field = "name" if ollama else "id"
+        return any(
+            isinstance(item, dict) and isinstance(item.get(field), str) and item[field] in names
+            for item in models
+        )
+
     def _fence_history(self, history: list[dict]) -> list[dict]:
         """When endpoint is remote, strip all private memory/context markers from outbound turns."""
         if is_local_endpoint(self._endpoint().url):

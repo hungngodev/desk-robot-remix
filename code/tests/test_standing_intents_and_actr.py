@@ -7,20 +7,23 @@ import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
 
+import httpx
 import pytest
-from desk_robot.api_native_omni_routes import (
-    SpokenTimer,
-    UnclearReminderTime,
-    is_privacy_revocation_utterance,
-    parse_spoken_reminder,
-)
-from desk_robot.conversation import Conversation, parse_timed_quiet_duration_s
+from desk_robot.conversation import Conversation
 from desk_robot.memory import CameraProvenance, MemoryStore, petrov_base_level_activation
 from desk_robot.pet import PetController
 from desk_robot.pet_brain import build_working_context
 from desk_robot.proactive_brain import InteractionTurn, ToolCall
 from desk_robot.sensor_event_contract import EXTERNAL_SOUND_REPORT
 from desk_robot.simulator import SimulatedChat, SimulatedHead, SimulatedSpeaker
+from desk_robot.speech_adapters import OllamaChat
+from desk_robot.spoken_requests import (
+    SpokenTimer,
+    UnclearReminderTime,
+    is_privacy_revocation_utterance,
+    parse_spoken_reminder,
+    parse_timed_quiet_duration_s,
+)
 from standing_cue_fixture import seed_witness
 
 
@@ -110,6 +113,87 @@ def test_spoken_timer_preserves_visual_requests_and_asks_for_ambiguous_delays():
                     "to leave tomorrow", "in five minutes to leave in two minutes"):
         with pytest.raises(UnclearReminderTime, match="How long"):
             parse("Remind me " + request)
+
+
+@pytest.mark.parametrize("api_format", ["ollama", "openai"])
+async def test_due_timer_waits_for_selected_local_model(settings, monkeypatch, api_format):
+    rid = settings.robots[0].id
+    ids = [r.id for r in settings.robots]
+    now = 1_800_000_000.0
+    monkeypatch.setattr(time, "time", lambda: now)
+    settings.model_api_format = api_format
+    settings.model_name = "local-model"
+    url = settings.model_endpoint_url
+    store = MemoryStore(settings.memory_dir, ids)
+    timer = store.create_standing_intent(
+        rid, "timer", "tea", "Private reminder.", due_at=now - 1, now=now - 10,
+    )
+    speaker = SimulatedSpeaker(confirm_playback=True)
+    requests = []
+
+    async def serve(request):
+        requests.append(request)
+        if failure == "offline":
+            raise httpx.ConnectError("offline")
+        if failure == "redirect":
+            return httpx.Response(302, headers={"Location": "https://example.invalid"})
+        if failure == "unavailable":
+            return httpx.Response(503)
+        if failure == "invalid":
+            return httpx.Response(200, text="not JSON")
+        if failure == "interrupted":
+            pet.turn_states[rid].on_human_speech_onset()
+        if failure == "changed":
+            settings.model_name = "replacement"
+        name = "another-model" if failure == "missing" else "local-model"
+        if api_format == "ollama":
+            return httpx.Response(200, json={"models": [{"name": name + ":latest"}]})
+        return httpx.Response(200, json={"data": [{"id": name}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve), follow_redirects=True) as c:
+        conversation = Conversation(settings, OllamaChat(settings, c), speaker, memory=store)
+        pet = PetController(
+            settings, heads={r: SimulatedHead(r) for r in ids}, scene=None,
+            conversation=conversation, memory=store,
+        )
+        pet.voice_monitor_ready = True
+        pet.states[rid].enabled = True
+
+        async def wake():
+            await pet._offer_due_timers()
+            await asyncio.gather(*[
+                task for task, (robot, kind) in pet._owned_task_meta.items()
+                if robot == rid and kind in ("standing_floor", "standing_intent")
+            ])
+
+        try:
+            for failure in (
+                "remote", "offline", "redirect", "unavailable", "invalid", "missing",
+                "interrupted", "changed",
+            ):
+                settings.model_endpoint_url = (
+                    "https://example.invalid" if failure == "remote" else url
+                )
+                requests.clear()
+                await wake()
+                assert not speaker.spoken and store.get_standing_intent(timer.id) == timer
+                assert len(requests) == (0 if failure == "remote" else 1)
+                if failure not in ("changed", "interrupted"):
+                    assert pet.states[rid].last_initiative_gate_reason == "provider_unavailable"
+
+            failure = None
+            settings.model_name = "local-model"
+            requests.clear()
+            await wake()
+            await wake()
+            request, = requests
+            path = "/api/tags" if api_format == "ollama" else "/v1/models"
+            assert request.method == "GET" and str(request.url) == url + path
+            assert not request.content
+            assert speaker.spoken == [(rid, "Private reminder.")]
+            assert store.get_standing_intent(timer.id).state == "delivered"
+        finally:
+            await pet.close()
 
 
 @pytest.mark.parametrize("change", [

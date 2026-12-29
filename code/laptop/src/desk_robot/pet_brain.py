@@ -76,7 +76,7 @@ from .sensor_event_contract import (
 )
 from .simulator import LocalVirtualSpeaker
 from .sleep_clock import continuous_monotonic, is_valid_clock_sample, validate_elapsed_with_sleep
-from .speech_adapters import KokoroHeadSpeaker, SpeechPermissionRevoked
+from .speech_adapters import KokoroHeadSpeaker, OllamaChat, SpeechPermissionRevoked
 from .transport import HeadError
 from .vision import VISION_ABSTENTION, Detection, OllamaScene, SceneChange
 
@@ -3659,6 +3659,7 @@ def schedule_due_timer(host: Any, intent: StandingIntent) -> None:
     state = host.states[robot_id]
     generation, quiet_revision = state.generation, state.quiet_revision
     stop_generation = host.conversation.stop_generation
+    chat, endpoint = host.conversation.chat, host.settings.model_endpoint
     owner_turn = host.turn_states[robot_id]
     turn_generation = owner_turn.generation
     received = time.monotonic()
@@ -3670,6 +3671,7 @@ def schedule_due_timer(host: Any, intent: StandingIntent) -> None:
             and state.quiet_revision == quiet_revision
             and host.conversation.stop_generation == stop_generation
             and owner_turn.generation == turn_generation
+            and host.conversation.chat is chat and host.settings.model_endpoint == endpoint
             and not newer_human_turn()
         )
 
@@ -3859,6 +3861,18 @@ async def match_and_deliver_standing_intents(
         for original in matched:
             intent = original
             while await group_available(intent):
+                # Keep the original revision armed throughout a local provider outage.
+                # The in-process simulator has no endpoint to contact.
+                if isinstance(cue, _TimerWake) and isinstance(conversation.chat, OllamaChat):
+                    if _blocked(intent):
+                        break
+                    available = await conversation.chat.local_model_available()
+                    if not _current_cue() or _blocked(intent):
+                        break
+                    if not available:
+                        state.last_initiative_gate_reason = "provider_unavailable"
+                        state.last_activity_decision = "defer"
+                        break
                 # No await between the phase fence and actual claim admission.
                 set_owned_phase("standing_intent")
                 attempt_id = f"att_{uuid.uuid4().hex[:12]}"
