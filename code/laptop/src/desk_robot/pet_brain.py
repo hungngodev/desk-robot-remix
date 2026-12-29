@@ -241,11 +241,12 @@ def load_effective_behavior(
     revision = 0
     get_behavior = getattr(memory, "get_effective_behavior", None)
     if callable(get_behavior):
-        profile = get_behavior(robot_id, default_character=robot.persona)
+        profile = get_behavior(
+            robot_id, default_character=robot.persona, default_preferences=prefs,
+        )
         character = profile.character or robot.persona
         revision = profile.revision
-        if profile.revision > 0:
-            prefs = tuple(profile.preferences)
+        prefs = tuple(profile.preferences)
         synced = getattr(host, "_synced_constraints", None)
         if isinstance(synced, dict):
             synced[robot_id] = getattr(profile, "constraints", None)
