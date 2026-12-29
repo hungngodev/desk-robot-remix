@@ -254,7 +254,7 @@ def _native_frame_metadata(
 
 def register_native_omni_routes(
     app: FastAPI, settings: Settings, *, authorize, coordinator,
-    native_pet_speech_policy,
+    native_pet_speech_policy, apply_mutation,
 ) -> None:
     @app.get("/v1/pet/{robot_id}/omni-context", dependencies=[Depends(authorize)])
     async def omni_context(
@@ -482,21 +482,34 @@ def register_native_omni_routes(
             forget_linked_fn = getattr(memory, "forget_linked_context", None)
             episodes_deleted = 0
             forget_counts: dict[str, int] = {}
+            begin_target = getattr(memory, "begin_standing_target_mutation", None)
+            target_scope = (
+                lambda: begin_target(robot_id, request_ids=forget_ids)
+            ) if callable(begin_target) else None
             try:
                 if callable(forget_episode_fn):
-                    def _forget_all() -> int:
+                    def _forget_all(target_robot: str) -> int:
                         removed = 0
                         for eid in forget_ids:
-                            if forget_episode_fn(robot_id, eid):
+                            if forget_episode_fn(target_robot, eid):
                                 removed += 1
                         return removed
 
-                    episodes_deleted = await asyncio.to_thread(_forget_all)
-                elif callable(forget_linked_fn):
-                    forget_counts = await asyncio.to_thread(
-                        forget_linked_fn, robot_id, event_ids=tuple(forget_ids),
+                    episodes_deleted = await apply_mutation(
+                        None, _forget_all, robot_id,
+                        invalidate=lambda: None, target_scope=target_scope,
                     )
-            except sqlite3.Error as exc:
+                elif callable(forget_linked_fn):
+                    def _forget_linked(target_robot: str):
+                        return forget_linked_fn(target_robot, event_ids=tuple(forget_ids))
+
+                    forget_counts = await apply_mutation(
+                        None, _forget_linked, robot_id,
+                        invalidate=lambda: None, target_scope=target_scope,
+                    )
+            except (sqlite3.Error, HTTPException) as exc:
+                if isinstance(exc, HTTPException) and exc.status_code != 503:
+                    raise
                 raise HTTPException(
                     503, "Native privacy revocation storage unavailable",
                 ) from exc
