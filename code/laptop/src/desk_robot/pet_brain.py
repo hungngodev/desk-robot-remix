@@ -21,7 +21,7 @@ from typing import Any
 from .brain_arbiter import (
     HEAD_READ_ONLY_RECEIPT_SOURCES,
     PRIORITY_STOP,
-    proactive_battery_claim_violates_receipt,
+    power_claim_receipts,
     proactive_unverified_action_claim,
 )
 from .brain_context import memory_provenance_label
@@ -1256,7 +1256,6 @@ def build_active_tool_registry(
             raise RuntimeError("tool_result_superseded")
         if "data" in receipt:
             if state_bag is not None:
-                state_bag["latest_hardware_receipt"] = receipt
                 state_bag["last_inspect_receipt"] = receipt
             if evidence is not None:
                 evidence.receipt = receipt
@@ -2276,7 +2275,6 @@ async def run_brain_turn(
             "visual_checks": pending_looks,
             "session_valid": session_valid,
             "motion_toggle_generation": motion_generation,
-            "latest_hardware_receipt": None,
             "last_inspect_receipt": None,
             "head_unreachable_seen": False,
             "expressed_face": False,
@@ -2292,6 +2290,7 @@ async def run_brain_turn(
             registry = registry.read_only_view()
         planning_target = active_turn.active_target
         tool_summaries: list[dict[str, object]] = []
+        head_receipts: list[tuple[str, Mapping[str, object] | None]] = []
         evidence = proactive.evidence if proactive is not None else None
 
         speaker = host.conversation.speaker
@@ -2603,7 +2602,26 @@ async def run_brain_turn(
                     local_reply_grant = local_recall_permissions.get(
                         local_recall.call_id, lambda: False,
                     )
+            # The first matching call owns its ID; refused duplicate IDs
+            # never replace a real accepted receipt. Head reads complete in
+            # their requested order, with failures retiring that same source.
+            inspect_targets = {}
+            for call in round_calls:
+                inspect_targets.setdefault(
+                    call.call_id, call.arguments.get("target") if call.name == "inspect" else None,
+                )
             for res in results:
+                target = inspect_targets.get(res.call_id)
+                if (res.name == "inspect" and target in ("status", "aux_status")
+                        and res.error != "duplicate_call_id"):
+                    # Keep the chronological attempts within the bounded
+                    # tool rounds: a newer conflicting field may later retire.
+                    head_receipts.append((
+                        target,
+                        res.data if res.ok and res.data.get("source") ==
+                        HEAD_READ_ONLY_RECEIPT_SOURCES[host.settings.mode][target]
+                        and "data" in res.data else None,
+                    ))
                 entry: dict[str, object] = {
                     "call_id": res.call_id,
                     "name": res.name,
@@ -2673,6 +2691,7 @@ async def run_brain_turn(
                     non_focus_exempt=proactive.non_focus_exempt,
                     newer_human_turn=proactive.newer_human_turn,
                     evidence=evidence,
+                    head_receipts=head_receipts,
                 )
                 if clean_check is not None or state.suppressed == before_suppressed:
                     state.suppress_initiative(
@@ -2693,11 +2712,12 @@ async def run_brain_turn(
         if speak_text and type(max_chars) is int and max_chars > 0:
             speak_text = speak_text[:max_chars]
 
-        latest_receipt = state_bag.get("latest_hardware_receipt")
-        if _fuel_expired(host, latest_receipt):
-            latest_receipt = None
         if decision.action == "speak" and speak_text:
-            if proactive_battery_claim_violates_receipt(speak_text, latest_receipt):
+            if power_claim_receipts(
+                speak_text,
+                head_receipts,
+                current=lambda receipt: not _fuel_expired(host, receipt),
+            ) is None:
                 if proactive is not None:
                     state.suppress_initiative("unverified_or_contradictory_battery_claim")
                     if proactive.scheduled_activity:
@@ -2784,6 +2804,7 @@ async def run_brain_turn(
                 non_focus_exempt=proactive.non_focus_exempt,
                 newer_human_turn=proactive.newer_human_turn,
                 evidence=evidence,
+                head_receipts=head_receipts,
             )
             stop_generation = host.conversation.stop_generation
 
