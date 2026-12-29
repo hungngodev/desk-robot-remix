@@ -519,7 +519,7 @@ class Runtime:
             ):
                 return
             self._room_dispatch_pending = (
-                observation, grant_after, True, conn_epoch,
+                observation.admit(), grant_after, True, conn_epoch,
             )
             if self._room_dispatch_enqueued:
                 return

@@ -1162,8 +1162,10 @@ def test_room_usb_thread_callback_does_not_schedule_after_mac_shutdown():
         room_station_context_enabled=True,
         room_station_consent_generation=0,
     )
+    from desk_robot.room_station import RoomObservation
+
     events = []
-    observation = object()
+    observation = RoomObservation(1, 10, 1.0, {}, "late")
     runtime._closed = False
     def consume(value, *, epoch, grant_generation):
         events.append((value, epoch, grant_generation))

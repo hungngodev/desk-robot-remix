@@ -5638,6 +5638,7 @@ def test_room_hub_enforces_acquisition_scope_and_continuous_sensor_expiry(monkey
     ("healthy", True),
     ("other_sensor_invalid", True),
     ("wrong_grant", True),
+    ("wrong_connection", True),
     ("old_conversion_expires", False),
 ])
 def test_pending_room_cue_respects_sensor_revocation(monkeypatch, transition, remains_current):
@@ -5667,7 +5668,7 @@ def test_pending_room_cue_respects_sensor_revocation(monkeypatch, transition, re
     loop = SimpleNamespace(call_soon_threadsafe=callbacks.append)
     decoder = RoomStationDecoder()
 
-    def queue(seq, *, bme=True, scd=False, repeated=False, grant=7):
+    def queue(seq, *, bme=True, scd=False, repeated=False, grant=7, connection=0):
         tick = 900 + seq * 100
         now[:] = [100.0 + (seq - 1) / 10, 200.0 + (seq - 1) / 10]
         readings = {sensor: {"valid": False} for sensor in SENSORS}
@@ -5686,7 +5687,9 @@ def test_pending_room_cue_respects_sensor_revocation(monkeypatch, transition, re
             "v": 1, "station": STATION, "seq": seq, "at_ms": tick, "readings": readings,
         }), now=now[0], continuous_now=now[1])
         runtime._queue_room_observation(loop, replace(
-            observation, acquisition_consent_generation=grant, acquisition_connection_epoch=0,
+            observation,
+            acquisition_consent_generation=grant,
+            acquisition_connection_epoch=connection,
         ))
 
     queue(1, scd=transition == "explicit_invalid")
@@ -5720,9 +5723,15 @@ def test_pending_room_cue_respects_sensor_revocation(monkeypatch, transition, re
         callbacks.pop()()
         queue(3, scd=False)
         callbacks.pop()()
-    elif transition == "wrong_grant":
-        queue(2, bme=False, grant=6)
-        assert not callbacks
+    elif transition in ("wrong_grant", "wrong_connection"):
+        if transition == "wrong_grant":
+            queue(2, bme=False, grant=6)
+        else:
+            queue(2, bme=False, connection=1)
+        assert not callbacks and pending()
+        queue(3)
+        callbacks.pop()()
+        assert pending()
     elif transition == "healthy":
         def unavailable_clock():
             raise OSError("synthetic room receipt clock unavailable")
