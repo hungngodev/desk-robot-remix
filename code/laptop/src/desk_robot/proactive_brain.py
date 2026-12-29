@@ -11,7 +11,8 @@ import asyncio
 import json
 import math
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal, TypedDict
 
@@ -26,6 +27,7 @@ from .config import is_local_endpoint
 from .json_strict import is_nonnegative_finite_number
 from .memory import (
     FICTIONAL_MEMORY_KINDS,
+    MemoryStore,
     match_curated_fact,
     voice_recall_local_window,
     voice_recall_scope,
@@ -1001,10 +1003,11 @@ def _serialize_episode(ep: Any) -> dict[str, object]:
     }
 
 
-async def proactive_memory_recall_receipt(
-    owner: Any, robot_id: str, query_hint: str = "", *, exclude_event_id: str = "",
-) -> ProactiveContextReceipt:
-    """Read curated facts and topical/recent episodes under live consent fences."""
+@asynccontextmanager
+async def recall_memory_read(
+    owner: Any, robot_id: str, *, request_current: Callable[[], bool] | None = None,
+) -> AsyncIterator[tuple[MemoryStore, bool, Callable[..., Awaitable[Any]]]]:
+    """Own one bounded Recall read scope, including exact episode expansion."""
     memory = getattr(owner, "memory", None)
     if memory is None:
         raise RuntimeError("Private memory store unavailable")
@@ -1017,8 +1020,6 @@ async def proactive_memory_recall_receipt(
     share_gen = getattr(settings, "fleet_sharing_consent_generation", 0)
     conversation = owner.conversation
     rev_start = conversation._private_memory_generation.get(robot_id)
-    clean_query = " ".join(query_hint.split())[:240] if isinstance(query_hint, str) else ""
-    clean_exclude = exclude_event_id.strip() if isinstance(exclude_event_id, str) else ""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + 1.5
 
@@ -1027,6 +1028,8 @@ async def proactive_memory_recall_receipt(
     def require_current() -> None:
         if loop.time() >= deadline:
             raise TimeoutError
+        if request_current is not None and not request_current():
+            raise RuntimeError("tool_candidate_superseded")
         if callable(has_pending) and has_pending(robot_id):
             raise RuntimeError("Private memory mutation in progress")
         if (
@@ -1038,30 +1041,44 @@ async def proactive_memory_recall_receipt(
         ):
             raise RuntimeError("Private memory consent or revision changed during read")
 
-    require_current()
+    async def read(fn, *args, **kwargs):
+        require_current()
+        result = await conversation._run_tracked_memory_read(fn, *args, **kwargs)
+        require_current()
+        return result
 
+    require_current()
     # Cancellation retires the caller, not a running SQLite worker. Only the
-    # caller may start the next query, under the original deadline and grants.
-    read = conversation._run_tracked_memory_read
-    speech_scope, time_scope, query = voice_recall_scope(clean_query or None)
-    kwargs = {"own_only": own_only, "limit": 4 if query is None and clean_exclude else 3}
-    if speech_scope is not None:
-        kwargs["speech_scope"] = speech_scope
-    if time_scope is not None:
-        kwargs["since"], kwargs["until"] = voice_recall_local_window(time.time(), time_scope)
+    # current caller may start the next query under the original deadline/grants.
     async with asyncio.timeout_at(deadline):
+        yield memory, own_only, read
+        require_current()
+
+
+async def proactive_memory_recall_receipt(
+    owner: Any, robot_id: str, query_hint: str = "", *, exclude_event_id: str = "",
+) -> ProactiveContextReceipt:
+    """Read curated facts and topical/recent episodes under live consent fences."""
+    settings = getattr(owner, "settings", None)
+    clean_query = " ".join(query_hint.split())[:240] if isinstance(query_hint, str) else ""
+    clean_exclude = exclude_event_id.strip() if isinstance(exclude_event_id, str) else ""
+    async with recall_memory_read(owner, robot_id) as (memory, own_only, read):
+        speech_scope, time_scope, query = voice_recall_scope(clean_query or None)
+        kwargs = {"own_only": own_only, "limit": 4 if query is None and clean_exclude else 3}
+        if speech_scope is not None:
+            kwargs["speech_scope"] = speech_scope
+        if time_scope is not None:
+            kwargs["since"], kwargs["until"] = voice_recall_local_window(time.time(), time_scope)
         # Curated preferences are not evidence of past speech or a dated event.
         core = []
         if speech_scope is None and time_scope is None:
             core = await read(memory.core_facts, robot_id, limit=24 if query else 6)
-        require_current()
         if query is not None:
             if clean_exclude:
                 kwargs["exclude_event_id"] = clean_exclude
             episodes = await read(memory.search, robot_id, query, **kwargs)
         else:
             episodes = await read(memory.recent, robot_id, **kwargs)
-        require_current()
     if own_only or getattr(settings, "fleet_text_sharing_enabled", False) is not True:
         episodes = [
             ep for ep in episodes

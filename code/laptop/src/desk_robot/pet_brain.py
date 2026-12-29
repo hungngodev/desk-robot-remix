@@ -51,6 +51,7 @@ from .proactive_brain import (
     proactive_memory_recall_receipt,
     proactive_pickup_status_receipt,
     proactive_spatial_recall_receipt,
+    recall_memory_read,
     redact_context_for_endpoint,
 )
 from .sensor_event_contract import (
@@ -711,6 +712,7 @@ async def _execute_local_recall(
     turn: InteractionTurn,
     *,
     exclude_event_id: str = "",
+    request_current: Callable[[], bool] | None = None,
 ) -> dict[str, object]:
     """OpenClaw 2-step search-then-read local SQLite and spatial recall."""
     op = str(arguments.get("op") or "search").strip().casefold()
@@ -724,8 +726,6 @@ async def _execute_local_recall(
         and not host.settings.voice_memory_tools_enabled
     ):
         raise RuntimeError("memory_consent_disabled")
-    memory = host.memory
-    own_only = not bool(getattr(host.settings, "fleet_text_sharing_enabled", False))
     if op == "read":
         raw_ids = arguments.get("event_ids") or ()
         event_ids = (
@@ -734,31 +734,25 @@ async def _execute_local_recall(
             else []
         )
         details: list[dict[str, object]] = []
-        get_ep = getattr(memory, "get_episode", None)
-        recent_fn = getattr(memory, "recent", None)
-        by_id: dict[str, Any] = {}
-        if not callable(get_ep) and callable(recent_fn):
-            try:
-                for ep in recent_fn(robot_id, own_only=own_only, limit=250):
-                    eid = str(getattr(ep, "event_id", ""))
-                    if eid:
-                        by_id[eid] = ep
-            except Exception:
-                by_id = {}
-        for eid in event_ids:
-            ep = get_ep(robot_id, eid) if callable(get_ep) else by_id.get(eid)
-            if ep is None:
-                continue
-            details.append({
-                "event_id": getattr(ep, "event_id", eid),
-                "kind": getattr(ep, "kind", "unknown"),
-                "summary": getattr(ep, "summary", ""),
-                "provenance": memory_provenance_label(ep),
-                "created_at": getattr(ep, "observed_at", None),
-                "witnessed": bool(getattr(ep, "witnessed", False)),
-                "source_robot": getattr(ep, "source_robot", robot_id),
-                "confidence": getattr(ep, "confidence", None),
-            })
+        async with recall_memory_read(host, robot_id, request_current=request_current) as (
+            memory, own_only, read,
+        ):
+            for eid in event_ids:
+                ep = await read(memory.get_episode, robot_id, eid)
+                if ep is None or (own_only and (
+                    ep.witnessed is not True or ep.source_robot != robot_id
+                )):
+                    continue
+                details.append({
+                    "event_id": ep.event_id,
+                    "kind": ep.kind,
+                    "summary": ep.summary,
+                    "provenance": memory_provenance_label(ep),
+                    "created_at": ep.observed_at,
+                    "witnessed": ep.witnessed,
+                    "source_robot": ep.source_robot,
+                    "confidence": ep.confidence,
+                })
         return {"op": "read", "episodes": details}
 
     fallback_query = "" if turn.role == "initiative" else turn.text
@@ -1268,8 +1262,22 @@ def build_active_tool_registry(
             grant = _recall_reply_permission(
                 host, robot_id, memory=include_memory, spatial=include_spatial,
             )
+        session_current = (state_bag or {}).get("session_valid")
+        conversation = host.conversation
+        stop_generation = conversation.stop_generation
+
+        def exact_read_current() -> bool:
+            return (
+                not host._closed
+                and host.turn_states[robot_id].generation == turn.turn_generation
+                and conversation.stop_generation == stop_generation
+                and (session_current is None or session_current())
+                and _recall_current()
+            )
+
         local_data = await _execute_local_recall(
             host, robot_id, call.arguments, turn, exclude_event_id=exclude_id,
+            request_current=exact_read_current if op == "read" else None,
         )
         if grant is not None:
             spatial_data = local_data.get("spatial_recall")
