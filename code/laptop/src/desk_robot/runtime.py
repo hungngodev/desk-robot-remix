@@ -1217,19 +1217,20 @@ class Runtime:
                 failures.append(exc)
         # The Mac's pet/group task cancellation does not itself flush an
         # autonomous native MiniCPM response already on the Xiaozhi head.
-        # Reuse the bridge's existing ordinary interrupt, never the operator
-        # quiet/revoke endpoint. Bound these independent physical STOP
-        # requests to the listener's urgent half-second abort window.
-        speaker = getattr(self.conversation, "speaker", None)
-        stop = getattr(speaker, "monitor_lost", None)
-        if not callable(stop):
-            stop = getattr(speaker, "interrupt", None)
-        native_stops = (
-            [self._start_native_monitor_stop(stop, robot)
-             for robot in self.settings.robots if getattr(robot, "device_id", None)]
-            if getattr(self.settings, "mode", None) == "hardware"
-            and callable(stop) else []
-        )
+        # Use the monitor-loss operation, not ordinary human barge or the
+        # operator's persistent revoke. Keep other cleanup independent.
+        native_stops = []
+        if getattr(self.settings, "mode", None) == "hardware":
+            robots = [r for r in self.settings.robots if getattr(r, "device_id", None)]
+            if robots:
+                speaker = getattr(self.conversation, "speaker", None)
+                monitor_stop = getattr(speaker, "monitor_lost", None)
+                if not callable(monitor_stop):
+                    failures.append(RuntimeError("Native speaker monitor STOP unavailable"))
+                else:
+                    native_stops = [
+                        self._start_native_monitor_stop(monitor_stop, robot) for robot in robots
+                    ]
         outcomes = await asyncio.gather(
             self._preempt_audio_floor(),
             self._stop_autonomous_roaming_for_voice(),
@@ -1652,14 +1653,12 @@ class Runtime:
             robots = [r for r in self.settings.robots if r.device_id]
             if robots:
                 speaker = getattr(self.conversation, "speaker", None)
-                stop = getattr(speaker, "monitor_lost", None)
-                if not callable(stop):
-                    stop = getattr(speaker, "interrupt", None)
-                if not callable(stop):
+                monitor_stop = getattr(speaker, "monitor_lost", None)
+                if not callable(monitor_stop):
                     errors.append(RuntimeError("Native speaker shutdown STOP unavailable"))
                 else:
                     outcomes = await asyncio.gather(
-                        *(self._start_native_monitor_stop(stop, robot) for robot in robots),
+                        *(self._start_native_monitor_stop(monitor_stop, robot) for robot in robots),
                         return_exceptions=True,
                     )
                     for robot, result in zip(robots, outcomes, strict=True):

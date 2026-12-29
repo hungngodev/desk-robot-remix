@@ -633,12 +633,7 @@ def create_app(
             return
         conversation = getattr(app.state.runtime, "conversation", None)
         speaker = getattr(conversation, "speaker", None)
-        # Older simulated speakers expose only interrupt(). Hardware
-        # KokoroHeadSpeaker uses explicit operator_stop() so ordinary human
-        # barge does not silently revoke future proactive initiative.
-        interrupt = getattr(speaker, "operator_stop", None)
-        if not callable(interrupt):
-            interrupt = getattr(speaker, "interrupt", None)
+        operator_stop = getattr(speaker, "operator_stop", None)
         robot = settings.robot(robot_id)
         if not robot.device_id:
             # The WROOM has already been stopped and pet initiative revoked.
@@ -646,10 +641,10 @@ def create_app(
             # speaker STOP. A successful HTTP 200 would silently hide audio
             # that could still be playing on an unknown or previous head.
             raise HeadError("XIAO speech STOP unconfirmed: no device identity")
-        if not callable(interrupt):
-            raise HeadError("XIAO speech STOP unconfirmed: no speaker adapter")
+        if not callable(operator_stop):
+            raise HeadError("XIAO speech STOP unconfirmed: operator stop unavailable")
         await _bounded_cleanup(
-            interrupt(robot), seconds=2.5,
+            operator_stop(robot), seconds=2.5,
             message="XIAO speech interruption unconfirmed",
         )
 
