@@ -124,14 +124,14 @@ class Runtime:
     def virtual_desk_type(settings: Settings) -> type[VirtualDeskWorld]:
         if settings.virtual_world == "desk":
             return VirtualDeskWorld
-        try:
-            from .desk_lab import LabDesk
-        except ModuleNotFoundError as exc:
-            if exc.name != "mujoco":
-                raise
+        from importlib.util import find_spec
+
+        from .desk_lab import LabDesk
+
+        if find_spec("mujoco") is None:
             raise ValueError(
                 "For the 3D desk run uv sync --extra dev --extra lab --python 3.11 --locked"
-            ) from exc
+            )
         return LabDesk
 
     @staticmethod

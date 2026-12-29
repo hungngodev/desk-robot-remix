@@ -33,6 +33,9 @@ async def test_onboard_sensor_fusion_and_body_handoff(tmp_path):
         vision = HonestDeskVision()
         assert await vision.detect(await head.snapshot(), "red keys")
         assert all(world.measure_floor_safe())
+        world.move_object("red keys", 355, 300)
+        assert not await vision.detect(await head.snapshot(), "red keys")
+        world.move_object("red keys", 520, 300)
         world.obstacles["book"] = DeskObstacle("book", 415, 230, 35, 140)
         assert not await vision.detect(await head.snapshot(), "red keys")
         assert (await head.status())["range_front"]["mm"] == 115
@@ -120,7 +123,6 @@ def test_camera_preview_is_local_and_does_not_change_capture(tmp_path, monkeypat
 
 def test_launch_reports_missing_lab_before_creating_credentials(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "mujoco", None)
-    monkeypatch.delitem(sys.modules, "desk_robot.desk_lab", raising=False)
     args = cli._build_parser().parse_args(["launch", "--world", "mujoco", "--check-only"])
     profile = cli.load_settings(cli.ROOT / "config/virtual-pet.toml")
     with pytest.raises(ValueError, match="--extra lab"):

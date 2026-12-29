@@ -457,7 +457,8 @@ async def test_current_head_claims_use_exact_source_and_original_deadline(
         (False, 64, "failed", 82, False, "The battery is at 82 percent.", False),
         (False, None, "failed", 82, False, "The battery is at 82 percent.", True),
         (False, 64, None, 82, False, "The battery is at 82 percent.", False),
-        (False, 64, "failed", 82, True, "The battery is at 82 percent.", True),
+        (False, 64, "failed", 82, "cached", "The battery is at 82 percent.", False),
+        (False, 64, "failed", 82, "fresh", "The battery is at 82 percent.", True),
         (True, 64, None, 82, False, "The battery is at 82 percent.", False),
         (True, None, None, 82, False, "The battery is at 82 percent.", True),
         (True, 64, 70, 82, False, "The battery is at 70 percent.", True),
@@ -466,7 +467,8 @@ async def test_current_head_claims_use_exact_source_and_original_deadline(
     ],
     ids=[
         "failed-conflicting-owner", "failed-unrelated-status", "missing-conflicting-owner",
-        "new-actual-aux-after-failure", "optional-missing-conflict", "optional-unrelated-status",
+        "same-aux-after-failure", "new-actual-aux-after-failure",
+        "optional-missing-conflict", "optional-unrelated-status",
         "optional-new-current-pct", "optional-retired-low-owner", "optional-current-low-owner",
     ],
 )
@@ -506,6 +508,8 @@ async def test_later_read_cannot_revive_older_conflicting_measurement(
                 assert data["battery"]["percent"] == first_pct
             calls = [("latest-status", "inspect", {"target": "status"})]
             if new_aux:
+                if new_aux == "fresh":
+                    head.world.step(250)
                 calls.append(("new-current-aux", "inspect", {"target": "aux_status"}))
             return _native_calls(*calls)
         model_rows.extend(rows)
@@ -514,6 +518,7 @@ async def test_later_read_cannot_revive_older_conflicting_measurement(
     async with _runtime(tmp_path, tokens, monkeypatch, provider) as (rt, api):
         head = rt.pet.heads[RID]
         head.world.soc_centi = aux_pct * 100
+        head.world.step(250)  # Complete the gauge conversion before the first read.
         original_status = head.status
         reads = 0
 

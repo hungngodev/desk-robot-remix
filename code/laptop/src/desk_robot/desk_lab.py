@@ -6,7 +6,6 @@ import math
 from io import BytesIO
 from xml.etree.ElementTree import Element, SubElement, tostring
 
-import mujoco
 from PIL import Image
 
 from .virtual_desk import _MAX_TOF_MM, _MIN_TOF_MM, VirtualDeskWorld
@@ -20,6 +19,12 @@ class LabDesk(VirtualDeskWorld):
     """Use one 3D scene for all eight sensors and the fixed onboard camera."""
 
     _layout = None
+
+    def __post_init__(self) -> None:
+        import mujoco
+
+        self._mj = mujoco
+        super().__post_init__()
 
     def _scene(self):
         objects = tuple(
@@ -38,7 +43,7 @@ class LabDesk(VirtualDeskWorld):
         )
         if layout != self._layout:
             model = self._compile(objects)
-            self._data = mujoco.MjData(model)
+            self._data = self._mj.MjData(model)
             self._model = model
             self._layout = layout
         data = self._data
@@ -49,7 +54,7 @@ class LabDesk(VirtualDeskWorld):
             0.15 if self.lifted_off_desk else 0,
         )
         data.mocap_quat[0] = (math.cos(half), 0, 0, math.sin(half))
-        mujoco.mj_forward(self._model, data)
+        self._mj.mj_forward(self._model, data)
         return data
 
     def _compile(self, objects):
@@ -181,7 +186,7 @@ class LabDesk(VirtualDeskWorld):
             pos = _metres(x * self.radius_mm, y * self.radius_mm * 0.4, 22)
             SubElement(rig, "site", name=name, pos=pos, zaxis="0 0 -1", rgba="0 0 0 0")
             SubElement(sensors, "rangefinder", site=name)
-        return mujoco.MjModel.from_xml_string(tostring(scene, encoding="unicode"))
+        return self._mj.MjModel.from_xml_string(tostring(scene, encoding="unicode"))
 
     def measure_ranges_mm(self) -> tuple[int, list[int]]:
         distances = self._scene().sensordata[:4]
@@ -210,7 +215,7 @@ class LabDesk(VirtualDeskWorld):
 
     def _render(self, camera: str, width: int, height: int) -> bytes:
         data = self._scene()
-        with mujoco.Renderer(self._model, height=height, width=width) as renderer:
+        with self._mj.Renderer(self._model, height=height, width=width) as renderer:
             renderer.update_scene(data, camera=camera)
             frame = renderer.render()
         out = BytesIO()

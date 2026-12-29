@@ -267,6 +267,19 @@ def _render_ui_html(
   .msg {{ padding:8px 10px; border-radius:8px; background:#0d1117; border:1px solid var(--line); }}
   .meta {{ font-size:12px; color:var(--muted); }}
   input[type=range] {{ width:100%; }}
+  .card, input[type=text] {{ min-width:0; overflow-wrap:anywhere; }}
+  svg.oled {{ max-width:100%; }}
+  #deskPreview:not([hidden]) {{ display:grid; gap:14px; margin-top:14px;
+    grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr)); }}
+  #deskPreview figure {{ margin:0; min-width:0; }}
+  #deskPreview img {{ width:100%; display:block; border-radius:8px; }}
+  #deskPreview figcaption {{ margin-top:6px; }}
+  @media (max-width:700px) {{
+    body {{ padding:12px; }}
+    button, select {{ min-height:44px; }}
+    input[type=text] {{ font-size:16px; }}
+  }}
+  @media (prefers-reduced-motion: reduce) {{ .eye {{ transition:none; }} }}
 </style>
 </head>
 <body>
@@ -695,25 +708,36 @@ def _render_ui_html(
     document.getElementById('previewPhase').textContent = 'phase: listening (interrupted)';
   }});
 
-  document.getElementById('previewDesk').addEventListener('click', async () => {{
-    const preview = document.getElementById('deskPreview');
-    preview.hidden = true;
-    const response = await fetch(apiBase + '/desk/preview', {{cache: 'no-store'}});
-    if (!response.ok) return addLog('System', 'Desk preview unavailable', '');
-    const shot = await response.json();
-    document.getElementById('eyeShot').src = 'data:image/jpeg;base64,' + shot.onboard;
-    document.getElementById('observerFigure').hidden = !shot.overhead;
-    if (shot.overhead) {{
-      document.getElementById('overheadShot').src = 'data:image/jpeg;base64,' + shot.overhead;
-    }}
-    preview.hidden = false;
-  }});
   let deskState = null;
+  const preview = document.getElementById('deskPreview');
+  const inspect = document.getElementById('previewDesk');
+  inspect.addEventListener('click', async () => {{
+    const scene = deskState;
+    preview.hidden = true;
+    inspect.disabled = true;
+    try {{
+      const response = await fetch(apiBase + '/desk/preview', {{cache: 'no-store'}});
+      if (!response.ok) throw new Error('Desk preview unavailable');
+      const shot = await response.json();
+      if (scene !== deskState) return;
+      document.getElementById('eyeShot').src = 'data:image/jpeg;base64,' + shot.onboard;
+      document.getElementById('observerFigure').hidden = !shot.overhead;
+      if (shot.overhead) {{
+        document.getElementById('overheadShot').src = 'data:image/jpeg;base64,' + shot.overhead;
+      }}
+      preview.hidden = false;
+    }} catch (err) {{
+      addLog('System', err.message, '');
+    }} finally {{
+      inspect.disabled = false;
+    }}
+  }});
   const deskMoveKeys = document.getElementById('deskMoveKeys');
   const deskHideKeys = document.getElementById('deskHideKeys');
   deskMoveKeys.disabled = deskHideKeys.disabled = true;
   function renderDesk(desk) {{
     if (!desk) return;
+    preview.hidden = true;
     deskState = desk;
     const keys = desk.objects?.['red keys'];
     deskMoveKeys.disabled = deskHideKeys.disabled = !keys;

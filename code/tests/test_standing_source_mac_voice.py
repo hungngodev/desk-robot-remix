@@ -526,10 +526,10 @@ async def test_mac_virtual_camera_original_grant(tmp_path, tokens, monkeypatch, 
         old_epoch = rt.virtual_media.desk_epoch(rid)
         if source_change == "webcam":
             await ui_post("/media/source", {"source": "webcam"})
-            assert rt.virtual_media.desk_epoch(rid) is None
+            assert rt.virtual_media.desk_epoch(rid) not in (None, old_epoch)
         elif source_change == "consent_regrant":
             await ui_post("/permissions", {"camera_enabled": False})
-            assert rt.virtual_media.desk_epoch(rid) is None
+            assert rt.virtual_media.desk_epoch(rid) not in (None, old_epoch)
             await ui_post("/permissions", {"camera_enabled": True})
             assert rt.virtual_media.desk_epoch(rid) != old_epoch
         release.set()
