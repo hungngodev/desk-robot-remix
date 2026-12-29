@@ -25,7 +25,7 @@ from desk_robot.expression_policy import resolve_face_state, speech_envelope_lev
 from desk_robot.memory import MemoryStore
 from desk_robot.multimodal import CameraFrameHub
 from desk_robot.pet import PetController
-from desk_robot.pet_brain import build_working_context, match_and_deliver_standing_intents
+from desk_robot.pet_brain import build_working_context
 from desk_robot.proactive_brain import (
     PRIVATE_CONTEXT_KEYS,
     BrainDecision,
@@ -42,6 +42,7 @@ from desk_robot.simulator import (
 from desk_robot.speech_adapters import KokoroHeadSpeaker
 from desk_robot.streamed_ollama import join_spoken_segments, ollama_speech_segments
 from desk_robot.vision import SceneChange
+from standing_cue_fixture import match_stored_standing_cue
 
 ROOT = Path(__file__).resolve().parents[2]
 OVERLAY_DIR = ROOT / "code" / "laptop" / "server" / "overlay"
@@ -408,7 +409,7 @@ async def test_standing_intent_requires_matching_utterance_confirmation(tmp_path
             return True
 
         conv.say_proactive = wrong_utt  # type: ignore[method-assign]
-        assert await match_and_deliver_standing_intents(pet, "robot-01", "red keys on desk") == []
+        assert await match_stored_standing_cue(pet, "robot-01", "red keys on desk") == []
         assert memory.get_standing_intent(intent.id).state == "ambiguous"
     finally:
         await pet.close()
