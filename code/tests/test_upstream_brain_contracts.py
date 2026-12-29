@@ -675,6 +675,13 @@ def test_omni_heard_privacy_revocation_and_spoken_reminders(tmp_path, monkeypatc
             "robot-01", evt_live, "Confidential note",
             kind="user_fact", source_robot="robot-01", witnessed=True,
         )
+        target = rt.memory.create_standing_intent(
+            "robot-01", "observation", "notebook", "Remember confidential note.",
+            source_event_id=evt_live,
+        )
+        unrelated = rt.memory.create_standing_intent(
+            "robot-01", "observation", "water", "Unrelated reminder.",
+        )
         hub = CameraFrameHub(["robot-01", "robot-02"])
         rt.visual = SimpleNamespace(_turn_epoch={"robot-01": 5, "robot-02": 5}, hub=hub)
         rt._voice_turn_generations = {"robot-01": 5, "robot-02": 5}
@@ -699,6 +706,7 @@ def test_omni_heard_privacy_revocation_and_spoken_reminders(tmp_path, monkeypatc
         )
         assert stale.status_code == 409
         assert rt.memory.get_episode("robot-01", evt_live) is not None
+        assert rt.memory.get_standing_intent(target.id) == target
 
         # Current revocation cascades forget_episode on evt_live.
         current = client.post(
@@ -716,6 +724,8 @@ def test_omni_heard_privacy_revocation_and_spoken_reminders(tmp_path, monkeypatc
         assert current.status_code == 200
         assert current.json()["privacy_revoked"] is True
         assert rt.memory.get_episode("robot-01", evt_live) is None
+        assert rt.memory.get_standing_intent(target.id) is None
+        assert rt.memory.get_standing_intent(unrelated.id) == unrelated
 
 
 # --- 5. Inactive-by-default constraints & CLI/API parity ---
