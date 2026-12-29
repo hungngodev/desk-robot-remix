@@ -1305,20 +1305,24 @@ def build_active_tool_registry(
                     spatial_check = perm_fn(robot_id, "spatial_recall")
                     if callable(spatial_check):
                         evidence.tool_permissions.append(spatial_check)
-        if not is_local_endpoint(endpoint_url):
-            # Q21: Never forward recalled local memory text to a remote endpoint.
-            retain = (state_bag or {}).get("local_recall_permissions")
-            grant = None
-            if retain is not None and proactive is None and turn.is_directed:
-                grant = _recall_reply_permission(
-                    host, robot_id, memory=include_memory, spatial=include_spatial,
-                )
-            local_data = await _execute_local_recall(
-                host, robot_id, call.arguments, turn, exclude_event_id=exclude_id,
+        local_endpoint = is_local_endpoint(endpoint_url)
+        retain = (state_bag or {}).get("local_recall_permissions")
+        grant = None
+        if retain is not None and proactive is None and turn.is_directed:
+            grant = _recall_reply_permission(
+                host, robot_id, memory=include_memory, spatial=include_spatial,
             )
-            if grant is not None:
-                has_sightings = bool(local_data.get("sightings"))
-                retain[call.call_id] = lambda: grant(has_sightings)
+        local_data = await _execute_local_recall(
+            host, robot_id, call.arguments, turn, exclude_event_id=exclude_id,
+        )
+        if grant is not None:
+            has_spatial_data = bool(
+                local_data.get("sightings")
+                or (local_endpoint and local_data.get("spatial_recall"))
+            )
+            retain[call.call_id] = lambda: grant(has_spatial_data)
+        if not local_endpoint:
+            # Q21: Never forward recalled local memory text to a remote endpoint.
             return {
                 "local_only": True,
                 "privacy_fenced": True,
@@ -1327,9 +1331,7 @@ def build_active_tool_registry(
                 "standing_intents": [],
                 "sightings": [],
             }
-        recalled = await _execute_local_recall(
-            host, robot_id, call.arguments, turn, exclude_event_id=exclude_id,
-        )
+        recalled = local_data
         if not _recall_current():
             raise RuntimeError("tool_result_superseded")
         if (
@@ -2109,6 +2111,7 @@ async def run_brain_turn(
             await host.refresh_mac_attention()
 
         executed_tools: set[str] = set()
+        local_recall_permissions: dict[str, Callable[[], bool]] = {}
 
         def _cache(resolved: BrainDecision) -> None:
             if explicit_event_id is not None and proactive is None and not evaluate_only:
@@ -2126,7 +2129,11 @@ async def run_brain_turn(
         def _settle(resolved: BrainDecision) -> BrainDecision:
             _cache(resolved)
             if owned_future is not None and not owned_future.done():
-                owned_future.set_result(resolved)
+                # Concurrent retries cannot reuse the original caller's private evidence.
+                owned_future.set_result(
+                    BrainDecision(action="silence", turn_generation=resolved.turn_generation)
+                    if local_model and local_recall_permissions else resolved
+                )
             return resolved
 
         # Q21: When endpoint is remote and the user clearly asks about saved local
@@ -2231,7 +2238,6 @@ async def run_brain_turn(
             )
         pending_looks: dict[str, tuple[Callable[[], bool], Callable[[], bool]]] = {}
         look_summaries: dict[int, tuple[Callable[[], bool], Callable[[], bool]]] = {}
-        local_recall_permissions: dict[str, Callable[[], bool]] = {}
         state_bag: dict[str, Any] = {
             "local_recall_permissions": local_recall_permissions,
             "visual_checks": pending_looks,
@@ -2277,8 +2283,11 @@ async def run_brain_turn(
                 for scope, fresh in (*look_summaries.values(), *pending_looks.values())
             )
 
+        def _recall_current() -> bool:
+            return not local_model or all(check() for check in local_recall_permissions.values())
+
         def _turn_permitted() -> bool:
-            if not _reply_owner_current() or not _vision_current():
+            if not _reply_owner_current() or not _vision_current() or not _recall_current():
                 return False
             if proactive is None:
                 return not host._closed and not host_stopped(host, robot_id)
@@ -2367,6 +2376,16 @@ async def run_brain_turn(
                 tool_results=current_rows,
             )
 
+        def _recall_silence() -> BrainDecision:
+            # The invalidated read cannot authorize a reply or renew its receipt.
+            # Acknowledge unrelated completed calls without reissuing data.
+            receipts = tuple(
+                {key: row[key] for key in ("call_id", "name", "ok", "status")}
+                for row in tool_summaries
+                if row["name"] != "recall"
+            ) if _reply_owner_current() else ()
+            return _silence("memory_evidence_retired", action="tool", tool_results=receipts)
+
         async def _invoke_decide(*, allow_tools: bool = True) -> BrainDecision | None:
             if proactive is None:
                 if not _turn_permitted():
@@ -2375,7 +2394,8 @@ async def run_brain_turn(
                 available_tools = _round_available_tools(allow_tools)
                 # Working context can spend the remaining Look lifetime in SQLite.
                 if (
-                    (look_summaries or pending_looks) and not _turn_permitted()
+                    (look_summaries or pending_looks or local_recall_permissions)
+                    and not _turn_permitted()
                 ):
                     return None
                 return await decide_fn(context, available_tools, turn_generation=start_gen)
@@ -2513,8 +2533,8 @@ async def run_brain_turn(
                     state.suppressed += 1
                     state.last_initiative_suppression = "read_only_tool_unavailable"
                     return _silence("read_only_tool_unavailable", action="tool")
+            completed_effect = completed_effect or any(map(_completed_tool_effect, results))
             if not local_model:
-                completed_effect = completed_effect or any(map(_completed_tool_effect, results))
                 local_recall = next(
                     (r for r in results if r.name == "recall" and r.data.get("local_reply")),
                     None,
@@ -2566,6 +2586,8 @@ async def run_brain_turn(
             decision = await _invoke_decide(
                 allow_tools=(round_idx + 1) < max_tool_rounds,
             )
+            if not _recall_current():
+                return _recall_silence()
             if decision is None:
                 if visual_admission and not _vision_current():
                     return _visual_silence()
@@ -2816,7 +2838,7 @@ async def run_brain_turn(
 
             def still_valid() -> bool:
                 nonlocal owner_revoked
-                if not _reply_owner_current() or (
+                if not _reply_owner_current() or not _recall_current() or (
                     local_reply_grant is not None and not local_reply_grant()
                 ):
                     owner_revoked = True
@@ -2847,6 +2869,8 @@ async def run_brain_turn(
                 except SpeechPermissionRevoked:
                     if conversation.speaker_stop_unconfirmed:
                         raise
+                    if not _recall_current():
+                        return _recall_silence()
                     if owner_revoked:
                         return _silence("interrupted", action=decision.action)
                     if browser_speech and not _vision_current(require_freshness=False):
@@ -2859,6 +2883,8 @@ async def run_brain_turn(
             outcome_label = "tool_only"
         if not _reply_owner_current():
             return _silence("interrupted", action=decision.action)
+        if not _recall_current():
+            return _recall_silence()
         if local_reply_grant is not None:
             # A remote planner selected recall. Only this caller may receive the local answer.
             replay = _silence(outcome_label, action=decision.action)
@@ -2899,7 +2925,7 @@ async def run_brain_turn(
         )
         return _settle(resolved)
     except BaseException as exc:
-        if local_reply_grant is not None and completed_effect:
+        if completed_effect and local_recall_permissions:
             # Retrying failed playback must not repeat a write from the same tool batch.
             _cache(BrainDecision(action="silence", turn_generation=start_gen))
         if owned_future is not None and not owned_future.done():
