@@ -705,3 +705,33 @@ async def test_one_obscured_object_cannot_become_two_or_change_kind(name, yaw, f
     assert len(found) <= 1
     if found:
         assert found[0].observed_label == ("red key" if name == "red keys" else "red tape")
+
+
+@pytest.mark.parametrize("name,color,yaw,forward,left,wrong", [
+    ("red keys", "green", -383, 130, 34, "tape"),
+    ("red keys", "blue", -426, 84, 35, "candy"),
+    ("blue block", "green", 1882, 87, -22, "key"),
+    ("blue block", "green", 1333, 85, -3, "key"),
+])
+async def test_shadow_or_split_silhouette_cannot_start_wrong_grip(
+    tmp_path, monkeypatch, name, color, yaw, forward, left, wrong,
+):
+    pet, head, app = _interactive_pickup(tmp_path, monkeypatch, "mujoco")
+    world = head.world
+    obj = world.objects[name]
+    world.objects = {name: obj}
+    obj.color_rgb = (25, 185, 30) if color == "green" else (25, 55, 235)
+    obj.yaw_mrad = yaw
+    world.move_object(name, world.x_mm + forward, world.y_mm + left)
+    try:
+        jpeg = world.render_pet_camera()
+        assert not await app.vision.detect(jpeg, f"{color} {wrong}")
+        if wrong != "tape":
+            pet.motion_enabled = True
+            await app.operator_arm(pet.id)
+            job = app.pickup(pet.id, wrong, color=color)
+            await app.tasks[job.id]
+            assert job.state == "failed"
+            assert not any(cmd.startswith(("drive ", "grip ", "lift ")) for cmd in head.commands)
+    finally:
+        await app.close()

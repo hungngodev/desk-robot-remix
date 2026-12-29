@@ -1126,26 +1126,33 @@ class HonestDeskVision:
         colors = [want_color] if want_color is not None else list(_COLOR_RANGES.keys())
         for cname in colors:
             (rlo, rhi), (glo, ghi), (blo, bhi) = _COLOR_RANGES[cname]
-            mask = (
-                (pixels[:, :, 0] >= rlo) & (pixels[:, :, 0] <= rhi)
-                & (pixels[:, :, 1] >= glo) & (pixels[:, :, 1] <= ghi)
-                & (pixels[:, :, 2] >= blo) & (pixels[:, :, 2] <= bhi)
-            )
+            if cname == "green":
+                # Shading can leave only a block's bright edge above the
+                # absolute green floor. Keep the same channel separation.
+                other = np.maximum(pixels[:, :, 0], pixels[:, :, 2]).astype(np.int16)
+                mask = (other <= rhi) & (pixels[:, :, 1] >= other + (glo - rhi))
+            else:
+                mask = (
+                    (pixels[:, :, 0] >= rlo) & (pixels[:, :, 0] <= rhi)
+                    & (pixels[:, :, 1] >= glo) & (pixels[:, :, 1] <= ghi)
+                    & (pixels[:, :, 2] >= blo) & (pixels[:, :, 2] <= bhi)
+                )
             blobs = _connected_blobs(mask)
             for i, (x0, y0, x1, y1, area) in enumerate(blobs):
-                # A jaw or dock post can split a silhouette. Ignore small
-                # fragments and abstain when neither side dominates.
-                if any(
-                    min(y1, bottom) - max(y0, top) > max(0, left - x1, x0 - right)
-                    for j, (left, top, right, bottom, size) in enumerate(blobs)
-                    if i != j and 2 * size >= area
-                ):
-                    continue
                 if x0 == 0 or y0 == 0 or x1 == mask.shape[1] or y1 == mask.shape[0]:
                     continue  # A clipped block can look like a key.
                 detected_shape = _classify_blob(mask, x0, y0, x1, y1, area)
-                if detected_shape is not None:
-                    yield cname, detected_shape, (float(x0), float(y0), float(x1), float(y1))
+                if detected_shape is None:
+                    continue
+                # A jaw or post can split a key. Its bow alone resembles
+                # a wrapper, even when the visible shaft is much smaller.
+                if any(
+                    min(y1, bottom) - max(y0, top) > max(0, left - x1, x0 - right)
+                    for j, (left, top, right, bottom, size) in enumerate(blobs)
+                    if i != j and (detected_shape == "candy" or 2 * size >= area)
+                ):
+                    continue
+                yield cname, detected_shape, (float(x0), float(y0), float(x1), float(y1))
 
 
 @dataclass(frozen=True, slots=True)
