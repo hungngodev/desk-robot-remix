@@ -65,10 +65,10 @@ from .sleep_clock import (
     validate_elapsed_with_sleep,
 )
 from .vision import (
-    TEMPORAL_WORDS,
     VISION_ABSTENTION,
     OllamaScene,
     OllamaVisionReplyError,
+    is_temporal_question,
     valid_visual_text,
 )
 from .vision_admission import (
@@ -832,7 +832,7 @@ class CameraFrameHub:
         if not fresh:
             return []
         latest = fresh[-1]
-        if not TEMPORAL_WORDS.search(question) or len(fresh) < 2:
+        if not is_temporal_question(question) or len(fresh) < 2:
             return [latest]
         # Each score belongs to the frame AFTER a transition. Two substantial
         # transitions can leave identical endpoints, so keep a view between

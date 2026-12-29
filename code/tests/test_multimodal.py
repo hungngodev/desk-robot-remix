@@ -1685,7 +1685,12 @@ def test_temporal_evidence_preserves_brief_and_settled_views(
             "pip", _prepare(small_patch[int(state)]), float(stamp), source="proactive",
             source_identity=(1, stamp, stamp * 1000), received_continuous_at=float(stamp),
         )
-    for question in ("What changed?", "What passed by?", "What did I just show you?"):
+    for question in (
+        "What changed?", "What passed by?", "What did I just show you?",
+        "What did I just place on the desk?", "What did you just see?",
+        "What passed by and where is it now?", "Is it visible now compared with before?",
+        "Where are my keys now and what changed?",
+    ):
         chosen = hub.selected("pip", question, now, now_continuous=now)
         assert [frame.source_identity[1] for frame in chosen] == expected
         for stamp, frame in zip(expected, chosen, strict=True):
@@ -1755,16 +1760,54 @@ async def test_temporal_look_delivers_labeled_event_and_actual_latest(
                 before[0], during[0], before[0],
             ]
             assert "intervening" in message["content"] and "latest" in message["content"]
-            current = await service.look(rid, "Where are my keys now?")
-            assert current["frames_used"] == 1 and current["answer"] == VISION_ABSTENTION
+            for current_question in (
+                "Where are my keys now?", "Is the key I picked up visible now?",
+                "Where are the keys I just moved now?",
+            ):
+                current = await service.look(rid, current_question)
+                assert current["frames_used"] == 1 and current["answer"] == VISION_ABSTENTION
+                with pytest.raises(ValueError, match="Real bounded"):
+                    await scene.answer(current_question, [before[0], during[0], before[0]])
             assert await scene.answer(question, [before[0]] * 3) == VISION_ABSTENTION
-            with pytest.raises(ValueError, match="Real bounded"):
-                await scene.answer("Where are my keys now?", [before[0], during[0], before[0]])
             with pytest.raises(ValueError, match="Real bounded"):
                 await scene.answer(question, [during[0]] * 4)
             assert len(messages) == 1
         finally:
             await service.close()
+
+
+async def test_temporal_look_accepts_detailed_latest_after_blank_but_checks_every_jpeg(
+    small_patch, monkeypatch,
+):
+    blank, patch = (jpeg for jpeg, _, _ in map(_prepare, small_patch))
+    rid = "robot-01"
+    monkeypatch.setattr("desk_robot.multimodal.time", SimpleNamespace(monotonic=lambda: 102.25))
+    monkeypatch.setattr("desk_robot.multimodal.continuous_monotonic", lambda: 102.25)
+    scene = OllamaScene(None, url="http://local:11434", model="local-vlm")
+    sent = []
+
+    async def reply(prompt, frames, *, token_budget):
+        sent.append(frames)
+        return {"answer": "The patch returned.", "visually_supported": True, "confidence": .9}
+
+    scene._model_reply = reply
+    service = MultimodalOrchestrator(config(), {rid: Head()}, scene, asyncio.Lock())
+    try:
+        for stamp, jpeg in enumerate((small_patch[1], small_patch[0], small_patch[1]), start=100):
+            service.hub.offer(rid, jpeg, float(stamp), source="speech")
+        result = await service.look(rid, "What changed?")
+        assert result["answer"] == "The patch returned."
+        assert sent == [(patch, blank, patch)]
+        assert await scene.answer("What changed?", [patch, blank, blank]) == VISION_ABSTENTION
+        for middle in (blank, patch):
+            for index in range(3):
+                frames = [patch, middle, patch]
+                frames[index] = b"\xff\xd8broken"
+                with pytest.raises(ValueError, match="Bounded JPEG"):
+                    await scene.answer("What changed?", frames)
+        assert len(sent) == 1
+    finally:
+        await service.close()
 
 
 async def test_voice_vision_tool_gets_real_authenticated_head_frames_without_actuation():

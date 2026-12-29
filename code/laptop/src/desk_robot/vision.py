@@ -404,16 +404,37 @@ class VisualChangeGate:
         return baseline
 
 
-TEMPORAL_WORDS = re.compile(
-    r"\b(chang(?:e|ed|ing)|mov(?:e|ed|ing)|happen(?:ed|ing)?|"
-    r"before|after|just\s+(?:show(?:ed)?|see|saw|hold|held|do|did)|"
-    r"appear(?:ed)?|disappear(?:ed)?|"
-    r"pass(?:ed|ing)?\s+by|went\s+by|pick(?:ed)?|put|drop(?:ped)?)\b", re.I
+_COMPARISON = re.compile(
+    r"\b(?:before|after|earlier|then|just\s+now|did\s+\w+\s+just|"
+    r"chang(?:e|ed|ing)|happen(?:ed|ing)?)\b", re.I,
 )
+_VISUAL_EVENT = re.compile(
+    r"\b(?:mov(?:e|ed|ing)|just\s+(?:show(?:ed)?|see|saw|hold|held|do|did)|"
+    r"appear(?:ed)?|disappear(?:ed)?|pass(?:ed|ing)?\s+by|went\s+by|"
+    r"pick(?:ed)?|put|drop(?:ped)?)\b", re.I,
+)
+_PRESENT_VIEW = re.compile(r"\b(?:is|are|can\s+you\s+see)\b.*\b(?:now|currently|visible)\b", re.I)
+
+
+def is_temporal_question(question: str) -> bool:
+    """Use the same evidence scope at selection and at model admission."""
+    if _COMPARISON.search(question):
+        return True
+    event = _VISUAL_EVENT.search(question)
+    if event is None:
+        return False
+    # A past action can identify an item ("Is the key I picked up visible
+    # now?"). Keep history when the question asks about the event first.
+    present = _PRESENT_VIEW.search(question)
+    return present is None or event.start() < present.start()
 
 
 class _InsufficientSceneDetail(ValueError):
-    """A decodable frame does not provide usable visual contrast."""
+    """A fully decoded frame that lacks visible contrast."""
+
+    def __init__(self, size: tuple[int, int]):
+        super().__init__("Camera image lacks visible detail")
+        self.size = size
 
 
 _PIL_IMAGE_OPEN = Image.open
@@ -485,7 +506,7 @@ def check_camera_jpeg(
             if reduced.mode != "RGB":
                 reduced = reduced.convert("RGB")
             if all(high - low <= 8 for low, high in reduced.getextrema()):
-                raise _InsufficientSceneDetail("Camera image lacks visible detail")
+                raise _InsufficientSceneDetail(candidate.size)
         return candidate.size
 
 
@@ -496,13 +517,13 @@ _camera_validation_slot = threading.BoundedSemaphore(1)
 
 async def validated_camera_sizes(
     frames: tuple[bytes, ...], *, max_bytes: int = 1_000_000,
-    require_detail_at: int | None = None,
+    require_detail_from: int | None = None,
 ) -> tuple[tuple[int, int], ...]:
-    """Decode bounded immutable JPEGs before inference, away from the voice loop."""
+    """Decode every JPEG and optionally require detail at or after a given index."""
     if type(frames) is not tuple or not 1 <= len(frames) <= 3:
         raise ValueError("Expected one to three camera JPEGs")
-    if require_detail_at is not None and (
-        type(require_detail_at) is not int or not 0 <= require_detail_at < len(frames)
+    if require_detail_from is not None and (
+        type(require_detail_from) is not int or not 0 <= require_detail_from < len(frames)
     ):
         raise ValueError("Invalid camera detail frame index")
     _validate_camera_byte_limit(max_bytes)
@@ -511,13 +532,23 @@ async def validated_camera_sizes(
 
     def validate() -> tuple[tuple[int, int], ...]:
         try:
-            return tuple(
-                check_camera_jpeg(
-                    frame, max_bytes=max_bytes, decode=True,
-                    require_detail=index == require_detail_at,
-                )
-                for index, frame in enumerate(frames)
-            )
+            # Require contrast in at least one eligible view. Decode and
+            # validate every JPEG, even after an earlier view qualifies.
+            detail_index = require_detail_from
+            sizes = []
+            for index, frame in enumerate(frames):
+                try:
+                    size = check_camera_jpeg(
+                        frame, max_bytes=max_bytes, decode=True,
+                        require_detail=index == detail_index,
+                    )
+                except _InsufficientSceneDetail as flat:
+                    if index == len(frames) - 1:
+                        raise
+                    size = flat.size
+                    detail_index = index + 1
+                sizes.append(size)
+            return tuple(sizes)
         finally:
             _camera_validation_slot.release()
 
@@ -596,7 +627,7 @@ class OllamaScene:
         # the network payload, without blocking the realtime voice loop.
         self._require_admission(admit)
         try:
-            await validated_camera_sizes((before, after), require_detail_at=1)
+            await validated_camera_sizes((before, after), require_detail_from=1)
         except _InsufficientSceneDetail:
             # No new visual event: never ask a model to guess from a flat
             # image, and do not promote the previous image to a current fact.
@@ -649,18 +680,17 @@ class OllamaScene:
         if (not self.model or not valid_visual_text(question, 3, 280)
                 or not isinstance(jpeg_frames, list)
                 or not 1 <= len(jpeg_frames) <= 3
-                or (len(jpeg_frames) == 3 and not TEMPORAL_WORDS.search(question))
+                or (len(jpeg_frames) == 3 and not is_temporal_question(question))
                 or any(not isinstance(frame, bytes)
                        or len(frame) > 1_000_000 or not frame.startswith(b"\xff\xd8")
                        for frame in jpeg_frames)):
             raise ValueError("Real bounded camera frames and vision model required")
         frames = tuple(jpeg_frames)
-        # A brief event can be the only detailed view. For current answers
-        # and ordinary comparisons, keep requiring detail in the latest JPEG.
-        event = len(frames) == 3
+        # A brief event may be the only detailed view, or a brief gap
+        # surrounded by detail. Never qualify from the baseline alone.
         self._require_admission(admit)
         try:
-            await validated_camera_sizes(frames, require_detail_at=1 if event else len(frames) - 1)
+            await validated_camera_sizes(frames, require_detail_from=1 if len(frames) > 1 else 0)
         except _InsufficientSceneDetail:
             self._require_admission(admit)
             return VISION_ABSTENTION
