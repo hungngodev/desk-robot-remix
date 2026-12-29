@@ -2152,10 +2152,16 @@ class NativeOmniSession:
                 return False
             requests = (("plan-readonly", {"transcript": transcript}),)
         queued = False
+        merged_aux_clause = False
         for route, payload in requests:
             payload_key = json.dumps(payload, sort_keys=True, ensure_ascii=False)
             signature = (route, payload_key)
             if signature in self._readonly_requests:
+                # One current AUX acquisition can answer multiple accepted
+                # questions. Preserve the clause, not a second device read.
+                if (route == "aux-status"
+                        and self._tool_speech_turn == (self._generation, self._readonly_turn)):
+                    merged_aux_clause = True
                 continue
             try:
                 self._readonly_queue.put_nowait(
@@ -2175,7 +2181,7 @@ class NativeOmniSession:
                 continue
             self._readonly_requests.add(signature)
             queued = True
-        if queued:
+        if queued or merged_aux_clause:
             if len(self._readonly_seen) >= 128:
                 self._readonly_seen.clear()
             self._readonly_seen.add(item)
@@ -2186,11 +2192,17 @@ class NativeOmniSession:
             )
             if self._tool_question and clause and (
                     clause.casefold() not in self._tool_question.casefold()):
-                self._tool_question = (
-                    self._tool_question + " " + clause
-                )[:280]
+                combined = self._tool_question + " " + clause
+                if merged_aux_clause and len(combined) > 280:
+                    # Do not silently clip the newly accepted question and
+                    # present a partial reading as a complete answer.
+                    self._readonly_capacity_exceeded = (self._generation, self._readonly_turn)
+                else:
+                    self._tool_question = combined[:280]
             elif not self._tool_question:
                 self._tool_question = clause[:280]
+        # A merged clause already has a reserved owner. Only a new route
+        # needs the caller's normal queue/reservation notification.
         return queued
 
     def check_response_stall(

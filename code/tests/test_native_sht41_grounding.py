@@ -44,6 +44,13 @@ from test_tool_receipt_bridge_signature import _load_tools
         "only_sht_expired",
         "implicit_mixed_early",
         "implicit_mixed_model",
+        "split",
+        "split_reverse",
+        "split_duplicate",
+        "split_overflow",
+        "split_exact_limit",
+        "split_late",
+        "split_retire",
     ],
 )
 async def test_native_signed_sht41_freshness(tmp_path, monkeypatch, native, stage):
@@ -104,6 +111,9 @@ async def test_native_signed_sht41_freshness(tmp_path, monkeypatch, native, stag
         pet_quiet_hours=None,
     )
     reads = []
+    head_entered, head_release = asyncio.Event(), asyncio.Event()
+    model_release = asyncio.Event()
+    voice_generation = 7
     voice_polls = []
     signed = []
     prompts = []
@@ -112,7 +122,18 @@ async def test_native_signed_sht41_freshness(tmp_path, monkeypatch, native, stag
     async def head_http(req):
         assert req.url.path == "/api/aux", req.url
         reads.append(time.monotonic())
+        if stage.startswith("split") and stage != "split_late" and len(reads) == 1:
+            head_entered.set()
+            await asyncio.wait_for(head_release.wait(), 2)
         # Raw firmware-format synthetic measurement, real HttpHead parser validates it.
+        if len(reads) > 1:
+            assert stage == "split_retire"
+            newer = dict(raw)
+            newer["climate"] = _climate(seq=125, age_ms=100)
+            newer["bmp280"] = _bmp(seq=126, age_ms=100)
+            newer["climate"]["rh_centi"] = 6677
+            newer["bmp280"]["pressure_pa"] = 100909
+            return httpx.Response(200, json=newer)
         return httpx.Response(200, json=raw)
 
     async def bridge_http(req):
@@ -129,7 +150,7 @@ async def test_native_signed_sht41_freshness(tmp_path, monkeypatch, native, stag
                     "events": [],
                     "active_human_robots": [],
                     "stale_human_robots": [],
-                    "voice_turn_generations": {rid: 7},
+                    "voice_turn_generations": {rid: voice_generation},
                 },
             )
         if req.url.path == "/interrupt":
@@ -257,6 +278,24 @@ async def test_native_signed_sht41_freshness(tmp_path, monkeypatch, native, stag
             if stage.startswith("implicit_mixed"):
                 question = "What is the current pressure and how warm is it?"
                 reply = "The pressure is 101325 Pa and temperature is 23.12 C."
+            pressure = "What is the current pressure?"
+            humidity = "What is the current humidity?"
+            if stage.startswith("split"):
+                question = humidity if stage == "split_reverse" else pressure
+                if stage in ("split_overflow", "split_exact_limit"):
+                    question = (
+                        "Please read the current pressure beside the desk lamp, the open "
+                        "notebook, the little box of pens, my closed laptop, the small paper "
+                        "calendar, the charging cable, the coaster with a glass of water, "
+                        "the stack of old magazines and the pencil case on the wooden desk."
+                    )
+                    if stage == "split_exact_limit":
+                        question = question.replace("small paper calendar", "paper calendar")
+                        question = question.replace("wooden desk", "desk")
+                        assert len(question + " " + humidity) == 280
+                    else:
+                        assert len(question) < 280 < len(question + " " + humidity)
+                later = pressure if stage in ("split_reverse", "split_duplicate") else humidity
             first_context = True
             model_started = asyncio.Event()
 
@@ -270,6 +309,8 @@ async def test_native_signed_sht41_freshness(tmp_path, monkeypatch, native, stag
                     return None
 
                 async def json(self):
+                    if stage == "split_late":
+                        await asyncio.wait_for(model_release.wait(), 2)
                     if stage in (
                         "during_model",
                         "pressure_model",
@@ -294,11 +335,11 @@ async def test_native_signed_sht41_freshness(tmp_path, monkeypatch, native, stag
                     if path.endswith("/interaction-context"):
                         if first_context:
                             first_context = False
-                            if stage != "only_sht_expired":
+                            if stage not in ("only_sht_expired", "split_retire"):
                                 assert "pressure_pa=101325" in repr(
                                     info["current_interaction_timeline"]
                                 )
-                            if stage not in ("missing_age", "missing_seq"):
+                            if stage not in ("missing_age", "missing_seq", "split_retire"):
                                 assert "humidity_centi=4420" in repr(
                                     info["current_interaction_timeline"]
                                 )
@@ -323,10 +364,25 @@ async def test_native_signed_sht41_freshness(tmp_path, monkeypatch, native, stag
                     )
 
                 def post(self, url, **kwargs):
+                    nonlocal reply
                     content = kwargs["json"]["messages"][1]["content"]
                     full_prompts.append(content)
                     packed = content.split("Completed Mac tool facts: ")[1].splitlines()[0]
                     prompts.append(json.loads(packed))
+                    if stage.startswith("split"):
+                        accepted = json.loads(content.split("Human question: ")[1].splitlines()[0])
+                        pressure_asked = "pressure" in accepted.casefold()
+                        humidity_asked = "humidity" in accepted.casefold()
+                        if prompts[-1][0]["source"] == "complete_tool_results_over_capacity":
+                            reply = "I cannot answer the complete request yet."
+                        elif pressure_asked and humidity_asked:
+                            reply = "The pressure is 101325 Pa and humidity is 44.2%."
+                        elif humidity_asked:
+                            reply = "The humidity is 44.2%."
+                        elif stage == "split_retire":
+                            reply = "The pressure reading is 100909 Pa."
+                        else:
+                            reply = "The pressure reading is 101325 Pa."
                     model_started.set()
                     return ModelResponse()
 
@@ -340,31 +396,84 @@ async def test_native_signed_sht41_freshness(tmp_path, monkeypatch, native, stag
 
             monkeypatch.setattr(module.aiohttp, "ClientSession", client)
             # Matched native model committed-input/ASR event envelope, real receive/worker.
-            session._pending_audio_commits.append((0, 0))
             session._socket = MagicMock()
             session._socket.send_json = AsyncMock()
-            session._socket.__aiter__.return_value = [
-                SimpleNamespace(type=module.aiohttp.WSMsgType.TEXT, data=json.dumps(e))
-                for e in [
-                    {
-                        "type": "input_audio_buffer.committed",
-                        "item_id": "q",
-                        "event": {"turn_id": 0},
-                    },
-                    {
-                        "type": "conversation.item.input_audio_transcription.completed",
-                        "item_id": "q",
-                        "transcript": question,
-                    },
+
+            async def feed(item, sequence, transcript):
+                session._pending_audio_commits.append(
+                    (
+                        session._input_generation,
+                        session._readonly_turn,
+                        time.monotonic_ns() // 1000,
+                    )
+                )
+                session._socket.__aiter__.return_value = [
+                    SimpleNamespace(type=module.aiohttp.WSMsgType.TEXT, data=json.dumps(event))
+                    for event in [
+                        {
+                            "type": "input_audio_buffer.committed",
+                            "item_id": item,
+                            "event": {"turn_id": sequence},
+                        },
+                        {
+                            "type": "conversation.item.input_audio_transcription.completed",
+                            "item_id": item,
+                            "transcript": transcript,
+                        },
+                    ]
                 ]
-            ]
-            await session._receive_model()
+                await session._receive_model()
+
+            await feed("first", 0, question)
             assert (
                 session._tool_speech_turn == (session._generation, session._readonly_turn)
                 and not session.closed
             )
+            original = session._input_generation, session._readonly_turn
             worker = asyncio.create_task(session._readonly_tool_worker())
             try:
+                if stage.startswith("split"):
+                    if stage == "split_late":
+                        await asyncio.wait_for(model_started.wait(), 2)
+                        await feed("second", 1, later)
+                        model_release.set()
+                    else:
+                        await asyncio.wait_for(head_entered.wait(), 2)
+                        await feed("second", 1, later)
+                        assert session._server_input_turn_id == 1 and not session._asr_item_turns
+                        assert (session._input_generation, session._readonly_turn) == original
+                        if stage == "split_duplicate":
+                            # A repeated transcription without a fresh committed item.
+                            session._socket.__aiter__.return_value = [
+                                SimpleNamespace(
+                                    type=module.aiohttp.WSMsgType.TEXT,
+                                    data=json.dumps(
+                                        {
+                                            "type": (
+                                                "conversation.item.input_audio_transcription.completed"
+                                            ),
+                                            "item_id": "second",
+                                            "transcript": later,
+                                        }
+                                    ),
+                                )
+                            ]
+                            await session._receive_model()
+                        if stage == "split_retire":
+                            await asyncio.wait_for(session.barge(), 2)
+                            voice_generation = 8
+                            bridge.voice_turn_generation[device] = 8
+                            head_release.set()
+                            async with asyncio.timeout(3):
+                                while rt._voice_turn_generations != {rid: 8}:
+                                    await asyncio.sleep(0.025)
+                            assert session._readonly_turn > original[1]
+                            assert not prompts and session.outgoing.empty()
+                            await feed("fresh", 2, pressure)
+                        else:
+                            head_release.set()
+                    if stage != "split_retire":
+                        assert session._last_human_transcript == later
                 await asyncio.wait_for(model_started.wait(), 5)
                 async with asyncio.timeout(5):
                     while not (
@@ -373,14 +482,40 @@ async def test_native_signed_sht41_freshness(tmp_path, monkeypatch, native, stag
                         or session.closed
                     ):
                         await asyncio.sleep(0.02)
-                assert len(reads) == 1 and len(signed) == 1
+                assert len(reads) == (2 if stage == "split_retire" else 1)
+                assert len(signed) == 1
                 assert signed[0][0] == "/v1/robots/robot-01/aux" and signed[0][1] == 200
-                assert len(signed[0][2]) == 64 and signed[0][3] == "7"
+                assert len(signed[0][2]) == 64
+                assert signed[0][3] == ("8" if stage == "split_retire" else "7")
                 assert len(prompts) == 1 and not session.closed
                 fact = prompts[0][0]
+                assert not rt.coordinator.jobs and not rt.coordinator.has_motion_authority(rid)
+                if stage.startswith("split"):
+                    accepted = json.loads(
+                        full_prompts[0].split("Human question: ")[1].splitlines()[0]
+                    )
+                    assert session.native_tool_audio_queued == 1
+                    if stage == "split_overflow":
+                        assert fact["source"] == "complete_tool_results_over_capacity"
+                        assert fact["complete_answer_available"] is False
+                        assert "cannot answer the complete" in reply
+                    else:
+                        assert fact["source"] == "validated_wroom_raw_aux_not_calibrated"
+                        assert fact["physical_acceptance_verified"] is False
+                        if stage in ("split", "split_reverse", "split_exact_limit"):
+                            assert "pressure" in accepted.casefold()
+                            assert "humidity" in accepted.casefold()
+                            assert fact["sht41"]["humidity_centi"] == 4420
+                            assert fact["bmp280"]["pressure_pa"] == 101325
+                        else:
+                            assert accepted == pressure
+                            assert "sht41" not in fact
+                            assert fact["bmp280"]["pressure_pa"] == (
+                                100909 if stage == "split_retire" else 101325
+                            )
+                    return
                 assert fact["source"] == "validated_wroom_raw_aux_not_calibrated"
                 assert fact["physical_acceptance_verified"] is False
-                assert not rt.coordinator.jobs and not rt.coordinator.has_motion_authority(rid)
                 assert "humidity_centi=4420" not in full_prompts[0], "no duplicate SHT41 scene fact"
                 assert "pressure_pa=101325" not in full_prompts[0], "no duplicate BMP280 scene fact"
                 if stage in ("early", "mixed_early", "implicit_mixed_early"):
@@ -407,6 +542,8 @@ async def test_native_signed_sht41_freshness(tmp_path, monkeypatch, native, stag
                     assert "sht41" not in fact
                     assert session.native_tool_audio_queued == 1
             finally:
+                head_release.set()
+                model_release.set()
                 worker.cancel()
                 await asyncio.gather(worker, return_exceptions=True)
 
