@@ -590,7 +590,7 @@ class Runtime:
         if motion_enabled is not None:
             robot.motion_enabled = motion_enabled
             if not motion_enabled:
-                await self.coordinator.stop(robot_id)
+                await self.coordinator.stop_motion_only(robot_id)
         if request_id is None:
             return
 

@@ -353,7 +353,7 @@ class Coordinator:
         self._last_body_status: dict[str, dict] = {}
         self._pending_stop_acks: dict[str, int] = {}
         self._owned_stop_tasks: set[asyncio.Task] = set()
-        self._active_stop_by_robot: dict[tuple[str, bool], asyncio.Task] = {}
+        self._active_stop_by_robot: dict[tuple[str, bool, bool], asyncio.Task] = {}
         self._stop_waiters: dict[str, int] = {}
         self._optional_preemption_degraded: dict[str, dict[str, object]] = {}
         self.stationary_capture: Callable[[str, str, str], Awaitable[object | None]] | None = None
@@ -612,6 +612,12 @@ class Coordinator:
         """An explicit requested HALT may recover host motion admission."""
         return await self._tracked_stop(robot_id, explicit_recovery=True)
 
+    async def stop_motion_only(self, robot_id: str):
+        """Retire motion permission through the same HALT owner, not the speech turn."""
+        return await self._tracked_stop(
+            robot_id, explicit_recovery=True, preempt_turn=False,
+        )
+
     async def stop_for_local_fault(self, robot_id: str):
         """Automatic physical fault handling must never grant recovery."""
         return await self._tracked_stop(
@@ -630,6 +636,7 @@ class Coordinator:
 
     async def _tracked_stop(
         self, robot_id: str, *, explicit_recovery: bool, local_fault: bool = False,
+        preempt_turn: bool = True,
     ):
         self.robot(robot_id)
         if local_fault:
@@ -646,7 +653,7 @@ class Coordinator:
         if waiters is None:
             waiters = {}
             self._stop_waiters = waiters
-        key = (robot_id, explicit_recovery)
+        key = (robot_id, explicit_recovery, preempt_turn)
         if (
             self._stop_confirmations.pending_limit_reached(robot_id)
             and (active_task := active_map.get(key)) is not None
@@ -671,15 +678,22 @@ class Coordinator:
                 robot_id, local_fault=local_fault,
             )
         except RuntimeError:
-            existing = active_map.get((robot_id, False)) or active_map.get((robot_id, True))
-            if existing is not None and not existing.done():
-                return await asyncio.shield(existing)
+            for recovery, notified_turn in ((False, True), (True, True), (True, False)):
+                existing = active_map.get((robot_id, recovery, notified_turn))
+                if existing is not None and not existing.done():
+                    if preempt_turn and not notified_turn:
+                        # A real STOP must retire the current turn even when
+                        # its HALT shares an already pending Motion Off.
+                        self._notify_robot_stop(robot_id)
+                        active_map[key] = existing
+                    return await asyncio.shield(existing)
             raise
 
         async def _run_owned_stop():
             acknowledged = False
             try:
-                self._notify_robot_stop(robot_id, generation=generation)
+                if preempt_turn:
+                    self._notify_robot_stop(robot_id, generation=generation)
                 acknowledgement = await self._stop(
                     robot_id, explicit_recovery=explicit_recovery,
                 )
@@ -690,8 +704,11 @@ class Coordinator:
                     robot_id, generation, acknowledged=acknowledged,
                     explicit_recovery=explicit_recovery,
                 )
-                if active_map.get(key) is stop_task:
-                    active_map.pop(key, None)
+                # A broad STOP may have joined this physical owner at the
+                # cap. Retire its aliases, never a newer stop task.
+                for active_key, active_task in tuple(active_map.items()):
+                    if active_task is stop_task:
+                        active_map.pop(active_key)
                 owned.discard(stop_task)
 
         stop_task = asyncio.create_task(_run_owned_stop())

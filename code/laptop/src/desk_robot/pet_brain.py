@@ -216,11 +216,17 @@ def approach_pose_ready(host: Any, robot_id: str) -> bool:
     )
 
 
-def approach_motion_ready(host: Any, robot_id: str) -> bool:
+def approach_motion_ready(
+    host: Any, robot_id: str, *, motion_generation: int | None = None,
+) -> bool:
     robot = host.settings.robot(robot_id)
     state = host.states[robot_id]
     return (
         not host._closed
+        and (
+            motion_generation is None
+            or getattr(robot, "motion_toggle_generation", 0) == motion_generation
+        )
         and bool(getattr(robot, "motion_enabled", False))
         and state.last_safety_fault is None
         and not host.is_dock_charging_inhibited(robot_id)
@@ -985,6 +991,7 @@ def build_active_tool_registry(
     """Build the 7-tool ActiveToolRegistry wired to live runtime owners."""
     endpoint_url = host.settings.model_endpoint_url
     state = host.states[robot_id]
+    motion_generation = (state_bag or {}).get("motion_toggle_generation")
 
     async def handle_look(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
         turn_gen = turn.turn_generation
@@ -1701,7 +1708,7 @@ def build_active_tool_registry(
         }
 
     async def handle_approach(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
-        if not approach_motion_ready(host, robot_id):
+        if not approach_motion_ready(host, robot_id, motion_generation=motion_generation):
             raise RuntimeError("approach_requires_active_motion_and_pose")
         if host_stopped(host, robot_id) or state.last_safety_fault is not None:
             raise RuntimeError("approach_preempted_by_stop_or_fault")
@@ -1749,7 +1756,7 @@ def build_active_tool_registry(
         if (
             route_status == "planned"
             and callable(navigate_fn)
-            and approach_motion_ready(host, robot_id)
+            and approach_motion_ready(host, robot_id, motion_generation=motion_generation)
             and not host_stopped(host, robot_id)
             and state.last_safety_fault is None
         ):
@@ -2039,6 +2046,9 @@ async def run_brain_turn(
             )
         start_gen = snap.value
         active_target = turn.active_target or (prior_target if inherit_target else None)
+    # An older planner may still finish reading after Motion Off, but it
+    # must not acquire a grant from a later OFF/ON toggle.
+    motion_generation = getattr(robot, "motion_toggle_generation", 0)
     owned_future: asyncio.Future[BrainDecision] | None = None
     if inflight_key is not None and proactive is None and not evaluate_only:
         try:
@@ -2265,6 +2275,7 @@ async def run_brain_turn(
             "local_recall_permissions": local_recall_permissions,
             "visual_checks": pending_looks,
             "session_valid": session_valid,
+            "motion_toggle_generation": motion_generation,
             "latest_hardware_receipt": None,
             "last_inspect_receipt": None,
             "head_unreachable_seen": False,
@@ -2512,7 +2523,9 @@ async def run_brain_turn(
                     bound_calls.append(call)
                 round_calls = tuple(bound_calls)
             executed_tools.update(call.name for call in round_calls)
-            motion_ready = approach_motion_ready(host, robot_id)
+            motion_ready = approach_motion_ready(
+                host, robot_id, motion_generation=motion_generation,
+            )
             state_bag["head_unreachable_seen"] = False
             caller_task = asyncio.current_task()
             prior_cancellations = caller_task.cancelling() if caller_task is not None else 0
