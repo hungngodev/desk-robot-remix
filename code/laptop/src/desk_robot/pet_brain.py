@@ -623,7 +623,7 @@ def build_working_context(
         if intents:
             raw["standing_intents"] = intents
     if tool_summaries:
-        raw["tool_results"] = [dict(item) for item in tool_summaries]
+        raw["tool_results"] = _strip_expired_fuel_from_summaries(host, robot_id, tool_summaries)
     if include_private is None:
         return redact_context_for_endpoint(raw, endpoint_url=endpoint_url)
     return raw
@@ -1786,10 +1786,16 @@ def record_feedback_learning(
 def _fuel_expired(host: Any, receipt: object) -> bool:
     if not isinstance(receipt, Mapping) or "fuel_age_s" not in receipt:
         return False
-    elapsed = host._observation_age_s(
-        receipt.get("received_at"), receipt.get("received_continuous_at"),
-    )
-    return elapsed is None or receipt["fuel_age_s"] + elapsed >= FUEL_SAMPLE_MAX_AGE_MS / 1000
+    age = receipt["fuel_age_s"]
+    if not is_valid_clock_sample(age):
+        return True
+    try:
+        elapsed = host._observation_age_s(
+            receipt.get("received_at"), receipt.get("received_continuous_at"),
+        )
+    except OSError:
+        return True
+    return elapsed is None or age + elapsed >= FUEL_SAMPLE_MAX_AGE_MS / 1000
 
 
 def _strip_expired_fuel_from_summaries(
@@ -2219,9 +2225,6 @@ async def run_brain_turn(
                 if refreshed is not None:
                     interaction_override = refreshed
                     evidence.refresh_fuel = None
-            summaries = _strip_expired_fuel_from_summaries(
-                host, robot_id, tool_summaries,
-            )
             return build_working_context(
                 host,
                 robot_id,
@@ -2230,7 +2233,7 @@ async def run_brain_turn(
                 active_target=planning_target,
                 is_directed=active_turn.is_directed,
                 turn_generation=start_gen,
-                tool_summaries=summaries,
+                tool_summaries=tool_summaries,
                 proactive=proactive,
                 interaction_override=interaction_override,
                 local_time_override=turn_local_time,
