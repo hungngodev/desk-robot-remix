@@ -29,7 +29,6 @@ from desk_robot.multimodal import CameraFrameHub
 from desk_robot.pet import PetController
 from desk_robot.pet_brain import (
     check_ambiguous_standing_intents,
-    match_and_deliver_standing_intents,
 )
 from desk_robot.proactive_brain import (
     ACTIVE_TOOLS,
@@ -42,6 +41,7 @@ from desk_robot.proactive_brain import (
 from desk_robot.simulator import SimulatedChat, SimulatedHead, SimulatedScene, SimulatedSpeaker
 from desk_robot.speech_adapters import OllamaChat
 from fastapi.testclient import TestClient
+from standing_cue_fixture import match_stored_standing_cue
 
 ROOT = Path(__file__).resolve().parents[2]
 CODE = ROOT / "code"
@@ -533,7 +533,7 @@ async def test_standing_intent_unconfirmed_ambiguous_reopen_and_max_one_checkin(
     intent = memory.create_standing_intent(
         "robot-01", "observation", "red keys", "Grab your red keys before leaving.",
     )
-    delivered = await match_and_deliver_standing_intents(pet, "robot-01", "saw red keys on desk")
+    delivered = await match_stored_standing_cue(pet, "robot-01", "saw red keys on desk")
     assert delivered == []
     assert memory.get_standing_intent(intent.id).state == "ambiguous"
 
@@ -554,14 +554,14 @@ async def test_standing_intent_confirmed_delivered_and_concurrent_cas_single_win
         "robot-01", "observation", "blue mug", "Time for water.",
     )
     r1, r2 = await asyncio.gather(
-        match_and_deliver_standing_intents(pet, "robot-01", "blue mug spotted"),
-        match_and_deliver_standing_intents(pet, "robot-01", "blue mug spotted"),
+        match_stored_standing_cue(pet, "robot-01", "blue mug spotted"),
+        match_stored_standing_cue(pet, "robot-01", "blue mug spotted"),
     )
     winners = r1 + r2
     assert winners == [intent.id]
     assert memory.get_standing_intent(intent.id).state == "delivered"
     # Second pass produces zero re-triggers.
-    r3 = await match_and_deliver_standing_intents(pet, "robot-01", "blue mug spotted again")
+    r3 = await match_stored_standing_cue(pet, "robot-01", "blue mug spotted again")
     assert r3 == []
     assert len(speaker.spoken) == 1
 
@@ -1194,14 +1194,14 @@ async def test_q8_kokoro_head_speaker_playback_completed_seq_and_wrap(tmp_path, 
             intent_ok = memory.create_standing_intent(
                 "robot-01", "observation", "blue keys", "Grab your blue keys.",
             )
-            delivered = await match_and_deliver_standing_intents(
+            delivered = await match_stored_standing_cue(
                 pet, "robot-01", "spotted blue keys",
             )
             assert delivered == []
             assert speaker.last_playback_confirmed_for("robot-01") is True
             assert speaker.last_playback_receipt_for("robot-01").status == "transmitted"
             assert memory.get_standing_intent(intent_ok.id).state == "ambiguous"
-            assert await match_and_deliver_standing_intents(
+            assert await match_stored_standing_cue(
                 pet, "robot-01", "spotted blue keys",
             ) == []
             assert speech_submissions == ["Grab your blue keys."]
@@ -1217,7 +1217,7 @@ async def test_q8_kokoro_head_speaker_playback_completed_seq_and_wrap(tmp_path, 
             intent_amb = memory.create_standing_intent(
                 "robot-01", "observation", "red mug", "Don't forget your red mug.",
             )
-            delivered_amb = await match_and_deliver_standing_intents(
+            delivered_amb = await match_stored_standing_cue(
                 pet, "robot-01", "spotted red mug",
             )
             assert delivered_amb == []
