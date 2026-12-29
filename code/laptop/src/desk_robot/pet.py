@@ -2817,11 +2817,16 @@ class PetController:
     def _human_active_in_fleet(self, now: float) -> bool:
         """Human VAD and brief post-turn quiet protect the fleet speech floor.
 
-        Only this spontaneous-response gate uses the Qwen-inspired 800ms
-        pause. Explicit user tool requests and sensor collection remain live.
+        Hardware retains the hub's post-turn and AEC holds. Without a
+        hardware hub, the coordinator owns authenticated voice priority,
+        including an unconfirmed speaker STOP. Explicit user tool requests
+        and sensor collection remain live.
         """
         if self.multimodal is None:
-            return False
+            return (
+                self.coordinator is not None
+                and self.coordinator.voice_blocks_motion() is not None
+            )
         busy = getattr(self.multimodal.hub, "spontaneous_floor_busy", None)
         if callable(busy):
             return busy(now)
