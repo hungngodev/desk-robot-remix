@@ -19,6 +19,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from .brain_arbiter import (
+    HEAD_READ_ONLY_RECEIPT_SOURCES,
     PRIORITY_STOP,
     proactive_battery_claim_violates_receipt,
     proactive_unverified_action_claim,
@@ -1215,7 +1216,11 @@ def build_active_tool_registry(
                 if isinstance(exc, UnreachableProactiveAux)
                 else "no_fresh_optional_evidence"
             )
-            unavailable = unavailable_proactive_aux(robot_id, reason=reason)
+            unavailable = unavailable_proactive_aux(
+                robot_id,
+                source=HEAD_READ_ONLY_RECEIPT_SOURCES[host.settings.mode]["aux_status"],
+                reason=reason,
+            )
             if state_bag is not None:
                 state_bag["last_inspect_receipt"] = unavailable
                 if reason == "head_unreachable":
@@ -1860,7 +1865,7 @@ def _strip_expired_fuel_from_summaries(
                 entry["data"] = updated
             else:
                 entry["data"] = unavailable_proactive_aux(
-                    robot_id, reason="no_fresh_optional_evidence",
+                    robot_id, source=data["source"], reason="no_fresh_optional_evidence",
                 )
         cleaned.append(entry)
     return cleaned
