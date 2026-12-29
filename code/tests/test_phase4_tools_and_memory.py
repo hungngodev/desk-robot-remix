@@ -1239,7 +1239,8 @@ async def test_direct_inspect_rechecks_battery_after_reasoning(tmp_path, delay, 
                                      turn_generation=turn_generation)
             receipt = context["tool_results"][0]["data"]
             assert receipt["data"]["fuel_gauge"]["soc_centi"] == 6400
-            monkeypatch.setattr("desk_robot.pet.continuous_monotonic",
+            # The final answer checks the claimed quantity at the brain's clock.
+            monkeypatch.setattr("desk_robot.pet_brain.continuous_monotonic",
                                 lambda: receipt["received_continuous_at"] + delay)
             return BrainDecision(action="speak", text="My battery reads 64 percent right now.",
                                  turn_generation=turn_generation)

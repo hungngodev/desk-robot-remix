@@ -240,8 +240,8 @@ async def test_evaluate_only_recall_does_not_speak_or_reserve_event(settings):
 
 async def test_current_recall_does_not_hide_a_speaker_error(settings):
     class BrokenSpeaker(SimulatedSpeaker):
-        async def say(self, robot, text, *, permission_check=None):
-            assert permission_check()
+        async def say(self, robot, text, *, permission_check=None, utterance_id=None):
+            assert utterance_id and permission_check()
             raise RuntimeError("synthetic renderer failed")
 
     pet, turn, contexts = _prepare(settings, BrokenSpeaker())

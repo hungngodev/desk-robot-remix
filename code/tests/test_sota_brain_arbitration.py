@@ -1525,6 +1525,14 @@ def _build_drx3218_native_harness(monkeypatch):
     return omni, fake_bridge, c1, c2, peer, sent, fail_stop
 
 
+def _omit_proactive_age_checks(monkeypatch):
+    """Remove the turn and native age limits while retaining source permissions."""
+    from desk_robot.pet import ProactiveEvidence
+
+    monkeypatch.setattr(ProactiveEvidence, "permitted", ProactiveEvidence.sources_current)
+    monkeypatch.setattr(ProactiveEvidence, "speech_claim_deadline", lambda self, *, turn_id: None)
+
+
 async def _run_drx3218_schedule(
     fleet, tmp_path, tokens, monkeypatch, *,
     seed: int,
@@ -1576,7 +1584,10 @@ async def _run_drx3218_schedule(
     monkeypatch.setattr(bridge, "lease_until", clocks["mono"] + 10_000.0)
 
     if mutant == "omit_evidence_permitted":
-        monkeypatch.setattr(pet_module.ProactiveEvidence, "permitted", lambda self: True)
+        # The quantity receipt has its own age check, independent of the
+        # turn's evidence and the native deadline. Omit all three for this mutant.
+        _omit_proactive_age_checks(monkeypatch)
+        monkeypatch.setattr(pet_brain, "_claim_quantity_current", lambda receipt, field: True)
     if mutant == "omit_peer_admission_veto":
         monkeypatch.setattr(omni, "_peer_has_active_higher_priority_work", lambda _dev: False)
 
@@ -1703,7 +1714,7 @@ async def _run_drx3218_schedule(
                 await barriers["send_release"].wait()
 
                 def deadline_fresh() -> bool:
-                    if claim_deadline is None or mutant == "omit_evidence_permitted":
+                    if claim_deadline is None:
                         return True
                     elapsed = max(
                         now_mono() - float(claim_deadline["started_mono"]),
@@ -1714,8 +1725,7 @@ async def _run_drx3218_schedule(
                     )
 
                 if permission_check is not None and not permission_check():
-                    if mutant != "omit_evidence_permitted":
-                        raise RuntimeError("Replay permission revoked before native admission")
+                    raise RuntimeError("Replay permission revoked before native admission")
                 if not deadline_fresh():
                     raise RuntimeError("Replay claim deadline expired before native admission")
 
@@ -2164,6 +2174,21 @@ async def test_drx3218_explicit_boundaries_and_stop_failure_oracle(
     fail_stop[0] = False
     await omni.preempt_others_for_human(c2)
     assert omni._output_owner_unverified is None
+
+
+@pytest.mark.asyncio
+async def test_drx3218_quantity_receipt_alone_rejects_expired_fuel(
+    fleet, tmp_path, tokens, monkeypatch,
+):
+    """Even without a turn age check or native deadline, stale fuel cannot reach the speaker."""
+    _omit_proactive_age_checks(monkeypatch)
+    trace = await _run_drx3218_schedule(
+        fleet, tmp_path, tokens, monkeypatch, seed=7,
+        schedule=[("fuel_after_expiry", "unconfirmed_sweep"), ("fresh_fuel", "unconfirmed_sweep")],
+    )
+    assert [entry[0] for entry in trace if entry[0].endswith(":send_entered")] == [
+        "r1:send_entered",
+    ]
 
 
 @pytest.mark.asyncio

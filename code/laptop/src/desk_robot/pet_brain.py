@@ -2712,6 +2712,13 @@ async def run_brain_turn(
                     state.last_activity_decision = "defer"
                 return _silence("tool_result_superseded", action="tool")
             if proactive is not None:
+                # The registry refused a repeated inspection without reading
+                # the head. Finish through the loop rejection and face cue path.
+                if results and all(
+                    res.name == "inspect" and res.error == "duplicate_call_id"
+                    for res in results
+                ):
+                    break
                 read_failed = any(
                     res.name in {"inspect", "recall"} and not res.ok for res in results
                 )

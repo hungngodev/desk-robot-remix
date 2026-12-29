@@ -431,6 +431,7 @@ def test_turn_event_id_links_to_feedback_and_mixed_signals(tmp_path, monkeypatch
     with TestClient(app) as client:
         rt = app.state.runtime
         rt.conversation.chat = SimulatedChat()
+        rt.conversation.speaker = SimulatedSpeaker(confirm_playback=True)
         turn_resp = client.post(
             "/v1/pet/robot-01/turn",
             headers=headers,

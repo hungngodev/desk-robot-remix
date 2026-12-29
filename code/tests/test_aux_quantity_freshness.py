@@ -249,7 +249,10 @@ async def test_actual_native_quantity_admission_and_receipt(
 
         async def actual_read():
             value = await read()
-            raws.append(value)
+            # The active pet also polls for dock and battery transitions. Only
+            # inspection's own conversion can date the model's receipt.
+            if asyncio.current_task() is not rt.pet.states[RID].aux_read_task:
+                raws.append(value)
             return value
 
         monkeypatch.setattr(head, "aux_status", actual_read)

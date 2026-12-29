@@ -1878,6 +1878,7 @@ async def test_native_overlap_reconnect_revoke_regrant_and_timer_retirement(monk
     ("What is your humidity reading?", "valid"),
     ("How humid is it near you?", "valid"),
     ("Hey Pip, how humid is it around you right now?", "valid"),
+    ("How humid is it near you?", "unsequenced"),
     ("How humid is it near you?", "invalid"),
     ("How humid is it around you?", "unavailable"),
     ("How humid is it right now?", None),
@@ -1902,7 +1903,8 @@ async def test_local_humidity_question_uses_measured_aux_read(monkeypatch, words
         return {
             "robot_id": "robot-01", "power": {},
             "climate": {
-                "valid": reading == "valid", "temp_centi": 2210,
+                "valid": reading in {"valid", "unsequenced"}, "temp_centi": 2210,
+                **({} if reading == "unsequenced" else {"seq": 7}),
                 "rh_centi": 4825, "age_ms": 40,
             },
         }
