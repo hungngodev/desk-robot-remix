@@ -13,8 +13,13 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
+import hmac
 import ipaddress
+import json
 import os
+import secrets
+import time
 import unicodedata
 from collections import deque
 from dataclasses import dataclass
@@ -84,6 +89,56 @@ def coordinator_base_url(value: str | None = None) -> str:
         raise ValueError("Coordinator URL must target loopback (127.0.0.1, ::1, or localhost)")
     formatted_host = f"[{host}]" if ":" in host else host
     return f"http://{formatted_host}" if port is None else f"http://{formatted_host}:{port}"
+
+
+def valid_bridge_session_id(value: object) -> bool:
+    """Bound the process identity used by authenticated events and tool receipts."""
+    return (
+        type(value) is str and 1 <= len(value) <= 128 and value.isascii()
+        and all(ch.isalnum() or ch in "_-" for ch in value)
+    )
+
+
+def tool_receipt_message(
+    robot_id: str, device_id: str, bridge_session_id: str, generation: int,
+    method: str, path: str, raw_query: str, body_sha256: str,
+    issued_us: int, receipt_id: str,
+) -> bytes:
+    """Canonical current bridge-to-Mac HMAC payload, never model supplied text."""
+    return json.dumps(
+        [3, robot_id, device_id, bridge_session_id, generation, method.upper(),
+         path, raw_query, body_sha256, issued_us, receipt_id],
+        separators=(",", ":"), ensure_ascii=True,
+    ).encode("ascii")
+
+
+def tool_receipt_headers(
+    signing_token: str, robot_id: str, device_id: str, bridge_session_id: str,
+    generation: int, method: str, path: str, raw_query: str, body_sha256: str,
+) -> dict[str, str]:
+    """Sign one request for this actual process and native utterance."""
+    if not valid_bridge_session_id(bridge_session_id):
+        raise ValueError("Invalid Xiaozhi bridge session")
+    if type(generation) is not int or not 0 <= generation <= 0x7FFFFFFFFFFFFFFF:
+        raise ValueError("Invalid Xiaozhi tool turn generation")
+    # Same-host monotonic domain matches the Mac's freshness verifier.
+    issued_us = time.monotonic_ns() // 1000
+    receipt_id = secrets.token_hex(16)
+    signature = hmac.new(
+        signing_token.encode("utf-8"),
+        tool_receipt_message(robot_id, device_id, bridge_session_id, generation,
+                             method, path, raw_query, body_sha256, issued_us, receipt_id),
+        hashlib.sha256,
+    ).hexdigest()
+    return {
+        "X-Desk-Robot-Tool-Receipt": "1",
+        "X-Desk-Robot-Tool-Receipt-Id": receipt_id,
+        "X-Desk-Robot-Tool-Receipt-At-Us": str(issued_us),
+        "X-Desk-Robot-Tool-Receipt-Device": device_id,
+        "X-Desk-Robot-Bridge-Session": bridge_session_id,
+        "X-Desk-Robot-Tool-Receipt-Generation": str(generation),
+        "X-Desk-Robot-Tool-Receipt-Signature": signature,
+    }
 
 
 def verify_native_server(greeting: dict, requested_model: str) -> None:

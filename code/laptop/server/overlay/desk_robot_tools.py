@@ -2,7 +2,6 @@
 
 import asyncio
 import hashlib
-import hmac
 import json
 import os
 import secrets
@@ -20,9 +19,9 @@ except ModuleNotFoundError:
     from desk_robot.json_strict import unique_json_pairs
 
 try:
-    from desk_robot_omni_wire import coordinator_base_url
+    from desk_robot_omni_wire import coordinator_base_url, tool_receipt_headers
 except ModuleNotFoundError:
-    from desk_robot.realtime_omni_protocol import coordinator_base_url
+    from desk_robot.realtime_omni_protocol import coordinator_base_url, tool_receipt_headers
 
 try:
     from desk_robot_voice_intents import continuous_monotonic, elapsed_with_sleep
@@ -48,75 +47,6 @@ except ModuleNotFoundError:
 # Keep these existing route budgets for optional tools; STOP/pickup keep
 # their separate physical acknowledgment and job ownership semantics.
 _READONLY_TIMEOUTS = {"look": 50, "plan-readonly": 4}
-
-
-def _receipt_message(
-    robot_id: str,
-    device_id: str,
-    generation: int,
-    method: str,
-    path: str,
-    raw_query: str,
-    body_sha256: str,
-    issued_us: int,
-    receipt_id: str,
-) -> bytes:
-    return json.dumps(
-        [
-            2,
-            robot_id,
-            device_id,
-            generation,
-            method.upper(),
-            path,
-            raw_query,
-            body_sha256,
-            issued_us,
-            receipt_id,
-        ],
-        separators=(",", ":"),
-        ensure_ascii=True,
-    ).encode("ascii")
-
-
-def _receipt_headers(
-    signing_token: str,
-    robot_id: str,
-    device_id: str,
-    generation: int,
-    method: str,
-    path: str,
-    raw_query: str,
-    body_sha256: str,
-) -> dict[str, str]:
-    if type(generation) is not int or not 0 <= generation <= 0x7fffffffffffffff:
-        raise ValueError("Invalid Xiaozhi tool turn generation")
-    # Same-host monotonic domain matches coordinator API freshness verification.
-    issued_us = time.monotonic_ns() // 1000
-    receipt_id = secrets.token_hex(16)
-    signature = hmac.new(
-        signing_token.encode("utf-8"),
-        _receipt_message(
-            robot_id,
-            device_id,
-            generation,
-            method,
-            path,
-            raw_query,
-            body_sha256,
-            issued_us,
-            receipt_id,
-        ),
-        hashlib.sha256,
-    ).hexdigest()
-    return {
-        "X-Desk-Robot-Tool-Receipt": "1",
-        "X-Desk-Robot-Tool-Receipt-Id": receipt_id,
-        "X-Desk-Robot-Tool-Receipt-At-Us": str(issued_us),
-        "X-Desk-Robot-Tool-Receipt-Device": device_id,
-        "X-Desk-Robot-Tool-Receipt-Generation": str(generation),
-        "X-Desk-Robot-Tool-Receipt-Signature": signature,
-    }
 
 
 def _valid_tool_text(value, minimum, maximum):
@@ -588,15 +518,9 @@ async def call(conn, route, payload=None, *, native_recall_turn=None):
                     ).encode("utf-8")
                     send_kwargs["content"] = body_bytes
                 body_sha256 = hashlib.sha256(body_bytes).hexdigest()
-                req_headers = _receipt_headers(
-                    receipt_token,
-                    robot,
-                    conn.device_id,
-                    generation,
-                    method,
-                    parsed.path,
-                    raw_query,
-                    body_sha256,
+                req_headers = tool_receipt_headers(
+                    receipt_token, robot, conn.device_id, bridge.BRIDGE_SESSION_ID,
+                    generation, method, parsed.path, raw_query, body_sha256,
                 )
                 if body_bytes:
                     req_headers["Content-Type"] = "application/json"

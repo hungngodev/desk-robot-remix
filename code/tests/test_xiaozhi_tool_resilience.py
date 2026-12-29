@@ -20,6 +20,7 @@ import pytest
 @pytest.fixture
 def bridge_tools(monkeypatch):
     bridge = ModuleType("desk_robot_bridge")
+    bridge.BRIDGE_SESSION_ID = "fixture-bridge-session"
     bridge.robot_for_device = (
         lambda device: "robot-01" if device == "mac-head-01" else None
     )

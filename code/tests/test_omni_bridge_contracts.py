@@ -350,6 +350,9 @@ TOKEN = "s" * 40
 
 @pytest.fixture
 def bridge(monkeypatch):
+    from desk_robot import realtime_omni_protocol as wire_protocol
+
+    monkeypatch.setitem(sys.modules, "desk_robot_omni_wire", wire_protocol)
     path = Path(__file__).resolve().parents[1] / "laptop/server/overlay/desk_robot_bridge.py"
     monkeypatch.syspath_prepend(str(path.parent))
     spec = importlib.util.spec_from_file_location("test_bridge_auth_headers", path)
@@ -462,9 +465,13 @@ async def test_vision_provider_failure_reaches_the_registered_look_tool(monkeypa
     reg.ToolType = SimpleNamespace(IOT_CTL=5)
     reg.ActionResponse = lambda action, result=None: SimpleNamespace(action=action, result=result)
     reg.register_function = lambda *args, **kwargs: lambda fn: fn
+    from desk_robot.realtime_omni_protocol import tool_receipt_headers
+
     wire = ModuleType("desk_robot_omni_wire")
+    wire.tool_receipt_headers = tool_receipt_headers
     wire.coordinator_base_url = lambda: "http://127.0.0.1:8765"
     bridge_mod = ModuleType("desk_robot_bridge")
+    bridge_mod.BRIDGE_SESSION_ID = "fixture-bridge-session"
     bridge_mod.connections = {}
     bridge_mod.robot_for_device = lambda _device: settings.robots[0].id
     monkeypatch.setitem(sys.modules, "desk_robot_bridge", bridge_mod)
@@ -493,7 +500,9 @@ async def test_vision_provider_failure_reaches_the_registered_look_tool(monkeypa
         coordinator=SimpleNamespace(robot=settings.robot),
         multimodal=SimpleNamespace(_turn_epoch={robot.id: 0}, look=look),
         _voice_turn_generations={robot.id: 1},
-        voice_events=SimpleNamespace(monitor_ready=True, _event_generation=1),
+        voice_events=SimpleNamespace(
+            monitor_ready=True, _event_generation=1, bridge_session_id=bridge_mod.BRIDGE_SESSION_ID,
+        ),
         pet=SimpleNamespace(voice_monitor_ready=True),
         close=AsyncMock(),
     )

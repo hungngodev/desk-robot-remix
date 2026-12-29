@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def _load_tools(monkeypatch):
     bridge = types.ModuleType("desk_robot_bridge")
+    bridge.BRIDGE_SESSION_ID = "fixture-bridge-session"
     bridge.connections = {}
     bridge.voice_turn_generation = {"mac-01": 7}
     cancel = asyncio.Event()
@@ -136,6 +137,7 @@ async def test_bridge_signs_current_device_generation_and_unique_request(monkeyp
         assert headers["Authorization"] == "Bearer " + tool_token
         assert headers["X-Desk-Robot-Tool-Receipt"] == "1"
         assert headers["X-Desk-Robot-Tool-Receipt-Device"] == "mac-01"
+        assert headers["X-Desk-Robot-Bridge-Session"] == bridge.BRIDGE_SESSION_ID
         assert headers["X-Desk-Robot-Tool-Receipt-Generation"] == "7"
         receipt_id = headers["X-Desk-Robot-Tool-Receipt-Id"]
         issued_us = int(headers["X-Desk-Robot-Tool-Receipt-At-Us"])
@@ -143,9 +145,10 @@ async def test_bridge_signs_current_device_generation_and_unique_request(monkeyp
         assert abs(time.monotonic_ns() // 1000 - issued_us) < 5_000_000
         message = json.dumps(
             [
-                2,
+                3,
                 "robot-01",
                 "mac-01",
+                bridge.BRIDGE_SESSION_ID,
                 7,
                 method,
                 path,

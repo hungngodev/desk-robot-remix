@@ -39,10 +39,12 @@ def test_xiaozhi_memory_tool_calls_only_scoped_readonly_mac_endpoint():
     signed_fn = bridge.split("async def signed_request(", 1)[1].split(
         "return await handler(signed_request, robot, payload)", 1,
     )[0]
-    assert "req_headers = _receipt_headers(" in signed_fn
+    assert "req_headers = tool_receipt_headers(" in signed_fn
     assert "raw_query" in signed_fn and "body_sha256" in signed_fn
     assert 'receipt_token = os.environ.get("DESK_ROBOT_SPEECH_TOKEN", "")' in bridge
-    assert '"X-Desk-Robot-Tool-Receipt-Signature": signature' in bridge
+    assert "bridge.BRIDGE_SESSION_ID" in signed_fn
+    wire = (root / "laptop/src/desk_robot/realtime_omni_protocol.py").read_text()
+    assert '"X-Desk-Robot-Tool-Receipt-Signature": signature' in wire
     assert '"desk_robot_memories"' in bridge
     assert 'if not settings.voice_memory_tools_enabled:' in routes
     assert '"no_new_motion_permission": True' in routes
@@ -932,6 +934,7 @@ def test_signed_native_recall_preserves_edits_to_relayed_human_speech(
         voice_events=SimpleNamespace(monitor_ready=True, _event_generation=1),
         start=noop, close=noop,
     )
+    runtime.voice_events.bridge_session_id = signer.bridge.BRIDGE_SESSION_ID
     operator = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
     tool = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
     path = f"/v1/pet/{recipient}/voice-context"
@@ -948,8 +951,9 @@ def test_signed_native_recall_preserves_edits_to_relayed_human_speech(
             assert response.status_code == 200 and response.json()["corrected"] is True
 
         def recall():
-            headers = signer._receipt_headers(
-                speech_token, recipient, device, generation, "GET", path, query, empty_body,
+            headers = signer.tool_receipt_headers(
+                speech_token, recipient, device, signer.bridge.BRIDGE_SESSION_ID,
+                generation, "GET", path, query, empty_body,
             )
             response = client.get(path, params=params, headers={**tool, **headers})
             assert response.status_code == 200, response.text

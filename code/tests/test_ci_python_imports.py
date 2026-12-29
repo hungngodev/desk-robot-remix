@@ -160,7 +160,7 @@ _SCRIPT_EXTRAS = {
 # the wire and personality modules. audioop is part of the server's Python 3.11 runtime.
 _EXTERNAL_MODULES = {
     "scripts/render_product_concept.py": {"bpy", "mathutils"},
-    "laptop/server/overlay/desk_robot_bridge.py": {"core", "plugins_func"},
+    "laptop/server/overlay/desk_robot_bridge.py": {"core", "desk_robot_omni_wire", "plugins_func"},
     "laptop/server/overlay/desk_robot_omni_mac.py": {"desk_robot_omni_wire"},
     "laptop/server/overlay/desk_robot_native_omni.py": {
         "audioop", "desk_robot_omni_wire", "opuslib_next", "plugins_func",

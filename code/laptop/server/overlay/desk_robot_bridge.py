@@ -11,7 +11,6 @@ import asyncio
 import base64
 import copy
 import hashlib
-import hmac
 import inspect
 import ipaddress
 import json
@@ -35,6 +34,7 @@ from urllib.parse import urlsplit
 import aiohttp
 from aiohttp import web
 from desk_robot_json_strict import loads_strict
+from desk_robot_omni_wire import tool_receipt_headers
 from desk_robot_voice_intents import (
     continuous_clock_supported,
     continuous_monotonic,
@@ -2128,49 +2128,6 @@ def _validated_loopback_coordinator_url(base_url: str | None = None) -> str:
     return raw_url
 
 
-def _voice_turn_receipt_headers(
-    signing_token: str,
-    robot_id: str,
-    device_id: str,
-    generation: int,
-    path: str,
-    body_sha256: str,
-) -> dict[str, str]:
-    if type(generation) is not int or not 0 <= generation <= 0x7FFFFFFFFFFFFFFF:
-        raise ValueError("Invalid Xiaozhi voice turn generation")
-    issued_us = time.monotonic_ns() // 1000
-    receipt_id = secrets.token_hex(16)
-    message = json.dumps(
-        [
-            2,
-            robot_id,
-            device_id,
-            generation,
-            "POST",
-            path,
-            "",
-            body_sha256,
-            issued_us,
-            receipt_id,
-        ],
-        separators=(",", ":"),
-        ensure_ascii=True,
-    ).encode("ascii")
-    signature = hmac.new(
-        signing_token.encode("utf-8"),
-        message,
-        hashlib.sha256,
-    ).hexdigest()
-    return {
-        "X-Desk-Robot-Tool-Receipt": "1",
-        "X-Desk-Robot-Tool-Receipt-Id": receipt_id,
-        "X-Desk-Robot-Tool-Receipt-At-Us": str(issued_us),
-        "X-Desk-Robot-Tool-Receipt-Device": device_id,
-        "X-Desk-Robot-Tool-Receipt-Generation": str(generation),
-        "X-Desk-Robot-Tool-Receipt-Signature": signature,
-    }
-
-
 def unified_turn_configured() -> bool:
     """True when loopback Mac coordinator URL and distinct tool/speech tokens are set."""
     try:
@@ -2268,13 +2225,9 @@ async def forward_unified_turn(
     headers = {
         "Authorization": f"Bearer {auth_token}",
         "Content-Type": "application/json",
-        **_voice_turn_receipt_headers(
-            receipt_key,
-            robot_id,
-            device_id.strip(),
-            voice_turn_generation,
-            path,
-            body_sha256,
+        **tool_receipt_headers(
+            receipt_key, robot_id, device_id.strip(), BRIDGE_SESSION_ID,
+            voice_turn_generation, "POST", path, "", body_sha256,
         ),
     }
     timeout = aiohttp.ClientTimeout(total=timeout_s)

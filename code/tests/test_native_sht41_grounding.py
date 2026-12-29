@@ -142,7 +142,7 @@ async def test_native_signed_sht41_freshness(tmp_path, monkeypatch, native, stag
             voice_polls.append(req.url)
             return httpx.Response(
                 200,
-                headers={"X-Desk-Robot-Bridge-Session": "inert-native-session"},
+                headers={"X-Desk-Robot-Bridge-Session": bridge.BRIDGE_SESSION_ID},
                 json={
                     "cursor": 0,
                     "reset": False,

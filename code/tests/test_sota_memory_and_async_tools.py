@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from desk_robot.api import _tool_receipt_message, create_app
+from desk_robot.api import create_app
 from desk_robot.api_memory_mutations import create_memory_mutation_owner
 from desk_robot.api_memory_routes import (
     register_memory_routes,
@@ -556,7 +556,10 @@ async def test_look_route_signed_turn_supersession_barrier(settings, monkeypatch
         coordinator=SimpleNamespace(robot=lambda rid: rid),
         multimodal=visual,
         _voice_turn_generations={robot_id: 5},
-        voice_events=SimpleNamespace(monitor_ready=True, _event_generation=1),
+        voice_events=SimpleNamespace(
+            monitor_ready=True, _event_generation=1,
+            bridge_session_id="fixture-bridge-session",
+        ),
         pet=SimpleNamespace(voice_monitor_ready=True),
     )
     tool_token = secret(settings.tools_token_env)
@@ -567,6 +570,8 @@ async def test_look_route_signed_turn_supersession_barrier(settings, monkeypatch
     def _signed_headers(
         generation: int, receipt_hex: str, json_body: dict,
     ) -> dict[str, str]:
+        from desk_robot.realtime_omni_protocol import tool_receipt_message
+
         issued_us = time.monotonic_ns() // 1000
         body_bytes = json.dumps(
             json_body, separators=(",", ":"), ensure_ascii=False,
@@ -574,8 +579,8 @@ async def test_look_route_signed_turn_supersession_barrier(settings, monkeypatch
         body_sha256 = hashlib.sha256(body_bytes).hexdigest()
         sig = hmac.new(
             signing_token.encode("utf-8"),
-            _tool_receipt_message(
-                robot_id, device_id, generation, "POST",
+            tool_receipt_message(
+                robot_id, device_id, "fixture-bridge-session", generation, "POST",
                 f"/v1/pet/{robot_id}/look", "", body_sha256, issued_us, receipt_hex,
             ),
             hashlib.sha256,
@@ -587,6 +592,7 @@ async def test_look_route_signed_turn_supersession_barrier(settings, monkeypatch
             "x-desk-robot-tool-receipt-id": receipt_hex,
             "x-desk-robot-tool-receipt-at-us": str(issued_us),
             "x-desk-robot-tool-receipt-device": device_id,
+            "x-desk-robot-bridge-session": "fixture-bridge-session",
             "x-desk-robot-tool-receipt-generation": str(generation),
             "x-desk-robot-tool-receipt-signature": sig,
         }

@@ -88,7 +88,8 @@ def _signed_voice_headers(
     issued_us = time.monotonic_ns() // 1000
     body_sha = hashlib.sha256(raw_body).hexdigest()
     msg = json.dumps(
-        [2, robot_id, device_id, generation, "POST", path, "", body_sha, issued_us, receipt_id],
+        [3, robot_id, device_id, "fixture-bridge-session", generation,
+         "POST", path, "", body_sha, issued_us, receipt_id],
         separators=(",", ":"),
         ensure_ascii=True,
     ).encode("ascii")
@@ -100,12 +101,16 @@ def _signed_voice_headers(
         "X-Desk-Robot-Tool-Receipt-Id": receipt_id,
         "X-Desk-Robot-Tool-Receipt-At-Us": str(issued_us),
         "X-Desk-Robot-Tool-Receipt-Device": device_id,
+        "X-Desk-Robot-Bridge-Session": "fixture-bridge-session",
         "X-Desk-Robot-Tool-Receipt-Generation": str(generation),
         "X-Desk-Robot-Tool-Receipt-Signature": sig,
     }
 
 
 def _load_bridge():
+    from desk_robot import realtime_omni_protocol as wire_protocol
+
+    sys.modules.setdefault("desk_robot_omni_wire", wire_protocol)
     if str(OVERLAY_DIR) not in sys.path:
         sys.path.insert(0, str(OVERLAY_DIR))
     path = OVERLAY_DIR / "desk_robot_bridge.py"
@@ -543,7 +548,9 @@ async def test_unseeded_voice_correction_discards_stale_lookup(tmp_path, monkeyp
             close=_noop_close,
         )
         rt._voice_turn_generations = {"robot-01": 1}
-        rt.voice_events = SimpleNamespace(monitor_ready=True, _event_generation=1)
+        rt.voice_events = SimpleNamespace(
+            monitor_ready=True, _event_generation=1, bridge_session_id="fixture-bridge-session",
+        )
 
         body1 = json.dumps(
             {"text": "Where are my keys?", "event_id": "vx_1"},

@@ -97,7 +97,7 @@ async def test_signed_aux_original_bmp_cache_cutoff_and_new_source(tmp_path, mon
             polls.append(request.url.path)
             return httpx.Response(
                 200,
-                headers={"X-Desk-Robot-Bridge-Session": "inert-bmp-test"},
+                headers={"X-Desk-Robot-Bridge-Session": bridge.BRIDGE_SESSION_ID},
                 json={
                     "cursor": 0,
                     "reset": False,

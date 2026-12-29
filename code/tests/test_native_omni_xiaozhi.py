@@ -1562,6 +1562,9 @@ async def test_earlier_fleet_vad_preserves_newer_peer_reply(native, monkeypatch,
     )
     bridge = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, bridge)
+    from desk_robot import realtime_omni_protocol as wire_protocol
+
+    monkeypatch.setitem(sys.modules, "desk_robot_omni_wire", wire_protocol)
     spec.loader.exec_module(bridge)
     mapping = {f"robot-{i:02}": f"mac-{i:02}" for i in range(1, count + 1)}
     monkeypatch.setenv("DESK_ROBOT_DEVICE_MAP", json.dumps(mapping))
@@ -12972,6 +12975,9 @@ async def test_five_pet_interleaved_native_and_legacy_private_turns(native, monk
     )
     bridge = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, bridge)
+    from desk_robot import realtime_omni_protocol as wire_protocol
+
+    monkeypatch.setitem(sys.modules, "desk_robot_omni_wire", wire_protocol)
     spec.loader.exec_module(bridge)
     mapping = {f"robot-{i:02}": f"mac-{i:02}" for i in range(1, 6)}
     monkeypatch.setenv("DESK_ROBOT_DEVICE_MAP", json.dumps(mapping))
@@ -14595,7 +14601,9 @@ async def test_native_recall_excludes_two_late_same_turn_chunks(
         conversation=SimpleNamespace(_private_memory_generation={rid: 0},
                                      _run_tracked_memory_read=read),
         _voice_turn_generations={rid: 7},
-        voice_events=SimpleNamespace(monitor_ready=True, _event_generation=1),
+        voice_events=SimpleNamespace(
+            monitor_ready=True, _event_generation=1, bridge_session_id=bridge.BRIDGE_SESSION_ID,
+        ),
         pet=SimpleNamespace(voice_monitor_ready=True),
         start=noop, close=noop,
     )

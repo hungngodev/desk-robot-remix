@@ -37,6 +37,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _load_bridge(monkeypatch):
+    from desk_robot import realtime_omni_protocol as wire_protocol
+
+    monkeypatch.setitem(sys.modules, "desk_robot_omni_wire", wire_protocol)
     monkeypatch.syspath_prepend(str(ROOT / "laptop/server/overlay"))
     spec = importlib.util.spec_from_file_location(
         "test_e2e_bridge", ROOT / "laptop/server/overlay/desk_robot_bridge.py"
