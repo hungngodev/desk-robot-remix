@@ -593,7 +593,10 @@ async def test_pause_retires_dock_dispatch_across_environmental_recovery(tmp_pat
             # Simulate a new observer grant without launching background polling.
             state.enabled = True
             state.generation += 1
-        await pet._dispatch_aux_changes(robot_id, 7, [], time.monotonic(), True)
+        await pet._dispatch_aux_changes(
+            robot_id, 7, [], time.monotonic(), True,
+            source_head=heads[robot_id], source_boot=state.last_aux_boot_id,
+        )
         dock.assert_not_awaited()
         assert not any(cmd.split()[0] in {"arm", "drive"} for cmd in heads[robot_id].commands)
 
@@ -601,6 +604,7 @@ async def test_pause_retires_dock_dispatch_across_environmental_recovery(tmp_pat
             # Positive control: a fresh grant still admits a fresh request.
             await pet._dispatch_aux_changes(
                 robot_id, state.generation, [], time.monotonic(), True,
+                source_head=heads[robot_id], source_boot=state.last_aux_boot_id,
             )
             dock.assert_awaited_once_with(robot_id, True)
     finally:
