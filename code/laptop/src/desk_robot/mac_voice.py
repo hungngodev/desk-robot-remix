@@ -92,7 +92,7 @@ class MacVoice:
         self.pending = None
         self.rt.coordinator.set_voice_state(active_robots=set())
         self.device += 1
-        if self.turn and not self.turn.done():
+        if self.turn and not self.turn.done() and not self.turn.cancelling():
             self.turn.cancel()
 
     def submit(self, rid, key):
@@ -158,7 +158,7 @@ class MacVoice:
             self.pending = (phrase, generation)
             self.rt.coordinator.set_voice_state(active_robots={rid})
             self.speaker.cancel_local_playback(rid)
-            if self.turn and not self.turn.done():
+            if self.turn and not self.turn.done() and not self.turn.cancelling():
                 self.turn.cancel()
             await asyncio.gather(
                 self.pet.finish_interruption(rid),
@@ -186,7 +186,13 @@ class MacVoice:
                 priority=PRIORITY_HUMAN_SPEECH, is_directed=True,
                 source_event_id=f"mac_{self.owner}_{phrase}",
             )
-            self.turn = asyncio.create_task(self._respond(turn, epoch, device))
+            self.turn = self.pet._register_owned_task(
+                asyncio.create_task(self._respond(turn, epoch, device)),
+                robot_id=rid,
+                kind="mac_voice_turn",
+                generation=self.pet.states[rid].generation,
+                record_errors=False,
+            )
 
     async def _respond(self, turn, epoch, device):
         rid = self.rid
