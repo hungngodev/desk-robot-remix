@@ -53,7 +53,7 @@ async def test_completed_operator_edit_cannot_be_newly_auto_fanned_out(
             "robot-03", EVENT_ID, OLDER_PEER_SUMMARY,
             kind="key", source_robot="robot-01", witnessed=False,
         )
-        original = memory.remember
+        original = memory._retain_episode
         original_revision = memory.witnessed_episode_revision
         blocked_robot = {"source": "robot-01", "peer": "robot-02",
                          "last_peer": "robot-05"}.get(pause_at)
@@ -82,7 +82,7 @@ async def test_completed_operator_edit_cannot_be_newly_auto_fanned_out(
                 pause()
             return revision
 
-        monkeypatch.setattr(memory, "remember", pause_after_commit)
+        monkeypatch.setattr(memory, "_retain_episode", pause_after_commit)
         monkeypatch.setattr(memory, "witnessed_episode_revision", pause_after_batch_read)
         speaker = SimulatedSpeaker()
         pet = PetController(

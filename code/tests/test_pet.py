@@ -15,7 +15,7 @@ import httpx
 import pytest
 from desk_robot.api import create_app
 from desk_robot.conversation import Conversation, KokoroHeadSpeaker
-from desk_robot.memory import CameraProvenance, MemoryStore
+from desk_robot.memory import CameraProvenance, MemoryStore, StoredObservation
 from desk_robot.multimodal import CameraFrameHub
 from desk_robot.pet import PetController, ProactiveEvidence, _initiative_evidence
 from desk_robot.pet_brain import ProactiveTurnContext
@@ -2466,8 +2466,8 @@ async def test_camera_greeting_retires_only_its_edited_episode(
             action="speak", text="Hello there!", turn_generation=turn_generation,
         )
 
-    async def pause_after_commit(rid, *args):
-        saved = await persist(rid, *args)
+    async def pause_after_commit(rid, *args, **kwargs):
+        saved = await persist(rid, *args, **kwargs)
         if rid == robot:
             reached.set()
             await resume.wait()
@@ -3401,11 +3401,11 @@ async def test_camera_fanout_final_clock_check_preserves_source_and_corrections(
             camera_derived=True, camera_received_at=time.monotonic(),
             camera_received_continuous_at=42.0,
         )
-        assert event and memory.get_episode(ids[0], event).witnessed
-        assert memory.get_episode(ids[1], event).summary == "Corrected peer note"
+        assert event and memory.get_episode(ids[0], event.event_id).witnessed
+        assert memory.get_episode(ids[1], event.event_id).summary == "Corrected peer note"
         assert all(memory.count(peer) == (0 if clock_fails else 1) for peer in ids[2:])
         if clock_fails:
-            assert (await pet.share_with_peer(ids[0], ids[2], event))["stored"]
+            assert (await pet.share_with_peer(ids[0], ids[2], event.event_id))["stored"]
     finally:
         await pet.close()
 
@@ -3419,7 +3419,7 @@ async def test_cancelled_camera_eyewitness_insert_retracts_revoked_visual(
     fleet.mode = "hardware"
     fleet.voice_vision_tools_enabled = True
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
-    original_remember, original_forget = memory.remember, memory.forget_episode
+    original_remember, original_forget = memory.remember_observation, memory.forget_episode
     written, resume, retracted = (
         threading.Event(), threading.Event(), threading.Event()
     )
@@ -3435,7 +3435,7 @@ async def test_cancelled_camera_eyewitness_insert_retracts_revoked_visual(
         retracted.set()
         return result
 
-    monkeypatch.setattr(memory, "remember", blocked_insert)
+    monkeypatch.setattr(memory, "remember_observation", blocked_insert)
     monkeypatch.setattr(memory, "forget_episode", observed_forget)
     pet = PetController(
         fleet, {}, Conversation(
@@ -3472,7 +3472,7 @@ async def test_direct_look_retracts_old_eyewitness_even_during_sqlite_commit(
     fleet.fleet_text_sharing_enabled = True
     fleet.fleet_text_auto_fanout_enabled = True
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
-    original = memory.remember
+    original = memory.remember_observation
     written, release = threading.Event(), threading.Event()
 
     def blocked_write(*args, **kwargs):
@@ -3481,7 +3481,7 @@ async def test_direct_look_retracts_old_eyewitness_even_during_sqlite_commit(
         assert release.wait(3)
         return result
 
-    monkeypatch.setattr(memory, "remember", blocked_write)
+    monkeypatch.setattr(memory, "remember_observation", blocked_write)
     pet = PetController(
         fleet, {},
         Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory),
@@ -4045,7 +4045,7 @@ async def test_camera_memory_retracted_after_vision_consent_revoked_inside_sqlit
     fleet.mode = "hardware"
     fleet.voice_vision_tools_enabled = True
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
-    original = memory.remember
+    original = memory.remember_observation
     inserted = []
 
     def revoke_after_camera_insert(robot_id, event_id, summary, **kwargs):
@@ -4055,7 +4055,7 @@ async def test_camera_memory_retracted_after_vision_consent_revoked_inside_sqlit
             fleet.voice_vision_tools_enabled = False
         return saved
 
-    monkeypatch.setattr(memory, "remember", revoke_after_camera_insert)
+    monkeypatch.setattr(memory, "remember_observation", revoke_after_camera_insert)
     conversation = Conversation(
         fleet, GroundedChat(), SimulatedSpeaker(), memory=memory,
     )
@@ -4121,17 +4121,17 @@ async def test_camera_regrant_during_eyewitness_sqlite_write_retracts_old_guess(
     fleet.mode = "hardware"
     fleet.voice_vision_tools_enabled = True
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
-    original_remember = memory.remember
+    original_remember = memory.remember_observation
     entered, release = threading.Event(), threading.Event()
 
     def slow_insert(*args, **kwargs):
         stored = original_remember(*args, **kwargs)
-        if stored and kwargs.get("witnessed") and not entered.is_set():
+        if stored is not None and not entered.is_set():
             entered.set()
             assert release.wait(3)
         return stored
 
-    monkeypatch.setattr(memory, "remember", slow_insert)
+    monkeypatch.setattr(memory, "remember_observation", slow_insert)
     pet = PetController(
         fleet, {}, Conversation(
             fleet, GroundedChat(), SimulatedSpeaker(), memory=memory,
@@ -11114,14 +11114,14 @@ async def test_visual_memory_write_is_retracted_after_camera_generation_changes(
     fleet.fleet_text_auto_fanout_enabled = True
     entered, release = threading.Event(), threading.Event()
     memory = MemoryStore(tmp_path, [robot.id for robot in fleet.robots])
-    original = memory.remember
+    original = memory.remember_observation
 
     def delayed_remember(*args, **kwargs):
         entered.set()
         assert release.wait(timeout=3)
         return original(*args, **kwargs)
 
-    memory.remember = delayed_remember
+    memory.remember_observation = delayed_remember
     hub = CameraFrameHub([robot.id for robot in fleet.robots])
     pet = PetController(
         fleet, {}, Conversation(
@@ -11248,7 +11248,7 @@ async def test_person_face_uses_original_frame_age_after_sleep(
     pet.multimodal = SimpleNamespace(
         hub=hub, stream_owns_camera=lambda _: True, wait_for_proactive_frame=next_frame,
     )
-    pet._store_observation = AsyncMock(return_value="episode")
+    pet._store_observation = AsyncMock(return_value=StoredObservation("episode"))
     pet.voice_monitor_ready = False
     state = pet.states[robot]
     state.enabled = True
@@ -12439,7 +12439,7 @@ async def test_pet_initial_low_battery_and_dock_pin_inhibition_status(
 
     store_observation = pet._store_observation
 
-    async def observe_after_dock_request(robot_id, change):
+    async def observe_after_dock_request(robot_id, change, **kwargs):
         if auto_dock and change.kind == "battery_low":
             # Optional memory can block; physical handling must already
             # have been requested, even when the pet is quiet.
@@ -12447,7 +12447,7 @@ async def test_pet_initial_low_battery_and_dock_pin_inhibition_status(
         if change.kind == "battery_low":
             memory_started.set()
             await release_memory.wait()
-        return await store_observation(robot_id, change)
+        return await store_observation(robot_id, change, **kwargs)
 
     consider_speech = pet._consider_speech
 
@@ -12605,10 +12605,10 @@ async def test_aux_dispatch_allows_speech_and_motion_preflight_to_progress(
     state.generation = 94
     original_store = pet._store_observation
 
-    async def blocked_store(robot_id, change):
+    async def blocked_store(robot_id, change, **kwargs):
         memory_started.set()
         await release_memory.wait()
-        return await original_store(robot_id, change)
+        return await original_store(robot_id, change, **kwargs)
 
     monkeypatch.setattr(pet, "_store_observation", blocked_store)
     task = asyncio.create_task(pet._dispatch_aux_changes(
@@ -13954,7 +13954,7 @@ async def test_camera_memory_freshness_survives_sqlite_delay(
         fleet, GroundedChat(), SimulatedSpeaker(), memory=memory,
     )
     pet = PetController(fleet, {}, conversation, memory, KeyScene())
-    original_remember = memory.remember
+    original_remember = memory.remember_observation
     original_to_thread = asyncio.to_thread
 
     def expire_after_write(*args, **kwargs):
@@ -13968,7 +13968,7 @@ async def test_camera_memory_freshness_survives_sqlite_delay(
             pet.max_observation_age = 0.5
         return await original_to_thread(func, *args, **kwargs)
 
-    monkeypatch.setattr(memory, "remember", expire_after_write)
+    monkeypatch.setattr(memory, "remember_observation", expire_after_write)
     monkeypatch.setattr(asyncio, "to_thread", expire_before_worker)
     try:
         assert pet.max_observation_age > 1
@@ -15198,7 +15198,7 @@ async def test_habituation_includes_sleep_for_scheduled_and_new_events(
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
     chat = Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory)
     pet = PetController(fleet, {}, chat, memory, KeyScene())
-    pet._store_observation = AsyncMock()
+    pet._store_observation = AsyncMock(return_value=StoredObservation("fixture-episode"))
     pet._speak = AsyncMock()
     pet.voice_monitor_ready = True
     robot = fleet.robots[0].id
@@ -15301,7 +15301,7 @@ async def test_repeated_sound_keeps_its_receipt_order_during_storage(
 
     robot = fleet.robots[0].id
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
-    remember = memory.remember
+    remember = memory.remember_observation
     entered, release = threading.Event(), threading.Event()
 
     def save(robot_id, event_id, summary, **kwargs):
@@ -15310,7 +15310,7 @@ async def test_repeated_sound_keeps_its_receipt_order_during_storage(
             assert release.wait(timeout=5)
         return remember(robot_id, event_id, summary, **kwargs)
 
-    monkeypatch.setattr(memory, "remember", save)
+    monkeypatch.setattr(memory, "remember_observation", save)
     chat = Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory)
     pet = PetController(fleet, {}, chat, memory, KeyScene())
     pet.voice_monitor_ready = True

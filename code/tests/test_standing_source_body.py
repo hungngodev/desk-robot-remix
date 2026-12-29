@@ -117,7 +117,7 @@ async def test_body_original_boot_receipt_at_synthetic_handoff(
             release.set()
             await until(
                 lambda: all(
-                    task.done() or meta[1] != "standing_intent"
+                    task.done() or meta[1] not in ("standing_intent", "standing_floor")
                     for task, meta in runtime.pet._owned_task_meta.items()
                 )
             )

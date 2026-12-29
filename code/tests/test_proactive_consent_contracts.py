@@ -178,7 +178,7 @@ def test_putdown_requires_prior_possible_lift(fault, lift_evidence, putdown):
     async def stop(robot_id):
         stops.append(robot_id)
 
-    async def store(robot_id, change):
+    async def store(robot_id, change, **kwargs):
         pass
 
     pet = SimpleNamespace(

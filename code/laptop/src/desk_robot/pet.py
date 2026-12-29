@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from threading import Event, Lock
-from types import MappingProxyType
+from types import EllipsisType, MappingProxyType
 from typing import (
     Any,
     Awaitable,
@@ -77,7 +77,7 @@ from .memory import (
     BehaviorProfile,
     MemoryStore,
     MemoryWriteSealed,
-    StandingIntent,
+    StoredObservation,
 )
 from .memory_worker import MemoryWriteBackpressure
 from .motion_authority import HostStopState
@@ -217,7 +217,6 @@ _FLEET_COOLDOWN_WRITE_LOCK = Lock()
 _PET_SPEECH_ABORT_TIMEOUT_S = 2.5
 _PET_OBSERVER_CANCEL_TIMEOUT_S = 2.0
 _PROACTIVE_TOOL_TIMEOUT_S = 1.5
-_intent_tokens = _pet_brain.intent_tokens
 
 
 class SceneComparator(Protocol):
@@ -556,7 +555,6 @@ class PetState:
     deferred_speech_candidate: tuple[
         SceneChange, int, bool, float, int, int | None, str, str | None
     ] | None = field(default=None, repr=False)
-    deferred_standing_cue: _pet_brain.StandingCue | None = field(default=None, repr=False)
     deferred_speech_social_grant: tuple[bool, int, int] | None = field(
         default=None, repr=False,
     )
@@ -1711,7 +1709,7 @@ class PetController:
             robot_id=robot_id,
             kinds=frozenset({
                 "face_cue", "deferred_speech", "dock_inhibit", "proactive_read",
-                "terminal_accounting",
+                "terminal_accounting", "standing_floor",
             }),
         )
         tasks_list = [
@@ -1895,7 +1893,7 @@ class PetController:
             return False
         return self._consider_speech(
             robot_id, change, generation, received_at=stamp,
-            received_continuous_at=stamp_cont, observation_event_id=stored,
+            received_continuous_at=stamp_cont, observation=stored,
             offered_turn_gen=stamp_turn_gen,
             offered_quiet_revision=stamp_quiet_rev,
             offered_deep_focus_revision=stamp_focus_rev,
@@ -2010,7 +2008,14 @@ class PetController:
         camera_source_identity: tuple[int, int, int] | None = None,
         camera_received_wall_at: float | None = None,
         camera_received_continuous_at: float | None = None,
-    ) -> str | None:
+        source_head: object | None = None,
+    ) -> StoredObservation | None:
+        cue_source: str | None | EllipsisType = ...
+        if _initiative_evidence(change) and change.kind != _ACTIVITY_RECONSIDERATION_KIND:
+            if not camera_derived and change.kind in SOUND_EVENT_KINDS:
+                cue_source = EXTERNAL_SOUND_REPORT
+            elif source_head is not None:
+                cue_source = getattr(source_head, "provenance_source", None)
         return await _memory_store_observation(
             self,
             robot_id,
@@ -2023,6 +2028,7 @@ class PetController:
             camera_source_identity=camera_source_identity,
             camera_received_wall_at=camera_received_wall_at,
             camera_received_continuous_at=camera_received_continuous_at,
+            cue_source=cue_source,
             now_monotonic=lambda: time.monotonic(),
             now_wall=lambda: time.time(),
             continuous_now=lambda: continuous_monotonic(),
@@ -2034,7 +2040,9 @@ class PetController:
         current_visual_epoch: Callable[[], bool],
         camera_receipt_current: Callable[[], bool],
         camera_permitted: Callable[[], bool],
-    ) -> bool:
+        *,
+        cue_source: str | None | EllipsisType,
+    ) -> StoredObservation | None:
         return await _memory_persist_eyewitness(
             self,
             robot_id,
@@ -2043,6 +2051,7 @@ class PetController:
             current_visual_epoch,
             camera_receipt_current,
             camera_permitted,
+            cue_source=cue_source,
             stored_change_event_ids=getattr(self, "_stored_change_event_ids", None),
         )
 
@@ -2069,7 +2078,6 @@ class PetController:
     def _clear_deferred_speech(self, state: PetState) -> None:
         """Discard coalesced busy-floor candidate without blocking pause/quiet."""
         state.deferred_speech_candidate = None
-        state.deferred_standing_cue = None
         state.deferred_speech_continuous_at = None
         state.deferred_speech_turn_gen = None
         state.deferred_speech_quiet_revision = None
@@ -2191,7 +2199,9 @@ class PetController:
             target(robot_id, kind, received_at)
         return recorded
 
-    async def _persist_body_observation(self, robot_id: str, change: SceneChange) -> str | None:
+    async def _persist_body_observation(
+        self, robot_id: str, change: SceneChange, *, source_head: object | None = None,
+    ) -> StoredObservation | None:
         """Isolate optional persistence failures from the remaining body events.
 
         A WROOM packet can contain a safety fault, handling and several touch
@@ -2200,7 +2210,7 @@ class PetController:
         Cancellation and unexpected programming errors still propagate.
         """
         try:
-            return await self._store_observation(robot_id, change)
+            return await self._store_observation(robot_id, change, source_head=source_head)
         except (sqlite3.Error, OSError) as exc:
             self.states[robot_id].last_error = (
                 f"Body observation {change.kind}: {type(exc).__name__}"
@@ -2317,8 +2327,12 @@ class PetController:
             "last_touch_boot_id" if change.kind in TOUCH_EVENT_KINDS else "last_extra_boot_id"
         )
         boot = getattr(state, boot_field)
-        event_id = await PetController._persist_body_observation(self, robot_id, change)
-        if (event_id is not None and offer_speech and (batch is None or not batch.cleanup_errors)
+        stored = await PetController._persist_body_observation(
+            self, robot_id, change,
+            source_head=(head if offer_speech and (batch is None or not batch.cleanup_errors)
+                         else None),
+        )
+        if (stored is not None and offer_speech and (batch is None or not batch.cleanup_errors)
                 and state.enabled and state.generation == generation):
             self._consider_speech(
                 robot_id, change, generation, received_at=received_at,
@@ -2328,7 +2342,7 @@ class PetController:
                 offered_deep_focus_revision=(
                     batch.offered_deep_focus_revision if batch is not None else None
                 ),
-                observation_event_id=event_id, source_head=head,
+                observation=stored, source_head=head,
                 body_epoch_current=lambda: getattr(state, boot_field) == boot,
             )
 
@@ -2545,14 +2559,14 @@ class PetController:
             state.events += 1
             state.last_event = change.description
             state.last_aux_kind = change.kind
-            event_id = await self._store_observation(robot_id, change)
+            stored = await self._store_observation(robot_id, change, source_head=source_head)
             self._consider_speech(
                 robot_id, change, generation, received_at=received_at,
                 received_continuous_at=received_continuous_at,
                 offered_turn_gen=turn_gen,
                 offered_quiet_revision=quiet_rev,
                 offered_deep_focus_revision=focus_rev,
-                observation_event_id=event_id, source_head=source_head,
+                observation=stored, source_head=source_head,
                 body_epoch_current=lambda: state.last_aux_boot_id == source_boot,
             )
 
@@ -3144,10 +3158,9 @@ class PetController:
         camera_region_key: str = "",
         person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None = None,
         admitted_social_grant: tuple[bool, int, int] | None = None,
-        observation_event_id: str | None = None,
+        observation: StoredObservation | None = None,
         source_head: object | None = None,
         body_epoch_current: Callable[[], bool] | None = None,
-        standing_cue: _pet_brain.StandingCue | None = None,
     ) -> bool:
         if camera_derived and camera_generation is None:
             hub = getattr(self.multimodal, "hub", None)
@@ -3220,11 +3233,16 @@ class PetController:
             current_turn_epoch=self._fleet_human_turn_generation,
             current_quiet_revision=lambda: state.quiet_revision,
         )
-        veto = check_receipt(
-            offered_at=offered_at, received_continuous_at=offered_continuous_at,
-            offered_turn_epoch=baseline_turn_gen,
-            offered_quiet_revision=baseline_quiet_rev,
-        )
+
+        def receipt_veto_at(now: float, cont_now: float | None) -> str | None:
+            return check_receipt(
+                now=now, now_continuous=cont_now, quiet_changed_at=state.quiet_changed_at,
+                offered_at=offered_at, received_continuous_at=offered_continuous_at,
+                offered_turn_epoch=baseline_turn_gen,
+                offered_quiet_revision=baseline_quiet_rev,
+            )
+
+        veto = receipt_veto_at(now, cont_now)
         if veto is not None:
             state.suppress_initiative(veto)
             return False
@@ -3244,19 +3262,15 @@ class PetController:
             return False
         external_report = not camera_derived and change.kind in SOUND_EVENT_KINDS
         if (
-            observation_event_id is not None and change.kind != _ACTIVITY_RECONSIDERATION_KIND
+            observation is not None and observation.matched_intents
             and (external_report or source_head is not None)
         ):
-            # Preserve the producer's original acquired head and camera grant;
-            # external report provenance is independent of the pet's body.
-            cue_source = (
-                EXTERNAL_SOUND_REPORT if external_report
-                else getattr(source_head, "provenance_source", None)
-            )
-
+            # The original retained INSERT already chose the exact revisions.
+            # Keep its acquired head/grant through first possible transfer;
+            # an external report is independent of the pet's body.
             def source_current() -> bool:
                 return (
-                    state.quiet_revision == baseline_quiet_rev
+                    receipt_veto_at(time.monotonic(), continuous_monotonic()) is None
                     and (external_report or self.heads.get(robot_id) is source_head)
                     and (body_epoch_current is None or body_epoch_current())
                     and (not camera_derived or (
@@ -3271,11 +3285,10 @@ class PetController:
                 )
 
             standing_cue = _pet_brain.StandingCue(
-                observation_event_id, change.description.strip(), cue_source,
+                observation, change.description.strip(),
                 offered_at, offered_continuous_at, generation, source_current,
             )
-        if standing_cue is not None:
-            self._maybe_schedule_standing_intent_match(robot_id, standing_cue)
+            _pet_brain.maybe_schedule_standing_intent_match(self, robot_id, standing_cue)
         if not self.voice_monitor_ready:
             state.suppress_initiative("voice_monitor_unavailable")
             return False
@@ -3377,7 +3390,6 @@ class PetController:
                     change, generation, camera_derived, offered_at,
                     admitted_camera_grant, camera_generation, camera_region_key, camera_episode_id,
                 )
-                state.deferred_standing_cue = standing_cue
                 state.deferred_speech_continuous_at = offered_continuous_at
                 state.deferred_speech_turn_gen = baseline_turn_gen
                 state.deferred_speech_quiet_revision = baseline_quiet_rev
@@ -3505,7 +3517,6 @@ class PetController:
             if asyncio.current_task() is state.deferred_speech_task:
                 state.deferred_speech_task = None
         candidate = state.deferred_speech_candidate
-        standing_cue = state.deferred_standing_cue
         offered_cont = state.deferred_speech_continuous_at
         offered_turn_gen = state.deferred_speech_turn_gen
         offered_quiet_rev = state.deferred_speech_quiet_revision
@@ -3513,7 +3524,6 @@ class PetController:
         offered_vision_epoch = state.deferred_speech_vision_epoch
         offered_social_grant = state.deferred_speech_social_grant
         state.deferred_speech_candidate = None
-        state.deferred_standing_cue = None
         state.deferred_speech_continuous_at = None
         state.deferred_speech_turn_gen = None
         state.deferred_speech_quiet_revision = None
@@ -3537,7 +3547,7 @@ class PetController:
             camera_consent_generation=cam_grant, camera_generation=cam_gen,
             camera_episode_id=episode_id,
             camera_region_key=region_key,
-            admitted_social_grant=offered_social_grant, standing_cue=standing_cue,
+            admitted_social_grant=offered_social_grant,
         )
 
     async def _proactive_tool_receipt(
@@ -4417,19 +4427,6 @@ class PetController:
             proactive=proactive,
             evaluate_only=evaluate_only,
             session_valid=session_valid,
-        )
-
-    def _maybe_schedule_standing_intent_match(
-        self, robot_id: str, cue: _pet_brain.StandingCue,
-    ) -> None:
-        _pet_brain.maybe_schedule_standing_intent_match(self, robot_id, cue)
-
-    async def _match_and_deliver_standing_intents(
-        self, robot_id: str, cue: _pet_brain.StandingCue,
-        matched: tuple[StandingIntent, ...], *, now: float | None = None,
-    ) -> list[str]:
-        return await _pet_brain.match_and_deliver_standing_intents(
-            self, robot_id, cue, matched, now=now,
         )
 
     async def check_ambiguous_standing_intents(

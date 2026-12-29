@@ -28,6 +28,7 @@ from difflib import SequenceMatcher
 from functools import wraps
 from pathlib import Path
 from threading import Lock
+from types import EllipsisType
 from typing import Literal
 
 from .fleet_identity import valid_unique_robot_ids
@@ -46,6 +47,22 @@ _RELAY_TOKEN = re.compile(r"[0-9a-f]{32}\Z")
 # The event kind, not a generated story's wording, owns this boundary.
 FICTIONAL_MEMORY_KINDS = ("fictional_dream",)
 PEER_MEMORY_KINDS = ("peer_claim", "peer_report", "peer_utterance")
+
+_INTENT_TOKEN_RE = re.compile(r"[^\W_]+")
+_NEGATED_CUE_RE = re.compile(
+    r"\b(?:no|not|never|none|nothing|without|missing|gone|absent|disappeared|"
+    r"removed|empty|cannot see|can't see|couldn't see|couldn't find|can't find|"
+    r"didn't see|no sign of|nowhere)\b",
+    re.I,
+)
+
+def intent_tokens(text: str) -> frozenset[str]:
+    if not isinstance(text, str):
+        return frozenset()
+    normalized = unicodedata.normalize("NFC", text).casefold()
+    return frozenset(_INTENT_TOKEN_RE.findall(normalized))
+
+
 
 # Submitted speech remains an outcome diagnostic, not proof of playback.
 CONFIRMED_SPEECH_OUTCOMES = {
@@ -436,6 +453,14 @@ class StandingIntent:
     updated_at: float
     revision: int
     scope: StandingIntentScope = "private"
+
+
+@dataclass(frozen=True, slots=True)
+class StoredObservation:
+    """One actually retained episode and its original eligible reminder revisions."""
+
+    event_id: str
+    matched_intents: tuple[StandingIntent, ...] = ()
 
 
 @dataclass(eq=False, slots=True)
@@ -1856,6 +1881,53 @@ class MemoryStore:
         For a fictional dream, the local witnessed bit identifies authorship
         under the existing consent contract, not a physical observation.
         """
+        return self._retain_episode(
+            robot_id, event_id, summary, kind=kind, source_robot=source_robot,
+            witnessed=witnessed, observed_at=observed_at, confidence=confidence,
+            camera_provenance=camera_provenance, native_heard_turn=native_heard_turn,
+            relay_token=relay_token, relay_operator_edited=relay_operator_edited,
+            insert_token=insert_token, can_commit=can_commit,
+        ) is not None
+
+    def remember_observation(
+        self,
+        robot_id: str,
+        event_id: str,
+        summary: str,
+        *,
+        kind: str,
+        observed_at: float | None = None,
+        confidence: float = 1.0,
+        camera_provenance: CameraProvenance | None = None,
+        cue_source: str | None | EllipsisType = ...,
+    ) -> StoredObservation | None:
+        """Retain an automatic eyewitness with exactly the eligible revisions at INSERT."""
+        return self._retain_episode(
+            robot_id, event_id, summary, kind=kind, source_robot=robot_id,
+            witnessed=True, observed_at=observed_at, confidence=confidence,
+            camera_provenance=camera_provenance, cue_source=cue_source,
+        )
+
+    def _retain_episode(
+        self,
+        robot_id: str,
+        event_id: str,
+        summary: str,
+        *,
+        kind: str,
+        source_robot: str,
+        witnessed: bool,
+        observed_at: float | None = None,
+        confidence: float = 1.0,
+        camera_provenance: CameraProvenance | None = None,
+        native_heard_turn: str | None = None,
+        relay_token: str | None = None,
+        relay_operator_edited: bool = False,
+        insert_token: str | None = None,
+        can_commit: Callable[[], bool] | None = None,
+        cue_source: str | None | EllipsisType = ...,
+    ) -> StoredObservation | None:
+        """Shared validation and one transaction for every actual episode insert."""
         if (type(robot_id) is not str or type(source_robot) is not str
                 or robot_id not in self.robot_ids or source_robot not in self.robot_ids):
             raise ValueError("Unknown robot identity")
@@ -1944,7 +2016,7 @@ class MemoryStore:
             db.execute("BEGIN IMMEDIATE")
             self._require_unsealed_event_write(db)
             if self._source_event_replay_fenced(db, event_id):
-                return False
+                return None
             cursor = db.execute(
                 """INSERT OR IGNORE INTO memories
                    (event_id,source_robot,witnessed,kind,summary,observed_at,confidence,
@@ -1965,7 +2037,7 @@ class MemoryStore:
                    )"""
             )
             if cursor.rowcount != 1:
-                return False
+                return None
             # An old but previously unseen episode can be inserted and
             # immediately evicted by the 250-row retention policy. Report
             # persisted evidence, not merely a successful INSERT, so callers
@@ -1988,8 +2060,17 @@ class MemoryStore:
                 )
             if can_commit is not None and not can_commit():
                 db.rollback()
-                return False
-            return retained
+                return None
+            if not retained:
+                return None
+            matched: tuple[StandingIntent, ...] = ()
+            if cue_source is not ... and self._witnessed_episode_revision_tx(
+                db, robot_id, event_id,
+            ) == (summary.strip(), 0):
+                matched = self._eligible_standing_intents(
+                    db, robot_id, summary, cue_source,
+                )
+            return StoredObservation(event_id, matched)
 
     def retract_peer_copy(
         self, robot_id: str, event_id: str, relay_token: str,
@@ -3223,6 +3304,33 @@ class MemoryStore:
                 if row is not None:
                     return self._intent_from_row(row)
         return None
+
+    def _eligible_standing_intents(
+        self, db: sqlite3.Connection, robot_id: str, summary: str, cue_source: str | None,
+    ) -> tuple[StandingIntent, ...]:
+        tokens = intent_tokens(summary)
+        normalized = unicodedata.normalize("NFC", summary).casefold().replace("\u2019", "'")
+        if not tokens or _NEGATED_CUE_RE.search(normalized):
+            return ()
+        virtual = cue_source is not None and cue_source.strip().casefold() == "virtual"
+        rows = db.execute(
+            f"""SELECT {self._INTENT_COLUMNS} FROM standing_intents
+                WHERE robot_id=? AND state='armed' AND attempt_id IS NULL
+                  AND delivery_count < max_deliveries
+                  AND (deadline_at IS NULL OR deadline_at > ?)
+                ORDER BY created_at DESC, id ASC""",
+            (robot_id, time.time()),
+        )
+        matched = []
+        for row in rows:
+            intent = self._intent_from_row(row)
+            if (
+                (not virtual or intent.trigger_kind == "virtual")
+                and (query := intent_tokens(intent.trigger_query))
+                and query.issubset(tokens)
+            ):
+                matched.append(intent)
+        return tuple(matched)
 
     def list_standing_intents(
         self,

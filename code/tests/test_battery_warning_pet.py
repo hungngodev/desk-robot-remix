@@ -200,10 +200,10 @@ async def test_low_warning_belongs_to_its_confirmed_episode(tmp_path, monkeypatc
     if stage == "memory":
         store = pet._store_observation
 
-        async def delayed_store(*args):
+        async def delayed_store(*args, **kwargs):
             if state.last_fuel_seq == 4:
                 await advance()
-            await store(*args)
+            await store(*args, **kwargs)
 
         monkeypatch.setattr(pet, "_store_observation", delayed_store)
     try:

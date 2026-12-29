@@ -19,6 +19,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any
 
+from . import memory as _memory
 from .brain_arbiter import (
     HEAD_READ_ONLY_RECEIPT_SOURCES,
     PRIORITY_HUMAN_SPEECH,
@@ -81,13 +82,6 @@ from .vision import VISION_ABSTENTION, OllamaScene, SceneChange
 
 logger = logging.getLogger(__name__)
 _EVENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
-_INTENT_TOKEN_RE = re.compile(r"[^\W_]+")
-_NEGATED_CUE_RE = re.compile(
-    r"\b(?:no|not|never|none|nothing|without|missing|gone|absent|disappeared|"
-    r"removed|empty|cannot see|can't see|couldn't see|couldn't find|can't find|"
-    r"didn't see|no sign of|nowhere)\b",
-    re.I,
-)
 _DISCREET_CHECKIN_MESSAGE = "Did you catch my earlier reminder?"
 _LOCAL_RECALL_CUE_RE = re.compile(
     r"\b(?:remember|recall|saved memory|my memories|what did i say|what did we talk|"
@@ -126,10 +120,10 @@ def _should_inherit_active_target(text: str, prior_target: str | None) -> bool:
     scrubbed = _IDIOM_IT_RE.sub(" ", folded)
     if _SHORT_REF_PREFIX_RE.search(scrubbed) or _ANAPHORA_RE.search(scrubbed):
         return True
-    prior_tokens = intent_tokens(prior_target) - _TARGET_STOPWORDS
+    prior_tokens = _memory.intent_tokens(prior_target) - _TARGET_STOPWORDS
     if not prior_tokens:
         return False
-    return bool((intent_tokens(scrubbed) - _TARGET_STOPWORDS) & prior_tokens)
+    return bool((_memory.intent_tokens(scrubbed) - _TARGET_STOPWORDS) & prior_tokens)
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,29 +158,6 @@ class ProactiveTurnContext:
 
 def _valid_event_id(value: object) -> str | None:
     return value if type(value) is str and _EVENT_ID_RE.fullmatch(value) else None
-
-
-def _cue_allows_standing_intent(
-    cue_text: str,
-    *,
-    cue_source: str | None = None,
-    intent_trigger_kind: str | None = None,
-) -> bool:
-    if (
-        cue_source is not None
-        and cue_source.strip().casefold() == "virtual"
-        and intent_trigger_kind != "virtual"
-    ):
-        return False
-    normalized = unicodedata.normalize("NFC", cue_text).casefold().replace("\u2019", "'")
-    return _NEGATED_CUE_RE.search(normalized) is None
-
-
-def intent_tokens(text: str) -> frozenset[str]:
-    if not isinstance(text, str):
-        return frozenset()
-    normalized = unicodedata.normalize("NFC", text).casefold()
-    return frozenset(_INTENT_TOKEN_RE.findall(normalized))
 
 
 def _looks_like_memory_recall(text: str) -> bool:
@@ -353,14 +324,14 @@ def _load_local_active_ideas(
         items = list(list_ideas(robot_id, now=ts))
     except Exception:
         return []
-    q_tokens = intent_tokens(query_text)
+    q_tokens = _memory.intent_tokens(query_text)
 
     def _sort_key(idea: Any) -> tuple[int, int, float, float]:
         rec = getattr(idea, "reconsider_at", None)
         due_now = 0 if (rec is not None and float(rec) <= ts) else 1
-        i_tokens = intent_tokens(str(getattr(idea, "summary", "")))
+        i_tokens = _memory.intent_tokens(str(getattr(idea, "summary", "")))
         for tag in getattr(idea, "context_tags", ()):
-            i_tokens = i_tokens | intent_tokens(str(tag))
+            i_tokens = i_tokens | _memory.intent_tokens(str(tag))
         overlap = -len(q_tokens & i_tokens) if q_tokens else 0
         upcoming = float(rec) if (rec is not None and float(rec) > ts) else float("inf")
         newest = -float(getattr(idea, "created_at", 0.0))
@@ -3496,54 +3467,26 @@ async def run_brain_turn(
 
 @dataclass(frozen=True, slots=True)
 class StandingCue:
-    """One newly persisted observation and its original in-process source owner."""
+    """One retained original receipt, paired source clocks and live authority."""
 
-    event_id: str
+    observation: _memory.StoredObservation
     summary: str
-    source: str | None
     received_at: float
     received_continuous_at: float | None
     generation: int
     source_current: Callable[[], bool]
 
 
-def matching_standing_intents(
-    cue: StandingCue, armed: Sequence[StandingIntent],
-) -> tuple[StandingIntent, ...]:
-    tokens = intent_tokens(cue.summary)
-    return tuple(
-        intent for intent in armed
-        if _cue_allows_standing_intent(
-            cue.summary, cue_source=cue.source, intent_trigger_kind=intent.trigger_kind,
-        )
-        and (query := intent_tokens(intent.trigger_query))
-        and query.issubset(tokens)
-    )
-
-
 def maybe_schedule_standing_intent_match(
     host: Any, robot_id: str, cue: StandingCue,
 ) -> None:
-    if host._closed or host.memory is None:
+    if host._closed or host.memory is None or not cue.observation.matched_intents:
         return
-    list_fn = getattr(host.memory, "list_standing_intents", None)
-    if not callable(list_fn):
-        return
-    try:
-        matched = matching_standing_intents(cue, list_fn(robot_id, states=("armed",)))
-    except Exception:
-        return
-    if not matched:
-        return
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        return
-    task = loop.create_task(host._match_and_deliver_standing_intents(robot_id, cue, matched))
+    task = asyncio.create_task(match_and_deliver_standing_intents(host, robot_id, cue))
     host._register_owned_task(
         task,
         robot_id=robot_id,
-        kind="standing_intent",
+        kind="standing_floor",
         generation=cue.generation,
         record_errors=False,
     )
@@ -3569,7 +3512,7 @@ def _standing_intent_blocked(
 
 
 async def match_and_deliver_standing_intents(
-    host: Any, robot_id: str, cue: StandingCue, matched: tuple[StandingIntent, ...],
+    host: Any, robot_id: str, cue: StandingCue,
     *, now: float | None = None,
 ) -> list[str]:
     """Claim the matched reminder and exact retained source before possible handoff."""
@@ -3577,7 +3520,7 @@ async def match_and_deliver_standing_intents(
         return []
     memory, conversation = host.memory, host.conversation
     state = host.states[robot_id]
-    lease = memory.open_standing_lease(robot_id, cue.event_id)
+    lease = memory.open_standing_lease(robot_id, cue.observation.event_id)
 
     def _current_ts() -> float:
         return time.time() if now is None else float(now)
@@ -3590,13 +3533,42 @@ async def match_and_deliver_standing_intents(
             and not host._closed and state.enabled and state.generation == cue.generation
             and age is not None and age <= host.max_observation_age
             and cue.source_current()
-            and (pending is None or not pending(robot_id, cue.event_id))
+            and (pending is None or not pending(robot_id, cue.observation.event_id))
         )
 
     def _blocked(deadline_at: float | None) -> bool:
         return _standing_intent_blocked(host, robot_id, state, deadline_at, _current_ts())
 
-    scan_at = _current_ts()
+    def set_owned_phase(kind: str) -> None:
+        task = asyncio.current_task()
+        if host._owned_task_meta.get(task) in (
+            (robot_id, "standing_floor"), (robot_id, "standing_intent"),
+        ):
+            host._owned_task_meta[task] = (robot_id, kind)
+
+    async def group_available(intent: StandingIntent) -> bool:
+        # Only a real external group transition can wake this original,
+        # known-unclaimed offer. Never hold a claimed SQL row while waiting.
+        while _current_cue():
+            changed = conversation.active_changed
+            active = conversation.active
+            if active is None or active.done():
+                return True
+            if _blocked(intent.deadline_at):
+                return False
+            age = host._observation_age_s(cue.received_at, cue.received_continuous_at)
+            if age is None:
+                return False
+            remaining = host.max_observation_age - age
+            if remaining <= 0:
+                return False
+            set_owned_phase("standing_floor")
+            try:
+                await asyncio.wait_for(changed.wait(), timeout=remaining)
+            except TimeoutError:
+                return False
+        return False
+
     expired_checked = False
 
     async def finish_owned(pending: asyncio.Task):
@@ -3625,10 +3597,11 @@ async def match_and_deliver_standing_intents(
         def write() -> None:
             nonlocal claimed, expired_checked
             if not expired_checked:
-                memory.expire_due_intents(robot_id, now=scan_at)
+                memory.expire_due_intents(robot_id, now=_current_ts())
                 expired_checked = True
             claimed = memory.claim_standing_intent(
-                intent, attempt_id, source=(cue.event_id, cue.summary), now=_current_ts(),
+                intent, attempt_id, source=(cue.observation.event_id, cue.summary),
+                now=_current_ts(),
             )
 
         # The bounded worker owns the actual native transaction. If its
@@ -3657,72 +3630,89 @@ async def match_and_deliver_standing_intents(
             return []
         robot = host.settings.robot(robot_id)
 
-        for intent in matched:
-            if not _current_cue():
-                break
-            attempt_id = f"att_{uuid.uuid4().hex[:12]}"
-            memory.bind_standing_target(lease, intent, attempt_id)
-            try:
-                claimed = await claim(intent, attempt_id)
-            except (MemoryWriteBackpressure, sqlite3.Error, OSError, ValueError):
-                continue
-            if claimed is None:
-                continue
-            if (
-                not memory.bind_standing_claim(lease, claimed)
-                or _blocked(claimed.deadline_at)
-                or not _current_cue()
-            ):
-                await settle(memory.release_standing_intent_claim, claimed)
-                continue
-            try:
-                sent = await conversation.say_proactive(
-                    robot,
-                    claimed.message,
-                    permission_check=lambda item=claimed: (
-                        not _blocked(item.deadline_at)
-                        and memory.standing_target_current(lease, item)
-                    ),
-                    # Source expiry and exact revision retirement veto only
-                    # the first possible transfer, never retract submitted audio.
-                    admission_check=lambda item=claimed: (
-                        _current_cue() and memory.standing_target_current(
-                            lease, item, first_transfer=True,
-                        )
-                    ),
-                    deliberate=False,
-                    utterance_id=attempt_id,
-                )
-            except asyncio.CancelledError:
-                await settle(memory.mark_standing_intent_ambiguous, claimed)
-                raise
-            except Exception:
-                await settle(memory.mark_standing_intent_ambiguous, claimed)
-                continue
-            if sent:
-                speaker = conversation.speaker
-                if getattr(speaker, "supports_utterance_correlation", False) is True:
-                    speaker_confirmed = (
-                        speaker.last_playback_confirmed_for(
-                            robot_id, utterance_id=attempt_id,
-                        )
-                        is True
+        for original in cue.observation.matched_intents:
+            intent = original
+            while await group_available(intent):
+                # No await between the phase fence and actual claim admission.
+                set_owned_phase("standing_intent")
+                attempt_id = f"att_{uuid.uuid4().hex[:12]}"
+                memory.bind_standing_target(lease, intent, attempt_id)
+                try:
+                    claimed = await claim(intent, attempt_id)
+                except (MemoryWriteBackpressure, sqlite3.Error, OSError, ValueError):
+                    break
+                if claimed is None:
+                    break
+                if (
+                    not memory.bind_standing_claim(lease, claimed)
+                    or _blocked(claimed.deadline_at)
+                    or not _current_cue()
+                ):
+                    await settle(memory.release_standing_intent_claim, claimed)
+                    break
+                # The group can acquire the floor while the native claim is
+                # executing, or change owners while a known-unsent speaker
+                # admission awaits the shared session. Capture that *actual*
+                # group boundary; unrelated synthesis failure is not a retry.
+                group_changed = conversation.active_changed
+                active = conversation.active
+                group_busy = active is not None and not active.done()
+                try:
+                    sent = False if group_busy else await conversation.say_proactive(
+                        robot,
+                        claimed.message,
+                        permission_check=lambda item=claimed: (
+                            not _blocked(item.deadline_at)
+                            and memory.standing_target_current(lease, item)
+                        ),
+                        # Source expiry and exact revision retirement veto only
+                        # the first possible transfer, never retract submitted audio.
+                        admission_check=lambda item=claimed: (
+                            _current_cue() and memory.standing_target_current(
+                                lease, item, first_transfer=True,
+                            )
+                        ),
+                        deliberate=False,
+                        utterance_id=attempt_id,
                     )
-                else:
-                    per_robot = getattr(speaker, "last_playback_confirmed_for", None)
-                    speaker_confirmed = (
-                        per_robot(robot_id) is True
-                        if callable(per_robot)
-                        else bool(getattr(speaker, "last_playback_confirmed", False))
-                    )
-                if speaker_confirmed:
-                    if await settle(memory.mark_standing_intent_delivered, claimed) is not None:
-                        delivered_ids.append(claimed.id)
-                else:
-                    # Bytes transmitted without head playback confirmation -> Q8 check-in path.
+                except asyncio.CancelledError:
                     await settle(memory.mark_standing_intent_ambiguous, claimed)
-            else:
-                await settle(memory.release_standing_intent_claim, claimed)
+                    raise
+                except Exception:
+                    await settle(memory.mark_standing_intent_ambiguous, claimed)
+                    break
+                if sent:
+                    speaker = conversation.speaker
+                    if getattr(speaker, "supports_utterance_correlation", False) is True:
+                        speaker_confirmed = (
+                            speaker.last_playback_confirmed_for(
+                                robot_id, utterance_id=attempt_id,
+                            )
+                            is True
+                        )
+                    else:
+                        per_robot = getattr(speaker, "last_playback_confirmed_for", None)
+                        speaker_confirmed = (
+                            per_robot(robot_id) is True
+                            if callable(per_robot)
+                            else bool(getattr(speaker, "last_playback_confirmed", False))
+                        )
+                    if speaker_confirmed:
+                        if await settle(memory.mark_standing_intent_delivered, claimed) is not None:
+                            delivered_ids.append(claimed.id)
+                    else:
+                        # Possible transmission without exact confirmation never reoffers.
+                        await settle(memory.mark_standing_intent_ambiguous, claimed)
+                    break
+                released = await settle(memory.release_standing_intent_claim, claimed)
+                if (
+                    released is None or not (group_busy or group_changed.is_set())
+                    or not _current_cue() or _blocked(released.deadline_at)
+                ):
+                    break
+                # Retrying never re-reads or rematches an edited target. Only
+                # our own known-unsent CAS returned this exact armed revision.
+                intent = released
         return delivered_ids
     finally:
         memory.close_standing_lease(lease)

@@ -17,6 +17,7 @@ from typing import Any, Protocol
 from .calibration import calibration_digest
 from .config import RobotConfig, Settings
 from .handling import HandlingGate
+from .memory import StoredObservation
 from .pet_aux import admit_boot_epoch, sensor_counter_advance
 from .sensor_event_contract import has_fresh_floor_loss, has_fresh_floor_support
 from .side_ranging import SideRangeCalibration, SideRangeEvents
@@ -113,7 +114,9 @@ class BodySensorHost(Protocol):
         detail: str | None = None,
         side: str | None = None,
     ) -> None: ...
-    async def _persist_body_observation(self, robot_id: str, change: SceneChange) -> str | None: ...
+    async def _persist_body_observation(
+        self, robot_id: str, change: SceneChange, *, source_head: object | None = None,
+    ) -> StoredObservation | None: ...
     async def _publish_body_observation(
         self,
         robot_id: str,
@@ -135,7 +138,7 @@ class BodySensorHost(Protocol):
         offered_turn_gen: int | None = None,
         offered_quiet_revision: int | None = None,
         offered_deep_focus_revision: int | None = None,
-        observation_event_id: str | None = None,
+        observation: StoredObservation | None = None,
         source_head: object | None = None,
         body_epoch_current: Callable[[], bool] | None = None,
     ) -> bool: ...
@@ -253,8 +256,11 @@ async def observe_imu(
             state.events += 1
             state.handling_events += 1
             state.last_event = description
-            event_id = await host._persist_body_observation(robot_id, change)
-            if event_id is None or (batch is not None and batch.cleanup_errors):
+            stored = await host._persist_body_observation(
+                robot_id, change,
+                source_head=source_head if batch is None or not batch.cleanup_errors else None,
+            )
+            if stored is None or (batch is not None and batch.cleanup_errors):
                 continue
             host._consider_speech(
                 robot_id, change, generation, received_at=received_at,
@@ -266,7 +272,7 @@ async def observe_imu(
                 offered_deep_focus_revision=(
                     batch.offered_deep_focus_revision if batch is not None else None
                 ),
-                observation_event_id=event_id, source_head=source_head,
+                observation=stored, source_head=source_head,
                 body_epoch_current=lambda: state.handling_gate.last_boot_id == source_boot,
             )
 
@@ -686,8 +692,8 @@ async def observe_side_ranges(
             robot_id, change.kind, received_at=received_at,
             received_continuous_at=received_continuous_at, side=direction,
         )
-        event_id = await host._persist_body_observation(robot_id, change)
-        if event_id is None:
+        stored = await host._persist_body_observation(robot_id, change, source_head=source_head)
+        if stored is None:
             continue
         host._consider_speech(
             robot_id, change, generation, received_at=received_at,
@@ -695,7 +701,7 @@ async def observe_side_ranges(
             offered_turn_gen=offered_turn_gen,
             offered_quiet_revision=side_quiet_rev,
             offered_deep_focus_revision=side_focus_rev,
-            observation_event_id=event_id, source_head=source_head,
+            observation=stored, source_head=source_head,
             body_epoch_current=lambda: state.side_events.active_boot_id == source_boot,
         )
 

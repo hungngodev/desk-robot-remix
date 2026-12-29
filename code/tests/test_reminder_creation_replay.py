@@ -173,7 +173,7 @@ async def test_one_cue_cannot_claim_an_edited_later_reminder(tmp_path, monkeypat
 
         def settled():
             return all(
-                task.done() or meta[1] != "standing_intent"
+                task.done() or meta[1] not in ("standing_intent", "standing_floor")
                 for task, meta in runtime.pet._owned_task_meta.items()
             )
 

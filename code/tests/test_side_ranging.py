@@ -239,9 +239,9 @@ async def test_side_offers_keep_the_packet_receipt_through_storage(
     state.enabled, state.generation = True, 3
     store = pet._store_observation
 
-    async def delayed_store(robot_id, change):
+    async def delayed_store(robot_id, change, **kwargs):
         nonlocal continuous, turn
-        stored = await store(robot_id, change)
+        stored = await store(robot_id, change, **kwargs)
         if memory.count(robot) == 1:
             if reason == "event_expired_before_admission":
                 continuous += 30
