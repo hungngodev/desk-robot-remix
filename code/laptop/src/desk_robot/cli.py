@@ -1046,72 +1046,105 @@ def _launch_virtual_pet(
         )
     managed_procs: list[subprocess.Popen] = []
     browser_timer: threading.Timer | None = None
-    try:
-        if args.memory_dir is not None:
-            settings.memory_dir = args.memory_dir
-        added_secrets = write_secrets(secrets_path, settings, add_missing=True)
-        load_env(secrets_path, missing_ok=False)
-        _check_port_available(args.host, args.port)
-        model_url = settings.model_endpoint_url.rstrip("/")
-        model_probe_url = (
-            f"{model_url}/api/tags"
-            if settings.model_api_format == "ollama"
-            else f"{model_url}/v1/models"
-        )
-        model_http = _probe_local_http(model_probe_url)
-        model_status = f"http_{model_http}" if model_http else "unavailable"
-        if (
-            (not model_http or model_http >= 500)
-            and args.start_ollama
-            and is_local_endpoint(model_url)
-            and settings.model_api_format == "ollama"
-        ):
-            ollama_bin = shutil.which("ollama")
-            if ollama_bin is not None:
-                proc = subprocess.Popen(
-                    [ollama_bin, "serve"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                managed_procs.append(proc)
-                model_status = "started_by_session"
-        kokoro_probe = f"{settings.kokoro_url.rstrip('/')}/v1/audio/voices"
-        speech_http = _probe_local_http(kokoro_probe)
-        speech_status = f"http_{speech_http}" if speech_http else "unavailable"
-        report: dict[str, object] = {
-            "mode": settings.mode,
-            "virtual_interactive": bool(settings.virtual_interactive),
-            "robot_id": settings.robots[0].id,
-            "motion_enabled": False,
-            "url": f"http://{args.host}:{args.port}/ui",
-            "memory_dir": str(settings.memory_dir),
-            "secrets_added": added_secrets,
-            "model_endpoint": model_url,
-            "model_status": model_status,
-            "speech_status": speech_status,
-            "managed_processes_started": len(managed_procs),
-            "cloud_fallback": False,
-        }
-        if args.check_only:
-            if managed_procs:
-                # The initial probe preceded the Ollama process this session started.
-                model_http = _probe_local_http(model_probe_url)
-            report.update(asyncio.run(_check_virtual_services(settings, model_http, speech_http)))
-            return report
-        from .api import create_app
+    previous_sigterm = None
+    termination_requested = False
+    interruptible = False
 
-        if not args.no_browser:
-            browser_timer = threading.Timer(
-                0.4, webbrowser.open, args=(str(report["url"]),),
+    def on_sigterm(signum: int, _frame: object) -> None:
+        nonlocal termination_requested
+        if termination_requested:
+            return
+        termination_requested = True
+        if interruptible:
+            raise SystemExit(128 + signum)
+
+    try:
+        try:
+            if args.memory_dir is not None:
+                settings.memory_dir = args.memory_dir
+            added_secrets = write_secrets(secrets_path, settings, add_missing=True)
+            load_env(secrets_path, missing_ok=False)
+            _check_port_available(args.host, args.port)
+            model_url = settings.model_endpoint_url.rstrip("/")
+            model_probe_url = (
+                f"{model_url}/api/tags"
+                if settings.model_api_format == "ollama"
+                else f"{model_url}/v1/models"
             )
-            browser_timer.daemon = True
-            browser_timer.start()
-        _run_uvicorn_server(create_app(settings, local_voice=True), host=args.host, port=args.port)
-        return report
+            model_http = _probe_local_http(model_probe_url)
+            model_status = f"http_{model_http}" if model_http else "unavailable"
+            if (
+                (not model_http or model_http >= 500)
+                and args.start_ollama
+                and is_local_endpoint(model_url)
+                and settings.model_api_format == "ollama"
+            ):
+                ollama_bin = shutil.which("ollama")
+                if ollama_bin is not None:
+                    if threading.current_thread() is threading.main_thread():
+                        previous_sigterm = signal.signal(signal.SIGTERM, on_sigterm)
+                    # Adopt the child before allowing SIGTERM to unwind this scope.
+                    proc = subprocess.Popen(
+                        [ollama_bin, "serve"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    managed_procs.append(proc)
+                    interruptible = True
+                    if termination_requested:
+                        raise SystemExit(128 + signal.SIGTERM)
+                    model_status = "started_by_session"
+            kokoro_probe = f"{settings.kokoro_url.rstrip('/')}/v1/audio/voices"
+            speech_http = _probe_local_http(kokoro_probe)
+            speech_status = f"http_{speech_http}" if speech_http else "unavailable"
+            report: dict[str, object] = {
+                "mode": settings.mode,
+                "virtual_interactive": bool(settings.virtual_interactive),
+                "robot_id": settings.robots[0].id,
+                "motion_enabled": False,
+                "url": f"http://{args.host}:{args.port}/ui",
+                "memory_dir": str(settings.memory_dir),
+                "secrets_added": added_secrets,
+                "model_endpoint": model_url,
+                "model_status": model_status,
+                "speech_status": speech_status,
+                "managed_processes_started": len(managed_procs),
+                "cloud_fallback": False,
+            }
+            if args.check_only:
+                if managed_procs:
+                    # The initial probe preceded the Ollama process this session started.
+                    model_http = _probe_local_http(model_probe_url)
+                report.update(asyncio.run(
+                    _check_virtual_services(settings, model_http, speech_http),
+                ))
+                return report
+            from .api import create_app
+
+            if not args.no_browser:
+                browser_timer = threading.Timer(
+                    0.4, webbrowser.open, args=(str(report["url"]),),
+                )
+                browser_timer.daemon = True
+                browser_timer.start()
+            _run_uvicorn_server(
+                create_app(settings, local_voice=True), host=args.host, port=args.port,
+            )
+            return report
+        finally:
+            # A first or repeated signal during owned cleanup must not abandon it.
+            # Keep cleanup in the outer finally even if SIGTERM interrupts this transition.
+            interruptible = False
     finally:
-        if browser_timer is not None:
-            browser_timer.cancel()
-        _terminate_managed_procs(managed_procs)
+        try:
+            if browser_timer is not None:
+                browser_timer.cancel()
+            _terminate_managed_procs(managed_procs)
+        finally:
+            if previous_sigterm is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm)
+        if termination_requested:
+            raise SystemExit(128 + signal.SIGTERM)
 
 
 def main() -> None:
