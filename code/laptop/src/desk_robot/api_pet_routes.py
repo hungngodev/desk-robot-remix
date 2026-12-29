@@ -403,18 +403,20 @@ def register_pet_routes(
             else ...
         )
         try:
-            updated = await _run_memory(
-                memory.update_project,
-                robot_id,
-                project_id,
-                request.expected_revision,
-                title=request.title,
-                summary=request.summary,
-                last_verified_step=request.last_verified_step,
-                next_experiment=request.next_experiment,
-                evidence_source=request.evidence_source,
-                state=request.state,
-                reconsider_at=reconsider_arg,
+            updated = await apply_mutation(
+                None,
+                partial(
+                    memory.update_project,
+                    title=request.title,
+                    summary=request.summary,
+                    last_verified_step=request.last_verified_step,
+                    next_experiment=request.next_experiment,
+                    evidence_source=request.evidence_source,
+                    state=request.state,
+                    reconsider_at=reconsider_arg,
+                ),
+                robot_id, project_id, request.expected_revision,
+                invalidate=lambda: None, privacy_reads=False,
             )
         except KeyError as exc:
             raise HTTPException(404, "Project not found") from exc
@@ -723,16 +725,17 @@ def register_pet_routes(
         _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
         _require_robot(active_settings, memory, robot_id)
         try:
-            intent = await _run_memory(
-                memory.create_standing_intent,
-                robot_id,
-                request.trigger_kind,
-                request.trigger_query,
-                request.message,
-                deadline_at=request.deadline_at,
-                max_deliveries=request.max_deliveries,
-                source_event_id=request.source_event_id,
-                scope=request.scope,
+            intent = await apply_mutation(
+                None,
+                partial(
+                    memory.create_standing_intent,
+                    deadline_at=request.deadline_at,
+                    max_deliveries=request.max_deliveries,
+                    source_event_id=request.source_event_id,
+                    scope=request.scope,
+                ),
+                robot_id, request.trigger_kind, request.trigger_query, request.message,
+                invalidate=lambda: None, privacy_reads=False,
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
@@ -958,13 +961,16 @@ def register_pet_routes(
         _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
         _require_robot(active_settings, memory, robot_id)
         try:
-            idea = await _run_memory(
-                memory.save_idea,
-                robot_id,
-                request.summary,
-                context_tags=tuple(request.context_tags),
-                ttl_s=request.ttl_s,
-                source_event_id=request.source_event_id,
+            idea = await apply_mutation(
+                None,
+                partial(
+                    memory.save_idea,
+                    context_tags=tuple(request.context_tags),
+                    ttl_s=request.ttl_s,
+                    source_event_id=request.source_event_id,
+                ),
+                robot_id, request.summary,
+                invalidate=lambda: None, privacy_reads=False,
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
