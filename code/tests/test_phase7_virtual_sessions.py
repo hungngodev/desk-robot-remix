@@ -861,27 +861,84 @@ async def test_s11_handling_contact_empty_closure_and_slip(tmp_path):
 # --- S12: Dock verification and unknown pins when stopped ---
 
 
-async def test_s12_dock_verification_and_stopped_observation():
-    world = VirtualDeskWorld()
-    head = VirtualDeskHead("robot-01", world)
+async def test_s12_dock_verification_and_stopped_observation(tmp_path, monkeypatch):
+    _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    seen = []
 
-    world.set_dock_state(ir_active=True, contact=False, seated=True, charging_current_ma=0)
-    assert world.dock.verified_charging is False
+    def model(request):
+        assert request.url.path == "/api/chat"
+        payload = json.loads(request.content)
+        context = json.loads(payload["messages"][-1]["content"])
+        if "tool_results" not in context:
+            target = "status" if context["text"] == "Read body status." else "aux_status"
+            return httpx.Response(200, json={"message": {"content": "", "tool_calls": [{
+                "id": "inspect-dock",
+                "function": {"name": "inspect", "arguments": {"target": target}},
+            }]}})
+        receipt, = context["tool_results"]
+        assert receipt["name"] == "inspect" and receipt["ok"]
+        seen.append(receipt["data"])
+        return httpx.Response(200, json={"message": {"content": json.dumps({
+            "action": "speak", "text": "I checked the current readings.",
+        })}})
 
-    world.set_dock_state(ir_active=True, contact=True, seated=True, charging_current_ma=-80)
-    assert world.dock.verified_charging is False
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as local:
+        runtime = await Runtime.create(
+            settings, chat=OllamaChat(settings, local), speaker=SimulatedSpeaker(),
+        )
+        async with _open_app(create_app(settings, runtime=runtime)) as (rt, client):
+            hdr = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui((await client.get("/ui")).text)}
+            path = "/ui/api/pet/robot-01"
 
-    world.set_dock_state(ir_active=True, contact=True, seated=True, charging_current_ma=400)
-    assert world.dock.verified_charging is True
-    aux_ok = validate_aux(await head.aux_status(), "robot-01")
-    assert aux_ok["dock"]["charge_indicated"] is True
-    assert aux_ok["dock"]["charging_verified"] is False
+            async def post(route, payload):
+                response = await client.post(path + route, headers=hdr, json=payload)
+                assert response.status_code == 200, response.text
+                return response.json()
 
-    world.set_dock_state(observing=False)
-    aux_stop = validate_aux(await head.aux_status(), "robot-01")
-    assert aux_stop["dock"]["valid"] is False
-    assert aux_stop["dock"]["charge_indicated"] is False
+            async def inspect(event_id, text):
+                response = await post("/turn", {"event_id": event_id, "text": text})
+                assert response["motor_authorized"] is False
+                receipt, = response["tool_results"]
+                assert receipt["data"] == seen[-1]
+                result = receipt["data"]
+                assert result["verified_motion"] is result["verified_charging"] is False
+                return result
 
+            cases = [
+                (True, False, 0, True, False),     # Seat alone
+                (True, True, -80, True, False),    # Reverse current
+                (True, True, 400, True, True),     # Simulated positive charging
+                (False, True, 400, True, False),   # IR lost
+                (True, True, 400, False, False),   # Observation stopped
+            ]
+            for index, (ir, contact, current, observing, indicated) in enumerate(cases):
+                desk = await post("/desk/action", {
+                    "action": "set_dock_state", "ir_active": ir, "contact": contact, "seated": True,
+                    "charging_current_ma": current, "observing": observing,
+                })
+                assert desk["desk"]["dock"]["verified_charging"] is indicated
+
+                result = await inspect(f"dock-{index}", "Is your dock charging?")
+                assert result["source"] == "virtual_read_only_aux_status"
+                data = result["data"]
+                assert data["sht41"]["temp_centi"] == 2350
+                if observing:
+                    assert data["dock_contacts"] == {
+                        "left_seated": True, "right_seated": True, "input_good": contact,
+                        "charge_indicated": indicated, "charging_verified": False,
+                    }
+                else:
+                    assert "dock_contacts" not in data
+
+            status = await inspect("dock-status", "Read body status.")
+            assert status["source"] == "virtual_read_only_status"
+            assert status["data"]["armed"] is False
+            aux_stop = validate_aux(await rt.coordinator.heads["robot-01"].aux_status(), "robot-01")
+            assert aux_stop["dock"]["valid"] is False
+            assert aux_stop["dock"]["charge_indicated"] is False
+            assert len(seen) == 6
 
 # --- S13: Optional sensor fault isolation & reconnect recovery ---
 
