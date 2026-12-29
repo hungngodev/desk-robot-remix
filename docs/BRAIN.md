@@ -203,33 +203,35 @@ P3  Initiative / heartbeat    -> ambient ideas, observations, activity reconside
 
 ## CLI / API Self-Tuning
 
-All commands match `code/laptop/src/desk_robot/cli.py` **verbatim** (`desk-robot pet <subcommand> <robot> ...`, optional `--json`, backed by the authenticated Mac operator API; never edit SQLite directly):
+From `code/`, keep `uv run --no-sync desk-robot launch` running in one terminal. Use the `pet` commands below in another terminal with the same bundled virtual profile. For a running paired pet, use the same profile it was started with instead (pairing creates `config/local.toml` by default). If you launched on a different port (for example `launch --port 8766`), add `--url http://127.0.0.1:8766` before `pet`.
+
+Commands follow the parser in `code/laptop/src/desk_robot/cli.py`; replace `<...>` placeholders and omit the brackets around optional arguments. Use `--json` for compact output. The `pet` commands use the existing Mac operator API; never edit SQLite directly.
 
 ### CLI commands (implemented in `cli.py`)
 
 ```sh
-desk-robot launch [--check-only] [--port <port>] [--memory-dir <path>] [--no-browser] [--start-ollama]
-desk-robot pet list
-desk-robot pet show <robot>
-desk-robot pet history <robot> --since-days 2
-desk-robot pet feedback <robot> <event_id> <text> [--outcome-id <outcome_id>]
-desk-robot pet inspect-outcome <robot> <outcome_id>
-desk-robot pet projects <robot>
-desk-robot pet edit <robot> --expected-revision <rev> [--character <text>] [--preference <pref> ...] [--note <text>] [--dry-run]
-desk-robot pet apply <robot> <file>
-desk-robot pet undo <robot> <target_revision>
-desk-robot pet reset-habits <robot>
-desk-robot pet reminders <robot> [--state <state> ...]
-desk-robot pet reminders <robot> --add --trigger-kind <kind> --trigger-query <query> --message <msg> [--deadline-at <ts>] [--max-deliveries <n>]
-desk-robot pet reminders <robot> --cancel <intent_id>
-desk-robot pet turn <robot> <text> [--target <target>] [--role human|observation|initiative] [--undirected]
-desk-robot pet context <robot>
-desk-robot pet ideas <robot>
-desk-robot pet habits <robot>
-desk-robot pet forget <robot> <event_id> [<event_id> ...]
-desk-robot pet attention <robot> [--idle-seconds <s>] [--app-switch-count <n>] [--focus-active]
-desk-robot pet constraints <robot>
-desk-robot pet constraints <robot> --expected-revision <revision> [--backoff-enabled true|false] [--dedup-window-s <s>] [--max-utterance-chars <n>] [--activity-interval-s <s>] [--note <text>]
+uv run --no-sync desk-robot launch [--check-only] [--port <port>] [--memory-dir <path>] [--no-browser] [--start-ollama]
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet list
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet show <robot>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet history <robot> --since-days 2
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet feedback <robot> <event_id> <text> [--outcome-id <outcome_id>]
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet inspect-outcome <robot> <outcome_id>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet projects <robot>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet edit <robot> --expected-revision <rev> [--character <text>] [--preference <pref> ...] [--note <text>] [--dry-run]
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet apply <robot> <file>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet undo <robot> <target_revision>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet reset-habits <robot>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet reminders <robot> [--state <state> ...]
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet reminders <robot> --add --trigger-kind <kind> --trigger-query <query> --message <msg> [--deadline-at <ts>] [--max-deliveries <n>]
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet reminders <robot> --cancel <intent_id>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet turn <robot> <text> [--target <target>] [--role human|observation|initiative] [--undirected]
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet context <robot>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet ideas <robot>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet habits <robot>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet forget <robot> <event_id> [<event_id> ...]
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet attention <robot> [--idle-seconds <s>] [--app-switch-count <n>] [--focus-active]
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet constraints <robot>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet constraints <robot> --expected-revision <revision> [--backoff-enabled true|false] [--dedup-window-s <s>] [--max-utterance-chars <n>] [--activity-interval-s <s>] [--note <text>]
 ```
 
 Read the current revision before editing constraints. The update replaces the full constraint set; omitted options reset to their defaults.
