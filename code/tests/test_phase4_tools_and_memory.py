@@ -573,17 +573,17 @@ async def test_reminder_idempotent_across_restart_and_cancel_never_resurrects(tm
         "robot-01", "observation", "red keys", "Grab your red keys.",
         source_event_id="ev_rem_once_1", scope="private",
     )
-    assert r1_dup.id == r1.id
+    assert r1_dup == r1 and r1.revision == 1
     assert len(store1.list_standing_intents("robot-01")) == 1
 
-    store1.cancel_standing_intent(r1.id)
+    store1.cancel_standing_intent(r1.robot_id, r1.id)
     store2 = MemoryStore(mem_dir, ["robot-01"])
     r1_after_cancel = store2.create_standing_intent(
         "robot-01", "observation", "red keys", "Grab your red keys.",
         source_event_id="ev_rem_once_1", scope="private",
     )
     assert r1_after_cancel.id == r1.id
-    assert r1_after_cancel.state == "canceled"
+    assert r1_after_cancel.state == "canceled" and r1_after_cancel.revision == 2
 
     # Negation cue cannot fulfill a real reminder.
     r2 = store2.create_standing_intent(
