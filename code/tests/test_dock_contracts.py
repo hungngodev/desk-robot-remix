@@ -122,6 +122,57 @@ def _scene(*markers):
     return jpeg.tobytes()
 
 
+@pytest.mark.parametrize("stalled", [False, True])
+async def test_subpixel_stepper_approach_is_unverified_even_when_moving(
+    settings, monkeypatch, stalled,
+):
+    """The same tag pixels can be consistent with travel and with a jam."""
+    pytest.importorskip("cv2")
+    from desk_robot.virtual_desk import VirtualDeskHead, VirtualDeskWorld
+    from dock_detector_fixture import mock_dock_detector
+
+    world = VirtualDeskWorld()
+    world.dock.x_mm = world.x_mm + 500
+    world.set_wheel_stall(stalled)
+    camera = DockCameraCalibration(
+        410, 410, 320, 240, 60, world.dock.tag_id,
+        mount_lateral_offset_mm=0, mount_yaw_deg=0, mount_forward_offset_mm=0,
+    )
+
+    class TagHead(VirtualDeskHead):
+        async def snapshot(self):
+            depth = world.dock.x_mm - world.x_mm
+            side = round(camera.fx * camera.tag_side_mm / depth)
+            return _scene((camera.marker_id, 320 - side // 2, side))
+
+    class Clock:
+        def __getattr__(self, name):
+            return getattr(asyncio, name)
+
+        async def sleep(self, delay):
+            world.step(round(delay * 1000))
+
+    mock_dock_detector(monkeypatch, detect_apriltag)
+    monkeypatch.setattr(controller, "asyncio", Clock())
+    head = TagHead("robot-01", world)
+    app = Coordinator(settings, {head.id: head}, SimulationVision())
+    try:
+        with pytest.raises(OperationError, match="hardware mode"):
+            app.dock(head.id)
+        await head.command("armdrive")
+        job = Job("virtual-approach", head.id, "dock_approach")
+        held = await app._dock_approach(job, camera, 200, 1, 1)
+        assert head.commands == ["armdrive"] + ["drive 20 20 100", "stop"] * 3
+        assert world.x_mm - 300 == pytest.approx(0 if stalled else 0.1503, abs=0.0001)
+        assert not any(world.motor)
+        assert held["phase"] == "hold" and held["help_requested"]
+        assert not held["motor_authorized"] and not held["charging_authorized"]
+        assert not held["physical_acceptance_pass"]
+        assert "unverified" in held["reason"] and "1 mm" in held["reason"]
+    finally:
+        await app.close()
+
+
 @pytest.mark.parametrize(("assigned", "peer"), [(12, 13), (13, 12)])
 def test_peer_dock_nearer_than_assigned_dock_never_wins(assigned, peer):
     camera = DockCameraCalibration(410, 410, 320, 240, 60, assigned)

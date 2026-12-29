@@ -281,14 +281,7 @@ def test_floor_rays_clear_offset_payloads_during_lift(label, forward, left, yaw)
     assert not all(desk.measure_floor_safe())
 
 
-@pytest.mark.parametrize("backend", ["desk", "mujoco"])
-@pytest.mark.parametrize("target,label,swap", [
-    ("key", "red keys", None), ("candy", "wrapped candy", None),
-    ("key", "red keys", "grip"), ("key", "red keys", "release"),
-])
-async def test_interactive_profile_observes_lift_and_replacement(
-    tmp_path, monkeypatch, backend, target, label, swap,
-):
+def _interactive_pickup(tmp_path, monkeypatch, backend):
     import asyncio
     from types import SimpleNamespace
 
@@ -307,13 +300,47 @@ async def test_interactive_profile_observes_lift_and_replacement(
     head = VirtualDeskHead(pet.id, world)
     app = controller.Coordinator(settings, {pet.id: head}, Runtime._build_vision(settings))
     clock = VirtualDeskClock()
+    heartbeat = asyncio.Event()
 
     async def advance(seconds):
-        clock.advance_us(max(1, round(seconds * 1_000_000)))
-        await asyncio.sleep(0)
+        remaining = max(1, round(seconds * 1_000_000))
+        while remaining:
+            step = min(remaining, 100_000 - clock.now_us % 100_000)
+            clock.advance_us(step)
+            world.step(step // 1000)
+            remaining -= step
+            if not clock.now_us % 100_000:
+                heartbeat.set()
+            await asyncio.sleep(0)
 
     monkeypatch.setattr(grasp_feedback, "time", SimpleNamespace(monotonic=lambda: clock.now_s))
     monkeypatch.setattr(grasp_feedback, "asyncio", SimpleNamespace(sleep=advance))
+
+    class PulseClock:
+        def __getattr__(self, name):
+            return getattr(asyncio, name)
+
+        async def sleep(self, delay):
+            if delay == 0.1:
+                await heartbeat.wait()
+                heartbeat.clear()
+            else:
+                await advance(delay)
+
+    monkeypatch.setattr(controller, "asyncio", PulseClock())
+    return pet, head, app
+
+
+@pytest.mark.parametrize("backend", ["desk", "mujoco"])
+@pytest.mark.parametrize("target,label,swap", [
+    ("key", "red keys", None), ("candy", "wrapped candy", None),
+    ("key", "red keys", "grip"), ("key", "red keys", "release"),
+])
+async def test_interactive_profile_observes_lift_and_replacement(
+    tmp_path, monkeypatch, backend, target, label, swap,
+):
+    pet, head, app = _interactive_pickup(tmp_path, monkeypatch, backend)
+    world = head.world
 
     async def attempt():
         await app.operator_arm(pet.id)
@@ -368,5 +395,80 @@ async def test_interactive_profile_observes_lift_and_replacement(
         assert job.result["physical_acceptance_pass"] is False
         assert world.held_object is None and world.objects[label].x_mm == pytest.approx(380)
         assert not any(cmd.startswith("drive ") for cmd in head.commands)
+    finally:
+        await app.close()
+
+
+@pytest.mark.parametrize("backend,target,label,x,offset,travel", [
+    ("desk", "key", "red keys", 380, 6, 0),
+    ("mujoco", "key", "red keys", 380, 6, 0),
+    ("desk", "candy", "wrapped candy", 380, -6, 0),
+    ("mujoco", "candy", "wrapped candy", 380, -6, 0),
+    ("desk", "key", "red keys", 379, 4, -1),
+    ("mujoco", "candy", "wrapped candy", 381, 4, 1),
+])
+@pytest.mark.parametrize("stalled", [False, True])
+async def test_interactive_pickup_steers_on_pixels_before_closing(
+    tmp_path, monkeypatch, backend, target, label, x, offset, travel, stalled,
+):
+    pet, head, app = _interactive_pickup(tmp_path, monkeypatch, backend)
+    world = head.world
+    world.objects = {label: world.objects[label]}
+    world.move_object(label, x, 300 + offset)
+    world.set_wheel_stall(stalled)
+    try:
+        pet.motion_enabled = True
+        await app.operator_arm(pet.id)
+        job = app.pickup(pet.id, target)
+        await app.tasks[job.id]
+        drives = [cmd for cmd in head.commands if cmd.startswith("drive ")]
+        assert 1 < len(drives) < 24, (job.events, job.error)
+        observations = [event for event in job.events if event.startswith("observe ")]
+        assert len(observations) == len(drives) + 1
+        assert not any(world.motor) and head.commands[-1] == "halt"
+        if stalled:
+            assert job.state == "failed" and "no visible progress" in job.error
+            assert "grip 110" not in head.commands and not world.yaw_mrad
+            return
+        assert job.state == "succeeded", (job.events, job.error)
+        assert job.result["placed_visually_verified"]
+        assert job.result["physical_acceptance_pass"] is False
+        assert world.yaw_mrad * offset > 0
+        if travel:
+            assert (world.x_mm - 300) * travel > 0
+        assert world.held_object is None
+        assert (world.objects[label].x_mm, world.objects[label].y_mm) == pytest.approx(
+            (x, 300 + offset)
+        )
+    finally:
+        await app.close()
+
+
+async def test_pickup_stops_current_pulse_when_permission_is_withdrawn(tmp_path, monkeypatch):
+    from desk_robot import controller
+
+    pet, head, app = _interactive_pickup(tmp_path, monkeypatch, "desk")
+    world = head.world
+    world.objects = {"red keys": world.objects["red keys"]}
+    world.move_object("red keys", 380, 306)
+    advance = controller.asyncio.sleep
+
+    async def withdraw(delay):
+        driving = any(world.motor)
+        await advance(delay)
+        if driving and delay > 0.1:
+            pet.motion_enabled = False
+
+    monkeypatch.setattr(controller.asyncio, "sleep", withdraw)
+    try:
+        pet.motion_enabled = True
+        await app.operator_arm(pet.id)
+        job = app.pickup(pet.id, "key")
+        await app.tasks[job.id]
+        assert job.state == "failed" and not pet.motion_enabled
+        assert sum(cmd.startswith("drive ") for cmd in head.commands) == 1
+        assert "grip 110" not in head.commands
+        assert [cmd for cmd in head.commands if cmd in {"stop", "halt"}] == ["stop", "halt"]
+        assert not any(world.motor)
     finally:
         await app.close()

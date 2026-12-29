@@ -1916,9 +1916,11 @@ async def test_pickup_holds_original_camera_through_detector(
 
 
 @pytest.mark.parametrize("connected_motion_camera", [(96, 96)], indirect=True)
-@pytest.mark.parametrize("stage", ["health", "dispatch"])
-@pytest.mark.parametrize("operation", ["pickup", "exploration"])
-async def test_rechecks_camera_before_drive(
+@pytest.mark.parametrize("operation,stage", [
+    ("pickup", "health"), ("pickup", "dispatch"), ("pickup", "direction"),
+    ("exploration", "health"), ("exploration", "dispatch"),
+])
+async def test_rechecks_camera_and_clearance_before_drive(
     connected_motion_camera, stage, operation,
 ):
     rig = connected_motion_camera
@@ -1932,7 +1934,13 @@ async def test_rechecks_camera_before_drive(
         observed = checks == 2 if operation == "exploration" else rig.c.vision.detect.await_count
         if stage == "health" and observed:
             await rig.send(101., reboot=True)
-        return {"armed": True}
+        return {
+            "armed": True, "setup": {"dir": stage != "direction" or not observed},
+            "servo": {
+                "attached": True, "position_source": "commanded", "settled": True,
+                "grip": 70, "grip_target": 70, "lift": 80, "lift_target": 80,
+            },
+        }
 
     async def command(value, *, dispatch_check):
         if not value.startswith("drive "):
@@ -1951,7 +1959,6 @@ async def test_rechecks_camera_before_drive(
         with pytest.raises(OperationError, match="camera stalled"):
             await rig.c._explore(job)
         return
-    rig.c._uses_guarded_body_profile = lambda _: False
     calibration = SimpleNamespace(
         image_width=96, image_height=96, min_confidence=.8, turn_sign=1,
         has_pickup_floor_clearance=lambda: True, grip_open=70, lift_down=80,
@@ -1965,7 +1972,8 @@ async def test_rechecks_camera_before_drive(
         async with asyncio.timeout(5):
             await rig.waiting.get()
             await rig.send(100.75)
-            with pytest.raises(OperationError, match="camera stalled"):
+            reason = "differential turn" if stage == "direction" else "camera stalled"
+            with pytest.raises(OperationError, match=reason):
                 await pickup
         assert rig.head.commands == ["arm", "grip 70", "lift 80"]
     finally:

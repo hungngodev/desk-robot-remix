@@ -2381,13 +2381,15 @@ class Coordinator:
 
             try:
                 _verify_before_post()
-                # A fourth forward pulse is not justified when three earlier pulses
-                # failed to establish a new closest marker range. Never back up:
-                # rear clearance is not a qualified movement authority.
+                # Three 100 ms pulses on the nominal stepper advance only
+                # ~0.15 mm. Unresolved travel justifies a hold, not a jam
+                # diagnosis or permission to send a longer pulse.
                 if (decision.phase == "approach" and aligned is not None
                         and progress.observe(aligned.z_mm)):
                     reason = (
-                        "Dock approach blocked: three pulses without closer marker; help needed"
+                        "Dock progress unverified after three pulses. Marker range "
+                        f"did not improve by {progress.min_improvement_mm:g} mm. "
+                        "Operator help needed."
                     )
                     job.events.append(reason)
                     return _dock_hold_result(
@@ -2662,8 +2664,18 @@ class Coordinator:
             c.servo_settle_seconds, health=lambda: self._health_for_job(job),
         )
         fence_observation()
+        interactive = self.settings.mode == "simulation" and self.settings.virtual_interactive
+        # At 20% from rest the virtual stepper advances six half-steps in
+        # 180 ms, under the 200 ms moving watchdog even without KEEPALIVE.
+        pulse_ms = 180 if interactive else 100
+        # The rendered key's ring can slip behind a finger, biasing the box
+        # horizontally. Keep the lateral centre within about two pixels.
+        lateral_mm = min(1.4, c.alignment_tolerance_mm) if interactive else c.alignment_tolerance_mm
+        best_error, last_progress = math.inf, 0
+        # Reserve the last observation for verification, never a blind final pulse.
+        observation_limit = 24
         initial = None
-        for attempt in range(24):
+        for attempt in range(observation_limit):
             await self._health_for_job(job)
             detection, visual_received_at = await observe()
             point = c.ground(detection.center)
@@ -2671,39 +2683,38 @@ class Coordinator:
                 raise OperationError("Target outside calibrated work area")
             dx, dy = point[0] - c.grip_ground_mm[0], point[1] - c.grip_ground_mm[1]
             job.events.append(f"observe {attempt}: error_mm=({dx:.1f},{dy:.1f})")
-            if abs(dx) <= c.alignment_tolerance_mm and abs(dy) <= c.alignment_tolerance_mm:
+            if abs(dx) <= lateral_mm and abs(dy) <= c.alignment_tolerance_mm:
                 initial = detection
                 break
-            if abs(dx) > c.alignment_tolerance_mm:
-                if not self._directional_clearance_ready(job.robot_id, body):
-                    raise OperationError(
-                    (
-                        "Pickup refused: guarded WROOM profile prohibits "
-                        "differential turn or reverse"
-                    ),
-                    )
-                direction = (1 if dx > 0 else -1) * c.turn_sign
-                command = f"drive {direction * 20} {-direction * 20} 100"
-            else:
-                direction = (1 if dy > 0 else -1) * c.forward_sign
-                if not self._directional_clearance_ready(job.robot_id, body) and direction < 0:
-                    raise OperationError(
-                    (
-                        "Pickup refused: guarded WROOM profile prohibits "
-                        "differential turn or reverse"
-                    ),
-                    )
-                command = f"drive {direction * 20} {direction * 20} 100"
-            # Vision and geometry may have taken seconds. Never re-use the
-            # pre-camera WROOM fault/IMU/cliff/bumper verdict for a drive.
+            if attempt + 1 == observation_limit:
+                break
+            if interactive:
+                # One pulse is subpixel. Eight cover 1.2 mm straight or
+                # ~1.9 mm laterally here, enough for a half-pixel gain.
+                error = math.hypot(dx, dy)
+                if error <= best_error - 0.3:
+                    best_error, last_progress = error, attempt
+                elif attempt - last_progress >= 8:
+                    raise OperationError("Pickup alignment made no visible progress")
+            # Vision can take seconds. Require current directional clearance
+            # as well as a current fault/IMU/cliff/bumper verdict.
             body = await self._health_for_job(job)
+            turning = abs(dx) > lateral_mm
+            error_mm, polarity = (dx, c.turn_sign) if turning else (dy, c.forward_sign)
+            speed = (20 if error_mm > 0 else -20) * polarity
+            if (turning or speed < 0) and not self._directional_clearance_ready(job.robot_id, body):
+                raise OperationError(
+                    "Pickup refused: guarded WROOM profile prohibits differential turn or reverse"
+                )
+            command = f"drive {speed} {-speed if turning else speed} {pulse_ms}"
             if (self.settings.mode == "hardware"
                     and time.monotonic() - visual_received_at > 2.0):
                 raise OperationError("Pickup visual evidence expired before movement")
             require_camera()
             await send_command(command, dispatch_check=require_fresh_observation)
-            await asyncio.sleep(0.12)
+            await asyncio.sleep((pulse_ms + 20) / 1000)
             await _bounded_pulse_stop(head, job.robot_id)
+            self._require_job_motion(job)
             fence_observation()
             await self._health_for_job(job)
         if initial is None:
@@ -2712,7 +2723,6 @@ class Coordinator:
         require_fresh_observation()
         tactile = None
         hold_lease = GraspHoldLease()
-        interactive = self.settings.mode == "simulation" and self.settings.virtual_interactive
         jaw_seq = None
 
         async def check_hold() -> None:
