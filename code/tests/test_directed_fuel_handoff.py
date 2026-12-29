@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import desk_robot.pet as pet_module
 import desk_robot.pet_brain as brain_module
+import desk_robot.virtual_media as media_module
 import httpx
 import pytest
 from desk_robot.api import create_app
@@ -35,6 +36,7 @@ async def test_directed_model_reentry_projects_fuel_from_each_receipt(
     )
     monkeypatch.setattr(pet_module, "continuous_monotonic", lambda: clock.continuous)
     monkeypatch.setattr(brain_module, "time", pet_module.time)
+    monkeypatch.setattr(media_module, "time", pet_module.time)
     monkeypatch.setattr(brain_module, "continuous_monotonic", lambda: clock.continuous)
     robot = fleet.robots[0].id
     requests, reads = [], []
@@ -129,6 +131,7 @@ async def test_directed_model_reentry_projects_fuel_from_each_receipt(
     else:
         assert old["available"] is False and old["reason"] == "no_fresh_optional_evidence"
     look = received["look"]
+    assert look["received_at"] == clock.awake - (gap if slow_context else 0)
     assert look["captured"] is True and look["verified_motion"] is False
     if read_again:
         fresh = received["second-aux"]
