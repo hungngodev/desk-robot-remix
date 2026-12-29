@@ -42,6 +42,7 @@ FIT_REFERENCES = (
     ("Unpowered IR Pair Spacing Coupon Only",
      "dock_stls/dock_ir_pair_position_coupon.stl"),
     ("Battery Tray Gauge Only", "fit_stls/battery_boost_tray.stl"),
+    ("Battery Saddle Gauge Only", "fit_stls/battery_saddle_gauge.stl"),
     ("Contact Pocket Gauge Only", "fit_stls/dock_contact_recess_gauge.stl"),
     ("Jaw Reference Coupon Only", "fit_stls/jaw_calibration_coupon.stl"),
     ("Speaker Fit Gauge Only", "fit_stls/speaker_rect_fit_gauge.stl"),
@@ -66,8 +67,12 @@ FIT_REFERENCES = (
 # Git blob SHA1 hashes the bytes preceded by b"blob <length>\0".
 # These revision checks are provenance, NOT installation/fit acceptance.
 SOURCE_MESH_GIT_BLOBS = {
-    "docs/cad/originals/smars-stepper/SMARS_2BJY8-Chassis.stl": "d7428a9ad9663446d1862061ce1e645f37039c2f",
-    "docs/cad/originals/smars-stepper/SMARS_28BYJ-48-RearWheel.stl": "e4fcfb7cd884f29a0eb0a10a3bed7e1cdc1fc6fb",
+    "docs/cad/originals/smars-stepper/SMARS_2BJY8-Chassis.stl": (
+        "d7428a9ad9663446d1862061ce1e645f37039c2f"
+    ),
+    "docs/cad/originals/smars-stepper/SMARS_28BYJ-48-RearWheel.stl": (
+        "e4fcfb7cd884f29a0eb0a10a3bed7e1cdc1fc6fb"
+    ),
     "docs/cad/originals/smars/slave_wheel_SL.stl": "b1a431a86029692711c77f15aadac358ff693276",
     "docs/cad/originals/smars/mechanical_track.stl": "3fa614ef1f0ca1c05ad7e4f6e4cc2c7020d35db4",
     "docs/cad/originals/forklift/fork_lift_e.stl": "83699aaaaa87efbeb3e2bd897156ff1069aef2e5",
@@ -208,11 +213,10 @@ def packaging_warning(verified_fit_kit: dict | None) -> str:
         raise ValueError("Unverified Fusion battery packaging provenance")
     if screen.get("flat_tray_any_yaw_impossible") is True:
         return (
-            "BATTERY PACKAGING CONFLICT: the body-only pack coupon has a physical XY span "
-            "longer than the original SMARS chassis outer XY diagonal. "
-            "Rotating the coupon flat cannot fix this; redesign the complete power stack "
-            "without dropping protection and verify the full power assembly "
-            "before final printing."
+            "The end-tab tray exceeds the original SMARS chassis outer XY diagonal. "
+            "No flat rotation fits. "
+            "The alternative saddle is an unretained overhang trial only. "
+            "Verify protection, retention and the complete power assembly before printing."
         )
     if screen.get("axis_aligned_packaging_possible") is False:
         return (

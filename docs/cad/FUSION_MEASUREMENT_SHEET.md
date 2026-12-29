@@ -27,6 +27,7 @@ These blank fields are **intentional** and are not permission to guess a fit.
 | Installed grille clear area (exclude M2 bores), microphone inlet center/diameter, separate sealed gasket path and speaker-active double talk | | grille_clear_mm2 / mic_port_xy_d / mic_gasket_seal / acoustic_trial |
 | WROOM dev board assembled envelope and USB service clearance | | wroom_w / l / usb_clearance |
 | Protected 1S pack complete body including PCM and NTC exit width / length / height | | pack_body_w / pack_body_l / pack_body_h |
+| [Saddle trial](FUSION_ONE_ROBOT_ASSEMBLY.md#trial-saddle-on-the-unmodified-stepper-chassis) with inert dummy. Record four rail gaps, sideways and fore/aft play, end overhangs and removal clearance with head, lift, motors and cables in place. | | saddle_rail_gaps / saddle_play_xy / saddle_overhangs / saddle_service_clearance |
 | Pack connector housing width / length / height, free lead length, wire gauge and minimum safe bend radius | | pack_connector_w / pack_connector_l / pack_connector_h / pack_lead_free_l / pack_lead_awg / pack_lead_bend_r |
 | Charger board complete envelope including TS parts, USB or terminal overhang and required insulated clearance | | charger_w / charger_l / charger_h / charger_service_clearance |
 | Boost regulator complete envelope including tallest component, connector overhang and thermal clearance | | boost_w / boost_l / boost_h / boost_thermal_clearance |

@@ -37,9 +37,12 @@ jaw_reference_thickness_mm = 2;
 jaw_reference_width_mm = 12;
 jaw_reference_depth_mm = 12;
 
-module battery_boost_tray() {
-    l = power_l + 2*fit_xy + 2*wall;
-    w = power_w + 2*fit_xy + 2*wall;
+tray_outer_l = power_l + 2*fit_xy + 2*wall;
+tray_outer_w = power_w + 2*fit_xy + 2*wall;
+
+module battery_boost_tray(with_tabs=true) {
+    l = tray_outer_l;
+    w = tray_outer_w;
     h = power_h + base;
     assert(power_l > 25 && power_l < 150);
     assert(power_l >= candidate_pack_body_l_mm,
@@ -65,22 +68,48 @@ module battery_boost_tray() {
             cube([l, wall, h]);
             translate([0,w-wall,0]) cube([l, wall, h]);
             // External mounting tabs, not battery screw holes.
-            translate([-tray_tab_l_mm, tray_tab_offset_mm, 0])
-                cube([tray_tab_l_mm, tray_tab_w_mm, base]);
-            translate([l, w-tray_tab_offset_mm-tray_tab_w_mm, 0])
-                cube([tray_tab_l_mm, tray_tab_w_mm, base]);
+            if(with_tabs) {
+                translate([-tray_tab_l_mm, tray_tab_offset_mm, 0])
+                    cube([tray_tab_l_mm, tray_tab_w_mm, base]);
+                translate([l, w-tray_tab_offset_mm-tray_tab_w_mm, 0])
+                    cube([tray_tab_l_mm, tray_tab_w_mm, base]);
+            }
         }
         // Lift-out / cable slots only; NOT qualified connector passage or strain relief.
         translate([l/2-5,-1,base+2]) cube([10,wall+2, h]);
         translate([-1,w/2-4,base+3]) cube([wall+2,8,h]);
-        translate([-tray_tab_l_mm/2,tray_tab_offset_mm+tray_tab_w_mm/2,base/2])
-            cylinder(h=base+1,d=m3_clearance,center=true);
-        translate([l+tray_tab_l_mm/2,w-tray_tab_offset_mm-tray_tab_w_mm/2,base/2])
-            cylinder(h=base+1,d=m3_clearance,center=true);
+        if(with_tabs) {
+            translate([-tray_tab_l_mm/2,tray_tab_offset_mm+tray_tab_w_mm/2,base/2])
+                cylinder(h=base+1,d=m3_clearance,center=true);
+            translate([l+tray_tab_l_mm/2,w-tray_tab_offset_mm-tray_tab_w_mm/2,base/2])
+                cylinder(h=base+1,d=m3_clearance,center=true);
+        }
         // Two accessible strap openings through the base.
         for(x=[l/3,2*l/3])
             translate([x,w/2,base/2])
                 cube([tray_strap_slot_w,w-2*wall-5,base+1],center=true);
+    }
+}
+
+// SMARS_2BJY8-Chassis.stl at native scale, XY bounds centered, Z=0 at
+// the highest rail. Gravity-seated dummy only. No positive retention.
+module battery_saddle_gauge() {
+    half_w = tray_outer_w/2;
+    // Source rails span |X|=26..29. Leave 0.6 mm at each guide face
+    // and outer edge. The lip projects 3 mm beyond each lower shoulder.
+    shoulder_x = 25.4;
+    lip_x = 28.4;
+    assert(shoulder_x - half_w >= 2, "Saddle shoulder too narrow");
+    rotate([0,0,90]) translate([-tray_outer_l/2,-half_w,-base])
+        battery_boost_tray(with_tabs=false);
+    for(side=[-1,1]) scale([side,1,1]) {
+        // Four feet on the two pairs of level rail segments.
+        for(y=[-36,11]) {
+            translate([half_w,y,-base]) cube([shoulder_x-half_w,10,base]);
+            translate([half_w,y,0]) cube([lip_x-half_w,10,base]);
+        }
+        // Locate fore/aft in the existing asymmetric side openings.
+        translate([half_w,-20.4,-base]) cube([lip_x-half_w,25,base]);
     }
 }
 
@@ -130,6 +159,7 @@ module jaw_calibration_coupon() {
 }
 
 if(part == "battery_boost_tray") battery_boost_tray();
+else if(part == "battery_saddle_gauge") battery_saddle_gauge();
 else if(part == "dock_contact_recess_gauge") dock_contact_recess_gauge();
 else if(part == "jaw_calibration_coupon") jaw_calibration_coupon();
 else assert(false,"Unknown printable fit gauge");

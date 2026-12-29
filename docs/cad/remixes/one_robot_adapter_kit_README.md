@@ -11,7 +11,7 @@ uv run --project code --no-sync python code/scripts/export_fit_kit.py
 
 This renders seven adapter candidates including the rectangular speaker front to
 `docs/cad/remixes/adapter_stls/` for the Fusion scaffold and the
-current **16** provisional fit references across
+current **17** provisional fit references across
 `docs/cad/remixes/fit_stls/` and `docs/cad/remixes/dock_stls/`. Each STL is exported in binary
 format (repeatable on the same OpenSCAD build and platform, not guaranteed
 byte-identical across different OpenSCAD versions), checked for nonzero triangles and exact file length, and listed in
@@ -41,12 +41,13 @@ identities, duplicate JSON keys and nonfinite manifest numbers. When the origina
 compares the exported battery tray against that source chassis outer footprint.
 The current 107.6 × 40.6 mm tray includes two 8 mm mounting tabs.
 Its span exceeds the stepper chassis outer diagonal of 103.892 mm.
-No flat rotation fits inside this reference footprint. The 91.6 mm
-dimension on the paper drawing covers only the tray walls. Preserve
-the original mesh and protection hardware. Check an external mount
-or a larger chassis against wheel travel, cable exit, dock and servo
-sweep before printing an assembly. A passing mesh check covers
-geometry and source consistency only.
+No flat rotation fits inside this reference footprint. The alternative
+[rail saddle](../FUSION_ONE_ROBOT_ASSEMBLY.md#trial-saddle-on-the-unmodified-stepper-chassis)
+keeps the 91.6 mm wall span. Its feet sit on the original top rails while
+the ends extend 2.703 mm beyond the shell on each side. It has no retention.
+Use the manifest's `saddle_trial` dimensions for the unpowered comparison.
+The A4 power page still depicts the original end tabs. Keep physical fit,
+the complete power stack and purchase approval open.
 
 Source [one_robot_adapter_kit.scad](one_robot_adapter_kit.scad) is original CC0 parametric geometry. It can produce **seven** separate provisional parts:
 
@@ -62,15 +63,16 @@ Source [one_robot_adapter_kit.scad](one_robot_adapter_kit.scad) is original CC0 
 
 ### Complete provisional fit-reference inventory
 
-The exporter produces the following 16 additional individual STLs (13 in
+The exporter produces the following 17 additional individual STLs (14 in
 `fit_stls/` and three in `dock_stls/`). Together with the seven adapters above,
-this is the complete 23-file STL inventory. All are provisional; none is
+this is the complete 24-file STL inventory. All are provisional and none is
 approved for permanent installation. The combined `mg90s_four_cup_layout`
 SCAD selector is a manual layout only, not an exported STL.
 
 | Exported path (relative to `docs/cad/remixes/`) | Provisional use |
 | --- | --- |
 | `fit_stls/battery_boost_tray.stl` | Protected pack body only |
+| `fit_stls/battery_saddle_gauge.stl` | External top-rail alternative for an inert pack dummy |
 | `fit_stls/dock_contact_recess_gauge.stl` | Unpowered dummy contact pocket |
 | `fit_stls/jaw_calibration_coupon.stl` | Jaw calibration reference |
 | `fit_stls/speaker_rect_fit_gauge.stl` | Rectangular speaker pocket |
@@ -149,7 +151,7 @@ python3 docs/cad/remixes/print_2d_fit_templates.py --output /tmp/desk-robot-pape
 | `dock_guide_reference_A4.svg` | Dock rail geometry |
 | `power_reference_A4.svg` | Protected pack body |
 
-These five SVG overlays are separate from the 23 STL candidates and are
+These five SVG overlays are separate from the 24 STL candidates and are
 produced by the paper template generator, not the STL exporter.
 
 Print at **100% actual size**, with any fit-to-page scaling turned off, and
@@ -199,7 +201,7 @@ gates remain mandatory.
 
 ## Fusion assembly scaffold
 
-New [fusion_assembly_scaffold.py](fusion_assembly_scaffold.py) is a **Fusion GUI script**, not a generic system Python command. Place it within your cloned repository at `docs/cad/remixes/` and unzip the adapter STLs into `docs/cad/remixes/adapter_stls/`. Run in **Fusion > Utilities > Scripts and Add-Ins**. It creates a NEW direct design and stages **12 saved original STLs, up to seven adapters, and up to 16 provisional dock, battery, contact, jaw, speaker, and sensor fit references** as individually named components, interpreting unitless STL coordinates as millimeters. Generate the optional references with `python3 code/scripts/export_fit_kit.py` first. Missing original licensed meshes fail the import; missing optional fit references are omitted, not invented. It deliberately does **not** guess mesh transforms, join tracks, install a battery, make an electrical connector, or create joints. Ground/Align/Joint/Interference remains necessary after real measurements. Source and manifest are syntax checked, but Fusion GUI execution is not available in CI. See [Autodesk MeshBodies.add documentation](https://help.autodesk.com/cloudhelp/ENU/Fusion-360-API/files/fusion_MeshBodies_add.htm).
+New [fusion_assembly_scaffold.py](fusion_assembly_scaffold.py) is a **Fusion GUI script**, not a generic system Python command. Place it within your cloned repository at `docs/cad/remixes/` and unzip the adapter STLs into `docs/cad/remixes/adapter_stls/`. Run in **Fusion > Utilities > Scripts and Add-Ins**. It creates a NEW direct design and stages **12 saved original STLs, up to seven adapters, and up to 17 provisional dock, battery, contact, jaw, speaker, and sensor fit references** as individually named components, interpreting unitless STL coordinates as millimeters. Generate the optional references with `python3 code/scripts/export_fit_kit.py` first. Missing original licensed meshes fail the import; missing optional fit references are omitted, not invented. It deliberately does **not** guess mesh transforms, join tracks, install a battery, make an electrical connector, or create joints. Ground/Align/Joint/Interference remains necessary after real measurements. Source and manifest are syntax checked, but Fusion GUI execution is not available in CI. See [Autodesk MeshBodies.add documentation](https://help.autodesk.com/cloudhelp/ENU/Fusion-360-API/files/fusion_MeshBodies_add.htm).
 
 
 ## Measured printer build volume screen

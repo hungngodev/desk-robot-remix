@@ -357,6 +357,59 @@ bend radius, battery removal, crash protection, track/servo swept space
 and real protected charger/boost dimensions. A passing outer bounding
 box is never proof of interior fit or charging acceptance.
 
+### Trial saddle on the unmodified stepper chassis
+
+Use the exported `fit_stls/battery_saddle_gauge.stl` for a **stationary,
+unpowered dummy trial only**. It exchanges both end tabs for four feet
+and two locating keys. Gravity seats the gauge. Nothing locks it down.
+The common tray keeps the 2.8 mm floor, 2.4 mm walls, strap slots and
+86 × 35 × 14 mm allowance. With 0.4 mm XY clearance per side the open
+pocket measures 86.8 × 35.8 × 14 mm. The LPHD7430085 reference body is
+86 × 30 × 7.4 mm before leads.
+
+1. In an isolated comparison, hide the original end-tab tray. Leave the
+   saddle in its native coordinates. Translate the native chassis mesh by
+   `source_chassis_battery_footprint.saddle_trial.chassis_translation_mm`
+   from the verified manifest, approximately (0, 249.484421, −26.588383) mm.
+   This centers its XY bounds and puts the highest rail at Z = 0. The long
+   axis is source Y here. Register the pair together to the vehicle frame.
+2. Check both sides at |X| = 27.2 mm, Y = −31 and +16 mm. Each foot
+   overlaps a nominal 2.4 × 10 mm strip of top rail. The locating keys
+   enter the side openings at Y = −20.4 to +4.6 mm. The floor sits 2.8 mm
+   below the rails, the rim 14 mm above. Center an inert body at (0, 0, 3.7)
+   mm. Even centered, its ends sit only about 0.097 mm inside the outer
+   chassis limits. No connector or strain relief has been fitted.
+3. Read `below_rail_projection_gap_mm` in the same record. For straight
+   insertion the exporter clips the source facets at the floor bottom and
+   the saddle facets below the feet. It compares their projected XY boxes.
+   Current separation is about 0.60 mm. A zero result flags possible contact.
+   The source has degenerate triangles, so this checks only recorded faces.
+   The CAD tests sample all four opposed faces within 0.001 mm of the rail
+   plane and flag a +1 mm shift along either X or Y. These are digital checks.
+
+For a local OpenSCAD preview after export, use these paths relative to
+`docs/cad/remixes/`. Refresh the translation from the manifest if the source
+changes. Keep the meshes separate.
+
+```scad
+color("CadetBlue") translate([0, 249.484421, -26.588383])
+    import("../originals/smars-stepper/SMARS_2BJY8-Chassis.stl");
+color("Goldenrod") import("fit_stls/battery_saddle_gauge.stl");
+color("Ivory") translate([-15, -43, 0]) cube([30, 86, 7.4]);
+```
+
+| Packaging choice | Dimensional consequence before wiring or protection clearances |
+| --- | --- |
+| External saddle | 56.8 × 91.6 × 16.8 mm in source XYZ. Each end overhangs 2.703 mm. Recheck the jaw, dock stop and head bridge. |
+| Larger body with the original end tabs | Reserve at least 40.6 × 107.6 × 16.8 mm of clear space in this orientation. The current outer length falls short by 21.406 mm even before shell walls. |
+| Shorter pack without end tabs | At most 80.594 mm body length along Y using the same walls and XY allowance, even assuming the whole outer length were free. No equally rated protected replacement is established. |
+
+Keep purchase and assembly on hold. Record actual seating, slip and access
+in the [measurement sheet](FUSION_MEASUREMENT_SHEET.md). Resolve retention,
+impact protection, cable bends, motor and lift sweeps, all eight sightlines,
+dock seating, service access and [loaded stability](#loaded-whole-robot-static-stability-screen)
+with the complete protected stack before selecting a design.
+
 ## Measurements that remain necessary
 
 These are the last actual physical design inputs, not missing theoretical

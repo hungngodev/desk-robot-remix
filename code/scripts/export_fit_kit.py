@@ -19,7 +19,7 @@ from hashlib import sha256
 from math import hypot, isfinite, ldexp
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
-from struct import unpack_from
+from struct import iter_unpack, unpack_from
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "code/laptop/src"))
@@ -37,7 +37,7 @@ ADAPTERS = (
 # as trial-only aperture/pocket fit references rather than retained mounts.
 REFERENCE_ONLY_ADAPTERS = ("tof_adjustable", "fsr_jaw_pocket")
 GAUGES = (
-    "battery_boost_tray", "dock_contact_recess_gauge",
+    "battery_boost_tray", "battery_saddle_gauge", "dock_contact_recess_gauge",
     "jaw_calibration_coupon",
 )
 SPEAKER_FITS = ("speaker_rect_fit_gauge",
@@ -78,6 +78,7 @@ POWER_FIT_SCOPE = {
     # Historical generated filename retained for compatibility.
     # The geometry currently represents the protected pack body only.
     "part": "battery_boost_tray",
+    "alternative_body_gauge": "battery_saddle_gauge",
     "protected_pack_body_only": True,
     "includes_connector_and_leads": False,
     "includes_charger": False,
@@ -319,6 +320,60 @@ def mesh_self_intersections(path: Path) -> list[tuple[int, int]]:
     return hits
 
 
+def _clipped_xy_boxes(mesh: Path, origin: tuple, *, above: bool) -> list:
+    """Project each facet after clipping at the specified horizontal plane.
+
+    Keep the shell at/above the saddle bottom, or the saddle strictly below
+    the rail tops. The four intended bearing faces lie on the excluded plane.
+    Clipping edges matters where the side openings taper through the band.
+    """
+    x0, y0, plane = origin
+    sign = 1 if above else -1
+    boxes = []
+    for face in iter_unpack("<12fH", mesh.read_bytes()[84:]):
+        points = [(face[i] - x0, face[i + 1] - y0, sign * (face[i + 2] - plane))
+                  for i in (3, 6, 9)]
+        furthest = max(p[2] for p in points)
+        if furthest < 0 or (not above and furthest == 0):
+            continue
+        border = [(x, y) for x, y, distance in points if distance >= 0]
+        for a, b in zip(points, points[1:] + points[:1], strict=True):
+            if a[2] * b[2] < 0:
+                t = a[2] / (a[2] - b[2])
+                border.append((a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])))
+        xs, ys = zip(*border, strict=True)
+        boxes.append((min(xs), min(ys), max(xs), max(ys)))
+    return boxes
+
+
+def _saddle_screen(chassis: Path, saddle: Path, chassis_bounds: dict) -> dict:
+    """Bound a vertical insertion against source facets, without assuming a solid STL."""
+    lo, hi = chassis_bounds["minimum_mm"], chassis_bounds["maximum_mm"]
+    cx, cy = (lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2
+    bounds = mesh_bounds_mm(saddle, rounded=False)
+    bottom, top = bounds["minimum_mm"], bounds["maximum_mm"]
+    if not bottom[2] < 0 < top[2]:
+        raise ValueError("Saddle must straddle its rail datum")
+    rails = _clipped_xy_boxes(chassis, (cx, cy, hi[2] + bottom[2]), above=True)
+    guides = _clipped_xy_boxes(saddle, (0, 0, 0), above=False)
+    # A separating X or Y interval gives a conservative projected gap.
+    # Zero includes potential overlaps. Never infer solid or assembly fit.
+    gap = min(
+        max(0.0, a[0] - b[2], b[0] - a[2], a[1] - b[3], b[1] - a[3])
+        for a in rails for b in guides
+    )
+    return {
+        "chassis_translation_mm": [-cx, -cy, -hi[2]],
+        "saddle_xyz_mm": [round(v, 3) for v in bounds["dimensions_mm"]],
+        "y_overhang_minus_plus_mm": [
+            round(max(0.0, lo[1] - cy - bottom[1]), 3),
+            round(max(0.0, top[1] - (hi[1] - cy)), 3),
+        ],
+        "below_rail_projection_gap_mm": round(gap, 6),
+        "retention_verified": False,
+    }
+
+
 def reference_body_footprint_screen(root: Path, output: Path) -> dict:
     """Screen flat tray orientation against a source chassis outer footprint.
 
@@ -341,7 +396,8 @@ def reference_body_footprint_screen(root: Path, output: Path) -> dict:
         result["flat_tray_any_yaw_impossible"] = None
         return result
     # Rounded report dimensions can reverse near-boundary comparisons.
-    body = mesh_bounds_mm(chassis, rounded=False)["dimensions_mm"][:2]
+    chassis_bounds = mesh_bounds_mm(chassis, rounded=False)
+    body = chassis_bounds["dimensions_mm"][:2]
     tray = mesh_bounds_mm(candidate, rounded=False)["dimensions_mm"][:2]
     fits = ((tray[0] <= body[0] and tray[1] <= body[1])
             or (tray[0] <= body[1] and tray[1] <= body[0]))
@@ -358,6 +414,9 @@ def reference_body_footprint_screen(root: Path, output: Path) -> dict:
         "chassis_outer_xy_diagonal_mm": round(outer_diagonal, 3),
         "flat_tray_any_yaw_impossible": flat_yaw_impossible,
         "axis_aligned_packaging_possible": fits,
+        "saddle_trial": _saddle_screen(
+            chassis, output / "fit_stls/battery_saddle_gauge.stl", chassis_bounds,
+        ),
     })
     return result
 
