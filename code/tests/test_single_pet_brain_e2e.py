@@ -35,6 +35,7 @@ from desk_robot.proactive_brain import (
 )
 from desk_robot.simulator import SimulatedChat, SimulatedSpeaker
 from desk_robot.speech_adapters import OllamaChat
+from standing_cue_fixture import match_stored_standing_cue, seed_witness
 
 
 def _make_settings(tmp_path, *, endpoint_url: str | None = None, api_format: str = "ollama"):
@@ -663,8 +664,8 @@ async def test_live_standing_intent_cas_delivery_once_and_no_retrigger(tmp_path)
 
     # Unrelated / substring-only cue must not match.
     assert (
-        await pet._match_and_deliver_standing_intents(
-            "robot-01", "keyboard on desk", now=now_wall,
+        await match_stored_standing_cue(
+            pet,             "robot-01", "keyboard on desk", now=now_wall,
         )
         == []
     )
@@ -673,8 +674,8 @@ async def test_live_standing_intent_cas_delivery_once_and_no_retrigger(tmp_path)
     # Quiet blocks dispatch and releases the CAS claim back to 'armed'.
     await pet.set_quiet("robot-01", True)
     assert (
-        await pet._match_and_deliver_standing_intents(
-            "robot-01", "I see red keys near the mug", now=now_wall,
+        await match_stored_standing_cue(
+            pet,             "robot-01", "I see red keys near the mug", now=now_wall,
         )
         == []
     )
@@ -683,8 +684,8 @@ async def test_live_standing_intent_cas_delivery_once_and_no_retrigger(tmp_path)
 
     # Unquiet -> matching observation claims, delivers once, transitions to 'delivered'.
     await pet.set_quiet("robot-01", False)
-    delivered = await pet._match_and_deliver_standing_intents(
-        "robot-01", "I see red keys near the mug", now=now_wall,
+    delivered = await match_stored_standing_cue(
+        pet,         "robot-01", "I see red keys near the mug", now=now_wall,
     )
     assert delivered == [intent.id]
     assert store.get_standing_intent(intent.id).state == "delivered"
@@ -692,8 +693,8 @@ async def test_live_standing_intent_cas_delivery_once_and_no_retrigger(tmp_path)
 
     # Repeated identical sighting while keys stay visible never re-triggers.
     assert (
-        await pet._match_and_deliver_standing_intents(
-            "robot-01", "I see red keys near the mug", now=now_wall + 5.0,
+        await match_stored_standing_cue(
+            pet,             "robot-01", "I see red keys near the mug", now=now_wall + 5.0,
         )
         == []
     )
@@ -709,8 +710,8 @@ async def test_live_standing_intent_cas_delivery_once_and_no_retrigger(tmp_path)
 
     convo.say_proactive = _boom  # type: ignore[method-assign]
     assert (
-        await pet._match_and_deliver_standing_intents(
-            "robot-01", "charger cable visible", now=now_wall,
+        await match_stored_standing_cue(
+            pet,             "robot-01", "charger cable visible", now=now_wall,
         )
         == []
     )
@@ -882,7 +883,7 @@ async def test_standing_intent_deadline_rechecked_after_blocking_prior_send(tmp_
         return True
 
     convo.say_proactive = _slow_say  # type: ignore[method-assign]
-    delivered = await pet._match_and_deliver_standing_intents("robot-01", "red keys on desk")
+    delivered = await match_stored_standing_cue(pet, "robot-01", "red keys on desk")
     assert delivered == [first.id]
     assert store.get_standing_intent(first.id).state == "delivered"
     assert store.get_standing_intent(second.id).state == "armed"
@@ -1002,7 +1003,8 @@ async def test_ambiguous_standing_intent_checks_in_at_most_once_across_restart(t
     intent = store1.create_standing_intent(
         "robot-01", "observation", "keys", "Pack your keys!",
     )
-    claimed = store1.claim_standing_intent(intent, "att-1")
+    source = seed_witness(store1, intent.robot_id, "keys on desk")
+    claimed = store1.claim_standing_intent(intent, "att-1", source=source)
     assert claimed is not None
     assert store1.mark_standing_intent_ambiguous(claimed) is not None
 
