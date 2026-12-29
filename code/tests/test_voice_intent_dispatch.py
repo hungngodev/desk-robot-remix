@@ -77,8 +77,12 @@ def test_terminal_vietnamese_vocative_respects_read_owner(intents, question, exp
 def test_terminal_vocative_without_verified_owner_does_not_route(intents):
     question = "Could you check your battery, Pip ơi?"
     assert intents.native_readonly_request(question, fleet_names=("Pip", "Dot")) is None
-    assert intents.native_readonly_requests(question, fleet_names=("Pip", "Dot")) == ()
-    assert intents.native_readonly_requests(question, robot_name="Pip", fleet_names=None) == ()
+    assert intents.native_readonly_requests_with_capacity(
+        question, fleet_names=("Pip", "Dot"),
+    ).requests == ()
+    assert intents.native_readonly_requests_with_capacity(
+        question, robot_name="Pip", fleet_names=None,
+    ).requests == ()
     assert intents.native_readonly_request(question) == ("power-status", {})
 
 
@@ -165,10 +169,10 @@ def test_stop_mentions_preserve_explicit_observation_and_memory(intents):
     assert intents.native_readonly_request(memory) == (
         "voice-context", {"question": memory},
     )
-    assert intents.native_readonly_requests("Stop talking and check your battery") == (
-        ("power-status", {}),
-    )
-    assert intents.native_readonly_requests("Come here") == ()
+    assert intents.native_readonly_requests_with_capacity(
+        "Stop talking and check your battery",
+    ).requests == (("power-status", {}),)
+    assert intents.native_readonly_requests_with_capacity("Come here").requests == ()
 
 
 def test_native_grounded_fact_preserves_blocked_host_stop_state_only(intents):

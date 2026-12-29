@@ -1132,8 +1132,10 @@ async def test_native_pickup_job_failure_is_not_a_lookup_failure(
     monkeypatch.setattr(bridge_tools.httpx, "AsyncClient", lambda **kwargs:
                         original(transport=httpx.MockTransport(handler), **kwargs))
     question = "Is the pickup job done" + (", and what just happened?" if compound else "?")
+    batch = native.native_readonly_requests_with_capacity(question)
+    assert not batch.over_capacity and batch.replacement is None
     facts = await session._run_readonly_batch([
-        (route, payload, 0, 0) for route, payload in native.native_readonly_requests(question)
+        (route, payload, 0, 0) for route, payload in batch.requests
     ])
     assert calls.count(("GET", "/v1/robots/robot-01/jobs/latest-pickup")) == 1
     assert len(calls) == (2 if compound else 1)

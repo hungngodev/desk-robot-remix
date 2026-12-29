@@ -129,7 +129,10 @@ def test_native_voice_intents_are_one_pure_shared_module(native):
     import desk_robot_voice_intents as intents
 
     assert module.native_readonly_request is intents.native_readonly_request
-    assert module.native_readonly_requests is intents.native_readonly_requests
+    assert (
+        module.native_readonly_requests_with_capacity
+        is intents.native_readonly_requests_with_capacity
+    )
     assert module.native_grounded_fact is intents.native_grounded_fact
     assert module._advice_only_request is intents._advice_only_request
     assert module.native_readonly_request("How do I charge a battery?") is None
@@ -137,9 +140,11 @@ def test_native_voice_intents_are_one_pure_shared_module(native):
         "power-status", {},
     )
     assert module.native_readonly_request("What color is this mug?")[0] == "look"
-    assert set(route for route, _ in module.native_readonly_requests(
+    batch = module.native_readonly_requests_with_capacity(
         "Look at my desk, and check your battery"
-    )) == {"look", "power-status"}
+    )
+    assert {route for route, _ in batch.requests} == {"look", "power-status"}
+    assert not batch.over_capacity and batch.replacement is None
 
 
 def healthy_session(model="openbmb/MiniCPM-o-4_5"):
@@ -3849,7 +3854,7 @@ def test_native_compound_speech_dispatches_only_explicit_readonly_tools(
     native, spoken, routes,
 ):
     module, _ = native
-    selected = module.native_readonly_requests(spoken)
+    selected = module.native_readonly_requests_with_capacity(spoken).requests
     assert tuple(route for route, _ in selected) == routes
     assert len(selected) <= 3
     assert all(route not in ("pickup", "stop", "move", "charge") for route in routes)
@@ -3951,7 +3956,7 @@ def test_native_compound_clauses_preserve_multi_object_questions(
     native, spoken, routes, visual_question,
 ):
     module, _ = native
-    requests = module.native_readonly_requests(spoken)
+    requests = module.native_readonly_requests_with_capacity(spoken).requests
     assert tuple(route for route, _ in requests) == routes
     if visual_question is not None:
         assert dict(requests)["look"]["question"] == visual_question
@@ -3961,20 +3966,21 @@ def test_native_long_natural_asr_uses_only_explicit_final_readonly_question(nati
     module, _ = native
     introduction = ("I was working on my robot and noticed some keys. " * 12)
     assert len(introduction) > 280
-    requests = module.native_readonly_requests(
+    batch = module.native_readonly_requests_with_capacity(
         introduction + "Can you look around and check your battery status?"
     )
-    assert [route for route, _ in requests] == ["look", "power-status"]
-    assert requests[0][1]["question"] == "Can you look around"
-    assert module.native_readonly_requests(
+    assert [route for route, _ in batch.requests] == ["look", "power-status"]
+    assert batch.requests[0][1]["question"] == "Can you look around"
+    assert not batch.over_capacity and batch.replacement is None
+    assert module.native_readonly_requests_with_capacity(
         introduction + "Could you drive to the charger?"
-    ) == ()
-    assert module.native_readonly_requests(
+    ).requests == ()
+    assert module.native_readonly_requests_with_capacity(
         "I have been explaining my thoughts without a clear question " * 8
-    ) == ()
-    assert module.native_readonly_requests(
+    ).requests == ()
+    assert module.native_readonly_requests_with_capacity(
         ("A long spoken message. " * 120) + "Look at the desk?"
-    ) == ()  # Over 2400 ASR characters must not enter any tool.
+    ).requests == ()  # Over 2400 ASR characters must not enter any tool.
 
 
 @pytest.mark.parametrize(("spoken", "route"), [
@@ -11897,7 +11903,6 @@ def test_native_four_distinct_readonly_requests_report_cap_without_silent_drop(n
     assert [route for route, _ in selected] == [
         "look", "power-status", "aux-status",
     ]
-    assert module.native_readonly_requests(transcript) == selected
     counted, overflow, _ = module.native_readonly_requests_with_capacity(
         "Check your battery, check the humidity, check your status and count the mugs on my desk"
     )
@@ -11966,8 +11971,6 @@ def test_long_asr_with_prior_distinct_read_does_not_silently_drop_earlier_questi
     )
     assert [route for route, _ in requests] == ["power-status"]
     assert incomplete is True
-    # Older callers still receive the same conservative final-question route.
-    assert module.native_readonly_requests(transcript) == requests
 
     advice = (
         "How do I organize a Python program? " + unrelated_context

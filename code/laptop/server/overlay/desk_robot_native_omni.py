@@ -106,9 +106,6 @@ from desk_robot_voice_intents import (
 from desk_robot_voice_intents import (
     native_readonly_request as native_readonly_request,
 )
-from desk_robot_voice_intents import (
-    native_readonly_requests as native_readonly_requests,
-)
 
 # The host test environment installs the Mac package; the isolated pinned
 # Xiaozhi server instead receives desk_robot_omni_wire.py from install_overlay.

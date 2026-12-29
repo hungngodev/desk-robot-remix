@@ -67,7 +67,9 @@ def test_natural_polite_memory_questions_reuse_existing_scoped_tool():
     for words in topical:
         route = module.native_readonly_request(words)
         assert route == ("voice-context", {"question": words})
-        assert module.native_readonly_requests(words) == (route,)
+        batch = module.native_readonly_requests_with_capacity(words)
+        assert batch.requests == (route,)
+        assert not batch.over_capacity and batch.replacement is None
 
     for words in (
         "Please tell me what you remember?",
