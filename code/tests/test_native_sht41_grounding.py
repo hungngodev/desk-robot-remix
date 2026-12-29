@@ -391,7 +391,8 @@ async def test_native_signed_sht41_freshness(tmp_path, monkeypatch, native, stag
             assert session._live_transcript_enabled and session._mac_context_verified
 
             @asynccontextmanager
-            async def client():
+            async def client(*, trace_configs):
+                assert len(trace_configs) == 1 and trace_configs[0].on_request_redirect
                 yield http
 
             monkeypatch.setattr(module.aiohttp, "ClientSession", client)

@@ -160,6 +160,18 @@ def _pet_coordinator_url(robot: str, route: str) -> str:
     return f"{coordinator_base_url()}/v1/pet/{robot}/{route}"
 
 
+def _native_http_session() -> aiohttp.ClientSession:
+    """Keep selected model and Mac endpoints from redirecting their authority."""
+    trace = aiohttp.TraceConfig()
+
+    async def reject_redirect(_session, _context, params: aiohttp.TraceRequestRedirectParams):
+        params.response.close()
+        raise aiohttp.ClientConnectionError("Native endpoint redirect refused")
+
+    trace.on_request_redirect.append(reject_redirect)
+    return aiohttp.ClientSession(trace_configs=[trace])
+
+
 async def _send_checked_tts_stop(
     lock: asyncio.Lock,
     conn,
@@ -2724,7 +2736,7 @@ class NativeOmniSession:
                         and self._tool_answer_started_turn != (epoch, request_turn)):
                     # Close collection before yielding to the sole synthesis task.
                     self._tool_answer_started_turn = (epoch, request_turn)
-                    async with aiohttp.ClientSession() as chat_http:
+                    async with _native_http_session() as chat_http:
                         # A human can barge while the SAME MiniCPM model is
                         # producing 24s of optional tool speech. The VAD owner
                         # must be able to cancel that HTTP, not just the Mac
@@ -4005,7 +4017,7 @@ class NativeOmniSession:
             if self.closed:
                 return  # Failed before startup; still run lease/registry cleanup.
             await self._retire_legacy_audio()
-            http = await stack.enter_async_context(aiohttp.ClientSession())
+            http = await stack.enter_async_context(_native_http_session())
             await self._load_private_persona(http)
             if not self._mac_context_verified:
                 raise RuntimeError(

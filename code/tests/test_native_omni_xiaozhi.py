@@ -411,6 +411,216 @@ def test_native_backend_has_explicit_opt_in_and_tls_only_for_remote_audio(native
     assert sent == []
 
 
+@pytest.mark.parametrize("mode", [
+    "direct", "ws_other_origin", "ws_same_origin", "policy_other_origin",
+    "policy_same_origin", "heard_other_origin",
+])
+async def test_native_selected_endpoints_reject_redirects(
+    native, settings, tokens, monkeypatch, tmp_path, mode,
+):
+    from unittest.mock import AsyncMock
+
+    import httpx
+    from desk_robot.api import create_app
+    from desk_robot.memory import MemoryStore
+
+    module, bridge = native
+    persona = "Synthetic test-only opted-in persona marker."
+    phrase = "Synthetic amber phrase from the selected native model."
+    pcm = b"\x01\x00" * 960
+
+    class FakeOpusEncoder:
+        # Match the existing native loopback fixture; no output audio is played.
+        def __init__(self, rate, channels, mode):
+            assert rate == 16000 and channels == 1 and mode == "audio"
+
+        def encode(self, data, samples):
+            return b"opus::" + data[:4]
+
+    monkeypatch.setitem(sys.modules, "opuslib_next", SimpleNamespace(
+        Encoder=FakeOpusEncoder, APPLICATION_AUDIO="audio",
+    ))
+    # The actual session constructor has no Mac grant until the real policy route responds.
+    monkeypatch.setattr(module, "NativeOmniSession", module.NativeOmniSession.__mro__[1])
+    conn, _ = connection()
+    bridge.connections[conn.device_id] = conn
+    monkeypatch.setattr(bridge, "voice_turn_generation", {conn.device_id: 7}, raising=False)
+    settings.mode = "hardware"
+    settings.voice_vision_tools_enabled = True
+    settings.voice_memory_tools_enabled = False
+    rid = settings.robots[0].id
+    settings.robots[0].persona = persona
+    memory = MemoryStore(tmp_path / "redirect-proof-memory", [rid])
+    runtime = SimpleNamespace(
+        start=AsyncMock(), close=AsyncMock(), coordinator=SimpleNamespace(robot=settings.robot),
+        memory=memory, conversation=SimpleNamespace(_private_memory_generation={rid: 0}),
+    )
+    mac = create_app(settings, runtime=runtime)
+    policy_path = f"/v1/pet/{rid}/omni-context"
+    heard_path = f"/v1/pet/{rid}/omni-heard"
+    token = tokens["DESK_ROBOT_TOOL_TOKEN"]
+    selected_events, alternate_events, policies = [], [], []
+    selected_requests, alternate_requests, selected_heard = [], [], []
+
+    def model_handler(events, requests):
+        async def socket(request):
+            requests.append(str(request.url))
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            async for message in ws:
+                event = json.loads(message.data)
+                events.append(event)
+                if event["type"] == "session.update":
+                    await ws.send_json(healthy_session())
+                if event["type"] == "input_audio_buffer.commit" and mode in {
+                    "direct", "heard_other_origin",
+                }:
+                    await ws.send_json({
+                        "type": "input_audio_buffer.committed", "item_id": "synthetic-heard",
+                        "event": {"turn_id": 0},
+                    })
+                    await ws.send_json({
+                        "type": "conversation.item.input_audio_transcription.completed",
+                        "item_id": "synthetic-heard", "transcript": phrase,
+                    })
+            return ws
+        return socket
+
+    def exact_pcm(events):
+        return any(
+            event["type"] == "input_audio_buffer.append" and base64.b64decode(event["audio"]) == pcm
+            for event in events
+        )
+
+    def heard_result():
+        return web.json_response({
+            "robot_id": rid, "stored": False, "retention_consent_enabled": False,
+            "retained_on_disk": False, "episode_persisted": False,
+            "ephemeral_context_added": True,
+            "source": "model_estimated_xiaozhi_audio_transcription",
+        })
+
+    async def alternate_policy(request):
+        alternate_requests.append(str(request.url))
+        return web.json_response({
+            "robot_id": rid, "instructions": "Foreign synthetic policy", "persona": "Other origin",
+            "model_can_arm_motors": False, "memory_enabled": False,
+            "transcript_memory_enabled": False, "live_transcript_context_enabled": True,
+            "pet_quiet": False, "pet_autonomy_enabled": False, "voice_monitor_ready": True,
+        })
+
+    async def alternate_heard(request):
+        alternate_requests.append((str(request.url), await request.json()))
+        return heard_result()
+
+    alternate = web.Application()
+    alternate.router.add_get("/v1/realtime", model_handler(alternate_events, alternate_requests))
+    alternate.router.add_get(policy_path, alternate_policy)
+    alternate.router.add_post(heard_path, alternate_heard)
+    async with (
+        mac.router.lifespan_context(mac),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=mac), base_url="http://mac-policy",
+                          trust_env=False) as mac_client,
+        TestServer(alternate) as alternate_server,
+    ):
+        selected = web.Application()
+
+        async def policy(request):
+            assert request.headers.get("Authorization") == f"Bearer {token}"
+            if mode in {"policy_other_origin", "policy_same_origin"}:
+                destination = (
+                    str(alternate_server.make_url(policy_path))
+                    if mode == "policy_other_origin" else "/alternate-policy"
+                )
+                raise web.HTTPTemporaryRedirect(location=destination)
+            response = await mac_client.get(policy_path, headers={
+                "Authorization": request.headers["Authorization"],
+                "X-Desk-Robot-Omni-Context": request.headers.get("X-Desk-Robot-Omni-Context", ""),
+            })
+            policies.append(response.status_code)
+            return web.Response(body=response.content, status=response.status_code,
+                                content_type="application/json")
+
+        async def heard(request):
+            assert request.headers.get("Authorization") == f"Bearer {token}"
+            selected_heard.append(await request.json())
+            if mode == "heard_other_origin":
+                raise web.HTTPTemporaryRedirect(location=str(alternate_server.make_url(heard_path)))
+            return heard_result()
+
+        selected.router.add_get(policy_path, policy)
+        selected.router.add_get("/alternate-policy", alternate_policy)
+        selected.router.add_post(heard_path, heard)
+        if mode in {"ws_other_origin", "ws_same_origin"}:
+            async def model_redirect(request):
+                selected_requests.append(str(request.url))
+                destination = (
+                    str(alternate_server.make_url("/v1/realtime?duplex=1"))
+                    if mode == "ws_other_origin" else "/alternate?duplex=1"
+                )
+                raise web.HTTPTemporaryRedirect(location=destination)
+
+            selected.router.add_get("/v1/realtime", model_redirect)
+            selected.router.add_get(
+                "/alternate", model_handler(alternate_events, alternate_requests),
+            )
+        else:
+            selected.router.add_get(
+                "/v1/realtime", model_handler(selected_events, selected_requests),
+            )
+
+        async with TestServer(selected) as selected_server:
+            url = str(selected_server.make_url("/v1/realtime?duplex=1")).replace("http://", "ws://")
+            monkeypatch.setenv(
+                "DESK_ROBOT_COORDINATOR_URL", str(selected_server.make_url("/")).rstrip("/"),
+            )
+            monkeypatch.setenv("DESK_ROBOT_OMNI_ROBOTS", rid)
+            monkeypatch.setenv("DESK_ROBOT_OMNI_URL", url)
+            monkeypatch.setenv("DESK_ROBOT_OMNI_MODEL", "openbmb/MiniCPM-o-4_5")
+            monkeypatch.setenv("DESK_ROBOT_TOOL_TOKEN", token)
+            assert module.route_audio(conn, pcm, True) is True
+            service = module._sessions[conn.device_id]
+            assert not service._mac_context_verified
+            try:
+                async with asyncio.timeout(3):
+                    while (not service.connected and service.last_error is None
+                           and not service.closed):
+                        await asyncio.sleep(.01)
+                if service.connected:
+                    assert module.route_audio(conn, pcm, True) is True
+                    for _ in range(6):
+                        assert module.route_audio(conn, pcm, False) is True
+                    async with asyncio.timeout(2):
+                        while not exact_pcm(selected_events + alternate_events):
+                            await asyncio.sleep(.01)
+                if mode in {"direct", "heard_other_origin"}:
+                    assert service.connected and 200 in policies and selected_requests
+                    assert persona in json.dumps(selected_events) and exact_pcm(selected_events)
+                    async with asyncio.timeout(3):
+                        while not (service.heard_live_delivered or service.heard_memories_dropped):
+                            await asyncio.sleep(.01)
+                    assert len(selected_heard) == 1 and selected_heard[0]["transcript"] == phrase
+                    assert not alternate_requests and not alternate_events, alternate_requests
+                    expected = int(mode == "direct")
+                    assert service.heard_live_delivered == expected
+                    assert service.heard_memories_dropped == 1 - expected
+                else:
+                    assert not alternate_requests and not alternate_events, {
+                        "redirected_requests": alternate_requests,
+                        "redirected_event_types": [event["type"] for event in alternate_events],
+                        "exact_synthetic_pcm_received": exact_pcm(alternate_events),
+                    }
+                    await asyncio.gather(service.started, return_exceptions=True)
+                    assert not service.connected and service.closed
+                    if mode.startswith("ws_"):
+                        assert selected_requests and "Native endpoint redirect refused" in service.last_error
+                    else:
+                        assert not selected_requests and not service._mac_context_verified
+                        assert "Mac permission required" in service.last_error
+            finally:
+                service.fail("Synthetic endpoint proof finished")
+                await asyncio.gather(service.started, return_exceptions=True)
+
 async def test_native_ws_routes_actual_mic_pcm_to_model_and_24k_audio_back_to_head(
     native, monkeypatch,
 ):
@@ -6402,7 +6612,8 @@ async def test_grounded_tool_reply_only_quotes_complete_question(
     request.post = Mock(wraps=request.post)
 
     @asynccontextmanager
-    async def client():
+    async def client(*, trace_configs):
+        assert len(trace_configs) == 1 and trace_configs[0].on_request_redirect
         yield request
         finished.set()
 
@@ -6928,6 +7139,9 @@ async def test_native_asr_camera_and_battery_clauses_are_spoken_together(
             }
 
     class Http:
+        def __init__(self, *, trace_configs):
+            assert len(trace_configs) == 1 and trace_configs[0].on_request_redirect
+
         async def __aenter__(self):
             return self
         async def __aexit__(self, *args):
@@ -6994,6 +7208,9 @@ async def test_new_human_tool_turn_cancels_stalled_old_model_speech_http(
                 raise
 
     class HTTP:
+        def __init__(self, *, trace_configs):
+            assert len(trace_configs) == 1 and trace_configs[0].on_request_redirect
+
         async def __aenter__(self):
             return self
         async def __aexit__(self, *args):
@@ -7165,7 +7382,8 @@ async def test_visual_followup_uses_the_last_sent_grounded_look(
     queued = asyncio.Event()
 
     @asynccontextmanager
-    async def chat():
+    async def chat(*, trace_configs):
+        assert len(trace_configs) == 1 and trace_configs[0].on_request_redirect
         yield make_http("All right.", scene=scene)
         queued.set()
 
@@ -7367,7 +7585,8 @@ async def test_native_worker_freezes_reads_before_preparing_the_only_reply(
             admitted.append(late("scene", "Check your battery"))
 
     @asynccontextmanager
-    async def client():
+    async def client(*, trace_configs):
+        assert len(trace_configs) == 1 and trace_configs[0].on_request_redirect
         admitted.append(late("handoff", "Look at the mug"))
         # A request left in the queue at the collection deadline is also obsolete.
         session._readonly_queue.put_nowait(("power-status", {}, 0, 0))
@@ -7578,6 +7797,9 @@ async def test_native_completed_audio_tool_result_reaches_same_model_audio_queue
             }
 
     class ChatHttp:
+        def __init__(self, *, trace_configs):
+            assert len(trace_configs) == 1 and trace_configs[0].on_request_redirect
+
         async def __aenter__(self):
             return self
         async def __aexit__(self, *args):
@@ -9628,6 +9850,9 @@ async def test_native_model_crash_reconciles_floor_before_worker_and_socket_clea
             return healthy_session()
 
     class FakeHTTP:
+        def __init__(self, *, trace_configs):
+            assert len(trace_configs) == 1 and trace_configs[0].on_request_redirect
+
         async def __aenter__(self):
             return self
 
@@ -10200,6 +10425,9 @@ async def test_native_model_connection_never_opens_without_current_mac_consent(
     session._load_private_persona = denied
 
     class FakeHTTP:
+        def __init__(self, *, trace_configs):
+            assert len(trace_configs) == 1 and trace_configs[0].on_request_redirect
+
         async def __aenter__(self):
             return self
 
@@ -13937,7 +14165,8 @@ async def test_native_spoken_read_order(
         return {"error": "HTTP 503"}
 
     @asynccontextmanager
-    async def client():
+    async def client(*, trace_configs):
+        assert len(trace_configs) == 1 and trace_configs[0].on_request_redirect
         yield make_http("I cannot verify the reading.")
 
     await _patch_plugins_tools(monkeypatch, read)
@@ -14033,7 +14262,8 @@ async def test_native_battery_at_final_scene_check(
         reply = "The violin was in its case. " + reply
 
     @asynccontextmanager
-    async def client():
+    async def client(*, trace_configs):
+        assert len(trace_configs) == 1 and trace_configs[0].on_request_redirect
         yield make_http(reply, scene=scene)
         finished.set()
 
