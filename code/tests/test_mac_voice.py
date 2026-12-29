@@ -119,6 +119,203 @@ async def test_single_audio_owner_survives_tab_and_turn_changes(tmp_path, monkey
         assert speaker.output is None and rt.coordinator.voice_blocks_motion() is None
 
 
+async def test_current_mac_voice_synthesis_failure_vs_voluntary_silence(
+    tmp_path, monkeypatch, caplog,
+):
+    import logging
+
+    _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    settings.camera_enabled = False
+    settings.voice_vision_tools_enabled = False
+    app = create_app(settings)
+    commands, requests = [], []
+    played = asyncio.Queue()
+    voice_ready = False
+    pcm = b"\0\0" * 160
+    data = BytesIO()
+    with wave.open(data, "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", ""))
+        wav.writeframes(pcm)
+
+    def send(cmd):
+        commands.append(cmd)
+        if cmd["op"] == "play":
+            played.put_nowait(cmd)
+
+    async def service(request):
+        payload = json.loads(request.content)
+        if request.url.path == "/api/chat":
+            text = json.loads(payload["messages"][-1]["content"])["text"]
+            requests.append(("model", text))
+            if text == "Question while model service is unavailable.":
+                return httpx.Response(503, json={"error": "private fake model diagnostic"})
+            decision = (
+                {"action": "silence", "text": ""} if text == "No response needed."
+                else {"action": "speak", "text": "One local answer."}
+            )
+            return httpx.Response(200, json={"message": {"content": json.dumps(decision)}})
+        assert request.url.path == "/v1/audio/speech"
+        requests.append(("synthesis", payload["voice"]))
+        return httpx.Response(
+            200 if voice_ready else 404,
+            content=(
+                data.getvalue() if voice_ready else b'{"error":"private fake voice diagnostic"}'
+            ),
+        )
+
+    def relevant_warnings():
+        return [record.getMessage() for record in caplog.records if (
+            record.levelno >= logging.WARNING and record.name in {
+                "desk_robot.mac_voice", "desk_robot.simulator",
+                "desk_robot.pet_brain", "desk_robot.conversation",
+            }
+        )]
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.MockTransport(service), trust_env=False) as provider,
+    ):
+        rt = app.state.runtime
+        speaker = rt.conversation.speaker
+        rt.conversation.chat.client = speaker.client = provider
+        voice = MacVoice(rt, send)
+        voice.attach()
+        rid = voice.rid
+        epoch = commands[-1]["epoch"]
+        await voice.event(dict(event="mic", status="listening", epoch=epoch))
+        async def phrase(number, text):
+            await voice.event(dict(event="onset", phrase=number, epoch=epoch))
+            await voice.event(dict(event="words", phrase=number, epoch=epoch, text=text))
+
+        try:
+            caplog.clear()
+            await phrase(1, "No response needed.")
+            await asyncio.wait_for(voice.turn, 2)
+            assert relevant_warnings() == [] and played.empty()
+            assert speaker.last_playback_receipt_for(rid) is None
+
+            caplog.clear()
+            await phrase(2, "Question while model service is unavailable.")
+            await asyncio.wait_for(voice.turn, 2)
+            assert relevant_warnings() == [
+                "Pip could not finish the local voice turn. Check the model service."
+            ]
+            assert played.empty() and speaker.last_playback_receipt_for(rid) is None
+
+            caplog.clear()
+            await phrase(3, "Now answer when voice synthesis is unavailable.")
+            await asyncio.wait_for(voice.turn, 2)
+            assert requests[-1] == ("synthesis", settings.robots[0].voice)
+            receipt = speaker.last_playback_receipt_for(rid)
+            assert receipt.status == "aborted" and not receipt.confirmed
+            assert not speaker.audio_available and not speaker.spoken and played.empty()
+            assert rt.mac_mic == "listening"  # mic state, not provider readiness
+            outcomes = {r.event_id:r for r in rt.memory.list_outcomes(rid)}
+            assert outcomes[f"mac_{voice.owner}_1"].outcome == "silence"
+            assert outcomes[f"mac_{voice.owner}_3"].outcome == "suppressed"
+            failed_warnings = relevant_warnings()
+            assert failed_warnings == [
+                "Local voice synthesis unavailable. Check Kokoro and the selected voice. "
+                "Typed chat is still available."
+            ]
+
+            voice_ready = True
+            caplog.clear()
+            await phrase(4, "Try a fresh genuine request with the same voice.")
+            clip = await asyncio.wait_for(played.get(), 2)
+            assert base64.b64decode(clip["pcm"]) == pcm
+            assert speaker.audio_available and not speaker.last_playback_confirmed_for(rid)
+            await voice.event(dict(event="ended", id=clip["id"], played=True))
+            await asyncio.wait_for(voice.turn, 2)
+            assert speaker.last_playback_confirmed_for(rid)
+            assert len(speaker.spoken) == 1 and relevant_warnings() == []
+            outcomes = {r.event_id:r for r in rt.memory.list_outcomes(rid)}
+            assert outcomes[f"mac_{voice.owner}_4"].outcome == "spoken"
+            assert len([c for c in commands if c["op"] == "play"]) == 1
+            assert len(requests) == 6 and requests[-1] == (
+                "synthesis", settings.robots[0].voice,
+            )
+        finally:
+            await voice.close()
+
+@pytest.mark.parametrize("interrupt", ["mute", "timed_quiet"])
+async def test_retired_mac_synthesis_failure_is_not_a_current_warning(
+    tmp_path, monkeypatch, caplog, interrupt,
+):
+    op, _ = _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    app = create_app(settings)
+    commands = []
+    synth_started, synth_cancelled, release = (asyncio.Event() for _ in range(3))
+
+    async def service(request):
+        if request.url.path == "/api/chat":
+            return httpx.Response(200, json={"message": {"content": json.dumps({
+                "action": "speak", "text": "A reply from the older turn.",
+            })}})
+        assert request.url.path == "/v1/audio/speech"
+        synth_started.set()
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                # An adapter can finish an attempted HTTP request after its owner retired.
+                synth_cancelled.set()
+        return httpx.Response(404, json={"error": "late voice failure"})
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.MockTransport(service), trust_env=False) as local,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1",
+            trust_env=False,
+        ) as operator,
+    ):
+        rt = app.state.runtime
+        speaker = rt.conversation.speaker
+        rt.conversation.chat.client = speaker.client = local
+        voice = MacVoice(rt, commands.append)
+        voice.attach()
+        rid = voice.rid
+        epoch = commands[-1]["epoch"]
+        await voice.event(dict(event="mic", status="listening", epoch=epoch))
+        old = None
+        try:
+            await voice.event(dict(event="onset", phrase=1, epoch=epoch))
+            await voice.event(dict(event="words", phrase=1, epoch=epoch, text="Older reply."))
+            old = voice.turn
+            await asyncio.wait_for(synth_started.wait(), 2)
+            caplog.clear()
+            if interrupt == "mute":
+                muted = await operator.post(
+                    f"/v1/pet/{rid}/permissions", headers={"Authorization": f"Bearer {op}"},
+                    json={"mic_enabled": False},
+                )
+                assert muted.status_code == 200
+                assert not rt.virtual_media.status(rid)["mic_available"]
+            else:
+                await voice.event(dict(event="onset", phrase=2, epoch=epoch))
+                await voice.event(dict(
+                    event="words", phrase=2, epoch=epoch, text="Please be quiet for five minutes.",
+                ))
+                await asyncio.wait_for(voice.turn, 2)
+                assert rt.conversation.timed_quiet_active(rid)
+            await asyncio.wait_for(synth_cancelled.wait(), 2)
+            release.set()
+            await asyncio.gather(old, return_exceptions=True)
+            assert not any(c["op"] == "play" for c in commands)
+            assert not speaker.last_playback_confirmed_for(rid)
+            assert "Local voice synthesis unavailable" not in caplog.text
+        finally:
+            release.set()
+            if old is not None and not old.done():
+                await asyncio.gather(old, return_exceptions=True)
+            await voice.close()
+
+
 @pytest.mark.parametrize("loss", ["mute", "fault", "swap", "sleep", "quit", "stop"])
 async def test_mac_late_words_cannot_start_a_turn(tmp_path, monkeypatch, loss):
     _set_env_tokens(monkeypatch)
