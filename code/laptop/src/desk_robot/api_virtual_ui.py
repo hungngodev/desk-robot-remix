@@ -209,10 +209,19 @@ class _UIMediaAudioPayload(BaseModel):
     data_base64: str = Field(min_length=4, max_length=1_500_000)
 
 
-def _render_ui_html(robot_id: str, robot_name: str, csrf_token: str) -> str:
+def _render_ui_html(
+    robot_id: str, robot_name: str, csrf_token: str, *, mode: str, virtual_interactive: bool,
+) -> str:
     safe_id = html.escape(robot_id, quote=True)
     safe_name = html.escape(robot_name, quote=True)
     safe_csrf = html.escape(csrf_token, quote=True)
+    browser_mic = mode == "simulation" and virtual_interactive
+    permission_label = "Browser mic" if browser_mic else "Host audio cues"
+    browser_only = "" if browser_mic else " hidden disabled"
+    head_mic_status = (
+        '<span class="pill">Head microphone: status unavailable</span>'
+        if mode == "hardware" else ""
+    )
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -286,7 +295,8 @@ def _render_ui_html(robot_id: str, robot_name: str, csrf_token: str) -> str:
     <strong>Owner Controls &amp; Permissions</strong>
     <div class="row">
       <button id="camBtn" type="button">Camera</button>
-      <button id="micBtn" type="button">Mic</button>
+      <button id="micBtn" type="button">{permission_label}</button>
+      {head_mic_status}
       <button id="motionBtn" type="button">Motion</button>
       <button id="quietBtn" type="button">Quiet</button>
     </div>
@@ -300,7 +310,7 @@ def _render_ui_html(robot_id: str, robot_name: str, csrf_token: str) -> str:
     </div>
     <div class="row" id="indicators"></div>
     <div class="row">
-      <button id="browserMicBtn" type="button">Start Browser Mic</button>
+      <button id="browserMicBtn" type="button"{browser_only}>Start Browser Mic</button>
       <button id="browserCamBtn" type="button">Send Webcam Frame</button>
       <video id="webcamPreview" autoplay muted playsinline
              style="display:none;width:120px;border-radius:6px"></video>
@@ -389,10 +399,10 @@ def _render_ui_html(robot_id: str, robot_name: str, csrf_token: str) -> str:
     document.getElementById('jobLabel').textContent = `job: ${{st.job_state || 'idle'}}`;
     const m = st.media || {{}};
     document.getElementById('sourceSel').value = m.source || 'none';
-    const micOpen = micReady(m);
+    const micOpen = browserMic ? micReady(m) : m.mic_enabled;
     const pills = [
       ['cam', m.camera_enabled, m.camera_capture_active ? 'capturing' : 'idle'],
-      ['mic', micOpen, micOpen ? 'ready' : 'off'],
+      [browserMic ? 'browser mic' : 'host audio cues', micOpen, micOpen ? 'allowed' : 'off'],
       ['motion', st.motion_enabled, st.motion_enabled ? 'on' : 'off'],
       ['quiet', st.quiet, st.quiet ? 'quiet' : 'open'],
       ['vision', m.vision_available, m.vision_available ? 'ready' : 'off'],
@@ -403,6 +413,7 @@ def _render_ui_html(robot_id: str, robot_name: str, csrf_token: str) -> str:
   }}
 
   const micButton = document.getElementById('browserMicBtn');
+  const browserMic = !micButton.hidden;
   const video = document.getElementById('webcamPreview');
   let recognition = null, camera = null, playing = null;
   let cameraRequest = 0, refreshId = 0, turnId = 0;
@@ -604,8 +615,10 @@ def _render_ui_html(robot_id: str, robot_name: str, csrf_token: str) -> str:
   }});
   document.getElementById('micBtn').addEventListener('click', async () => {{
     if (micAdmission === 'changing' || !curState.media) return;
-    const next = micAdmission === 'closed' || !curState.media.mic_enabled
-      || (Number.isSafeInteger(micAdmission) && micAdmission !== curState.media.mic_epoch);
+    const next = !curState.media.mic_enabled || (browserMic && (
+      micAdmission === 'closed'
+      || (Number.isSafeInteger(micAdmission) && micAdmission !== curState.media.mic_epoch)
+    ));
     micAdmission = 'changing';
     stopMic();
     if (!previewTimer) renderState(curState);
@@ -613,8 +626,9 @@ def _render_ui_html(robot_id: str, robot_name: str, csrf_token: str) -> str:
       const {{ media }} = await postJson('/permissions', {{ mic_enabled: next }});
       const current = (await refresh())?.media;
       const epoch = media?.mic_epoch;
-      micAdmission = next && media?.mic_enabled === true && Number.isSafeInteger(epoch)
-        && epoch > 0 && current?.mic_epoch === epoch && current.mic_available
+      micAdmission = browserMic && next && media?.mic_enabled === true
+        && Number.isSafeInteger(epoch) && epoch > 0
+        && current?.mic_epoch === epoch && current.mic_available
         ? epoch : 'closed';
     }} catch (err) {{
       micAdmission = 'closed';
@@ -800,7 +814,10 @@ def register_virtual_ui_routes(
             set_cookie = False
         robot = _primary_robot()
         resp = HTMLResponse(
-            _render_ui_html(robot.id, robot.name, session.csrf_token),
+            _render_ui_html(
+                robot.id, robot.name, session.csrf_token,
+                mode=settings.mode, virtual_interactive=settings.virtual_interactive,
+            ),
             headers={"Cache-Control": "no-store"},
         )
         if set_cookie:
