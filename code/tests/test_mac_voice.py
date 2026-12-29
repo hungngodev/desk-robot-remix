@@ -10,10 +10,12 @@ from contextlib import asynccontextmanager
 from io import BytesIO
 from unittest.mock import AsyncMock
 
+import desk_robot.memory as memory_module
 import httpx
 import pytest
 from desk_robot.api import create_app
 from desk_robot.mac_voice import MacVoice, _device_session, build_helper
+from test_memory_tombstone_budget import read_fence
 from test_phase2_virtual_pet import _hold_permission_writer, _wait_for_permission_writes
 from test_phase7_virtual_sessions import _make_settings, _open_app, _set_env_tokens
 
@@ -320,6 +322,184 @@ async def test_retired_mac_synthesis_failure_is_not_a_current_warning(
             release.set()
             if old is not None and not old.done():
                 await asyncio.gather(old, return_exceptions=True)
+            await voice.close()
+
+
+@pytest.mark.parametrize("case", [
+    "positive_then_negative", "positive_then_positive", "manual_then_negative",
+    "sealed_speak", "sealed_silence", "reset",
+])
+async def test_native_outcome_style_requires_exact_confirmed_event(tmp_path, monkeypatch, case):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    monkeypatch.setattr(memory_module, "_MAX_DELETED_EPISODE_IDS", 2)
+    settings = _make_settings(tmp_path, two_pets=True)
+    settings.pet_autostart_enabled = False
+    settings.camera_enabled = False
+    app = create_app(settings)
+    rid, peer = "robot-01", "robot-02"
+    path = f"/v1/pet/{rid}"
+    plays = asyncio.Queue()
+    pcm = b"\x10\x00" * 320
+    audio = BytesIO()
+    with wave.open(audio, "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", ""))
+        wav.writeframes(pcm)
+    action = "silence" if case == "sealed_silence" else "speak"
+    reply_text = "The synthetic note is here." if action == "speak" else ""
+    request_paths = []
+
+    async def service(request):
+        request_paths.append(request.url.path)
+        if request.url.path == "/api/chat":
+            return httpx.Response(200, json={"message": {"content": json.dumps({
+                "action": action, "text": reply_text,
+            })}})
+        assert request.url.path == "/v1/audio/speech"
+        assert json.loads(request.content)["input"] == reply_text
+        return httpx.Response(200, content=audio.getvalue())
+
+    def send(command):
+        if command["op"] == "play":
+            plays.put_nowait(command)
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.MockTransport(service), trust_env=False) as provider,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://127.0.0.1",
+            headers={"Authorization": f"Bearer {token}"}, trust_env=False,
+        ) as user,
+    ):
+        rt = app.state.runtime
+        memory = rt.memory
+        speaker = rt.conversation.speaker
+        rt.conversation.chat.client = speaker.client = provider
+        voice = MacVoice(rt, send)
+        voice.attach()
+        pending = None
+        prefix = "exact-style-" + "x" * 70
+        first, second = prefix + "-a", prefix + "-b"
+        assert first[:64] == second[:64]
+        value = {"role": "human", "outcome": "spoken"}
+
+        def style(robot=rid):
+            return next(
+                (h for h in memory.list_habits(robot) if h.key == "last_response_style"), None,
+            )
+
+        async def post(route, data=None):
+            return (await user.post(route, json=data)).raise_for_status().json()
+
+        async def manual(robot=rid):
+            await post(f"/v1/pet/{robot}/habits", {
+                "key": "last_response_style", "value": value, "source": "manual",
+            })
+            return style(robot)
+
+        async def begin(event):
+            nonlocal pending
+            pending = asyncio.create_task(post(path + "/turn", {
+                "event_id": event, "text": "Please answer about the note.",
+            }))
+            if action == "silence":
+                return None
+            clip = await asyncio.wait_for(plays.get(), 3)
+            assert base64.b64decode(clip["pcm"]) == pcm
+            return clip
+
+        async def finish(clip, confirmed=True):
+            if clip is not None:
+                await voice.event({"event": "ended", "id": clip["id"], "played": confirmed})
+            answer = await asyncio.wait_for(pending, 4)
+            assert answer["action"] == action and answer["text"] == reply_text
+            assert speaker.last_playback_confirmed_for(rid) is (clip is not None and confirmed)
+            return answer
+
+        def outcomes(event):
+            return [row for row in memory.list_outcomes(rid) if row.event_id == event]
+
+        try:
+            await post(path + "/start")
+            await voice.event({"event": "mic", "status": "listening",
+                               "epoch": rt.virtual_media.status(rid)["mic_epoch"]})
+            peer_before = await manual(peer)
+            unrelated = memory.set_habit(rid, "unrelated_style_control", "kept", source="manual")
+            for event in (first, second):
+                assert memory.remember(rid, event, "Synthetic retained note.", kind="heard_human",
+                                       source_robot=rid, witnessed=True)
+
+            if case.startswith("sealed_"):
+                before = await manual()
+                for event in (first, second):
+                    old = memory.record_outcome(rid, event_id=event, cue="Private prior cue",
+                                                chosen_action="silence", outcome="silence")
+                    await post(path + "/forget", {"event_ids": [event]})
+                    assert memory.get_outcome(rid, old.id) is None
+                    assert len(outcomes(event)) == 1 and not outcomes(event)[0].cue
+                assert read_fence(memory.root, rid) == (2, 1)
+                fresh = "fresh-reply-after-seal"
+                await finish(await begin(fresh))
+                assert request_paths == ["/api/chat"] + (
+                    ["/v1/audio/speech"] if action == "speak" else []
+                )
+                assert not outcomes(fresh) and style() == before
+                checkin = memory.record_outcome(rid, cue="reminder:ambiguous_checkin",
+                                                chosen_action="checkin", outcome="spoken")
+                assert memory.get_outcome(rid, checkin.id) == checkin
+            elif case == "manual_then_negative":
+                before = await manual()
+                await finish(await begin(second), confirmed=False)
+                assert len(outcomes(second)) == 1 and outcomes(second)[0].outcome == "spoken"
+                assert style() == before
+                await post(path + "/forget", {"event_ids": [second]})
+                assert style() == before
+            else:
+                clip_a = await begin(first)
+                await finish(clip_a)
+                before = style()
+                assert before is not None and before.source == "confirmed_outcome"
+                assert len(outcomes(first)) == 1 and outcomes(first)[0].outcome == "spoken"
+                clip_b = await begin(second)
+                assert clip_a["id"] != clip_b["id"]
+                if case == "reset":
+                    profile = (await user.get(path + "/profile")).raise_for_status().json()
+                    reset = await post(path + "/habits/reset")
+                    assert reset["removed"] == 2 and reset["character_preserved"]
+                    current = (await user.get(path + "/profile")).raise_for_status().json()
+                    assert not current["learned_habits"]
+                    assert all(current[key] == profile[key] for key in (
+                        "character", "preferences", "revision",
+                    ))
+                    await manual()
+                await finish(clip_b, confirmed=case != "positive_then_negative")
+                assert len(outcomes(second)) == 1 and outcomes(second)[0].outcome == "spoken"
+                if case == "positive_then_negative":
+                    assert style() == before
+                    await post(path + "/forget", {"event_ids": [second]})
+                    assert style() == before
+                    (await user.delete(path + "/memories/" + first)).raise_for_status()
+                    assert style() is None
+                elif case == "positive_then_positive":
+                    after = style()
+                    assert after is not None and after.source == "confirmed_outcome"
+                    await post(path + "/forget", {"event_ids": [first]})
+                    assert style() == after
+                    (await user.delete(path + "/memories/" + second)).raise_for_status()
+                    assert style() is None
+                else:
+                    assert style() is not None and style().source == "confirmed_outcome"
+                    manual_after = await manual()
+                    await post(path + "/forget", {"event_ids": [second]})
+                    assert style() == manual_after
+            assert style(peer) == peer_before
+            if case != "reset":
+                assert unrelated in memory.list_habits(rid)
+            assert not rt.coordinator.has_motion_authority(rid)
+        finally:
+            if pending is not None and not pending.done():
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
             await voice.close()
 
 

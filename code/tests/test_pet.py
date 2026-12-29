@@ -464,9 +464,11 @@ async def test_idle_plan_yields_to_waiting_tap_only_before_send(fleet, tmp_path,
             await pause("session")
             yield
 
-        async def say(self, robot, text, *, permission_check=None):
+        async def say(self, robot, text, *, permission_check=None, utterance_id=None):
             await pause("sending")
-            await super().say(robot, text, permission_check=permission_check)
+            await super().say(
+                robot, text, permission_check=permission_check, utterance_id=utterance_id,
+            )
 
     speaker = Speaker()
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
@@ -7468,11 +7470,13 @@ async def test_optional_tap_after_own_group_line_without_private_retrieval(
     class Speaker(SimulatedSpeaker):
         supports_passive_speech_budget = True
 
-        async def say(self, robot, text, *, permission_check=None):
+        async def say(self, robot, text, *, permission_check=None, utterance_id=None):
             if case == "unsent" and not decisions:
                 assert text == a
                 raise RuntimeError("Send failed")
-            await super().say(robot, text, permission_check=permission_check)
+            await super().say(
+                robot, text, permission_check=permission_check, utterance_id=utterance_id,
+            )
 
         async def interrupt(self, robot):
             assert robot.id == ids[0]
@@ -7650,8 +7654,10 @@ async def test_direct_look_preempts_only_unsent_camera_remarks(fleet, tmp_path, 
                 await hold()
             yield
 
-        async def say(self, robot, text, *, permission_check=None):
-            await super().say(robot, text, permission_check=permission_check)
+        async def say(self, robot, text, *, permission_check=None, utterance_id=None):
+            await super().say(
+                robot, text, permission_check=permission_check, utterance_id=utterance_id,
+            )
             if stage == "sent":
                 await hold()
 
@@ -7775,6 +7781,9 @@ async def test_camera_original_receipt_expires_inside_speaker_queue(
 ):
     """A nearly expired camera event cannot become speech after head latency."""
     class DelayedSpeaker(SimulatedSpeaker):
+        # Queue admission only; this fixture does not produce playback receipts.
+        supports_utterance_correlation = False
+
         def __init__(self):
             super().__init__()
             self.entered = asyncio.Event()
@@ -7838,6 +7847,9 @@ async def test_physical_contact_expires_while_waiting_in_speaker_queue(
     monkeypatch.setattr(pet_brain_module, "continuous_monotonic", lambda: clock_now[0])
 
     class DelayedSpeaker(SimulatedSpeaker):
+        # Queue admission only; this fixture does not produce playback receipts.
+        supports_utterance_correlation = False
+
         def __init__(self):
             super().__init__()
             self.entered = asyncio.Event()
@@ -12145,11 +12157,13 @@ async def test_tactile_reply_fences_admitted_camera_context(
         async def interrupt(self, robot):
             self.interrupted.append(robot.id)
 
-        async def say(self, robot, text, *, permission_check=None):
+        async def say(self, robot, text, *, permission_check=None, utterance_id=None):
             if stage == "tts":
                 entered.set()
                 await resume.wait()
-            await super().say(robot, text, permission_check=permission_check)
+            await super().say(
+                robot, text, permission_check=permission_check, utterance_id=utterance_id,
+            )
 
     memory = MemoryStore(tmp_path, ids)
     speaker = DelayedSpeaker()

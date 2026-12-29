@@ -1810,6 +1810,7 @@ def record_brief_outcome(
     action: str,
     outcome: str,
     revision: int,
+    playback_confirmed: bool = False,
 ) -> None:
     recorder = getattr(host.memory, "record_outcome", None)
     if not callable(recorder):
@@ -1817,29 +1818,22 @@ def record_brief_outcome(
     # Strictly metadata only: never persist raw transcripts, audio, or images.
     label = turn.active_target or ("directed" if turn.is_directed else "event")
     cue = f"{turn.role}:{label}".strip()[:64]
+    event_id = _valid_event_id(turn.source_event_id)
     try:
         recorder(
             robot_id,
             revision=max(0, int(revision)),
-            event_id=_valid_event_id(turn.source_event_id),
+            event_id=event_id,
             cue=cue,
             chosen_action=action[:40],
             outcome=outcome[:40],
+            confirmed_style_role=(
+                turn.role if playback_confirmed and event_id is not None
+                and action == "speak" and outcome == "spoken" else None
+            ),
         )
     except Exception:
         pass
-    if action == "speak" and outcome == "spoken":
-        set_habit = getattr(host.memory, "set_habit", None)
-        if callable(set_habit):
-            try:
-                set_habit(
-                    robot_id,
-                    "last_response_style",
-                    {"role": turn.role, "outcome": outcome},
-                    source="confirmed_outcome",
-                )
-            except Exception:
-                pass
 
 
 def record_feedback_fact(
@@ -2452,6 +2446,24 @@ async def run_brain_turn(
                 skip_expire_ideas=bool(proactive is not None and proactive.scheduled_activity),
             )
 
+        utterance_id = f"utt_{uuid.uuid4().hex}"
+        playback_confirmed = False
+
+        def capture_playback_confirmation() -> None:
+            nonlocal playback_confirmed
+            # Capture the exact affirmative receipt under the existing exclusive
+            # speaker lease. A transmitted clip, or another clip's last ACK,
+            # cannot teach a response habit.
+            speaker = conversation.speaker
+            if getattr(speaker, "supports_utterance_correlation", False) is True:
+                confirmed = getattr(speaker, "last_playback_confirmed_for", None)
+                if callable(confirmed):
+                    try:
+                        playback_confirmed = confirmed(robot_id, utterance_id=utterance_id) is True
+                    except Exception:
+                        # Optional learning must not turn a sent clip into a speech failure.
+                        pass
+
         def _silence(
             outcome: str, *, action: str = "silence",
             tool_results: tuple[dict[str, object], ...] = (),
@@ -2469,6 +2481,7 @@ async def run_brain_turn(
                 record_brief_outcome(
                     host, robot_id, turn=active_turn, action=action,
                     outcome=outcome, revision=behavior_rev,
+                    playback_confirmed=playback_confirmed,
                 )
             return _settle(BrainDecision(
                 action="silence",
@@ -2885,7 +2898,8 @@ async def run_brain_turn(
                 newer_human_turn=proactive.newer_human_turn,
                 evidence=evidence,
             )
-            stop_generation = host.conversation.stop_generation
+            conversation = host.conversation
+            stop_generation = conversation.stop_generation
 
             def current_context() -> bool:
                 return (
@@ -2920,8 +2934,13 @@ async def run_brain_turn(
                 bid.response_seeking = host._is_response_seeking_text(clean)
                 bid.voice_monitored = bool(host.voice_monitor_ready)
 
+            def on_transmitted() -> None:
+                if bid_id is not None:
+                    mark_bid_transmitted()
+                capture_playback_confirmation()
+
             claim_deadline = evidence.speech_claim_deadline(turn_id=proactive.generation)
-            if clean is not None and await host.conversation.say_proactive(
+            if clean is not None and await conversation.say_proactive(
                 robot,
                 clean,
                 permission_check=still_current,
@@ -2939,7 +2958,8 @@ async def run_brain_turn(
                     not proactive.camera_derived
                     and proactive.change.kind in DIRECT_INTERACTION_KINDS
                 ),
-                on_transmitted=mark_bid_transmitted if bid_id is not None else None,
+                on_transmitted=on_transmitted,
+                utterance_id=utterance_id,
                 **(
                     {"claim_deadline": claim_deadline}
                     if claim_deadline is not None
@@ -2975,6 +2995,7 @@ async def run_brain_turn(
                 action=resolved.action,
                 outcome="spoken" if transmitted else "suppressed",
                 revision=behavior_rev,
+                playback_confirmed=playback_confirmed,
             )
             return resolved
 
@@ -3023,6 +3044,8 @@ async def run_brain_turn(
                             else None
                         ),
                         deliberate=active_turn.is_directed,
+                        on_transmitted=capture_playback_confirmation,
+                        utterance_id=utterance_id,
                     )
                 except SpeechPermissionRevoked:
                     if conversation.speaker_stop_unconfirmed:
@@ -3080,6 +3103,7 @@ async def run_brain_turn(
         record_brief_outcome(
             host, robot_id, turn=active_turn, action=resolved.action,
             outcome=outcome_label, revision=behavior_rev,
+            playback_confirmed=playback_confirmed,
         )
         return _settle(resolved)
     except BaseException as exc:

@@ -990,11 +990,13 @@ async def test_feedback_waits_for_bid_transmission(fleet, tmp_path, monkeypatch,
             )
 
     class Speaker(SimulatedSpeaker):
-        async def say(self, robot, text, *, permission_check=None):
+        async def say(self, robot, text, *, permission_check=None, utterance_id=None):
             if pending_stage == "speaker":
                 pending.set()
                 await release_pending.wait()
-            await super().say(robot, text, permission_check=permission_check)
+            await super().say(
+                robot, text, permission_check=permission_check, utterance_id=utterance_id,
+            )
 
     async def hold_accounting(*args, **kwargs):
         accounting.set()
@@ -1268,6 +1270,8 @@ async def test_b02_native_omni_heard_route_and_hardware_consent_revoke(
                 self.last_playback_confirmed = True
             supports_passive_speech_budget = True
             supports_permission_checks = True
+            # This fixture supplies only a head-wide confirmation, not an utterance receipt.
+            supports_utterance_correlation = False
 
             @asynccontextmanager
             async def session(self, robots, *, passive=None):
@@ -1679,6 +1683,8 @@ async def _run_drx3218_schedule(
             supports_permission_checks = True
             supports_passive_speech_budget = True
             supports_claim_deadlines = True
+            # The native replay exercises admission/STOP, not correlated playback ACKs.
+            supports_utterance_correlation = False
             last_playback_confirmed = False
 
             @asynccontextmanager

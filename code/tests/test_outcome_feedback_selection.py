@@ -1,6 +1,7 @@
 """Operator feedback selects one current outcome before learning from it."""
 
 import asyncio
+import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
@@ -358,6 +359,41 @@ async def test_sealed_episode_store_rejects_feedback_after_forget(
         )
         assert manual.status_code == 200, manual.text
         assert _signal(mem) == {"signal": "uncertain"}
+
+
+def test_confirmed_style_and_record_share_the_same_event_transaction(tmp_path):
+    store = MemoryStore(tmp_path / "memory", [_RID])
+    recorded = store.record_outcome(
+        _RID, event_id="confirmed-a", cue="human:directed", chosen_action="speak",
+        outcome="spoken", confirmed_style_role="human",
+    )
+    prior = store.list_habits(_RID)
+    assert len(prior) == 1 and prior[0].updated_at == recorded.created_at
+    assert prior[0].value == {"role": "human", "outcome": "spoken"}
+    with pytest.raises(sqlite3.IntegrityError):
+        store.record_outcome(
+            _RID, event_id="refused-b", cue="observation:event", chosen_action="speak",
+            outcome="spoken", confirmed_style_role="observation", outcome_id=recorded.id,
+        )
+    assert store.list_habits(_RID) == prior
+    assert store.list_outcomes(_RID) == [recorded]
+    # Link deletion wins inside the same transaction; the prior habit is safe.
+    store.forget_linked_context(_RID, event_ids=("forgotten-c",))
+    with pytest.raises(ValueError, match="Event was forgotten"):
+        store.record_outcome(
+            _RID, event_id="forgotten-c", cue="human:directed", chosen_action="speak",
+            outcome="spoken", confirmed_style_role="human",
+        )
+    assert store.list_habits(_RID) == prior
+    # Eventless check-in diagnostics are valid, but cannot authorize learning.
+    with pytest.raises(ValueError, match="Confirmed response style"):
+        store.record_outcome(
+            _RID, cue="checkin", chosen_action="speak", outcome="spoken",
+            confirmed_style_role="human",
+        )
+    assert store.list_habits(_RID) == prior
+    store.forget_linked_context(_RID, event_ids=("confirmed-a",))
+    assert not store.list_habits(_RID)
 
 
 def test_old_habit_database_can_learn_and_forget_after_upgrade(tmp_path):
