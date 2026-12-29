@@ -117,11 +117,6 @@ class VoiceBrainTurnRequest(BaseModel):
     event_id: str | None = Field(default=None, pattern=_EVENT_ID_PATTERN)
 
 
-class ForgetContextRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    event_ids: list[str] = Field(min_length=1, max_length=64)
-
-
 class MacAttentionRequest(BaseModel):
     """Advisory-only Mac signal; rejects app names, titles, keystrokes, and screen text."""
 
@@ -883,21 +878,6 @@ def register_pet_routes(
             "motor_authorized": False,
             "pickup_authorized": False,
         }
-
-    @app.post("/v1/pet/{robot_id}/forget", dependencies=[Depends(op_dep)])
-    async def pet_forget_context(robot_id: str, request: ForgetContextRequest):
-        _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
-        _require_robot(active_settings, memory, robot_id)
-        try:
-            counts = await _run_memory(
-                memory.forget_linked_context,
-                robot_id,
-                event_ids=tuple(request.event_ids),
-            )
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from exc
-        retire_review_selections(app, robot_id, set(request.event_ids))
-        return {"robot_id": robot_id, **counts, "local_only": True, "motor_authorized": False}
 
     @app.post("/v1/pet/{robot_id}/attention", dependencies=[Depends(op_dep)])
     async def pet_mac_attention(robot_id: str, request: MacAttentionRequest):
