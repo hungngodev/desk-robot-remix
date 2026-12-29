@@ -1488,6 +1488,212 @@ async def test_virtual_desk_reset_preserves_disabled_camera(tmp_path, monkeypatc
         assert after["mic_enabled"] == before["mic_enabled"]
 
 
+@pytest.mark.parametrize(
+    ("stage", "change"),
+    [
+        ("planner", "steady"), ("planner", "nonvisual"), ("planner", "no_op"),
+        ("planner", "hide"), ("planner", "move"), ("planner", "hide_reveal"),
+        ("planner", "historical"), ("planner", "webcam"),
+        ("synthesis", "hide"), ("after_take", "hide"),
+    ],
+)
+async def test_virtual_desk_edit_retires_only_current_view_before_handoff(
+    tmp_path, monkeypatch, stage, change,
+):
+    from desk_robot.mac_voice import MacVoice
+
+    _set_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    webcam = change == "webcam"
+    settings = _virtual_settings(tmp_path, vision_model="fixture-vision" if webcam else "")
+    settings.pet_autostart_enabled = False
+    app = create_app(settings)
+    ready, release = asyncio.Event(), asyncio.Event()
+    visible = "The red keys are visible."
+    sentence = visible if webcam else visible + " I cannot locate them relative to the laptop."
+    absent = "I cannot see the red keys now."
+    historical = "You reported seeing the keys earlier."
+    first = (
+        "Repeat my report of seeing the keys earlier."
+        if change == "historical" else "Are the red keys visible right now?"
+    )
+    fresh = "Look at the red keys again."
+    commands, admitted_results, synthesized, acknowledgements = [], [], [], []
+    wav = _make_wav()
+
+    async def provider_reply(request):
+        payload = json.loads(request.content)
+        if request.url.path == "/v1/audio/speech":
+            synthesized.append(payload["input"])
+            if stage == "synthesis" and len(synthesized) == 1:
+                ready.set()
+                await release.wait()
+            return httpx.Response(200, content=wav)
+        assert request.url.path == "/api/chat"
+        msg = payload["messages"][-1]
+        if "images" in msg:
+            assert webcam
+            return httpx.Response(200, json={"message": {"content": json.dumps({
+                "answer": visible, "visually_supported": True, "confidence": .95,
+            })}})
+        if msg["role"] == "tool":
+            # The current local native Look transcript reports actual observed labels,
+            # not the user's location hint or simulator truth.
+            assert not webcam and msg["tool_name"] == "look"
+            assert msg["content"].endswith("Positions relative to landmarks cannot be determined.")
+            hit = msg["content"].startswith("red key.")
+            if not hit:
+                assert msg["content"].startswith("No matching items in view.")
+            context = json.loads(payload["messages"][-3]["content"])
+            assert "tool_results" not in context
+            admitted_results.append(hit)
+            reply = sentence if hit else absent
+        else:
+            context = json.loads(msg["content"])
+            if context["text"] == first and change == "historical":
+                assert not context.get("tool_results")
+                reply = historical
+            elif not context.get("tool_results"):
+                focus = "red keys" if webcam else "red keys by the laptop"
+                return httpx.Response(200, json={"message": {"content": "", "tool_calls": [{
+                    "id": "red-keys", "function": {"name": "look", "arguments": {"focus": focus}},
+                }]}})
+            else:
+                # Webcam uses the existing structured result instead of local desk exchange.
+                row, = context["tool_results"]
+                assert webcam and row["ok"] and row["data"]["source"] == "webcam"
+                hit = bool(row["data"].get("description"))
+                admitted_results.append(hit)
+                reply = sentence if hit else absent
+        if context["text"] == first and stage == "planner":
+            ready.set()
+            await release.wait()
+        return httpx.Response(200, json={"message": {"content": json.dumps({
+            "action": "speak", "text": reply, "active_target": "red keys",
+        })}})
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.MockTransport(provider_reply), trust_env=False) as model,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1", trust_env=False,
+        ) as client,
+    ):
+        rt = app.state.runtime
+        rid = "robot-01"
+        speaker = rt.conversation.speaker
+        rt.conversation.chat.client = speaker.client = model
+        if webcam:
+            rt.pet.scene.client = model
+
+        def send(command):
+            commands.append(command)
+            if command["op"] != "play":
+                return
+            if stage == "after_take" and not ready.is_set():
+                ready.set()
+                return
+            acknowledgements.append(asyncio.create_task(voice.event({
+                "event": "ended", "id": command["id"], "played": True,
+            })))
+
+        voice = MacVoice(rt, send)
+        voice.attach()
+        path = f"/ui/api/pet/{rid}"
+        page = (await client.get("/ui")).raise_for_status()
+        csrf_token = page.text.split('name="desk-robot-csrf" content="')[1].split('"')[0]
+        csrf = {"X-Desk-Robot-UI-CSRF": csrf_token}
+
+        async def post(suffix, data):
+            response = await client.post(path + suffix, headers=csrf, json=data)
+            return response.raise_for_status().json()
+
+        async def media_state():
+            return (await client.get(path + "/state")).raise_for_status().json()["media"]
+
+        await post("/desk/action", {"action": "reset", "scene": "default"})
+        if webcam:
+            selected = await post("/media/source", {"source": "webcam"})
+            jpeg = rt.world_for(rid).render_pet_camera()
+            await post("/media/frame", {
+                "source": "webcam", "jpeg_base64": base64.b64encode(jpeg).decode("ascii"),
+                "expected_epoch": selected["source_epoch"],
+            })
+        request = {"text": first, "event_id": "old-view"}
+        pending = asyncio.create_task(post("/turn", request))
+        try:
+            await asyncio.wait_for(ready.wait(), 2)
+            before = rt.virtual_media.latest_frame(rid)
+            before_state = await media_state()
+            assert before is not None and (admitted_results == [True] or change == "historical")
+            if change in {"hide", "hide_reveal", "historical", "webcam"}:
+                await post("/desk/action", {
+                    "action": "set_occluded", "name": "red keys", "occluded": True,
+                })
+            if change in {"hide_reveal", "no_op"}:
+                await post("/desk/action", {
+                    "action": "set_occluded", "name": "red keys", "occluded": False,
+                })
+            if change == "move":
+                await post("/desk/action", {
+                    "action": "move_object", "name": "red keys", "x_mm": 150, "y_mm": 300,
+                })
+            if change == "nonvisual":
+                await post("/desk/action", {"action": "set_wheel_stall", "stalled": True})
+            after = rt.virtual_media.latest_frame(rid)
+            after_state = await media_state()
+            assert after_state["source_epoch"] == before_state["source_epoch"]
+            assert after_state["mic_epoch"] == before_state["mic_epoch"]
+            assert after_state["camera_available"] and after is not None
+            changed = change in {"hide", "move", "historical"}
+            if webcam:
+                assert after is before
+            elif change != "steady":
+                assert after is not before
+                assert (after.jpeg_bytes != before.jpeg_bytes) is changed
+                hits = await rt.coordinator.vision.detect(after.jpeg_bytes, "red keys")
+                assert bool(hits) is not changed
+            if stage == "after_take":
+                clip, = [cmd for cmd in commands if cmd["op"] == "play"]
+                assert speaker.last_playback_receipt_for(rid).status == "transmitted"
+                await voice.event({"event": "ended", "id": clip["id"], "played": True})
+            release.set()
+            reply = await asyncio.wait_for(pending, 2)
+            old_receipt = speaker.last_playback_receipt_for(rid)
+            old_play = [cmd for cmd in commands if cmd["op"] == "play"]
+            retired = change in {"hide", "move", "hide_reveal"}
+            if retired:
+                assert reply["action"] == "silence"
+                assert not reply["text"] and not reply["tool_results"]
+                assert len(old_play) == int(stage == "after_take")
+                assert len(synthesized) == int(stage in {"synthesis", "after_take"})
+                if stage == "after_take":
+                    assert old_receipt.status == "completed" and old_receipt.confirmed
+                    assert not any(cmd["op"] == "stop" for cmd in commands)
+                elif stage == "synthesis":
+                    assert old_receipt.status == "aborted" and not old_receipt.confirmed
+                duplicate = await post("/turn", request)
+                assert duplicate["action"] == "silence"
+                assert not duplicate["text"] and not duplicate["tool_results"]
+            else:
+                assert reply["text"] == (historical if change == "historical" else sentence)
+                assert len(old_play) == 1 and old_receipt.confirmed
+            current = await post("/turn", {"text": fresh, "event_id": "fresh-view"})
+            assert current["text"] == (absent if changed else sentence)
+            assert admitted_results[-1] is not changed
+            if not webcam:
+                row, = current["tool_results"]
+                assert row["data"]["target"] == "red keys"
+                assert row["data"]["visible_matches"] == ([] if changed else ["red key"])
+        finally:
+            release.set()
+            if not pending.done():
+                pending.cancel()
+            await asyncio.gather(pending, *acknowledgements, return_exceptions=True)
+            await voice.close()
+
+
 # --- Step 2.7: One-command desk-robot launch & scoped teardown ---
 
 
