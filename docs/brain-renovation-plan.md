@@ -1,55 +1,515 @@
-# One desk robot that listens, remembers and acts
+# Pip · one desk pet from first conversation to a working body
 
-Build one pet that can follow a changing conversation while it sees, thinks, moves and responds. If you interrupt “I saw your keys…” with “The red ones, by the laptop,” it should stop the old reply, keep the goal, change its search and tell you what it actually found.
+**Product promise.** The owner should only need to buy the selected parts, assemble one pet, its marked dock and the shared station, and follow guided physical setup. Pip should wake up with its own character, hear an interruption, notice something on the desk, remember a commitment, investigate on its own, handle an object when asked and return to charge. The Mac supplies local intelligence and tools. A virtual body lets engineers repeat this entire experience before assembly. The finished product lives on the desk.
 
-**Planning document for [PR #2081](https://github.com/hungngodev/desk-robot-remix/pull/2081).** The steps and session scenarios below describe work to verify. For current behavior, see the [brain guide](./BRAIN.md).
+**Resume here.** [PR #2081](https://github.com/hungngodev/desk-robot-remix/pull/2081) remains open. Keep the tested integration together. Next, demonstrate one unscripted, interruptible interaction from an empty profile and settle the body, power and packaging assumptions alongside it. Those decisions constrain almost every later step. Keep full checkout on hold while the design and quotes are incomplete.
 
-**Goal for #2081. Finish the Mac pet even if you never build a body.** You should be able to live with it, test it and tune it entirely on the Mac. If you connect hardware later, you keep the same pet. Antigravity is optional future work.
+[Status](#where-we-are) · [Delivery sequence](#delivery-sequence) · [Brain requirements](#one-mind-across-time-and-bodies) · [Open problems](#problems-to-reproduce-first) · [Research](#evidence-and-reuse) · [Shopping](#first-unit-purchasing) · [Team](#how-the-team-works) · [79 issues](#issue-register) · [65 detailed steps](#implementation-and-testing-roadmap) · [15 sessions](#whole-session-scenarios)
 
-**Design decision for every phase.** Build on the best maintained work we can verify. Spend custom engineering on the experience that emerges when conversation, memory, vision and the body work together. In the keys example, the useful improvement is that Pip can keep listening while it looks, change its mind when corrected and revisit an unfinished search without repeating an old action.
+## Current work
 
-**Start here** — [One pet across bodies](#what-stays-the-same-when-the-body-changes) · [Review an interaction](#reviewing-a-selected-interaction) · [Pip’s projects](#interests-and-projects) · [A week with Pip](#a-week-with-one-pet) · [Try the storyboard](./pip-storyboard.html) · [Current gaps](#what-needs-work-on-this-revision) · [How to choose what to reuse](#how-to-choose-what-to-reuse) · [Branch comparison](#starting-point) · [Open PRs](#open-prs-to-check-before-coding) · [65 implementation steps](#implementation-and-testing-roadmap) · [First launch](#first-run-with-one-virtual-pet) · [15 session tests](#whole-session-scenarios) · [Local verification](#local-verification-and-ci)
+**Current phase 0 · Verify the assumptions before building.** Focus the next review on these three decisions. The [complete work packages](#technical-work-packages) stay available by link. If a decision changes, update its evidence and the affected rows below. Keep previous revisions in Git.
 
-## Implementation checkpoint
+| Next decision | Investigate now | Return to the team |
+|---|---|---|
+| Can Pip sustain one trustworthy conversation? | B02–B05 and B08, P01–P02. The interaction and privacy reviewers trace a real correction from input to audible output. | A timeline with a positive answer, interrupted answer, guest arrival and delayed old result. Mark which observations are still simulated. |
+| Can Pip start moving from the user's actual controls? | B13, P03 and P05. The control and perception reviewers compare a healthy cold boot with the prepared movement test. | A trace identifying exactly where the permit, fresh safety state, calibrated frame, map and safe cells first appear or are missing. |
+| Is the selected body possible and affordable? | P08 and all 22 cart gaps. Compare a changed shell or protected mount against the measured drawing constraints and modeled power corners. | One dimensioned option per viable alternative, attainable sensor pose, delivered-cost range and which choice would invalidate the simulated desk. |
 
-The [current signal flow](./BRAIN.md#what-pip-can-tell-from-a-tap-a-sound-and-two-images) describes how a tool answer reaches Pip. [Launch one virtual pet](#first-run-with-one-virtual-pet) or [run the deterministic suites](#local-verification-and-ci). The original review below is a historical comparison. Its open PR list and proposed interfaces describe that earlier revision.
+For each decision, identify the current source, applicable research and contradictory evidence before changing the design. Before phase 1, pin the assumptions, reproduce the failure or identify what remains unknown, and choose an independent way to observe the result. Return a finding to this table when it changes a dependency. Otherwise record it on the relevant issue.
 
-| What to exercise | Executable examples | What the examples leave open |
-| --- | --- | --- |
-| [3D desk](../code/README.md#inspect-the-3d-desk), camera isolation and restart | [Onboard and operator images](../code/tests/test_desk_lab.py) and [sensor cadence](../code/tests/test_virtual_sensor_parity.py) | Contact dynamics, true optics, electrical limits and fitted calibration |
-| Startup, interruption, agency and Quiet | [S01–S04](../code/tests/test_phase7_virtual_sessions.py) and [voice decisions](../code/tests/test_phase3_voice_and_initiative.py) | Natural timing, personality and barge-in with a real local model, microphone and speaker |
-| Private recall, delivery, forgetting, protocol and concurrent tools | [S05–S08](../code/tests/test_phase7_virtual_sessions.py) and [tool calls](../code/tests/test_phase4_tools_and_memory.py) | Real provider tool choice, uncertain spoken delivery, authentic timing of fitted sensors |
-| Finding, moving, handling and docking | [S09–S12](../code/tests/test_phase7_virtual_sessions.py) and [desk and handoff](../code/tests/test_phase5_virtual_desk_and_handoff.py) | Detector benchmarks, measured traction, grip, braking and charging |
-| Missing sensors, identity and recovery | [S13–S15](../code/tests/test_phase7_virtual_sessions.py) and [interfaces](../code/tests/test_phase6_device_interfaces_and_docs.py) | A real body swap, device loss under load and extended local-model runs |
+## Where we are
 
-Each scenario has an automated example. Several examples exercise a component in isolation. Use the detailed scenario table below to compare actual results before claiming full-session coverage.
+The acceptance target is [PRODUCT](PRODUCT.md). [BRAIN](BRAIN.md) describes the production paths and [the diagram](brain-map.html) shows how the parts interact. [HARDWARE](HARDWARE.md), [the wiring map](hardware/wiring.md) and [the generated cart](hardware/pip-cart.md) own build facts. This plan owns delivery order, disputed assumptions, dependencies and what constitutes proof. Later sections retain detailed work instructions. A recorded test, proposal or closed discussion alone cannot change a product requirement.
+
+| Decision | Current evidence | What changes the decision |
+|---|---|---|
+| Keep the local integration | The local code at `e35a4afc84bfc03ec17c565709ca125cb20e5ac0` combines the #2081 snapshot `1811f9b7ffc4aedb09f3b04108b3f1c54055f0ba` with work from 45 follow-ups and repairs. 17,120 tests passed, none failed and one legacy boot-identity case skipped across 429 host/head modules. The earlier 47 failures each map to a current passing case. | Compare the changed source and assertions with the intended behavior. Publish only reviewed changes. Obtain CI for the exact remote candidate. |
+| Demonstrate one pet | Qwen3 8B and Kokoro produced a local decision and WAV. Five synthetic text turns exercised status and two sightings. Voice-session cancellation, floor stops, measured simulated travel and permissions have regression coverage. | Hear and interrupt ordinary speech during a real lookup. Run the same pet through restart, privacy, self-started play and physical actions without staging private state. |
+| Trust the virtual body | The dedicated virtual suite passed. C++11 and C++17 each passed 75 body cases. The room station passed 23 sanitizer cases. A supplied map and permit let both backends test measured travel and stall. | Establish readiness and localization from ordinary boot. Verify physical effects using independent observations. Follow the complete pickup, placement and docking story with faults. |
+| Release the order | $302.20 is accounted for before delivery and 22 unresolved lines. The power model and tray geometry expose design conflicts. | One internally consistent drawing set, source and wiring trace, simulated limits, complete delivered quotes, reconciled stock and an actual build rehearsal. No assembled robot is needed for this decision. |
+| Release hardware | Five paper references and 23 prototype meshes export and verify. The current physical-trials register has no observations. | After assembly, obtain the measured cutoff, fit, thermal, motion, grasp, charge and audio results specified in [acceptance](#acceptance-matrix). |
+
+**Why the backlog survived.** Independent branches can pass while disagreeing about session identity or stale results. Tests can supply a map, a permission, a reminder or a result the normal application never creates. A rendered shape can be perfectly valid and still fail to fit. A seller can quote a chip without the assembled module the build requires. These four failure modes explain why the integrated test count and the finished experience differ.
+
+**Evidence anchors.** The proposed code line is `codex/pip-single-pet-2081`. The local milestones are `16af4d2ce` (42 proposals), `6faefd16f` (three more), `1c9b4e054` (single planning owner), `8e1fa4c7b` (virtual actuator and floor behavior), `930115761` (voice sessions), `d18bbdd8c` (cart and power) and `e35a4afc8` (CAD exporter). The last code tree is `a8b301d26350c5e136b53aff3c358804c66f3331`. The model probe was on the cart revision. The final host suite, virtual verifier and firmware host tests ran after CAD restoration. No hosted check is inferred.
+
+## Delivery sequence
+
+Use the following order to decide when work can advance. The numbered engineering steps below are reusable instructions. Keep steps already proven and revisit only their changed assumptions. One production owner integrates. Each workstream has an independent reviewer and a concrete demonstration.
+
+```mermaid
+flowchart TD
+    A["0 • Agree on the product, inventory and evidence"] --> B["1 • One local conversation from cold boot"]
+    A --> H["Hardware • Bound power, packaging and sensor geometry"]
+    B --> C["2 • Private memory, initiative and interruption across days"]
+    B --> D["3 • Observe and move from an empty desk map"]
+    H --> D
+    C --> E["4 • Find, carry, place, dock and recover"]
+    D --> E
+    H --> Q["Procurement • Quote and rehearse the whole build"]
+    E --> F["5 • Reproduce the complete software experience"]
+    Q --> G["6 • Decide the complete order"]
+    F --> G
+    G --> I["7 • Commission the same individual in the real body"]
+```
+
+| Delivery phase | Accountable owner and input | Demonstration required before advancing | Reuse detail |
+|---|---|---|---|
+| 0 · Product and baseline | Integration lead with test reviewer. Start from the tested tree and compare changes since. | Every requirement has an owner and a test or an explicit gap. Preserve all meaningful local work. Reconcile the one moved PR revision, trace drivers and app entry points, identify which decisions need sources. | Steps 1.1–1.7, issue register, research review |
+| 1 · One live conversation | Interaction owner with independent audio review. Empty private profile, local services and one virtual pet. | Launch without a browser. Speak while Pip looks. Correct the object, interrupt playback, disable real capture, close the view and restart. No obsolete reply, duplicated effect or lost first words. Measure what the audio sink actually emits. | 2.1–2.7, 3.1–3.7, 3.10, 4.1–4.5, S01–02, S04, S08 |
+| 2 · A private mind over time | Memory and behavior owner after the turn identity works. | A real model creates a reminder and initiates a project, adapts after feedback, handles a guest, pause and outage, then remembers appropriately after a simulated fortnight and real restarts. Forgetting reaches every derived copy. | 3.8–3.9, 4.6–4.12, S03, S05–07, S15 |
+| 3 · One safe step from observation | Robotics owner with perception and firmware review. Use the agreed geometry and one explicit Motion tap. | Boot with no injected grid, transform, safe cells or permit. Capture the dock marker, establish a pose and supported floor, take one bounded step and measure it. Repeat with a stall, missing marker, pickup, STOP and reconnect. | 4.13, 5.1–5.7, 5.10, 6.3–6.8, S09–10, S13 |
+| 4 · Complete a job | Manipulation and dock owner with an independent simulation observer. Requires 2 and 3. | “Put the key beside the mug.” Correct red to blue, verify pickup, transport and placement from evidence, then return to charge. Repeat with candy. Slip, a moved mug, an occupied route, false dock and low reserve must change the outcome. | 5.8–5.9, 6.5–6.9, S11–12 |
+| 5 · Reproduce and transfer | Release engineering with a reviewer starting from a clean checkout. | Run S01–S15, inject conflicting timing, repeat with local models and synthetic media, swap bodies, inspect retained state, re-run the complete build matrix and review user-visible failures. Revalidate the new remote head before deciding #2081. | 5.11, 6.9–6.10, 7.1–7.7, S14 |
+| 6 · One complete order | Hardware and sourcing owners work from phase 0 onward. | Finish the two parallel tracks below. Rehearse assembly with the same revisions used in phase 5. Show exactly what to order, how many packs and why each part is there. Requote substitutes and disclose the smallest demonstrated overage. | 6.1–6.4, 6.7–6.10, cart rows 1–22 |
+| 7 · First assembled unit | Builder and hardware reviewer. Physical checks begin only once the unit exists. | Inspect unpowered, flash in isolation, confirm controls, run guided setup, then supervised movement, handling and dock trials. Replace simulated tolerances with measurements. Open fleet work only after the one-pet results hold. | A1–A6 and A8–A12, spatial trials, then A7 |
+
+**Two tracks start at phase 0.** Electrical and mechanical work bounds geometry, sensing, currents and the virtual plant. Sourcing checks real variants, stock, references and quotes while those bounds are being worked out. Let the brain team use labeled fixtures in parallel. A fixture unblocks engineering and remains visible as a limitation of that experiment.
+
+**First joint review.** Bring the cold-start recording made with synthetic input, the outcome of a corrected search, one failed unseeded route, the budget calculation under load, a tray overlay and the itemized quote gaps. Decide which assumptions the next work will remove. A change to a speaker, mounting height or input rail must reach the simulation, code and cart before repeating the affected demonstration.
+
+## Which work survives the next update
+
+The PR and issue inventories are a captured work queue. On the latest comparison, all 79 issue IDs matched. There were 46 open PRs, including #2081. The only changed follow-up was [#2285](https://github.com/hungngodev/desk-robot-remix/pull/2285). Its [new head](https://github.com/hungngodev/desk-robot-remix/commit/1835583eb5f2e0a1f03caab684fe0c65987c0a8c) differs from the snapshot. All five resulting diff hunks in the dashboard and its test were found in the candidate. Review the final source and the exact target before considering it superseded. Do not stack the same fix again.
+
+| Workstream | Existing result to preserve | Successor proof |
+|---|---|---|
+| PR integration | 47 failures in the first 36 changes. Six resolved in the 42-head replay. After the remaining changes and repairs, all 47 had a current passing case. | Compare each hunk and affected assertion with the remote parent. Where a PR already contributes to the candidate, retain attribution and verify its actual outcome. Keep only a distinct residual patch. |
+| Voice and tools | Local voice-session identity, cancellation, permission recovery and actionable stale reading responses. | P01–P02. Follow the session into audible output and the owner’s controls. |
+| Autonomy | Existing tool registry, persistent store, character and discretionary behavior. | P04. Replay a week of activity without inserting successful outcomes into the database. |
+| Movement | Single planning owner, measured progress, better virtual actuator and floor handling. | P03 and P05. Qualify the normal launch, then handle contact and recovery under P06–P07. |
+| Hardware | Electrical sweep, restored exporter, five paper pages, seller totals and fit result. | P08. Reconcile the new drawing and prices with every affected channel, input and output. |
+
+**First checkpoint for the next session.** Read the saved revision and the current diff. Revisit the private source register and current production owners. Select the first uncovered phase-1 behavior, a correction during a private reminder lookup through the normal local launch. Start with synthetic media, two possible keys, a guest joining and a delayed old result. Record expected and actual outcomes before any fix. In parallel, challenge the tray, optics and power choices against the same assembly. Avoid another kickoff, reopening the 47 resolved cases by count or a new architecture rewrite.
+
+## One mind across time and bodies
+
+[Visit the storyboard](pip-storyboard.html) · [What the owner can change](BRAIN.md#cli--api-self-tuning) · [A week with Pip](#a-week-with-one-pet) · [Inspection and feedback](#reviewing-a-selected-interaction)
+
+The experience is the unit of completion. Pip makes choices from character, goals, current observations, recent interaction and remembered context. The Mac runs the model, services and tools. Each pet owns its inner life, microphone, speaker and expression. One pet can be interesting on its own. Future pets may overhear allowed speech, selectively share a detail, approach, disagree or overlap. Keep private material private. Avoid designing a group moderator while one pet still needs help finishing its own task.
+
+### What the owner expects
+
+| ID | Requirement and product decision | How to tell it works |
+|---|---|---|
+| B01 · Personality | A plain-language character guides curiosity, social timing, decisions and evolving interests. Avoid forced silence, compulsory chatter, quotas, scripted acknowledgments and universal wait periods. Inferred focus is advice. | Replay the same quiet desk with different characters. An original game, a glance, continuing a private project and simply waiting can all be good. A reviewer should be able to explain each choice from that pet’s situation. |
+| B02 · Conversation | Continuous local voice works without a browser. A name, tap or clear address can open a conversation. Uncertain address can draw a listening look. Hear ordinary speech during an answer. Track corrections, topic changes and backchannels. | Ask about keys. Say “mm-hmm”, then “actually the blue ones”. Preserve the start of the correction. Stop obsolete audio, retire its result, keep useful context and decide whether the old task still matters. No fixed filler while thinking. |
+| B03 · Priority | The local stop and fault path always wins. Human speech preempts lower-priority sound. Tool results and spontaneous contributions compete only while relevant. Timed silence is binding. Quiet reflection may continue. | Interrupt at capture, inference, tool execution, speech generation and playback. During “quiet for five minutes” allow no unsolicited speech or movement. On expiry reconsider from fresh context. Never replay old jobs. |
+| B04 · Perception | Combine camera, touch, directed sound, motion, room events, device status, commitments and opt-in Mac attention. Preserve event time, source, identity, uncertainty and whether it was witnessed or reported. | Show real keys during a virtual game. Keep demonstration, remembered sighting and current discovery distinct. Disable Camera during a lookup. Real capture and late use stop, virtual sight remains available. Do not turn a sound into an assertion about its source. |
+| B05 · Tools | One decision path for the simulator and real model. Let the pet listen while a tool investigates. Parallelize independent reads. Serialize effects. Check identity, permission and relevance again after a delay. | The seven existing decision tools are `look`, `inspect`, `recall`, `express`, `remind`, `idea` and `approach`. Follow each through an actual request, schema, handler, device or storage, result and answer. A timeout, partial effect, refusal or cancellation must remain distinguishable. |
+| B06 · Truth | Separate planned, requested, accepted, observed, interrupted and unknown. The robot may explain uncertainty, look again or defer. | Treat an accepted audio buffer, queued movement and a stored game proposal as separate from something heard, reached or played. Ask for battery status with valid, expired and absent readings. No invented value or silent dead end. |
+| B07 · Memory | Preserve useful context efficiently. Search local summaries, read the relevant evidence, distinguish observations from inferences, keep each pet’s conversations and goals private. | Find the keys as last seen yesterday even when absent now. Say which is which. A second pet gets no implicit access. A virtual memory may survive transfer but cannot locate something on the real desk today. Measure context size, retrieval errors and cost. |
+| B08 · Commitments | A clear request creates one reminder immediately, with confirmation after storage. Correct it in the same turn. Unknown speakers need Mac confirmation for older edits. Support voice and Mac cancellation. | Distinguish due time, event, optional deadline and relevance check. Never quietly delete an open-ended request. A similar key may prompt a question. Keep private details hidden from guests. Keep pending during model outage. Permit one suitable follow-up after uncertain delivery. |
+| B09 · Agency | Curiosity can become an expiring idea or a continuing project. Pip may experiment, play and alter its virtual world while the Mac is awake. A paused project stays paused. | Start a project without planting it in storage. Revisit at days 2, 7 and 15 with distractions, background work, a restart, a pause and a correction. Verified progress survives. A withdrawn instruction cannot be revived by a late callback. |
+| B10 · Learning | Learn modest habits from attributed outcomes. Show learning separately from character and support undo and reset. Ask before saving a lasting personal inference or rule. Never learn new permissions. | “Good catch, terrible timing” should preserve the useful topic while changing timing. Ignore missed or interrupted output as evidence of dislike. Check reversal after later feedback and after deleting its source. |
+| B11 · Control and privacy | Motion requires a fresh tap after boot. Camera and Mic choices should persist independently with visible live indicators. Respect physical mute. Use local reason summaries for seven days, no default raw media archive. Let the owner select individual interactions for local review. | Give the owner a single route from “why did Pip do that?” to evidence age, tool outcome, edit, forget, pause or reset. No app names or content in opt-in attention. “Between us” prevents sharing. “Don’t remember this” removes related derivatives. Pause disputed older items while confirming consequential deletion on the Mac. |
+| B12 · Embodiment | Match eyes, optional light and sound to current attention and action. Keep blink, settling and local style alive while the Mac is delayed. Offline animation cannot initiate capture or drive. | Disconnect during a glance and while speaking. Confirm listening eyes on interruption, no old reply on reconnect, persistent style without prompt storage, and independent privacy and fault indication. |
+| B13 · Action | Curiosity can lead to inspection, approach and exploration with Motion enabled. A person must request handling. One clear placement request covers the steps needed to finish that task. | Target change causes reconsideration. Stop sending stale steps while deciding. Respect cancellation and the explicit object and destination. End with visible evidence of placement or a truthful partial outcome. Handle low energy within the measured return reserve. |
+| B14 · Continuity | One identity survives virtual life, restart and a change of body. Closing the small Mac view should leave the local service alive while the Mac is awake. The expandable desk is a development instrument. | Save the meaningful world, habits, private memory, progress and preferences. Drop expired turns, poses, permits and movement commands. Recover after sleep, missing model and shutdown without duplicate processes or lost private work. |
+
+**Precedence of decisions.** The later instruction for independent private minds replaces a shared conversation database. Personality chooses behavior within privacy, user commands, spending and real safety limits. A binding timed silence request takes priority over a character’s playful disobedience. Motion enable and a specific handling request serve different purposes. The current build is local-only. The earlier optional cloud proposal remains outside this release. Saved memory, learned habits and Mac activity stay local. No paid provider, automatic fallback or cloud observation is required. Owner-visible tuning belongs in the existing CLI or Mac controls, with values validated once and optional behavioral limits inactive initially.
+
+### One interaction the whole team should review
+
+1. At a fresh boot the pet animates, checks which devices are present and can converse while Motion is off. Start a local conversation without a dashboard or preloaded transcript. The operator sees which sources are active.
+2. “Remind me when you see my keys.” Pip saves the commitment once. During a game show an example on the real camera. Move similar keys in the virtual world. Inspect what Pip saw, what it believed and what it chose to say. The person can correct the interpretation.
+3. While the pet checks a new sighting, start speaking and correct the color. Delay the old model result and an earlier tool result past the correction. Measure the actual audio endpoint, preserve the new words and prevent an outdated action.
+4. Introduce a guest, a five-minute silence request and a model outage. Verify no private speech, no lost obligation and no replay on recovery. On a later valid observation, complete the reminder once. Give mixed feedback and inspect what changed.
+5. Ask to put the key beside a mug. The operator has enabled Motion. Have the pet see the dock, establish its location, search, approach and verify each physical effect. Inject a slip or move the mug. The pet may recover, reconsider or ask. Verify the final relation independently.
+6. Change the energy state, make one dock signal misleading, then restore valid evidence. Observe a safe approach, contact, corroborated seating, current and a safe exit separately. Restart with the same personality, an unfinished game and no motion permit.
+7. Repeat with the second object and a body swap. Compare behavior, state, source labels and endpoint measurements across runs. Review one timeline containing just the permitted evidence. A recording chosen for debugging must never become general-purpose memory.
+
+## Problems to reproduce first
+
+These are source findings on `e35a4afc8` unless marked as observed. A mismatch deserves a test through the ordinary entry point before changing behavior. Start with P01–P03. P04 uses the same event evidence as P01. Begin the physical feasibility work in P08 at the same time. The ID stays stable if a file moves.
+
+| ID and priority | Existing path and risk | Smallest distinguishing proof and successor |
+|---|---|---|
+| P01 · Private delivery | [Reminder lookup](../code/laptop/src/desk_robot/memory.py#L3251-L3276) matches query tokens and a virtual-source condition. [Delivery](../code/laptop/src/desk_robot/pet_brain.py#L3592-L3609) can hand the message to playback. A stored revision alone cannot establish audience or ownership. | Compare a verbal mention, photo, simulated key, lookalike and identified discovery. Introduce a guest mid-synthesis, deny disclosure and preserve the obligation. Confirm privately. Contrast a due time with an expiry and test model outage. Review after phase 1 and before releasing B08. |
+| P02 · Live correction | Session and STOP fixes passed offline. The five real-model trials began as text. They do not establish speech recognition, echo rejection or audible interruption. | Run identical synthetic PCM through the actual input and output transports with the browser closed. Distinguish a backchannel, correction, cut-in and STOP. Compare first audio, last old sound, retained new words, old effects and a new valid answer. Repeat acoustically before claiming A2. |
+| P03 · Operator intent | [Body polling](../code/laptop/src/desk_robot/pet_body.py#L341-L347) writes a healthy fault string. [Approach readiness](../code/laptop/src/desk_robot/pet_brain.py#L197-L214) and the handler near line 1661 compare with `None`. The Motion preference and [one-operation authorization](../code/laptop/src/desk_robot/controller.py#L557-L604) have different lifetimes. | Enter through the real Motion control. Compare no sample, first fresh healthy poll, stale, lifted, STOP and reconnect. At 301 seconds operator enable must still work. Trace a fresh bounded request through the existing owner. No test-created privilege, model-minted permit or reuse after reset. |
+| P04 · Durable initiative | The [project reader](../code/laptop/src/desk_robot/pet_brain.py#L351-L373) takes a bounded set that includes paused work. [Day-15 coverage](../code/tests/test_phase7_virtual_sessions.py#L365-L430) starts with a seeded project. Mixed feedback can collapse to a single timing signal. | Start and play a game normally. Add six newer projects, pause one and restart. Recall by relevance on day 15. Verify a paused project remains inactive, old work remains findable and a proposed round is distinct from one played. Test topic and timing separately. |
+| P05 · Map bootstrap | [The successful route test](../code/tests/test_spatial_runtime_integration.py#L2588-L2647) supplies localization and a permit. [Grid binding](../code/laptop/src/desk_robot/spatial_runtime.py#L383) has no identified production caller. The virtual front reading and [live range consumer](../code/laptop/src/desk_robot/spatial_capture.py#L241-L286) use different shapes. Obstacle hits alone cannot establish supported free floor. | Survey the one dock marker, calibration and stationary frame pair. Produce pose, cells and a viewpoint through runtime. Require an unseeded legal step. Compare a blocked ray, unsupported floor, wheel slip, pickup, changed origin and a moved object. Never populate missing cells as safe. |
+| P06 · Handling | [Simulation calibration](../code/config/calibration.simulation.json) specifies 200 × 200 while cameras emit 320 × 240. [Pickup](../code/laptop/src/desk_robot/controller.py#L2495) checks size. Virtual rendering hides held objects while verification needs raised-jaw views. The request currently addresses a category. | First demonstrate a requested lift, hold and release in a known area with visible evidence. Next track a specific key and mug from the pet camera, correct the color, carry and verify the relation. Vary slip, occlusion, force, interruption and destination movement. Test candy independently. |
+| P07 · Dock and dynamics | [Dock control](../code/laptop/src/desk_robot/controller.py#L1955-L1967) has a hardware-specific entrance. [The lab](../code/laptop/src/desk_robot/desk_lab.py) prescribes body motion. Ray distances and injected charge flags cannot establish traction, seating or charge. | Reuse the real decision path with a simulated transport. Start with alignment and a safe hold. Derive contact from geometry and net current from the circuit. Reject a rear beacon, one seat, reversed current, heat or load exceeding supply. |
+| P08 · Fitted design | Tray footprint, optical height and power limits conflict with the current design. Some builder commands disappeared in cleanup. | Use the [purchase work](#first-unit-purchasing) to select a mechanically possible and electrically bounded revision, then rerun the same simulated and paper build with it. |
+
+**Known repaired behavior to keep.** The approach owner plans once. Measured progress distinguishes arrival from an accepted pulse. Keep the 319.9 versus 320 mm rounding case, stall, absent transform, delayed updates, lost motor permission and safety interruption on both backends. Preserve the 815 mm model edge stop across cadences. This distance belongs to its test world. A real desk has a different margin. Voice regressions cover stale-session results after interruption and reconnect. Keep a positive current-session answer beside every new rejection.
+
+## Evidence and reuse
+
+The source inventory is open. Verify the citations behind each design choice and record unreachable sources. Preserve the local stack while alternatives earn a place by improving an observed outcome.
 
 <details>
-<summary>Open issue map at the review of d36145ab · 78 issues</summary>
+<summary>Five research tabs, candidate libraries, experiments and adoption criteria</summary>
 
-GitHub owns the live status. These groups locate the remaining work and the evidence to look for. The [physical trial record](./records/physical-trials.csv) is for measurements on an identified unit. No issue closes solely because the virtual suite passes.
+These are engineering choices to evaluate, distinct from the owner's settled product requirements. The existing application, verified upstream licenses and current manufacturing data come first. Review each relevant source before adopting its claim. Keep the private research index outside the repository.
 
-| Owner | Issues | Next evidence |
-| --- | --- | --- |
-| Body firmware | [#1407](https://github.com/hungngodev/desk-robot-remix/issues/1407) [#1137](https://github.com/hungngodev/desk-robot-remix/issues/1137) | Demonstrate both actuator paths in the production build, a separate disconnected DC test and safe defaults. Compiling both branches leaves the output decision fixed at build time. |
-| Drive and localization | [#633](https://github.com/hungngodev/desk-robot-remix/issues/633) [#565](https://github.com/hungngodev/desk-robot-remix/issues/565) [#745](https://github.com/hungngodev/desk-robot-remix/issues/745) [#1099](https://github.com/hungngodev/desk-robot-remix/issues/1099) [#179](https://github.com/hungngodev/desk-robot-remix/issues/179) [#187](https://github.com/hungngodev/desk-robot-remix/issues/187) [#186](https://github.com/hungngodev/desk-robot-remix/issues/186) [#190](https://github.com/hungngodev/desk-robot-remix/issues/190) [#171](https://github.com/hungngodev/desk-robot-remix/issues/171) | Bound curvature error in software. Measure wheel dimensions, reset isolation, cutoff, bumper response, optical interference, pickup, stopping and return on a fitted unit. |
-| Camera and perception | [#795](https://github.com/hungngodev/desk-robot-remix/issues/795) [#512](https://github.com/hungngodev/desk-robot-remix/issues/512) [#180](https://github.com/hungngodev/desk-robot-remix/issues/180) [#170](https://github.com/hungngodev/desk-robot-remix/issues/170) [#119](https://github.com/hungngodev/desk-robot-remix/issues/119) [#32](https://github.com/hungngodev/desk-robot-remix/issues/32) [#24](https://github.com/hungngodev/desk-robot-remix/issues/24) | Pin the detector and dataset and compare false positives. Record the installed sensor, optics, intrinsics, stream stability and exposure timing. |
-| Head and sound | [#513](https://github.com/hungngodev/desk-robot-remix/issues/513) [#507](https://github.com/hungngodev/desk-robot-remix/issues/507) [#499](https://github.com/hungngodev/desk-robot-remix/issues/499) [#491](https://github.com/hungngodev/desk-robot-remix/issues/491) [#220](https://github.com/hungngodev/desk-robot-remix/issues/220) [#185](https://github.com/hungngodev/desk-robot-remix/issues/185) [#184](https://github.com/hungngodev/desk-robot-remix/issues/184) [#177](https://github.com/hungngodev/desk-robot-remix/issues/177) [#47](https://github.com/hungngodev/desk-robot-remix/issues/47) | Confirm parts and power under load. Measure fitted speaker, mic, echo and interruption with the native session active. |
-| Touch and accessories | [#1096](https://github.com/hungngodev/desk-robot-remix/issues/1096) [#627](https://github.com/hungngodev/desk-robot-remix/issues/627) [#622](https://github.com/hungngodev/desk-robot-remix/issues/622) [#521](https://github.com/hungngodev/desk-robot-remix/issues/521) [#519](https://github.com/hungngodev/desk-robot-remix/issues/519) [#188](https://github.com/hungngodev/desk-robot-remix/issues/188) [#162](https://github.com/hungngodev/desk-robot-remix/issues/162) [#150](https://github.com/hungngodev/desk-robot-remix/issues/150) | Check wiring and recovery guidance, timeout and disconnected states. Verify fitted touch, display and haptic behavior and the sensor claims against the selected modules. |
-| Handling | [#1102](https://github.com/hungngodev/desk-robot-remix/issues/1102) [#1097](https://github.com/hungngodev/desk-robot-remix/issues/1097) [#524](https://github.com/hungngodev/desk-robot-remix/issues/524) [#522](https://github.com/hungngodev/desk-robot-remix/issues/522) [#189](https://github.com/hungngodev/desk-robot-remix/issues/189) [#176](https://github.com/hungngodev/desk-robot-remix/issues/176) [#172](https://github.com/hungngodev/desk-robot-remix/issues/172) | Verify divider faults, servo signals, loss of hold, jaw force, clearance and loaded endpoints. Record key and candy separately. |
-| Energy | [#1104](https://github.com/hungngodev/desk-robot-remix/issues/1104) [#1062](https://github.com/hungngodev/desk-robot-remix/issues/1062) [#527](https://github.com/hungngodev/desk-robot-remix/issues/527) [#487](https://github.com/hungngodev/desk-robot-remix/issues/487) [#182](https://github.com/hungngodev/desk-robot-remix/issues/182) [#157](https://github.com/hungngodev/desk-robot-remix/issues/157) [#156](https://github.com/hungngodev/desk-robot-remix/issues/156) [#94](https://github.com/hungngodev/desk-robot-remix/issues/94) [#72](https://github.com/hungngodev/desk-robot-remix/issues/72) [#25](https://github.com/hungngodev/desk-robot-remix/issues/25) | Match the pack, thermistor, charger, switch, capacitance and shunt. Measure temperatures, pack voltage, SoC and signed current through faults. |
-| Dock | [#1098](https://github.com/hungngodev/desk-robot-remix/issues/1098) [#556](https://github.com/hungngodev/desk-robot-remix/issues/556) [#490](https://github.com/hungngodev/desk-robot-remix/issues/490) [#191](https://github.com/hungngodev/desk-robot-remix/issues/191) [#181](https://github.com/hungngodev/desk-robot-remix/issues/181) [#169](https://github.com/hungngodev/desk-robot-remix/issues/169) | Check fit, contact mechanics and switch levels. Prove tag placement, IR and alignment before electrical charging trials. |
-| Station | [#1089](https://github.com/hungngodev/desk-robot-remix/issues/1089) [#1000](https://github.com/hungngodev/desk-robot-remix/issues/1000) [#840](https://github.com/hungngodev/desk-robot-remix/issues/840) [#563](https://github.com/hungngodev/desk-robot-remix/issues/563) [#531](https://github.com/hungngodev/desk-robot-remix/issues/531) [#529](https://github.com/hungngodev/desk-robot-remix/issues/529) [#200](https://github.com/hungngodev/desk-robot-remix/issues/200) | Check air and optical paths, radar radio state, USB power and partial-power behavior. Trace a fresh sample through the physical transport. |
-| Parts and assembly | [#297](https://github.com/hungngodev/desk-robot-remix/issues/297) [#192](https://github.com/hungngodev/desk-robot-remix/issues/192) [#183](https://github.com/hungngodev/desk-robot-remix/issues/183) [#178](https://github.com/hungngodev/desk-robot-remix/issues/178) [#175](https://github.com/hungngodev/desk-robot-remix/issues/175) [#174](https://github.com/hungngodev/desk-robot-remix/issues/174) [#145](https://github.com/hungngodev/desk-robot-remix/issues/145) [#131](https://github.com/hungngodev/desk-robot-remix/issues/131) [#83](https://github.com/hungngodev/desk-robot-remix/issues/83) [#46](https://github.com/hungngodev/desk-robot-remix/issues/46) [#19](https://github.com/hungngodev/desk-robot-remix/issues/19) | Verify part provenance and actual quantities, total delivered cost, print pack, mux and sensor fit, battery restraint and a complete build against one unit ID. |
-| Later expansion | [#194](https://github.com/hungngodev/desk-robot-remix/issues/194) [#193](https://github.com/hungngodev/desk-robot-remix/issues/193) | Qualify the first unit before measuring five stationary pets. Keep per-pet behavior independent. |
+| Research area | Principle to retain | How to decide |
+|---|---|---|
+| Tab 1 · Prospective memory, preference learning and delivery | A promise needs durable ownership. A thought can expire. Learned preferences remain suggestions. | Compare existing SQLite intents and linked deletion with [OpenClaw’s scheduled checks](https://docs.openclaw.ai/gateway/heartbeat) and [Hermes](https://github.com/NousResearch/hermes-agent). Exercise duplicate observation, old revisions, restart, forgotten evidence and uncertain playback. Add infrastructure only if contention or lost work is reproduced. |
+| Tab 2 · Architecture audit | Trace one event to a real effect. Transport completion, model response and human experience are separate observations. | Recheck timing, partial backchannel, handoff, late completion and feedback attribution against current call sites. The private index found 90 source-line URLs. The old excerpts changed at 86 locations and four paths disappeared. None of those line numbers alone decides the current bug list. |
+| Tab 3 · Remembering and social behavior | Interruption cost, uncertainty, preference and relevance are context. An ignored cue is ambiguous. | Compare responses to focus, a genuine interruption and a failed speaker. Distinguish a witness from a report. Evaluate the same personality over days. Reserve group experiments for A7. Match named papers to their actual publications before relying on individual numerical claims. |
+| Tab 4 · Local voice, vision, tools and expression | Reuse mature modules at existing boundaries. Keep one accountable decision path. | Compare open turn detectors, native audiovisual models and local vision options only on measured gaps. [Reachy Mini](https://github.com/pollen-robotics/reachy_mini_conversation_app) offers a useful voice, camera and tool interaction to compare. [Watti](https://github.com/Nikolay-Tyulkin/Watti) describes local scene playback. Treat the latter as a design reference while usable code and licensing remain unconfirmed. |
+| Tab 5 · Physical simulation and evaluation | Drive the real controller with synthetic observations. Keep the evaluator independent. | Start with the locked [MuJoCo 3.17.0 model reference](https://github.com/google-deepmind/mujoco/blob/3.17.0/doc/XMLreference.rst), real CAD, firmware host tests and ngspice. Check each claimed version and peripheral against actual support. Run the same worlds and failures through both backends. |
+
+**Research record.** The five-tab revision modified 29 December 2026 at 05:57 UTC yielded 237 distinct URL strings, including examples. The private index separates 118 project references, 115 external leads and four endpoint or setup examples. This is an inventory. A citation closes only with the specific claim, applicable revision, direct evidence or reason unavailable, license when relevant, present caller, contrary evidence and decision. Reassess links that point to old research branches. Keep speculative benchmark claims outside the acceptance baseline. Named sources in prose and tables also need checking. Finish the accessible-source review, document retrieval gaps and resolve consequential contradictions before a new implementation pass.
+
+### Decide what to reuse before building
+
+| Decision | First experiment | Evidence to adopt or decline |
+|---|---|---|
+| Listening and thinking | Current local STT, Ollama and Kokoro baseline. Compare a supported turn detector such as [Pipecat Smart Turn](https://github.com/pipecat-ai/smart-turn) if early cutoffs persist. Run a compatible MiniCPM-o or Qwen Omni adapter on the identical conversation only after verifying the exact Mac build and model terms. | Measure speech recovery, cutoff distribution, wrong interruptions, stale effects, grounded answers, privacy, memory pressure and setup cost. Treat Gemini Live as an experience reference. Keep plain chat working when a provider lacks typed tools. No assumption that two models outperform one. |
+| Concurrent work | Audio and expression stay responsive while cancellable lookups run. Only the current pet turn owns the answer and effects. Compare the existing scheduler to [Reachy’s tool approach](https://github.com/pollen-robotics/reachy_mini_conversation_app) and a supported LiveKit or Pipecat component. | Replace an actual maintenance burden with a small adapter. Reject a second history, playback controller, motion owner or orchestrator. Include an extra service only when the Mac manages its entire lifecycle and it removes substantially more complexity than it adds. |
+| Remembering and proposing | Reuse SQLite search, narrow reads, pending intents and the project store. Apply compact retrieval and reconsideration ideas from OpenClaw and Hermes. Compare against the unmodified retriever on delayed, conflicting and deleted facts. | Score freshness, false recollection, prompt cost, missed reminders, private leakage, user correction and retrieval of an old active project. Prefer an improvement inside the current owner over adding a parallel memory system. |
+| Vision and motion | Compare the existing detector with one locally supported model on the same clutter, lighting, lookalikes and moved starts. Use the real camera resolution, sight geometry and capture timing. | Demonstrate a material improvement on missed objects and false positives under load. Confirm source, weights and redistribution rights separately. Keep world state inaccessible to the pet. |
+| Simulation and hardware | Use headless fixed-step tests for speed. Trial real dynamic joints, actuator response, friction, free objects, contact sensing and onboard rendering in the installed engine. Compare to Webots only for a documented missing capability. | First prove motor-off versus stalled versus moving and a held object that slips. A decorative scene, manually assigned pose or a hidden “success” variable cannot pass. Retain the fast simulator for replay. |
+| Emulation and automation | Exercise host-compiled firmware first. Check exact chip, board and peripheral support before a QEMU or Renode trial. Use local circuit models and CAD checks. Keep the existing launch and verification commands as the first operator interface. | Add a small project-local MCP adapter only when it saves repeated setup. It may launch a named virtual scene, advance time, inject test events, inspect allowed telemetry and fetch evaluator results. Keep real transports, private histories and physical actuation outside it. Do not assume a cloud simulator or a vendor plugin is required. |
+
+**Decision rule.** Keep the production baseline and change one variable at a time. Compare paired runs from the same starting memory, scene, audio and tool delays. Record model and weights, device, software revision, cold and warm results, resource use, quality, failure cases, upgrade path and code retired. Rerun on withheld scenes. Require correct interruption, privacy, control and action reporting. For ordinary conversation, favor quality over a fixed response timer. Never force a filler response. A rejected alternative needs a dated reason and the condition that would justify reconsidering it.
 
 </details>
 
-## Starting point
+## How the team works
 
-**Reviewed baseline.** [PR #2081](https://github.com/hungngodev/desk-robot-remix/pull/2081) was reviewed at [488b60b6](https://github.com/hungngodev/desk-robot-remix/commit/488b60b6a253931cb8c94e721d18bdb1dbf8df34). [a19ced55](https://github.com/hungngodev/desk-robot-remix/commit/a19ced5548b144b04e2a3f3eba5cc304fe8d13e9) integrated the default branch. [Compared with f19bb403](https://github.com/hungngodev/desk-robot-remix/compare/f19bb403f5484b05ba328a25cd17a41a56e1f887...488b60b6a253931cb8c94e721d18bdb1dbf8df34), the PR was 38 commits ahead and zero behind. All six [checks](https://github.com/hungngodev/desk-robot-remix/pull/2081/checks) passed, including [five host and firmware jobs](https://github.com/hungngodev/desk-robot-remix/actions/runs/52180074437).
+**Product owner.** Maintain this brief against actual decisions. Capture new requests as a change to an existing ID or a new observable need. Preserve the old decision and its replacement in Git. Reopen only the affected evidence. No repeated interviews about settled choices.
 
-**Start from GitHub.** Check the latest PR head and preserve any local edits before updating your checkout. Verify the existing merge. The 18 follow-up PRs listed below were still open at this review. The source review and the [15 session tests](#whole-session-scenarios) describe different levels of evidence. The latter still need execution on the final candidate.
+**Integration owner.** One writer owns the branch and shared protocol changes. Have independent specialists check interaction, embedded control, model evaluation, physical design, sourcing and builder experience. Each reviewer works from a pinned revision. A reviewer can reject a claim with a reproduction. A reviewer cannot add a new behavioral veto simply to satisfy a checklist.
+
+**Before starting a work item**, read the current requirement, issue, PR and prior result. Trace input, owner, side effect, observation and recovery. Record the specific uncovered assumption. Look for an existing implementation or upstream fix and its test. Identify the smallest coherent change, its callers, reversal plan and who can independently tell if it worked.
+
+**Three checks for each change**
+
+1. **Contract.** Prove nominal behavior, failure and recovery at both ends of the interface. Compare firmware fields, tool arguments, units, timestamps, identities and evidence age. Confirm a successful effect can occur.
+2. **Experience.** Run the ordinary user entry point on the combined revision. Disrupt it once while it is active and once during recovery. A test-only shortcut must be declared. Do not use an internal Boolean as the only proof of a physical or audible effect.
+3. **Independent review.** Give another reviewer the requirement and evidence without the expected answer. Use a different fixture, schedule, world or component tolerance. Reproduce from a clean checkout or build. Resolve disagreements in the original path and rerun affected tests. Use hardware observations only for quantities the software cannot establish.
+
+**Checkpoint format.** On the existing issue or local evidence record keep requirement and phase, owner, source and candidate revisions, changed assumptions, intended and observed outcome, precise reproduction, verification scope, skip or failure, next deciding experiment and affected children. Use states *unverified*, *reproduced*, *verified locally*, *confirmed on published revision*, *physical check remaining*, *superseded* or *deferred*. Include a counterexample for disputed work. An issue closes only when its own requested outcome holds or the decision is explicitly superseded. Use [physical trials](records/physical-trials.csv) for measurements.
+
+**Keep the code small.** Prefer a maintained interface, then a small attributed adaptation with upstream tests. Justify a fork by ongoing savings. Keep one normal runtime for each board and discover supported options. Validate external data once, handle recovery at the actual boundary, remove obsolete helpers and redundant checks after demonstrating equivalent behavior. Keep comments about timing, hardware and non-obvious intent. Preserve separate positive and negative regressions. Do not use file count or test count as a quality score.
+
+**Recover and resume.** Compare worktrees and current remote heads before touching a file. Retain unrelated edits. If a PR moves, compare its changed files and tests first. Check the new combined head in a single publication queue. If a failure belongs to the integrated code, keep the smallest failing case and pin the last known-good tree. Do not roll back another owner’s unrelated edits. Use one automated completion notification. Avoid repeated job polling. A failed unrelated check can proceed with a separate owner. Before hardware purchase, merge or release, record a separate decision for each. Preserve no private clips, credentials, receipts, user research exports or local paths in the PR.
+
+**Resource envelope.** Keep toolchains, dependencies, caches, isolated test profiles and reports inside the project. Check free space against measured download, expansion and build peaks. Run heavy engines sequentially when tests compete with local inference. If capacity is insufficient, finish capturing the evidence, halt new installs and remove only scratch identified as created by this project run. Preserve user files, applications, unknown caches, active worktrees and reproducible results.
+
+### Brief for an independent Dots reviewer
+
+> Read this page and the current #2081 head. Check the issue and other open PRs first. Pick one uncovered requirement where another reviewer can tell whether the pet succeeded. State the requirement ID, pinned SHA and prior coverage. Reproduce through the public entry point and one independent failure or recovery case. Explain the actual consequence. Link precise source and usable evidence on the existing GitHub item when authorized. If a fix already exists, verify it and give the evidence instead of duplicating it. If a fix needs ownership, name the smallest affected interface and the next check. Preserve the personal character, privacy and body protections. No bulk closures, fresh restrictions, rewrites, paid calls, private uploads or hardware commands.
+
+## First-unit purchasing
+
+**No full order yet.** Use the [generated shopping page](hardware/pip-cart.md) and [its source of truth](hardware/full-feature-plan.json). The $300 delivered cap includes one robot, one dock, the entire shared station, prior purchases, shipping, tax, duties, fees and packaging. Retain every required feature. No new Adafruit purchases. The photographed boards are evidence of presence, not quantity, suitability or payment. The historical $50 target and pilot cart are superseded for this decision.
+
+| Quantity or amount | Interpretation |
+|---|---|
+| $151.67 robot + $61.40 dock + $75.46 station | $288.53 in 50 listing lines from 13 stores. Check pack multiples, variant, stock, minimum order, shipping origin and expiry at the same time. |
+| $13.67 documented prior spend | Current subtotal $302.20. The known excess is $2.20 on these selections alone. Other receipts are unconfirmed. |
+| Four [alternate listings](hardware/pip-cart.md#lower-cost-listings-pending-review) | Conditional subtotal $254.81, saving $47.39 and leaving $45.19 for all remaining charges and gaps if all four qualify. Recheck address, pinout, pull-ups, footprint, code reachability, genuine article, stock and order-level freight together. This is a sensitivity case. |
+| 22 open rows | Include only missing work or parts. A quoted integrated assembly can cover several rows. Deduct already-priced subparts once, avoid double credit and retain a named coverage link. |
+
+**Resolve the following work in parallel.** Row numbers refer to the order of [missing prices and recounts](hardware/pip-cart.md#missing-prices-and-recounts) on `e35a4afc8`. Use the role names if the list changes.
+
+| Owner and rows | What to resolve | Evidence before checkout |
+|---|---|---|
+| Stock · 1–2 | Recount positional MG90S units and MAX30102. Reconcile paid Sense, WROOM, OLED, steppers, ULN boards, touch, reed, PIR, BMP280 and vibration motor. | Count each distinct item once, inspect model and usable condition, record paid versus received, allocate exactly once. Reuse confirmed items. Price any shortage. Leave PAM8403 and DRV8833 as spares unless the selected design changes. |
+| Sensing and accessories · 3–6, 13 | Eight electrode zones with backing, belly and jaw divider assemblies, buffer mounting and output enable, haptic switch and one-shot. | Pin down resistor ranges, separate mates, channel assignment, GPIO default state and loaded switch margin. Resolve obsolete AO3400 independently from AO3400A. Trace every active part to an event or control effect. |
+| Power · 7–9, 19–20 | INA226 carrier and shunt path, complete 1S assembly, fuse/switch/cables, charger and protected pack with bonded temperature sensor. | One drawing and quote including protector, overcurrent envelope, lead exits, charger carrier, TS, independent power removal and wiring. Compare reducing simultaneous peak demand with a higher-rated protection path. Preserve holding force and controlled shutdown. |
+| Sound · 10–12 | Keyed amplifier supply harness, branch protection, bypass placement. | Check connector limits, cable size and return path, startup and playback transients, noise and heat, the speaker enclosure and mic separation. Include wiring and mounting cost even if parts are already priced. |
+| Robot and dock · 14–16, 21–22 | Contact alignment switches, printed dock, chassis, gripper, all fasteners and harnesses, inlet, dual emitter carriers. | One assembly revision with actual footprints, net names, clearances, retention, dynamic contact forces and wiring. Slice and price it. Quote both independently sensed seat switches and both emitter branches. |
+| Station · 17–18 | USB and radar branch, decoupling, terminals and ventilated case. | Check simultaneous current, UART levels and baud, rail dissipation, airflow, bus identity, stale sample handling and the station’s read-only role. Include its complete print cost. |
+
+### Four design problems that change what to buy
+
+1. **Choose packaging with the full stack installed.** The tray is 107.6 × 40.6 mm including tabs, versus a 58.002 × 86.194 mm outer chassis. Its 107.6 mm length exceeds the maximum 103.892 mm flat diagonal. Even removing the tabs leaves a 91.6 × 40.6 mm rectangular base. With its long side aligned to the chassis length, the base projects at least 91.6 mm along that axis from 0° to 15°. From 15° to 90° it projects at least 62.92 mm along the short axis. Neither range works. Check interior clearance independently on a revised design. Compare an external low cradle, an enlarged chassis and a smaller equally rated protected pack with a revised tray. Preserve lead bends and insulation. Reject unstable versions, wheel or jaw interference and blocked sensors. Re-evaluate the dock and mass distribution together.
+2. **Put the range sensors where they can see.** [The measurement sheet](cad/FUSION_MEASUREMENT_SHEET.md) has a provisional 10.5 mm floor sensor optical height. [The firmware](../code/firmware/body/lib/BodyControl/BodyControl.cpp#L1854) rejects a floor calibration below 30 mm. Model actual beam angle, full footprint, cover, track occlusion and working range across all four floor positions. Calculate the minimum remaining support distance after detection latency and coast. A raised bracket changes both distance and edge lead.
+3. **Close the electrical envelope.** [The load model](../code/scripts/pip_power.py) and ngspice matched all 144 DC points. Eighteen exceed the modeled 4.5 A path limit and four fall below 2.8 V. These sets may overlap. At an illustrative 1.3 A dock input with active camera and speech, the calculated headroom is negative. Obtain actual carrier, cell, PCM, switch, shunt, converter, wiring and connector limits and deratings. Simulate startup, stalls, servo hold, end-of-discharge, resets, thermal and reverse paths. Eliminate every out-of-range **reachable** state. If scheduling loads, prove enforcement during a stall and a crash.
+4. **Rehearse the build from a clean checkout.** [The Fusion guide](cad/FUSION_ONE_ROBOT_ASSEMBLY.md) references missing `cliff_mount_preflight.py`, `screen_dock_seat_mechanics.py` and `screen_assembly_stability.py`. Evaluate the prior versions and tests at `7323a2e47` before restoring or replacing only needed checks. Keep the working [fit exporter](../code/scripts/export_fit_kit.py), [A4 templates](cad/remixes/print_2d_fit_templates.py) and [servo sweep](cad/remixes/mg90s_sweep_screen.py). Verify actual paper scale, print orientation, fasteners, harness cavity numbers, strain relief, service access, isolated flash and teardown. Provisional gauges stay out of the installed BOM.
+
+### One checkout decision
+
+Start with a candidate and at least one feasible alternative for each high-risk role. Record a manufacturer reference, same-feature open-source project, exact orderable variant, normal pack size and engineering reason for the winner. Trace each sensor to a real producer and consumer. Trace each passive, mounting item or wire to the assembly. A popular board still needs its actual electrical interface and footprint checked. Keep an unidentified board as a spare until matched.
+
+Regenerate the cart and private worksheet from the same inputs. Validate both a complete fixture and plausible failures such as an expired quote, duplicate stock allocation, changed seller minimum or missing fabrication charge. Calculate the delivered total for the actual destination privately. Compare complete baskets including shipping across sellers. Report the smallest verified overage for approval if needed, without dropping required capabilities. A different quoted variant reopens the affected electrical, CAD, firmware and assembly checks only.
+
+**Order readiness is a design decision.** Use supported specifications, matched variants, costed drawings, digital verification and a build rehearsal before purchase. When evidence depends on actually receiving a variant, isolate the smallest sample and its extra freight for a separate decision. Keep live power, charging and motion commissioning in [the physical record](records/physical-trials.csv). No purchase is executed by this plan.
+
+## Release decisions
+
+Record each decision separately. A merge moves reviewed software forward. It cannot certify an order or actuate hardware. Commissioning begins with the delivered assembly. Do not require its measurements to select the parts that make that assembly possible.
+
+| Decision | Pass evidence | What still cannot be claimed |
+|---|---|---|
+| Advance a follow-up | All changed callers agree, key negative and positive cases run, exact-head checks pass, no unresolved behavior conflict or lost local edit. | An unrelated sibling is ready, or an untested stack is healthy. |
+| Advance #2081 | Combined software tree and real launch path pass the session matrix, simulated hardware exercises actual owners, release blockers below have evidence, and builder and shopping records are internally consistent. | Physical qualification, delivery, cost of items without quotes. |
+| Place the complete order | Every required variant, stock count, pack, connector, fabrication, wiring and support role has an explicit disposition. Delivered total and prior spend are reconciled. The engineering review supports compatibility. If over cap, record explicit budget approval first. | Fitted acoustic performance, battery runtime, grip repeatability, thermal behavior. |
+| Enable a fitted unit | Assembly-specific commissioning and independent hardware protections pass. Keep failed capabilities unavailable while other functions continue. | Results for other devices or a five-pet installation. |
+
+### Acceptance matrix
+
+Use the [product thresholds](PRODUCT.md) as the authority. Preserve successful and denied cases. Record actual counts, time distributions and misses. An unavailable device, model, optional dependency or sensor is an explicit limitation.
+
+| Product check | Mac or digital proof | Physical observation |
+|---|---|---|
+| A1, A8 | Five-minute offline face replay, delayed model, voluntary wait, spontaneous goal and two close remarks with optional social limits inactive. | Fitted display expresses local style during disconnect. No unintended motion. |
+| A2 | Local PCM, echo and interruption injection at model, tool and playback boundaries. Verify the first syllable, timed Quiet across restart and ten minutes free of unsolicited output. | At least 19 of 20 audible stops within 500 ms, 18 of 20 new requests recognized, zero echo-only triggers over ten minutes. Measure actual sound cutoff. |
+| A3, A4 | Operator enable persists past 300 seconds. Each operation still uses current authorization. Replay STOP, disconnect, expiry, edge, stale lane and bus faults through firmware. Restart disarmed. | Independently removed energy, measured detection and coast margin before any support crosses a desk edge. |
+| A5 | Two object types, different contact properties, force ceiling, slip, interruption, assisted failure and verified placement. | At least 8 of 10 per object separately. Lift ≥10 mm, hold three seconds, then place. |
+| A6 | Combine low input, radio, camera, speech, motor and holding demand. Exercise dock false positives and thermal faults. | No reset or limit violation, measured safe charging and departure, fitted thermal and electrical margins. |
+| A9–A12 | Camera, touch, pickup and sound timelines include duplicate, stale, noise and cross-modal interference. Verify the correct owner, face and permission change. | Fitted optics, shell response, vibration rejection, echo, LED current and independent fault indicators. |
+| Spatial | Re-anchor in at least 9 of 10 runs within 20 mm. Return from a changed start at least 8 of 10 times. No false arrivals or unsafe commands. Test hidden, moved and visually similar objects. | Repeat on the assembled unit with independent distance and stopping measurements. |
+| A7 | Retain per-pet state isolation tests now. | Five-pet interaction waits until Unit 1 is qualified. |
+
+### Reproduce and decide
+
+When resuming the local candidate, use the saved 45-head comparison. The following reconstruction is for a clean rehearsal or a changed input. Avoid replaying a diff already present on the chosen parent.
+
+Work in an isolated checkout. Fetch the parent and each selected PR head. Compare the full object ID to the reviewed revision before using it. For a stack, merge in parent-first order and retain the result's tree ID. The all-head trial used ascending PR number. The 16-head and 18-head trials used the exact order above. The shared skip was the reboot case for a legacy side-range source without a boot ID. It does not cover a modern reboot. Verify that path with the current hardware-format fixture. If a head moved, label a new run. Each failure row should identify the command, inputs and clocks, first divergent result, owner, fix commit and remaining qualification.
+
+From `code/`, with the pinned upstream copies available, run the following in the selected checkout.
+
+```sh
+uv sync --extra dev --extra lab --python 3.11 --locked
+uv run --no-sync ruff check laptop/src laptop/server/overlay laptop/server/*.py tests scripts firmware/head/*.py firmware/head/tests
+uv run --no-sync pytest -q -ra tests firmware/head/tests
+uv run --no-sync python scripts/pip_cart.py | diff -u ../docs/hardware/pip-cart.md -
+```
+
+Run the clean dev-only environment separately. Confirm the optional lab dependency does not leak into ordinary imports. Require the lab job to execute the renderer and virtual instruments. Run each failed module alone and in the full suite, with a clean import state. Use one exact-head CI run via [the workflow](../.github/workflows/host-verification.yml). Check Mac conversation, host and head, firmware compile, body sanitizers and repository checks. Include room station and dock dependencies. Re-test after a changed source or dependency.
+
+With the selected local services available, run `uv run --no-sync desk-robot launch --world mujoco --check-only`. In an isolated test profile, drive the supported turn endpoint with synthetic inputs. Run the same five-turn set after a restart and a corrected target. Verify tools, attributable answer, receipt age, audible handoff, memory and no unauthorized motion. Observe both the virtual onboard view and operator view, then close the window and confirm the runtime stays healthy with the Mac awake. Test sleep, new session and restart separately. Do not retain raw media, credentials or unrelated private history.
+
+## Technical work packages
+
+[End-to-end sessions](#whole-session-scenarios) · [Pet experience](#interests-and-projects) · [Build and setup](#first-run-with-one-virtual-pet) · [Source comparisons](#reuse-and-response-cost) · [Owner controls](#reviewing-a-selected-interaction) · [Engineering steps](#implementation-and-testing-roadmap) · [PR history](#pr-history)
+
+<details>
+<summary>D1–D8 · sensor parity, virtual world, motion and handoff</summary>
+
+### Work in small, observable increments
+
+**D1 · Make the simulator a reliable test instrument.** Start with [body control](../code/firmware/body/lib/BodyControl/BodyControl.cpp), the existing host target, [virtual desk](../code/laptop/src/desk_robot/virtual_desk.py) and [lab](../code/laptop/src/desk_robot/desk_lab.py). Drive the host control code with synthetic bus replies. Reuse its state machine as the comparison standard. Drive every test from a shared monotonic simulation clock. Retain independent sensor sampling, stale intervals, ISR or transport delays, loss and reconnect. Stop at the earliest due sensor, stop or watchdog event, even during a long render tick. Repeat with 10 ms and 160 ms outer ticks and a delayed frame. A stopped body stays stopped on reconnect.
+
+**D2 · Bind every real channel to a simulated source.** For each mapped device in [wiring](hardware/wiring.md) require one row with role ID, channel/address, pin and rail, firmware owner, field, units, invalid value, age, consumer and behavior. Keep the source map with the existing hardware record. Exercise every lane in isolation, wrong mux, stale-but-present, bus loss and recovery. No optional sensor may silently qualify a safety channel.
+
+| Inputs and outputs | Prove on the laptop | Failure to inject |
+|---|---|---|
+| Four floor VL53L0X, front, left, right, rear | Correct ray to lane, validity and orientation. Four floor and front keep their protection role. The remaining three supply observations within their current authority. | Off-desk support, no return, stale channel, cross-lane alias, loss of selection. |
+| MPU6050, two wheel AS5600 and nose encoder, bumpers, touch stop | Signed counts, wrap, lift detection, heading versus translation, hand contact and STOP. | Slip, detached magnet, pickup during a command, broken lead, stuck bus, restart after fault. |
+| CAP1188, AT42QT1010, APDS9960, reed, PIR, NFC, optional optical and haptic feedback | Distinguish deliberate touch, gesture, proximity and accessory events. Verify face or voice response and local motor inhibition. | Hold versus repeat, saturated raw conversion, gesture with stale proximity, late callback, failed haptic HIGH readback and delayed LOW. |
+| Belly and jaw ADS1115 inputs, lift and grip servos | Calibrated channels, range and force limits, independent lift and jaw feedback. | Disconnected divider, stale force, hard stop, power loss and object slip. |
+| Camera, PDM mic, I²S speaker, OLED and optional RGB | Match image, audio generation, selected tool, displayed expression and actual delivery to one event. | Old image after permission change, bad token, echo, STOP during synthesis and delayed playback acknowledgment. |
+| SHT41, BMP280, room station and its configured modules | Sensor-specific age, provenance, consent and one grounded nonrepeating reaction. | Mixed-age temperature and pressure, stale room ID, station disconnect and environmental sensor warmup. |
+| MAX17048, INA226, dock IR, seats, PGOOD and charge status | Distinguish level, measured current, location, contact, supply and net charging. | Wrong shunt sign, rail saturation, old IR, open seat lead, hot pack or no positive charge current. |
+
+**D3 · Replace the scripted plant, keeping the current interface.** Extend the existing optional MuJoCo model in place. Add a free chassis, two driven sides with friction and wheel slip, passive support, actuator and travel limits, collision shapes for the lift, jaw, desk, dock, key, wrapped candy and mug. Source dimensions from the selected CAD revision. Mark unmeasured masses, backlash, contact and friction as ranges. Use the existing fast desk for contract tests and the dynamic backend for contact tests. Never expose simulator truth, hidden geometry, operator camera or intended route to the model. Run the lab extra in a required CI lane. Fail that lane if rendering, sensor sampling, a dynamic body or a real contact case is skipped.
+
+**D4 · Create the missing map from observations.** Trace [runtime](../code/laptop/src/desk_robot/runtime.py), [map](../code/laptop/src/desk_robot/spatial_runtime.py), [controller](../code/laptop/src/desk_robot/controller.py) and [brain](../code/laptop/src/desk_robot/pet_brain.py). Follow the existing grid, floor projection, viewpoint and stationary sighting functions into live callers. Populate them from a validated stationary frame, intrinsics for its exact resolution, pose, origin, timestamp and the one dock marker. Preserve distinct heading and XY quality. Keep ground truth outside the agent. A missing traction or translation source must remain explicit. Re-anchor after pickup, camera change, expired tracking, new origin or boot. Reject old evidence and never import simulation calibration into physical memory.
+
+**D5 · Close the motion loop.** At each leg, validate target, grant, local health, footprint, pose continuity, fresh support and stopping margin. In [the current navigation loop](https://github.com/hungngodev/desk-robot-remix/blob/1811f9b7ffc4aedb09f3b04108b3f1c54055f0ba/code/laptop/src/desk_robot/controller.py#L3296-L3404) replace inferred progress with bounded request → STOP → new observation → measured progress. Use distance and heading tolerances established by the map and sensor error budget. Limit attempts, distance and elapsed time. No progress triggers a stop and an explanation. New human speech yields control immediately. A correction may preserve a relevant goal after reevaluation. Never replay an old motor command. No blind reverse, stale pose rescue or route authorization from a tool result.
+
+**D6 · Ground the answer and the hand.** Show a real key demonstration and a simulated key during the same interaction. Preserve source labels in the model context, memory, reminder trigger and operator view. Avoid crediting a demonstration as a discovery. A camera lookup may return a candidate with uncertainty. A requested pickup requires a current object, geometry, clearances, force feedback and a bounded plan. Use separate key and candy trials through grasp, lift, hold, transport, release and visual confirmation. On slip or interrupted motion, report the actual last step. Continue conversationally without inventing success.
+
+**D7 · Share the dock logic safely.** Route the existing controller through separate virtual and live transports. Keep simulated charging independent of physical outputs. Derive IR visibility from bearing, distance and occlusion, seat from contact geometry, and energy from the load model. Bind optical approach, terminal IR, contact, two seats, charge status and signed current to one attempt. Cancel during capture, retry, finish the old observation late and verify there is no extra pulse. Exercise wrong tag, marker behind body, one seat only, reversed current and a full pack with zero net charge. Report each stage separately.
+
+**D8 · Change bodies once.** Keep one pet ID, prompt, habits, active projects and confirmed memory. Restore the meaningful virtual desk after restart. Pair a real Sense with a different boot and device identity. Require a new Motion tap. Keep saved Camera and Mic choices independent and visible. Do not copy commands, latches, measurements, camera grants from an old session, virtual map authority or sensor baselines across bodies. Switch back and verify that nothing about the physical desk was overwritten.
+
+### Voice, initiative and memory acceptance
+
+Use [the 15 sessions](#whole-session-scenarios) for behavior coverage. Run a deterministic case, an adversarial timing variant and a real local model trial for each applicable flow. Keep evidence per input and per release candidate. Use the existing Mac model adapter, bounded tool registry, SQLite memory and native audio transport. Reuse the same decision format for simulator and live providers. Plain chat is still allowed when structured actions are unavailable. A second service needs a demonstrated benefit in quality, response cost or maintenance.
+
+1. **Fast sensory path.** Inject speech during model work, tool wait, first audio block and playback. Preserve the beginning of the interruption. Cancel obsolete generation, pending action and late tool result. Confirm the device actually stopped. Test echo-only input, local faults and regrant. Keep local expression available while the model is unavailable. Record onset, first useful response, first audio, cutoff and final answer separately. A fast filler alone never passes.
+2. **Act with context.** Use name, tap, directed speech, arrival, scene change, room cue, clock, unfinished idea and character-driven spontaneous initiative. Let the character choose what to do, including nothing. Focus is advice. Timed silence is binding across restart. Private thought can continue. No universal social cooldown or canned response is required. Distinguish repeats from new evidence.
+3. **Plan and remember economically.** Check the seven actual tools against their producer, schema, handler, permissions, cancellation and consumer. Replay simultaneous reads, duplicate IDs, malformed arguments, superseded results and provider timeout. Pass a short summary and selected facts only. Track tokens per useful answer, tool count, repeated calls, time to yield and quality by scenario. Keep one active turn owner while longer work continues. Never infer success from a planned action.
+4. **A week of continuity.** Simulate tomorrow's exam, a multi-day game, correction, pause, restart, cancellation and forgetting. Distinguish temporary interest from confirmed fact. Do not auto-resume paused projects. An explicit reminder may be corrected immediately, later unverified edits require confirmation, and uncertain delivery permits at most one discreet check-in. Forgetting reaches learned behavior, pending reminders and stale callbacks. Keep raw media out of the seven-day reason history. Retain separate private minds and deliberate sharing. Defer multi-pet timing until Unit 1.
+5. **Show useful failures.** In the local owner view, select one interaction to inspect its allowed source, model choice, tools, result age, veto, utterance and delivery outcome. Support resetting habits while preserving character. Keep raw media and unrelated history out of diagnostics. The same scenario should distinguish “chose to wait,” “lost permission,” “could not verify” and “delivery unknown.”
+
+</details>
+
+<details>
+<summary>Power model, wiring and mechanical design checks</summary>
+
+## Electrical decisions
+
+**Hold portable power, actuators and live charging.** The wiring map is usable for a disconnected inspection. The pack, charger carrier, wiring, hardware cutoff and dock interlock still lack a verified design. No project board netlist was available for ERC/DRC. This review made no measurements or firmware changes.
+
+### Electrical current budget
+
+[TI BQ24075 SLUS810N, pp. 10–13](https://www.ti.com/lit/ds/symlink/bq24075.pdf#page=10) specifies 4.5 A recommended BAT discharge and OUT, 1.5 A IN and charge. [Pololu #4082](https://www.pololu.com/product/4082) starts its specified input range at 2.8 V. Its 3 A headline depends on input and cooling. The earlier 3.35 V example uses the software recovery voltage. Motion can remain active at 3.30 V per `BatterySafety.h`. The earlier 3 A case remains infeasible there even without losses (15 W / 3.30 V = 4.545 A).
+
+`BodyControl.cpp` lines 1363–1390 and 2628–2645 serialize target changes but preserve servo holding PWM. `StepperDrive.cpp` can select two phases per motor. The following DC sensitivity test assumes simultaneous stepping, image capture, audio and holding. The [TowerPro MG90S page](https://towerpro.com.tw/product/mg90s-3/) provides no holding-current bound. Both servo values below are hypothetical.
+
+| Pack | Efficiency | Total path including shunt | Each servo | 5 V load | Converter input | Pack draw |
+|---|---:|---:|---:|---:|---:|---:|
+| 3.30 V | 90% | 55 mΩ | 0.20 A | 1.981 A | 3.105 V | 3.545 A |
+| 3.30 V | 90% | 55 mΩ | 0.50 A | 2.581 A | 3.041 V | **4.716 A** |
+| 3.30 V | 85% | 105 mΩ | 0.50 A | 2.581 A | **2.712 V** | **5.598 A** |
+
+At the first two settings 4.5 A through the charger permits at most 2.473 A on 5 V, leaving 0.446 A per servo before any margin or further derating. At 85% and 105 mΩ that falls to 0.291 A. Values past the limits represent demanded current, not achievable operating points.
+
+The 1.581 A subtotal uses [Seeed image capture](https://wiki.seeedstudio.com/xiao_esp32s3_getting_started/) at 347 mA, [MAX98357A](https://www.analog.com/en/products/MAX98357A.html) at 217 mA for 1 W into 8 Ω at 92%, assumed body 200 mA and miscellaneous 50 mA, four [nominal 50 Ω phases](https://cdn.sparkfun.com/assets/8/e/0/8/e/step-motor-5v-28byj48-datasheet.pdf) at 400 mA ignoring driver drop, and 367 mA for 3.3 V sensors. The latter assumes 90% conversion with eight [VL53L0X peaks at 40 mA each](https://www.st.com/resource/en/datasheet/vl53l0x.pdf#page=20) plus 180 mA for other sensors. Check [#2873](https://www.pololu.com/product/2873) startup separately against its approximately 700 mA limit. A mux selects data lines while all sensors may draw power.
+
+From `code/` run `python scripts/pip_power.py`. Confirm the ngspice comparison actually ran and inspect each failed corner. The script owns the model and its assumptions.
+
+### Charging circuit and fixture
+
+- Obtain the assembled protected 4.2 V 1S pouch drawing, actual cell and PCM limits, keyed rated contacts, fuse, lead and bend clearance, and charge temperature/current specifications. The 86 × 35 × 14 mm coupon and ≥5 A PCM target establish neither fit nor cell capability. Use a real pack [103AT-2](https://www.semitec-global.com/products/thermistor_at/) on TS. [TI pp. 28–30](https://www.ti.com/lit/ds/symlink/bq24075.pdf#page=28) gives a nominal 0–50 °C window. Reject a narrower pack window unless the design independently enforces it with tolerances. Verify ISET/ILIM, timers, hot/cold and open/short faults using a simulator first.
+- Protected pack positive through coordinated protection and a Kelvin 5 mΩ shunt to charger BAT. INA226 IN+ on BAT side, IN− on pack side gives positive charging. MAX17048 senses the pack. At 4.5 A the shunt drops 22.5 mV and dissipates 101 mW. Conversion is disabled by default. Compare both directions to calibrated instrumentation. /CHG may stay low during a TS fault or high during recharge. /PGOOD indicates acceptable input only.
+- The [P1J](https://www.meanwell.com/Upload/PDF/GST18A/GST18A-SPEC.PDF#page=4) center-positive barrel is 11 ±0.5 mm long. [PJ-063AH](https://www.sameskydevices.com/product/resource/pj-063ah.pdf#page=2) insertion is 8.30 mm. Check the nominal 2.7 mm difference against enclosure setback, strain relief, full engagement and loaded drop. The 3 A adapter also supplies the beacon. Only the independent, current-limited, normally off dock circuit may feed BQ IN. Nano D3 drives both emitter stages only. MCP23017 GPA0/1 NC openings mean stop and can be broken wires. GPA2/3 read /PGOOD and /CHG with 3.3 V pull-ups. Keep positive seating validation independent. Require dead exposed contacts during misalignment, debris, wire faults, reset and removal.
+- With actuators off, assuming 4.7 V at BQ OUT and 90% conversion, camera plus speech at 1.181 A on 5 V consumes 1.396 A of input budget. At most 104 mA remains from 1.5 A before losses. At a 1.3 A limit it exceeds the budget. Using 140 mA average camera and idle amp instead leaves about 603 mA at 1.5 A. Qualify a reduced-load charging mode by positive net current, termination, temperatures and contact drop.
+
+### Wiring corrections and acceptance
+
+1. [Sense v1.0 schematic, lower right](https://files.seeedstudio.com/wiki/SeeedStudio-XIAO-ESP32S3/res/XIAO_ESP32S3_ExpBoard_v1.0_SCH.pdf) shows JP3 disconnects the pull-up supply only. SD socket VDD remains connected. GPIO7/8/9 still reach the socket through R2/R1/R3, 22 Ω each. Correct the isolation wording in `head/sense/README.md` line 179 and `wiring.md`. Identify the actual revision first. Keep SD empty and disabled, block insertion and check continuity and waveforms. Use BCLK/LRCLK/DIN 4/7/8, optional buffered RGB 9, no GPIO44 amp wire, PDM 42/41. Cross Sense TX2/RX1 to WROOM RX16/TX17 at 3.3 V with shared ground. Keep USB and robot supplies exclusive and check signal backfeed during partial power.
+2. [SparkFun BOB-16784](https://www.sparkfun.com/sparkfun-qwiic-mux-breakout-8-channel-tca9548a.html) lists TCA9548A. Its [v1.1 schematic](https://cdn.sparkfun.com/assets/7/2/f/c/6/Qwiic_Mux_Schematic.pdf) labels U2 PCA9548A. Confirm markings. With two 4.7 kΩ upstream sets, one selected 4.7 kΩ lane and two assumed 4.7 kΩ carrier sets, 940 Ω draws 3.085 mA at VOL 0.4 V, above the project limit. With just two sets and 200 pF, rise time is 398 ns, above 300 ns. [TI equations](https://www.ti.com/lit/an/slva689/slva689.pdf) support measuring both all-off and each selected lane. JP4 affects upstream only. Replace the missing `code/scripts/i2c_electrical_preflight.py` reference. Confirm 0x70 and 0x71 isolation, and [Grove NFC](https://wiki.seeedstudio.com/Grove_NFC/) revision-specific UART-to-I²C selection.
+3. WROOM GPIO23 is right stepper IN4. The DC-only heartbeat cannot protect this profile. Keep both cutoff flags zero. Require independent fail-low actuator power removal on halt, reset, brownout and lost authorization, including servo current. Test ten LOW biases, JTAG 13/14 isolation, bumper GPIO35 and head-touch connector loss GPIO34. Use current-limited dummy loads before restrained trials. Scope pack/BAT/OUT, boost, remote rails, startup, holding, jam protection, load transitions and temperatures. Reduce concurrent load or redesign the path if limits or margins fail.
+4. Keep the station separate. Use XIAO nRF52840 D4/D5 I²C and D6/D7 TX/RX, LD2410C set to 115200 before use, separate >200 mA 5 V radar branch. An external ≥500 mA 3.3 V LDO supplying 217 mA loses 0.412 W at 5.2 V input and 0.95 W at 500 mA. Check VBUS capacity, cable drop and thermal rise with all fitted devices. Do not use the legacy Feather pin map.
+
+### Mechanical fit and the builder's route
+
+1. Start with the [licensed source register](cad/README.md), [Fusion assembly](cad/FUSION_ONE_ROBOT_ASSEMBLY.md), [measurement sheet](cad/FUSION_MEASUREMENT_SHEET.md) and [adapter kit](cad/remixes/one_robot_adapter_kit_README.md). Reuse the existing Cozmars head direction, SMARS stepper chassis and Bluino gripper. Preserve the originals and attribution. Update parameters where a selected carrier changes. Enlarge or replace a shell only for a documented interference or access problem.
+2. Mate actual connector centerlines and board holes to a common origin. Include cable exit, bends, unplug access, strain relief, insulation, fasteners and battery expansion clearance. Review camera cone, OLED window, audio openings, eight range cones, tag visibility, gripper sweep, wheel/encoder alignment, controller access and station airflow. A fit coupon validates one interface.
+3. Rebuild metric exports from a clean checkout. Check scale against two independent dimensions, print orientation, minimum walls, mounting hardware and mechanical travel. Section the assembled CAD at travel extremes. Re-run the same ranges in the simulator. Generate one plate and dimension list per assembly with revision, source, materials, print quantity and orientation. Record sliced mass, time and cost. Feed them into the single fabrication quote.
+4. Build the pin-to-pin harness table from the selected variants. Use connector names, cavity numbers, viewing side, rail, signal direction, logic level, gauge, termination, protection and length. Check uniqueness under simultaneous configuration, pin strapping at reset and partial power. Put the same drawing beside the assembly step. Separate the provisional drawing, electrical review and final print release.
+5. Do the entire paper build without tribal knowledge. Start with receiving and unpowered fit. Rehearse isolated programming, station setup, local Mac setup, Sense pairing, sensor discovery, motion-off restart and first-use guidance. Verify every file, command, dependency, jumper and diagram. Resolve missing referenced utilities and stale board names. Only fitted measurements and direct observations should need hands-on work.
+6. For the first powered build use the [existing commissioning procedure](hardware/wiring.md) with qualified electrical review. Finish fail-low isolation and disconnected checks before live actuation. Keep dock contacts unpowered through alignment checks. Use one assembly ID in [physical trials](records/physical-trials.csv). This plan authorizes no wiring change, live charging, purchase or physical release.
+
+</details>
+
+## Issue register
+
+<details>
+<summary>Show all 79 issues by owner and closure evidence</summary>
+
+All 79 open issue IDs at the snapshot are assigned once below. A group is a place to investigate, not a bulk close instruction. For each issue, inspect the latest requirement and implicated source, attach the exact replay or drawing and list the physical observation separately. Close a duplicate only with its successor. Keep a real missing implementation open. Put repeatable commissioning procedures in the existing guide.
+
+| Owner | Issues | Evidence to close |
+|---|---|---|
+| Conversation and evidence | [#2252](https://github.com/hungngodev/desk-robot-remix/issues/2252) | Battery replies through the actual local model, valid and expired cases, exactly one delivered answer and interruption veto. See the PR chain above. |
+| Body output and emergency stop | [#1407](https://github.com/hungngodev/desk-robot-remix/issues/1407) [#1137](https://github.com/hungngodev/desk-robot-remix/issues/1137) [#565](https://github.com/hungngodev/desk-robot-remix/issues/565) [#521](https://github.com/hungngodev/desk-robot-remix/issues/521) [#171](https://github.com/hungngodev/desk-robot-remix/issues/171) | Compile the actual actuator path without claiming a fitted cutoff. Resolve GPIO23 ownership on stepper versus DC. Simulate stuck logic, boot, touch wiring loss and watchdog. After assembly, measure independent power removal with outputs restrained. |
+| Mobile power | [#25](https://github.com/hungngodev/desk-robot-remix/issues/25) [#72](https://github.com/hungngodev/desk-robot-remix/issues/72) [#94](https://github.com/hungngodev/desk-robot-remix/issues/94) [#1062](https://github.com/hungngodev/desk-robot-remix/issues/1062) [#1104](https://github.com/hungngodev/desk-robot-remix/issues/1104) [#487](https://github.com/hungngodev/desk-robot-remix/issues/487) [#527](https://github.com/hungngodev/desk-robot-remix/issues/527) [#156](https://github.com/hungngodev/desk-robot-remix/issues/156) [#157](https://github.com/hungngodev/desk-robot-remix/issues/157) | Get one protected pack and charger design with temperature limits, connector, upper voltage, Kelvin routing, switch, current limits and cutoff. Check polarity, timing and rated margins on paper. Load and thermal results belong to the fitted unit. |
+| Dock circuit and alignment | [#490](https://github.com/hungngodev/desk-robot-remix/issues/490) [#556](https://github.com/hungngodev/desk-robot-remix/issues/556) [#1098](https://github.com/hungngodev/desk-robot-remix/issues/1098) [#169](https://github.com/hungngodev/desk-robot-remix/issues/169) [#191](https://github.com/hungngodev/desk-robot-remix/issues/191) [#182](https://github.com/hungngodev/desk-robot-remix/issues/182) | Deliver contact and beacon drawings, default-off interlock, credible sensor truth table and an attempt replay. Then prove passive fit, cold contacts, terminal alignment and measured net charge under faults. |
+| Range, bus and collisions | [#46](https://github.com/hungngodev/desk-robot-remix/issues/46) [#297](https://github.com/hungngodev/desk-robot-remix/issues/297) [#1096](https://github.com/hungngodev/desk-robot-remix/issues/1096) [#1099](https://github.com/hungngodev/desk-robot-remix/issues/1099) [#745](https://github.com/hungngodev/desk-robot-remix/issues/745) [#175](https://github.com/hungngodev/desk-robot-remix/issues/175) [#179](https://github.com/hungngodev/desk-robot-remix/issues/179) | Confirm GY-530 carrier, mux geometry, reset recovery, bumper load and all eight beam paths. Replay bus loss. Compare single and multiple emitters, fit and swept stopping envelope on the built chassis. |
+| Mapping and localization | [#633](https://github.com/hungngodev/desk-robot-remix/issues/633) [#187](https://github.com/hungngodev/desk-robot-remix/issues/187) [#186](https://github.com/hungngodev/desk-robot-remix/issues/186) [#181](https://github.com/hungngodev/desk-robot-remix/issues/181) [#190](https://github.com/hungngodev/desk-robot-remix/issues/190) | Bound pose uncertainty using encoder timestamps and real progress. Reject stall and lost anchor. Calibrate radius, track, mounted IMU and dock tag. Test moved starts, pickup and re-anchor. |
+| Vision | [#119](https://github.com/hungngodev/desk-robot-remix/issues/119) [#24](https://github.com/hungngodev/desk-robot-remix/issues/24) [#32](https://github.com/hungngodev/desk-robot-remix/issues/32) [#512](https://github.com/hungngodev/desk-robot-remix/issues/512) [#795](https://github.com/hungngodev/desk-robot-remix/issues/795) [#180](https://github.com/hungngodev/desk-robot-remix/issues/180) [#170](https://github.com/hungngodev/desk-robot-remix/issues/170) | Pin detector and license, replay independent positives and hard negatives, compare local candidates. Match camera revision, resolution and frame time. Measure actual lens and capture delay under simultaneous audio. |
+| Head and sound | [#47](https://github.com/hungngodev/desk-robot-remix/issues/47) [#499](https://github.com/hungngodev/desk-robot-remix/issues/499) [#491](https://github.com/hungngodev/desk-robot-remix/issues/491) [#177](https://github.com/hungngodev/desk-robot-remix/issues/177) [#220](https://github.com/hungngodev/desk-robot-remix/issues/220) [#184](https://github.com/hungngodev/desk-robot-remix/issues/184) [#185](https://github.com/hungngodev/desk-robot-remix/issues/185) | Confirm speaker option and audio straps, check port geometry, prove stream interruption and reconnect, then verify measured echo, barge-in and sustained sessions. |
+| Contact and expression | [#150](https://github.com/hungngodev/desk-robot-remix/issues/150) [#627](https://github.com/hungngodev/desk-robot-remix/issues/627) [#162](https://github.com/hungngodev/desk-robot-remix/issues/162) [#188](https://github.com/hungngodev/desk-robot-remix/issues/188) [#622](https://github.com/hungngodev/desk-robot-remix/issues/622) | Finish touch electrode and haptic driver BOM, distinguish timeout from release and ambient from breath. Verify personality, tap, hold and OLED through the fitted shell. |
+| Grasp and placement | [#522](https://github.com/hungngodev/desk-robot-remix/issues/522) [#1097](https://github.com/hungngodev/desk-robot-remix/issues/1097) [#1102](https://github.com/hungngodev/desk-robot-remix/issues/1102) [#524](https://github.com/hungngodev/desk-robot-remix/issues/524) [#172](https://github.com/hungngodev/desk-robot-remix/issues/172) [#176](https://github.com/hungngodev/desk-robot-remix/issues/176) [#189](https://github.com/hungngodev/desk-robot-remix/issues/189) | Resolve divider faults, servo logic levels, mechanical retention and loss of holding power. Exercise clamp limits and interrupted lift. Record fitted travel and separate key and candy results. |
+| Station and communications | [#840](https://github.com/hungngodev/desk-robot-remix/issues/840) [#513](https://github.com/hungngodev/desk-robot-remix/issues/513) [#563](https://github.com/hungngodev/desk-robot-remix/issues/563) [#507](https://github.com/hungngodev/desk-robot-remix/issues/507) [#1089](https://github.com/hungngodev/desk-robot-remix/issues/1089) [#531](https://github.com/hungngodev/desk-robot-remix/issues/531) [#529](https://github.com/hungngodev/desk-robot-remix/issues/529) [#200](https://github.com/hungngodev/desk-robot-remix/issues/200) [#519](https://github.com/hungngodev/desk-robot-remix/issues/519) | Check USB descriptor, source current, LDO, pitch, backfeed, ventilation, radar configuration, PN532 bus and station transport. Isolate each missing accessory without inventing observations. |
+| Inventory and fabrication | [#19](https://github.com/hungngodev/desk-robot-remix/issues/19) [#131](https://github.com/hungngodev/desk-robot-remix/issues/131) [#83](https://github.com/hungngodev/desk-robot-remix/issues/83) [#178](https://github.com/hungngodev/desk-robot-remix/issues/178) [#174](https://github.com/hungngodev/desk-robot-remix/issues/174) [#145](https://github.com/hungngodev/desk-robot-remix/issues/145) [#183](https://github.com/hungngodev/desk-robot-remix/issues/183) [#192](https://github.com/hungngodev/desk-robot-remix/issues/192) | Confirm stock, same-feature references, variant IDs, paid receipts, order lots and delivered quote. Link each part to a drawing or owner and actual mounting. Walk the build from a clean checkout with a single assembly ID. |
+| Explicitly later | [#1000](https://github.com/hungngodev/desk-robot-remix/issues/1000) [#193](https://github.com/hungngodev/desk-robot-remix/issues/193) [#194](https://github.com/hungngodev/desk-robot-remix/issues/194) | Optional thermal array optics and fleet expansion. Keep Unit 1 independent. Do not mark these as proven by a single virtual pet. |
+
+</details>
+
+## PR history
+
+The original proposed decisions and hashes below are retained for traceability. Current status is in [Which work survives](#which-work-survives-the-next-update).
+
+<details>
+<summary>Prior PR reviews and the original six groups of failures · historical snapshots only</summary>
+
+The next tables preserve the original targets and decisions before the combined repairs. For current results use [Where we are](#where-we-are). Do not restart these old batches.
+
+## Results on the frozen snapshot
+
+The base [df8d324c](https://github.com/hungngodev/desk-robot-remix/commit/df8d324c5d7d9fb9d564da53ee994c6143b00813) is an ancestor of [1811f9b7](https://github.com/hungngodev/desk-robot-remix/commit/1811f9b7ffc4aedb09f3b04108b3f1c54055f0ba). At capture, #2081 was 221 commits ahead and zero behind. Local and published branch tips matched. The user's local instruction edit was excluded. [#2243](https://github.com/hungngodev/desk-robot-remix/pull/2243) already incorporated 26 earlier heads. Exclude those from the new queue. There were 79 open issues and no inline review threads across these 37 open PRs. A review thread count does not say whether the implementation works.
+
+| Run | Observation | Scope |
+|---|---|---|
+| Parent | 16,838 passed and one skip on the [same source tree](https://github.com/hungngodev/desk-robot-remix/actions/runs/52505436832) after #2243. Six checks green on #2081 at capture. | Reference for regressions. Does not include pending PRs. |
+| Individual PRs | 16 green. 20 with failures across 23 jobs. | Original targets include other branches. Some red results disappeared when combined, others appeared only in combination. |
+| All 36 | Local tree `369ecc2cecf645826bc001e3ba4a2f1159898a0d`, 130 changed files, including 96 test files. Ruff clean. **17,001 passed, 47 failed, one skipped** in 429 modules across three disjoint groups. | Compared each PR head to the saved SHA before merging in ascending order. No changes to firmware. This tree has no published CI receipt. |
+| Remove #2272 only | Tree `b9f1698fae17bc817125b2522ce63c06d9a47e7a`. Replaying only the 47 failing cases produced 32 passes and 15 failures. | Isolates a contract change. Keep the new identity check and fix both sides. |
+| Working directory | All four revised-reminder cases pass from repository root and fail from `code/`. | The fixture constructs a doubled `code/code` path in CI. |
+| Local model | Qwen3 8B and Kokoro services with MuJoCo, five synthetic text turns. Greeting, two searches with visible matches, temperature inspection, one truthful battery limitation. All five returned text, none authorized motion. | A provider replay through the actual turn endpoint. No live mic, real camera, human listening test or proof that a numeric battery value was delivered. |
+| First batch | Tree `d5abbcef800b1b6f2e90742db1137ffd5248ad41`. 16,890 passed, zero failures and one skip across 416 modules. Ruff passed. | The 16 individually green heads. The local model gave no reply to a battery question. Both key searches produced matches. |
+| Cart | Regenerated the committed sheet byte for byte. Separate sensitivity and quote work follows. | Reproducible arithmetic cannot establish stock, fit or shipping. |
+
+## Three maintenance proposals
+
+The following maintenance changes were subsequently included locally in `6faefd16f`. The original review notes below describe the pre-integration state.
+
+- [#2289](https://github.com/hungngodev/desk-robot-remix/pull/2289) [`8a0228c4c`](https://github.com/hungngodev/desk-robot-remix/commit/8a0228c4c876732954ca7b61359937b2740bcbbf) · Accept the index repair after checking rendered navigation. All seven relative files exist and all four archival blobs resolve at the pinned commits. Retain the current guide separately from historical procedures.
+- [#2290](https://github.com/hungngodev/desk-robot-remix/pull/2290) [`a316d5405`](https://github.com/hungngodev/desk-robot-remix/commit/a316d54058ce29353bc05920d0be0a58db49621a) · Keep this CI cleanup separate. The changed workflow expanded to the same structure as the original under PyYAML. Verify both jobs restore the pinned server fixture on GitHub before accepting the YAML alias. Keep workflow changes out of a behavior repair.
+- [#2291](https://github.com/hungngodev/desk-robot-remix/pull/2291) [`09c4c68bc`](https://github.com/hungngodev/desk-robot-remix/commit/09c4c68bcd6d8ec80f20ea28cff20ad64b26c0bf) · The proposed deletion removes the whole 33-line helper. No tracked references to the module or either helper remain outside that file in the parent. Check the recombined suite for imports and keep an executed handbook link check. Do not replace a dead module with another unused helper.
+
+## Six later proposals
+
+The second snapshot includes 42 follow-ups through #2288 plus #2081. The combined tree is `59048e120e5d14c91c044da9e075695169215013`. I ran **two focused checks** on this tree. The five changed test modules passed all 88 cases. Of the original 47 failures, six now passed and **41 still failed**. These runs overlap. One renamed face case was matched to its new behavior test. There was no full 42-head suite. Ruff also found a long line introduced by #2285.
+
+| PR and reviewed head | Parent | Decision and specific check |
+|---|---:|---|
+| [#2283](https://github.com/hungngodev/desk-robot-remix/pull/2283) [`599a3b7c0`](https://github.com/hungngodev/desk-robot-remix/commit/599a3b7c06d6b2436598f1a8c77ff9512fd3e276) | #2269 | Keep the path fix with #2269. Four reminder regressions recovered in the replay. Repeat from both root and code/ before publishing. |
+| [#2284](https://github.com/hungngodev/desk-robot-remix/pull/2284) [`1a3b9e906`](https://github.com/hungngodev/desk-robot-remix/commit/1a3b9e9065b14a08dbcae12341a95b737860c437) | #2081 | Pair the Recall documentation with #2259. Compare both examples with the live schema, execute each example and reject unsupported parameters. |
+| [#2285](https://github.com/hungngodev/desk-robot-remix/pull/2285) [`3e0de291d`](https://github.com/hungngodev/desk-robot-remix/commit/3e0de291db3100c234ead47ee173e28c0d765fdd) | #2081 | Revise before accepting. Wrap the line in code/tests/test_virtual_dashboard.py at 61 (106 columns, limit 100). Repeat Play after the cue ends and verify exactly one fresh preview, both by keyboard and pointer. |
+| [#2286](https://github.com/hungngodev/desk-robot-remix/pull/2286) [`a99357675`](https://github.com/hungngodev/desk-robot-remix/commit/a993576754dcae08abf6991e5027c2c7e289089b) | #2081 | Keep the CLI fix separate. Confirm conflicting add and dismiss arguments make no mutation. Run the single-action cases as positive controls. |
+| [#2287](https://github.com/hungngodev/desk-robot-remix/pull/2287) [`1c186ac26`](https://github.com/hungngodev/desk-robot-remix/commit/1c186ac2695455862c986ce747d20090f3ce2641) | #2248 | Use this replacement test with #2248, then recheck #2279. Compare the live schemas and Mac allowlist. Keep the wire and OLED cases. The renamed schema regression passed. |
+| [#2288](https://github.com/hungngodev/desk-robot-remix/pull/2288) [`ecc8be43f`](https://github.com/hungngodev/desk-robot-remix/commit/ecc8be43f86182cd315a93659ef1e024529e53f2) | #2260 | Pair with #2260. The expiry regression passed. Still exercise the later #2275 path when synthesis itself crosses the deadline. A valid limitation must not be confused with a delivered reading. |
+
+The remaining 41 failures in this rehearsal were resolved on the later local branch.
+
+## The original six failure groups
+
+The following counts partition all 47 failures in the combined local run. They are symptoms. Each fix must show an allowed case and the corresponding reason to refuse, without weakening the implementation just to make a mock pass.
+
+| Cases | Owning path and evidence | Required correction and distinguishing replay |
+|---:|---|---|
+| 32 | #2272. In `code/tests/`, 20 in `test_native_omni_xiaozhi.py`, 6 in `test_xiaozhi_tool_resilience.py`, 3 in `test_pending_target_continuity.py`, 2 in `test_phase3_voice_and_initiative.py`, 1 in `test_voice_memory_reuse.py`. | Exercise the installed overlay and generated `desk_robot_omni_wire` with clean module state. Use the actual listener session in receipt fixtures, including the signed target and transcript reopen cases. Update v3 header/field expectations and remove leaking module aliases. Test reconnect mid-tool, stale and current session, missing generation, current pressure and no-retry cancellation. A device session proves neither speaker identity nor permission to reuse a forgotten target. |
+| 8 | #2245. Six shutdown cases in `test_dock_motion.py` and two quiet/pause cases in `test_multimodal_api.py`. | Give the right test doubles `monitor_lost` and `operator_stop`. Verify production implements both. When the body fails first, still attempt speech cancellation. A missing adapter reports an unconfirmed outcome. Ordinary interruption cannot stand in for STOP. |
+| 4 | #2269 and descendants. `test_standing_original_revision.py` line 31. | Resolve the fixture from the test file. Run all four cases from both working directories. Old frames must fail after edit, late creation or consent change. Preserve the positive unchanged case. |
+| 1 | #2260 and #2275. `test_same_head_inspect_batch.py`, directed fuel expiry. | A matched battery-only reading that expires before any transfer may yield one complete limitation. Track final text, synthesized content, playback ownership and history together. Late, contradictory or mixed facts never acquire a new timestamp. Suppress unsolicited claims. Never retry uncertain playback. |
+| 1 | #2274. `test_dashboard_permission_confirmation.py`, confirmed storage. | Assert the documented unavailable response for a locked state read, retain the committed camera choice, then read after recovery. Prove a failed write cannot appear committed. Keep STOP independent of the slow read. |
+| 1 | #2248 and #2279. `firmware/head/tests/test_face_token_contract.py`. | The test parses a deleted prompt string. Compare the running expression tool schema and model response enum to `MODEL_MOODS`, wire parsing and OLED glyphs. Check the no-expression sentinel separately. Reject a bad token and keep the positive glyph test. |
+
+**Other red histories to replay.** #2244 and #2253 had recall, mixed feedback and touch reports. #2247 had a deadline race. #2259 had an aging camera result. The #2265 chain had a demo CLI failure. #2275 and #2277 saw pickup disarm or pose-age failures. A passing combined run of any one of these is insufficient to call it a runner flake. Inject the same delay with controlled clocks before and after admission and before playback or motor transfer. Disarm after inference must still cancel. Record the first failing observation and its owning call.
+
+## The 36 follow-ups
+
+Read each row as a review assignment. The parent column gives the actual target at capture. The check column links to a failed job for red heads and the PR checks for green heads. No row alone authorizes a merge.
+
+| PR and reviewed head | Parent | CI | Work | Acceptance or revision required |
+|---|---:|---|---|---|
+| [#2245](https://github.com/hungngodev/desk-robot-remix/pull/2245) [`328728e1c`](https://github.com/hungngodev/desk-robot-remix/commit/328728e1c94bf43ea8563a78b44b6df5c3aece14) | #2081 | [Red](https://github.com/hungngodev/desk-robot-remix/actions/runs/52497660429/job/162411251317) | STOP and shutdown | Block removal until the native adapter has explicit stop and monitor-loss methods. Inject body STOP failure with queued speech. Require both cancellation attempts and report each outcome. |
+| [#2264](https://github.com/hungngodev/desk-robot-remix/pull/2264) [`2f00e0975`](https://github.com/hungngodev/desk-robot-remix/commit/2f00e097530981e9f088745dfbbdfbc5813e6246) | #2081 | [Green](https://github.com/hungngodev/desk-robot-remix/pull/2264/checks) | Dispatch initialization | Start a voice turn before idle, cancel it and repeat after restart. Exactly one owner consumes the job. |
+| [#2267](https://github.com/hungngodev/desk-robot-remix/pull/2267) [`f9611874f`](https://github.com/hungngodev/desk-robot-remix/commit/f9611874f5d3575d44ea8a4b1bfcefb69acf1a33) | #2081 | [Green](https://github.com/hungngodev/desk-robot-remix/pull/2267/checks) | Mic permission | Separate host cues and microphone permission. Injected sound never grants capture. Check all four cue and mic states. |
+| [#2272](https://github.com/hungngodev/desk-robot-remix/pull/2272) [`361561fc7`](https://github.com/hungngodev/desk-robot-remix/commit/361561fc7b2f3950aeae699aa9a1574470e7cd22) | #2267 | [Red](https://github.com/hungngodev/desk-robot-remix/actions/runs/52520957792/job/162489994240) | Voice session | Reconnect mid-call, reject delayed results, then accept a new result. Repair clean overlay imports and model fixtures first. |
+| [#2262](https://github.com/hungngodev/desk-robot-remix/pull/2262) [`2663e96ae`](https://github.com/hungngodev/desk-robot-remix/commit/2663e96aebf0aac23f7489adaebb9d504b8b3435) | #2081 | [Green](https://github.com/hungngodev/desk-robot-remix/pull/2262/checks) | Transport identity | Exercise configured voice and tool endpoints. A changed endpoint must never receive old session context. |
+| [#2276](https://github.com/hungngodev/desk-robot-remix/pull/2276) [`1c9db5710`](https://github.com/hungngodev/desk-robot-remix/commit/1c9db571003d9aa20a8a4a8fb8a92fe543ff84de) | #2267 | [Green](https://github.com/hungngodev/desk-robot-remix/pull/2276/checks) | Camera lifecycle | Open, change permission, replace the live track and disconnect. Match indicators to real frames while preserving simulated vision. |
+| [#2247](https://github.com/hungngodev/desk-robot-remix/pull/2247) [`43bd15b54`](https://github.com/hungngodev/desk-robot-remix/commit/43bd15b540bfae14324290d13e9f98c6093149a5) | #2081 | [Red](https://github.com/hungngodev/desk-robot-remix/actions/runs/52498282620/job/162413361449) | Camera path | Remove polling only after stream reconnect, retirement, CLI snapshot and camera-off pass in the installed overlay. |
+| [#2278](https://github.com/hungngodev/desk-robot-remix/pull/2278) [`316ae63fa`](https://github.com/hungngodev/desk-robot-remix/commit/316ae63fa59b2de9eb766100f054738e3c50b741) | #2081 | [Green](https://github.com/hungngodev/desk-robot-remix/pull/2278/checks) | Read-only routing | Route named pressure and compound gesture questions through the list path with the current roster. No duplicate inspection. |
+| [#2251](https://github.com/hungngodev/desk-robot-remix/pull/2251) [`f254b207e`](https://github.com/hungngodev/desk-robot-remix/commit/f254b207e6782829550a94d5da8b0daf08f439ca) | #2081 | [Green](https://github.com/hungngodev/desk-robot-remix/pull/2251/checks) | Measurement projection | Match signed and regular SHT41 and BMP280 projections at invalid, fresh and expired boundaries. Preserve original clocks. |
+| [#2256](https://github.com/hungngodev/desk-robot-remix/pull/2256) [`301adacd0`](https://github.com/hungngodev/desk-robot-remix/commit/301adacd0d3ce814f07e5567e328ab9eee8998cf) | #2081 | [Green](https://github.com/hungngodev/desk-robot-remix/pull/2256/checks) | Real versus virtual source | Inject virtual AUX in hardware mode. No physical fact survives. A simulated answer still identifies its source. |
+| [#2244](https://github.com/hungngodev/desk-robot-remix/pull/2244) [`7703a0c0b`](https://github.com/hungngodev/desk-robot-remix/commit/7703a0c0baf5a59a11240f11960f9d45892f9ad1) | #2081 | [Red](https://github.com/hungngodev/desk-robot-remix/actions/runs/52496425447/job/162407161340) | SQLite cleanup | Test fresh, current and previous schemas before dropping migrations. Verify rollback and identity before writing. |
+| [#2253](https://github.com/hungngodev/desk-robot-remix/pull/2253) [`e5def336b`](https://github.com/hungngodev/desk-robot-remix/commit/e5def336b58b9a965b68c6ec89f45ee947b36a97) | #2244 | [Red](https://github.com/hungngodev/desk-robot-remix/actions/runs/52501102206/job/162422963195) | Memory identity | Deny a second pet's file and an ownerless populated database before schema mutation. Prove valid reopen. |
+| [#2257](https://github.com/hungngodev/desk-robot-remix/pull/2257) [`ba57e9cc5`](https://github.com/hungngodev/desk-robot-remix/commit/ba57e9cc5733a7c130ad71211625753a2f1d723b) | #2081 | [Green](https://github.com/hungngodev/desk-robot-remix/pull/2257/checks) | Memory writer | Overlap delayed commit, interruption and shutdown. Drain accepted work once without holding STOP. |
+| [#2280](https://github.com/hungngodev/desk-robot-remix/pull/2280) [`3da8b6e32`](https://github.com/hungngodev/desk-robot-remix/commit/3da8b6e322d4b6e2a67931fbee5626d0e8108237) | #2081 | [Green](https://github.com/hungngodev/desk-robot-remix/pull/2280/checks) | Admission cleanup | Retire members only after all callers use the same queue. Verify saturation and shutdown. |
+| [#2250](https://github.com/hungngodev/desk-robot-remix/pull/2250) [`ec8dd3711`](https://github.com/hungngodev/desk-robot-remix/commit/ec8dd3711dd9c376db346ba099d29e222dea239a) | #2081 | [Green](https://github.com/hungngodev/desk-robot-remix/pull/2250/checks) | Recall search | Force cancellation and a late search. No unscoped second query or transcript stored by a stale turn. |
+| [#2255](https://github.com/hungngodev/desk-robot-remix/pull/2255) [`7e06d819f`](https://github.com/hungngodev/desk-robot-remix/commit/7e06d819fda82516a1e73dd02c3b436033a299ee) | #2250 | [Green](https://github.com/hungngodev/desk-robot-remix/pull/2255/checks) | Recall by ID | Retain pet, topic, exclusions and deletion evidence on expansion. Reject another pet's ID. |
+| [#2259](https://github.com/hungngodev/desk-robot-remix/pull/2259) [`1b7e0374a`](https://github.com/hungngodev/desk-robot-remix/commit/1b7e0374ad7344f19178e942c73a40fa61d52bad) | #2250 | [Red](https://github.com/hungngodev/desk-robot-remix/actions/runs/52504090750/job/162433145439) | Tool schema | Compare advertised inputs, simulator and decoder on the model path. Remove the ignored limit everywhere. Recheck slow visual planning separately. |
+| [#2281](https://github.com/hungngodev/desk-robot-remix/pull/2281) [`b067a29cc`](https://github.com/hungngodev/desk-robot-remix/commit/b067a29cce6ef3c5c5abdc9324fb90d7a3414b44) | #2081 | [Green](https://github.com/hungngodev/desk-robot-remix/pull/2281/checks) | Recall rendering | Return one local snippet with source and uncertainty. No hidden cloud replay or extra history. |
+| [#2254](https://github.com/hungngodev/desk-robot-remix/pull/2254) [`7084b3386`](https://github.com/hungngodev/desk-robot-remix/commit/7084b33866bdd72cc7dba295fea7110b8ab485bb) | #2081 | [Green](https://github.com/hungngodev/desk-robot-remix/pull/2254/checks) | Forgotten turn | Retry forgotten events on ordinary and signed routes. No new generation or replacement write. Accept a distinct request. |
+| [#2258](https://github.com/hungngodev/desk-robot-remix/pull/2258) [`2b35ad565`](https://github.com/hungngodev/desk-robot-remix/commit/2b35ad565085035857fc48deffe683194c300276) | #2254 | [Green](https://github.com/hungngodev/desk-robot-remix/pull/2258/checks) | Inherited target | Correct red keys to blue, forget the original and finish the old search late. Retain only independently grounded context. |
+| [#2260](https://github.com/hungngodev/desk-robot-remix/pull/2260) [`61a59fd96`](https://github.com/hungngodev/desk-robot-remix/commit/61a59fd9622fcac6e79d61902c3095940a1b8aa9) | #2258 | [Red](https://github.com/hungngodev/desk-robot-remix/actions/runs/52504282267/job/162433798355) | Battery response | A supported directed answer expiring before send gets one truthful limitation. Distinguish current, unsupported and unsolicited claims. |
+| [#2261](https://github.com/hungngodev/desk-robot-remix/pull/2261) [`855f42097`](https://github.com/hungngodev/desk-robot-remix/commit/855f420979ed23f25943f44d89a22153df7c44db) | #2260 | [Red](https://github.com/hungngodev/desk-robot-remix/actions/runs/52505987975/job/162439628725) | Terminal write | Delay outcome storage. STOP and speech remain responsive. A stale completion cannot mark playback or teach a habit. |
+| [#2263](https://github.com/hungngodev/desk-robot-remix/pull/2263) [`fd4acc0e7`](https://github.com/hungngodev/desk-robot-remix/commit/fd4acc0e732f00c662220e896dd4e9c8833f7f3b) | #2261 | [Red](https://github.com/hungngodev/desk-robot-remix/actions/runs/52507180710/job/162443556462) | Persistence errors | Inject unavailable storage, a domain error and cancellation. Map only storage failures to the unavailable result. |
+| [#2265](https://github.com/hungngodev/desk-robot-remix/pull/2265) [`8df765fe4`](https://github.com/hungngodev/desk-robot-remix/commit/8df765fe49307e7c8da0224bff590b36ea1ff819) | #2263 | [Red](https://github.com/hungngodev/desk-robot-remix/actions/runs/52509618717/job/162451789106) | Expiry ownership | Expire ideas and reminders together. Preserve indefinite requests. Duplicate wakeups and restart stay idempotent. |
+| [#2266](https://github.com/hungngodev/desk-robot-remix/pull/2266) [`d8d754b3b`](https://github.com/hungngodev/desk-robot-remix/commit/d8d754b3befa63700e72e6f9ffcd4dc097cd25de) | #2265 | [Red](https://github.com/hungngodev/desk-robot-remix/actions/runs/52510934437/job/162456269963) | Project edits | Serialize mutations, pause during a write and reopen. No self-resume until explicitly resumed. |
+| [#2268](https://github.com/hungngodev/desk-robot-remix/pull/2268) [`1a6a7d5d7`](https://github.com/hungngodev/desk-robot-remix/commit/1a6a7d5d754f9407ac669c94ff3fe4744b7f35c8) | #2266 | [Red](https://github.com/hungngodev/desk-robot-remix/actions/runs/52512599779/job/162461846914) | Character edits | Save a character during a turn. Refresh only this pet and reset habits without losing the prompt. |
+| [#2270](https://github.com/hungngodev/desk-robot-remix/pull/2270) [`8236ea5c1`](https://github.com/hungngodev/desk-robot-remix/commit/8236ea5c15f8f1b64ea44d0483ab7aef6bb9c397) | #2268 | [Red](https://github.com/hungngodev/desk-robot-remix/actions/runs/52514453586/job/162468023862) | Operator mutation | Use the tracked owner for all mutations. Denied requests write nothing. Confirmed edits persist once. |
+| [#2274](https://github.com/hungngodev/desk-robot-remix/pull/2274) [`b99d7e14f`](https://github.com/hungngodev/desk-robot-remix/commit/b99d7e14f9ef6b58d3361f6745afa371696bc34b) | #2270 | [Red](https://github.com/hungngodev/desk-robot-remix/actions/runs/52522360702/job/162494734013) | Responsive controls | Delay dashboard state reads during STOP and permission changes. Preserve a committed change when rendering fails. Verify 500 versus 503. |
+| [#2269](https://github.com/hungngodev/desk-robot-remix/pull/2269) [`42fe558d4`](https://github.com/hungngodev/desk-robot-remix/commit/42fe558d4c9c6d60d25d3fc9781e91c44bf80e62) | #2265 | [Red](https://github.com/hungngodev/desk-robot-remix/actions/runs/52513563515/job/162465042985) | Reminder source | Retain observation, capture grant and edit revision. Changed targets invalidate old frames. Fix the working-directory dependency. |
+| [#2273](https://github.com/hungngodev/desk-robot-remix/pull/2273) [`8d6397e74`](https://github.com/hungngodev/desk-robot-remix/commit/8d6397e74e0fe9b70a01047f0d4c0a7f5c0280ad) | #2269 | [Red](https://github.com/hungngodev/desk-robot-remix/actions/runs/52522113355/job/162493888300) | Uncertain playback | Drop acknowledgment before and after first handoff and restart. Keep visible. At most one suitable check-in without replaying the message. |
+| [#2275](https://github.com/hungngodev/desk-robot-remix/pull/2275) [`a14597d69`](https://github.com/hungngodev/desk-robot-remix/commit/a14597d69319276d54cee9509ff656c992a5460b) | #2273 | [Red](https://github.com/hungngodev/desk-robot-remix/actions/runs/52524092899/job/162500625895) | Synthesis expiry | Expire a prepared clip. Offer a limitation only before transfer. Never repeat after possible handoff. Check disarm during inference. |
+| [#2277](https://github.com/hungngodev/desk-robot-remix/pull/2277) [`994e8a0e2`](https://github.com/hungngodev/desk-robot-remix/commit/994e8a0e2bcdba05538cd2933898d6ab71525fe4) | #2275 | [Red](https://github.com/hungngodev/desk-robot-remix/actions/runs/52528458919/job/162515466223) | Speaker identity | Allow immediate correction. A later unverified edit needs Mac confirmation. No private details in the cue. |
+| [#2248](https://github.com/hungngodev/desk-robot-remix/pull/2248) [`275eaec33`](https://github.com/hungngodev/desk-robot-remix/commit/275eaec333d82675f7abe8202b5e62200e42d1e8) | #2081 | [Red](https://github.com/hungngodev/desk-robot-remix/actions/runs/52498868535/job/162415352549) | Prompt cleanup | Exercise the live model payload and OLED parser. Replace the obsolete literal test only after proving actual moods render. |
+| [#2279](https://github.com/hungngodev/desk-robot-remix/pull/2279) [`09c0c0d97`](https://github.com/hungngodev/desk-robot-remix/commit/09c0c0d97645c6e33262ceff665250d3d194222d) | #2248 | [Red](https://github.com/hungngodev/desk-robot-remix/actions/runs/52530916121/job/162523871659) | Tool cleanup | Prove all seven tools are discoverable through the supported path. Check successful result, denial and cancel before deletion. |
+| [#2271](https://github.com/hungngodev/desk-robot-remix/pull/2271) [`18e6205cd`](https://github.com/hungngodev/desk-robot-remix/commit/18e6205cdf82bcb1f27bd69baf163c40b67418d0) | #2081 | [Green](https://github.com/hungngodev/desk-robot-remix/pull/2271/checks) | Suppression reports | Distinguish voluntary silence, Quiet, expired evidence and model failure. Trace the real decision. |
+| [#2282](https://github.com/hungngodev/desk-robot-remix/pull/2282) [`a98760afc`](https://github.com/hungngodev/desk-robot-remix/commit/a98760afc8b8ae65b0ff40ea3fa7145c9f2b6b62) | #2081 | [Green](https://github.com/hungngodev/desk-robot-remix/pull/2282/checks) | Builder quickstart | Follow documented paths in a clean checkout. Validate profiles, launch offline and check anchors. Fold into the existing guide. |
+
+</details>
+
+<details>
+<summary>Behavior over a week, owner control and identity transfer</summary>
 
 ## Interests and projects
 
@@ -135,60 +595,6 @@ The [five workflow jobs](https://github.com/hungngodev/desk-robot-remix/actions/
 **First end-to-end demonstration.** Ask Pip about your keys. Interrupt with “the red ones” while a lookup is pending. Watch the eyes turn to listening, hear the old audio stop and see Pip reject the late result. Resume a real request after restarting. Inspect the reason for each action in the Mac controls. This is the first proof that the pieces work together.
 
 </details>
-
-## How the new changes affect the plan
-
-**Verify the integrated branch before changing it.** The items below explain which changes from each parent must survive. They describe the earlier comparison. Use the linked regression cases to find any behavior still missing at the latest head. Reconcile again only if the default branch advances.
-
-At this snapshot the default branch contains #2082–2102 and #2104–2121. [#2108](https://github.com/hungngodev/desk-robot-remix/pull/2108) replaces the closed [#2103](https://github.com/hungngodev/desk-robot-remix/pull/2103). This includes nine merges since the earlier comparison. Keep their tests when resolving the shared files. Recheck the 18 open changes below at implementation time.
-
-| Area | What to keep from the new work | How to catch a bad integration |
-| --- | --- | --- |
-| Private memory | [#2084](https://github.com/hungngodev/desk-robot-remix/pull/2084) adds `native_heard_turn` to the same [SQLite insert](https://github.com/hungngodev/desk-robot-remix/blob/353c5cb1e6fddde6e2188c0adf4bc6d412215bd6/code/laptop/src/desk_robot/memory.py#L1715) where renovation adds `last_access_at` and `access_count`. Preserve all three across creation and upgrade. | Say the same words on two turns. Recall the earlier turn once and exclude the one in progress. Check access counts, restart and try again. Cancel a read while storage is busy and confirm capacity returns only when it ends. |
-| Recall and editing | Keep the new three-part speaker, day and query result from [#2093](https://github.com/hungngodev/desk-robot-remix/pull/2093) in both the operator and brain paths. Retain edit attribution. Preserve [missing database handling](https://github.com/hungngodev/desk-robot-remix/pull/2104) and compare [#2110](https://github.com/hungngodev/desk-robot-remix/pull/2110) for invalid files. | Ask both routes what you said yesterday. Compare results with an edited episode. A missing or invalid store must give a clear, private error without silently creating an empty replacement. |
-| Speech and feedback | Keep [session rebinding](https://github.com/hungngodev/desk-robot-remix/pull/2099), [timed Quiet across restart](https://github.com/hungngodev/desk-robot-remix/pull/2090), and [feedback after transmission](https://github.com/hungngodev/desk-robot-remix/pull/2089). Preserve prompt cancellation and release of revoked tool work. | Interrupt before send, after send and during playback. Late receipts cannot teach a preference or finish the next reminder. Sleep and reconnect while Quiet is active. |
-| Tool and sensor context | Keep complete tool results, omit expired fuel, camera and room evidence, and retain useful recall on optional sensor loss. Carry both native and tool reply fixes from [#2101](https://github.com/hungngodev/desk-robot-remix/pull/2101) and [#2108](https://github.com/hungngodev/desk-robot-remix/pull/2108). Keep [#2113](https://github.com/hungngodev/desk-robot-remix/pull/2113). | Try 180 and 181 character questions, audio-only replies and a long sensor value at the prompt boundary. Keep a complete value with its unit or drop it. Expire a reading while the model thinks and retry the decision. |
-| Model failures | Preserve [vision errors](https://github.com/hungngodev/desk-robot-remix/pull/2106). Adapt [#2112](https://github.com/hungngodev/desk-robot-remix/pull/2112) and [#2115](https://github.com/hungngodev/desk-robot-remix/pull/2115) to the existing [shared response path](https://github.com/hungngodev/desk-robot-remix/blob/353c5cb1e6fddde6e2188c0adf4bc6d412215bd6/code/laptop/src/desk_robot/speech_adapters.py#L559) where applicable. | Separate a valid empty plan, punctuation alone, malformed data and a provider error midstream. Only valid requests can run tools. Show an unavailable service honestly and recover on the next healthy turn. |
-| Startup and controls | Check [spatial validation](https://github.com/hungngodev/desk-robot-remix/pull/2109), [startup ports](https://github.com/hungngodev/desk-robot-remix/pull/2111) and [pickup contact loss](https://github.com/hungngodev/desk-robot-remix/pull/2114) in the current owners. | Reject malformed position values, fail invalid startup before service side effects and preserve the reason for a lost grip through the operator response. |
-
-### Open PRs to check before coding
-
-Preserve the behavior of each applicable fix on the renovation branch. First try its regression against the integrated tree. Record whether the change was merged upstream, already covered, adapted or superseded and why. A matching file name cannot settle that decision. Keep unrelated changes with their owners.
-
-| PR | Step | Case | Existing test module under `code/tests/` |
-| --- | --- | --- | --- |
-| [#2122](https://github.com/hungngodev/desk-robot-remix/pull/2122) | [4.6](#46-retrieve-useful-personal-context-locally) | Explicit “favourite colour” recall | `test_voice_context_route_refactor.py` |
-| [#2123](https://github.com/hungngodev/desk-robot-remix/pull/2123) | [6.9](#69-verify-the-head-and-room-station-as-independent-devices) | Room verifier rejects bad arguments before a build | `test_ci_room_station_sanitizers.py` |
-| [#2124](https://github.com/hungngodev/desk-robot-remix/pull/2124) | [4.10](#410-expose-explanations-habits-and-undo) | Shortened attention transcript stays labeled | `test_attention.py` |
-| [#2125](https://github.com/hungngodev/desk-robot-remix/pull/2125) | [6.7](#67-validate-setup-retained-calibration-and-actuator-limits) | Bad jaw setup input never opens a device | `test_body_setup.py` |
-| [#2126](https://github.com/hungngodev/desk-robot-remix/pull/2126) | [3.5](#35-keep-audio-valid-and-responsive-under-load) | Short speech WAV rejected before encoding | `test_server_bridge.py` |
-| [#2127](https://github.com/hungngodev/desk-robot-remix/pull/2127) | [3.5](#35-keep-audio-valid-and-responsive-under-load) | Recognition retry leaves the event loop responsive | `test_server_overlay_inventory.py` |
-| [#2128](https://github.com/hungngodev/desk-robot-remix/pull/2128) | [2.7](#27-offer-one-local-launch-and-a-clean-shutdown) | Expected simulated motion refusal has a usable explanation | `test_cli_onboarding.py` |
-| [#2129](https://github.com/hungngodev/desk-robot-remix/pull/2129) | [5.10](#510-let-accessories-and-station-data-affect-a-decision) | Stopped observation retires dock pin evidence | `test_pet.py` |
-| [#2130](https://github.com/hungngodev/desk-robot-remix/pull/2130) | [2.3](#23-start-and-stop-one-live-pet) | A restarted pet wins over an old pause | `test_api_contracts.py` |
-| [#2131](https://github.com/hungngodev/desk-robot-remix/pull/2131) | [3.10](#310-replay-the-complete-correction-without-hints) | Acknowledged duplicate speech does not refresh context | `test_native_omni_xiaozhi.py` |
-| [#2132](https://github.com/hungngodev/desk-robot-remix/pull/2132) | [2.6](#26-connect-live-sound-and-webcam-inputs) | Blank vision model shows as unconfigured | `test_multimodal_api.py` |
-| [#2133](https://github.com/hungngodev/desk-robot-remix/pull/2133) | [2.1](#21-create-an-isolated-one-pet-profile) | Separate simulation defaults with explicit path overrides | `test_config_contracts.py` |
-| [#2134](https://github.com/hungngodev/desk-robot-remix/pull/2134) | [3.10](#310-replay-the-complete-correction-without-hints) | Typographic apostrophes in advice requests keep the text route | `test_native_omni_xiaozhi.py` |
-| [#2135](https://github.com/hungngodev/desk-robot-remix/pull/2135) | [3.10](#310-replay-the-complete-correction-without-hints) | Conversion follow-ups avoid fresh sensor calls | `test_native_omni_xiaozhi.py` |
-| [#2136](https://github.com/hungngodev/desk-robot-remix/pull/2136) | [3.10](#310-replay-the-complete-correction-without-hints) | Blank spoken transcript uses the available text estimate | `test_native_omni_xiaozhi.py` |
-| [#2137](https://github.com/hungngodev/desk-robot-remix/pull/2137) | [3.5](#35-keep-audio-valid-and-responsive-under-load) | Literal model output survives the installed overlay | `test_xiaozhi_intent_guard.py` |
-| [#2138](https://github.com/hungngodev/desk-robot-remix/pull/2138) | [5.10](#510-let-accessories-and-station-data-affect-a-decision) | One timeline filter for nonvisual evidence with camera off | `test_sensor_event_contract.py` |
-| [#2139](https://github.com/hungngodev/desk-robot-remix/pull/2139) | [3.5](#35-keep-audio-valid-and-responsive-under-load) | A complete newline can release a long streamed reply | `test_streamed_ollama.py` |
-
-## Recommended order for the software work
-
-Start by confirming the integrated baseline on the same branch. Then make one real conversation work from input to feedback before expanding the world. Each row below describes a result to demonstrate. These are planned changes and checks.
-
-| Order | What should work | What would disprove it |
-| --- | --- | --- |
-| 1. [Verify the merged changes](#phase-1-verify-the-merged-changes) | The combined revision preserves the new fixes above and every current single-pet entry point. Compare both parents, imports, deleted paths, fixtures and CI. | The current utterance appears as its own memory, a caller still expects an old return value, a deleted tool is still documented or a required test silently skips. |
-| 2. [Launch one virtual pet](#phase-2-launch-one-virtual-pet) | Extend the existing CLI and runtime. One documented local launch opens Pip’s face, connects the chosen model and speech services, reports readiness and offers the two views. Use the virtual transport exclusively. | Missing model, denied webcam or busy microphone appears healthy, there is a silent provider switch, or the session opens a real board connection. |
-| 3. [Connect voice and initiative](#phase-3-connect-voice-and-initiative) | Run the red-keys conversation through the real voice bridge. A single event ID connects input, model decision, tool attempts, observation, expression, speech, feedback and cancellation. | A late result wins, a second voice path responds, an old boot confirms new audio or a correction loses its first word. |
-| 4. [Complete tools and memory](#phase-4-complete-tools-and-memory) | Exercise all seven brain tools, server plugins and device calls. Let a real request survive restart. Show what Pip tried, learned and forgot in the existing controls. | Malformed input causes a write, a retry duplicates an effect, an unrelated event receives feedback or forgotten material returns. |
-| 5. [Give Pip a changing desk](#phase-5-give-pip-a-changing-desk) | Run the same interaction in a changing desk scene. Drive, turn, stop, search, pick up on request and return to the marked dock using real control decisions and simulated devices. | A command proves travel, a camera result survives a moved target, a stall reports arrival or seat contact alone proves charging. |
-| 6. [Verify the device interfaces](#phase-6-verify-the-device-interfaces) | Build all supported targets and compare the selected configuration, pin and power records, packets and builder instructions. Run electrical and protocol fault cases. | A conflicting bus, out-of-range signal, missing ground, truncated reply or invalid guide command passes without explanation. |
-| 7. [Reproduce the complete experience](#phase-7-reproduce-the-complete-experience) | From a clean checkout run the deterministic suite and a separate recorded evaluation of the real local model. Repeat after restart and a service outage. Review a single report for the combined revision. | A manual database edit, an unavailable sensor, a scripted model answer or a green check from another commit is required to claim success. |
 
 ## In scope
 
@@ -278,7 +684,12 @@ Use a single robot ID, one local model and the normal voice service. Supply spee
 | You say “Remind me when you see them.” Pip spots the keys after a restart. | Keep the request until delivery, cancellation or its deadline. Interrupt playback or drop the connection. An uncertain send permits one discreet check-in without repeated announcements. |
 | You explain what Pip got wrong. | Inspect the matching outcome, distinguish a timing problem from a wrong decision, try an edit and undo it. Forget the encounter and check that delayed work cannot restore it. |
 
-## What needs work on this revision
+</details>
+
+<details>
+<summary>Research comparisons, implementation options and evidence contracts</summary>
+
+## Historical review of 488b60b6
 
 Source review at [488b60b6](https://github.com/hungngodev/desk-robot-remix/blob/488b60b6a253931cb8c94e721d18bdb1dbf8df34/docs/BRAIN.md). The observations in the middle column are from reading the published source. The last column describes planned checks. No live pet or hardware trial is claimed here.
 
@@ -455,13 +866,17 @@ uv run --no-sync pytest -q -ra tests/test_integration_contracts.py tests/test_bo
 
 After the focused checks, run the full workflow with its pinned tools. Use `scripts/verify_system.py --suite all` through the locked Python environment with a fresh report path for each run. The current runner covers builds and tests. Add the interactive launch and repeatable whole-session checks to the existing CLI and verification flow. Keep the CLI’s `pet turn` as a diagnostic, since it bypasses microphone capture and cannot prove interruption or playback.
 
+</details>
+
 ## Implementation and testing roadmap
+
+**How to resume.** The eight delivery phases above describe product outcomes. The seven groups below index the original 65 engineering steps by technical area. A group may contribute to several delivery phases. Read only the group and dependencies involved in the next decision. Preserve the original step IDs in issue updates.
 
 [1. Verify the merged changes](#phase-1-verify-the-merged-changes) · [2. Launch one virtual pet](#phase-2-launch-one-virtual-pet) · [3. Connect voice and initiative](#phase-3-connect-voice-and-initiative) · [4. Complete tools and memory](#phase-4-complete-tools-and-memory) · [5. Give Pip a changing desk](#phase-5-give-pip-a-changing-desk) · [6. Verify the device interfaces](#phase-6-verify-the-device-interfaces) · [7. Reproduce the complete experience](#phase-7-reproduce-the-complete-experience)
 
-The seven phases contain 65 proposed changes. They are small enough to diagnose one failure at a time. The phase numbers are the recommended reading order. The **After** line lists the actual prerequisites. All outcomes below are targets until demonstrated.
+Use the [delivery sequence](#delivery-sequence) to schedule work and the **After** lines to check prerequisites. Compare every proposed step with its already verified portion before assigning more work.
 
-**Workflow.** Use one implementing owner on `codex/brain-renovation`. Reviewers can check completed changes independently. Before each change, refresh the affected source and callers. Reproduce the failure on the current revision, add the smallest missing example, change the responsible code and repeat both the new case and neighboring tests. Preserve a passing example beside each failure case. If the behavior already passes through the real entry point, record the evidence and skip the patch.
+**Workflow.** Use one integration owner. Keep the reviewed candidate separate until publication. Reviewers can check completed changes independently. Before each change, refresh the affected source and callers. Reproduce the failure on the current revision, add the smallest missing example, change the responsible code and repeat both the new case and neighboring tests. Preserve a passing example beside each failure case. If the behavior already passes through the real entry point, record the evidence and skip the patch.
 
 A step can share a commit with its inseparable producer or consumer. Keep unrelated cleanup separate. Remove superseded branches, duplicate validation and obsolete narration only after covering their distinct behavior. Avoid new feature unlocks. Leave physical interlocks, consent and STOP with their current owners.
 
@@ -488,6 +903,9 @@ A step can share a commit with its inseparable producer or consumer. Keep unrela
 ### Phase 1. Verify the merged changes
 
 **Demonstrate before leaving this phase.** Both parents’ useful changes survive a clean rebuild. Newer PRs each have a disposition and a regression case.
+
+<details>
+<summary>Open 7 steps, dependencies and test commands</summary>
 
 #### 1.1 Pin both parents and reproduce the starting state
 
@@ -592,9 +1010,14 @@ uv run --no-sync pytest -q -ra tests/test_wave2_runtime_and_api.py \
   tests/test_host_lifecycle_smoke.py
 ```
 
+</details>
+
 ### Phase 2. Launch one virtual pet
 
 **Demonstrate before leaving this phase.** One command opens the local pet, a typed question produces a visible outcome and stopping the app releases its resources.
+
+<details>
+<summary>Open 7 steps, dependencies and test commands</summary>
 
 #### 2.1 Create an isolated one-pet profile
 
@@ -697,9 +1120,14 @@ uv run --no-sync pytest -q -ra tests/test_cli_onboarding.py \
   tests/test_host_lifecycle_smoke.py
 ```
 
+</details>
+
 ### Phase 3. Connect voice and initiative
 
 **Demonstrate before leaving this phase.** Interrupt Pip aloud. Its eyes respond, audio ends, the new question is heard in full and only the new answer plays.
+
+<details>
+<summary>Open 10 steps, dependencies and test commands</summary>
 
 #### 3.1 Give each accepted turn a stable identity
 
@@ -813,7 +1241,7 @@ uv run --no-sync pytest -q -ra tests/test_expression_policy.py \
 
 **After** [3.1](#31-give-each-accepted-turn-a-stable-identity), [3.6](#36-correlate-playback-with-its-own-utterance), [3.7](#37-make-eyes-and-voice-reflect-the-same-state) · **Source** `code/laptop/src/desk_robot/pet.py`, `code/laptop/src/desk_robot/pet_proactive.py`, `code/laptop/src/desk_robot/pet_brain.py`, `code/laptop/src/desk_robot/brain_arbiter.py`, `code/laptop/src/desk_robot/brain_context.py`
 
-Verify that directed speech, unprompted thoughts, scene changes, touch and due ideas reach the shared decision and tool rules. Replay the [observed limits](#what-needs-work-on-this-revision) with contradictory length bounds, camera off and two genuine taps. Identify the first layer that loses the opportunity. Preserve ordinary text chat for limited providers. Keep optional social restrictions inactive and Focus advisory.
+Verify that directed speech, unprompted thoughts, scene changes, touch and due ideas reach the shared decision and tool rules. Replay the [observed limits](#historical-review-of-488b60b6) with contradictory length bounds, camera off and two genuine taps. Identify the first layer that loses the opportunity. Preserve ordinary text chat for limited providers. Keep optional social restrictions inactive and Focus advisory.
 
 **Verify.** Run identical opportunities with distinct characters. Observe legitimate silence, a glance, an original idea, an investigation or a brief question. A busy microphone or confirmed human speech wins over initiative. Reject duplicate decisions from the older scheduler.
 
@@ -854,9 +1282,14 @@ uv run --no-sync pytest -q -ra tests/test_native_omni_xiaozhi.py \
   tests/test_single_pet_brain_e2e.py
 ```
 
+</details>
+
 ### Phase 4. Complete tools and memory
 
 **Demonstrate before leaving this phase.** Ask for a reminder, restart, trigger it, correct the response and forget the event. Inspect each consequence on the Mac.
+
+<details>
+<summary>Open 13 steps, dependencies and test commands</summary>
 
 #### 4.1 Inventory every operation at its real boundary
 
@@ -1050,9 +1483,14 @@ uv run --no-sync pytest -q -ra tests/test_route_step_revalidation.py \
   tests/test_job_command_receipts.py
 ```
 
+</details>
+
 ### Phase 5. Give Pip a changing desk
 
 **Demonstrate before leaving this phase.** Move the keys while Pip is looking. It revises the search, travels on fresh evidence and comes to a safe stop when the route changes.
+
+<details>
+<summary>Open 11 steps, dependencies and test commands</summary>
 
 #### 5.1 Build one controllable desk and clock
 
@@ -1227,9 +1665,14 @@ uv run --no-sync pytest -q -ra tests/test_fleet_identity.py \
   tests/test_motion_dispatch_fence.py
 ```
 
+</details>
+
 ### Phase 6. Verify the device interfaces
 
 **Demonstrate before leaving this phase.** Feed deliberately bad wiring records and corrupted device packets through real checks. Show a working software path alongside each denial.
+
+<details>
+<summary>Open 10 steps, dependencies and test commands</summary>
 
 #### 6.1 Trace parts to the exact assembly
 
@@ -1399,9 +1842,14 @@ uv run --no-sync pytest -q -ra tests/test_integration_contracts.py \
   tests/test_dock_passive_geometry.py
 ```
 
+</details>
+
 ### Phase 7. Reproduce the complete experience
 
 **Demonstrate before leaving this phase.** A clean checkout reproduces the automatic replays and the owner can use the actual local model. Every claim points to the revision and type of evidence.
+
+<details>
+<summary>Open 7 steps, dependencies and test commands</summary>
 
 #### 7.1 Give repeatable scenarios one entry point
 
@@ -1504,6 +1952,8 @@ uv run --no-sync pytest -q -ra tests/test_integration_contracts.py \
   tests/test_server_overlay_inventory.py
 ```
 
+</details>
+
 ## First run with one virtual pet
 
 From the repository root, start with the bundled single-pet preset. The readiness check can create missing local secrets. Keep them private.
@@ -1568,7 +2018,8 @@ From `code/`, run the following checks after installing the dependencies.
 set -eu
 uv run --no-sync ruff check laptop/src laptop/server/overlay laptop/server/*.py tests scripts firmware/head/*.py firmware/head/tests
 uv run --no-sync pytest -q -ra tests firmware/head/tests
-reports="$(mktemp -d)"
+mkdir -p ../docs/records/local
+reports="$(mktemp -d ../docs/records/local/verify.XXXXXX)"
 reports="$(cd "$reports" && pwd -P)"
 uv run --no-sync python scripts/verify_system.py --suite body --report "$reports/body.json"
 uv run --no-sync python scripts/verify_system.py --suite all --report "$reports/all.json"
@@ -1591,6 +2042,8 @@ Stop a failed command and diagnose it before attributing a result to later steps
 If the default branch advances, compare changes against the owner and tests named in each step. Replay affected cases and the integrated checks on the replacement revision. If a runner is unavailable, preserve the command, exact dependency and missing result. Continue independent work. Never carry a passing label across a changed source SHA.
 
 ## Deferred
+
+The desktop companion is the test and operator surface for this release. Keep its face, expandable world, status, correction controls and background lifecycle usable. A standalone personal-assistant product, general workflow studio and unrelated app integrations can wait.
 
 Connecting physical boards and running Antigravity plugins come later. Actual assembly wiring, cutoff timing, voltage sag, heat, acoustic feedback, optical alignment, loaded stopping distance, grasp and charging still require [physical measurements](https://github.com/hungngodev/desk-robot-remix/blob/353c5cb1e6fddde6e2188c0adf4bc6d412215bd6/docs/records/physical-trials.csv). Software can establish consistency and reproduce failure modes but cannot guarantee zero defects or a safe physical build.
 
