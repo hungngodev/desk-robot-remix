@@ -490,7 +490,6 @@ class PetState:
     last_scene_frame_at: float | None = None  # latest processed Mac receipt, this robot only
     camera_writes: dict[str, bool] = field(default_factory=dict, repr=False)
     active_camera_id: str | None = field(default=None, repr=False)
-    standing_source_leases: dict[asyncio.Task[Any], str] = field(default_factory=dict, repr=False)
     last_person_face_cue_at: float = -math.inf  # successful visual ACK cooldown
     last_person_face_attempt_at: float = -math.inf  # bounded offline retries
     last_model_face_cue_at: float = -math.inf  # successful model mood ACK cooldown
@@ -2051,10 +2050,7 @@ class PetController:
 
     def discard_standing_episode(self, robot_id: str, event_id: str) -> None:
         """Retire only active standing offers made from this original episode."""
-        state = self.states[robot_id]
-        for owner, source_event_id in tuple(state.standing_source_leases.items()):
-            if source_event_id == event_id:
-                del state.standing_source_leases[owner]
+        self.memory.retire_standing_source(robot_id, event_id)
 
     def _clear_deferred_speech(self, state: PetState) -> None:
         """Discard coalesced busy-floor candidate without blocking pause/quiet."""
