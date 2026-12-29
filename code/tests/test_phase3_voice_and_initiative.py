@@ -577,3 +577,99 @@ async def test_unseeded_voice_correction_discards_stale_lookup(tmp_path, monkeyp
             assert r1.status_code == 409
             assert rt.pet.turn_states["robot-01"].active_target == "red keys"
             assert seen_sessions == ["dev-01:1:1", "dev-01:1:2"]
+
+
+@pytest.mark.parametrize("typed_turn_active", [False, True])
+async def test_late_sound_initiative_cannot_retire_a_directed_reminder_edit(
+    tmp_path, monkeypatch, typed_turn_active,
+):
+    from desk_robot.config import load_settings
+    from desk_robot.proactive_brain import ToolCall
+    from desk_robot.runtime import Runtime
+
+    token = "o" * 40
+    monkeypatch.setenv("DESK_ROBOT_API_TOKEN", token)
+    monkeypatch.setenv("DESK_ROBOT_TOOL_TOKEN", "t" * 40)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = load_settings(
+        ROOT / "code/config/virtual-pet.toml",
+        overrides={"memory_dir": tmp_path / "memory"},
+    )
+    settings.pet_autostart_enabled = False
+    observation_ready = asyncio.Event()
+    release_observation = asyncio.Event()
+    calls = []
+    robot_id = "robot-01"
+    updated_message = "Bring the green notebook."
+    intent_id = None
+    optional_task = None
+
+    class Planner:
+        async def decide(self, context, tools, *, turn_generation=0):
+            calls.append(context["role"])
+            if context["role"] == "observation" or context.get("tool_results"):
+                return BrainDecision(action="silence", turn_generation=turn_generation)
+            if typed_turn_active:
+                release_observation.set()
+                await asyncio.wait_for(asyncio.shield(optional_task), 4)
+            return BrainDecision(
+                action="tool",
+                tool_calls=(ToolCall("edit", "remind", {
+                    "op": "update", "intent_id": intent_id, "message": updated_message,
+                }, turn_generation),),
+                turn_generation=turn_generation,
+            )
+
+    runtime = await Runtime.create(settings, chat=Planner(), speaker=SimulatedSpeaker())
+    original_load = runtime.pet._load_proactive_context
+
+    async def hold_context(robot, change, **kwargs):
+        gathered = await original_load(robot, change, **kwargs)
+        if change.kind == "whistle":
+            observation_ready.set()
+            await asyncio.wait_for(release_observation.wait(), 5)
+        return gathered
+
+    monkeypatch.setattr(runtime.pet, "_load_proactive_context", hold_context)
+    app = create_app(settings, runtime=runtime)
+    path = "/v1/pet/robot-01"
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app),
+        base_url="http://127.0.0.1",
+        headers={"Authorization": f"Bearer {token}"},
+        trust_env=False,
+    ) as client:
+        assert (await client.post(path + "/start")).raise_for_status().json()["enabled"]
+        state = runtime.pet.states[robot_id]
+        async with asyncio.timeout(4):
+            while state.last_safety_fault != "none" or state.last_safety_ready is not True:
+                await asyncio.sleep(0)
+        intent_id = (await client.post(path + "/reminders", json={
+            "trigger_kind": "observation", "trigger_query": "closed umbrella",
+            "message": "Bring the blue notebook.",
+        })).raise_for_status().json()["id"]
+        (await client.post(path + "/sound-event", json={
+            "kind": "whistle", "description": "Operator reports a nearby whistle.",
+        })).raise_for_status()
+        try:
+            await asyncio.wait_for(observation_ready.wait(), 4)
+            optional_task = runtime.pet._speech_tasks[robot_id]
+            if not typed_turn_active:
+                release_observation.set()
+                await asyncio.wait_for(asyncio.shield(optional_task), 4)
+                assert calls == ["observation"]
+            response = (await client.post(path + "/turn", json={
+                "text": "Change the reminder to the green notebook.",
+                "event_id": "notebook-edit",
+            })).raise_for_status().json()
+            assert any(
+                receipt["name"] == "remind" and receipt["ok"] and receipt["data"]["updated"]
+                for receipt in response["tool_results"]
+            )
+            assert runtime.memory.get_standing_intent(intent_id).message == updated_message
+            assert calls.count("observation") == (0 if typed_turn_active else 1)
+            assert not runtime.coordinator.has_motion_authority(robot_id)
+            records = (await client.get(path + "/memories")).raise_for_status().json()["records"]
+            assert any(row["kind"] == "whistle" for row in records)
+        finally:
+            release_observation.set()
