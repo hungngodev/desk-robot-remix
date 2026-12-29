@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from aiohttp.test_utils import TestServer
 from desk_robot import cli, vision
 from desk_robot.api import create_app
 from desk_robot.config import RobotConfig, Settings, load_settings
@@ -33,6 +34,8 @@ from desk_robot.speech_adapters import OllamaChat
 from desk_robot.virtual_media import VirtualMediaHub
 from fastapi.testclient import TestClient
 from PIL import Image
+from test_server_bridge import bridge as bridge
+from test_server_bridge import conn as bridge_conn
 
 ROOT = Path(__file__).resolve().parents[2]
 VIRTUAL_CONFIG = ROOT / "code" / "config" / "virtual-pet.toml"
@@ -211,6 +214,116 @@ async def test_virtual_runtime_start_stop_idempotent_and_restartable(tmp_path):
     await rt.close()
     assert rt.process_shutdown_confirmed is True
     assert rt._virtual_started is False
+
+
+@pytest.mark.parametrize(
+    "scenario", ["bootstrap", "live_edge", "disconnect", "unmapped", "unauthorized"],
+)
+async def test_virtual_runtime_reconciles_authenticated_voice_without_hardware_vision(
+    bridge, tmp_path, monkeypatch, scenario,
+):
+    """The configured virtual listener consumes the actual authenticated VAD producer."""
+    _set_tokens(monkeypatch)
+    settings = _virtual_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    rid = settings.robots[0].id
+    head = bridge_conn("mac-01")
+    head.client_listen_mode = "auto"
+    bridge.register(head)
+
+    def start_voice():
+        assert not bridge.observe_idle_human_voice(head, True)
+        assert bridge.observe_idle_human_voice(head, True)
+
+    async def wait_until(predicate):
+        async with asyncio.timeout(5):
+            while not predicate():
+                await asyncio.sleep(0.01)
+
+    # The bridge fixture uses an in-memory registered head, never a board.
+    if scenario in {"bootstrap", "unmapped", "unauthorized"}:
+        start_voice()
+    producer = bridge.create_app()
+    responses = []
+
+    async def observe_response(request, response):
+        if request.path == "/events":
+            responses.append(response.status)
+
+    producer.on_response_prepare.append(observe_response)
+    server = TestServer(producer)
+    await server.start_server()
+    try:
+        settings.speech_bridge_url = str(server.make_url("/")).rstrip("/")
+        if scenario != "unmapped":
+            settings.robots[0].device_id = head.device_id
+        if scenario == "unauthorized":
+            monkeypatch.setenv(settings.speech_bridge_token_env, "w" * 40)
+        app = create_app(settings)
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app),
+                base_url="http://127.0.0.1", trust_env=False,
+            ) as user,
+        ):
+            rt = app.state.runtime
+
+            async def face():
+                response = await user.get(f"/ui/api/pet/{rid}/state")
+                assert response.status_code == 200
+                return response.json()["face"]
+
+            assert (await user.get("/ui")).status_code == 200
+            listener = rt.voice_events
+            if scenario == "unmapped":
+                assert listener is None
+                assert not responses
+                assert await face() == "neutral"
+                assert rt.pet.voice_monitor_ready
+                return
+            if scenario == "unauthorized":
+                await wait_until(
+                    lambda: listener.last_error is not None and not rt.pet.voice_monitor_ready
+                )
+                assert listener.cursor is None
+                assert not listener.monitor_ready
+                assert rt._voice_turn_generations is None
+                assert 401 in responses
+                return
+            if scenario != "bootstrap":
+                await wait_until(lambda: listener.monitor_ready and listener.cursor == 0)
+                assert await face() == "neutral"
+                start_voice()
+            await wait_until(lambda: listener.monitor_ready and listener.cursor == 1)
+            assert rt._voice_turn_generations == {rid: 1}
+            assert rt.multimodal is None
+            observed = (await face(), rt.coordinator.voice_blocks_motion())
+            assert observed == ("listening", "Voice priority: human speech active")
+
+            # An unchanged authoritative snapshot can be polled repeatedly
+            # without restarting the face/STOP owner for the same open turn.
+            virtual_head = rt.coordinator.heads[rid]
+            next_responses = len(responses) + 2
+            await wait_until(lambda: len(responses) >= next_responses)
+            assert [event for event, _ in virtual_head.face_events].count("face_listening") == 1
+
+            if scenario == "disconnect":
+                bridge.unregister(head)  # No speech_end edge; snapshot alone retires it.
+                await wait_until(lambda: rt._voice_turn_generations == {})
+                next_responses = len(responses) + 1
+                await wait_until(lambda: len(responses) >= next_responses)
+                assert listener.cursor == 1
+                assert listener.monitor_ready
+            else:
+                for _ in range(40):  # 800 ms of synthetic negative VAD PCM.
+                    bridge.observe_idle_human_voice(head, False, b"\0" * 640)
+                await wait_until(lambda: listener.cursor == 2)
+            assert rt.coordinator.voice_blocks_motion() is None
+    finally:
+        await server.close()
+        if bridge.connections.get(head.device_id) is head:
+            bridge.unregister(head)
 
 
 # --- Step 2.4: Real end-to-end text turn, idempotency & pronoun scoping ---
