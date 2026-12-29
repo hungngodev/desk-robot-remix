@@ -872,8 +872,7 @@ class VirtualDeskWorld:
         for obj in self.objects.values():
             dx, dy = obj.x_mm - self.x_mm, obj.y_mm - self.y_mm
             forward, left = dx * cos + dy * sin, dy * cos - dx * sin
-            if (obj.occluded or abs(forward - JAW_CENTER_MM) > JAW_HALF_LENGTH_MM
-                    or abs(left) > JAW_SIDE_MM - JAW_HALF_WIDTH_MM):
+            if obj.occluded or not _between_jaws(forward, left):
                 continue
             if candidate is not None or not obj.liftable or self._ray_blocked(obj.x_mm, obj.y_mm):
                 return
@@ -1128,6 +1127,11 @@ def _connected_blobs(mask: np.ndarray) -> list[tuple[int, int, int, int, int]]:
     return blobs
 
 
+def _between_jaws(forward: float, lateral: float) -> bool:
+    return (abs(forward - JAW_CENTER_MM) <= JAW_HALF_LENGTH_MM
+            and abs(lateral) <= JAW_SIDE_MM - JAW_HALF_WIDTH_MM)
+
+
 def _has_key_profile(blob: np.ndarray, left: float, top: float, focal: float) -> bool:
     """Look for a bow, narrow shaft and teeth along the silhouette's own axis."""
     y, x = np.nonzero(blob)
@@ -1139,18 +1143,22 @@ def _has_key_profile(blob: np.ndarray, left: float, top: float, focal: float) ->
     resting_depth = PET_CAMERA_Z_MM - 4
     scale = resting_depth / down
     points = np.column_stack(((x + left + 0.5) * scale, (focal * cp - dy * sp) * scale))
-    points -= points.mean(axis=0)
+    center = points.mean(axis=0)
+    points -= center
     _, axes = np.linalg.eigh(points.T @ points)
     across, along = (points @ axes).T
     width, length = np.ptp(across), np.ptp(along)
-    # Parallel desk and lifted planes differ only in scale. Test the same
-    # silhouette at both heights without using the simulator's grasp state.
-    raised = (resting_depth - _LIFT_STROKE_MM) / resting_depth
-    if length < 1.65 * width or not any(
-        18 <= width * ratio <= 28 and 40 <= length * ratio <= 58
-        for ratio in (1.0, raised)
-    ):
+    if length < 1.65 * width:
         return False
+    if not (18 <= width <= 28 and 40 <= length <= 58):
+        # A raised silhouette must project between the jaws. Parallel
+        # planes change only scale, so the same principal axes apply.
+        raised = (resting_depth - _LIFT_STROKE_MM) / resting_depth
+        lateral, forward = center * raised
+        if not _between_jaws(PET_CAMERA_X_MM + forward, lateral):
+            return False
+        if not (18 <= width * raised <= 28 and 40 <= length * raised <= 58):
+            return False
 
     # A foreshortened roll can fit the same envelope. Require one wide
     # end and a distinct waist just beyond the bow, before the teeth.
