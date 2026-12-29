@@ -36,10 +36,10 @@ def _operator(app, tokens):
     )
 
 
-async def _save(user, revision, enabled, interval):
+async def _save(user, revision, enabled, interval, *, cap=40):
     response = await user.post(API + "/constraints", json={
         "expected_revision": revision, "backoff_enabled": enabled,
-        "max_utterance_chars": 40, "activity_interval_s": interval,
+        "max_utterance_chars": cap, "activity_interval_s": interval,
     })
     return response.raise_for_status().json()
 
@@ -48,6 +48,12 @@ async def _mutate(user, mutation):
     if mutation == "undo":
         return (await user.post(API + "/behavior/undo", json={
             "target_revision": 1,
+        })).raise_for_status().json()
+    if mutation == "behavior":
+        return (await user.post(API + "/behavior", json={
+            "expected_revision": 2,
+            "character": "Curious about tea and books.",
+            "preferences": ["Be concise"],
         })).raise_for_status().json()
     return await _save(user, 2, True, 45)
 
@@ -88,7 +94,7 @@ def _record_behavior_reads(runtime, monkeypatch):
     return read_threads, owner_thread
 
 
-@pytest.mark.parametrize("mutation", ["undo", "constraints"])
+@pytest.mark.parametrize("mutation", ["undo", "constraints", "behavior"])
 @pytest.mark.parametrize("detached", [True, False])
 async def test_actual_behavior_write_syncs_committed_policy_without_caller(
     tmp_path, tokens, monkeypatch, mutation, detached,
@@ -114,6 +120,7 @@ async def test_actual_behavior_write_syncs_committed_policy_without_caller(
         rt.conversation.chat.client = rt.conversation.speaker.client = model
         seed = await _save(user, 0, True, 45)
         previous = await _save(user, 1, False, 90)
+        expected = previous["constraints"] if mutation == "behavior" else seed["constraints"]
         assert previous["revision"] == 2
         _assert_live(rt, 2, previous["constraints"])
         private_generation = dict(rt.conversation._private_memory_generation)
@@ -147,7 +154,11 @@ async def test_actual_behavior_write_syncs_committed_policy_without_caller(
             assert await asyncio.to_thread(finished.wait, 3)
             await _wait_owned_mutations(app)
             persisted = await _current(user)
-            assert persisted["revision"] == 3 and persisted["constraints"] == seed["constraints"]
+            assert persisted["revision"] == 3 and persisted["constraints"] == expected
+            if mutation == "behavior":
+                profile = (await user.get(API + "/profile")).raise_for_status().json()
+                assert profile["character"] == "Curious about tea and books."
+                assert profile["preferences"] == ["Be concise"]
             assert read_threads and owner_thread not in read_threads
             _assert_live(rt, 3, persisted["constraints"])
 
@@ -177,7 +188,7 @@ async def test_actual_behavior_write_syncs_committed_policy_without_caller(
                 await asyncio.gather(task, return_exceptions=True)
 
 
-@pytest.mark.parametrize("mutation", ["undo", "constraints"])
+@pytest.mark.parametrize("mutation", ["undo", "constraints", "behavior"])
 async def test_actual_older_commit_receipt_cannot_revert_newer_live_policy(
     tmp_path, tokens, monkeypatch, mutation,
 ):
@@ -187,6 +198,8 @@ async def test_actual_older_commit_receipt_cannot_revert_newer_live_policy(
         rt = app.state.runtime
         seed = await _save(user, 0, True, 45)
         prior = await _save(user, 1, False, 90)
+        character_edit = mutation == "behavior"
+        expected = prior["constraints"] if character_edit else seed["constraints"]
         _assert_live(rt, 2, prior["constraints"])
         method = _mutation_method(mutation)
         original = getattr(rt.memory, method)
@@ -195,7 +208,7 @@ async def test_actual_older_commit_receipt_cannot_revert_newer_live_policy(
         def hold_after_commit(*args, **kwargs):
             profile = original(*args, **kwargs)
             if profile.revision == 3:
-                assert profile.constraints.as_dict() == seed["constraints"]
+                assert profile.constraints.as_dict() == expected
                 committed.set()
                 assert release.wait(8)
             return profile
@@ -207,14 +220,23 @@ async def test_actual_older_commit_receipt_cannot_revert_newer_live_policy(
             assert not older.done()
             old_durable = await _current(user)
             assert old_durable["revision"] == 3
-            assert old_durable["constraints"] == seed["constraints"]
-            newer = await asyncio.wait_for(_save(user, 3, False, 75), 3)
+            assert old_durable["constraints"] == expected
+            # For character-only A, newer B changes cap/backoff as well as interval.
+            newer = await asyncio.wait_for(
+                _save(user, 3, character_edit, 75, cap=22 if character_edit else 40),
+                3,
+            )
             assert newer["revision"] == 4 and await _current(user) == newer
             _assert_live(rt, 4, newer["constraints"])
             release.set()
             old_result = await asyncio.wait_for(older, 3)
             assert old_result["revision"] == 3
-            assert old_result["constraints"] == seed["constraints"]
+            assert old_result["constraints"] == expected
+            if character_edit:
+                profile = (await user.get(API + "/profile")).raise_for_status().json()
+                assert old_result["character"] == profile["character"]
+                assert profile["character"] == "Curious about tea and books."
+                assert old_result["preferences"] == profile["preferences"] == ["Be concise"]
             assert await _current(user) == newer
             _assert_live(rt, 4, newer["constraints"])
             assert read_threads and owner_thread not in read_threads
@@ -224,7 +246,7 @@ async def test_actual_older_commit_receipt_cannot_revert_newer_live_policy(
                 await asyncio.gather(older, return_exceptions=True)
 
 
-@pytest.mark.parametrize("mutation", ["undo", "constraints"])
+@pytest.mark.parametrize("mutation", ["undo", "constraints", "behavior"])
 async def test_detached_actual_behavior_worker_owns_old_runtime_until_commit(
     tmp_path, tokens, monkeypatch, mutation,
 ):
@@ -239,6 +261,9 @@ async def test_detached_actual_behavior_worker_owns_old_runtime_until_commit(
         try:
             initial = await _save(user, 0, True, 45)
             current_2 = await _save(user, 1, False, 90)
+            expected = (
+                current_2["constraints"] if mutation == "behavior" else initial["constraints"]
+            )
             private_generation = dict(old.conversation._private_memory_generation)
             method = _mutation_method(mutation)
             original = getattr(old.memory, method)
@@ -287,7 +312,11 @@ async def test_detached_actual_behavior_worker_owns_old_runtime_until_commit(
             fresh = app.state.runtime
             assert fresh is not old and fresh.memory is not old.memory
             restored = await _current(user)
-            assert restored["revision"] == 3 and restored["constraints"] == initial["constraints"]
+            assert restored["revision"] == 3 and restored["constraints"] == expected
+            if mutation == "behavior":
+                profile = (await user.get(API + "/profile")).raise_for_status().json()
+                assert profile["character"] == "Curious about tea and books."
+                assert profile["preferences"] == ["Be concise"]
             _assert_live(fresh, 3, restored["constraints"])
             newer = await _save(user, 3, False, 75)
             assert newer["revision"] == 4 and await _current(user) == newer

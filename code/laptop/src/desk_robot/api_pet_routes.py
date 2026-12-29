@@ -627,12 +627,15 @@ def register_pet_routes(
 
     @app.post("/v1/pet/{robot_id}/behavior", dependencies=[Depends(op_dep)])
     async def update_pet_behavior(robot_id: str, request: BehaviorUpdateRequest):
-        _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
+        active_runtime, active_settings, memory = _resolve_runtime_and_settings(
+            app, runtime, settings,
+        )
         _require_robot(active_settings, memory, robot_id)
         try:
-            profile = await _run_memory(
-                memory.save_behavior_revision,
+            profile = await _mutate_behavior_profile(
+                active_runtime,
                 robot_id,
+                memory.save_behavior_revision,
                 request.expected_revision,
                 character=request.character,
                 preferences=tuple(request.preferences),
@@ -644,7 +647,7 @@ def register_pet_routes(
             raise HTTPException(422, str(exc)) from exc
         return _serialize_behavior(profile)
 
-    async def _mutate_behavior_constraints(
+    async def _mutate_behavior_profile(
         active_runtime: object, robot_id: str, mutate: Callable[..., BehaviorProfile],
         *args, **kwargs,
     ) -> BehaviorProfile:
@@ -672,7 +675,7 @@ def register_pet_routes(
         )
         robot = _require_robot(active_settings, memory, robot_id)
         try:
-            profile = await _mutate_behavior_constraints(
+            profile = await _mutate_behavior_profile(
                 active_runtime,
                 robot_id,
                 memory.undo_behavior_revision,
@@ -1052,7 +1055,7 @@ def register_pet_routes(
             activity_interval_s=request.activity_interval_s,
         )
         try:
-            saved = await _mutate_behavior_constraints(
+            saved = await _mutate_behavior_profile(
                 active_runtime,
                 robot_id,
                 memory.save_behavior_revision,
