@@ -429,6 +429,136 @@ async def test_recall_distinguishes_fictional_story_and_wrong_robot(tmp_path):
         await pet.close()
 
 
+@pytest.mark.parametrize("case", [
+    "implicit", "comparison", "explicit", "exact", "invalid_query", "invalid_op",
+    "invalid_scope", "revoke_during_read",
+])
+async def test_directed_recall_search_inherits_corrected_target(tmp_path, case):
+    from desk_robot.api_pet_routes import register_pet_routes
+    from desk_robot.speech_adapters import OllamaChat
+    from fastapi import FastAPI
+
+    class Speaker(SimulatedSpeaker):
+        supports_passive_speech_budget = True
+
+        def session(self, robots, *, passive=False):
+            return super().session(robots)
+
+    settings, memory, _, speaker, conversation, pet = _make_pet(
+        tmp_path, mode="hardware", speaker=Speaker(confirm_playback=True),
+    )
+    rid = "robot-01"
+    red = "The red pouch is in the drawer."
+    blue = "The blue bowl is behind the lamp."
+    contexts = []
+    search = {"op": "search", "scope": "memory"}
+    red_query = {**search, "query": "red pouch"}
+    calls = {
+        "implicit": [{}],
+        "comparison": [red_query, search],
+        "explicit": [red_query],
+        "exact": [{"op": "read", "event_ids": ["blue_location"]}],
+        "invalid_query": [{**search, "query": False}],
+        "invalid_op": [{**search, "op": "SEARCH"}],
+        "invalid_scope": [{**search, "scope": "unknown"}],
+        "revoke_during_read": [search],
+    }[case]
+
+    def episodes(receipt):
+        data = receipt["data"]
+        return data.get("episodes", data.get("memory_recall", {}).get("episodes", []))
+
+    def model(request):
+        context = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        decision = {"action": "speak", "mood": "none", "active_target": None, "tool_calls": []}
+        if context["text"] == "Let's talk about the red pouch.":
+            decision.update(text="Red pouch, got it.", active_target="red pouch")
+        else:
+            contexts.append(context)
+            reads = context.get("tool_results", [])
+            if len(reads) < len(calls):
+                call = {"name": "recall", "arguments": calls[len(reads)]}
+                if reads:
+                    return httpx.Response(200, json={"message": {
+                        "content": "", "tool_calls": [{"function": call}],
+                    }})
+                decision.update(
+                    action="tool", text="", active_target="blue bowl", tool_calls=[call],
+                )
+            else:
+                recalled = episodes(reads[-1])
+                decision["text"] = recalled[-1]["summary"] if recalled else "Memory unavailable."
+        return httpx.Response(200, json={"message": {"content": json.dumps(decision)}})
+
+    if case == "revoke_during_read":
+        real_read = conversation._run_tracked_memory_read
+
+        async def revoke_after_search(reader, *args, **kwargs):
+            result = await real_read(reader, *args, **kwargs)
+            if reader == memory.search:
+                settings.voice_memory_tools_enabled = False
+            return result
+
+        conversation._run_tracked_memory_read = revoke_after_search
+
+    try:
+        for eid, summary, source in (
+            ("red_location", red, rid),
+            ("blue_location", blue, rid),
+            ("peer_location", "The blue bowl is near the keyboard.", "robot-02"),
+        ):
+            memory.remember(rid, eid, summary, kind="heard_human",
+                            source_robot=source, witnessed=source == rid)
+        app = FastAPI()
+        app.state.operator_token = token = "o" * 40
+        runtime = SimpleNamespace(settings=settings, memory=memory, pet=pet)
+        register_pet_routes(app, runtime, None, settings=settings)
+        async with (
+            httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as local,
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app), base_url="http://127.0.0.1", trust_env=False,
+                headers={"Authorization": f"Bearer {token}"},
+            ) as client,
+        ):
+            conversation.chat = OllamaChat(settings, local)
+            path = f"/v1/pet/{rid}/turn"
+            prior = await client.post(
+                path, json={"event_id": "prior", "text": "Let's talk about the red pouch."},
+            )
+            assert prior.status_code == 200 and prior.json()["active_target"] == "red pouch"
+            prompt = {
+                "comparison": "Check the red pouch first, then the blue bowl. Where were they?",
+                "explicit": "Keep the blue bowl in mind, but tell me about the red pouch first.",
+            }.get(case, "Not the red pouch, the blue bowl. What do you remember about it?")
+            response = await client.post(path, json={"event_id": "correction", "text": prompt})
+            assert response.status_code == 200, response.text
+        result = response.json()
+        reads = result["tool_results"]
+        assert result["active_target"] == "blue bowl"
+        assert contexts[-1]["tool_results"] == reads
+        error = {
+            "invalid_query": "invalid_arguments:query has invalid type",
+            "invalid_op": "invalid_arguments:op not in allowed enum values",
+            "invalid_scope": "invalid_arguments:scope not in allowed enum values",
+            "revoke_during_read": "Private memory consent or revision changed during read",
+        }.get(case)
+        if error:
+            (receipt,) = reads
+            assert not receipt["ok"] and not receipt["data"] and receipt["error"] == error
+            expected_text = "Memory unavailable."
+        else:
+            expected_ids = {
+                "comparison": [("red_location",), ("blue_location",)],
+                "explicit": [("red_location",)],
+            }.get(case, [("blue_location",)])
+            actual = [tuple(item["event_id"] for item in episodes(row)) for row in reads]
+            assert actual == expected_ids, actual
+            expected_text = red if case == "explicit" else blue
+        assert result["text"] == speaker.spoken[-1][1] == expected_text
+    finally:
+        await pet.close()
+
+
 # --- Step 4.7 & 4.8: Idempotent reminder across restart & uncertain playback ---
 
 
