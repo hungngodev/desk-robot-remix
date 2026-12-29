@@ -771,13 +771,15 @@ class ActiveToolRegistry:
         turn: InteractionTurn,
         turn_state: TurnState,
         *,
+        seen_call_ids: set[str] | None = None,
         endpoint_url: str = "http://127.0.0.1:11434",
         motion_ready: bool = False,
     ) -> tuple[ToolResult, ...]:
-        """Run read-only tools concurrently; discard any result from a stale generation."""
+        """Run read-only tools concurrently; discard stale and repeated call IDs."""
         results: list[ToolResult] = []
         bound: list[ToolCall] = []
-        seen_call_ids: set[str] = set()
+        if seen_call_ids is None:
+            seen_call_ids = set()
         for c in calls:
             if c.call_id in seen_call_ids:
                 results.append(
