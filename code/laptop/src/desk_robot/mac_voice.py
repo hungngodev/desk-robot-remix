@@ -20,7 +20,7 @@ from pathlib import Path
 
 import httpx
 
-from .brain_arbiter import PRIORITY_HUMAN_SPEECH
+from .brain_arbiter import PRIORITY_HUMAN_SPEECH, PRIORITY_STOP
 from .duplex_turn_arbiter import classify_overlap
 from .proactive_brain import InteractionTurn
 from .simulator import LocalVirtualSpeaker
@@ -254,7 +254,19 @@ class MacVoice:
             return
         phrase = message["phrase"]
         text = message.get("text", "").strip()
+        name = self.rt.settings.robot(rid).name.casefold()
+        stop = text.casefold().strip(" .!,?") in (
+            "stop", "please stop", f"{name} stop", f"{name}, stop",
+        )
         state = self.pet.turn_states[rid]
+
+        def stop_current(started: int) -> bool:
+            # A project edit can retire the previous output during this
+            # mic phrase. An intervening STOP retires even a late STOP.
+            return stop and self.stop_pet is not None and not state.superseded_since(
+                started, priority=PRIORITY_STOP,
+            )
+
         if kind == "onset" and phrase > self.last_phrase:
             self.last_phrase = phrase
             self.listener_phrase = None
@@ -266,8 +278,10 @@ class MacVoice:
             self._interrupt(phrase)
         elif kind not in ("partial", "words") or phrase != self.last_phrase:
             return
-        elif self.listener_phrase == (phrase, state.generation):
-            if classify_overlap(text, robot_speaking=True) != "interrupt":
+        elif self.listener_phrase:
+            _, started = self.listener_phrase
+            if (classify_overlap(text, robot_speaking=True) != "interrupt"
+                    or (started != state.generation and not stop_current(started))):
                 if kind == "words":
                     self.listener_phrase = None
                 return
@@ -277,22 +291,18 @@ class MacVoice:
         if not self.pending or phrase != self.pending[0]:
             return
         _, generation = self.pending
-        name = self.rt.settings.robot(rid).name.casefold()
-        stop = text.casefold().strip(" .!,?") in (
-            "stop", "please stop", f"{name} stop", f"{name}, stop",
-        )
         if kind != "words" and not (stop and self.stop_pet):
             return
         self.pending = None
         self.rt.coordinator.set_voice_state(active_robots=set())
-        if not 0 < len(text) <= 800 or state.generation != generation:
-            state.finish(generation)
-            return
-        if stop and self.stop_pet:
+        if stop_current(generation):
             try:
                 await self.stop_pet(rid, quiet=False, explicit_recovery=False)
             finally:
                 state.finish(generation)
+            return
+        if not 0 < len(text) <= 800 or state.generation != generation:
+            state.finish(generation)
             return
         turn = InteractionTurn(
             robot_id=rid, turn_generation=generation, role="human", text=text,

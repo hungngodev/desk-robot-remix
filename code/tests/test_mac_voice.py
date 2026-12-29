@@ -14,6 +14,7 @@ import desk_robot.memory as memory_module
 import httpx
 import pytest
 from desk_robot.api import create_app
+from desk_robot.brain_arbiter import PRIORITY_INITIATIVE
 from desk_robot.mac_voice import MacVoice, _device_session, build_helper
 from test_memory_tombstone_budget import read_fence
 from test_phase2_virtual_pet import _hold_permission_writer, _wait_for_permission_writes
@@ -1381,7 +1382,10 @@ def _silent_clip(speaker, monkeypatch):
     monkeypatch.setattr(speaker, "synthesize", AsyncMock(return_value=data.getvalue()))
 
 
-async def test_mac_overlap_preserves_ack_then_retires_at_correction(tmp_path, monkeypatch):
+@pytest.mark.parametrize("case", [
+    "correction", "project_pause", "retired_turn", "operator_stop", "muted",
+])
+async def test_mac_overlap_preserves_ack_until_correction(tmp_path, monkeypatch, case):
     _set_env_tokens(monkeypatch)
     settings = _make_settings(tmp_path)
     settings.pet_autostart_enabled = False
@@ -1396,7 +1400,8 @@ async def test_mac_overlap_preserves_ack_then_retires_at_correction(tmp_path, mo
             if cmd["op"] == "play":
                 ready.set()
 
-        voice = MacVoice(rt, send)
+        stop = AsyncMock()
+        voice = MacVoice(rt, send, stop)
         voice.attach()
         epoch = commands[0]["epoch"]
         robot = settings.robots[0]
@@ -1410,7 +1415,8 @@ async def test_mac_overlap_preserves_ack_then_retires_at_correction(tmp_path, mo
             await asyncio.wait_for(ready.wait(), 2)
             clip = commands[-1]["id"]
             state = rt.pet.turn_states[robot.id]
-            start = state.generation
+            start = state.advance(priority=PRIORITY_INITIATIVE).value
+            state.bind_initiative_projects(start, ["game"])
 
             async def emit(kind, phrase, text):
                 await voice.event(dict(event=kind, epoch=epoch, phrase=phrase, text=text))
@@ -1420,6 +1426,23 @@ async def test_mac_overlap_preserves_ack_then_retires_at_correction(tmp_path, mo
             await emit("onset", 2, "Yeah")
             assert speaker.playback_key(robot.id) == clip and state.generation == start
             assert voice.turn is None
+            if case != "correction":
+                if case == "retired_turn":
+                    await emit("partial", 2, "Pip")
+                    state.interrupt_for_human()
+                else:
+                    state.retire_project_context("game")
+                if case == "operator_stop":
+                    rt._preempt_robot_turn(robot.id)
+                if case == "muted":
+                    await voice.event(dict(event="mic", epoch=epoch, status="muted"))
+                await emit("partial", 2, "Pip, stop!")
+                expected = int(case in ("project_pause", "retired_turn"))
+                assert stop.await_count == expected
+                await emit("words", 2, "Pip, stop!")
+                assert stop.await_count == expected
+                assert voice.turn is None
+                return
             await emit("partial", 2, "Yeah, actually")
             assert commands[-1] == {"op": "stop", "id": clip}
             assert state.generation == start + 1
