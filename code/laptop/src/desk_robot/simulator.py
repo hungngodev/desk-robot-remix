@@ -448,12 +448,24 @@ class LocalVirtualSpeaker:
             return None
         return clip.key
 
-    def take_audio(self, robot_id: str, key: str, session: str) -> bytes | None:
+    def take_audio(
+        self, robot_id: str, key: str, session: str, *,
+        deliver: Callable[[bytes], None] | None = None,
+    ) -> bytes | None:
         if key != self.playback_key(robot_id):
             return None
         clip = self._pending[robot_id]
         if clip.owner is not None:
             return None
+        if deliver is not None:
+            try:
+                deliver(clip.audio)
+            except (OSError, RuntimeError):
+                if clip.on_handoff is not None:
+                    clip.on_handoff(False)
+                    clip.on_handoff = None
+                self.cancel_local_playback(robot_id)
+                raise
         clip.owner = session
         self._receipts[robot_id] = replace(self._receipts[robot_id], status="transmitted")
         if clip.on_handoff is not None:

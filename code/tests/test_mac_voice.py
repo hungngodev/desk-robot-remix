@@ -1371,3 +1371,131 @@ async def test_motion_off_stops_existing_virtual_job_and_expires_permit(tmp_path
             assert len(rt.coordinator.jobs) == 1
         finally:
             release.set()
+
+
+def _silent_clip(speaker, monkeypatch):
+    data = BytesIO()
+    with wave.open(data, "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", ""))
+        wav.writeframes(bytes(1600))
+    monkeypatch.setattr(speaker, "synthesize", AsyncMock(return_value=data.getvalue()))
+
+
+async def test_mac_overlap_preserves_ack_then_retires_at_correction(tmp_path, monkeypatch):
+    _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        rt = app.state.runtime
+        commands = []
+        ready = asyncio.Event()
+
+        def send(cmd):
+            commands.append(cmd)
+            if cmd["op"] == "play":
+                ready.set()
+
+        voice = MacVoice(rt, send)
+        voice.attach()
+        epoch = commands[0]["epoch"]
+        robot = settings.robots[0]
+        speaker = rt.conversation.speaker
+        words = AsyncMock()
+        monkeypatch.setattr(rt.pet, "run_brain_turn", words)
+        _silent_clip(speaker, monkeypatch)
+        await voice.event(dict(event="mic", epoch=epoch, status="listening"))
+        playback = asyncio.create_task(speaker.say(robot, "I see two keys."))
+        try:
+            await asyncio.wait_for(ready.wait(), 2)
+            clip = commands[-1]["id"]
+            state = rt.pet.turn_states[robot.id]
+            start = state.generation
+
+            async def emit(kind, phrase, text):
+                await voice.event(dict(event=kind, epoch=epoch, phrase=phrase, text=text))
+
+            await emit("onset", 1, "Mm-hmm")
+            await emit("words", 1, "Mm-hmm.")
+            await emit("onset", 2, "Yeah")
+            assert speaker.playback_key(robot.id) == clip and state.generation == start
+            assert voice.turn is None
+            await emit("partial", 2, "Yeah, actually")
+            assert commands[-1] == {"op": "stop", "id": clip}
+            assert state.generation == start + 1
+            await emit("words", 2, "Yeah, actually the red key.")
+            await voice.turn
+            words.assert_awaited_once()
+            assert words.await_args.args[1].text == "Yeah, actually the red key."
+            assert not speaker.last_playback_confirmed_for(robot.id)
+            assert state.generation == start + 1
+        finally:
+            await voice.close()
+            await playback
+
+
+async def test_partial_stop_survives_recognizer_loss_and_slow_cleanup(tmp_path, monkeypatch):
+    _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        rt = app.state.runtime
+        commands, stop = [], AsyncMock()
+        voice = MacVoice(rt, commands.append, stop)
+        voice.attach()
+        epoch = commands[0]["epoch"]
+        release = asyncio.Event()
+        monkeypatch.setattr(rt.pet, "finish_interruption", lambda rid: release.wait())
+        phrases = AsyncMock()
+        monkeypatch.setattr(rt.pet, "run_brain_turn", phrases)
+
+        async def emit(kind, phrase=1, **body):
+            await voice.event(dict(event=kind, epoch=epoch, phrase=phrase, **body))
+
+        try:
+            await emit("mic", status="listening")
+            await asyncio.wait_for(emit("onset", text="Pip"), 2)
+            await emit("partial", text="Pip, stop!")
+            stop.assert_awaited_once_with(voice.rid, quiet=False, explicit_recovery=False)
+            await emit("words", text="Pip, stop!")
+            await emit("mic", status="reconnecting")
+            release.set()
+            await emit("mic", status="listening")
+            await emit("words", text="Pip, stop!")
+            stop.assert_awaited_once()
+            phrases.assert_not_awaited()
+            await emit("onset", 2, text="Okay")
+            await emit("words", 2, text="Okay")
+            await voice.turn
+            phrases.assert_awaited_once()
+        finally:
+            release.set()
+            await voice.close()
+
+
+async def test_mac_broken_pipe_never_marks_clip_transmitted(tmp_path, monkeypatch):
+    _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        def send(command):
+            if command["op"] == "play":
+                raise BrokenPipeError
+
+        rt = app.state.runtime
+        voice = MacVoice(rt, send)
+        voice.attach()
+        speaker = rt.conversation.speaker
+        _silent_clip(speaker, monkeypatch)
+        handed = []
+        try:
+            assert not await speaker.say(
+                settings.robots[0], "I found a key.", on_handoff=handed.append,
+            )
+            assert handed == [False]
+            assert not speaker.playback_key(voice.rid)
+            assert speaker.last_playback_receipt_for(voice.rid).status == "aborted"
+        finally:
+            await voice.close()

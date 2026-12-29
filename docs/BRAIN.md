@@ -189,7 +189,13 @@ From `code/`, run `uv run --no-sync desk-robot launch --check-only`. The check m
 
 Run `uv run --no-sync desk-robot launch --no-browser`. The first launch builds the helper with Apple's command line tools. Allow Microphone and Speech Recognition when prompted. The Mac must have on-device recognition for its locale. If unavailable, Pip reports that condition and never requests cloud recognition. Use the Pip menu bar item to see the mic state and toggle mute. Control-C stops the local session. A clear timed Quiet request takes effect before model selection. Quiet suppresses speech and Mic controls listening independently.
 
-The Mac streams echo-processed microphone audio to Apple's local recognizer before speech begins. The first nonempty partial triggers interruption. The recognizer retains the beginning while Pip stops the previous clip. The Sense bridge still uses its own PCM pre-roll. Native recognition avoids routing Mac capture through the separate Xiaozhi service and its model assets. The two paths share turn ownership. Their acoustic performance needs separate measurements.
+The Mac streams echo-processed microphone audio to Apple's local recognizer before speech begins. A short acknowledgment such as “yeah” can leave a clip playing. If recognition extends it into “yeah, actually…”, Pip stops the old clip and processes the full correction once. A clear STOP can act on a partial result before the recognizer finishes. The Sense bridge still uses its own PCM pre-roll. Native recognition avoids routing Mac capture through the separate Xiaozhi service and its model assets. The two paths share turn ownership. Their acoustic performance needs separate measurements.
+
+### Replay the digital voice path
+
+With the local services above running, install the lab dependencies with `uv sync --locked --extra dev --extra lab --python 3.11` and run `uv run --no-sync python scripts/bench_mac_voice.py` from `code/`. This replay requires macOS 26, Swift 6.2 and installed English speech assets. It uses a temporary profile and MuJoCo. It never opens a mic, speaker or browser.
+
+The replay transcribes four synthetic phrases with Apple's file transcriber, passes them through the Mac voice session, checks the interrupted clip and STOP, verifies a fresh red-key tool result and transcribes Kokoro’s output buffers. Inspect the two replies for accuracy. The test device returns no audible playback credit. Live recognition uses a different Apple input API. This replay cannot score room echo or speaker cutoff.
 
 ### Check real Mac interruptions
 

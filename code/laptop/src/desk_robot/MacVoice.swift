@@ -29,6 +29,28 @@ func micMenuTitle(_ status: String, retry: Bool?) -> String {
     return "Pip · " + status + pending
 }
 
+struct Utterance {
+    private var phrase = 0
+    private var words = ""
+
+    mutating func update(_ text: String, epoch: Int) {
+        let next = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !next.isEmpty, next != words else { return }
+        let first = words.isEmpty
+        if first { phrase += 1 }
+        words = next
+        emit(["event": first ? "onset" : "partial", "epoch": epoch, "phrase": phrase, "text": words])
+    }
+
+    mutating func finish(epoch: Int) {
+        guard !words.isEmpty else { return }
+        emit(["event": "words", "epoch": epoch, "phrase": phrase, "text": words])
+        discard()
+    }
+
+    mutating func discard() { words = "" }
+}
+
 // Each capture task owns its tap. Revoke the task before removing the tap.
 final class Device: NSObject {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -41,11 +63,10 @@ final class Device: NSObject {
     var micStatus = "starting"
     var micRetry: Bool?
     var revision = 0
-    var phrase = 0
+    var utterance = Utterance()
     var recognition: SFSpeechRecognitionTask?
     var finish: DispatchWorkItem?
     var tapping = false
-    var words = ""
     var observing: NSObjectProtocol?
 
     override init() {
@@ -106,7 +127,7 @@ final class Device: NSObject {
         recognition = nil
         if tapping { engine.inputNode.removeTap(onBus: 0) }
         tapping = false
-        words = ""
+        utterance.discard()
     }
 
     func reset() {
@@ -184,12 +205,7 @@ final class Device: NSObject {
             DispatchQueue.main.async {
                 guard current == self.revision else { return }
                 if let result {
-                    let text = result.bestTranscription.formattedString
-                    if !text.isEmpty && self.words.isEmpty {
-                        self.phrase += 1
-                        emit(["event": "onset", "epoch": self.epoch, "phrase": self.phrase])
-                    }
-                    if !text.isEmpty { self.words = text }
+                    self.utterance.update(result.bestTranscription.formattedString, epoch: self.epoch)
                     self.finish?.cancel()
                     if result.isFinal { self.complete(); return }
                     let work = DispatchWorkItem {
@@ -210,9 +226,7 @@ final class Device: NSObject {
     }
 
     func complete() {
-        if !words.isEmpty {
-            emit(["event": "words", "epoch": epoch, "phrase": phrase, "text": words])
-        }
+        utterance.finish(epoch: epoch)
         cancelRecognition()
         capture()
     }
@@ -262,6 +276,36 @@ final class Device: NSObject {
             player.play()
         } catch { end(id, false) }
     }
+}
+
+// File-only diagnostics never create an input tap or a playback device.
+if CommandLine.arguments.dropFirst().first == "--transcribe" {
+    #if compiler(>=6.2)
+    if #available(macOS 26.0, *) {
+        let locales = await SpeechTranscriber.installedLocales
+        guard let english = locales.first(where: { $0.identifier == "en_US" })
+                ?? locales.first(where: { $0.identifier.hasPrefix("en") }) else { exit(3) }
+        do {
+            var utterance = Utterance()
+            for path in CommandLine.arguments.dropFirst(2) {
+                let input = try AVAudioFile(forReading: URL(fileURLWithPath: path))
+                let module = SpeechTranscriber(locale: english, transcriptionOptions: [],
+                                               reportingOptions: [.volatileResults], attributeOptions: [])
+                let analyzer = SpeechAnalyzer(modules: [module])
+                try await analyzer.start(inputAudioFile: input, finishAfterFile: true)
+                var prefix = ""
+                for try await result in module.results {
+                    let text = prefix + String(result.text.characters)
+                    utterance.update(text, epoch: 0)
+                    if result.isFinal { prefix = text }
+                }
+                utterance.finish(epoch: 0)
+            }
+        } catch { exit(2) }
+        exit(0)
+    }
+    #endif
+    exit(3)
 }
 
 if CommandLine.arguments.contains("--self-check") {
