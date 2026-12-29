@@ -214,7 +214,7 @@ async def test_snapshot_keeps_original_stream_receipt_and_device_clock(already_s
 
 
 @pytest.mark.parametrize(
-    "case", ["expired", "prior_turn", "missing", "abstains", "initiative"],
+    "case", ["expired", "prior_turn", "missing", "abstains", "initiative", "disabled"],
 )
 async def test_direct_physical_brain_look_uses_canonical_same_turn_camera(case, monkeypatch):
     rid = "robot-01"
@@ -225,6 +225,7 @@ async def test_direct_physical_brain_look_uses_canonical_same_turn_camera(case, 
     settings = config()
     settings.mode = "hardware"
     settings.camera_consent_generation = 3
+    settings.camera_enabled = case != "disabled"
     settings.model_endpoint_url = "http://127.0.0.1:11434"
     robot = SimpleNamespace(id=rid, head_url="http://pip-head.invalid", token_env=token_env)
     old = image("maroon", square=True)
@@ -316,11 +317,13 @@ async def test_direct_physical_brain_look_uses_canonical_same_turn_camera(case, 
         finally:
             await mm.close()
 
-    if case in ("missing", "abstains"):
-        assert submitted == ([] if case == "missing" else ["current blue"])
+    if case in ("missing", "abstains", "disabled"):
+        assert submitted == (["current blue"] if case == "abstains" else [])
         assert result.status == "failed" and not result.ok and not result.data
         if case == "abstains":
             assert result.error == "observation_unavailable"
+        if case == "disabled":
+            assert result.error == "camera_consent_disabled"
     else:
         expected = "current blue"
         assert submitted == [expected]
