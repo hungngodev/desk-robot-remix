@@ -283,20 +283,19 @@ def _register_episode_memory_routes(app: FastAPI, settings: Settings, operator, 
             # Linked-only forgetting retains the episode itself.
             _invalidate_private_prompt(app, robot_id)
 
-        with _memory_storage_errors():
-            try:
-                counts = await apply_mutation(
-                    None,
-                    partial(memory.forget_linked_context, event_ids=tuple(request.event_ids)),
-                    robot_id,
-                    invalidate=invalidate,
-                    always_invalidate=True,
-                    target_scope=lambda: memory.begin_standing_target_mutation(
-                        robot_id, request_ids=request.event_ids,
-                    ),
-                )
-            except ValueError as exc:
-                raise HTTPException(422, str(exc)) from exc
+        try:
+            counts = await apply_mutation(
+                None,
+                partial(memory.forget_linked_context, event_ids=tuple(request.event_ids)),
+                robot_id,
+                invalidate=invalidate,
+                always_invalidate=True,
+                target_scope=lambda: memory.begin_standing_target_mutation(
+                    robot_id, request_ids=request.event_ids,
+                ),
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
         return {"robot_id": robot_id, **counts, "local_only": True, "motor_authorized": False}
 
 

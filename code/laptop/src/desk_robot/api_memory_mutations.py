@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from fastapi import FastAPI, HTTPException
 
 from .config import Settings
-from .memory import MemoryDatabaseMissing, MemoryWriteSealed
+from .memory import MemoryWriteSealed
 from .memory_worker import MemoryAdmissionController, MemoryWriteBackpressure
 
 _logger = logging.getLogger(__name__)
@@ -53,11 +53,8 @@ def _create_memory_mutation_runner(settings: Settings, *, admission_getter=None)
                              always_invalidate=False, episode_id=None,
                              retire_source=None, target_scope=None, privacy_reads=True):
         def storage_call(operation, **kwargs):
-            try:
+            with _memory_storage_errors():
                 return operation(robot_id, *args, **kwargs)
-            except MemoryDatabaseMissing as exc:
-                # A missing file detected before SQLite opens is not a commit failure.
-                raise HTTPException(503, "Local memory unavailable") from exc
 
         async def owned_mutation():
             lock = reservation_locks[robot_id]

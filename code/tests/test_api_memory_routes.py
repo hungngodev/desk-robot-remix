@@ -3,6 +3,7 @@
 import asyncio
 import sqlite3
 import threading
+from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import create_autospec
 
@@ -61,6 +62,59 @@ OPERATIONS = [
     ("DELETE", "memories/event_a", None,
      "reserve_episode_mutation", "forget_episode", EpisodeMemoryMutationSuperseded),
 ]
+
+
+@pytest.mark.parametrize("method,path,body", [row[:3] for row in OPERATIONS])
+@pytest.mark.parametrize("failure", ["locked", "notadb"])
+def test_operator_mutation_reports_real_storage_unavailable(
+    settings, tokens, method, path, body, failure,
+):
+    robot = settings.robots[0].id
+    prefix = f"/v1/pet/{robot}"
+    auth = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    with TestClient(create_app(settings), headers=auth, raise_server_exceptions=False) as client:
+        runtime = client.app.state.runtime
+        memory = runtime.memory
+        assert memory.remember(
+            robot, "event_a", "Original notebook description", source_robot=robot,
+            kind="object", witnessed=True,
+        )
+        assert memory.set_core_fact(robot, "favorite_color", "blue")
+        read_path = prefix + "/" + path.split("/", 1)[0]
+        before = client.get(read_path).raise_for_status().json()
+        database = memory.root / f"{robot}.sqlite3"
+        if failure == "locked":
+            # The actual mutation worker gets SQLite's real busy timeout.
+            with closing(sqlite3.connect(database)) as lock:
+                lock.execute("BEGIN IMMEDIATE")
+                try:
+                    rejected = client.request(method, f"{prefix}/{path}", json=body)
+                finally:
+                    lock.rollback()
+        else:
+            parked = database.with_suffix(".parked")
+            database.rename(parked)
+            try:
+                database.touch(mode=0o600, exist_ok=False)
+                contents = b"Not a SQLite database" * 1024
+                database.write_bytes(contents)
+                with pytest.raises(sqlite3.DatabaseError) as storage_error:
+                    memory.recent(robot)
+                assert storage_error.value.sqlite_errorcode == sqlite3.SQLITE_NOTADB
+                rejected = client.request(method, f"{prefix}/{path}", json=body)
+                assert database.read_bytes() == contents
+            finally:
+                parked.replace(database)
+
+        assert not client.app.state._has_pending_memory_mutations(robot)
+        assert client.get(read_path).raise_for_status().json() == before
+        accepted = client.request(method, f"{prefix}/{path}", json=body)
+        assert accepted.status_code == 200
+        flag = {"PUT": "changed", "PATCH": "corrected", "DELETE": "removed"}[method]
+        assert accepted.json()[flag] is True
+        assert client.get(read_path).raise_for_status().json() != before
+        assert rejected.status_code == 503
+        assert rejected.json() == {"detail": "Local memory unavailable"}
 
 
 @pytest.mark.parametrize("method,path,body,reserve", [row[:4] for row in OPERATIONS])
@@ -123,9 +177,16 @@ def test_operator_mutation_reports_missing_database(
             assert after["core_facts"][0]["value"] == body["value"]
 
 
-@pytest.mark.parametrize("after_commit", [False, True])
-def test_other_operator_mutation_errors_are_not_database_missing(
-    settings, tokens, monkeypatch, after_commit,
+@pytest.mark.parametrize(("after_commit", "error", "status"), [
+    (False, sqlite3.OperationalError, 503),
+    (False, OSError, 503),
+    (False, sqlite3.ProgrammingError, 500),
+    (False, sqlite3.DatabaseError, 500),
+    (False, RuntimeError, 500),
+    (True, OSError, 500),
+])
+def test_operator_mutation_classifies_storage_errors_not_invalidator_errors(
+    settings, tokens, monkeypatch, after_commit, error, status,
 ):
     robot = settings.robots[0].id
     path = f"/v1/pet/{robot}/memories"
@@ -138,16 +199,18 @@ def test_other_operator_mutation_errors_are_not_database_missing(
         )
 
         def fail(*args, **kwargs):
-            if after_commit:
-                raise OSError("Unexpected invalidator error")
-            raise sqlite3.OperationalError("unexpected SQL error")
+            raise error("private backend /local/pet.db")
 
         if after_commit:
             monkeypatch.setattr(runtime.pet, "discard_camera_episode", fail)
         else:
             monkeypatch.setattr(runtime.memory, "reserve_episode_mutation", fail)
         response = client.patch(path + "/event_a", json={"summary": "Corrected text"})
-        assert response.status_code == 500
+        assert response.status_code == status
+        if status == 503:
+            assert response.json() == {"detail": "Local memory unavailable"}
+        else:
+            assert response.text == "Internal Server Error"
         assert not client.app.state._has_pending_memory_mutations(robot)
         record = client.get(path).json()["records"][0]
         assert record["summary"] == (

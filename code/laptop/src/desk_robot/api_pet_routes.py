@@ -659,10 +659,9 @@ def register_pet_routes(
             if callable(sync_fn):
                 sync_fn(robot_id, committed[0])
 
-        with _memory_storage_errors():
-            return await apply_mutation(
-                None, commit, robot_id, invalidate=sync, privacy_reads=False,
-            )
+        return await apply_mutation(
+            None, commit, robot_id, invalidate=sync, privacy_reads=False,
+        )
 
     @app.post("/v1/pet/{robot_id}/behavior/undo", dependencies=[Depends(op_dep)])
     async def undo_pet_behavior(robot_id: str, request: BehaviorUndoRequest):
@@ -686,11 +685,10 @@ def register_pet_routes(
     async def reset_pet_habits(robot_id: str):
         _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
         _require_robot(active_settings, memory, robot_id)
-        with _memory_storage_errors():
-            removed = await apply_mutation(
-                None, memory.reset_habits, robot_id,
-                invalidate=lambda: None, privacy_reads=False,
-            )
+        removed = await apply_mutation(
+            None, memory.reset_habits, robot_id,
+            invalidate=lambda: None, privacy_reads=False,
+        )
         return {
             "robot_id": robot_id,
             "removed": removed,
@@ -754,15 +752,14 @@ def register_pet_routes(
             return canceled
 
         try:
-            with _memory_storage_errors():
-                canceled = await apply_mutation(
-                    None, cancel_owned, robot_id,
-                    invalidate=lambda: None,
-                    target_scope=lambda: memory.begin_standing_target_mutation(
-                        robot_id, intent_ids=(intent_id,),
-                    ),
-                    privacy_reads=False,
-                )
+            canceled = await apply_mutation(
+                None, cancel_owned, robot_id,
+                invalidate=lambda: None,
+                target_scope=lambda: memory.begin_standing_target_mutation(
+                    robot_id, intent_ids=(intent_id,),
+                ),
+                privacy_reads=False,
+            )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         return _serialize_intent(canceled)
@@ -1003,12 +1000,11 @@ def register_pet_routes(
         _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
         _require_robot(active_settings, memory, robot_id)
         try:
-            with _memory_storage_errors():
-                habit = await apply_mutation(
-                    None, partial(memory.set_habit, source=request.source),
-                    robot_id, request.key, request.value,
-                    invalidate=lambda: None, privacy_reads=False,
-                )
+            habit = await apply_mutation(
+                None, partial(memory.set_habit, source=request.source),
+                robot_id, request.key, request.value,
+                invalidate=lambda: None, privacy_reads=False,
+            )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         return {**asdict(habit), "local_only": True, "motor_authorized": False}
