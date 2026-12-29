@@ -12,6 +12,7 @@ import secrets
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict
+from functools import partial
 from typing import Literal
 
 import httpx
@@ -669,7 +670,11 @@ def register_pet_routes(
     async def reset_pet_habits(robot_id: str):
         _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
         _require_robot(active_settings, memory, robot_id)
-        removed = await _run_memory(memory.reset_habits, robot_id)
+        with _memory_storage_errors():
+            removed = await apply_mutation(
+                None, memory.reset_habits, robot_id,
+                invalidate=lambda: None, privacy_reads=False,
+            )
         return {
             "robot_id": robot_id,
             "removed": removed,
@@ -999,13 +1004,12 @@ def register_pet_routes(
         _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
         _require_robot(active_settings, memory, robot_id)
         try:
-            habit = await _run_memory(
-                memory.set_habit,
-                robot_id,
-                request.key,
-                request.value,
-                source=request.source,
-            )
+            with _memory_storage_errors():
+                habit = await apply_mutation(
+                    None, partial(memory.set_habit, source=request.source),
+                    robot_id, request.key, request.value,
+                    invalidate=lambda: None, privacy_reads=False,
+                )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         return {**asdict(habit), "local_only": True, "motor_authorized": False}

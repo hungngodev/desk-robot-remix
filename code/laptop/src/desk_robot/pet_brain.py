@@ -1820,6 +1820,7 @@ def record_brief_outcome(
     outcome: str,
     revision: int,
     playback_confirmed: bool = False,
+    confirmed_style_order: int | None = None,
 ) -> None:
     recorder = getattr(host.memory, "record_outcome", None)
     if not callable(recorder):
@@ -1832,6 +1833,10 @@ def record_brief_outcome(
         CONFIRMED_SPEECH_OUTCOMES.get(outcome, outcome)
         if playback_confirmed else outcome
     )
+    teach_style = (
+        playback_confirmed and confirmed_style_order is not None and event_id is not None
+        and action == "speak" and outcome == "spoken"
+    )
     try:
         recorder(
             robot_id,
@@ -1840,10 +1845,8 @@ def record_brief_outcome(
             cue=cue,
             chosen_action=action[:40],
             outcome=persisted_outcome[:40],
-            confirmed_style_role=(
-                turn.role if playback_confirmed and event_id is not None
-                and action == "speak" and outcome == "spoken" else None
-            ),
+            confirmed_style_role=turn.role if teach_style else None,
+            confirmed_style_order=confirmed_style_order if teach_style else None,
         )
     except Exception:
         pass
@@ -2263,6 +2266,7 @@ async def run_brain_turn(
 
         utterance_id = f"utt_{uuid.uuid4().hex}"
         playback_confirmed = False
+        style_order: int | None = None
 
         def capture_playback_confirmation() -> None:
             nonlocal playback_confirmed
@@ -2278,6 +2282,16 @@ async def run_brain_turn(
                     except Exception:
                         # Optional learning must not turn a sent clip into a speech failure.
                         pass
+
+        def capture_response_style() -> None:
+            nonlocal style_order
+            capture_playback_confirmation()
+            if playback_confirmed:
+                try:
+                    style_order = host.memory.capture_response_style_order(robot_id)
+                except Exception:
+                    # A failed optional authority allocation cannot negate the actual ACK.
+                    pass
 
         # Q21: When endpoint is remote and the user clearly asks about saved local
         # memory, answer strictly from local SQLite without touching the remote API.
@@ -2498,6 +2512,7 @@ async def run_brain_turn(
                     host, robot_id, turn=active_turn, action=action,
                     outcome=outcome, revision=behavior_rev,
                     playback_confirmed=playback_confirmed,
+                    confirmed_style_order=style_order,
                 )
             return _settle(BrainDecision(
                 action="silence",
@@ -2953,7 +2968,7 @@ async def run_brain_turn(
             def on_transmitted() -> None:
                 if bid_id is not None:
                     mark_bid_transmitted()
-                capture_playback_confirmation()
+                capture_response_style()
 
             claim_deadline = evidence.speech_claim_deadline(turn_id=proactive.generation)
             if clean is not None and await conversation.say_proactive(
@@ -3012,6 +3027,7 @@ async def run_brain_turn(
                 outcome="spoken" if transmitted else "suppressed",
                 revision=behavior_rev,
                 playback_confirmed=playback_confirmed,
+                confirmed_style_order=style_order,
             )
             return resolved
 
@@ -3060,7 +3076,7 @@ async def run_brain_turn(
                             else None
                         ),
                         deliberate=active_turn.is_directed,
-                        on_transmitted=capture_playback_confirmation,
+                        on_transmitted=capture_response_style,
                         utterance_id=utterance_id,
                     )
                 except SpeechPermissionRevoked:
@@ -3120,6 +3136,7 @@ async def run_brain_turn(
             host, robot_id, turn=active_turn, action=resolved.action,
             outcome=outcome_label, revision=behavior_rev,
             playback_confirmed=playback_confirmed,
+            confirmed_style_order=style_order,
         )
         return _settle(resolved)
     except BaseException as exc:

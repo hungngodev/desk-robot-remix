@@ -374,6 +374,7 @@ def test_confirmed_style_and_record_share_the_same_event_transaction(tmp_path):
     recorded = store.record_outcome(
         _RID, event_id="confirmed-a", cue="human:directed", chosen_action="speak",
         outcome="spoken_confirmed", confirmed_style_role="human",
+        confirmed_style_order=store.capture_response_style_order(_RID),
     )
     prior = store.list_habits(_RID)
     assert len(prior) == 1 and prior[0].updated_at == recorded.created_at
@@ -382,6 +383,7 @@ def test_confirmed_style_and_record_share_the_same_event_transaction(tmp_path):
         store.record_outcome(
             _RID, event_id="refused-b", cue="observation:event", chosen_action="speak",
             outcome="spoken_confirmed", confirmed_style_role="observation", outcome_id=recorded.id,
+            confirmed_style_order=store.capture_response_style_order(_RID),
         )
     assert store.list_habits(_RID) == prior
     assert store.list_outcomes(_RID) == [recorded]
@@ -391,6 +393,7 @@ def test_confirmed_style_and_record_share_the_same_event_transaction(tmp_path):
         store.record_outcome(
             _RID, event_id="forgotten-c", cue="human:directed", chosen_action="speak",
             outcome="spoken_confirmed", confirmed_style_role="human",
+            confirmed_style_order=store.capture_response_style_order(_RID),
         )
     assert store.list_habits(_RID) == prior
     # Eventless check-in diagnostics are valid, but cannot authorize learning.
@@ -398,10 +401,76 @@ def test_confirmed_style_and_record_share_the_same_event_transaction(tmp_path):
         store.record_outcome(
             _RID, cue="checkin", chosen_action="speak", outcome="spoken_confirmed",
             confirmed_style_role="human",
+            confirmed_style_order=store.capture_response_style_order(_RID),
         )
     assert store.list_habits(_RID) == prior
     store.forget_linked_context(_RID, event_ids=("confirmed-a",))
     assert not store.list_habits(_RID)
+
+
+def test_response_style_order_uses_durable_floor_not_wall_time(tmp_path):
+    peer = "robot-02"
+    root = tmp_path / "memory"
+    store = MemoryStore(root, [_RID, peer])
+    now = time.time()
+
+    def record(memory, robot, event, role, order, stamp):
+        return memory.record_outcome(
+            robot, event_id=event, cue=f"{role}:directed", chosen_action="speak",
+            outcome="spoken_confirmed", confirmed_style_role=role,
+            confirmed_style_order=order, now=stamp,
+        )
+
+    def style(memory, robot=_RID):
+        return next(
+            (habit for habit in memory.list_habits(robot) if habit.key == "last_response_style"),
+            None,
+        )
+
+    peer_order = store.capture_response_style_order(peer)
+    record(store, peer, "peer-confirmed", "human", peer_order, now)
+    peer_before = style(store, peer)
+    a = store.capture_response_style_order(_RID)
+    b = store.capture_response_style_order(_RID)
+    record(store, _RID, "newer-b", "human", b, now)
+    before = style(store)
+    record(store, _RID, "older-a", "observation", a, now + 1)
+    assert style(store) == before  # Later accounting time does not supersede a newer ACK.
+    c = store.capture_response_style_order(_RID)
+    d = store.capture_response_style_order(_RID)
+    record(store, _RID, "newer-d", "initiative", d, now - 1)
+    assert style(store).value["role"] == "initiative"  # Wall clock went backwards.
+    store.forget_linked_context(_RID, event_ids=("newer-d",))
+    assert style(store) is None
+    historic = record(store, _RID, "older-c", "observation", c, now + 2)
+    assert store.get_outcome(_RID, historic.id) == historic
+    assert style(store) is None  # Forgetting current style never revives an older pending style.
+    e = store.capture_response_style_order(_RID)
+    assert store.reset_habits(_RID) == 0
+    record(store, _RID, "older-e", "observation", e, now + 3)
+    assert style(store) is None
+    fresh = store.capture_response_style_order(_RID)
+    record(store, _RID, "fresh-f", "human", fresh, now)
+    manual = store.set_habit(_RID, "last_response_style", {"role": "manual"}, source="operator")
+    store.forget_linked_context(_RID, event_ids=("fresh-f",))
+    assert style(store) == manual and style(store, peer) == peer_before
+    store.save_manual_quiet(_RID, True, can_commit=lambda: True)
+    assert store.save_input_permissions(_RID, False, True, can_commit=lambda _field: True) == (
+        False, True,
+    )
+    with store._connect(_RID) as db:
+        floor, = db.execute(
+            "SELECT response_style_order FROM pet_settings WHERE singleton=1",
+        ).fetchone()
+    reopened = MemoryStore(root, [_RID, peer])
+    assert reopened.initial_manual_quiet == {_RID}
+    assert reopened.initial_input_permissions[_RID] == (False, True)
+    assert style(reopened) == manual and style(reopened, peer) == peer_before
+    later = reopened.capture_response_style_order(_RID)
+    assert later > floor
+    record(reopened, _RID, "fresh-after-reopen", "human", later, now)
+    assert style(reopened).value == {"role": "human", "outcome": "spoken"}
+    assert style(reopened, peer) == peer_before
 
 
 def test_old_habit_database_can_learn_and_forget_after_upgrade(tmp_path):
