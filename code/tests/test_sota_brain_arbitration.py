@@ -871,7 +871,7 @@ async def test_b02_pet_controller_live_proactive_bid_lifecycle_and_restart(
         state.last_scene_frame_at = clock[0]
         reply_text[0] = "Would you like a desk update?"
         speaker._confirm_playback = True
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         task = pet._speech_tasks.get("robot-01")
         assert task is not None
         await task
@@ -2435,7 +2435,7 @@ async def test_proactive_recall_fences_a_real_pending_operator_patch(
     from threading import Event
 
     from desk_robot.api import create_app
-    from desk_robot.proactive_brain import execute_extended_proactive_tool
+    from desk_robot.proactive_brain import proactive_memory_recall_receipt
 
     fleet.voice_memory_tools_enabled = True
     app = create_app(fleet)
@@ -2481,8 +2481,8 @@ async def test_proactive_recall_fences_a_real_pending_operator_patch(
         monkeypatch.setattr(store, "search", hold_old_search)
 
         async def recall(rid):
-            return await execute_extended_proactive_tool(
-                pet, rid, "memory_recall", query_hint="metronome",
+            return await proactive_memory_recall_receipt(
+                pet, rid, query_hint="metronome",
             )
 
         tasks = []

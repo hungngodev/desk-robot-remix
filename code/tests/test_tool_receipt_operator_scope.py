@@ -29,9 +29,10 @@ def _signed_headers(
     body_sha256 = hashlib.sha256(b"").hexdigest()
     message = json.dumps(
         [
-            2,
+            3,
             robot_id,
             device_id,
+            "fixture-bridge-session",
             generation,
             method.upper(),
             clean_path,
@@ -48,6 +49,7 @@ def _signed_headers(
         "X-Desk-Robot-Tool-Receipt-Id": receipt_id,
         "X-Desk-Robot-Tool-Receipt-At-Us": str(issued_us),
         "X-Desk-Robot-Tool-Receipt-Device": device_id,
+        "X-Desk-Robot-Bridge-Session": "fixture-bridge-session",
         "X-Desk-Robot-Tool-Receipt-Generation": str(generation),
         "X-Desk-Robot-Tool-Receipt-Signature": hmac.new(
             token.encode("utf-8"), message, hashlib.sha256
@@ -90,7 +92,10 @@ def test_tool_bearer_alone_cannot_promote_dashboard_read_to_voice_tool(
         # Signed Xiaozhi generation is independent of the camera/Mac epoch.
         # A valid HMAC without this authenticated live source must fail closed.
         _voice_turn_generations={robot_id: 7},
-        voice_events=SimpleNamespace(monitor_ready=True, _event_generation=11),
+        voice_events=SimpleNamespace(
+            monitor_ready=True, _event_generation=11,
+            bridge_session_id="fixture-bridge-session",
+        ),
         pet=SimpleNamespace(voice_monitor_ready=True),
         start=noop,
         close=noop,
@@ -359,7 +364,10 @@ def test_tool_receipt_hmac_v2_rejects_v1_tampered_query_and_body(
         ),
         multimodal=visual,
         _voice_turn_generations={robot_id: 7},
-        voice_events=SimpleNamespace(monitor_ready=True, _event_generation=2),
+        voice_events=SimpleNamespace(
+            monitor_ready=True, _event_generation=2,
+            bridge_session_id="fixture-bridge-session",
+        ),
         pet=SimpleNamespace(voice_monitor_ready=True),
         start=noop,
         close=noop,
@@ -367,7 +375,7 @@ def test_tool_receipt_hmac_v2_rejects_v1_tampered_query_and_body(
     tool = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
     status_path = f"/v1/robots/{robot_id}/status"
     with TestClient(create_app(settings, runtime=runtime)) as client:
-        # Legacy HMAC v1 signature must be rejected (no v1/v2 shim).
+        # Legacy HMAC v1 signature must be rejected (no old wire shim).
         issued_us = time.monotonic_ns() // 1000
         receipt_id = "a" * 32
         v1_msg = json.dumps(
@@ -380,12 +388,28 @@ def test_tool_receipt_hmac_v2_rejects_v1_tampered_query_and_body(
             "X-Desk-Robot-Tool-Receipt-Id": receipt_id,
             "X-Desk-Robot-Tool-Receipt-At-Us": str(issued_us),
             "X-Desk-Robot-Tool-Receipt-Device": "mac-01",
+            "X-Desk-Robot-Bridge-Session": "fixture-bridge-session",
             "X-Desk-Robot-Tool-Receipt-Generation": "7",
             "X-Desk-Robot-Tool-Receipt-Signature": hmac.new(
                 speech_token.encode("utf-8"), v1_msg, hashlib.sha256,
             ).hexdigest(),
         }
         assert client.get(status_path, headers={**tool, **v1_headers}).status_code == 409
+
+        # Even the previous HMAC v2 bytes with a current session header
+        # cannot authorize a contextual receipt. There is one current wire.
+        previous_message = json.dumps(
+            [2, robot_id, "mac-01", 7, "GET", status_path, "",
+             hashlib.sha256(b"").hexdigest(), issued_us, receipt_id],
+            separators=(",", ":"), ensure_ascii=True,
+        ).encode("ascii")
+        previous_headers = {
+            **v1_headers,
+            "X-Desk-Robot-Tool-Receipt-Signature": hmac.new(
+                speech_token.encode(), previous_message, hashlib.sha256,
+            ).hexdigest(),
+        }
+        assert client.get(status_path, headers={**tool, **previous_headers}).status_code == 409
 
         # Signed for empty query must reject added query parameter.
         no_query = _signed_headers(
@@ -441,9 +465,10 @@ def test_tool_receipt_hmac_v2_rejects_v1_tampered_query_and_body(
         post_receipt_id = "e" * 32
         post_msg = json.dumps(
             [
-                2,
+                3,
                 robot_id,
                 "mac-01",
+                "fixture-bridge-session",
                 7,
                 "POST",
                 look_path,
@@ -462,6 +487,7 @@ def test_tool_receipt_hmac_v2_rejects_v1_tampered_query_and_body(
             "X-Desk-Robot-Tool-Receipt-Id": post_receipt_id,
             "X-Desk-Robot-Tool-Receipt-At-Us": str(post_issued_us),
             "X-Desk-Robot-Tool-Receipt-Device": "mac-01",
+            "X-Desk-Robot-Bridge-Session": "fixture-bridge-session",
             "X-Desk-Robot-Tool-Receipt-Generation": "7",
             "X-Desk-Robot-Tool-Receipt-Signature": hmac.new(
                 speech_token.encode("utf-8"), post_msg, hashlib.sha256,

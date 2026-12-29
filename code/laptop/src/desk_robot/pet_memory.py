@@ -7,10 +7,11 @@ import sqlite3
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
+from types import EllipsisType
 from typing import Literal, Protocol, TypeAlias, TypedDict
 
 from .config import Settings
-from .memory import CameraProvenance, MemoryStore
+from .memory import CameraProvenance, MemoryStore, StoredObservation
 from .observation_policy import camera_receipt_is_current, prepare_camera_receipt
 from .sensor_event_contract import SOUND_EVENT_KINDS
 from .vision import SceneChange
@@ -54,7 +55,9 @@ class MemoryHost(Protocol):
         current_visual_epoch: Callable[[], bool],
         camera_receipt_current: Callable[[], bool],
         camera_permitted: Callable[[], bool],
-    ) -> bool: ...
+        *,
+        cue_source: str | None | EllipsisType,
+    ) -> StoredObservation | None: ...
 
 
 async def store_observation(
@@ -70,16 +73,17 @@ async def store_observation(
     camera_source_identity: tuple[int, int, int] | None = None,
     camera_received_wall_at: float | None = None,
     camera_received_continuous_at: float | None = None,
+    cue_source: str | None | EllipsisType = ...,
     now_monotonic: Callable[[], float],
     now_wall: Callable[[], float],
     continuous_now: Callable[[], float | None],
-) -> str | None:
+) -> StoredObservation | None:
     """Same text/event ID, different eyewitness provenance per local DB.
 
     Use the existing MemoryStore and its provenance validation. Never send
     JPEG/PCM to another head and never claim a peer saw this firsthand.
     Operator must explicitly enable text sharing in local settings.
-    Return the ID only for a newly admitted observation; a replay or
+    Return the original retained receipt only for a newly admitted observation; a replay or
     invalidated source must not trigger a new proactive action.
     """
     current_visual_epoch, camera_receipt_current, camera_permitted = (
@@ -121,14 +125,16 @@ async def store_observation(
             return None
         writes[event_id] = True
     try:
-        if not await host._persist_observation_eyewitness(
+        stored = await host._persist_observation_eyewitness(
             robot_id,
             change,
             receipt,
             current_visual_epoch,
             camera_receipt_current,
             camera_permitted,
-        ):
+            cue_source=cue_source,
+        )
+        if stored is None:
             return None
         if (host.settings.fleet_text_sharing_enabled
                 and host.settings.fleet_text_auto_fanout_enabled
@@ -145,7 +151,7 @@ async def store_observation(
                 camera_permitted,
             ):
                 return None
-        return event_id if writes is None or writes[event_id] else None
+        return stored if writes is None or writes[event_id] else None
     finally:
         if writes is not None:
             del writes[event_id]
@@ -255,38 +261,38 @@ async def persist_observation_eyewitness(
     camera_receipt_current: Callable[[], bool],
     camera_permitted: Callable[[], bool],
     *,
+    cue_source: str | None | EllipsisType,
     stored_change_event_ids: OrderedDict[tuple[str, int], str] | None = None,
-) -> bool:
+) -> StoredObservation | None:
     event_id, observed_at, camera_provenance = receipt
 
-    def persist_eyewitness() -> bool:
+    def persist_eyewitness() -> StoredObservation | None:
         # Cancelling an await never cancels the SQLite worker. Retraction
         # must be owned by that worker if visual consent was withdrawn.
         if not current_visual_epoch() or not camera_receipt_current():
-            return False
-        inserted = host.memory.remember(
+            return None
+        inserted = host.memory.remember_observation(
             robot_id,
             event_id,
             change.description,
             kind=change.kind,
-            source_robot=robot_id,
-            witnessed=True,
             observed_at=observed_at,
             confidence=change.confidence,
             camera_provenance=camera_provenance,
+            cue_source=cue_source,
         )
         if (inserted and (not current_visual_epoch()
                 or not camera_receipt_current()
                 or not camera_permitted())):
             host.memory.forget_episode(robot_id, event_id)
-            return False
+            return None
         return inserted
 
     inserted = await asyncio.to_thread(persist_eyewitness)
     if not inserted:
         # A late revoked observation or duplicate cannot be shared just
         # because camera consent changed back before this await resumed.
-        return False
+        return None
     if (not current_visual_epoch()
             or not camera_permitted()):
         if inserted:
@@ -296,11 +302,11 @@ async def persist_observation_eyewitness(
             await asyncio.to_thread(
                 host.memory.forget_episode, robot_id, event_id,
             )
-        return False
+        return None
     record_stored_change_event_id(
         stored_change_event_ids, robot_id, change, event_id,
     )
-    return True
+    return inserted
 
 
 def record_stored_change_event_id(

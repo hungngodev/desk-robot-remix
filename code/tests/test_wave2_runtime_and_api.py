@@ -55,9 +55,10 @@ def _signed_headers(
     body_sha256 = hashlib.sha256(body).hexdigest()
     message = json.dumps(
         [
-            2,
+            3,
             robot_id,
             device_id,
+            "fixture-bridge-session",
             generation,
             method.upper(),
             clean_path,
@@ -74,6 +75,7 @@ def _signed_headers(
         "X-Desk-Robot-Tool-Receipt-Id": receipt_id,
         "X-Desk-Robot-Tool-Receipt-At-Us": str(issued_us),
         "X-Desk-Robot-Tool-Receipt-Device": device_id,
+        "X-Desk-Robot-Bridge-Session": "fixture-bridge-session",
         "X-Desk-Robot-Tool-Receipt-Generation": str(generation),
         "X-Desk-Robot-Tool-Receipt-Signature": hmac.new(
             token.encode("utf-8"), message, hashlib.sha256,
@@ -118,7 +120,10 @@ def _receipt_app_setup(settings, monkeypatch, *, clock=None):
         ),
         multimodal=visual,
         _voice_turn_generations={robot_id: 7},
-        voice_events=SimpleNamespace(monitor_ready=True, _event_generation=11),
+        voice_events=SimpleNamespace(
+            monitor_ready=True, _event_generation=11,
+            bridge_session_id="fixture-bridge-session",
+        ),
         pet=SimpleNamespace(voice_monitor_ready=True),
         start=noop,
         close=noop,
@@ -269,6 +274,7 @@ def test_tool_receipt_uses_monotonic_clock_immune_to_wall_steps(
 
     # Load desk_robot_tools helper with stub bridge/plugins dependencies to verify signer clock.
     bridge_stub = types.ModuleType("desk_robot_bridge")
+    bridge_stub.BRIDGE_SESSION_ID = "fixture-bridge-session"
     bridge_stub.connections = {}
     bridge_stub.robot_for_device = lambda _d: "robot-01"
     plugins_pkg = types.ModuleType("plugins_func")
@@ -289,10 +295,11 @@ def test_tool_receipt_uses_monotonic_clock_immune_to_wall_steps(
 
     with TestClient(app) as client:
         # 1. Large forward wall-clock step between issue and verify still succeeds.
-        hdrs1 = tools_mod._receipt_headers(
+        hdrs1 = tools_mod.tool_receipt_headers(
             speech_token,
             robot_id,
             "mac-01",
+            bridge_stub.BRIDGE_SESSION_ID,
             7,
             "GET",
             url,

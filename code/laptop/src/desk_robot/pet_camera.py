@@ -9,6 +9,7 @@ from typing import Any, Protocol, TypeAlias
 
 from .config import Settings
 from .expression_policy import model_mood_event, reserve_face_cue
+from .memory import StoredObservation
 from .operations import bounded_head_reply
 from .transport import HeadError
 from .vision import OllamaScene, SceneChange, VisualChangeGate
@@ -105,7 +106,8 @@ class CameraObserverHost(Protocol):
         camera_source_identity: tuple[int, int, int] | None = None,
         camera_received_wall_at: float | None = None,
         camera_received_continuous_at: float | None = None,
-    ) -> str | None: ...
+        source_head: object | None = None,
+    ) -> StoredObservation | None: ...
     async def _cue_person_face(
         self,
         robot_id: str,
@@ -135,7 +137,7 @@ class CameraObserverHost(Protocol):
         camera_episode_id: str | None = None,
         camera_region_key: str = "",
         person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None = None,
-        observation_event_id: str | None = None,
+        observation: StoredObservation | None = None,
         source_head: object | None = None,
     ) -> bool: ...
     def _schedule_face_cue(
@@ -482,7 +484,7 @@ async def observe_camera_loop(
                         and (host.settings.mode != "hardware"
                              or host.settings.voice_vision_tools_enabled)
                         and not host._human_active_in_fleet(now_monotonic())):
-                    episode_id = await host._store_observation(
+                    stored = await host._store_observation(
                         robot_id,
                         change,
                         camera_derived=True,
@@ -493,12 +495,14 @@ async def observe_camera_loop(
                         camera_source_identity=camera_identity,
                         camera_received_wall_at=camera_wall,
                         camera_received_continuous_at=camera_cont,
+                        source_head=source_head,
                     )
-                    if not episode_id:
+                    if stored is None:
                         state.stale_camera_events += 1
                         state.suppressed += 1
                         state.last_initiative_suppression = "camera_receipt_not_admitted"
                         continue
+                    episode_id = stored.event_id
                     if (not current_camera_grant()
                             or not host._camera_generation_current(robot_id, hub_generation)):
                         state.stale_camera_events += 1
@@ -558,7 +562,7 @@ async def observe_camera_loop(
                             camera_episode_id=episode_id,
                             camera_region_key=camera_region_key,
                             person_cue_fallback=person_cue,
-                            observation_event_id=episode_id, source_head=source_head,
+                            observation=stored, source_head=source_head,
                         )
                         if person_cue is not None and not started_proactive:
                             host._schedule_face_cue(robot_id, person_cue)

@@ -172,11 +172,12 @@ async def test_distinct_saved_project_roots_survive_reopen_and_forget_together(
     first, second, other = "Paper stars", "Block sorting", "Tea experiment"
     combined = f"Promote both saved ideas {first} and {second} into separate projects."
     independent = f"Promote the separate {other} idea into its own project."
-    roots, observed = {}, []
+    roots, observed, requests = {}, [], []
 
     def model(request):
         payload = json.loads(request.content)
         context = json.loads(payload["messages"][-1]["content"])
+        requests.append(context["text"])
         if context.get("tool_results"):
             observed.append(context["tool_results"])
             return httpx.Response(200, json={"message": {"content": ""}})
@@ -214,10 +215,12 @@ async def test_distinct_saved_project_roots_survive_reopen_and_forget_together(
         forgotten = await post(api + "/forget", {"event_ids": ["two-roots"]})
         assert await projects() == [unrelated]
 
-    async with _authorized_project_session(tmp_path, token, model) as (_, _, ask, projects):
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, ask, projects):
+        before = len(requests), rt.pet.turn_states["robot-01"].generation
         late = await ask("two-roots", combined)
-        assert all(not r["ok"] and r["error"] == "Source event was forgotten"
-                   for r in late["tool_results"])
+        assert late["action"] == "silence" and not late["text"] and not late["tool_results"]
+        assert before == (len(requests), rt.pet.turn_states["robot-01"].generation)
+        assert not rt.conversation.speaker.spoken
         assert await projects() == [unrelated]
 
     assert len(original) == 2
@@ -428,15 +431,14 @@ async def test_rootless_project_creation_receipts_keep_source_identity_truthful(
         assert await projects("robot-02") == [peer]
 
     async with _authorized_project_session(tmp_path, token, model, two_pets=two_pets) as (
-        _,
+        rt,
         _,
         ask,
         projects,
     ):
+        before = len(requests), rt.pet.turn_states["robot-01"].generation
         late = await ask(source, pair)
-        assert all(
-            not r["ok"] and r["error"] == "Source event was forgotten" and not r["data"]
-            for r in late["tool_results"]
-        )
-        assert late["text"] == "No new project was created."
+        assert late["action"] == "silence" and not late["text"] and not late["tool_results"]
+        assert before == (len(requests), rt.pet.turn_states["robot-01"].generation)
+        assert not rt.conversation.speaker.spoken
         assert await projects() == [other] and await projects("robot-02") == [peer]

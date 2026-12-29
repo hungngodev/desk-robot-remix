@@ -3,6 +3,7 @@
 import asyncio
 import sqlite3
 import threading
+from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import create_autospec
 
@@ -32,9 +33,11 @@ def route_app():
     conversation = create_autospec(Conversation, instance=True)
     hub = create_autospec(CameraFrameHub, instance=True)
     attention = create_autospec(AttentionLedger, instance=True)
+    admission = MemoryAdmissionController()
     app.state.runtime = SimpleNamespace(
         memory=memory, conversation=conversation,
         multimodal=SimpleNamespace(hub=hub), attention=attention,
+        memory_admission=admission,
     )
     settings = SimpleNamespace(
         robots=[SimpleNamespace(id="robot-01"), SimpleNamespace(id="robot-02")],
@@ -48,7 +51,64 @@ def route_app():
         app, settings, operator=operator,
         apply_mutation=create_memory_mutation_owner(app, settings),
     )
-    return app, memory, conversation, hub, attention
+    try:
+        yield app, memory, conversation, hub, attention
+    finally:
+        admission.close()
+
+
+@pytest.mark.asyncio
+async def test_injected_runtime_without_required_owner_cannot_write_memory(
+    settings, tokens, tmp_path, monkeypatch,
+):
+    # A missing required controller is only a deliberately injected test
+    # runtime, not an alternate production storage owner.
+    robot_ids = [robot.id for robot in settings.robots]
+    robot_id = robot_ids[0]
+    memory = MemoryStore(tmp_path / "no-owner-private", robot_ids)
+    slot = "favorite_color"
+    assert memory.set_core_fact(robot_id, slot, "original")
+    reserve = memory.reserve_core_fact_mutation
+    mutate = memory.set_core_fact
+    calls, invalidations = [], []
+
+    def observe_reserve(*args, **kwargs):
+        calls.append("reserve")
+        return reserve(*args, **kwargs)
+
+    def observe_mutate(*args, **kwargs):
+        calls.append("mutate")
+        return mutate(*args, **kwargs)
+
+    monkeypatch.setattr(memory, "reserve_core_fact_mutation", observe_reserve)
+    monkeypatch.setattr(memory, "set_core_fact", observe_mutate)
+
+    async def noop():
+        pass
+
+    runtime = SimpleNamespace(
+        memory=memory, start=noop, close=noop,
+        conversation=SimpleNamespace(invalidate_private_memory=invalidations.append),
+    )
+    app = create_app(settings, runtime=runtime)
+    path = f"/v1/pet/{robot_id}/core-memory/{slot}"
+    auth = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app, raise_app_exceptions=False),
+        base_url="http://127.0.0.1", trust_env=False,
+    ) as client:
+        denied = await client.put(path, json={"value": "unauthorized"})
+        assert denied.status_code == 401
+        wrong_token = await client.put(path, headers={
+            "Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"],
+        }, json={"value": "unauthorized"})
+        assert wrong_token.status_code == 403
+        result = await client.put(path, headers=auth, json={"value": "new"})
+        assert not app.state._has_pending_memory_mutations()
+        assert result.status_code == 503, (result.status_code, calls)
+        assert result.json() == {"detail": "Runtime unavailable"}
+        assert calls == invalidations == []
+        assert memory.core_facts(robot_id)[0].value == "original"
 
 
 OPERATIONS = [
@@ -61,6 +121,59 @@ OPERATIONS = [
     ("DELETE", "memories/event_a", None,
      "reserve_episode_mutation", "forget_episode", EpisodeMemoryMutationSuperseded),
 ]
+
+
+@pytest.mark.parametrize("method,path,body", [row[:3] for row in OPERATIONS])
+@pytest.mark.parametrize("failure", ["locked", "notadb"])
+def test_operator_mutation_reports_real_storage_unavailable(
+    settings, tokens, method, path, body, failure,
+):
+    robot = settings.robots[0].id
+    prefix = f"/v1/pet/{robot}"
+    auth = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    with TestClient(create_app(settings), headers=auth, raise_server_exceptions=False) as client:
+        runtime = client.app.state.runtime
+        memory = runtime.memory
+        assert memory.remember(
+            robot, "event_a", "Original notebook description", source_robot=robot,
+            kind="object", witnessed=True,
+        )
+        assert memory.set_core_fact(robot, "favorite_color", "blue")
+        read_path = prefix + "/" + path.split("/", 1)[0]
+        before = client.get(read_path).raise_for_status().json()
+        database = memory.root / f"{robot}.sqlite3"
+        if failure == "locked":
+            # The actual mutation worker gets SQLite's real busy timeout.
+            with closing(sqlite3.connect(database)) as lock:
+                lock.execute("BEGIN IMMEDIATE")
+                try:
+                    rejected = client.request(method, f"{prefix}/{path}", json=body)
+                finally:
+                    lock.rollback()
+        else:
+            parked = database.with_suffix(".parked")
+            database.rename(parked)
+            try:
+                database.touch(mode=0o600, exist_ok=False)
+                contents = b"Not a SQLite database" * 1024
+                database.write_bytes(contents)
+                with pytest.raises(sqlite3.DatabaseError) as storage_error:
+                    memory.recent(robot)
+                assert storage_error.value.sqlite_errorcode == sqlite3.SQLITE_NOTADB
+                rejected = client.request(method, f"{prefix}/{path}", json=body)
+                assert database.read_bytes() == contents
+            finally:
+                parked.replace(database)
+
+        assert not client.app.state._has_pending_memory_mutations(robot)
+        assert client.get(read_path).raise_for_status().json() == before
+        accepted = client.request(method, f"{prefix}/{path}", json=body)
+        assert accepted.status_code == 200
+        flag = {"PUT": "changed", "PATCH": "corrected", "DELETE": "removed"}[method]
+        assert accepted.json()[flag] is True
+        assert client.get(read_path).raise_for_status().json() != before
+        assert rejected.status_code == 503
+        assert rejected.json() == {"detail": "Local memory unavailable"}
 
 
 @pytest.mark.parametrize("method,path,body,reserve", [row[:4] for row in OPERATIONS])
@@ -123,9 +236,16 @@ def test_operator_mutation_reports_missing_database(
             assert after["core_facts"][0]["value"] == body["value"]
 
 
-@pytest.mark.parametrize("after_commit", [False, True])
-def test_other_operator_mutation_errors_are_not_database_missing(
-    settings, tokens, monkeypatch, after_commit,
+@pytest.mark.parametrize(("after_commit", "error", "status"), [
+    (False, sqlite3.OperationalError, 503),
+    (False, OSError, 503),
+    (False, sqlite3.ProgrammingError, 500),
+    (False, sqlite3.DatabaseError, 500),
+    (False, RuntimeError, 500),
+    (True, OSError, 500),
+])
+def test_operator_mutation_classifies_storage_errors_not_invalidator_errors(
+    settings, tokens, monkeypatch, after_commit, error, status,
 ):
     robot = settings.robots[0].id
     path = f"/v1/pet/{robot}/memories"
@@ -138,16 +258,18 @@ def test_other_operator_mutation_errors_are_not_database_missing(
         )
 
         def fail(*args, **kwargs):
-            if after_commit:
-                raise OSError("Unexpected invalidator error")
-            raise sqlite3.OperationalError("unexpected SQL error")
+            raise error("private backend /local/pet.db")
 
         if after_commit:
             monkeypatch.setattr(runtime.pet, "discard_camera_episode", fail)
         else:
             monkeypatch.setattr(runtime.memory, "reserve_episode_mutation", fail)
         response = client.patch(path + "/event_a", json={"summary": "Corrected text"})
-        assert response.status_code == 500
+        assert response.status_code == status
+        if status == 503:
+            assert response.json() == {"detail": "Local memory unavailable"}
+        else:
+            assert response.text == "Internal Server Error"
         assert not client.app.state._has_pending_memory_mutations(robot)
         record = client.get(path).json()["records"][0]
         assert record["summary"] == (

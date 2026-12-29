@@ -680,10 +680,11 @@ def _add_pet_subparser(sub: argparse._SubParsersAction) -> None:
         help="List, add, or dismiss short-lived local ideas",
     )
     ideas_cmd.add_argument("robot")
-    ideas_cmd.add_argument("--add", default=None)
+    idea_action = ideas_cmd.add_mutually_exclusive_group()
+    idea_action.add_argument("--add")
+    idea_action.add_argument("--dismiss")
     ideas_cmd.add_argument("--tag", action="append", default=[])
     ideas_cmd.add_argument("--ttl-s", type=float, default=3600.0)
-    ideas_cmd.add_argument("--dismiss", default=None)
     habits_cmd = pet_sub.add_parser(
         "habits", parents=[json_parent],
         help="List or set learned habits for a pet",

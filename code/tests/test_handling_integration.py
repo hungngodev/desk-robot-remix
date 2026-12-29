@@ -143,7 +143,7 @@ async def test_repeated_tilts_stop_suppressing_activity_after_sleep(tmp_path, fl
         clock[0] += 0.1
         last = clock[1]
         clock[1] = last + 899.999
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert state.last_activity_decision == "consider"
         await pet._speech_task
         pet._speak.assert_awaited_once()

@@ -8,12 +8,13 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from desk_robot.api import _tool_receipt_message, create_app
+from desk_robot.api import create_app
 from desk_robot.config import RobotConfig, Settings
 from desk_robot.conversation import Conversation
 from desk_robot.memory import MemoryStore
 from desk_robot.pet import PetController
 from desk_robot.proactive_brain import BrainDecision
+from desk_robot.realtime_omni_protocol import tool_receipt_message
 from desk_robot.simulator import SimulatedHead, SimulatedScene, SimulatedSpeaker
 from desk_robot.transport import HttpHead
 
@@ -27,8 +28,9 @@ def _normal_turn_headers(settings, tokens, speech_token, route, body):
         return {"Authorization": "Bearer " + tokens[settings.coordinator_token_env]}
     issued_us = time.monotonic_ns() // 1000
     receipt_id = "a" * 32
-    message = _tool_receipt_message(
-        _ROBOT, _DEVICE, _VOICE_GENERATION, "POST", f"/v1/pet/{_ROBOT}/{route}", "",
+    message = tool_receipt_message(
+        _ROBOT, _DEVICE, "fixture-bridge-session",
+        _VOICE_GENERATION, "POST", f"/v1/pet/{_ROBOT}/{route}", "",
         hashlib.sha256(body).hexdigest(), issued_us, receipt_id,
     )
     return {
@@ -37,6 +39,7 @@ def _normal_turn_headers(settings, tokens, speech_token, route, body):
         "X-Desk-Robot-Tool-Receipt-Id": receipt_id,
         "X-Desk-Robot-Tool-Receipt-At-Us": str(issued_us),
         "X-Desk-Robot-Tool-Receipt-Device": _DEVICE,
+        "X-Desk-Robot-Bridge-Session": "fixture-bridge-session",
         "X-Desk-Robot-Tool-Receipt-Generation": str(_VOICE_GENERATION),
         "X-Desk-Robot-Tool-Receipt-Signature": hmac.new(
             speech_token.encode(), message, hashlib.sha256,
@@ -85,7 +88,10 @@ async def test_human_turn_reaches_planner_with_only_supported_listening_face(
         runtime = SimpleNamespace(
             settings=settings, pet=pet, memory=memory,
             multimodal=SimpleNamespace(_turn_epoch={_ROBOT: 4}),
-            voice_events=SimpleNamespace(monitor_ready=True, _event_generation=1),
+            voice_events=SimpleNamespace(
+                monitor_ready=True, _event_generation=1,
+                bridge_session_id="fixture-bridge-session",
+            ),
             _voice_turn_generations={_ROBOT: _VOICE_GENERATION},
             close=pet.close,
         )

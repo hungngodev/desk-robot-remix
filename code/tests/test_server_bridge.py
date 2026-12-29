@@ -22,6 +22,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 @pytest.fixture
 def bridge(monkeypatch):
+    from desk_robot import realtime_omni_protocol as wire_protocol
+
+    monkeypatch.setitem(sys.modules, "desk_robot_omni_wire", wire_protocol)
     monkeypatch.syspath_prepend(str(ROOT / "laptop/server/overlay"))
     # Legacy bridge tests provide a native adapter explicitly when they need one.
     monkeypatch.setitem(sys.modules, "desk_robot_native_omni", None)
@@ -4743,6 +4746,7 @@ async def test_alternate_coordinator_port_routes_tools_and_native_omni_without_8
         cancel_event = asyncio.Event()
         fake_bridge = SimpleNamespace(
             connections={},
+            BRIDGE_SESSION_ID="fixture-bridge-session",
             voice_turn_generation={"mac-01": 1},
             tool_turn_cancel_event=lambda _dev: cancel_event,
             robot_for_device=lambda dev: "robot-01" if dev == "mac-01" else None,

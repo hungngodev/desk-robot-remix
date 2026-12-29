@@ -5,6 +5,7 @@ import httpx
 import pytest
 from desk_robot.aux import ina226_monitor_warning, validate_aux
 from desk_robot.transport import HeadError, HttpHead
+from desk_robot.virtual_desk import VirtualDeskHead, VirtualDeskWorld
 
 
 def sample(robot="robot-01"):
@@ -300,17 +301,29 @@ def test_decoupled_per_channel_force_validity_and_cross_channel_isolation():
             validate_aux(bad, "robot-01")
 
 
-async def test_authenticated_head_aux_rejects_wrong_source(settings, tokens):
+@pytest.mark.parametrize("virtual", [False, True], ids=["wroom", "virtual"])
+async def test_authenticated_head_aux_rejects_wrong_source(settings, tokens, virtual):
     requests = []
+    robot_id = settings.robots[0].id
+    payload = (
+        await VirtualDeskHead(robot_id, VirtualDeskWorld()).aux_status()
+        if virtual else sample(robot_id)
+    )
+    # The shared raw validator still supports an actual virtual producer.
+    assert validate_aux(payload, robot_id)["pulse"]["valid"]
 
     def handler(request):
         requests.append(request)
-        return httpx.Response(200, json=sample())
+        return httpx.Response(200, json=payload)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         head = HttpHead(settings.robots[0], client)
-        result = await head.aux_status()
-        assert result["pulse"]["valid"]
+        if virtual:
+            assert payload["provenance_source"] == "virtual"
+            with pytest.raises(HeadError, match="Auxiliary telemetry source mismatch"):
+                await head.aux_status()
+        else:
+            assert (await head.aux_status())["pulse"]["valid"]
         assert [r.url.path for r in requests] == ["/api/aux"]
 
 

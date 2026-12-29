@@ -911,6 +911,9 @@ async def test_b03_end_to_end_pet_to_bridge_decoder_claim_deadline(
     )
     bridge = importlib.util.module_from_spec(bridge_spec)
     monkeypatch.setitem(sys.modules, "desk_robot_bridge", bridge)
+    from desk_robot import realtime_omni_protocol as wire_protocol
+
+    monkeypatch.setitem(sys.modules, "desk_robot_omni_wire", wire_protocol)
     bridge_spec.loader.exec_module(bridge)
 
     omni_spec = importlib.util.spec_from_file_location(

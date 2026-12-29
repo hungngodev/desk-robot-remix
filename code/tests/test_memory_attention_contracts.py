@@ -18,7 +18,7 @@ from desk_robot.brain_context import (
 )
 from desk_robot.config import Settings
 from desk_robot.memory import MemoryStore, _rank_search_rows
-from desk_robot.memory_worker import OptionalMemoryWriter
+from desk_robot.memory_worker import MemoryAdmissionController
 
 # --- Merged from test_attention_pickup_context.py ---
 
@@ -384,8 +384,12 @@ def test_tool_format_rejects_unknown_or_empty_evidence(kind, content):
 
 @pytest.mark.asyncio
 async def test_detached_mutation_failure_is_reported_without_private_detail(monkeypatch):
+    from desk_robot.memory_worker import MemoryAdmissionController
+
+    admission = MemoryAdmissionController()
     runner = _create_memory_mutation_runner(
         SimpleNamespace(robots=[SimpleNamespace(id="robot-01")]),
+        admission_getter=lambda: admission,
     )
     entered, release = Event(), Event()
     reported = asyncio.Event()
@@ -421,6 +425,8 @@ async def test_detached_mutation_failure_is_reported_without_private_detail(monk
         if not request.done():
             request.cancel()
             await asyncio.gather(request, return_exceptions=True)
+        await admission.seal_and_drain(extra_drain=runner.drain_pending)
+        admission.close()
 
 
 # --- Merged from test_memory_fixture_isolation.py ---
@@ -520,8 +526,15 @@ def test_rollback_journal_remains_usable_on_older_runtime(tmp_path, monkeypatch)
 
 # --- Merged from test_memory_worker.py ---
 
+# These noncoalescable test writes use the actual optional admission owner.
+_OPTIONAL = dict(
+    request_id="write", robot_id="robot-01", source="peer_conversation",
+    kind="own_utterance", consent_epoch=0, observed_at=0.0, coalescable=False,
+)
+
+
 def test_stop_iteration_write_failure_is_sanitized_and_pool_reusable():
-    writer = OptionalMemoryWriter(1)
+    writer = MemoryAdmissionController(optional_workers=1)
     entered, release = Event(), Event()
 
     def write():
@@ -533,7 +546,7 @@ def test_stop_iteration_write_failure_is_sanitized_and_pool_reusable():
         loop_errors = []
         loop = asyncio.get_running_loop()
         loop.set_exception_handler(lambda _, context: loop_errors.append(context))
-        task = asyncio.create_task(writer.run(write))
+        task = asyncio.create_task(writer.submit_optional(write=write, **_OPTIONAL))
         drain = None
         try:
             assert await asyncio.to_thread(entered.wait, 1)
@@ -549,7 +562,16 @@ def test_stop_iteration_write_failure_is_sanitized_and_pool_reusable():
             assert failure.value.__cause__ is None
             await asyncio.wait_for(drain, 1)
             assert not writer.has_pending()
-            await writer.run(lambda: None)
+            assert (await writer.submit_optional(write=lambda: None, **_OPTIONAL)).committed
+            failed = await writer.submit_required(
+                request_id="required-write", robot_id="robot-01", write=write,
+            )
+            assert not failed.committed and failed.error == "ValueError"
+            assert "private memory payload" not in repr(failed)
+            retry = await writer.submit_required(
+                request_id="required-write", robot_id="robot-01", write=lambda: None,
+            )
+            assert retry.committed and retry.error is None
             assert not loop_errors
         finally:
             release.set()

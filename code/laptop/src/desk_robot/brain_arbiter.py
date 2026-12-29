@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -1031,15 +1031,13 @@ def speech_claim_violates_receipt(
 def power_claim_receipts(
     text: str,
     attempts: Sequence[tuple[str, Mapping[str, object] | None]],
-    *,
-    current: Callable[[Mapping[str, object], int], bool],
 ) -> tuple[tuple[tuple[int, Mapping[str, object]], ...], Mapping[str, object] | None] | None:
-    """Resolve spoken measurements to their actual owners, in acquisition order.
+    """Match spoken measurements to their newest validated, unsuperseded owners.
 
-    Find each newest validated field BEFORE checking its latest source attempt
-    and clock. A failed, missing-field or expired superseding reading must not
-    revive an older conflicting value. Return the percentage owner separately
-    for the existing qualitative charge grant.
+    A failed or missing-field superseding reading cannot revive an older value.
+    Callers must independently confirm these matched owners' freshness before
+    speech; matching a number is not authority to present it as current.
+    Return the percentage owner for the existing qualitative charge grant.
     """
     bounds: list[float | None] = [None, None, None]
     owners: list[tuple[str, int, Mapping[str, object]] | None] = [None, None, None]
@@ -1052,9 +1050,7 @@ def power_claim_receipts(
             if value is not None:
                 bounds[i], owners[i] = value, (target, attempt, receipt)
     for i, owner in enumerate(owners):
-        if owner is not None and (
-            latest[owner[0]] != owner[1] or not current(owner[2], i)
-        ):
+        if owner is not None and latest[owner[0]] != owner[1]:
             bounds[i], owners[i] = None, None
     fields = _speech_claim_fields(text, bounds, require_all_percentages=False)
     if fields is None:

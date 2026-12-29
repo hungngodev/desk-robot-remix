@@ -8,11 +8,11 @@ Build one pet that can follow a changing conversation while it sees, thinks, mov
 
 **Design decision for every phase.** Build on the best maintained work we can verify. Spend custom engineering on the experience that emerges when conversation, memory, vision and the body work together. In the keys example, the useful improvement is that Pip can keep listening while it looks, change its mind when corrected and revisit an unfinished search without repeating an old action.
 
-**Start here** — [One pet across bodies](#what-stays-the-same-when-the-body-changes) · [Review an interaction](#reviewing-a-selected-interaction) · [Pip’s projects](#interests-and-projects) · [A week with Pip](#a-week-with-one-pet) · [Try the storyboard](./pip-storyboard.html) · [Current gaps](#what-needs-work-on-this-revision) · [How to choose what to reuse](#how-to-choose-what-to-reuse) · [Branch comparison](#starting-point) · [Open PRs](#open-prs-to-check-before-coding) · [65 implementation steps](#implementation-and-testing-roadmap) · [First launch](#first-run-after-the-launch-work-lands) · [15 session tests](#whole-session-scenarios) · [Local verification](#local-verification-and-ci)
+**Start here** — [One pet across bodies](#what-stays-the-same-when-the-body-changes) · [Review an interaction](#reviewing-a-selected-interaction) · [Pip’s projects](#interests-and-projects) · [A week with Pip](#a-week-with-one-pet) · [Try the storyboard](./pip-storyboard.html) · [Current gaps](#what-needs-work-on-this-revision) · [How to choose what to reuse](#how-to-choose-what-to-reuse) · [Branch comparison](#starting-point) · [Open PRs](#open-prs-to-check-before-coding) · [65 implementation steps](#implementation-and-testing-roadmap) · [First launch](#first-run-with-one-virtual-pet) · [15 session tests](#whole-session-scenarios) · [Local verification](#local-verification-and-ci)
 
 ## Implementation checkpoint
 
-The [current signal flow](./BRAIN.md#what-pip-can-tell-from-a-tap-a-sound-and-two-images) describes how a tool answer reaches Pip. [Launch one virtual pet](#first-run-after-the-launch-work-lands) or [run the deterministic suites](#local-verification-and-ci). The original review below is a historical comparison. Its open PR list and proposed interfaces describe that earlier revision.
+The [current signal flow](./BRAIN.md#what-pip-can-tell-from-a-tap-a-sound-and-two-images) describes how a tool answer reaches Pip. [Launch one virtual pet](#first-run-with-one-virtual-pet) or [run the deterministic suites](#local-verification-and-ci). The original review below is a historical comparison. Its open PR list and proposed interfaces describe that earlier revision.
 
 | What to exercise | Executable examples | What the examples leave open |
 | --- | --- | --- |

@@ -36,6 +36,7 @@ from desk_robot.proactive_brain import (
     TOOL_SCHEMAS,
     BrainDecision,
     InteractionTurn,
+    TargetReference,
     ToolCall,
 )
 from desk_robot.simulator import SimulatedChat, SimulatedHead, SimulatedScene, SimulatedSpeaker
@@ -388,7 +389,9 @@ async def test_all_six_active_tools_real_contracts(tmp_path):
     )
     registry = pet._build_active_tool_registry("robot-01")
     ts = pet.turn_states["robot-01"]
-    snap = ts.advance(priority=PRIORITY_HUMAN_SPEECH, active_target="mug")
+    snap = ts.advance(
+        priority=PRIORITY_HUMAN_SPEECH, active_target=TargetReference("mug", "fixture-target"),
+    )
     turn = InteractionTurn(
         robot_id="robot-01", turn_generation=snap.value, role="human",
         text="Check everything", active_target="mug", is_directed=True,
@@ -414,7 +417,7 @@ async def test_all_six_active_tools_real_contracts(tmp_path):
 
     # 2. recall 2-step search -> read
     search_res = await _call(
-        ToolCall("t-rec-s", "recall", {"op": "search", "query": "blue mug", "limit": 3}),
+        ToolCall("t-rec-s", "recall", {"op": "search", "query": "blue mug"}),
     )
     assert search_res.ok
     matched_ids = [m["event_id"] for m in search_res.data["memories"]]
@@ -604,6 +607,9 @@ async def test_per_device_speaker_locks_isolate_concurrent_devices(tmp_path, mon
 
     bridge = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, bridge)
+    from desk_robot import realtime_omni_protocol as wire_protocol
+
+    monkeypatch.setitem(sys.modules, "desk_robot_omni_wire", wire_protocol)
     spec.loader.exec_module(bridge)
     ba = bridge.speaker_lock_for("dev-01")
     bb = bridge.speaker_lock_for("dev-02")
@@ -1417,7 +1423,8 @@ async def test_voice_turn_route_auth_scope_and_bridge_forwarding(tmp_path, monke
         issued_us = _time.monotonic_ns() // 1000
         body_sha = hashlib.sha256(raw_body).hexdigest()
         msg = json.dumps(
-            [2, robot_id, device_id, generation, "POST", path, "", body_sha, issued_us, receipt_id],
+            [3, robot_id, device_id, "fixture-bridge-session", generation,
+             "POST", path, "", body_sha, issued_us, receipt_id],
             separators=(",", ":"),
             ensure_ascii=True,
         ).encode("ascii")
@@ -1429,6 +1436,7 @@ async def test_voice_turn_route_auth_scope_and_bridge_forwarding(tmp_path, monke
             "X-Desk-Robot-Tool-Receipt-Id": receipt_id,
             "X-Desk-Robot-Tool-Receipt-At-Us": str(issued_us),
             "X-Desk-Robot-Tool-Receipt-Device": device_id,
+            "X-Desk-Robot-Bridge-Session": "fixture-bridge-session",
             "X-Desk-Robot-Tool-Receipt-Generation": str(generation),
             "X-Desk-Robot-Tool-Receipt-Signature": sig,
         }
@@ -1447,7 +1455,10 @@ async def test_voice_turn_route_auth_scope_and_bridge_forwarding(tmp_path, monke
             close=_noop_close,
         )
         rt._voice_turn_generations = {"robot-01": 7, "robot-02": 0}
-        rt.voice_events = SimpleNamespace(monitor_ready=True, _event_generation=1)
+        rt.voice_events = SimpleNamespace(
+            monitor_ready=True, _event_generation=1,
+            bridge_session_id="fixture-bridge-session",
+        )
         body_bytes = json.dumps(
             {"text": "Hello Mochi", "active_target": "mug"},
             separators=(",", ":"),
@@ -1517,6 +1528,9 @@ async def test_voice_turn_route_auth_scope_and_bridge_forwarding(tmp_path, monke
     )
     bridge = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, bridge)
+    from desk_robot import realtime_omni_protocol as wire_protocol
+
+    monkeypatch.setitem(sys.modules, "desk_robot_omni_wire", wire_protocol)
     spec.loader.exec_module(bridge)
 
     bridge_src = (CODE / "laptop/server/overlay/desk_robot_bridge.py").read_text(encoding="utf-8")

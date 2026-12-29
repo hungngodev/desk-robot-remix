@@ -15,7 +15,7 @@ import httpx
 import pytest
 from desk_robot.api import create_app
 from desk_robot.conversation import Conversation, KokoroHeadSpeaker
-from desk_robot.memory import CameraProvenance, MemoryStore
+from desk_robot.memory import CameraProvenance, MemoryStore, StoredObservation
 from desk_robot.multimodal import CameraFrameHub
 from desk_robot.pet import PetController, ProactiveEvidence, _initiative_evidence
 from desk_robot.pet_brain import ProactiveTurnContext
@@ -311,7 +311,7 @@ async def test_scheduled_quiet_hours_gate_all_five_but_allow_requested_speech(
         pet.states[robot_id].enabled = True
     await pet.set_quiet(ids[0], True)
     try:
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is None
         assert all(pet.status(i)["quiet_hours_active"] for i in ids)
         assert all(pet.status(i)["quiet"] for i in ids)
@@ -354,7 +354,7 @@ async def test_scheduled_quiet_cancels_pending_optional_model_at_boundary(
     )
     pet.start(ids[0])
     try:
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         await asyncio.wait_for(entered.wait(), timeout=2)
         clock[0] = time.strptime("22:00", "%H:%M")
         await wait_for(lambda: pet._speech_task is None or pet._speech_task.done())
@@ -480,7 +480,7 @@ async def test_idle_plan_yields_to_waiting_tap_only_before_send(fleet, tmp_path,
     state = pet.states[robot_id]
     state.enabled, state.generation = True, 1
     try:
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         await asyncio.wait_for(entered.wait(), timeout=2)
         if phase != "no_tap":
             await pet._remember_touch(robot_id, 1, "touch_tap", "Someone tapped me")
@@ -540,14 +540,14 @@ async def test_activity_reconsideration_round_robins_enabled_pets_with_one_speak
     pet.start("robot-01")
     pet.start("robot-02")
 
-    pet._reconsider_activity()
+    await pet._reconsider_activity()
     await wait_for(lambda: len(speaker.spoken) == 1)
     # Audio transmission is observed BEFORE the prior activity releases
     # the one shared speech lease. Await its owner, not only the output.
     await wait_for(
         lambda: pet._speech_task is None or pet._speech_task.done(),
     )
-    pet._reconsider_activity()
+    await pet._reconsider_activity()
     await wait_for(lambda: len(speaker.spoken) == 2)
 
     assert [robot_id for robot_id, _ in speaker.spoken] == [
@@ -605,7 +605,7 @@ async def test_scheduled_offer_keeps_original_time_and_turn(
     state = pet.states["robot-01"]
     state.enabled = True
     try:
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         if case == "peer_turn_before_start":
             pet.multimodal.prepare_human_turn("robot-02", end_expected=True)
             pet.multimodal.hub.speech_ended("robot-02", now)
@@ -649,12 +649,12 @@ async def test_activity_cooldown_does_not_consume_fleet_rotation(
     try:
         for _ in robot_ids:
             now += 121
-            pet._reconsider_activity()
+            await pet._reconsider_activity()
             previous = pet._speech_task
             assert previous is not None
             await previous
             for _ in range(blocked_ticks):
-                pet._reconsider_activity()
+                await pet._reconsider_activity()
                 current = pet._speech_task
                 assert current is not None
                 await current
@@ -697,13 +697,13 @@ async def test_activity_skips_local_bid_backoff_without_lifting_the_shared_floor
             pet.proactive_bids.set_backoff_enabled(True, robot_id=robot_id)
         for robot_id in ids[:-1]:
             bids.record_decline(robot_id, kind, now)
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is None and pet._activity_round == 0
         assert pet.states[ids[-1]].last_initiative_gate_reason == "proactive_fleet_backoff"
 
         delay = bids.record_decline(ids[-1], kind, now)
         bids.record_engagement(ids[-1], "person")  # Fleet clear, all local declines still apply.
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is None and pet._activity_round == 0
         assert all(
             pet.states[r].last_initiative_gate_reason == "proactive_bid_backoff" for r in ids
@@ -711,17 +711,17 @@ async def test_activity_skips_local_bid_backoff_without_lifting_the_shared_floor
 
         bids.record_engagement(ids[-1], kind)
         pet._human_active_in_fleet = lambda now: True
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is None and pet._activity_round == 0
         pet._human_active_in_fleet = lambda now: False
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         assert offers == [ids[-1]]
         assert bids.blocked_reason(ids[0], kind, now) == "proactive_bid_backoff"
 
         now += delay
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         assert offers == [ids[-1], ids[0]]
@@ -752,17 +752,17 @@ async def test_activity_skips_quiet_docked_peers_without_consuming_human_priorit
     try:
         await pet.set_quiet(robot_ids[0], True)
         pet.states[robot_ids[1]].dock_seated = True
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is None
         human = False
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         assert offers == [robot_ids[2]]
         await pet.set_quiet(robot_ids[0], False)
         pet.states[robot_ids[1]].dock_seated = False
         for _ in range(4):
-            pet._reconsider_activity()
+            await pet._reconsider_activity()
             await pet._speech_task
         assert offers == robot_ids[2:] + robot_ids[:2]
     finally:
@@ -791,12 +791,12 @@ async def test_activity_skips_extra_personality_wait_without_blocking_peers(
 
     pet._speak = record_offer
     try:
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         assert offers == ["robot-01"]
         now = 190.0
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         assert offers == ["robot-01", "robot-02"]
@@ -829,23 +829,23 @@ async def test_sustained_peer_speech_cannot_starve_calm_profile(fleet, tmp_path,
         pet._group_last_spoken = 1000.0
         # Round-robin admits robot-01 then robot-02 without personality wait cages.
         clock[0] = 1125.0
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         assert offers == [(1125.0, "robot-01")]
 
         clock[0] = 1250.0
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         assert offers == [(1125.0, "robot-01"), (1250.0, "robot-02")]
 
         clock[0] = 1375.0
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         clock[0] = 1500.0
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         assert offers == [
@@ -2466,8 +2466,8 @@ async def test_camera_greeting_retires_only_its_edited_episode(
             action="speak", text="Hello there!", turn_generation=turn_generation,
         )
 
-    async def pause_after_commit(rid, *args):
-        saved = await persist(rid, *args)
+    async def pause_after_commit(rid, *args, **kwargs):
+        saved = await persist(rid, *args, **kwargs)
         if rid == robot:
             reached.set()
             await resume.wait()
@@ -3002,7 +3002,6 @@ async def test_wroom_fault_halt_bypasses_cognition_and_motion_locks(
     state = pet.states[robot_id]
     state.enabled, state.generation = True, 7
     coordinator.permits[robot_id] = time.monotonic() + 30
-    coordinator._deferred_dispatch_lock = asyncio.Lock()
     try:
         await head.command("arm")
         if not baseline:
@@ -3401,11 +3400,11 @@ async def test_camera_fanout_final_clock_check_preserves_source_and_corrections(
             camera_derived=True, camera_received_at=time.monotonic(),
             camera_received_continuous_at=42.0,
         )
-        assert event and memory.get_episode(ids[0], event).witnessed
-        assert memory.get_episode(ids[1], event).summary == "Corrected peer note"
+        assert event and memory.get_episode(ids[0], event.event_id).witnessed
+        assert memory.get_episode(ids[1], event.event_id).summary == "Corrected peer note"
         assert all(memory.count(peer) == (0 if clock_fails else 1) for peer in ids[2:])
         if clock_fails:
-            assert (await pet.share_with_peer(ids[0], ids[2], event))["stored"]
+            assert (await pet.share_with_peer(ids[0], ids[2], event.event_id))["stored"]
     finally:
         await pet.close()
 
@@ -3419,7 +3418,7 @@ async def test_cancelled_camera_eyewitness_insert_retracts_revoked_visual(
     fleet.mode = "hardware"
     fleet.voice_vision_tools_enabled = True
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
-    original_remember, original_forget = memory.remember, memory.forget_episode
+    original_remember, original_forget = memory.remember_observation, memory.forget_episode
     written, resume, retracted = (
         threading.Event(), threading.Event(), threading.Event()
     )
@@ -3435,7 +3434,7 @@ async def test_cancelled_camera_eyewitness_insert_retracts_revoked_visual(
         retracted.set()
         return result
 
-    monkeypatch.setattr(memory, "remember", blocked_insert)
+    monkeypatch.setattr(memory, "remember_observation", blocked_insert)
     monkeypatch.setattr(memory, "forget_episode", observed_forget)
     pet = PetController(
         fleet, {}, Conversation(
@@ -3472,7 +3471,7 @@ async def test_direct_look_retracts_old_eyewitness_even_during_sqlite_commit(
     fleet.fleet_text_sharing_enabled = True
     fleet.fleet_text_auto_fanout_enabled = True
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
-    original = memory.remember
+    original = memory.remember_observation
     written, release = threading.Event(), threading.Event()
 
     def blocked_write(*args, **kwargs):
@@ -3481,7 +3480,7 @@ async def test_direct_look_retracts_old_eyewitness_even_during_sqlite_commit(
         assert release.wait(3)
         return result
 
-    monkeypatch.setattr(memory, "remember", blocked_write)
+    monkeypatch.setattr(memory, "remember_observation", blocked_write)
     pet = PetController(
         fleet, {},
         Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory),
@@ -4045,7 +4044,7 @@ async def test_camera_memory_retracted_after_vision_consent_revoked_inside_sqlit
     fleet.mode = "hardware"
     fleet.voice_vision_tools_enabled = True
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
-    original = memory.remember
+    original = memory.remember_observation
     inserted = []
 
     def revoke_after_camera_insert(robot_id, event_id, summary, **kwargs):
@@ -4055,7 +4054,7 @@ async def test_camera_memory_retracted_after_vision_consent_revoked_inside_sqlit
             fleet.voice_vision_tools_enabled = False
         return saved
 
-    monkeypatch.setattr(memory, "remember", revoke_after_camera_insert)
+    monkeypatch.setattr(memory, "remember_observation", revoke_after_camera_insert)
     conversation = Conversation(
         fleet, GroundedChat(), SimulatedSpeaker(), memory=memory,
     )
@@ -4121,17 +4120,17 @@ async def test_camera_regrant_during_eyewitness_sqlite_write_retracts_old_guess(
     fleet.mode = "hardware"
     fleet.voice_vision_tools_enabled = True
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
-    original_remember = memory.remember
+    original_remember = memory.remember_observation
     entered, release = threading.Event(), threading.Event()
 
     def slow_insert(*args, **kwargs):
         stored = original_remember(*args, **kwargs)
-        if stored and kwargs.get("witnessed") and not entered.is_set():
+        if stored is not None and not entered.is_set():
             entered.set()
             assert release.wait(3)
         return stored
 
-    monkeypatch.setattr(memory, "remember", slow_insert)
+    monkeypatch.setattr(memory, "remember_observation", slow_insert)
     pet = PetController(
         fleet, {}, Conversation(
             fleet, GroundedChat(), SimulatedSpeaker(), memory=memory,
@@ -5799,7 +5798,9 @@ async def test_suppressed_touch_does_not_consume_later_touch_admission(
         # human VAD or quiet. It must not consume a future speech admission.
         pet._consider_speech("robot-01", touch, 9)
         assert pet._speech_task is None
-        assert state.last_initiative_suppression == "quiet_voice_or_group_budget"
+        assert state.last_initiative_suppression == (
+            "human_floor_busy" if suppression == "human_vad" else "manual_quiet"
+        )
         assert pet.status("robot-01")["last_initiative_gate_reason"] == (
             "human_floor_busy" if suppression == "human_vad" else "manual_quiet"
         )
@@ -5817,7 +5818,7 @@ async def test_suppressed_touch_does_not_consume_later_touch_admission(
         # A genuinely admitted same-description event DOES consume the 3s
         # group window, so repeated taps cannot trigger a speech storm.
         pet._consider_speech("robot-01", touch, 9)
-        assert state.last_initiative_suppression == "quiet_voice_or_group_budget"
+        assert state.last_initiative_suppression == "duplicate_event_cooldown"
         assert state.last_initiative_gate_reason == "duplicate_event_cooldown"
         assert len(speaker.spoken) == 1
     finally:
@@ -5933,7 +5934,7 @@ async def test_touch_backlog_retires_only_preexisting_speech(
     state.enabled, state.generation = True, 9
     try:
         await pet._touch_from_body(robot, 9)
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         pending = pet._speech_task
         await asyncio.wait_for(entered.wait(), timeout=2)
         touch.update(count=(start + raw) & 0xffffffff, tap_count=(start + taps) & 0xffffffff,
@@ -6312,7 +6313,7 @@ async def test_deliberate_touch_can_reply_after_passive_speech_cooldown(fleet, t
             ), 9
         )
         assert pet._speech_task is None
-        assert state.last_initiative_suppression == "quiet_voice_or_group_budget"
+        assert state.last_initiative_suppression == "fleet_speech_cooldown"
         # A visual adapter's sensor-like label cannot grant deliberate priority.
         for kind in ("key", "touch_tap", "paw_contact"):
             pet._consider_speech(
@@ -6320,7 +6321,7 @@ async def test_deliberate_touch_can_reply_after_passive_speech_cooldown(fleet, t
                 9, camera_derived=True,
             )
             assert pet._speech_task is None
-            assert state.last_initiative_suppression == "quiet_voice_or_group_budget"
+            assert state.last_initiative_suppression == "fleet_speech_cooldown"
         # An intentional touch is a different, more responsive interaction.
         pet._consider_speech(
             "robot-01", SceneChange(
@@ -6378,7 +6379,7 @@ async def test_native_bridge_budget_allows_genuine_touch_but_not_passive_chatter
             SceneChange("ambient_shift", "A relative humidity fluctuation", 1.0),
             11,
         )
-        assert state.last_initiative_suppression == "quiet_voice_or_group_budget"
+        assert state.last_initiative_suppression == "fleet_speech_cooldown"
         assert speaker.session_modes == []
 
         pet._consider_speech(
@@ -6431,7 +6432,7 @@ async def test_touch_can_never_override_authenticated_human_vad(fleet, tmp_path)
             ), 10
         )
         assert pet._speech_task is None
-        assert state.last_initiative_suppression == "quiet_voice_or_group_budget"
+        assert state.last_initiative_suppression == "human_floor_busy"
     finally:
         state.enabled = False
         await pet.close()
@@ -8478,7 +8479,7 @@ async def test_partial_social_speech_consumes_budget_before_peer_reply(
             13,
         )
         assert pet.states["robot-03"].last_initiative_suppression == (
-            "quiet_voice_or_group_budget"
+            "fleet_speech_cooldown"
         )
         assert len(speaker.spoken) == 1
     finally:
@@ -8555,7 +8556,7 @@ async def test_social_stream_segment_refreshes_cooldown(
             "robot-03", SceneChange("nfc_tag", "Another tag arrived", 1.0), 13,
         )
         assert pet.states["robot-03"].last_initiative_suppression == (
-            "quiet_voice_or_group_budget"
+            "fleet_speech_cooldown"
         )
         assert len(speaker.spoken) == interrupt_after
     finally:
@@ -11115,14 +11116,14 @@ async def test_visual_memory_write_is_retracted_after_camera_generation_changes(
     fleet.fleet_text_auto_fanout_enabled = True
     entered, release = threading.Event(), threading.Event()
     memory = MemoryStore(tmp_path, [robot.id for robot in fleet.robots])
-    original = memory.remember
+    original = memory.remember_observation
 
     def delayed_remember(*args, **kwargs):
         entered.set()
         assert release.wait(timeout=3)
         return original(*args, **kwargs)
 
-    memory.remember = delayed_remember
+    memory.remember_observation = delayed_remember
     hub = CameraFrameHub([robot.id for robot in fleet.robots])
     pet = PetController(
         fleet, {}, Conversation(
@@ -11249,7 +11250,7 @@ async def test_person_face_uses_original_frame_age_after_sleep(
     pet.multimodal = SimpleNamespace(
         hub=hub, stream_owns_camera=lambda _: True, wait_for_proactive_frame=next_frame,
     )
-    pet._store_observation = AsyncMock(return_value="episode")
+    pet._store_observation = AsyncMock(return_value=StoredObservation("episode"))
     pet.voice_monitor_ready = False
     state = pet.states[robot]
     state.enabled = True
@@ -12440,7 +12441,7 @@ async def test_pet_initial_low_battery_and_dock_pin_inhibition_status(
 
     store_observation = pet._store_observation
 
-    async def observe_after_dock_request(robot_id, change):
+    async def observe_after_dock_request(robot_id, change, **kwargs):
         if auto_dock and change.kind == "battery_low":
             # Optional memory can block; physical handling must already
             # have been requested, even when the pet is quiet.
@@ -12448,7 +12449,7 @@ async def test_pet_initial_low_battery_and_dock_pin_inhibition_status(
         if change.kind == "battery_low":
             memory_started.set()
             await release_memory.wait()
-        return await store_observation(robot_id, change)
+        return await store_observation(robot_id, change, **kwargs)
 
     consider_speech = pet._consider_speech
 
@@ -12561,7 +12562,7 @@ async def test_aux_habituation_uses_original_receipt_pair(
         pet.voice_monitor_ready = True
         clock[0] += 180
         clock[1] += elapsed - 1
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert state.last_activity_decision == "consider"
         if pet._speech_task is not None:
             await pet._speech_task
@@ -12606,10 +12607,10 @@ async def test_aux_dispatch_allows_speech_and_motion_preflight_to_progress(
     state.generation = 94
     original_store = pet._store_observation
 
-    async def blocked_store(robot_id, change):
+    async def blocked_store(robot_id, change, **kwargs):
         memory_started.set()
         await release_memory.wait()
-        return await original_store(robot_id, change)
+        return await original_store(robot_id, change, **kwargs)
 
     monkeypatch.setattr(pet, "_store_observation", blocked_store)
     task = asyncio.create_task(pet._dispatch_aux_changes(
@@ -13042,7 +13043,7 @@ async def test_activity_silence_requires_current_context(fleet, tmp_path, monkey
 
     monkeypatch.setattr(pet, "_cue_decided_face", face_cue)
     try:
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         task = pet._speech_task
         assert task is not None
         await asyncio.wait_for(entered.wait(), timeout=2)
@@ -13054,7 +13055,7 @@ async def test_activity_silence_requires_current_context(fleet, tmp_path, monkey
         assert state.last_initiative_suppression == "model_context_superseded"
         assert speaker.spoken == []
 
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         task = pet._speech_task
         assert task is not None
         await asyncio.wait_for(task, timeout=3)
@@ -13603,7 +13604,7 @@ async def test_privacy_mode_optional_transmission_dedup_across_cooldown_with_ide
             31, camera_derived=True, received_at=fake_now[0],
         )
         if elapsed < 120.0:
-            assert state.last_initiative_suppression == "quiet_voice_or_group_budget"
+            assert state.last_initiative_suppression == "fleet_speech_cooldown"
             assert state.deferred_speech_candidate is None
         else:
             await wait_for(
@@ -13824,7 +13825,7 @@ async def test_activity_repeated_background_chooses_silence_without_spending_bud
 
     pet._speak = record_offer
     try:
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         assert state.last_activity_decision == "consider"
@@ -13832,12 +13833,12 @@ async def test_activity_repeated_background_chooses_silence_without_spending_bud
         assert not speaker.spoken
         assert len(offers) == 1
         clock[0] = now + 899.999
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         assert pet._group_last_spoken == previous_cooldown
         clock[0] = now + 900.0
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         await pet._speech_task
         assert len(offers) == 3
     finally:
@@ -13955,7 +13956,7 @@ async def test_camera_memory_freshness_survives_sqlite_delay(
         fleet, GroundedChat(), SimulatedSpeaker(), memory=memory,
     )
     pet = PetController(fleet, {}, conversation, memory, KeyScene())
-    original_remember = memory.remember
+    original_remember = memory.remember_observation
     original_to_thread = asyncio.to_thread
 
     def expire_after_write(*args, **kwargs):
@@ -13969,7 +13970,7 @@ async def test_camera_memory_freshness_survives_sqlite_delay(
             pet.max_observation_age = 0.5
         return await original_to_thread(func, *args, **kwargs)
 
-    monkeypatch.setattr(memory, "remember", expire_after_write)
+    monkeypatch.setattr(memory, "remember_observation", expire_after_write)
     monkeypatch.setattr(asyncio, "to_thread", expire_before_worker)
     try:
         assert pet.max_observation_age > 1
@@ -15199,7 +15200,7 @@ async def test_habituation_includes_sleep_for_scheduled_and_new_events(
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
     chat = Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory)
     pet = PetController(fleet, {}, chat, memory, KeyScene())
-    pet._store_observation = AsyncMock()
+    pet._store_observation = AsyncMock(return_value=StoredObservation("fixture-episode"))
     pet._speak = AsyncMock()
     pet.voice_monitor_ready = True
     robot = fleet.robots[0].id
@@ -15223,7 +15224,7 @@ async def test_habituation_includes_sleep_for_scheduled_and_new_events(
         await pet._speech_task
         clock[0] += 180
         clock[1] += elapsed
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert state.last_activity_decision == "consider"
         if pet._speech_task is not None:
             await pet._speech_task
@@ -15302,7 +15303,7 @@ async def test_repeated_sound_keeps_its_receipt_order_during_storage(
 
     robot = fleet.robots[0].id
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
-    remember = memory.remember
+    remember = memory.remember_observation
     entered, release = threading.Event(), threading.Event()
 
     def save(robot_id, event_id, summary, **kwargs):
@@ -15311,7 +15312,7 @@ async def test_repeated_sound_keeps_its_receipt_order_during_storage(
             assert release.wait(timeout=5)
         return remember(robot_id, event_id, summary, **kwargs)
 
-    monkeypatch.setattr(memory, "remember", save)
+    monkeypatch.setattr(memory, "remember_observation", save)
     chat = Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory)
     pet = PetController(fleet, {}, chat, memory, KeyScene())
     pet.voice_monitor_ready = True

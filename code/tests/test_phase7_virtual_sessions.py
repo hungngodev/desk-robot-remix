@@ -2390,7 +2390,7 @@ async def test_camera_switch_retires_old_observations_but_keeps_simulated_vision
         await pet._observe(rid, state.generation)
         assert observed == ["webcam", "virtual_desk", "virtual_desk"]
         assert not pet._camera_generation_current(rid, prior)
-        assert not media.status(rid)["camera_capture_active"]
+        assert media.latest_frame(rid) is None
 
 
 async def test_change_virtual_body_retires_pose_turn_audio_and_motion(tmp_path, monkeypatch):

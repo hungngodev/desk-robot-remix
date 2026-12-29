@@ -15,7 +15,6 @@ from logging import getLogger
 from pathlib import Path
 from typing import Callable, Protocol
 
-from . import memory_worker
 from .brain_context import (
     active_job_timeline,
     compose_brain_context,
@@ -314,7 +313,6 @@ class Conversation:
     ):
         self.settings, self.chat, self.speaker = settings, chat, speaker
         self.memory = memory
-        self._owns_memory_admission = memory_admission is None
         self.memory_admission = (
             memory_admission
             if memory_admission is not None
@@ -797,6 +795,7 @@ class Conversation:
         self, robot: RobotConfig, text: str,
         permission_check: Callable[[], bool] | None,
         *, transmission_started: Callable[[], None] | None = None,
+        on_local_handoff: Callable[[bool], None] | None = None,
         claim_deadline: dict[str, object] | None = None,
         admission_check: Callable[[], bool] | None = None,
         utterance_id: str | None = None,
@@ -823,29 +822,31 @@ class Conversation:
         if transmission_started is not None:
             transmission_started()
         if aware:
-            utt_kwargs = (
+            speaker_kwargs: dict[str, str | Callable[[bool], None]] = (
                 {"utterance_id": utterance_id}
                 if utterance_id is not None
                 and getattr(self.speaker, "supports_utterance_correlation", False) is True
                 else {}
             )
+            if on_local_handoff is not None and isinstance(self.speaker, LocalVirtualSpeaker):
+                speaker_kwargs["on_handoff"] = on_local_handoff
             if admission_check is not None and isinstance(
                 self.speaker, (KokoroHeadSpeaker, LocalVirtualSpeaker),
             ):
                 sent = await self.speaker.say(
                     robot, text, permission_check=permission_check,
                     claim_deadline=claim_deadline, admission_check=admission_check,
-                    **utt_kwargs,
+                    **speaker_kwargs,
                 )
             elif claim_deadline is not None and deadline_aware:
                 sent = await self.speaker.say(
                     robot, text, permission_check=permission_check,
                     claim_deadline=claim_deadline,
-                    **utt_kwargs,
+                    **speaker_kwargs,
                 )
             else:
                 sent = await self.speaker.say(
-                    robot, text, permission_check=permission_check, **utt_kwargs,
+                    robot, text, permission_check=permission_check, **speaker_kwargs,
                 )
             if sent is False:
                 if drain_gen.get(robot.id) == reservation:
@@ -1030,27 +1031,21 @@ class Conversation:
                 kind="own_utterance" if peer.id == speaker.id else "peer_utterance",
                 write_fn=persist_with_consent_cleanup,
             ) -> None:
-                if (
-                    memory_worker.optional_memory_writer
-                    is memory_worker._DEFAULT_OPTIONAL_MEMORY_WRITER
-                ):
-                    consent_epoch = (
-                        sharing_grant
-                        if type(sharing_grant) is int and sharing_grant >= 0
-                        else 0
-                    )
-                    await self.memory_admission.submit_optional(
-                        request_id=event_id,
-                        robot_id=peer_id,
-                        source="peer_conversation",
-                        kind=kind,
-                        consent_epoch=consent_epoch,
-                        observed_at=time.monotonic(),
-                        write=write_fn,
-                        coalescable=False,
-                    )
-                    return
-                await memory_worker.optional_memory_writer.run(write_fn)
+                consent_epoch = (
+                    sharing_grant
+                    if type(sharing_grant) is int and sharing_grant >= 0
+                    else 0
+                )
+                await self.memory_admission.submit_optional(
+                    request_id=event_id,
+                    robot_id=peer_id,
+                    source="peer_conversation",
+                    kind=kind,
+                    consent_epoch=consent_epoch,
+                    observed_at=time.monotonic(),
+                    write=write_fn,
+                    coalescable=False,
+                )
 
             worker = asyncio.create_task(persist_optional_turn())
             try:
@@ -1860,6 +1855,7 @@ class Conversation:
         claim_deadline: dict[str, object] | None = None,
         on_transmitted: Callable[[], None] | None = None,
         on_transmission_attempted: Callable[[], None] | None = None,
+        on_local_handoff: Callable[[bool], None] | None = None,
         utterance_id: str | None = None,
     ) -> bool:
         """Reuse exactly one speaker/session owner for optional autonomous remarks.
@@ -1940,6 +1936,7 @@ class Conversation:
                         if not await self._say_with_permission(
                             robot, text, permission_check,
                             transmission_started=mark_transmission,
+                            on_local_handoff=on_local_handoff,
                             claim_deadline=claim_deadline,
                             admission_check=(
                                 may_submit

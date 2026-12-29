@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+import threading
 import wave
 from io import BytesIO
 from pathlib import Path
@@ -15,9 +16,14 @@ from desk_robot.brain_arbiter import (
     PRIORITY_INITIATIVE,
     PRIORITY_TOOL_REPLY,
 )
-from desk_robot.config import load_settings
+from desk_robot.config import RobotConfig, Settings, load_settings
 from desk_robot.mac_voice import MacVoice
-from desk_robot.proactive_brain import TurnState
+from desk_robot.proactive_brain import TargetReference, TurnState
+from desk_robot.runtime import Runtime
+from desk_robot.simulator import SimulatedHead, SimulatedScene, SimulationVision
+from desk_robot.speech_adapters import KokoroHeadSpeaker, OllamaChat
+from test_phase3_voice_and_initiative import _signed_voice_headers
+from test_phase7_virtual_sessions import _csrf_from_ui, _make_settings, _open_app, _set_env_tokens
 
 RID = "robot-01"
 API = f"/v1/pet/{RID}"
@@ -310,7 +316,7 @@ def test_optional_finish_is_idempotent_and_old_finish_cannot_retire_human_pendin
     # Repeated completions of that generation cannot spend a human correction.
     state = TurnState()
     human = state.on_human_speech_onset()
-    state.pending_target = "red keys"
+    state.set_pending_target(human.value, TargetReference("red keys", "fixture-target"))
     state.interrupt_for_human()
     optional = state.try_advance(priority=PRIORITY_INITIATIVE)
     assert optional is not None
@@ -323,3 +329,444 @@ def test_optional_finish_is_idempotent_and_old_finish_cannot_retire_human_pendin
     tool = state.try_advance(priority=PRIORITY_TOOL_REPLY)
     assert tool is not None and state.pending_target is None
     state.finish(tool.value)
+
+
+async def test_actual_native_final_target_continues_while_old_diagnostic_owned(
+    tmp_path,
+    monkeypatch,
+):
+    UI = f"/ui/api/pet/{RID}"
+    A = "terminal-visual-earlier-tool-target"
+    B = "terminal-visual-next-ellipse"
+    PROMPT_A = "Check the blue keys first, then focus on the red keys."
+    PROMPT_B = "Do you see them?"
+    X, Y = "blue keys", "red keys"
+    ANSWER_A = "Blue keys are visible. Let's focus on the red keys next."
+    _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    app = create_app(settings)
+    pcm = b"\x10\x00" * 320
+    wav = BytesIO()
+    with wave.open(wav, "wb") as out:
+        out.setparams((1, 2, 16000, 0, "NONE", ""))
+        out.writeframes(pcm)
+    clips = asyncio.Queue()
+    trace = []
+    synth_inputs = []
+    enters, release, returns = threading.Event(), threading.Event(), threading.Event()
+    owner = threading.get_ident()
+
+    def service(request):
+        data = json.loads(request.content)
+        if request.url.path == "/v1/audio/speech":
+            synth_inputs.append(data["input"])
+            return httpx.Response(200, content=wav.getvalue())
+        assert request.url.host == "127.0.0.1" and request.url.path == "/api/chat"
+        context = json.loads(
+            next(row["content"] for row in reversed(data["messages"]) if row["role"] == "user")
+        )
+        prompt = context["text"]
+        reads = context.get("tool_results", ())
+        wire_tool = data["messages"][-1]["role"] == "tool"
+        trace.append((prompt, context.get("active_target"), reads))
+        if not wire_tool and not reads:
+            target = X if prompt == PROMPT_A else None
+            arguments = {"focus": target} if target else {}
+            return httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "content": json.dumps({"action": "tool", "active_target": target}),
+                        "tool_calls": [
+                            {
+                                "id": "visible-target",
+                                "function": {
+                                    "name": "look",
+                                    "arguments": arguments,
+                                },
+                            }
+                        ],
+                    }
+                },
+            )
+        if prompt == PROMPT_A:
+            assert wire_tool
+            decision = {"action": "speak", "text": ANSWER_A, "active_target": Y}
+        else:
+            assert prompt == PROMPT_B and wire_tool
+            decision = {"action": "speak", "text": "I do not see the red keys.", "active_target": Y}
+        return httpx.Response(200, json={"message": {"content": json.dumps(decision)}})
+
+    def send(command):
+        if command["op"] == "play":
+            clips.put_nowait(command)
+
+    async with (
+        _open_app(app) as (rt, user),
+        httpx.AsyncClient(
+            transport=httpx.MockTransport(service),
+            trust_env=False,
+        ) as provider,
+    ):
+        headers = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui((await user.get("/ui")).text)}
+        rt.conversation.chat.client = rt.conversation.speaker.client = provider
+        voice = MacVoice(rt, send)
+        voice.attach()
+        await voice.event(
+            {
+                "event": "mic",
+                "status": "listening",
+                "epoch": rt.virtual_media.status(RID)["mic_epoch"],
+            }
+        )
+        memory = rt.memory
+        record = memory.record_outcome
+
+        def held(*args, **kwargs):
+            if kwargs.get("event_id") != A:
+                return record(*args, **kwargs)
+            assert threading.get_ident() != owner
+            enters.set()
+            try:
+                assert release.wait(4)
+                return record(*args, **kwargs)
+            finally:
+                returns.set()
+
+        monkeypatch.setattr(memory, "record_outcome", held)
+
+        async def post(path, payload):
+            response = await user.post(UI + path, headers=headers, json=payload)
+            assert response.is_success, (response.text, trace, synth_inputs)
+            return response.raise_for_status().json()
+
+        async def turn(event, prompt):
+            return await post("/turn", {"event_id": event, "text": prompt})
+
+        async def ack():
+            clip = await asyncio.wait_for(clips.get(), 3)
+            assert base64.b64decode(clip["pcm"]) == pcm
+            receipt = rt.conversation.speaker.last_playback_receipt_for(RID)
+            await voice.event({"event": "ended", "id": clip["id"], "played": True})
+            return receipt.utterance_id
+
+        a_task = b_task = None
+        watchdog = threading.Timer(4.5, release.set)
+        try:
+            started = await user.post(
+                f"/v1/pet/{RID}/start", headers={"Authorization": "Bearer " + "o" * 40}
+            )
+            started.raise_for_status()
+            await post("/desk/action", {"action": "reset", "scene": "red_tape_blue_keys"})
+            watchdog.start()
+            a_task = asyncio.create_task(turn(A, PROMPT_A))
+            first_utt = await ack()
+            assert await asyncio.to_thread(enters.wait, 2)
+            assert (
+                rt.conversation.speaker.last_playback_confirmed_for(
+                    RID,
+                    utterance_id=first_utt,
+                )
+                and not a_task.done()
+            )
+            b_task = asyncio.create_task(turn(B, PROMPT_B))
+            second_utt = await ack()
+            assert second_utt != first_utt
+            b = await asyncio.wait_for(b_task, 2)
+            assert not returns.is_set()
+            release.set()
+            old = await asyncio.wait_for(a_task, 2)
+            b_contexts = [item for item in trace if item[0] == PROMPT_B]
+            assert len(b_contexts) == 2
+            assert b_contexts[0][1] == Y, b_contexts
+            (receipt,) = b["tool_results"]
+            assert receipt["data"]["target"] == Y and receipt["data"]["detected"] is False
+            assert b["active_target"] == Y and b["action"] == "speak"
+            assert old["action"] == "silence" and not old["text"] and not old["tool_results"]
+            assert rt.pet.turn_states[RID].active_target == Y
+            assert synth_inputs[0] == ANSWER_A and len(synth_inputs) == 2
+            assert not rt.coordinator.has_motion_authority(RID)
+        finally:
+            watchdog.cancel()
+            release.set()
+            for task in (a_task, b_task):
+                if task is not None and not task.done():
+                    task.cancel()
+            await asyncio.gather(
+                *(task for task in (a_task, b_task) if task is not None), return_exceptions=True
+            )
+            await voice.close()
+            await rt.memory_admission.drain()
+
+
+@pytest.mark.parametrize(
+    "variant",
+    ["parked-then-signed", "none-then-signed", "parked-then-typed", "parked-then-signed-forget"],
+)
+async def test_pending_prior_correction_cannot_outrank_accepted_current_final_target(
+    tmp_path, monkeypatch, variant
+):
+    DEVICE = "dev-01"
+    URL = f"/v1/pet/{RID}"
+    A = "older-parked-target-event"
+    B = "signed-new-final-target-event"
+    C = "fresh-ellipse-during-terminal"
+    X, Y = "earlier cerulean notebook", "new crimson mug"
+    PA, PB, PC = (
+        "Save a note about the cerulean notebook.",
+        "New independent topic: the crimson mug.",
+        "What about it?",
+    )
+    OP, TOOL, BRIDGE = "o" * 40, "t" * 40, "s" * 40
+    monkeypatch.setenv("DESK_ROBOT_API_TOKEN", OP)
+    monkeypatch.setenv("DESK_ROBOT_TOOL_TOKEN", TOOL)
+    monkeypatch.setenv("DESK_ROBOT_SPEECH_TOKEN", BRIDGE)
+    monkeypatch.setenv("DESK_ROBOT_HEAD_01_TOKEN", "h" * 40)
+    robot = RobotConfig(
+        id=RID,
+        name="Pip",
+        device_id=DEVICE,
+        head_url="http://127.0.0.1:8080",
+        token_env="DESK_ROBOT_HEAD_01_TOKEN",
+        motion_enabled=False,
+    )
+    settings = Settings(
+        mode="hardware",
+        virtual_interactive=False,
+        pet_autostart_enabled=False,
+        voice_vision_tools_enabled=True,
+        voice_memory_tools_enabled=True,
+        voice_transcript_memory_enabled=False,
+        vision_model="local-fixture",
+        model_endpoint_url="http://127.0.0.1:11434",
+        model_name="qwen3:8b",
+        model_api_format="ollama",
+        memory_dir=tmp_path / "memory",
+        trials_file=tmp_path / "trials.csv",
+        robots=[robot],
+        pet_quiet_hours=None,
+        room_station_enabled=False,
+    )
+    a_held = asyncio.Event()
+    a_release = asyncio.Event()
+    b_diag = threading.Event()
+    b_release = threading.Event()
+    traces = []
+    polls = []
+    diag_returns = threading.Event()
+    main_thread = threading.get_ident()
+
+    def reply(decision):
+        return httpx.Response(200, json={"message": {"content": json.dumps(decision)}})
+
+    async def provider(request):
+        assert request.url.host == "127.0.0.1" and request.url.path == "/api/chat"
+        ctx = json.loads(
+            next(
+                m["content"]
+                for m in reversed(json.loads(request.content)["messages"])
+                if m["role"] == "user"
+            )
+        )
+        prompt = ctx["text"]
+        traces.append(ctx)
+        if prompt == PA:
+            if not ctx.get("tool_results"):
+                return reply(
+                    {
+                        "action": "tool",
+                        "active_target": X,
+                        "tool_calls": [
+                            {
+                                "id": "save-actual-note",
+                                "name": "idea",
+                                "arguments": {
+                                    "op": "save",
+                                    "summary": "Synthetic private notebook marker",
+                                },
+                            }
+                        ],
+                    }
+                )
+            (row,) = ctx["tool_results"]
+            assert row["ok"] and row["data"]["saved"]
+            a_held.set()
+            await a_release.wait()
+            return reply({"action": "silence", "active_target": X})
+        if prompt == PB:
+            # Explicit actual new source owns Y; no model-selected intermediate
+            # target for B will overwrite the older parked generation.
+            assert ctx["active_target"] == Y
+            return reply({"action": "silence", "active_target": Y})
+        assert prompt == PC
+        return reply({"action": "silence"})
+
+    async def bridge_http(request):
+        assert request.headers.get("Authorization") == "Bearer " + BRIDGE
+        if request.url.path == "/events":
+            polls.append(request.url.path)
+            return httpx.Response(
+                200,
+                headers={"X-Desk-Robot-Bridge-Session": "inert-signed-target-current"},
+                json={
+                    "cursor": 0,
+                    "reset": False,
+                    "lost": False,
+                    "events": [],
+                    "active_human_robots": [],
+                    "stale_human_robots": [],
+                    "voice_turn_generations": {RID: 7},
+                },
+            )
+        if request.url.path == "/interrupt":
+            assert json.loads(request.content)["device_id"] == DEVICE
+            return httpx.Response(
+                200,
+                json={
+                    "device_id": DEVICE,
+                    "interrupted": True,
+                    "head_flush_requested": True,
+                    "head_flush_acknowledged": True,
+                    "head_queue_drained": True,
+                    "queued_pcm_samples": 0,
+                    "flush_generation": 1,
+                },
+            )
+        pytest.fail(f"Unexpected external/device transport: {request.url.path}")
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(provider), trust_env=False) as model,
+        httpx.AsyncClient(transport=httpx.MockTransport(bridge_http), trust_env=False) as bridge,
+    ):
+        # Current actual hardware-profile Runtime uses its real signed voice
+        # monitor and multimodal owner; inert head/speaker only, no physical
+        # movement, camera capture, audio playback, or provider request.
+        heads = {RID: SimulatedHead(RID)}
+        speaker = KokoroHeadSpeaker(settings, bridge, require_head_drain_receipt=True, heads=heads)
+        rt = Runtime(
+            settings,
+            heads=heads,
+            chat=OllamaChat(settings, model),
+            speaker=speaker,
+            scene=SimulatedScene(),
+            vision=SimulationVision(),
+        )
+        await rt.client.aclose()
+        rt.client = bridge
+        app = create_app(settings, runtime=rt)
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app), base_url="http://127.0.0.1", trust_env=False
+            ) as user,
+        ):
+            await until(
+                lambda: rt.pet.voice_monitor_ready and rt._voice_turn_generations == {RID: 7}
+            )
+            assert polls and rt.multimodal is not None and rt.voice_events.monitor_ready
+            auth = {"Authorization": "Bearer " + OP}
+            state = rt.pet.turn_states[RID]
+            actual_record = rt.memory.record_outcome
+
+            def hold_actual_terminal(rid, *a, **kwargs):
+                if kwargs.get("event_id") != B:
+                    return actual_record(rid, *a, **kwargs)
+                assert threading.get_ident() != main_thread
+                b_diag.set()
+                assert b_release.wait(5)
+                try:
+                    return actual_record(rid, *a, **kwargs)
+                finally:
+                    diag_returns.set()
+
+            monkeypatch.setattr(rt.memory, "record_outcome", hold_actual_terminal)
+            a = b = None
+            try:
+                if variant != "none-then-signed":
+                    a = asyncio.create_task(
+                        user.post(URL + "/turn", headers=auth, json={"event_id": A, "text": PA})
+                    )
+                    await asyncio.wait_for(a_held.wait(), 4)
+                    old_gen = state.generation
+                    assert state.pending_target == X
+                    assert state.pending_target_reference.source_event_id == A
+                    (await user.post(URL + "/interrupt", headers=auth)).raise_for_status()
+                    assert state.generation > old_gen and state.pending_target == X
+                    a_release.set()
+                    interrupted = (await asyncio.wait_for(a, 4)).raise_for_status().json()
+                    assert interrupted["action"] == "silence" and not interrupted["text"]
+                    assert (
+                        state.pending_target == X
+                        and state.pending_target_reference.source_event_id == A
+                    )
+                    assert rt.memory.list_active_ideas(RID)[0].source_event_id == A
+                body = json.dumps(
+                    {"event_id": B, "text": PB, "active_target": Y}, separators=(",", ":")
+                ).encode()
+                if variant == "parked-then-typed":
+                    b = asyncio.create_task(
+                        user.post(URL + "/turn", headers=auth, json=json.loads(body))
+                    )
+                else:
+                    signed = _signed_voice_headers(
+                        RID,
+                        DEVICE,
+                        7,
+                        body,
+                        tool_token=TOOL,
+                        speech_token=BRIDGE,
+                        receipt_id="b9" * 16,
+                    )
+                    b = asyncio.create_task(
+                        user.post(URL + "/voice-turn", headers=signed, content=body)
+                    )
+                await until(lambda: b_diag.is_set() or b.done())
+                if b.done():
+                    result = await b
+                    pytest.fail(
+                        f"B ended before held diagnostic: {result.status_code} {result.text}; "
+                        f"traces={traces}"
+                    )
+                assert not b.done() and not diag_returns.is_set()
+                assert (
+                    state.active_target == Y and state.active_target_reference.source_event_id == B
+                )
+                if variant == "parked-then-signed-forget":
+                    forgotten = (
+                        (await user.post(URL + "/forget", headers=auth, json={"event_ids": [A]}))
+                        .raise_for_status()
+                        .json()
+                    )
+                    assert forgotten["ideas_deleted"] == 1
+                    assert (
+                        state.active_target == Y
+                        and state.active_target_reference.source_event_id == B
+                    )
+                    assert state.pending_target is None
+                c = (
+                    (await user.post(URL + "/turn", headers=auth, json={"event_id": C, "text": PC}))
+                    .raise_for_status()
+                    .json()
+                )
+                assert not diag_returns.is_set() and not b.done()
+                cctx = next(ctx for ctx in traces if ctx["text"] == PC)
+                b_release.set()
+                old = await asyncio.wait_for(b, 3)
+                # Signed old origin may be 200 textless or 409 due old
+                # generation/session; neither can replace newer admitted C.
+                assert old.status_code in (200, 409)
+                if old.status_code == 200:
+                    assert not old.json().get("text")
+                assert not rt.coordinator.has_motion_authority(RID)
+                assert cctx.get("active_target") == c["active_target"] == state.active_target == Y
+            finally:
+                a_release.set()
+                b_release.set()
+                for task in (a, b):
+                    if task is not None and not task.done():
+                        task.cancel()
+                await asyncio.gather(
+                    *(task for task in (a, b) if task is not None), return_exceptions=True
+                )
+                await rt.memory_admission.drain()

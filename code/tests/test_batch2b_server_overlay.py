@@ -47,6 +47,9 @@ def native(monkeypatch):
 
 @pytest.fixture
 def bridge_only(monkeypatch):
+    from desk_robot import realtime_omni_protocol as wire_protocol
+
+    monkeypatch.setitem(sys.modules, "desk_robot_omni_wire", wire_protocol)
     monkeypatch.syspath_prepend(str(ROOT / "laptop/server/overlay"))
     spec = importlib.util.spec_from_file_location(
         "test_desk_bridge_b2b",
@@ -80,6 +83,7 @@ def bridge_only(monkeypatch):
 @pytest.fixture
 def bridge_tools(monkeypatch):
     bridge = ModuleType("desk_robot_bridge")
+    bridge.BRIDGE_SESSION_ID = "fixture-bridge-session"
     bridge.robot_for_device = (
         lambda device: "robot-01" if device == "mac-head-01" else None
     )

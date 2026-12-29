@@ -45,6 +45,7 @@ flowchart TD
 | --- | --- | --- |
 | `motion_enabled` | `False` | **Fresh-tap startup invariant (Q7 `L190553` — user-confirmed safety rule):** motors always boot disarmed after restart/reboot/reconnect. Rearm never auto-resumes motion. |
 | `camera_enabled` / `mic_enabled` | `True` (config defaults) | For the single interactive virtual pet, successful owner choices persist independently in the pet's private settings and are restored before media starts. TOML is not rewritten; an unset choice uses its config default. Motion is never saved as part of these choices. |
+| `host_audio_cues_enabled` (hardware permissions API and dashboard) | `True` | Controls the existing host audio event context preference, not physical head microphone capture. Hardware `mic_enabled` and `mic_available` status are unknown (`null`); software microphone changes are unsupported. Use the head's physical BOOT mute. The hardware Host audio cues choice uses the existing `mic_enabled` config default without a second stored setting. |
 | `pet_autostart_enabled` | `True` | Head/Mac pet brain loop starts automatically when runtime prerequisites and consents are present (never arms motion). |
 | `fleet_text_auto_fanout_enabled` | `False` | **Q41 private by default:** memories stay private to the owning pet unless explicit attributed sharing is opted in (`witnessed=False` for secondhand reports). |
 | `mac_attention_enabled` | `False` | **Q15 opt-in only:** when opted in on loopback endpoints, `PetController.refresh_mac_attention()` collects Mac HID idle time and Focus status only via `mac_attention.py` (preserving fresh `/v1/pet/{id}/attention` manual overrides for 300 s; zero app names, titles, keystrokes, or screen text; clean no-op on Linux). |
@@ -109,7 +110,7 @@ armed | claimed | ambiguous ──cancel_standing_intent──▶ canceled
 armed (deadline_at <= now)  ──expire_due_intents──────▶ expired
 ```
 
-- An automatic cue must identify a newly retained firsthand episode with its original summary and unchanged edit generation in the same claim transaction. Its original receipt age, device/source grant and exact pending or accepted operator episode mutation gate the first possible speech transfer. This source check does not retract audio already handed off.
+- A retained automatic firsthand observation captures the matching armed reminder revisions in its original SQLite insert transaction. Its single original owner may wait for the group to release the floor; social deferral does not rematch it. Only its own definitely-unsent claim release can resume the same cue against the exact returned armed revision. A claim must still identify that retained firsthand episode with its original summary and unchanged edit generation in the claim transaction. Its original receipt age, device/source grant and exact pending or accepted operator episode mutation gate the first possible speech transfer. This source check does not retract audio already handed off.
 - Mark a reminder `delivered` when its speaker confirms the matching attempt. The virtual Mac speaker requires the current clip and a matching device completion.
 - A bridge transmission or head-wide playback counter alone leaves a physical reminder `ambiguous`. Interruption during delivery also leaves it ambiguous. Allow **at most one** discreet check-in (“Did you catch my earlier reminder?”).
 
@@ -203,33 +204,35 @@ P3  Initiative / heartbeat    -> ambient ideas, observations, activity reconside
 
 ## CLI / API Self-Tuning
 
-All commands match `code/laptop/src/desk_robot/cli.py` **verbatim** (`desk-robot pet <subcommand> <robot> ...`, optional `--json`, backed by the authenticated Mac operator API; never edit SQLite directly):
+From `code/`, keep `uv run --no-sync desk-robot launch` running in one terminal. Use the `pet` commands below in another terminal with the same bundled virtual profile. For a running paired pet, use the same profile it was started with instead (pairing creates `config/local.toml` by default). If you launched on a different port (for example `launch --port 8766`), add `--url http://127.0.0.1:8766` before `pet`.
+
+Commands follow the parser in `code/laptop/src/desk_robot/cli.py`; replace `<...>` placeholders and omit the brackets around optional arguments. Use `--json` for compact output. The `pet` commands use the existing Mac operator API; never edit SQLite directly.
 
 ### CLI commands (implemented in `cli.py`)
 
 ```sh
-desk-robot launch [--check-only] [--port <port>] [--memory-dir <path>] [--no-browser] [--start-ollama]
-desk-robot pet list
-desk-robot pet show <robot>
-desk-robot pet history <robot> --since-days 2
-desk-robot pet feedback <robot> <event_id> <text> [--outcome-id <outcome_id>]
-desk-robot pet inspect-outcome <robot> <outcome_id>
-desk-robot pet projects <robot>
-desk-robot pet edit <robot> --expected-revision <rev> [--character <text>] [--preference <pref> ...] [--note <text>] [--dry-run]
-desk-robot pet apply <robot> <file>
-desk-robot pet undo <robot> <target_revision>
-desk-robot pet reset-habits <robot>
-desk-robot pet reminders <robot> [--state <state> ...]
-desk-robot pet reminders <robot> --add --trigger-kind <kind> --trigger-query <query> --message <msg> [--deadline-at <ts>] [--max-deliveries <n>]
-desk-robot pet reminders <robot> --cancel <intent_id>
-desk-robot pet turn <robot> <text> [--target <target>] [--role human|observation|initiative] [--undirected]
-desk-robot pet context <robot>
-desk-robot pet ideas <robot>
-desk-robot pet habits <robot>
-desk-robot pet forget <robot> <event_id> [<event_id> ...]
-desk-robot pet attention <robot> [--idle-seconds <s>] [--app-switch-count <n>] [--focus-active]
-desk-robot pet constraints <robot>
-desk-robot pet constraints <robot> --expected-revision <revision> [--backoff-enabled true|false] [--dedup-window-s <s>] [--max-utterance-chars <n>] [--activity-interval-s <s>] [--note <text>]
+uv run --no-sync desk-robot launch [--check-only] [--port <port>] [--memory-dir <path>] [--no-browser] [--start-ollama]
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet list
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet show <robot>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet history <robot> --since-days 2
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet feedback <robot> <event_id> <text> [--outcome-id <outcome_id>]
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet inspect-outcome <robot> <outcome_id>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet projects <robot>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet edit <robot> --expected-revision <rev> [--character <text>] [--preference <pref> ...] [--note <text>] [--dry-run]
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet apply <robot> <file>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet undo <robot> <target_revision>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet reset-habits <robot>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet reminders <robot> [--state <state> ...]
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet reminders <robot> --add --trigger-kind <kind> --trigger-query <query> --message <msg> [--deadline-at <ts>] [--max-deliveries <n>]
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet reminders <robot> --cancel <intent_id>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet turn <robot> <text> [--target <target>] [--role human|observation|initiative] [--undirected]
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet context <robot>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet ideas <robot>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet habits <robot>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet forget <robot> <event_id> [<event_id> ...]
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet attention <robot> [--idle-seconds <s>] [--app-switch-count <n>] [--focus-active]
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet constraints <robot>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet constraints <robot> --expected-revision <revision> [--backoff-enabled true|false] [--dedup-window-s <s>] [--max-utterance-chars <n>] [--activity-interval-s <s>] [--note <text>]
 ```
 
 Read the current revision before editing constraints. The update replaces the full constraint set; omitted options reset to their defaults.

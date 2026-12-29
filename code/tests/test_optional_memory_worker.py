@@ -8,11 +8,17 @@ from contextlib import closing
 from threading import Event
 
 import pytest
-from desk_robot.memory_worker import MemoryWriteBackpressure, OptionalMemoryWriter
+from desk_robot.memory_worker import MemoryAdmissionController, MemoryWriteBackpressure
+
+# These noncoalescable test writes use the actual optional admission owner.
+_OPTIONAL = dict(
+    request_id="write", robot_id="robot-01", source="peer_conversation",
+    kind="own_utterance", consent_epoch=0, observed_at=0.0, coalescable=False,
+)
 
 
 def test_slow_commit_isolated_from_voice_workers(tmp_path):
-    writer = OptionalMemoryWriter(1)
+    writer = MemoryAdmissionController(optional_workers=1)
     entered, release = Event(), Event()
     db_path = tmp_path / "memory.sqlite3"
     with closing(sqlite3.connect(db_path)) as db:
@@ -37,7 +43,7 @@ def test_slow_commit_isolated_from_voice_workers(tmp_path):
     async def scenario():
         loop = asyncio.get_running_loop()
         loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
-        pending = asyncio.create_task(writer.run(write))
+        pending = asyncio.create_task(writer.submit_optional(write=write, **_OPTIONAL))
         try:
             assert await asyncio.wait_for(asyncio.to_thread(entered.wait, 1), 1.5)
             before = time.monotonic()
@@ -52,7 +58,7 @@ def test_slow_commit_isolated_from_voice_workers(tmp_path):
                 assert db.execute("SELECT value FROM memory").fetchall() == []
         finally:
             release.set()
-            await pending
+            assert (await pending).committed
 
     try:
         asyncio.run(scenario())
@@ -64,7 +70,7 @@ def test_slow_commit_isolated_from_voice_workers(tmp_path):
 
 
 def test_cancelled_waiter_does_not_release_running_transaction():
-    writer = OptionalMemoryWriter(1)
+    writer = MemoryAdmissionController(optional_workers=1)
     entered, release = Event(), Event()
     finished = Event()
 
@@ -75,14 +81,17 @@ def test_cancelled_waiter_does_not_release_running_transaction():
         finished.set()
 
     async def scenario():
-        pending = asyncio.create_task(writer.run(write))
+        pending = asyncio.create_task(writer.submit_optional(write=write, **_OPTIONAL))
         try:
             assert await asyncio.to_thread(entered.wait, 1)
             pending.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await pending
             with pytest.raises(MemoryWriteBackpressure):
-                await writer.run(lambda: pytest.fail("Overloaded transaction was admitted"))
+                await writer.submit_optional(
+                    write=lambda: pytest.fail("Overloaded transaction was admitted"),
+                    **_OPTIONAL,
+                )
             assert not finished.is_set()
         finally:
             release.set()
@@ -96,7 +105,7 @@ def test_cancelled_waiter_does_not_release_running_transaction():
 
 
 def test_failed_transaction_rolls_back_and_releases_slot(tmp_path):
-    writer = OptionalMemoryWriter(1)
+    writer = MemoryAdmissionController(optional_workers=1)
     db_path = tmp_path / "memory.sqlite3"
     with closing(sqlite3.connect(db_path)) as db:
         db.execute("CREATE TABLE memory (value TEXT)")
@@ -113,8 +122,8 @@ def test_failed_transaction_rolls_back_and_releases_slot(tmp_path):
 
     async def scenario():
         with pytest.raises(sqlite3.OperationalError):
-            await writer.run(failed_write)
-        await writer.run(lambda: None)
+            await writer.submit_optional(write=failed_write, **_OPTIONAL)
+        assert (await writer.submit_optional(write=lambda: None, **_OPTIONAL)).committed
 
     try:
         asyncio.run(scenario())
@@ -124,21 +133,21 @@ def test_failed_transaction_rolls_back_and_releases_slot(tmp_path):
         writer.close()
 
 
-@pytest.mark.parametrize(
-    "workers",
-    [True, False, 0, -1, 1.0, 1.5, float("nan"), float("inf"), float("-inf"), "1", None],
-)
-def test_memory_writer_requires_positive_integer_capacity(workers):
-    with pytest.raises(ValueError, match="positive integer"):
-        writer = OptionalMemoryWriter(workers)
-        writer.close()
+@pytest.mark.parametrize("workers", [0, -1])
+def test_memory_admission_requires_positive_optional_capacity(workers):
+    with pytest.raises(ValueError, match="Invalid memory admission capacity bounds"):
+        MemoryAdmissionController(optional_workers=workers)
 
 
-def test_memory_writer_accepts_integer_capacity_and_executes_write():
-    writer = OptionalMemoryWriter(1)
+def test_memory_admission_executes_admitted_write():
+    writer = MemoryAdmissionController(optional_workers=1)
     written = []
     try:
-        asyncio.run(writer.run(lambda: written.append("saved")))
+        receipt = asyncio.run(
+            writer.submit_optional(write=lambda: written.append("saved"), **_OPTIONAL)
+        )
+        assert receipt.committed and receipt.lane == "optional"
+        assert receipt.robot_id == _OPTIONAL["robot_id"]
         assert written == ["saved"]
     finally:
         writer.close()

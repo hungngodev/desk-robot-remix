@@ -56,7 +56,7 @@ async def test_fleet_activity_loop_uses_owned_rng(tmp_path, monkeypatch):
     expected.uniform(0.01, 0.02)
     other_state = other._activity_rng.getstate()
 
-    def finish():
+    async def finish():
         pet._closed = True
 
     monkeypatch.setattr(pet, "_reconsider_activity", finish)
@@ -118,7 +118,7 @@ async def test_shared_injected_rng_is_only_a_state_snapshot(tmp_path, monkeypatc
     expected.setstate(initial_state)
     expected.uniform(0.01, 0.02)
 
-    def finish():
+    async def finish():
         first._closed = True
 
     monkeypatch.setattr(first, "_reconsider_activity", finish)

@@ -398,7 +398,7 @@ async def test_mac_first_transfer_source_and_existing_target_authority(
                     lambda: (
                         bool(played())
                         or all(
-                            task.done() or meta[1] != "standing_intent"
+                            task.done() or meta[1] not in ("standing_intent", "standing_floor")
                             for task, meta in rt.pet._owned_task_meta.items()
                         )
                     )
@@ -406,7 +406,7 @@ async def test_mac_first_transfer_source_and_existing_target_authority(
                 assert not played()
             await until(
                 lambda: all(
-                    task.done() or meta[1] != "standing_intent"
+                    task.done() or meta[1] not in ("standing_intent", "standing_floor")
                     for task, meta in rt.pet._owned_task_meta.items()
                 )
             )
@@ -467,7 +467,7 @@ async def test_mac_virtual_camera_original_grant(tmp_path, tokens, monkeypatch, 
         async def settled():
             await until(
                 lambda: all(
-                    task.done() or meta[1] != "standing_intent"
+                    task.done() or meta[1] not in ("standing_intent", "standing_floor")
                     for task, meta in rt.pet._owned_task_meta.items()
                 )
             )
@@ -543,7 +543,7 @@ async def test_mac_virtual_camera_original_grant(tmp_path, tokens, monkeypatch, 
                 lambda: (
                     bool(played())
                     or all(
-                        task.done() or meta[1] != "standing_intent"
+                        task.done() or meta[1] not in ("standing_intent", "standing_floor")
                         for task, meta in rt.pet._owned_task_meta.items()
                     )
                 )
@@ -696,7 +696,7 @@ async def test_mac_actual_source_insert_and_claim_owner(tmp_path, tokens, monkey
             nonlocal source_id
             value = await original_store(robot, change, **kwargs)
             if change.kind == "whistle" and not source_stored.is_set():
-                source_id = value
+                source_id = value.event_id if value is not None else None
                 source_stored.set()
                 await release_source.wait()
             return value
@@ -792,7 +792,7 @@ async def test_mac_actual_source_insert_and_claim_owner(tmp_path, tokens, monkey
                     lambda: (
                         entered.is_set()
                         or all(
-                            task.done() or meta[1] != "standing_intent"
+                            task.done() or meta[1] not in ("standing_intent", "standing_floor")
                             for task, meta in rt.pet._owned_task_meta.items()
                         )
                     )
@@ -800,7 +800,7 @@ async def test_mac_actual_source_insert_and_claim_owner(tmp_path, tokens, monkey
                 assert not entered.is_set(), "Quiet cycle retired the old source before synthesis"
             await until(
                 lambda: all(
-                    task.done() or meta[1] != "standing_intent"
+                    task.done() or meta[1] not in ("standing_intent", "standing_floor")
                     for task, meta in rt.pet._owned_task_meta.items()
                 )
             )

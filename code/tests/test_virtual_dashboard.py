@@ -30,12 +30,16 @@ const elements = new Map();
 const permissionPosts = [];
 const turnPosts = [];
 const logs = [];
+let advancePreview;
 const tick = () => new Promise(setImmediate);
 let enabled = true;
 const hardware = scenario === 'hardware';
 const bodyResume = scenario === 'body_resume';
 let petEnabled = true, petGeneration = 1, stateReads = 0, swaps = 0, starts = 0;
-const media = () => ({mic_enabled: enabled, camera_enabled: true});
+const audioField = hardware ? 'host_audio_cues_enabled' : 'mic_enabled';
+const media = () => hardware
+  ? {mic_enabled: null, mic_available: null, host_audio_cues_enabled: enabled, camera_enabled: true}
+  : {mic_enabled: enabled, camera_enabled: true};
 const response = (body, status = 200) => ({ok: status === 200, status, json: async () => body});
 function element(id) {
   if (!elements.has(id)) {
@@ -54,6 +58,8 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
     createElement: () => ({children: [], append(...items) { this.children.push(...items); }}),
     querySelector: s => ({content: s.includes('csrf') ? 'csrf' : 'robot-01'}),
   },
+  setInterval(callback) { assert.equal(advancePreview, undefined); advancePreview = callback; return 1; },
+  clearInterval() { advancePreview = undefined; },
   navigator: {language: 'en-US'},
   window: {
     setTimeout() {}, addEventListener() {},
@@ -62,7 +68,8 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
   async fetch(url, options) {
     if (url.endsWith('/state')) {
       if (bodyResume && ++stateReads === 2) return response({}, 503);
-      return response({media: media(), pet_enabled: petEnabled, pet_generation: petGeneration});
+      return response({media: media(), pet_enabled: petEnabled, pet_generation: petGeneration,
+        mac_mic: hardware ? 'unavailable' : null});
     }
     if (url.endsWith('/desk')) return response({
       desk: {objects: bodyResume ? {'red keys': {occluded:false}} : {}, robot: {}, world_epoch:1}
@@ -99,7 +106,9 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
       if (permissionPosts.length % 2) throw new Error('lost response');
       return response({media: permissionPosts.at(-1)});
     }
-    const next = JSON.parse(options.body).mic_enabled;
+    const choice = JSON.parse(options.body);
+    assert.deepEqual(Object.keys(choice), [audioField]);
+    const next = choice[audioField];
     permissionPosts.push(next);
     enabled = next;
     return response({media: media()});
@@ -108,6 +117,25 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
 const click = id => element(id).onclick({currentTarget: element(id)});
 (async () => {
   await tick();  // First server state reached the page.
+  if (scenario === 'cue_replay') {
+    const scrub = element('scrubPreview');
+    scrub.value = '90'; scrub.oninput({target: scrub});
+    click('playPreview'); advancePreview();
+    click('pausePreview'); assert.equal(advancePreview, undefined);
+    assert.equal(scrub.value, '95');
+    click('playPreview'); advancePreview();
+    assert.equal(scrub.value, '100');
+    advancePreview(); assert.equal(advancePreview, undefined);
+    click('playPreview'); advancePreview();
+    assert.equal(scrub.value, '5');
+    assert.match(element('previewPhase').textContent, /glance/);
+    // A scrub to the end can precede the interval's final cleanup tick.
+    scrub.value = '100'; scrub.oninput({target: scrub});
+    click('playPreview'); advancePreview();
+    assert.equal(scrub.value, '5');
+    console.log('dashboard checks completed');
+    return;
+  }
   if (scenario === 'backend_unavailable') {
     const form = element('turnForm'), input = element('turnInput');
     for (let i = 0; i < 5; i++) {
@@ -193,6 +221,10 @@ def _run_browser_scenario(scenario: str):
     assert result.stdout.strip() == "dashboard checks completed"
 
 
+def test_cue_preview_resumes_when_paused_and_replays_after_finishing():
+    _run_browser_scenario("cue_replay")
+
+
 def test_retry_keeps_the_same_camera_or_microphone_choice():
     _run_browser_scenario("lost_save")
 
@@ -251,13 +283,26 @@ async def test_authorized_dashboard_labels_mic_permission_not_capture(fleet, tok
         epoch = original.get("mic_epoch", 1)
         listen = await client.post(url + "/listen", headers=headers, json={"mic_epoch": epoch})
         assert listen.status_code == 404
+        hardware = mode == "hardware"
+        audio_field = "host_audio_cues_enabled" if hardware else "mic_enabled"
+        if hardware:
+            assert original["mic_enabled"] is original["mic_available"] is None
+            rejected = await client.post(
+                url + "/permissions", headers=headers, json={"mic_enabled": False},
+            )
+            assert rejected.status_code == 409 and "physical BOOT mute" in rejected.json()["error"]
+            assert fleet.mic_enabled is original[audio_field]
         for index, enabled in enumerate((False, True, False), 1):
             changed = await client.post(
-                url + "/permissions", headers=headers, json={"mic_enabled": enabled},
+                url + "/permissions", headers=headers, json={audio_field: enabled},
             )
             assert changed.status_code == 200
+            assert changed.json()["media"][audio_field] is enabled
             media = (await client.get(url + "/state")).json()["media"]
-            assert media["mic_enabled"] is enabled
+            assert media[audio_field] is enabled
+            if hardware:
+                assert changed.json()["mic_enabled"] is None
+                assert media["mic_enabled"] is media["mic_available"] is None
             assert media["camera_available"] is original["camera_available"]
             if browser:
                 assert media["mic_epoch"] == epoch + index
@@ -422,8 +467,9 @@ const ctx = vm.createContext({
     return new Promise(resolve=>pending.push(resolve));
   },
 });
-vm.runInContext('let curState,turnId=0,petActionId=0,renderedPet=null;'+
+vm.runInContext('let curState,turnId=0,petActionId=0,renderedPet=null,camera=null;'+
   section('function renderState(st)','const video')+
+  section('function cameraCaptureLabel()','function updateCameraCapture()')+
   section('async function submitTurn(text','document.getElementById(\'turnForm\')')+
   section("document.getElementById('stopBtn').onclick","document.getElementById('sourceSel').onchange"),
   ctx);

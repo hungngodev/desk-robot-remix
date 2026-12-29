@@ -2,19 +2,26 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
+from desk_robot.api import create_app
+from desk_robot.config import load_settings
 from desk_robot.conversation import Conversation
 from desk_robot.memory import MemoryStore
 from desk_robot.multimodal import CameraFrameHub
 from desk_robot.pet import PetController
 from desk_robot.runtime import Runtime
 from desk_robot.simulator import SimulatedSpeaker
+from desk_robot.speech_adapters import OllamaChat
 from desk_robot.vision import SceneChange, VisualChangeGate
 from PIL import Image, ImageDraw
+from test_phase7_virtual_sessions import _csrf_from_ui
 
 
 def isolated_pet(settings):
@@ -64,7 +71,7 @@ async def test_identical_camera_guess_across_heads_remains_deduplicated(settings
         "robot-02", scene, second.generation, camera_derived=True,
     )
     assert second.suppressed == 1
-    assert second.last_initiative_suppression == "quiet_voice_or_group_budget"
+    assert second.last_initiative_suppression == "duplicate_event_cooldown"
     assert len(pet._event_kinds) == 1
 
 
@@ -90,7 +97,7 @@ async def test_real_touch_is_not_silenced_by_passive_120_second_group_budget(set
         state.generation, camera_derived=True,
     )
     assert pet._speech_task is None
-    assert state.last_initiative_suppression == "quiet_voice_or_group_budget"
+    assert state.last_initiative_suppression == "fleet_speech_cooldown"
 
     pet._consider_speech(
         "robot-01", SceneChange("touch_tap", "Actual contact", 1.0),
@@ -107,7 +114,107 @@ async def test_real_touch_is_not_silenced_by_passive_120_second_group_budget(set
         "robot-01", SceneChange("object", "A second different item", 0.99),
         state.generation, camera_derived=True,
     )
-    assert state.last_initiative_suppression == "quiet_voice_or_group_budget"
+    assert state.last_initiative_suppression == "fleet_speech_cooldown"
+
+
+@pytest.mark.asyncio
+async def test_actual_quiet_duplicate_and_voluntary_silence_reasons(tmp_path, monkeypatch):
+    rid = "robot-01"
+    api, ui = f"/v1/pet/{rid}", f"/ui/api/pet/{rid}"
+    quiet_cue = "Operator reports a nearby clap during explicit Quiet."
+    fresh_cue = "Operator reports a distinct nearby whistle after Resume."
+    monkeypatch.setenv("DESK_ROBOT_API_TOKEN", "o" * 40)
+    monkeypatch.setenv("DESK_ROBOT_TOOL_TOKEN", "t" * 40)
+    cfg = load_settings(
+        Path(__file__).resolve().parents[1] / "config/virtual-pet.toml",
+        overrides={
+            "memory_dir": tmp_path / "memory",
+            "trials_file": tmp_path / "trials.csv",
+            "pet_quiet_hours": None,
+        },
+    )
+    cfg.pet_autostart_enabled = False
+    monkeypatch.delenv(cfg.speech_bridge_token_env, raising=False)
+    model_calls = []
+    speaker = SimulatedSpeaker(confirm_playback=True)
+
+    async def service(request):
+        assert request.url.path == "/api/chat"
+        model_calls.append(json.loads(request.content))
+        return httpx.Response(200, json={"message": {"content": json.dumps({"action": "silence"})}})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(service), trust_env=False,
+    ) as provider:
+        rt = await Runtime.create(cfg, chat=OllamaChat(cfg, provider), speaker=speaker)
+        app = create_app(cfg, runtime=rt)
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app), base_url="http://127.0.0.1", trust_env=False,
+            ) as user,
+        ):
+            auth = {"Authorization": "Bearer " + "o" * 40}
+            html = (await user.get("/ui")).raise_for_status().text
+            csrf = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui(html)}
+            started = await user.post(ui + "/start", headers=csrf)
+            assert started.raise_for_status().json()["enabled"]
+
+            async def status():
+                return (await user.get(api, headers=auth)).raise_for_status().json()
+
+            async def cue(kind, text):
+                return (await user.post(
+                    api + "/sound-event", headers=auth,
+                    json={"kind": kind, "description": text},
+                )).raise_for_status().json()
+
+            async def wait_status(expected):
+                async with asyncio.timeout(3):
+                    while True:
+                        current = await status()
+                        if current["last_initiative_suppression"] == expected:
+                            return current
+                        await asyncio.sleep(0.02)
+
+            before = await status()
+            quiet_on = await user.post(ui + "/quiet", headers=csrf, json={"quiet": True})
+            assert quiet_on.raise_for_status().json()["quiet"]
+            assert (await user.get(ui + "/state")).raise_for_status().json()["quiet"]
+            blocked = await cue("sound_clap", quiet_cue)
+            quiet = await status()
+            assert not blocked["admitted"] and quiet["manual_quiet"] and quiet["enabled"]
+            assert quiet["last_initiative_gate_reason"] == "manual_quiet"
+            assert quiet["suppressed_speech_candidates"] == (
+                before["suppressed_speech_candidates"] + 1
+            )
+            assert not model_calls and speaker.spoken == []
+            quiet_off = await user.post(ui + "/quiet", headers=csrf, json={"quiet": False})
+            assert not quiet_off.raise_for_status().json()["quiet"]
+            assert not (await user.get(ui + "/state")).raise_for_status().json()["quiet"]
+            first = await cue("whistle", fresh_cue)
+            assert first["admitted"], first
+            silence = await wait_status("model_chose_silence")
+            assert silence["last_initiative_gate_reason"] is None
+            assert silence["suppressed_speech_candidates"] == (
+                quiet["suppressed_speech_candidates"] + 1
+            )
+            assert len(model_calls) == 1 and speaker.spoken == []
+            duplicate = await cue("whistle", fresh_cue)
+            dedup = await status()
+            assert not duplicate["admitted"]
+            assert dedup["last_initiative_gate_reason"] == "duplicate_event_cooldown"
+            assert dedup["suppressed_speech_candidates"] == (
+                silence["suppressed_speech_candidates"] + 1
+            )
+            assert len(model_calls) == 1 and speaker.spoken == []
+            records = (await user.get(api + "/memories", headers=auth)).raise_for_status().json()[
+                "records"
+            ]
+            assert len([r for r in records if r["summary"] == quiet_cue]) == 1
+            assert len([r for r in records if r["summary"] == fresh_cue]) == 2
+            assert quiet["last_initiative_suppression"] == "manual_quiet"
+            assert dedup["last_initiative_suppression"] == "duplicate_event_cooldown"
 
 
 @pytest.mark.asyncio

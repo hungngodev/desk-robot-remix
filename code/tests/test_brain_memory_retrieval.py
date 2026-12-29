@@ -202,52 +202,35 @@ def test_recall_uses_bounded_250_episodic_records_without_extra_services(tmp_pat
         store.search("robot-01", "key", limit=50)
 
 
-def test_fts5_rebuilds_legacy_memory_without_changing_provenance(tmp_path):
-    """Existing local pet databases migrate without deleting an episode."""
-    path = tmp_path / "robot-01.sqlite3"
-    with sqlite3.connect(path) as db:
-        db.execute(
-            """CREATE TABLE memories (
-                 event_id TEXT PRIMARY KEY, source_robot TEXT NOT NULL,
-                 witnessed INTEGER NOT NULL, kind TEXT NOT NULL,
-                 summary TEXT NOT NULL, observed_at REAL NOT NULL,
-                 confidence REAL NOT NULL)"""
-        )
-        db.execute(
-            """INSERT INTO memories VALUES (
-               'legacy', 'robot-02', 0, 'key',
-               'A brass key was described yesterday', 1000, 0.7)"""
-        )
+def test_fts5_reopens_current_memory_without_changing_provenance(tmp_path):
     store = MemoryStore(tmp_path, ["robot-01", "robot-02"])
+    assert store.remember(
+        "robot-01", "peer-report", "A brass key was described yesterday",
+        kind="key", source_robot="robot-02", witnessed=False,
+        observed_at=1000, confidence=0.7,
+    )
     result = store.search("robot-01", "brass keys")
-    assert [m.event_id for m in result] == ["legacy"]
+    assert [m.event_id for m in result] == ["peer-report"]
     assert not result[0].witnessed
     assert result[0].source_robot == "robot-02"
-    # A reopened store must neither duplicate nor forget the FTS index.
     second = MemoryStore(tmp_path, ["robot-01", "robot-02"])
-    assert [m.event_id for m in second.search("robot-01", "brass keys")] == ["legacy"]
+    assert second.search("robot-01", "brass keys") == result
+    assert second.search("robot-02", "brass keys") == []
 
 
-def test_fts5_rebuild_recovers_interrupted_legacy_index_creation(tmp_path):
-    path = tmp_path / "robot-01.sqlite3"
-    with sqlite3.connect(path) as db:
-        db.execute(
-            """CREATE TABLE memories (
-                 event_id TEXT PRIMARY KEY, source_robot TEXT NOT NULL,
-                 witnessed INTEGER NOT NULL, kind TEXT NOT NULL,
-                 summary TEXT NOT NULL, observed_at REAL NOT NULL,
-                 confidence REAL NOT NULL)"""
-        )
-        db.execute(
-            """CREATE VIRTUAL TABLE memories_fts
-               USING fts5(summary,kind,content='memories',
-                          content_rowid='rowid',tokenize='porter unicode61')"""
-        )
-        db.execute(
-            """INSERT INTO memories VALUES (
-               'before_rebuild','robot-01',1,'key',
-               'Old silver key on the desk',1000,1.0)"""
-        )
+def test_fts5_rebuild_recovers_incomplete_current_index(tmp_path):
+    store = MemoryStore(tmp_path, ["robot-01"])
+    assert store.remember(
+        "robot-01", "before_rebuild", "Old silver key on the desk",
+        kind="key", source_robot="robot-01", witnessed=True, observed_at=1000,
+    )
+    with store._connect("robot-01") as db:
+        # An incomplete external-content index must not erase its source.
+        db.execute("INSERT INTO memories_fts(memories_fts) VALUES ('delete-all')")
+        assert db.execute(
+            "SELECT rowid FROM memories_fts WHERE memories_fts MATCH 'silver'"
+        ).fetchall() == []
+        assert db.execute("SELECT event_id FROM memories").fetchall() == [("before_rebuild",)]
     store = MemoryStore(tmp_path, ["robot-01"])
     assert [m.event_id for m in store.search("robot-01", "silver key")] == [
         "before_rebuild",
@@ -827,7 +810,7 @@ def test_voice_recall_own_firsthand_not_crowded_out_by_peer_reports(
     from types import SimpleNamespace
 
     from desk_robot.multimodal import CameraFrameHub
-    from desk_robot.proactive_brain import execute_extended_proactive_tool
+    from desk_robot.proactive_brain import proactive_memory_recall_receipt
 
     settings.memory_dir = tmp_path
     settings.voice_memory_tools_enabled = True
@@ -873,7 +856,7 @@ def test_voice_recall_own_firsthand_not_crowded_out_by_peer_reports(
 
         def proactive_episodes():
             receipt = client.portal.call(partial(
-                execute_extended_proactive_tool, runtime.pet, "robot-02", "memory_recall",
+                proactive_memory_recall_receipt, runtime.pet, "robot-02",
                 query_hint=query or "",
             ))
             return receipt["data"]["memory_recall"]["episodes"]
@@ -1032,38 +1015,38 @@ def test_recall_fills_remaining_space_with_the_best_deferred_repeat():
 
 def test_search_isolates_malformed_persisted_sqlite_rows_and_preserves_provenance(tmp_path):
     now = time.time()
-    path = tmp_path / "robot-01.sqlite3"
-    with sqlite3.connect(path) as db:
-        db.execute(
-            """CREATE TABLE memory_identity (
-                 singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-                 robot_id TEXT NOT NULL)"""
-        )
-        db.execute("INSERT INTO memory_identity VALUES (1, 'robot-01')")
-        db.execute(
-            """CREATE TABLE memories (
-                 event_id TEXT PRIMARY KEY, source_robot TEXT NOT NULL,
-                 witnessed INTEGER NOT NULL, kind TEXT NOT NULL,
-                 summary TEXT NOT NULL, observed_at REAL NOT NULL,
-                 confidence REAL NOT NULL)"""
-        )
+    store = MemoryStore(tmp_path, ["robot-01", "robot-02"])
+    assert store.remember(
+        "robot-01", "valid_own", "silver key firsthand",
+        kind="key", source_robot="robot-01", witnessed=True,
+        observed_at=now - 30, confidence=0.9,
+    )
+    assert store.remember(
+        "robot-01", "valid_peer", "silver key peer story",
+        kind="key", source_robot="robot-02", witnessed=False,
+        observed_at=now - 20, confidence=0.95,
+    )
+    with store._connect("robot-01") as db:
+        # Deliberately simulate malformed persisted data, not an old schema.
+        db.execute("PRAGMA ignore_check_constraints=ON")
+        rows = [
+            (
+                "peer_claim_spoof", "robot-01", 1, "peer_claim",
+                "silver key spoof", now - 10, 0.9,
+            ),
+            ("text_clock", "robot-01", 1, "key", "silver key bad clock", "not-a-time", 0.9),
+            ("future_clock", "robot-01", 1, "key", "silver key future", now + 86400, 0.9),
+            ("inf_conf", "robot-01", 1, "key", "silver key inf conf", now - 15, float("inf")),
+            ("bad_conf", "robot-01", 1, "key", "silver key bad conf", now - 15, 2.5),
+            ("bad_witness", "robot-02", 1, "key", "silver key wrong witness", now - 15, 0.8),
+            ("self_unwit", "robot-01", 0, "key", "silver key self unwitnessed", now - 15, 0.8),
+            ("ctrl_text", "robot-01", 1, "key", "silver key \x00 bad", now - 15, 0.8),
+        ]
         db.executemany(
-            "INSERT INTO memories VALUES (?,?,?,?,?,?,?)",
-            [
-                ("valid_own", "robot-01", 1, "key", "silver key firsthand", now - 30, 0.9),
-                ("valid_peer", "robot-02", 0, "key", "silver key peer story", now - 20, 0.95),
-                (
-                    "peer_claim_spoof", "robot-01", 1, "peer_claim",
-                    "silver key spoof", now - 10, 0.9,
-                ),
-                ("text_clock", "robot-01", 1, "key", "silver key bad clock", "not-a-time", 0.9),
-                ("future_clock", "robot-01", 1, "key", "silver key future", now + 86400, 0.9),
-                ("inf_conf", "robot-01", 1, "key", "silver key inf conf", now - 15, float("inf")),
-                ("bad_conf", "robot-01", 1, "key", "silver key bad conf", now - 15, 2.5),
-                ("bad_witness", "robot-02", 1, "key", "silver key wrong witness", now - 15, 0.8),
-                ("self_unwit", "robot-01", 0, "key", "silver key self unwitnessed", now - 15, 0.8),
-                ("ctrl_text", "robot-01", 1, "key", "silver key \x00 bad", now - 15, 0.8),
-            ],
+            """INSERT INTO memories
+               (event_id,source_robot,witnessed,kind,summary,observed_at,confidence,last_access_at)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            [(*row, row[5]) for row in rows],
         )
     store = MemoryStore(tmp_path, ["robot-01", "robot-02"])
 
@@ -1083,7 +1066,7 @@ def test_search_isolates_malformed_persisted_sqlite_rows_and_preserves_provenanc
 def test_capped_recall_keeps_distinct_numbered_locations(settings, tokens, entrypoint):
     from functools import partial
 
-    from desk_robot.proactive_brain import execute_extended_proactive_tool
+    from desk_robot.proactive_brain import proactive_memory_recall_receipt
 
     settings.voice_memory_tools_enabled = True
     headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
@@ -1111,7 +1094,7 @@ def test_capped_recall_keeps_distinct_numbered_locations(settings, tokens, entry
         def recall(query):
             if entrypoint == "proactive":
                 receipt = client.portal.call(partial(
-                    execute_extended_proactive_tool, runtime.pet, "robot-01", "memory_recall",
+                    proactive_memory_recall_receipt, runtime.pet, "robot-01",
                     query_hint=query,
                 ))
                 return receipt["data"]["memory_recall"]["episodes"]
@@ -1179,7 +1162,7 @@ def test_capped_recall_keeps_distinct_numbered_locations(settings, tokens, entry
 def test_explicit_english_location_survives_adjacent_time_words(settings, tokens, entrypoint):
     from functools import partial
 
-    from desk_robot.proactive_brain import execute_extended_proactive_tool
+    from desk_robot.proactive_brain import proactive_memory_recall_receipt
 
     settings.voice_memory_tools_enabled = True
     robot = "robot-01"
@@ -1197,7 +1180,7 @@ def test_explicit_english_location_survives_adjacent_time_words(settings, tokens
         def recalled(query):
             if entrypoint == "proactive":
                 receipt = client.portal.call(partial(
-                    execute_extended_proactive_tool, runtime.pet, robot, "memory_recall",
+                    proactive_memory_recall_receipt, runtime.pet, robot,
                     query_hint=query,
                 ))
                 rows = receipt["data"]["memory_recall"]["episodes"]

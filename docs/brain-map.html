@@ -534,7 +534,7 @@
 
             <g class="node tone-ok" data-node="tool-recall" tabindex="0" role="button" aria-label="recall tool">
               <rect class="box" x="38" y="278" width="366" height="120"/>
-              <text class="title" x="56" y="302">3. recall(mode=search|read, scope?)</text>
+              <text class="title" x="56" y="302">3. recall(op=search|read, scope?)</text>
               <text class="sub" x="56" y="320">scope: all | memory | spatial (OpenClaw 2-step)</text>
               <text class="sub" x="56" y="336">FTS5 + BM25 + ACT-R Petrov O(1) + spatial map</text>
               <text class="sub" x="56" y="352">search → snippets + intents · read → full records</text>
@@ -967,10 +967,10 @@
     },
     "tool-recall": {
       kicker: "Active Tool 3 / 7 · Read",
-      title: "recall(mode=search|read, scope?)",
+      title: "recall(op=search|read, scope?)",
       body: "OpenClaw 2-step search-then-read retrieval against per-pet SQLite (FTS5 + BM25 + ACT-R Petrov O(1) decay) plus active standing intents and spatial sightings.",
       source: "pet_brain.py::handle_recall · memory.py",
-      contract: "mode='search'|'read' · scope='all'|'memory'|'spatial'",
+      contract: "op='search'|'read' · read requires non-empty event_ids · scope='all'|'memory'|'spatial'",
       safety: "Q21: stays strictly local even on remote endpoints",
       bullets: [
         "Prevents prompt bloat by fetching snippets before full records.",

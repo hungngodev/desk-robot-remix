@@ -28,6 +28,7 @@ from difflib import SequenceMatcher
 from functools import wraps
 from pathlib import Path
 from threading import Lock
+from types import EllipsisType
 from typing import Literal
 
 from .fleet_identity import valid_unique_robot_ids
@@ -46,6 +47,22 @@ _RELAY_TOKEN = re.compile(r"[0-9a-f]{32}\Z")
 # The event kind, not a generated story's wording, owns this boundary.
 FICTIONAL_MEMORY_KINDS = ("fictional_dream",)
 PEER_MEMORY_KINDS = ("peer_claim", "peer_report", "peer_utterance")
+
+_INTENT_TOKEN_RE = re.compile(r"[^\W_]+")
+_NEGATED_CUE_RE = re.compile(
+    r"\b(?:no|not|never|none|nothing|without|missing|gone|absent|disappeared|"
+    r"removed|empty|cannot see|can't see|couldn't see|couldn't find|can't find|"
+    r"didn't see|no sign of|nowhere)\b",
+    re.I,
+)
+
+def intent_tokens(text: str) -> frozenset[str]:
+    if not isinstance(text, str):
+        return frozenset()
+    normalized = unicodedata.normalize("NFC", text).casefold()
+    return frozenset(_INTENT_TOKEN_RE.findall(normalized))
+
+
 
 # Submitted speech remains an outcome diagnostic, not proof of playback.
 CONFIRMED_SPEECH_OUTCOMES = {
@@ -438,16 +455,32 @@ class StandingIntent:
     scope: StandingIntentScope = "private"
 
 
+@dataclass(frozen=True, slots=True)
+class StoredObservation:
+    """One actually retained episode and its original eligible reminder revisions."""
+
+    event_id: str
+    matched_intents: tuple[StandingIntent, ...] = ()
+
+
 @dataclass(eq=False, slots=True)
-class StandingSourceLease:
-    """Transient authority for one existing source-matcher owner, never a row cache."""
+class StandingLease:
+    """Transient authority for one standing reminder owner, never a row cache."""
 
     robot_id: str
-    source_event_id: str
+    source_event_id: str | None
     source_retired: bool = False
     target: StandingIntent | None = None
     attempt_id: str | None = None
     target_retired: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class StandingCheckinReservation:
+    """The exact committed check-in allowance and its one-shot refund capability."""
+
+    intent: StandingIntent
+    take_refund: Callable[[float], Callable[[], bool] | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1010,7 +1043,7 @@ class MemoryStore:
         # Only transient active leases and admitted mutation selectors. Never
         # hold this lock while touching SQLite, awaiting, or calling a speaker.
         self._standing_lock = Lock()
-        self._standing_leases: set[StandingSourceLease] = set()
+        self._standing_leases: set[StandingLease] = set()
         self._standing_mutations: dict[object, tuple[str, frozenset[str], frozenset[str]]] = {}
         # Share a short, in-process ordering authority between the actual ACK
         # owner and explicit habit mutations. Never hold it across SQLite I/O.
@@ -1041,10 +1074,10 @@ class MemoryStore:
 
     def _initialize_database(self, robot: str) -> None:
         with self._connect(robot, initializing=True) as db:
-            # Serialize schema inspection, DDL, triggers and FTS rebuild.
-            # Otherwise competing initializers can both attempt ALTER TABLE.
+            # Serialize canonical DDL, triggers and the FTS rebuild.
             db.execute("BEGIN IMMEDIATE")
-            self._initialize_episode_tables(db, robot)
+            self._bind_database_identity(db, robot)
+            self._initialize_episode_tables(db)
             self._initialize_provenance_tables(db)
             self._initialize_deletion_fence(db)
             self._initialize_mutation_tables(db)
@@ -1062,22 +1095,6 @@ class MemoryStore:
                            CHECK(response_style_order >= 0)
                    )"""
             )
-            columns = {row[1] for row in db.execute("PRAGMA table_info(pet_settings)")}
-            if "camera_enabled" not in columns:
-                db.execute(
-                    "ALTER TABLE pet_settings ADD COLUMN camera_enabled "
-                    "INTEGER CHECK(camera_enabled IN (0,1))"
-                )
-            if "mic_enabled" not in columns:
-                db.execute(
-                    "ALTER TABLE pet_settings ADD COLUMN mic_enabled "
-                    "INTEGER CHECK(mic_enabled IN (0,1))"
-                )
-            if "response_style_order" not in columns:
-                db.execute(
-                    "ALTER TABLE pet_settings ADD COLUMN response_style_order "
-                    "INTEGER NOT NULL DEFAULT 0 CHECK(response_style_order >= 0)"
-                )
             row = db.execute(
                 "SELECT manual_quiet, camera_enabled, mic_enabled, response_style_order "
                 "FROM pet_settings WHERE singleton=1"
@@ -1100,7 +1117,8 @@ class MemoryStore:
                     None if mic is None else bool(mic),
                 )
 
-    def _initialize_episode_tables(self, db: sqlite3.Connection, robot: str) -> None:
+    @staticmethod
+    def _initialize_episode_tables(db: sqlite3.Connection) -> None:
         # A deny-only safety budget, separate from recallable memories.
         db.execute(
             """CREATE TABLE IF NOT EXISTS dock_retry_budget (
@@ -1131,26 +1149,6 @@ class MemoryStore:
                          last_access_at REAL,
                          access_count INTEGER NOT NULL DEFAULT 1
                        )"""
-        )
-        self._bind_database_identity(db, robot)
-        # Older private databases lack nullable relay, edit provenance, or Petrov access columns.
-        cols = {row[1] for row in db.execute("PRAGMA table_info(memories)")}
-        if "native_heard_turn" not in cols:
-            db.execute("ALTER TABLE memories ADD COLUMN native_heard_turn TEXT")
-        if "relay_token" not in cols:
-            db.execute("ALTER TABLE memories ADD COLUMN relay_token TEXT")
-        if "operator_edited" not in cols:
-            db.execute(
-                "ALTER TABLE memories ADD COLUMN operator_edited INTEGER NOT NULL DEFAULT 0"
-            )
-        if "last_access_at" not in cols:
-            db.execute("ALTER TABLE memories ADD COLUMN last_access_at REAL")
-        if "access_count" not in cols:
-            db.execute(
-                "ALTER TABLE memories ADD COLUMN access_count INTEGER NOT NULL DEFAULT 1"
-            )
-        db.execute(
-            "UPDATE memories SET last_access_at = observed_at WHERE last_access_at IS NULL"
         )
 
     @staticmethod
@@ -1316,19 +1314,6 @@ class MemoryStore:
                          revision INTEGER NOT NULL DEFAULT 1 CHECK(revision > 0)
                        )"""
         )
-        intent_cols = {
-            row[1] for row in db.execute("PRAGMA table_info(standing_intents)")
-        }
-        if "scope" not in intent_cols:
-            db.execute(
-                "ALTER TABLE standing_intents "
-                "ADD COLUMN scope TEXT NOT NULL DEFAULT 'private'"
-            )
-        if "revision" not in intent_cols:
-            db.execute(
-                "ALTER TABLE standing_intents "
-                "ADD COLUMN revision INTEGER NOT NULL DEFAULT 1 CHECK(revision > 0)"
-            )
         db.execute(
             """CREATE INDEX IF NOT EXISTS standing_intents_robot_state
                        ON standing_intents(robot_id, state, deadline_at)"""
@@ -1349,9 +1334,6 @@ class MemoryStore:
                          reconsider_at REAL
                        )"""
         )
-        idea_cols = {row[1] for row in db.execute("PRAGMA table_info(short_lived_ideas)")}
-        if "reconsider_at" not in idea_cols:
-            db.execute("ALTER TABLE short_lived_ideas ADD COLUMN reconsider_at REAL")
         db.execute(
             """CREATE INDEX IF NOT EXISTS short_lived_ideas_robot_active
                        ON short_lived_ideas(robot_id, state, expires_at)"""
@@ -1408,10 +1390,6 @@ class MemoryStore:
                          PRIMARY KEY (robot_id, key)
                        )"""
         )
-        habit_cols = {row[1] for row in db.execute("PRAGMA table_info(learned_habits)")}
-        if "source_event_id" not in habit_cols:
-            # Older public event labels were truncated and cannot prove ownership.
-            db.execute("ALTER TABLE learned_habits ADD COLUMN source_event_id TEXT")
         db.execute(
             """CREATE TABLE IF NOT EXISTS pet_behavior_revisions (
                          revision INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1423,14 +1401,6 @@ class MemoryStore:
                          created_at REAL NOT NULL
                        )"""
         )
-        rev_cols = {
-            row[1] for row in db.execute("PRAGMA table_info(pet_behavior_revisions)")
-        }
-        if "constraints_json" not in rev_cols:
-            db.execute(
-                "ALTER TABLE pet_behavior_revisions "
-                "ADD COLUMN constraints_json TEXT NOT NULL DEFAULT '{}'"
-            )
         db.execute(
             """CREATE INDEX IF NOT EXISTS pet_behavior_revisions_robot_rev
                        ON pet_behavior_revisions(robot_id, revision DESC)"""
@@ -1559,37 +1529,29 @@ class MemoryStore:
 
     @staticmethod
     def _bind_database_identity(db: sqlite3.Connection, robot_id: str) -> None:
-        """Bind the database to its pet inside the existing schema transaction."""
-        already_bound = db.execute(
+        """Bind only a fresh schema; verify existing ownership before any DDL."""
+        if db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_identity'"
-        ).fetchone() is not None
-        db.execute(
-            """CREATE TABLE IF NOT EXISTS memory_identity (
-                 singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-                 robot_id TEXT NOT NULL
-               )"""
-        )
-        identity = db.execute(
-            "SELECT robot_id FROM memory_identity WHERE singleton=1"
-        ).fetchone()
-        if identity is None:
-            if already_bound:
+        ).fetchone() is None:
+            if db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is not None:
                 raise ValueError("Private memory database identity unavailable")
-            # Legacy filenames are the only identity for core-only stores.
-            # At least reject a legacy episode whose provenance contradicts
-            # that filename before adopting the existing database.
-            if db.execute(
-                """SELECT 1 FROM memories WHERE
-                   (witnessed=1 AND source_robot<>?) OR
-                   (witnessed=0 AND source_robot=?) LIMIT 1""",
-                (robot_id, robot_id),
-            ).fetchone() is not None:
-                raise ValueError("Legacy memory provenance disagrees with robot identity")
+            db.execute(
+                """CREATE TABLE memory_identity (
+                     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                     robot_id TEXT NOT NULL
+                   )"""
+            )
             db.execute(
                 "INSERT INTO memory_identity(singleton,robot_id) VALUES (1,?)",
                 (robot_id,),
             )
-        elif identity != (robot_id,):
+            return
+        identity = db.execute(
+            "SELECT robot_id FROM memory_identity WHERE singleton=1"
+        ).fetchone()
+        if identity is None:
+            raise ValueError("Private memory database identity unavailable")
+        if identity != (robot_id,):
             raise ValueError("Private memory database identity mismatch")
 
     @contextmanager
@@ -1856,6 +1818,53 @@ class MemoryStore:
         For a fictional dream, the local witnessed bit identifies authorship
         under the existing consent contract, not a physical observation.
         """
+        return self._retain_episode(
+            robot_id, event_id, summary, kind=kind, source_robot=source_robot,
+            witnessed=witnessed, observed_at=observed_at, confidence=confidence,
+            camera_provenance=camera_provenance, native_heard_turn=native_heard_turn,
+            relay_token=relay_token, relay_operator_edited=relay_operator_edited,
+            insert_token=insert_token, can_commit=can_commit,
+        ) is not None
+
+    def remember_observation(
+        self,
+        robot_id: str,
+        event_id: str,
+        summary: str,
+        *,
+        kind: str,
+        observed_at: float | None = None,
+        confidence: float = 1.0,
+        camera_provenance: CameraProvenance | None = None,
+        cue_source: str | None | EllipsisType = ...,
+    ) -> StoredObservation | None:
+        """Retain an automatic eyewitness with exactly the eligible revisions at INSERT."""
+        return self._retain_episode(
+            robot_id, event_id, summary, kind=kind, source_robot=robot_id,
+            witnessed=True, observed_at=observed_at, confidence=confidence,
+            camera_provenance=camera_provenance, cue_source=cue_source,
+        )
+
+    def _retain_episode(
+        self,
+        robot_id: str,
+        event_id: str,
+        summary: str,
+        *,
+        kind: str,
+        source_robot: str,
+        witnessed: bool,
+        observed_at: float | None = None,
+        confidence: float = 1.0,
+        camera_provenance: CameraProvenance | None = None,
+        native_heard_turn: str | None = None,
+        relay_token: str | None = None,
+        relay_operator_edited: bool = False,
+        insert_token: str | None = None,
+        can_commit: Callable[[], bool] | None = None,
+        cue_source: str | None | EllipsisType = ...,
+    ) -> StoredObservation | None:
+        """Shared validation and one transaction for every actual episode insert."""
         if (type(robot_id) is not str or type(source_robot) is not str
                 or robot_id not in self.robot_ids or source_robot not in self.robot_ids):
             raise ValueError("Unknown robot identity")
@@ -1943,11 +1952,8 @@ class MemoryStore:
             # DELETE and a delayed remembered event must have ONE order.
             db.execute("BEGIN IMMEDIATE")
             self._require_unsealed_event_write(db)
-            if db.execute(
-                "SELECT 1 FROM deleted_episode_ids WHERE event_id=?",
-                (event_id,),
-            ).fetchone() is not None:
-                return False
+            if self._source_event_replay_fenced(db, event_id):
+                return None
             cursor = db.execute(
                 """INSERT OR IGNORE INTO memories
                    (event_id,source_robot,witnessed,kind,summary,observed_at,confidence,
@@ -1968,7 +1974,7 @@ class MemoryStore:
                    )"""
             )
             if cursor.rowcount != 1:
-                return False
+                return None
             # An old but previously unseen episode can be inserted and
             # immediately evicted by the 250-row retention policy. Report
             # persisted evidence, not merely a successful INSERT, so callers
@@ -1991,8 +1997,17 @@ class MemoryStore:
                 )
             if can_commit is not None and not can_commit():
                 db.rollback()
-                return False
-            return retained
+                return None
+            if not retained:
+                return None
+            matched: tuple[StandingIntent, ...] = ()
+            if cue_source is not ... and self._witnessed_episode_revision_tx(
+                db, robot_id, event_id,
+            ) == (summary.strip(), 0):
+                matched = self._eligible_standing_intents(
+                    db, robot_id, summary, cue_source,
+                )
+            return StoredObservation(event_id, matched)
 
     def retract_peer_copy(
         self, robot_id: str, event_id: str, relay_token: str,
@@ -2036,6 +2051,13 @@ class MemoryStore:
         event, source, witnessed, kind, summary, at, score, op_edited = row
         return Memory(robot_id, event, source, bool(witnessed) and kind not in PEER_MEMORY_KINDS,
                       kind, summary, at, score, bool(op_edited))
+
+    def event_replay_fenced(self, robot_id: str, event_id: str) -> bool:
+        """Read an exact retained replay fence, not a proof of freshness after sealing."""
+        if type(event_id) is not str or not _EVENT_ID.fullmatch(event_id):
+            raise ValueError("Invalid memory event ID")
+        with self._connect(robot_id) as db:
+            return self._source_event_replay_fenced(db, event_id)
 
     def witnessed_episode_revision(
         self, robot_id: str, event_id: str,
@@ -2530,13 +2552,16 @@ class MemoryStore:
             )
 
     @staticmethod
+    def _source_event_replay_fenced(db: sqlite3.Connection, event_id: str) -> bool:
+        return db.execute(
+            "SELECT 1 FROM deleted_episode_ids WHERE event_id=?", (event_id,),
+        ).fetchone() is not None
+
+    @classmethod
     def _require_source_event_not_forgotten(
-        db: sqlite3.Connection, source_event_id: str,
+        cls, db: sqlite3.Connection, source_event_id: str,
     ) -> None:
-        if db.execute(
-            "SELECT 1 FROM deleted_episode_ids WHERE event_id=?",
-            (source_event_id,),
-        ).fetchone() is not None:
+        if cls._source_event_replay_fenced(db, source_event_id):
             raise ValueError("Source event was forgotten")
 
     @classmethod
@@ -3101,13 +3126,13 @@ class MemoryStore:
         assert row is not None
         return self._intent_from_row(row)
 
-    def open_standing_lease(self, robot_id: str, source_event_id: str) -> StandingSourceLease:
-        lease = StandingSourceLease(robot_id, source_event_id)
+    def open_standing_lease(self, robot_id: str, source_event_id: str | None) -> StandingLease:
+        lease = StandingLease(robot_id, source_event_id)
         with self._standing_lock:
             self._standing_leases.add(lease)
         return lease
 
-    def close_standing_lease(self, lease: StandingSourceLease) -> None:
+    def close_standing_lease(self, lease: StandingLease) -> None:
         with self._standing_lock:
             self._standing_leases.discard(lease)
 
@@ -3117,48 +3142,54 @@ class MemoryStore:
                 if lease.robot_id == robot_id and lease.source_event_id == event_id:
                     lease.source_retired = True
 
-    def standing_source_current(self, lease: StandingSourceLease) -> bool:
+    def standing_source_current(self, lease: StandingLease) -> bool:
         with self._standing_lock:
             return lease in self._standing_leases and not lease.source_retired
 
     def bind_standing_target(
-        self, lease: StandingSourceLease, matched: StandingIntent, attempt_id: str,
+        self, lease: StandingLease, matched: StandingIntent, attempt_id: str,
     ) -> None:
         with self._standing_lock:
             lease.target = matched
             lease.attempt_id = attempt_id
             lease.target_retired = False
 
-    def bind_standing_claim(self, lease: StandingSourceLease, claimed: StandingIntent) -> bool:
-        # The claim may have committed and been canceled before its caller
-        # resumes. Do not replace an already retired binding with that receipt.
+    def bind_standing_receipt(self, lease: StandingLease, receipt: StandingIntent) -> bool:
+        # A claim or check-in reservation can commit before its caller resumes.
+        # Do not replace an already retired binding with that receipt.
         with self._standing_lock:
-            if lease.target_retired or not self._standing_target_matches(lease, claimed):
+            if lease.target_retired or not self._standing_target_matches(lease, receipt):
                 return False
-            lease.target = claimed
+            lease.target = receipt
             return True
 
     @staticmethod
-    def _standing_target_matches(lease: StandingSourceLease, prior: StandingIntent) -> bool:
+    def _standing_target_matches(lease: StandingLease, prior: StandingIntent) -> bool:
         target = lease.target
         if target is None or target.robot_id != prior.robot_id or target.id != prior.id:
             return False
         return target == prior or (
-            target.state == "armed" and prior.state == "claimed"
-            and prior.revision == target.revision + 1
+            prior.revision == target.revision + 1
             and prior.attempt_id == lease.attempt_id
+            and (
+                (target.state == "armed" and prior.state == "claimed")
+                or (
+                    target.state == prior.state == "ambiguous"
+                    and target.checkin_count == 0 and prior.checkin_count == 1
+                )
+            )
         )
 
     def standing_target_current(
-        self, lease: StandingSourceLease, claimed: StandingIntent, *, first_transfer: bool = False,
+        self, lease: StandingLease, receipt: StandingIntent, *, first_transfer: bool = False,
     ) -> bool:
         with self._standing_lock:
             if (lease not in self._standing_leases or lease.target_retired
-                    or lease.target != claimed):
+                    or lease.target != receipt):
                 return False
             return not first_transfer or not any(
-                robot_id == claimed.robot_id and (
-                    claimed.id in intent_ids or claimed.source_event_id in request_ids
+                robot_id == receipt.robot_id and (
+                    receipt.id in intent_ids or receipt.source_event_id in request_ids
                 )
                 for robot_id, intent_ids, request_ids in self._standing_mutations.values()
             )
@@ -3216,6 +3247,33 @@ class MemoryStore:
                 if row is not None:
                     return self._intent_from_row(row)
         return None
+
+    def _eligible_standing_intents(
+        self, db: sqlite3.Connection, robot_id: str, summary: str, cue_source: str | None,
+    ) -> tuple[StandingIntent, ...]:
+        tokens = intent_tokens(summary)
+        normalized = unicodedata.normalize("NFC", summary).casefold().replace("\u2019", "'")
+        if not tokens or _NEGATED_CUE_RE.search(normalized):
+            return ()
+        virtual = cue_source is not None and cue_source.strip().casefold() == "virtual"
+        rows = db.execute(
+            f"""SELECT {self._INTENT_COLUMNS} FROM standing_intents
+                WHERE robot_id=? AND state='armed' AND attempt_id IS NULL
+                  AND delivery_count < max_deliveries
+                  AND (deadline_at IS NULL OR deadline_at > ?)
+                ORDER BY created_at DESC, id ASC""",
+            (robot_id, time.time()),
+        )
+        matched = []
+        for row in rows:
+            intent = self._intent_from_row(row)
+            if (
+                (not virtual or intent.trigger_kind == "virtual")
+                and (query := intent_tokens(intent.trigger_query))
+                and query.issubset(tokens)
+            ):
+                matched.append(intent)
+        return tuple(matched)
 
     def list_standing_intents(
         self,
@@ -3350,31 +3408,29 @@ class MemoryStore:
 
     def reserve_standing_intent_checkin(
         self, intent: StandingIntent, *, now: float | None = None,
-    ) -> Callable[[float], Callable[[], bool] | None] | None:
-        """Spend one check-in; return a one-shot off-loop refund for definitely-unsent speech."""
+    ) -> StandingCheckinReservation | None:
+        """Spend one check-in and retain its exact committed refund authority."""
         robot_id = self._require_robot(intent.robot_id)
         intent_id = self._validate_entity_id(intent.id, "standing intent ID")
         if intent.attempt_id is None:
             return None
         attempt_id = self._validate_entity_id(intent.attempt_id, "attempt ID")
         ts = self._coerce_now(now)
-        with self._connect(robot_id) as db:
-            db.execute("BEGIN IMMEDIATE")
-            reserved = db.execute(
-                """UPDATE standing_intents
-                      SET checkin_count=1, updated_at=?, revision=revision+1
-                    WHERE robot_id=? AND id=? AND revision=? AND state='ambiguous' AND attempt_id=?
-                      AND updated_at=? AND deadline_at IS ? AND checkin_count=0""",
-                (ts, robot_id, intent_id, intent.revision, attempt_id,
-                 intent.updated_at, intent.deadline_at),
-            ).rowcount == 1
-        if not reserved:
+        reserved = self._cas_standing_intent(
+            robot_id, intent_id,
+            """UPDATE standing_intents
+                  SET checkin_count=1, updated_at=?, revision=revision+1
+                WHERE robot_id=? AND id=? AND revision=? AND state='ambiguous' AND attempt_id=?
+                  AND updated_at=? AND deadline_at IS ? AND checkin_count=0""",
+            (ts, robot_id, intent_id, intent.revision, attempt_id,
+             intent.updated_at, intent.deadline_at),
+        )
+        if reserved is None:
             return None
 
         # Consume this exact reservation's refund before doing I/O, even on
         # a miss or uncertain commit. Neither an old revision nor a refused
         # refund may affect a later reservation sharing the same wall timestamp.
-        reserved_revision = intent.revision + 1
         refund_once = Lock()
 
         def take_refund(refunded_at: float) -> Callable[[], bool] | None:
@@ -3386,21 +3442,20 @@ class MemoryStore:
             def refund() -> bool:
                 if not write_once.acquire(blocking=False):
                     return False
-                with self._connect(robot_id) as db:
-                    db.execute("BEGIN IMMEDIATE")
-                    return db.execute(
-                        """UPDATE standing_intents
-                              SET checkin_count=0, updated_at=?, revision=revision+1
-                            WHERE robot_id=? AND id=? AND revision=?
-                              AND state='ambiguous' AND attempt_id=?
-                              AND updated_at=? AND deadline_at IS ? AND checkin_count=1""",
-                        (refund_ts, robot_id, intent_id, reserved_revision,
-                         attempt_id, ts, intent.deadline_at),
-                    ).rowcount == 1
+                return self._cas_standing_intent(
+                    reserved.robot_id, reserved.id,
+                    """UPDATE standing_intents
+                          SET checkin_count=0, updated_at=?, revision=revision+1
+                        WHERE robot_id=? AND id=? AND revision=?
+                          AND state='ambiguous' AND attempt_id=?
+                          AND updated_at=? AND deadline_at IS ? AND checkin_count=1""",
+                    (refund_ts, reserved.robot_id, reserved.id, reserved.revision,
+                     reserved.attempt_id, reserved.updated_at, reserved.deadline_at),
+                ) is not None
 
             return refund
 
-        return take_refund
+        return StandingCheckinReservation(reserved, take_refund)
 
     def update_standing_intent(
         self,
@@ -3502,6 +3557,14 @@ class MemoryStore:
         expired = 0
         for target in targets:
             with self._connect(target) as db:
+                if db.execute(
+                    """SELECT 1 FROM standing_intents
+                        WHERE robot_id=? AND state='armed'
+                          AND deadline_at IS NOT NULL AND deadline_at <= ?
+                        LIMIT 1""",
+                    (target, ts),
+                ).fetchone() is None:
+                    continue
                 db.execute("BEGIN IMMEDIATE")
                 expired += db.execute(
                     """UPDATE standing_intents
@@ -3682,7 +3745,7 @@ class MemoryStore:
         now: float | None = None,
     ) -> PetIdea | None:
         self._validate_entity_id(idea_id, "idea ID")
-        ts = self._coerce_now(now)
+        ts = self._coerce_now(now) if now is not None else None
         owner_robot = self._find_robot_for_row("short_lived_ideas", idea_id)
         if owner_robot is None:
             return None
@@ -3690,8 +3753,8 @@ class MemoryStore:
             self._require_robot(robot_id)
             if owner_robot != robot_id:
                 return None
-        updates = ["updated_at=?"]
-        params: list[object] = [ts]
+        updates: list[str] = []
+        params: list[object] = []
         if summary is not None:
             updates.append("summary=?")
             params.append(
@@ -3716,15 +3779,21 @@ class MemoryStore:
                 or extend_ttl_s <= 0
             ):
                 raise ValueError("Invalid extend_ttl_s")
-            updates.append("expires_at=MAX(expires_at, ?)")
-            params.append(ts + float(extend_ttl_s))
         if reconsider_at is not ...:
             updates.append("reconsider_at=?")
             params.append(self._validate_optional_ts(reconsider_at, "idea reconsider_at"))
-        params.extend((idea_id, owner_robot, ts))
         with self._connect(owner_robot) as db:
             db.execute("BEGIN IMMEDIATE")
+            # An ordinary revisit must still be live when its actual writer
+            # acquires authority; supplied explicit cutoffs remain unchanged.
+            ts = self._coerce_now(None) if ts is None else ts
             self._require_event_write(db, source_event_id)
+            updates.append("updated_at=?")
+            params.append(ts)
+            if extend_ttl_s is not None:
+                updates.append("expires_at=MAX(expires_at, ?)")
+                params.append(ts + float(extend_ttl_s))
+            params.extend((idea_id, owner_robot, ts))
             cursor = db.execute(
                 f"UPDATE short_lived_ideas SET {', '.join(updates)} "
                 "WHERE id=? AND robot_id=? AND state='active' AND expires_at > ?",
@@ -3743,7 +3812,9 @@ class MemoryStore:
         source_event_id: str | None = None, now: float | None = None,
     ) -> PetIdea | None:
         self._validate_entity_id(idea_id, "idea ID")
-        ts = self._coerce_now(now)
+        # Explicit caller cutoffs remain exact. For ordinary requests the
+        # lifetime check belongs to the actual acquired writer, not its wait.
+        ts = self._coerce_now(now) if now is not None else None
         owner_robot = self._find_robot_for_row("short_lived_ideas", idea_id)
         if owner_robot is None:
             return None
@@ -3753,14 +3824,22 @@ class MemoryStore:
                 return None
         with self._connect(owner_robot) as db:
             db.execute("BEGIN IMMEDIATE")
+            ts = self._coerce_now(None) if ts is None else ts
             self._require_event_write(db, source_event_id)
             cursor = db.execute(
                 """UPDATE short_lived_ideas
                       SET state='dismissed', updated_at=?
-                    WHERE id=? AND robot_id=? AND state='active'""",
-                (ts, idea_id, owner_robot),
+                    WHERE id=? AND robot_id=? AND state='active' AND expires_at > ?""",
+                (ts, idea_id, owner_robot, ts),
             )
             if cursor.rowcount != 1:
+                # A stale explicit ID cannot dismiss a logically expired idea.
+                # Materialize only that exact active row under the same lease.
+                db.execute(
+                    """UPDATE short_lived_ideas SET state='expired', updated_at=?
+                        WHERE id=? AND robot_id=? AND state='active' AND expires_at <= ?""",
+                    (ts, idea_id, owner_robot, ts),
+                )
                 return None
             row = db.execute(
                 f"SELECT {self._IDEA_COLUMNS} FROM short_lived_ideas WHERE id=?",
@@ -4018,6 +4097,13 @@ class MemoryStore:
         expired = 0
         for target in targets:
             with self._connect(target) as db:
+                if db.execute(
+                    """SELECT 1 FROM short_lived_ideas
+                        WHERE robot_id=? AND state='active' AND expires_at <= ?
+                        LIMIT 1""",
+                    (target, ts),
+                ).fetchone() is None:
+                    continue
                 db.execute("BEGIN IMMEDIATE")
                 expired += db.execute(
                     """UPDATE short_lived_ideas

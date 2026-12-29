@@ -445,26 +445,6 @@ def camera_frame_is_fresh(
     return 0 <= live_age_ms <= 1000 and cont_age_ok and frame.receipt_us > video_turn_started_us
 
 
-def parse_camera_frame_headers(
-    headers: Mapping[str, str], raw: bytes,
-) -> tuple[int, int, int] | None:
-    """Validate `/omni-frame` headers and JPEG payload, returning (age_ms, receipt_us, motion)."""
-    age = headers.get("X-Desk-Camera-Age-Ms", "")
-    receipt = headers.get("X-Desk-Camera-Receipt-Us", "")
-    motion = headers.get("X-Desk-Frame-Motion-Ppm", "")
-    if (
-        age.isascii() and age.isdecimal()
-        and receipt.isascii() and receipt.isdecimal()
-        and motion.isascii() and motion.isdecimal()
-        and 0 <= int(age) <= 1000
-        and 0 < int(receipt) < MAX_FRAME_RECEIPT_US
-        and 0 <= int(motion) <= 1_000_000
-        and is_bounded_jpeg(raw)
-    ):
-        return int(age), int(receipt), int(motion)
-    return None
-
-
 def clean_asr_transcript(raw_heard: object) -> tuple[str, bool]:
     """Return the bounded overlap text and whether it can be quoted whole."""
     if not isinstance(raw_heard, str) or "\x00" in raw_heard:

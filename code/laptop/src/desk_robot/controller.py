@@ -344,11 +344,13 @@ class Coordinator:
         self._voice_monitor_enforced = False
         self._voice_monitor_ready = True
         self._voice_stop_unconfirmed = False
+        self._voice_block_generation = 0
         self._deferred_voice_queue: deque[DeferredMotionRequest] = deque()
         self._deferred_requests: dict[str, DeferredMotionRequest] = {}
         self._deferred_voice_generation = 0
         self._deferred_robot_generation: dict[str, int] = {}
-        self._deferred_dispatch_lock: asyncio.Lock | None = None
+        self._deferred_autonomous_dock: dict[str, tuple[bool, float, int]] = {}
+        self._deferred_dispatch_lock = asyncio.Lock()
         self._deferred_dispatch_task: asyncio.Task | None = None
         self._last_body_status: dict[str, dict] = {}
         self._pending_stop_acks: dict[str, int] = {}
@@ -872,7 +874,7 @@ class Coordinator:
             child for group in self._motion_children.values()
             for child in group if not child.done()
         )
-        dispatch_task = getattr(self, "_deferred_dispatch_task", None)
+        dispatch_task = self._deferred_dispatch_task
         if dispatch_task is not None and not dispatch_task.done():
             wait_targets.append(dispatch_task)
         for task in wait_targets:
@@ -908,36 +910,12 @@ class Coordinator:
             if pending:
                 raise TimeoutError("Coordinator shutdown unconfirmed: tasks still retiring")
 
-    def _ensure_voice_gate(self) -> None:
-        if not hasattr(self, "_voice_active_robots"):
-            self._voice_active_robots = set()
-        if not hasattr(self, "_voice_monitor_enforced"):
-            self._voice_monitor_enforced = False
-        if not hasattr(self, "_voice_monitor_ready"):
-            self._voice_monitor_ready = True
-        if not hasattr(self, "_voice_stop_unconfirmed"):
-            self._voice_stop_unconfirmed = False
-        if not hasattr(self, "_deferred_voice_queue"):
-            self._deferred_voice_queue = deque()
-        if not hasattr(self, "_deferred_requests"):
-            self._deferred_requests = {}
-        if not hasattr(self, "_deferred_voice_generation"):
-            self._deferred_voice_generation = 0
-        if not hasattr(self, "_deferred_robot_generation"):
-            self._deferred_robot_generation = {}
-        if not hasattr(self, "_voice_block_generation"):
-            self._voice_block_generation = 0
-        if getattr(self, "_deferred_dispatch_lock", None) is None:
-            self._deferred_dispatch_lock = asyncio.Lock()
-
     def voice_blocks_motion(self) -> str | None:
-        if getattr(self, "_voice_stop_unconfirmed", False):
+        if self._voice_stop_unconfirmed:
             return "Voice priority: speaker STOP unconfirmed"
-        if getattr(self, "_voice_monitor_enforced", False) and not getattr(
-            self, "_voice_monitor_ready", True
-        ):
+        if self._voice_monitor_enforced and not self._voice_monitor_ready:
             return "Voice priority: voice monitor unavailable"
-        if getattr(self, "_voice_active_robots", ()):
+        if self._voice_active_robots:
             return "Voice priority: human speech active"
         return None
 
@@ -949,7 +927,6 @@ class Coordinator:
         monitor_ready: bool | None = None,
         voice_stop_unconfirmed: bool | None = None,
     ) -> None:
-        self._ensure_voice_gate()
         if active_robots is not None:
             self._voice_active_robots = set(active_robots)
         if monitor_enforced is not None:
@@ -960,7 +937,7 @@ class Coordinator:
             self._voice_stop_unconfirmed = bool(voice_stop_unconfirmed)
         if self.voice_blocks_motion() is not None:
             self._voice_block_generation += 1
-            dispatch_task = getattr(self, "_deferred_dispatch_task", None)
+            dispatch_task = self._deferred_dispatch_task
             if dispatch_task is not None and not dispatch_task.done():
                 dispatch_task.cancel()
         if self._voice_stop_unconfirmed or (
@@ -973,7 +950,6 @@ class Coordinator:
     def discard_deferred_motion(
         self, *, robot_id: str | None = None, reason: str = "Deferred motion discarded",
     ) -> int:
-        self._ensure_voice_gate()
         if robot_id is None:
             self._deferred_voice_generation += 1
         else:
@@ -994,13 +970,11 @@ class Coordinator:
             else:
                 kept.append(req)
         self._deferred_voice_queue = kept
-        pending_auto = getattr(self, "_deferred_autonomous_dock", None)
-        if isinstance(pending_auto, dict):
-            if robot_id is None:
-                discarded += len(pending_auto)
-                pending_auto.clear()
-            elif pending_auto.pop(robot_id, None) is not None:
-                discarded += 1
+        if robot_id is None:
+            discarded += len(self._deferred_autonomous_dock)
+            self._deferred_autonomous_dock.clear()
+        elif self._deferred_autonomous_dock.pop(robot_id, None) is not None:
+            discarded += 1
         return discarded
 
     def defer_motion(
@@ -1017,7 +991,6 @@ class Coordinator:
         Original permits NEVER survive across speech_end or resume canceled
         pre-speech exploration; dispatch requires fresh hardware preflight.
         """
-        self._ensure_voice_gate()
         robot = self.robot(robot_id)
         if self.closed or self._stop_confirmations.blocked(robot_id):
             raise OperationError("Robot unavailable or STOP unconfirmed; cannot defer motion")
@@ -1066,8 +1039,6 @@ class Coordinator:
     def deferred_request(self, robot_id: str, request_id: str) -> DeferredMotionRequest:
         """Look up one retained deferred request without mutating queue state."""
         self.robot(robot_id)
-        if not hasattr(self, "_deferred_requests"):
-            raise KeyError("Deferred motion request not found")
         request = self._deferred_requests.get(request_id)
         if request is None or request.robot_id != robot_id:
             raise KeyError("Deferred motion request not found")
@@ -1075,21 +1046,20 @@ class Coordinator:
 
     def schedule_deferred_dispatch(self) -> asyncio.Task | None:
         """Schedule deferred-motion preflight off synchronous/voice listener callbacks."""
-        self._ensure_voice_gate()
         if (
             self.closed
             or (
                 not self._deferred_voice_queue
-                and not getattr(self, "_deferred_autonomous_dock", None)
+                and not self._deferred_autonomous_dock
             )
             or self._fleet_motion_owner is not None
             or self.voice_blocks_motion() is not None
         ):
             return None
-        existing = getattr(self, "_deferred_dispatch_task", None)
+        existing = self._deferred_dispatch_task
         if existing is not None and not existing.done():
             return existing
-        voice_gen = getattr(self, "_voice_block_generation", 0)
+        voice_gen = self._voice_block_generation
         task = asyncio.create_task(
             self.dispatch_next_deferred(expected_voice_generation=voice_gen)
         )
@@ -1102,8 +1072,6 @@ class Coordinator:
     async def dispatch_next_deferred(
         self, *, expected_voice_generation: int | None = None,
     ) -> Job | None:
-        self._ensure_voice_gate()
-        assert self._deferred_dispatch_lock is not None
         async with self._deferred_dispatch_lock:
             while self._deferred_voice_queue:
                 if (
@@ -1113,11 +1081,11 @@ class Coordinator:
                 ):
                     return None
                 voice_gen = (
-                    getattr(self, "_voice_block_generation", 0)
+                    self._voice_block_generation
                     if expected_voice_generation is None
                     else expected_voice_generation
                 )
-                if getattr(self, "_voice_block_generation", 0) != voice_gen:
+                if self._voice_block_generation != voice_gen:
                     return None
                 req = self._deferred_voice_queue[0]
                 if (
@@ -1179,7 +1147,7 @@ class Coordinator:
                     return None
                 if (
                     self.voice_blocks_motion() is not None
-                    or getattr(self, "_voice_block_generation", 0) != voice_gen
+                    or self._voice_block_generation != voice_gen
                 ):
                     # Human spoke again during preflight: discard instead of replaying.
                     req.state = "discarded"
@@ -1218,16 +1186,15 @@ class Coordinator:
                 req.state = "dispatched"
                 req.job_id = job.id
                 return job
-            pending_auto = getattr(self, "_deferred_autonomous_dock", None)
-            while pending_auto:
+            while self._deferred_autonomous_dock:
                 if (
                     self.closed
                     or self._fleet_motion_owner is not None
                     or self.voice_blocks_motion() is not None
                 ):
                     return None
-                robot_id = next(iter(pending_auto))
-                initial_low, expires_at, camera_grant = pending_auto.pop(robot_id)
+                robot_id = next(iter(self._deferred_autonomous_dock))
+                initial_low, expires_at, camera_grant = self._deferred_autonomous_dock.pop(robot_id)
                 if (
                     time.monotonic() >= expires_at
                     or self._stop_confirmations.blocked(robot_id)
@@ -1531,8 +1498,8 @@ class Coordinator:
                         if (
                             not self.closed
                             and (
-                                getattr(self, "_deferred_voice_queue", None)
-                                or getattr(self, "_deferred_autonomous_dock", None)
+                                self._deferred_voice_queue
+                                or self._deferred_autonomous_dock
                             )
                             and self.voice_blocks_motion() is None
                         ):
@@ -1801,11 +1768,7 @@ class Coordinator:
             return None
 
         if self.voice_blocks_motion() is not None:
-            pending_auto = getattr(self, "_deferred_autonomous_dock", None)
-            if pending_auto is None:
-                pending_auto = {}
-                self._deferred_autonomous_dock = pending_auto
-            pending_auto[robot_id] = (initial_low, expires_at, camera_grant)
+            self._deferred_autonomous_dock[robot_id] = (initial_low, expires_at, camera_grant)
             return None
         try:
             await self.operator_arm(robot_id, require_low_battery=True)

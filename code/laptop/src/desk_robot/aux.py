@@ -11,6 +11,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .sensor_event_contract import (
+    ProactiveToolData,
     fuel_sample_is_fresh,
     is_int_in_range,
     is_uint,
@@ -65,6 +66,25 @@ def fresh_aux_acquisition(
             or age + elapsed_ms >= max_age_ms):
         return False
     return previous_seq is None or uint32_is_newer(seq, previous_seq)
+
+
+def sht41_measurement_fields(reading: dict[str, Any]) -> ProactiveToolData:
+    """Project bounded climate values after the caller admits an acquisition."""
+    temp, rh = reading.get("temp_centi"), reading.get("rh_centi")
+    if not is_int_in_range(temp, -4500, 13000) or not is_uint(rh, 10000):
+        return {}
+    return {"sht41": {"temp_centi": temp, "rh_centi": rh}}
+
+
+def bmp280_pressure_fields(reading: dict[str, Any]) -> ProactiveToolData:
+    """Project bounded pressure, never the BMP chip temperature as ambient."""
+    pressure = reading.get("pressure_pa")
+    if (reading.get("present") is not True
+            or not is_int_in_range(reading.get("chip_id"), 0x58, 0x58)
+            or not is_int_in_range(reading.get("temp_centi"), -4000, 8500)
+            or not is_int_in_range(pressure, 30000, 120000)):
+        return {}
+    return {"bmp280": {"pressure_pa": pressure, "physically_verified": False}}
 
 
 def aux_boot_epoch(data: dict[str, Any]) -> int | None:

@@ -5814,7 +5814,10 @@ async def test_malformed_ollama_look_returns_provider_unavailable_and_can_retry(
             multimodal=visual,
             coordinator=SimpleNamespace(robot=settings.robot),
             _voice_turn_generations={robot: gen},
-            voice_events=SimpleNamespace(monitor_ready=True, _event_generation=1),
+            voice_events=SimpleNamespace(
+                monitor_ready=True, _event_generation=1,
+                bridge_session_id=signer.bridge.BRIDGE_SESSION_ID,
+            ),
             pet=SimpleNamespace(voice_monitor_ready=True),
         )
         app = create_app(settings, runtime=runtime)
@@ -5829,8 +5832,9 @@ async def test_malformed_ollama_look_returns_provider_unavailable_and_can_retry(
             ) as mac:
                 async def look(question):
                     body = json.dumps({"question": question}).encode()
-                    headers = signer._receipt_headers(
-                        bridge_token, robot, "mac-01", gen, "POST", path, "",
+                    headers = signer.tool_receipt_headers(
+                        bridge_token, robot, "mac-01", signer.bridge.BRIDGE_SESSION_ID,
+                        gen, "POST", path, "",
                         hashlib.sha256(body).hexdigest(),
                     )
                     return await mac.post(path, content=body, headers={

@@ -24,11 +24,13 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .api_ingress import require_configured_robot
 from .api_lifecycle import require_runtime_ready
+from .api_memory_mutations import _memory_storage_errors
 from .brain_arbiter import PRIORITY_HUMAN_SPEECH
 from .config import Settings
 from .controller import OperationError
 from .expression_policy import derive_expression_style
 from .proactive_brain import InteractionTurn
+from .runtime import audio_permission_fields
 from .speech_adapters import ModelDecisionError
 from .streamed_ollama import OllamaStreamProviderError
 
@@ -143,6 +145,7 @@ class _UIPermissionsPayload(BaseModel):
     camera_enabled: bool | None = None
     mic_enabled: bool | None = None
     motion_enabled: bool | None = None
+    host_audio_cues_enabled: bool | None = None
 
 
 class _UIQuietPayload(BaseModel):
@@ -214,6 +217,11 @@ def _render_ui_html(
     safe_csrf = html.escape(csrf_token, quote=True)
     interactive = mode == "simulation" and virtual_interactive
     permission_label = "Mac mic" if interactive else "Host audio cues"
+    audio_permission = "host_audio_cues_enabled" if mode == "hardware" else "mic_enabled"
+    audio_status = (
+        "audioAllowed ? 'allowed' : 'off'" if mode == "hardware"
+        else "st.mac_mic ?? (audioAllowed ? 'allowed' : 'off')"
+    )
     resume_button = (
         '<button id="resumeBtn" type="button" disabled>Resume pet</button>'
         if interactive else ""
@@ -431,10 +439,10 @@ def _render_ui_html(
     document.getElementById('jobLabel').textContent = `job: ${{st.job_state || 'idle'}}`;
     const m = st.media || {{}};
     document.getElementById('sourceSel').value = m.source || 'none';
-    const micOpen = m.mic_enabled;
+    const audioAllowed = m.{audio_permission};
     const pills = [
-      ['cam', m.camera_enabled, m.camera_capture_active ? 'capturing' : 'idle'],
-      ['{permission_label}', micOpen, st.mac_mic ?? (micOpen ? 'allowed' : 'off')],
+      ['cam', m.camera_enabled, cameraCaptureLabel()],
+      ['{permission_label}', audioAllowed, {audio_status}],
       ['motion', st.motion_enabled, st.motion_enabled ? 'on' : 'off'],
       ['quiet', st.quiet, st.quiet ? 'quiet' : 'open'],
       ['vision model', m.vision_available ? null : false,
@@ -442,7 +450,8 @@ def _render_ui_html(
     ];
     document.getElementById('indicators').innerHTML = pills.map(
       ([k, on, txt]) =>
-        `<span class="pill${{on === null ? '' : on ? ' on' : ' off'}}">${{k}}: ${{txt}}</span>`,
+        `<span class="pill${{on === null ? '' : on ? ' on' : ' off'}}"` +
+        `${{k === 'cam' ? ' id="cameraCapture"' : ''}}>${{k}}: ${{txt}}</span>`,
     ).join('');
   }}
 
@@ -466,11 +475,25 @@ def _render_ui_html(
   let recognition = null, camera = null, playing = null;
   let cameraRequest = 0, refreshId = 0, turnId = 0;
   let petActionId = 0, renderedSwapId = 0, renderedPet = null;
+  function cameraCaptureLabel() {{
+    // Only this page owns its one-shot webcam stream. A received image is not
+    // proof of an active capture, and physical head capture is unobserved here.
+    if ({str(mode == "hardware").lower()}) return 'capture status unavailable';
+    return camera?.getTracks().some(track => track.readyState === 'live')
+      ? 'capturing' : 'idle';
+  }}
+
+  function updateCameraCapture() {{
+    const pill = document.getElementById('cameraCapture');
+    if (pill) pill.textContent = `cam: ${{cameraCaptureLabel()}}`;
+  }}
+
   function stopCamera() {{
     cameraRequest++;
     if (camera) camera.getTracks().forEach(t => t.stop());
     camera = video.srcObject = null;
     video.style.display = 'none';
+    updateCameraCapture();
   }}
 
   function stopMedia() {{
@@ -502,11 +525,13 @@ def _render_ui_html(
       throw err;
     }}
     if (id !== refreshId) return;
-    if (!state.media.camera_available || state.media.source !== 'webcam') stopCamera();
+    if (!state.media.camera_available || state.media.source !== 'webcam'
+        || state.media.source_epoch !== curState.media?.source_epoch) stopCamera();
     if (!previewTimer) renderState(state);
     else {{
       curState = state;
       renderResume(state.pet_enabled, state.pet_generation);
+      updateCameraCapture();
     }}
     return state;
   }}
@@ -563,6 +588,7 @@ def _render_ui_html(
       const stream = await navigator.mediaDevices.getUserMedia({{ video: true, audio: false }});
       if (id !== cameraRequest) {{ stream.getTracks().forEach(t => t.stop()); return; }}
       camera = video.srcObject = stream;
+      updateCameraCapture();
       video.style.display = 'block';
       await video.play();
       if (id !== cameraRequest) return;
@@ -641,7 +667,7 @@ def _render_ui_html(
     }});
   }}
   inputControl('camBtn', 'camera_enabled');
-  inputControl('micBtn', 'mic_enabled');
+  inputControl('micBtn', '{audio_permission}');
   document.getElementById('motionBtn').addEventListener('click', () =>
     postJson('/permissions', {{ motion_enabled: !curState.motion_enabled }}).then(refresh));
   document.getElementById('quietBtn').onclick = () => {{
@@ -692,6 +718,7 @@ def _render_ui_html(
   document.getElementById('scrubPreview').addEventListener('input', (ev) =>
     applyPreview(Number(ev.target.value)));
   document.getElementById('playPreview').addEventListener('click', () => {{
+    if (previewPct === 100) applyPreview(0);
     if (previewTimer) return;
     previewTimer = setInterval(() => {{
       if (previewPct >= 100) {{ clearInterval(previewTimer); previewTimer = null; return; }}
@@ -811,7 +838,7 @@ def register_virtual_ui_routes(
     def _primary_robot():
         return settings.robots[0]
 
-    def _state_payload(robot_id: str) -> dict[str, object]:
+    def _state_payload(robot_id: str, character: str) -> dict[str, object]:
         rt = app.state.runtime
         robot = settings.robot(robot_id)
         head = rt.coordinator.heads.get(robot_id)
@@ -825,10 +852,9 @@ def register_virtual_ui_routes(
             if media is not None
             else {
                 "camera_enabled": settings.camera_enabled,
-                "camera_capture_active": False,
                 "camera_available": False,
-                "mic_enabled": settings.mic_enabled,
-                "mic_available": False,
+                **audio_permission_fields(settings),
+                "mic_available": None if settings.mode == "hardware" else False,
                 "vision_available": bool(settings.local_vision_model.strip()),
                 "speech_available": True,
                 "typed_chat_available": True,
@@ -837,7 +863,6 @@ def register_virtual_ui_routes(
                 "source_epoch": 0,
             }
         )
-        profile = rt.memory.get_effective_behavior(robot_id, robot.persona)
         return {
             "robot_id": robot_id,
             "name": robot.name,
@@ -851,7 +876,7 @@ def register_virtual_ui_routes(
             "pet_generation": pet.states[robot_id].generation,
             "motion_resets_on_restart": True,
             "quiet": bool(pet.is_quiet(robot_id)),
-            "expression_style": derive_expression_style(profile.character).as_dict(),
+            "expression_style": derive_expression_style(character).as_dict(),
             "media": media_status,
             "mac_mic": getattr(rt, "mac_mic", None),
             "local_only": True,
@@ -899,9 +924,36 @@ def register_virtual_ui_routes(
 
     @app.get("/ui/api/pet/{robot_id}/state")
     async def ui_pet_state(robot_id: str, request: Request):
-        _require_valid_session(request, store, require_csrf=False)
-        require_configured_robot(settings, robot_id)
-        return JSONResponse(_state_payload(robot_id), headers={"Cache-Control": "no-store"})
+        session = _require_valid_session(request, store, require_csrf=False)
+        robot = require_configured_robot(settings, robot_id)
+        await require_runtime_ready(request)
+        rt = app.state.runtime
+        memory, conversation, pet = rt.memory, rt.conversation, rt.pet
+        try:
+            with _memory_storage_errors():
+                profile = await conversation._run_tracked_memory_read(
+                    memory.get_effective_behavior, robot_id, robot.persona,
+                )
+        except RuntimeError as exc:
+            if str(exc) != "Memory read admission capacity reached":
+                raise
+            raise HTTPException(503, "Pet status temporarily unavailable") from exc
+        if _require_valid_session(request, store, require_csrf=False) is not session:
+            raise HTTPException(403, "Valid local UI session required")
+        await require_runtime_ready(request)
+        if (
+            app.state.runtime is not rt or rt.memory is not memory
+            or rt.conversation is not conversation or rt.pet is not pet
+        ):
+            raise HTTPException(503, "Runtime unavailable")
+        applied_policy = pet._synced_constraints.get(robot_id)
+        if applied_policy is not None and profile.revision < applied_policy[0]:
+            raise HTTPException(503, "Pet behavior changed during state read; retry")
+        # Only the durable profile read crossed threads. Render current live
+        # state after it returns, never the head/media fields from before STOP.
+        return JSONResponse(
+            _state_payload(robot_id, profile.character), headers={"Cache-Control": "no-store"},
+        )
 
     @app.post("/ui/api/pet/{robot_id}/turn")
     async def ui_pet_turn(robot_id: str, request: Request, payload: _UITurnPayload):
@@ -947,6 +999,7 @@ def register_virtual_ui_routes(
             camera_enabled=payload.camera_enabled,
             mic_enabled=payload.mic_enabled,
             motion_enabled=payload.motion_enabled,
+            host_audio_cues_enabled=payload.host_audio_cues_enabled,
         )
 
     @app.post("/ui/api/pet/{robot_id}/quiet")

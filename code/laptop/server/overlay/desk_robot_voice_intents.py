@@ -734,16 +734,6 @@ def native_readonly_requests_with_capacity(
     )
 
 
-def native_readonly_requests(
-    transcript: str, *, robot_name: str | None = None,
-    fleet_names: tuple[str, ...] = (),
-) -> tuple[tuple[str, dict], ...]:
-    """Compatibility router for callers that only need the first three tools."""
-    return native_readonly_requests_with_capacity(
-        transcript, robot_name=robot_name, fleet_names=fleet_names,
-    )[0]
-
-
 def aux_pressure_only(
     question: str, *, robot_name: str | None, fleet_names: tuple[str, ...],
 ) -> bool:

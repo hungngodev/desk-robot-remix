@@ -258,7 +258,7 @@ async def test_actual_virtual_desk_sighting_qualifies_only_virtual_reminder(
                 and "red" in state.last_change.description
             ))
         await wait_until(lambda: all(
-            task.done() or meta[1] != "standing_intent"
+            task.done() or meta[1] not in ("standing_intent", "standing_floor")
             for task, meta in runtime.pet._owned_task_meta.items()
         ))
         reminders = (await client.get(path + "/reminders")).raise_for_status().json()["reminders"]

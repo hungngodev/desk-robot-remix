@@ -4,7 +4,6 @@ import asyncio
 import hashlib
 import hmac
 import inspect
-import json
 import secrets
 import time
 from collections.abc import Mapping
@@ -54,7 +53,8 @@ from .config import Settings, api_credentials, secret
 from .controller import OperationError
 from .conversation import Conversation, conversation_turns
 from .operations import bounded_head_reply as _bounded_head_reply
-from .runtime import InputPermissionSaveError, Runtime
+from .realtime_omni_protocol import tool_receipt_message, valid_bridge_session_id
+from .runtime import InputPermissionSaveError, Runtime, audio_permission_fields
 from .streamed_ollama import OllamaStreamProviderError
 from .transport import HeadError
 
@@ -66,36 +66,6 @@ _TOOL_RECEIPT_MAX_AGE_US = 5_000_000
 # monotonic clock domain so an expired replay entry can never become fresh again.
 _TOOL_RECEIPT_REPLAY_TTL_S = 10.0
 _TOOL_RECEIPT_MAX_REPLAY_ENTRIES = 512
-
-
-def _tool_receipt_message(
-    robot_id: str,
-    device_id: str,
-    generation: int,
-    method: str,
-    path: str,
-    raw_query: str,
-    body_sha256: str,
-    issued_us: int,
-    receipt_id: str,
-) -> bytes:
-    """Canonical bridge to Mac HMAC v2 receipt payload, never model supplied text."""
-    return json.dumps(
-        [
-            2,
-            robot_id,
-            device_id,
-            generation,
-            method.upper(),
-            path,
-            raw_query,
-            body_sha256,
-            issued_us,
-            receipt_id,
-        ],
-        separators=(",", ":"),
-        ensure_ascii=True,
-    ).encode("ascii")
 
 
 class CommandRequest(BaseModel):
@@ -325,6 +295,7 @@ def create_app(
         receipt_id = request.headers.get("x-desk-robot-tool-receipt-id", "")
         issued_text = request.headers.get("x-desk-robot-tool-receipt-at-us", "")
         device_id = request.headers.get("x-desk-robot-tool-receipt-device", "")
+        bridge_session_id = request.headers.get("x-desk-robot-bridge-session", "")
         generation_text = request.headers.get(
             "x-desk-robot-tool-receipt-generation", ""
         )
@@ -332,6 +303,7 @@ def create_app(
         if (
             not configured_device
             or device_id != configured_device
+            or not valid_bridge_session_id(bridge_session_id)
             or len(receipt_id) != 32
             or any(char not in "0123456789abcdef" for char in receipt_id)
             or len(signature) != 64
@@ -378,9 +350,10 @@ def create_app(
             return None
         expected = hmac.new(
             signing_token.encode("utf-8"),
-            _tool_receipt_message(
+            tool_receipt_message(
                 robot_id,
                 device_id,
+                bridge_session_id,
                 generation,
                 request.method,
                 request.url.path,
@@ -410,6 +383,7 @@ def create_app(
             or type(source_generations.get(robot_id)) is not int
             or source_generations[robot_id] != generation
             or getattr(listener, "monitor_ready", False) is not True
+            or getattr(listener, "bridge_session_id", None) != bridge_session_id
             or type(listener_epoch) is not int
             or listener_epoch < 0
             or not _pet_voice_monitor_ready(runtime_owner)
@@ -639,12 +613,7 @@ def create_app(
             return
         conversation = getattr(app.state.runtime, "conversation", None)
         speaker = getattr(conversation, "speaker", None)
-        # Older simulated speakers expose only interrupt(). Hardware
-        # KokoroHeadSpeaker uses explicit operator_stop() so ordinary human
-        # barge does not silently revoke future proactive initiative.
-        interrupt = getattr(speaker, "operator_stop", None)
-        if not callable(interrupt):
-            interrupt = getattr(speaker, "interrupt", None)
+        operator_stop = getattr(speaker, "operator_stop", None)
         robot = settings.robot(robot_id)
         if not robot.device_id:
             # The WROOM has already been stopped and pet initiative revoked.
@@ -652,10 +621,10 @@ def create_app(
             # speaker STOP. A successful HTTP 200 would silently hide audio
             # that could still be playing on an unknown or previous head.
             raise HeadError("XIAO speech STOP unconfirmed: no device identity")
-        if not callable(interrupt):
-            raise HeadError("XIAO speech STOP unconfirmed: no speaker adapter")
+        if not callable(operator_stop):
+            raise HeadError("XIAO speech STOP unconfirmed: operator stop unavailable")
         await _bounded_cleanup(
-            interrupt(robot), seconds=2.5,
+            operator_stop(robot), seconds=2.5,
             message="XIAO speech interruption unconfirmed",
         )
 
@@ -1109,6 +1078,7 @@ def create_app(
         camera_enabled: bool | None = None,
         mic_enabled: bool | None = None,
         motion_enabled: bool | None = None,
+        host_audio_cues_enabled: bool | None = None,
     ) -> dict[str, object]:
         active_rt = app.state.runtime
         robot = settings.robot(robot_id)
@@ -1116,19 +1086,21 @@ def create_app(
         await active_rt.apply_owner_permissions(
             robot_id, camera_enabled=camera_enabled, mic_enabled=mic_enabled,
             motion_enabled=motion_enabled,
+            host_audio_cues_enabled=host_audio_cues_enabled,
         )
         media_status = (
             media.status(robot_id, vision_model=settings.local_vision_model)
             if media is not None
             else {
                 "camera_enabled": bool(settings.camera_enabled),
-                "mic_enabled": bool(settings.mic_enabled),
+                **audio_permission_fields(settings),
+                **({"mic_available": None} if settings.mode == "hardware" else {}),
             }
         )
         return {
             "robot_id": robot_id,
             "camera_enabled": bool(settings.camera_enabled),
-            "mic_enabled": bool(settings.mic_enabled),
+            **audio_permission_fields(settings),
             "motion_enabled": bool(robot.motion_enabled),
             "motion_resets_on_restart": True,
             "quiet": bool(active_rt.pet.is_quiet(robot_id)),

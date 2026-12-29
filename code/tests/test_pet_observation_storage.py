@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from desk_robot.memory import StoredObservation
 from desk_robot.pet import PetController
 from desk_robot.vision import SceneChange
 
@@ -20,6 +21,9 @@ def _controller():
     )
     pet.memory = Mock()
     pet.memory.remember.return_value = True
+    pet.memory.remember_observation.side_effect = (
+        lambda robot_id, event_id, summary, **kwargs: StoredObservation(event_id)
+    )
     pet.memory.witnessed_episode_revision.return_value = ("A brass key", 0)
     pet._states = {"robot-01": SimpleNamespace(last_error=None)}
     pet.max_observation_age = 10.0
@@ -44,6 +48,7 @@ async def test_malformed_camera_provenance_is_rejected_before_memory(
             camera_source_identity=(7, 102, 6000000) if has_identity else None,
         )
     pet.memory.remember.assert_not_called()
+    pet.memory.remember_observation.assert_not_called()
     pet.memory.witnessed_episode_revision.assert_not_called()
 
 
@@ -55,8 +60,9 @@ async def test_missing_or_edited_source_stops_automatic_fanout(revision):
     assert not await pet._store_observation(
         "robot-01", SceneChange("key", "A brass key", 0.95),
     )
-    pet.memory.remember.assert_called_once()
-    assert pet.memory.remember.call_args.kwargs["witnessed"] is True
+    pet.memory.remember_observation.assert_called_once()
+    assert pet.memory.remember_observation.call_args.args[0] == "robot-01"
+    pet.memory.remember.assert_not_called()
     pet.memory.forget_episode.assert_not_called()
     pet.memory.retract_peer_copy.assert_not_called()
 
@@ -74,10 +80,13 @@ async def test_failed_peer_preserves_witness_and_independent_peer():
     assert await pet._store_observation(
         "robot-01", SceneChange("key", "A brass key", 0.95),
     )
+    pet.memory.remember_observation.assert_called_once()
+    original = pet.memory.remember_observation.call_args
     calls = pet.memory.remember.call_args_list
-    assert [call.args[0] for call in calls] == ["robot-01", "robot-02", "robot-03"]
-    assert [call.kwargs["witnessed"] for call in calls] == [True, False, False]
-    assert len({call.args[1] for call in calls}) == 1
+    assert original.args[0] == "robot-01"
+    assert [call.args[0] for call in calls] == ["robot-02", "robot-03"]
+    assert [call.kwargs["witnessed"] for call in calls] == [False, False]
+    assert len({original.args[1], *(call.args[1] for call in calls)}) == 1
     assert pet.states["robot-01"].last_error == "Peer memory robot-02: OSError: peer database unavailable"
     pet.memory.forget_episode.assert_not_called()
     pet.memory.retract_peer_copy.assert_not_called()

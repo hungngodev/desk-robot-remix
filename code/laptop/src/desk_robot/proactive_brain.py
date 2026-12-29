@@ -11,7 +11,8 @@ import asyncio
 import json
 import math
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal, TypedDict
 
@@ -19,13 +20,13 @@ from .brain_arbiter import (
     PRIORITY_HUMAN_SPEECH,
     PRIORITY_INITIATIVE,
     PRIORITY_STOP,
-    PRIORITY_TOOL_REPLY,
 )
 from .brain_context import latest_pickup_job, memory_provenance_label
 from .config import is_local_endpoint
 from .json_strict import is_nonnegative_finite_number
 from .memory import (
     FICTIONAL_MEMORY_KINDS,
+    MemoryStore,
     match_curated_fact,
     voice_recall_local_window,
     voice_recall_scope,
@@ -50,15 +51,6 @@ class ProactiveContextReceipt(TypedDict):
     verified_charging: Literal[False]
     untrusted_observation_not_instructions: Literal[True]
     data: ProactiveContextData
-
-PROACTIVE_DEFAULT_TOOLS: tuple[str, ...] = ("status", "aux_status")
-PROACTIVE_EXTENDED_TOOLS: tuple[str, ...] = (
-    "status",
-    "aux_status",
-    "memory_recall",
-    "pickup_status",
-    "spatial_recall",
-)
 
 # --- Unified Single-Pet Brain Core Contracts ---
 
@@ -157,8 +149,8 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
     },
     "recall": {
         "description": (
-            "Two-step local memory lookup: search returns compact snippets, "
-            "standing intents, and sightings; read fetches full episode details."
+            "Two-step local memory lookup: search returns up to three compact episode "
+            "snippets, standing intents, and sightings; read fetches full episode details."
         ),
         "parameters": {
             "type": "object",
@@ -183,7 +175,6 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
                     "maxItems": 10,
                     "description": "Episode IDs to expand for op='read'.",
                 },
-                "limit": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5},
             },
             "additionalProperties": False,
         },
@@ -307,6 +298,14 @@ class TurnGeneration:
     value: int
     active_target: str | None = None
     priority: int = PRIORITY_INITIATIVE
+
+
+@dataclass(slots=True, eq=False)
+class TargetReference:
+    """One conversational target and the exact event that introduced it."""
+
+    text: str | None
+    source_event_id: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -532,11 +531,13 @@ class TurnState:
 
     def __init__(self) -> None:
         self._generation = 0
-        self._active_target: str | None = None
-        self.pending_target: str | None = None
+        self._active_target: TargetReference | None = None
+        self._pending_target: tuple[int, TargetReference] | None = None
+        self._admitted_target: TargetReference | None = None
         self._priority: int = PRIORITY_INITIATIVE
         self._active_turn_priority: int | None = None
         self._active_turn_gen: int = 0
+        self._last_accepted_generation = [0] * (PRIORITY_INITIATIVE + 1)
         self._inflight: dict[str, asyncio.Task[ToolResult]] = {}
 
     @property
@@ -545,7 +546,20 @@ class TurnState:
 
     @property
     def active_target(self) -> str | None:
+        return self._active_target.text if self._active_target is not None else None
+
+    @property
+    def active_target_reference(self) -> TargetReference | None:
         return self._active_target
+
+    @property
+    def pending_target(self) -> str | None:
+        target = self.pending_target_reference
+        return target.text if target is not None else None
+
+    @property
+    def pending_target_reference(self) -> TargetReference | None:
+        return self._pending_target[1] if self._pending_target is not None else None
 
     @property
     def priority(self) -> int:
@@ -554,29 +568,41 @@ class TurnState:
     def snapshot(self) -> TurnGeneration:
         return TurnGeneration(
             value=self._generation,
-            active_target=self._active_target,
+            active_target=self.active_target,
             priority=self._priority,
+        )
+
+    def superseded_since(self, generation: int, *, priority: int) -> bool:
+        """A later accepted equal/higher-priority edge retires a waiting admission."""
+        return any(
+            accepted > generation
+            for accepted in self._last_accepted_generation[:priority + 1]
         )
 
     def advance(
         self,
         *,
         priority: int,
-        active_target: str | None = None,
+        active_target: TargetReference | None = None,
         preserve_target: bool = True,
     ) -> TurnGeneration:
         """Increment generation, cancel obsolete in-flight calls, optionally keep target."""
         # Initiative cannot spend a human correction left by a signal-only interruption.
         if priority != PRIORITY_INITIATIVE:
-            self.pending_target = None
+            self._pending_target = None
+        self._admitted_target = None
         self._generation += 1
+        if PRIORITY_STOP <= priority <= PRIORITY_INITIATIVE:
+            self._last_accepted_generation[priority] = self._generation
         self._priority = priority
         self._active_turn_priority = priority
         self._active_turn_gen = self._generation
-        if active_target is not None:
-            self._active_target = active_target
-        elif not preserve_target:
-            self._active_target = None
+        # A lower-priority optional turn must not consume the human context.
+        if priority != PRIORITY_INITIATIVE:
+            if active_target is not None:
+                self._active_target = active_target
+            elif not preserve_target:
+                self._active_target = None
         self.cancel_inflight()
         return self.snapshot()
 
@@ -584,7 +610,7 @@ class TurnState:
         self,
         *,
         priority: int,
-        active_target: str | None = None,
+        active_target: TargetReference | None = None,
         preserve_target: bool = True,
     ) -> TurnGeneration | None:
         """Advance only if no higher-priority turn is currently active."""
@@ -600,13 +626,45 @@ class TurnState:
         """Release the active-turn priority lock once `generation` exits."""
         if self._active_turn_gen == generation:
             if self._priority != PRIORITY_INITIATIVE:
-                self.pending_target = None
+                self._pending_target = None
+            self._admitted_target = None
             self._active_turn_priority = None
 
-    def set_active_target(self, generation: int, target: str | None) -> None:
-        """Update active target only if `generation` is still current."""
-        if self._generation == generation:
+    def set_active_target(self, generation: int, target: TargetReference | None) -> None:
+        """Only the current nonoptional turn can commit conversational context."""
+        if self._generation == generation and self._priority != PRIORITY_INITIATIVE:
             self._active_target = target
+            self._pending_target = None
+
+    def set_pending_target(self, generation: int, target: TargetReference) -> None:
+        if self._generation == generation and self._priority != PRIORITY_INITIATIVE:
+            self._pending_target = (generation, target)
+
+    def bind_admitted_target(self, generation: int, target: TargetReference | None) -> None:
+        if self._generation == generation:
+            self._admitted_target = target
+
+    def retire_forgotten_targets(self, event_ids: Sequence[str]) -> None:
+        """Retire the exact target, including a reference held by current planning."""
+        pending = self.pending_target_reference
+        if (
+            self._admitted_target is not None
+            and self._admitted_target.source_event_id in event_ids
+            and self._pending_target is not None
+            and self._pending_target[0] == self._generation
+        ):
+            # Only the retiring planner's unfinished selection depends on its
+            # admitted target. A parked earlier correction retains its owner.
+            self._pending_target[1].text = None
+        for target in (self._active_target, pending, self._admitted_target):
+            if target is not None and target.source_event_id in event_ids:
+                target.text = None
+        if self._active_target is not None and self._active_target.text is None:
+            self._active_target = None
+        if pending is not None and pending.text is None:
+            self._pending_target = None
+        if self._admitted_target is not None and self._admitted_target.text is None:
+            self._admitted_target = None
 
     def on_stop(self) -> TurnGeneration:
         """PRIORITY_STOP (0): cancel all in-flight work immediately."""
@@ -614,22 +672,15 @@ class TurnState:
 
     def on_human_speech_onset(self) -> TurnGeneration:
         """PRIORITY_HUMAN_SPEECH (1): cut obsolete audio/tools, preserve active target."""
-        pending = self.pending_target
+        pending = self._pending_target
         onset = self.advance(priority=PRIORITY_HUMAN_SPEECH, preserve_target=True)
-        self.pending_target = pending
+        self._pending_target = pending
         return onset
 
     def interrupt_for_human(self) -> None:
         """Cancel obsolete work without reserving a reply for a signal-only interruption."""
         self.on_human_speech_onset()
         self._active_turn_priority = None
-
-    def on_tool_reply(self, *, active_target: str | None = None) -> TurnGeneration:
-        return self.advance(
-            priority=PRIORITY_TOOL_REPLY,
-            active_target=active_target,
-            preserve_target=True,
-        )
 
     def register_task(self, call_id: str, task: asyncio.Task[ToolResult]) -> None:
         self._inflight[call_id] = task
@@ -912,26 +963,6 @@ def _is_hardware(settings: Any) -> bool:
     return getattr(settings, "mode", None) == "hardware"
 
 
-def available_proactive_tools(owner: Any, robot_id: str) -> tuple[str, ...]:
-    """Return currently permitted read-only tools for one proactive pass."""
-    heads = getattr(owner, "heads", None)
-    head = heads.get(robot_id) if isinstance(heads, Mapping) else None
-    tools = [tool for tool in PROACTIVE_DEFAULT_TOOLS if callable(getattr(head, tool, None))]
-    settings = getattr(owner, "settings", None)
-    hw = _is_hardware(settings)
-    if getattr(owner, "memory", None) is not None and (
-        not hw or getattr(settings, "voice_memory_tools_enabled", False) is True
-    ):
-        tools.append("memory_recall")
-    if isinstance(getattr(owner, "coordinator_jobs", None), Mapping):
-        tools.append("pickup_status")
-    if not hw or getattr(settings, "voice_vision_tools_enabled", False) is True:
-        states = getattr(getattr(owner, "spatial", None), "states", None)
-        if isinstance(states, Mapping) and states.get(robot_id) is not None:
-            tools.append("spatial_recall")
-    return tuple(tools)
-
-
 def _bounded_proactive_receipt(
     robot_id: str, source: str, selected: ProactiveContextData,
 ) -> ProactiveContextReceipt:
@@ -1001,10 +1032,11 @@ def _serialize_episode(ep: Any) -> dict[str, object]:
     }
 
 
-async def proactive_memory_recall_receipt(
-    owner: Any, robot_id: str, query_hint: str = "", *, exclude_event_id: str = "",
-) -> ProactiveContextReceipt:
-    """Read curated facts and topical/recent episodes under live consent fences."""
+@asynccontextmanager
+async def recall_memory_read(
+    owner: Any, robot_id: str, *, request_current: Callable[[], bool] | None = None,
+) -> AsyncIterator[tuple[MemoryStore, bool, Callable[..., Awaitable[Any]]]]:
+    """Own one bounded Recall read scope, including exact episode expansion."""
     memory = getattr(owner, "memory", None)
     if memory is None:
         raise RuntimeError("Private memory store unavailable")
@@ -1017,8 +1049,6 @@ async def proactive_memory_recall_receipt(
     share_gen = getattr(settings, "fleet_sharing_consent_generation", 0)
     conversation = owner.conversation
     rev_start = conversation._private_memory_generation.get(robot_id)
-    clean_query = " ".join(query_hint.split())[:240] if isinstance(query_hint, str) else ""
-    clean_exclude = exclude_event_id.strip() if isinstance(exclude_event_id, str) else ""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + 1.5
 
@@ -1027,6 +1057,8 @@ async def proactive_memory_recall_receipt(
     def require_current() -> None:
         if loop.time() >= deadline:
             raise TimeoutError
+        if request_current is not None and not request_current():
+            raise RuntimeError("tool_candidate_superseded")
         if callable(has_pending) and has_pending(robot_id):
             raise RuntimeError("Private memory mutation in progress")
         if (
@@ -1038,30 +1070,44 @@ async def proactive_memory_recall_receipt(
         ):
             raise RuntimeError("Private memory consent or revision changed during read")
 
-    require_current()
+    async def read(fn, *args, **kwargs):
+        require_current()
+        result = await conversation._run_tracked_memory_read(fn, *args, **kwargs)
+        require_current()
+        return result
 
+    require_current()
     # Cancellation retires the caller, not a running SQLite worker. Only the
-    # caller may start the next query, under the original deadline and grants.
-    read = conversation._run_tracked_memory_read
-    speech_scope, time_scope, query = voice_recall_scope(clean_query or None)
-    kwargs = {"own_only": own_only, "limit": 4 if query is None and clean_exclude else 3}
-    if speech_scope is not None:
-        kwargs["speech_scope"] = speech_scope
-    if time_scope is not None:
-        kwargs["since"], kwargs["until"] = voice_recall_local_window(time.time(), time_scope)
+    # current caller may start the next query under the original deadline/grants.
     async with asyncio.timeout_at(deadline):
+        yield memory, own_only, read
+        require_current()
+
+
+async def proactive_memory_recall_receipt(
+    owner: Any, robot_id: str, query_hint: str = "", *, exclude_event_id: str = "",
+) -> ProactiveContextReceipt:
+    """Read curated facts and topical/recent episodes under live consent fences."""
+    settings = getattr(owner, "settings", None)
+    clean_query = " ".join(query_hint.split())[:240] if isinstance(query_hint, str) else ""
+    clean_exclude = exclude_event_id.strip() if isinstance(exclude_event_id, str) else ""
+    async with recall_memory_read(owner, robot_id) as (memory, own_only, read):
+        speech_scope, time_scope, query = voice_recall_scope(clean_query or None)
+        kwargs = {"own_only": own_only, "limit": 4 if query is None and clean_exclude else 3}
+        if speech_scope is not None:
+            kwargs["speech_scope"] = speech_scope
+        if time_scope is not None:
+            kwargs["since"], kwargs["until"] = voice_recall_local_window(time.time(), time_scope)
         # Curated preferences are not evidence of past speech or a dated event.
         core = []
         if speech_scope is None and time_scope is None:
             core = await read(memory.core_facts, robot_id, limit=24 if query else 6)
-        require_current()
         if query is not None:
             if clean_exclude:
                 kwargs["exclude_event_id"] = clean_exclude
             episodes = await read(memory.search, robot_id, query, **kwargs)
         else:
             episodes = await read(memory.recent, robot_id, **kwargs)
-        require_current()
     if own_only or getattr(settings, "fleet_text_sharing_enabled", False) is not True:
         episodes = [
             ep for ep in episodes
@@ -1206,18 +1252,3 @@ def proactive_spatial_recall_receipt(
     return _bounded_proactive_receipt(
         robot_id, "authenticated_mac_read_only_spatial_recall", {"spatial_recall": payload},
     )
-
-
-async def execute_extended_proactive_tool(
-    owner: Any, robot_id: str, tool: str, *, query_hint: str = "", exclude_event_id: str = "",
-) -> ProactiveContextReceipt:
-    """Execute one non-head proactive read-only context lookup safely."""
-    if tool == "memory_recall":
-        return await proactive_memory_recall_receipt(
-            owner, robot_id, query_hint, exclude_event_id=exclude_event_id,
-        )
-    if tool == "pickup_status":
-        return proactive_pickup_status_receipt(owner, robot_id)
-    if tool == "spatial_recall":
-        return proactive_spatial_recall_receipt(owner, robot_id)
-    raise ValueError("Not an extended proactive read-only tool")
