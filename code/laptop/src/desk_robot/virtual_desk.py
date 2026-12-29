@@ -178,13 +178,13 @@ def _wrap_mrad(yaw_mrad: float) -> float:
 
 
 def _segment_intersects_aabb(
-    x0: float, y0: float, x1: float, y1: float, obs: DeskObstacle,
+    x0: float, y0: float, x1: float, y1: float, obs: DeskObstacle, *, pad: float = 0.0,
 ) -> bool:
     dx, dy = x1 - x0, y1 - y0
     tmin, tmax = 0.0, 1.0
     for p, q_min, q_max in (
-        (dx, obs.x_mm - x0, obs.x_mm + obs.width_mm - x0),
-        (dy, obs.y_mm - y0, obs.y_mm + obs.height_mm - y0),
+        (dx, obs.x_mm - pad - x0, obs.x_mm + obs.width_mm + pad - x0),
+        (dy, obs.y_mm - pad - y0, obs.y_mm + obs.height_mm + pad - y0),
     ):
         if abs(p) < 1e-9:
             if q_min > 0 or q_max < 0:
@@ -400,6 +400,30 @@ class VirtualDeskWorld:
         self.motor = (0, 0)
         self.drive_deadline_ms = 0
 
+    def _enforce_interlocks(self) -> tuple[bool, str]:
+        """Check the body independently of Mac polling. Preserve holding servo PWM."""
+        if self.cliff_fault_sensor is None and not self.lifted_off_desk:
+            floor = self.measure_floor_safe()
+            if not all(floor):
+                self.cliff_fault_sensor = floor.index(False)
+        if self.cliff_fault_sensor is not None:
+            fault = "floor_out_of_range"
+        elif not self.dock.observing:
+            fault = "dock_gpio_missing_or_stale"
+        elif self.dock.left_seated or self.dock.right_seated or self.dock.contact:
+            fault = "dock_power_connected"
+        elif self.command_timeout_latched:
+            fault = "command_timeout"
+        elif self.lifted_off_desk:
+            # The owner lifted the body. Mark it unavailable without inventing
+            # a failed floor sensor or latching a fault after replacement.
+            fault = "none"
+        else:
+            return True, "none"
+        self.armed = False
+        self.stop_motion()
+        return False, fault
+
     def _apply_watchdog(self, now_ms: int) -> int:
         if not self.armed:
             self.stop_motion()
@@ -419,43 +443,51 @@ class VirtualDeskWorld:
         limit = BODY_ACTIVE_WHEEL_WATCHDOG_MS if any(self.motor) else BODY_IDLE_WATCHDOG_MS
         return max(0, limit - (now_ms - self.last_control_ms))
 
+    def _advance_wheels(self, elapsed_ms: int) -> None:
+        # One command-clock tick per integration step, bounded by the active
+        # watchdog. Sweep each segment so even a grazing corner stops the body.
+        left, right = self.motor
+        dist = (left + right) * 0.5 * _WHEEL_MM_PER_PWM_MS
+        dyaw = (left - right) * 0.5 * _TURN_MRAD_PER_PWM_MS
+        for _ in range(elapsed_ms):
+            x, y, yaw = self.x_mm, self.y_mm, self.yaw_mrad
+            direction = (yaw + dyaw / 2) / 1000.0
+            # Accumulated binary error must not turn 50 × 0.1 mm into a
+            # threshold crossing when the sensor lands exactly on the margin.
+            nx = round(x + dist * math.cos(direction), 9)
+            ny = round(y + dist * math.sin(direction), 9)
+            if any(
+                _segment_intersects_aabb(x, y, nx, ny, obs, pad=self.radius_mm)
+                for obs in self.obstacles.values()
+            ):
+                self.stop_motion()
+                break
+            self.x_mm, self.y_mm, self.yaw_mrad = nx, ny, _wrap_mrad(yaw + dyaw)
+            ready, _ = self._enforce_interlocks()
+            if not ready:
+                # Retain the first failing lane and the last supported pose.
+                self.x_mm, self.y_mm, self.yaw_mrad = x, y, yaw
+                break
+        if self.held_object is not None and self.held_object in self.objects:
+            obj = self.objects[self.held_object]
+            yaw_rad = self.yaw_mrad / 1000.0
+            obj.x_mm = self.x_mm + 40.0 * math.cos(yaw_rad)
+            obj.y_mm = self.y_mm + 40.0 * math.sin(yaw_rad)
+
     def step(self, dt_ms: int) -> None:
         """Advance the clock and integrate the current bounded motion command."""
         if type(dt_ms) is not int or dt_ms < 0:
             raise ValueError("dt_ms must be a non-negative integer")
         target_ms = self.clock.now_ms + dt_ms
+        if self.armed:
+            self._enforce_interlocks()
         if self.armed and any(self.motor):
             active_dl = self.last_control_ms + BODY_ACTIVE_WHEEL_WATCHDOG_MS
             idle_dl = self.last_control_ms + BODY_IDLE_WATCHDOG_MS
             end_ms = min(target_ms, self.drive_deadline_ms, active_dl, idle_dl)
             elapsed = max(0, end_ms - self.last_motion_ms)
-            if elapsed > 0 and not self.wheel_stalled and not self.lifted_off_desk:
-                left, right = self.motor
-                dist = ((left + right) / 2.0) * elapsed * _WHEEL_MM_PER_PWM_MS
-                dyaw = ((left - right) / 2.0) * elapsed * _TURN_MRAD_PER_PWM_MS
-                yaw_rad = self.yaw_mrad / 1000.0
-                cand_x = self.x_mm + dist * math.cos(yaw_rad)
-                cand_y = self.y_mm + dist * math.sin(yaw_rad)
-                blocked = any(
-                    obs.contains(cand_x, cand_y, pad=self.radius_mm)
-                    for obs in self.obstacles.values()
-                )
-                if not blocked:
-                    self.x_mm = cand_x
-                    self.y_mm = cand_y
-                    self.yaw_mrad = _wrap_mrad(self.yaw_mrad + dyaw)
-                    floor = self.measure_floor_safe()
-                    if not all(floor):
-                        self.cliff_fault_sensor = floor.index(False)
-                        self.armed = False
-                        self.stop_motion()
-                else:
-                    self.stop_motion()
-                if self.held_object is not None and self.held_object in self.objects:
-                    obj = self.objects[self.held_object]
-                    nyaw = self.yaw_mrad / 1000.0
-                    obj.x_mm = self.x_mm + 40.0 * math.cos(nyaw)
-                    obj.y_mm = self.y_mm + 40.0 * math.sin(nyaw)
+            if elapsed > 0 and not self.wheel_stalled:
+                self._advance_wheels(elapsed)
             self.last_motion_ms = max(self.last_motion_ms, end_ms)
         self.clock.advance_ms(dt_ms)
         self._sample_instruments()
@@ -585,6 +617,8 @@ class VirtualDeskWorld:
             d.charging_current_ma = charging_current_ma
         if observing is not None:
             d.observing = observing
+        if self.armed:
+            self._enforce_interlocks()
         self._sample_instruments()
 
     def reset(self, scene: str = "default") -> None:
@@ -881,6 +915,7 @@ class VirtualDeskHead:
         self.sync_world()
         now_ms = self.world.clock.now_ms
         watchdog_ms = self.world._apply_watchdog(now_ms)
+        ready, fault = self.world._enforce_interlocks()
         front_mm, _ = self.world.measure_ranges_mm()
         samples = self.world._samples
         valid_mask = 0
@@ -904,7 +939,7 @@ class VirtualDeskHead:
                 "lift_target": self.world.lift_angle,
                 "settled": True,
             },
-            "watchdog_ms": watchdog_ms,
+            "watchdog_ms": watchdog_ms if self.world.armed else 0,
             "range_front": {
                 "valid": front_mm >= _MIN_TOF_MM,
                 "mm": max(0, front_mm),
@@ -924,18 +959,8 @@ class VirtualDeskHead:
             },
             "safety": {
                 "required": True,
-                "ready": (
-                    self.world.cliff_fault_sensor is None
-                    and not self.world.command_timeout_latched
-                    and not self.world.lifted_off_desk
-                ),
-                "fault": (
-                    "floor_out_of_range"
-                    if self.world.cliff_fault_sensor is not None
-                    else "command_timeout"
-                    if self.world.command_timeout_latched
-                    else "none"
-                ),
+                "ready": ready,
+                "fault": fault,
                 "sensor": (
                     255
                     if self.world.cliff_fault_sensor is None
@@ -1146,9 +1171,16 @@ class VirtualDeskHead:
         w = self.world
         now_ms = w.clock.now_ms
         w._apply_watchdog(now_ms)
-        if op in {"arm", "armdrive", "armlift"}:
-            if w.command_timeout_latched or w.cliff_fault_sensor is not None or w.lifted_off_desk:
+        control = op in {"arm", "armdrive", "armlift", "drive", "lift", "grip", "keepalive"}
+        if control:
+            ready, _ = w._enforce_interlocks()
+            if not ready:
                 raise HeadError("Virtual body safety interlock latched")
+        if op in {"arm", "armdrive", "armlift"}:
+            if (op == "armdrive" and self.servos_attached) or (
+                op == "armlift" and w.grip_attached
+            ):
+                raise HeadError("Body retains actuator PWM; preserve its hold")
             w.armed = True
             w.stop_motion()
             w.last_motion_ms = now_ms
@@ -1167,10 +1199,8 @@ class VirtualDeskHead:
             w.stop_motion()
         elif op in {"drive", "lift", "grip", "keepalive"} and not w.armed:
             raise HeadError("Body disarmed")
-        if op in {"arm", "armdrive", "armlift", "drive", "lift", "grip", "keepalive"} or (
-            op == "stop" and w.armed
-        ):
-            w.last_control_ms = now_ms
+        if (op == "lift" and not w.lift_attached) or (op == "grip" and not w.grip_attached):
+            raise HeadError("Actuator disarmed")
         if op == "drive":
             left, right, duration = drive_arguments(command)
             w.last_motion_ms = now_ms
@@ -1192,9 +1222,11 @@ class VirtualDeskHead:
                 w.jaw_force_raw = 120
         elif op == "lift":
             angle = int(command.split()[1])
-            w.lift_angle = angle
             if angle >= 95 and w.force_excess:
                 raise HeadError("Excess jaw force prevents lift")
+            w.lift_angle = angle
+        if control or (op == "stop" and w.armed):
+            w.last_control_ms = now_ms
         return {"ok": True, "reply": expected_ack(command), "robot_id": self.id}
 
     async def snapshot(self) -> bytes:
