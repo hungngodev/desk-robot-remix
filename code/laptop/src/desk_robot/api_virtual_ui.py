@@ -692,6 +692,7 @@ def _render_ui_html(
   document.getElementById('scrubPreview').addEventListener('input', (ev) =>
     applyPreview(Number(ev.target.value)));
   document.getElementById('playPreview').addEventListener('click', () => {{
+    if (previewPct === 100) applyPreview(0);
     if (previewTimer) return;
     previewTimer = setInterval(() => {{
       if (previewPct >= 100) {{ clearInterval(previewTimer); previewTimer = null; return; }}

@@ -30,6 +30,7 @@ const elements = new Map();
 const permissionPosts = [];
 const turnPosts = [];
 const logs = [];
+let advancePreview;
 const tick = () => new Promise(setImmediate);
 let enabled = true;
 const hardware = scenario === 'hardware';
@@ -54,6 +55,8 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
     createElement: () => ({children: [], append(...items) { this.children.push(...items); }}),
     querySelector: s => ({content: s.includes('csrf') ? 'csrf' : 'robot-01'}),
   },
+  setInterval(callback) { assert.equal(advancePreview, undefined); advancePreview = callback; return 1; },
+  clearInterval() { advancePreview = undefined; },
   navigator: {language: 'en-US'},
   window: {
     setTimeout() {}, addEventListener() {},
@@ -108,6 +111,25 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
 const click = id => element(id).onclick({currentTarget: element(id)});
 (async () => {
   await tick();  // First server state reached the page.
+  if (scenario === 'cue_replay') {
+    const scrub = element('scrubPreview');
+    scrub.value = '90'; scrub.oninput({target: scrub});
+    click('playPreview'); advancePreview();
+    click('pausePreview'); assert.equal(advancePreview, undefined);
+    assert.equal(scrub.value, '95');
+    click('playPreview'); advancePreview();
+    assert.equal(scrub.value, '100');
+    advancePreview(); assert.equal(advancePreview, undefined);
+    click('playPreview'); advancePreview();
+    assert.equal(scrub.value, '5');
+    assert.match(element('previewPhase').textContent, /glance/);
+    // A scrub to the end can precede the interval's final cleanup tick.
+    scrub.value = '100'; scrub.oninput({target: scrub});
+    click('playPreview'); advancePreview();
+    assert.equal(scrub.value, '5');
+    console.log('dashboard checks completed');
+    return;
+  }
   if (scenario === 'backend_unavailable') {
     const form = element('turnForm'), input = element('turnInput');
     for (let i = 0; i < 5; i++) {
@@ -191,6 +213,10 @@ def _run_browser_scenario(scenario: str):
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "dashboard checks completed"
+
+
+def test_cue_preview_resumes_when_paused_and_replays_after_finishing():
+    _run_browser_scenario("cue_replay")
 
 
 def test_retry_keeps_the_same_camera_or_microphone_choice():
