@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 from desk_robot.api_readonly_context import register_readonly_context_routes
+from desk_robot.brain_arbiter import speech_claim_violates_receipt
 from desk_robot.controller import OperationError
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.routing import APIRoute
@@ -244,3 +245,22 @@ def test_native_both_battery_fact_paths_enforce_under_500ms_age(fuel_age, fresh)
     })
     assert aux is not None
     assert ("fuel_gauge" in aux) is fresh
+
+
+@pytest.mark.parametrize(("source", "accepted"), [
+    ("authenticated_wroom_read_only_aux_status", True),
+    ("virtual_read_only_aux_status", True),
+    ("virtual_read_only_aux_status_extra", False),
+    ("mac_read_only_aux_status", False),
+])
+def test_head_receipt_source_preserves_exact_measurement_bounds(source, accepted):
+    receipt = {"source": source, "data": {
+        "fuel_gauge": {"soc_centi": 4800, "cell_mv": 3750},
+        "sht41": {"rh_centi": 4400},
+    }}
+    for text in ("My battery reads 48 percent.", "Cell voltage is 3.75 volts.", "Humidity is 44%."):
+        assert speech_claim_violates_receipt(text, receipt, require_all_percentages=True) is (
+            not accepted
+        )
+    for text in ("My battery reads 68 percent.", "Cell voltage is 4.2 volts.", "Humidity is 64%."):
+        assert speech_claim_violates_receipt(text, receipt, require_all_percentages=True)

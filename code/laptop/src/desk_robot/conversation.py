@@ -802,10 +802,11 @@ class Conversation:
         character = robot.persona
         prefs = tuple(robot.preferences)
         if callable(getter):
-            profile = getter(robot.id, default_character=robot.persona)
+            profile = getter(
+                robot.id, default_character=robot.persona, default_preferences=prefs,
+            )
             character = profile.character or robot.persona
-            if profile.revision > 0:
-                prefs = tuple(profile.preferences)
+            prefs = tuple(profile.preferences)
         habits_payload: list[dict[str, object]] = []
         list_habits = getattr(self.memory, "list_habits", None)
         if callable(list_habits) and is_local_endpoint(self.settings.model_endpoint_url):

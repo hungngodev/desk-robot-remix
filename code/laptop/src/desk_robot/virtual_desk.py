@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 import uuid
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from io import BytesIO
 from typing import Any, Literal
 
@@ -242,6 +242,22 @@ class VirtualDeskWorld:
                 "wrapped candy", 460.0, 410.0, (240, 210, 25), "candy", weight_g=8.0,
             ),
         }
+
+    def copy_scene_for_body(self) -> VirtualDeskWorld:
+        """Keep game geometry, not a body's pose, faults, clock, or authority."""
+        scene = VirtualDeskWorld(
+            width_mm=self.width_mm,
+            height_mm=self.height_mm,
+            dock=DockStation(
+                x_mm=self.dock.x_mm, y_mm=self.dock.y_mm,
+                yaw_mrad=self.dock.yaw_mrad, tag_id=self.dock.tag_id,
+            ),
+            obstacles=self.obstacles.copy(),
+        )
+        # The constructor seeds default objects; keep an explicitly empty scene
+        # empty and detach every mutable object from the retiring body.
+        scene.objects = {name: replace(obj) for name, obj in self.objects.items()}
+        return scene
 
     def stop_motion(self) -> None:
         self.motor = (0, 0)

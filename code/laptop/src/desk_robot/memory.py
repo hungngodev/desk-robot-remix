@@ -426,6 +426,7 @@ class StandingIntent:
     source_event_id: str | None
     created_at: float
     updated_at: float
+    revision: int
     scope: StandingIntentScope = "private"
 
 
@@ -1242,7 +1243,8 @@ class MemoryStore:
                          created_at REAL NOT NULL,
                          updated_at REAL NOT NULL,
                          scope TEXT NOT NULL DEFAULT 'private'
-                             CHECK(scope IN ('private', 'shared'))
+                             CHECK(scope IN ('private', 'shared')),
+                         revision INTEGER NOT NULL DEFAULT 1 CHECK(revision > 0)
                        )"""
         )
         intent_cols = {
@@ -1252,6 +1254,11 @@ class MemoryStore:
             db.execute(
                 "ALTER TABLE standing_intents "
                 "ADD COLUMN scope TEXT NOT NULL DEFAULT 'private'"
+            )
+        if "revision" not in intent_cols:
+            db.execute(
+                "ALTER TABLE standing_intents "
+                "ADD COLUMN revision INTEGER NOT NULL DEFAULT 1 CHECK(revision > 0)"
             )
         db.execute(
             """CREATE INDEX IF NOT EXISTS standing_intents_robot_state
@@ -2865,12 +2872,13 @@ class MemoryStore:
             created_at=float(row[12]),
             updated_at=float(row[13]),
             scope=row[14],  # type: ignore[arg-type]
+            revision=int(row[15]),
         )
 
     _INTENT_COLUMNS = (
         "id, robot_id, trigger_kind, trigger_query, message, state, "
         "deadline_at, attempt_id, delivery_count, max_deliveries, "
-        "checkin_count, source_event_id, created_at, updated_at, scope"
+        "checkin_count, source_event_id, created_at, updated_at, scope, revision"
     )
 
     # --- Deterministic SQLite Standing Intents ---
@@ -3010,59 +3018,58 @@ class MemoryStore:
 
     def _cas_standing_intent(
         self,
+        robot_id: str,
         intent_id: str,
         sql: str,
         params: tuple[object, ...],
     ) -> StandingIntent | None:
+        self._require_robot(robot_id)
         self._validate_entity_id(intent_id, "standing intent ID")
-        robot_id = self._find_robot_for_row("standing_intents", intent_id)
-        if robot_id is None:
-            return None
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
             cursor = db.execute(sql, params)
             if cursor.rowcount != 1:
                 return None
             row = db.execute(
-                f"SELECT {self._INTENT_COLUMNS} FROM standing_intents WHERE id=?",
-                (intent_id,),
+                f"SELECT {self._INTENT_COLUMNS} FROM standing_intents WHERE robot_id=? AND id=?",
+                (robot_id, intent_id),
             ).fetchone()
         return self._intent_from_row(row) if row is not None else None
 
     def claim_standing_intent(
-        self, intent_id: str, attempt_id: str, *, now: float | None = None,
+        self, intent: StandingIntent, attempt_id: str, *, now: float | None = None,
     ) -> StandingIntent | None:
+        """Claim only the armed revision that actually matched this cue."""
         self._validate_entity_id(attempt_id, "attempt ID")
         ts = self._coerce_now(now)
         return self._cas_standing_intent(
-            intent_id,
+            intent.robot_id, intent.id,
             """UPDATE standing_intents
-                  SET state='claimed', attempt_id=?, updated_at=?
-                WHERE id=? AND state='armed'
+                  SET state='claimed', attempt_id=?, updated_at=?, revision=revision+1
+                WHERE robot_id=? AND id=? AND revision=? AND state='armed'
+                  AND attempt_id IS NULL AND delivery_count < max_deliveries
                   AND (deadline_at IS NULL OR deadline_at > ?)""",
-            (attempt_id, ts, intent_id, ts),
+            (attempt_id, ts, intent.robot_id, intent.id, intent.revision, ts),
         )
 
     def release_standing_intent_claim(
-        self, intent_id: str, attempt_id: str, *, now: float | None = None,
+        self, claimed: StandingIntent, *, now: float | None = None,
     ) -> StandingIntent | None:
-        self._validate_entity_id(attempt_id, "attempt ID")
         ts = self._coerce_now(now)
         return self._cas_standing_intent(
-            intent_id,
+            claimed.robot_id, claimed.id,
             """UPDATE standing_intents
-                  SET state='armed', attempt_id=NULL, updated_at=?
-                WHERE id=? AND state='claimed' AND attempt_id=?""",
-            (ts, intent_id, attempt_id),
+                  SET state='armed', attempt_id=NULL, updated_at=?, revision=revision+1
+                WHERE robot_id=? AND id=? AND revision=? AND state='claimed' AND attempt_id=?""",
+            (ts, claimed.robot_id, claimed.id, claimed.revision, claimed.attempt_id),
         )
 
     def mark_standing_intent_delivered(
-        self, intent_id: str, attempt_id: str, *, now: float | None = None,
+        self, claimed: StandingIntent, *, now: float | None = None,
     ) -> StandingIntent | None:
-        self._validate_entity_id(attempt_id, "attempt ID")
         ts = self._coerce_now(now)
         return self._cas_standing_intent(
-            intent_id,
+            claimed.robot_id, claimed.id,
             """UPDATE standing_intents
                   SET state = CASE
                         WHEN delivery_count + 1 >= max_deliveries THEN 'delivered'
@@ -3070,22 +3077,22 @@ class MemoryStore:
                       END,
                       delivery_count = delivery_count + 1,
                       attempt_id = NULL,
-                      updated_at = ?
-                WHERE id=? AND state='claimed' AND attempt_id=?""",
-            (ts, intent_id, attempt_id),
+                      updated_at = ?,
+                      revision = revision + 1
+                WHERE robot_id=? AND id=? AND revision=? AND state='claimed' AND attempt_id=?""",
+            (ts, claimed.robot_id, claimed.id, claimed.revision, claimed.attempt_id),
         )
 
     def mark_standing_intent_ambiguous(
-        self, intent_id: str, attempt_id: str, *, now: float | None = None,
+        self, claimed: StandingIntent, *, now: float | None = None,
     ) -> StandingIntent | None:
-        self._validate_entity_id(attempt_id, "attempt ID")
         ts = self._coerce_now(now)
         return self._cas_standing_intent(
-            intent_id,
+            claimed.robot_id, claimed.id,
             """UPDATE standing_intents
-                  SET state='ambiguous', updated_at=?
-                WHERE id=? AND state='claimed' AND attempt_id=?""",
-            (ts, intent_id, attempt_id),
+                  SET state='ambiguous', updated_at=?, revision=revision+1
+                WHERE robot_id=? AND id=? AND revision=? AND state='claimed' AND attempt_id=?""",
+            (ts, claimed.robot_id, claimed.id, claimed.revision, claimed.attempt_id),
         )
 
     def reserve_standing_intent_checkin(
@@ -3102,18 +3109,19 @@ class MemoryStore:
             db.execute("BEGIN IMMEDIATE")
             reserved = db.execute(
                 """UPDATE standing_intents
-                      SET checkin_count=1, updated_at=?
-                    WHERE robot_id=? AND id=? AND state='ambiguous' AND attempt_id=?
+                      SET checkin_count=1, updated_at=?, revision=revision+1
+                    WHERE robot_id=? AND id=? AND revision=? AND state='ambiguous' AND attempt_id=?
                       AND updated_at=? AND deadline_at IS ? AND checkin_count=0""",
-                (ts, robot_id, intent_id, attempt_id, intent.updated_at, intent.deadline_at),
+                (ts, robot_id, intent_id, intent.revision, attempt_id,
+                 intent.updated_at, intent.deadline_at),
             ).rowcount == 1
         if not reserved:
             return None
 
-        # No other real owner resets this ambiguous attempt's count. Consume
-        # the capability before doing I/O, even on a miss or uncertain commit.
-        # A later reservation may have the same wall timestamp; it cannot reuse
-        # this receipt, nor can a failed/refused refund retry against it.
+        # Consume this exact reservation's refund before doing I/O, even on
+        # a miss or uncertain commit. Neither an old revision nor a refused
+        # refund may affect a later reservation sharing the same wall timestamp.
+        reserved_revision = intent.revision + 1
         refund_once = Lock()
 
         def take_refund(refunded_at: float) -> Callable[[], bool] | None:
@@ -3129,10 +3137,12 @@ class MemoryStore:
                     db.execute("BEGIN IMMEDIATE")
                     return db.execute(
                         """UPDATE standing_intents
-                              SET checkin_count=0, updated_at=?
-                            WHERE robot_id=? AND id=? AND state='ambiguous' AND attempt_id=?
+                              SET checkin_count=0, updated_at=?, revision=revision+1
+                            WHERE robot_id=? AND id=? AND revision=?
+                              AND state='ambiguous' AND attempt_id=?
                               AND updated_at=? AND deadline_at IS ? AND checkin_count=1""",
-                        (refund_ts, robot_id, intent_id, attempt_id, ts, intent.deadline_at),
+                        (refund_ts, robot_id, intent_id, reserved_revision,
+                         attempt_id, ts, intent.deadline_at),
                     ).rowcount == 1
 
             return refund
@@ -3141,6 +3151,7 @@ class MemoryStore:
 
     def update_standing_intent(
         self,
+        robot_id: str,
         intent_id: str,
         *,
         trigger_kind: str | None = None,
@@ -3150,6 +3161,7 @@ class MemoryStore:
         scope: StandingIntentScope | None = None,
         now: float | None = None,
     ) -> StandingIntent | None:
+        self._require_robot(robot_id)
         self._validate_entity_id(intent_id, "standing intent ID")
         updates: list[str] = []
         params: list[object] = []
@@ -3187,29 +3199,34 @@ class MemoryStore:
             updates.append("deadline_at=?")
             params.append(float(deadline_at) if deadline_at is not None else None)
         if not updates:
-            return self.get_standing_intent(intent_id)
+            with self._connect(robot_id) as db:
+                row = db.execute(
+                    f"SELECT {self._INTENT_COLUMNS} FROM standing_intents "
+                    "WHERE robot_id=? AND id=?",
+                    (robot_id, intent_id),
+                ).fetchone()
+            return self._intent_from_row(row) if row is not None else None
         ts = self._coerce_now(now)
-        updates.append("updated_at=?")
-        params.append(ts)
-        params.append(intent_id)
+        updates.extend(("updated_at=?", "revision=revision+1"))
+        params.extend((ts, robot_id, intent_id))
         return self._cas_standing_intent(
-            intent_id,
+            robot_id, intent_id,
             f"""UPDATE standing_intents
                    SET {", ".join(updates)}
-                 WHERE id=? AND state IN ('armed', 'ambiguous')""",
+                 WHERE robot_id=? AND id=? AND state IN ('armed', 'ambiguous')""",
             tuple(params),
         )
 
     def cancel_standing_intent(
-        self, intent_id: str, *, now: float | None = None,
+        self, robot_id: str, intent_id: str, *, now: float | None = None,
     ) -> StandingIntent | None:
         ts = self._coerce_now(now)
         return self._cas_standing_intent(
-            intent_id,
+            robot_id, intent_id,
             """UPDATE standing_intents
-                  SET state='canceled', attempt_id=NULL, updated_at=?
-                WHERE id=? AND state IN ('armed', 'claimed', 'ambiguous')""",
-            (ts, intent_id),
+                  SET state='canceled', attempt_id=NULL, updated_at=?, revision=revision+1
+                WHERE robot_id=? AND id=? AND state IN ('armed', 'claimed', 'ambiguous')""",
+            (ts, robot_id, intent_id),
         )
 
     def expire_due_intents(
@@ -3227,7 +3244,7 @@ class MemoryStore:
                 db.execute("BEGIN IMMEDIATE")
                 expired += db.execute(
                     """UPDATE standing_intents
-                          SET state='expired', updated_at=?
+                          SET state='expired', updated_at=?, revision=revision+1
                         WHERE robot_id=? AND state='armed'
                           AND deadline_at IS NOT NULL AND deadline_at <= ?""",
                     (ts, target, ts),
@@ -4087,6 +4104,7 @@ class MemoryStore:
 
     def get_effective_behavior(
         self, robot_id: str, default_character: str = "",
+        default_preferences: Iterable[str] = (),
     ) -> BehaviorProfile:
         self._require_robot(robot_id)
         with self._connect(robot_id) as db:
@@ -4104,12 +4122,20 @@ class MemoryStore:
                 robot_id=robot_id,
                 revision=0,
                 character=default_character,
-                preferences=(),
+                preferences=tuple(default_preferences),
                 note="",
                 created_at=0.0,
                 constraints=BehaviorConstraints(),
             )
         return self._behavior_from_row(row)
+
+    @staticmethod
+    def _clean_behavior_character(character: str) -> str:
+        if type(character) is not str or len(character) > _MAX_CHARACTER_LEN:
+            raise ValueError("Invalid character description")
+        if _INVALID_MEMORY_CHARACTER.search(character) or _RAW_MEDIA_MARKER.search(character):
+            raise ValueError("Invalid character description")
+        return character.strip()
 
     def save_behavior_revision(
         self,
@@ -4125,11 +4151,7 @@ class MemoryStore:
         self._require_robot(robot_id)
         if type(expected_revision) is not int or expected_revision < 0:
             raise ValueError("expected_revision must be a non-negative integer")
-        if type(character) is not str or len(character) > _MAX_CHARACTER_LEN:
-            raise ValueError("Invalid character description")
-        if _INVALID_MEMORY_CHARACTER.search(character) or _RAW_MEDIA_MARKER.search(character):
-            raise ValueError("Invalid character description")
-        clean_character = character.strip()
+        clean_character = self._clean_behavior_character(character)
         clean_prefs = self._reject_permission_escalation(preferences)
         if constraints is not None and not isinstance(constraints, BehaviorConstraints):
             raise ValueError("constraints must be a BehaviorConstraints instance")
@@ -4212,6 +4234,8 @@ class MemoryStore:
         self,
         robot_id: str,
         target_revision: int,
+        default_character: str = "",
+        default_preferences: Iterable[str] = (),
         *,
         now: float | None = None,
     ) -> BehaviorProfile:
@@ -4222,8 +4246,8 @@ class MemoryStore:
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
             if target_revision == 0:
-                character = ""
-                prefs: tuple[str, ...] = ()
+                character = self._clean_behavior_character(default_character)
+                prefs = self._reject_permission_escalation(default_preferences)
                 constraints = BehaviorConstraints()
             else:
                 target = db.execute(

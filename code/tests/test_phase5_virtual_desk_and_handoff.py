@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
+import base64
 import math
 import re
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -13,14 +13,14 @@ import pytest
 from desk_robot.api import create_app
 from desk_robot.aux import validate_aux
 from desk_robot.config import RobotConfig, Settings
-from desk_robot.memory import MemoryStore
 from desk_robot.pet_brain import match_and_deliver_standing_intents
+from desk_robot.runtime import Runtime
+from desk_robot.simulator import SimulatedChat, SimulatedSpeaker
 from desk_robot.spatial_bracket import BracketError
 from desk_robot.spatial_pose import PoseFence, decode_pose
 from desk_robot.transport import HeadError
 from desk_robot.virtual_desk import (
     DeskObstacle,
-    DeviceSessionManager,
     HonestDeskVision,
     VirtualDeskClock,
     VirtualDeskHead,
@@ -133,6 +133,143 @@ async def test_honest_desk_vision_red_tape_blue_keys_occlusion_and_spectator():
     w.remove_obstacle("wall")
     w.set_occluded("red keys", True)
     assert await vis.detect(await h.snapshot(), "red keys") == []
+
+
+@pytest.mark.parametrize(
+    ("trigger_kind", "external_report", "typed_request"),
+    [
+        ("observation", False, False),
+        ("virtual", False, False),
+        ("observation", False, True),
+        ("observation", True, False),
+    ],
+    ids=["real-reminder", "virtual-reminder", "typed-real-reminder", "external-report"],
+)
+async def test_actual_virtual_desk_sighting_qualifies_only_virtual_reminder(
+    tmp_path, monkeypatch, trigger_kind, external_report, typed_request,
+):
+    """A real request survives virtual pixels; an explicit external report is independent."""
+    import asyncio
+
+    from desk_robot.config import load_settings
+    from desk_robot.proactive_brain import BrainDecision, ToolCall
+    from desk_robot.runtime import Runtime
+    from desk_robot.simulator import SimulatedSpeaker
+
+    op = "o" * 40
+    monkeypatch.setenv("DESK_ROBOT_API_TOKEN", op)
+    monkeypatch.setenv("DESK_ROBOT_TOOL_TOKEN", "t" * 40)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    cfg = load_settings(
+        Path(__file__).resolve().parents[1] / "config/virtual-pet.toml",
+        overrides={"memory_dir": tmp_path / "memory"},
+    )
+    cfg.pet_autostart_enabled = False
+    rid = cfg.robots[0].id
+    path, ui = f"/v1/pet/{rid}", f"/ui/api/pet/{rid}"
+    message = "Requested reminder. Pack the bag."
+    query = "nearby clap" if external_report else "red shapes"
+    request = "Remind me to pack the bag when I see the actual red shapes."
+    payload = {"trigger_kind": trigger_kind, "trigger_query": query, "message": message}
+
+    class Planner:
+        async def decide(self, context, tools, *, turn_generation=0):
+            if typed_request and context.get("text") == request and not context.get("tool_results"):
+                assert "remind" in tools
+                return BrainDecision(
+                    action="tool",
+                    tool_calls=(ToolCall(
+                        "save-reminder", "remind", {"op": "create", **payload}, turn_generation,
+                    ),),
+                    turn_generation=turn_generation,
+                )
+            return BrainDecision(action="silence", turn_generation=turn_generation)
+
+    speaker = SimulatedSpeaker(confirm_playback=True)
+    runtime = await Runtime.create(cfg, chat=Planner(), speaker=speaker)
+    assert isinstance(runtime.pet.scene, HonestDeskVision)
+    head = runtime.coordinator.heads[rid]
+    assert isinstance(head, VirtualDeskHead)
+    app = create_app(cfg, runtime=runtime)
+
+    async def wait_until(predicate):
+        async with asyncio.timeout(8):
+            while not predicate():
+                await asyncio.sleep(0)
+
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app), base_url="http://127.0.0.1",
+        headers={"Authorization": f"Bearer {op}"}, trust_env=False,
+    ) as client:
+        page = (await client.get("/ui")).raise_for_status()
+        csrf_match = re.search(r'name="desk-robot-csrf" content="([^"]+)"', page.text)
+        assert csrf_match is not None
+        csrf = {"X-Desk-Robot-UI-CSRF": csrf_match.group(1)}
+
+        async def action(payload):
+            return (await client.post(
+                ui + "/desk/action", headers=csrf, json=payload,
+            )).raise_for_status().json()
+
+        desk = (await client.get(ui + "/desk")).raise_for_status().json()
+        assert desk["session"]["provenance_source"] == "virtual"
+        if not external_report:
+            await action({"action": "set_occluded", "name": "red keys", "occluded": True})
+            await action({"action": "move_object", "name": "red keys", "x_mm": 355, "y_mm": 300})
+        if typed_request:
+            turn = (await client.post(
+                ui + "/turn", headers=csrf, json={"text": request, "event_id": "source-request"},
+            )).raise_for_status().json()
+            assert any(r["name"] == "remind" and r["ok"] for r in turn["tool_results"])
+        else:
+            (await client.post(path + "/reminders", json=payload)).raise_for_status()
+        reminders = (await client.get(path + "/reminders")).raise_for_status().json()["reminders"]
+        assert len(reminders) == 1
+        saved = reminders[0]
+        assert saved["trigger_kind"] == trigger_kind and saved["state"] == "armed"
+
+        assert (await client.post(path + "/start")).raise_for_status().json()["enabled"]
+        state = runtime.pet.states[rid]
+        await wait_until(lambda: (
+            state.last_safety_fault == "none" and state.last_safety_ready is True
+        ))
+        await wait_until(lambda: state.gate._baseline is not None)
+
+        if external_report:
+            (await client.post(path + "/sound-event", json={
+                "kind": "sound_clap", "description": "Operator reports one nearby clap.",
+            })).raise_for_status()
+        else:
+            # The real pixel-only detector confirms appearance, not a guessed label
+            # or a direct invocation of the standing intent matcher.
+            assert not await runtime.coordinator.vision.detect(await head.snapshot(), "red keys")
+            await action({"action": "set_occluded", "name": "red keys", "occluded": False})
+            assert await runtime.coordinator.vision.detect(await head.snapshot(), "red keys")
+            # Wait for the actual admission owner, not just a memory row
+            # that may become visible before its producer resumes.
+            await wait_until(lambda: (
+                state.last_change is not None and state.last_change.kind == "object"
+                and "red" in state.last_change.description
+            ))
+        await wait_until(lambda: all(
+            task.done() or meta[1] != "standing_intent"
+            for task, meta in runtime.pet._owned_task_meta.items()
+        ))
+        reminders = (await client.get(path + "/reminders")).raise_for_status().json()["reminders"]
+        assert len(reminders) == 1 and reminders[0]["id"] == saved["id"]
+        row = reminders[0]
+        records = (await client.get(path + "/memories")).raise_for_status().json()["records"]
+        assert any(
+            (item["kind"] == "sound_clap" and "nearby clap" in item["summary"])
+            if external_report else (item["kind"] == "object" and "red" in item["summary"])
+            for item in records
+        )
+        delivered = trigger_kind == "virtual" or external_report
+        assert (row["state"], row["delivery_count"]) == (
+            ("delivered", 1) if delivered else ("armed", 0)
+        )
+        assert speaker.spoken.count((rid, message)) == int(delivered)
+        assert runtime.coordinator.has_motion_authority(rid) is False
 
 
 # --- Step 5.3: Floor cliff, ranges, canonical v2 pose & aux validation ---
@@ -314,85 +451,148 @@ async def test_body_swap_twice_preserves_identity_and_virtual_ui_desk_routes(
     monkeypatch.setenv("DESK_ROBOT_API_TOKEN", op)
     monkeypatch.setenv("DESK_ROBOT_TOOL_TOKEN", tool)
     settings = _make_settings(tmp_path)
-    app = create_app(settings)
+    settings.pet_autostart_enabled = False
+    runtime = Runtime(settings, chat=SimulatedChat(), speaker=SimulatedSpeaker())
+    app = create_app(settings, runtime=runtime)
+    rid = "robot-01"
+    ui = f"/ui/api/pet/{rid}"
+    api = f"/v1/pet/{rid}"
+    auth = {"Authorization": f"Bearer {op}"}
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1",
+        ) as client,
+    ):
+        page = await client.get("/ui")
+        assert page.status_code == 200 and op not in page.text
+        csrf = {"X-Desk-Robot-UI-CSRF": re.search(
+            r'name="desk-robot-csrf" content="([^"]+)"', page.text,
+        ).group(1)}
 
-    async with app.router.lifespan_context(app):
-        rt = app.state.runtime
-        voice_task = getattr(rt, "_voice_task", None)
-        if voice_task is not None and not voice_task.done():
-            voice_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await voice_task
+        async def get_json(path, headers=None):
+            result = await client.get(path, headers=headers)
+            assert result.status_code == 200, result.text
+            return result.json()
 
-        mem: MemoryStore = rt.memory
-        mem.remember(
-            "robot-01", "ev_nick_1", "We nicknamed the blue block the mayor",
-            kind="fictional_dream", source_robot="robot-01", witnessed=True,
+        async def post_json(path, payload, headers=csrf):
+            result = await client.post(path, headers=headers, json=payload)
+            assert result.status_code == 200, result.text
+            return result.json()
+
+        async def action(action_name, **kwargs):
+            return (await post_json(f"{ui}/desk/action", {"action": action_name, **kwargs}))["desk"]
+
+        async def motion_on():
+            await post_json(f"{ui}/permissions", {"motion_enabled": True})
+            assert (await get_json(f"{ui}/state"))["motion_enabled"]
+
+        await post_json(f"{api}/behavior", {
+            "expected_revision": 0, "character": "Pip is playful with the mayor",
+            "preferences": ["Speak briefly", "Keep the block game"],
+        }, auth)
+        reminder = await post_json(f"{api}/reminders", {
+            "trigger_kind": "observation", "trigger_query": "red keys",
+            "message": "Grab the real red keys", "source_event_id": "s14-real-reminder",
+            "scope": "private",
+        }, auth)
+        memory = runtime.memory
+        assert memory.remember(
+            rid, "s14-mayor", "We nicknamed the blue block the mayor",
+            kind="fictional_dream", source_robot=rid, witnessed=True,
         )
-        rem = mem.create_standing_intent(
-            "robot-01", "observation", "red keys", "Grab real red keys",
-            source_event_id="ev_real_rem_1", scope="private",
+        game = memory.create_project(
+            rid, "Block game", "Guess the moved mayor",
+            last_verified_step="round 2", source_event_id="s14-project",
         )
-        proj = mem.create_project(
-            "robot-01", "Block game", "Guess moved block",
-            last_verified_step="round 1", source_event_id="ev_proj_swap_1",
+        assert await match_and_deliver_standing_intents(
+            runtime.pet, rid, "red keys", cue_source="virtual",
+        ) == []
+        identity = await get_json(f"{api}/profile", auth)
+
+        # The original game is edited through the ordinary owner UI.
+        await action("move_object", name="blue block", x_mm=610, y_mm=155)
+        await action("set_occluded", name="red keys", occluded=True)
+        original = await action("add_obstacle", name="game-divider", x_mm=350, y_mm=360,
+                                width_mm=45, height_mm=55)
+        assert original["objects"]["blue block"]["x_mm"] == 610
+        assert original["objects"]["red keys"]["occluded"] is True
+        old_session = (await get_json(f"{ui}/desk"))["session"]
+        old_head = runtime.device_sessions.current(rid).head
+        saved_objects = {name: replace(obj) for name, obj in old_head.world.objects.items()}
+        await post_json(f"{ui}/media/source", {"source": "virtual_desk"})
+        media_epoch = (await get_json(f"{ui}/state"))["media"]["source_epoch"]
+        old_frame = base64.b64encode(old_head.world.render_pet_camera()).decode("ascii")
+
+        await motion_on()
+        await action("set_wheel_stall", stalled=True)
+        first = await action("swap_body")
+        second_session = (await get_json(f"{ui}/desk"))["session"]
+        assert first["robot"]["wheel_stalled"] is False
+        assert second_session["session_epoch"] == old_session["session_epoch"] + 1
+        assert not runtime.device_sessions.is_session_current(
+            rid, old_session["device_id"], old_session["session_epoch"],
         )
+        assert not (await get_json(f"{ui}/state"))["motion_enabled"]
+        after_epoch = (await get_json(f"{ui}/state"))["media"]["source_epoch"]
+        assert after_epoch > media_epoch
+        late = await client.post(f"{ui}/media/frame", headers=csrf, json={
+            "source": "virtual_desk", "jpeg_base64": old_frame, "expected_epoch": media_epoch,
+        })
+        assert late.status_code == 422 and "Stale media source epoch" in late.text
+        # A delayed retired head must not alias the saved game layout.
+        old_head.world.move_object("blue block", 700, 200)
+        old_head.world.set_occluded("red keys", False)
 
-        # Virtual sighting must NEVER fulfill a real standing reminder.
-        delivered = await match_and_deliver_standing_intents(
-            rt.pet, "robot-01", "red keys", cue_source="virtual",
+        # A reset affects only the temporary desk, not the suspended game.
+        reset = await action("reset", scene="default")
+        assert reset["objects"]["red keys"]["occluded"] is False
+        assert reset["obstacles"] == {}
+        temporary = await action("add_obstacle", name="temporary-divider", x_mm=445, y_mm=120,
+                                 width_mm=40, height_mm=40)
+        assert "temporary-divider" in temporary["obstacles"]
+        await motion_on()
+        returned = await action("swap_body")
+        third_session = (await get_json(f"{ui}/desk"))["session"]
+        assert returned["robot"]["wheel_stalled"] is False
+        returned_head = runtime.device_sessions.current(rid).head
+        assert returned_head is not old_head and returned_head.world is not old_head.world
+        assert returned_head.world.body_boot != old_head.world.body_boot
+        assert returned_head.world.head_boot != old_head.world.head_boot
+        foreign = await client.post(
+            "/ui/api/pet/robot-02/desk/action", headers=csrf, json={"action": "swap_body"},
         )
-        assert delivered == []
-        assert mem.get_standing_intent(rem.id).state == "armed"
-
-        # Swap device twice: virtual-desk-1 -> body-2 -> virtual-desk-1.
-        mgr: DeviceSessionManager = rt.device_sessions
-        orig = mgr.current("robot-01")
-        assert orig is not None
-        settings.robot("robot-01").motion_enabled = True
-
-        w1 = VirtualDeskWorld()
-        h1 = VirtualDeskHead("robot-01", w1)
-        s2 = mgr.swap_device(
-            "robot-01", new_head=h1, new_device_id="body-2",
-            provenance_source="virtual", runtime=rt,
+        assert foreign.status_code == 404
+        assert third_session["session_epoch"] == second_session["session_epoch"] + 1
+        assert not runtime.device_sessions.is_session_current(
+            rid, second_session["device_id"], second_session["session_epoch"],
         )
-        assert mgr.is_session_current("robot-01", orig.device_id, orig.session_epoch) is False
-        assert mgr.is_session_current("robot-01", "body-2", s2.session_epoch) is True
-        assert settings.robot("robot-01").motion_enabled is False
+        assert not (await get_json(f"{ui}/state"))["motion_enabled"]
+        assert (await get_json(f"{ui}/state"))["media"]["source_epoch"] > after_epoch
 
-        settings.robot("robot-01").motion_enabled = True
-        s3 = mgr.swap_device(
-            "robot-01", new_head=orig.head,
-            new_device_id="dev-01", provenance_source="virtual", runtime=rt,
-        )
-        assert mgr.is_session_current("robot-01", "body-2", s2.session_epoch) is False
-        assert s3.session_epoch == 3
-        assert settings.robot("robot-01").motion_enabled is False
+        after = await get_json(f"{api}/profile", auth)
+        for field in ("robot_id", "name", "character", "preferences", "revision",
+                      "active_standing_intents", "active_projects"):
+            assert after[field] == identity[field], field
+        assert len(after["active_standing_intents"]) == 1
+        assert memory.get_standing_intent(reminder["id"]).state == "armed"
+        assert memory.get_project(rid, game.id).last_verified_step == "round 2"
+        assert memory.get_episode(rid, "s14-mayor").summary.endswith("the mayor")
 
-        # Personal history, project, and single copy of real reminder survive untouched.
-        assert mem.get_episode("robot-01", "ev_nick_1") is not None
-        assert mem.get_project("robot-01", proj.id) is not None
-        assert len(mem.list_standing_intents("robot-01")) == 1
-
-        # /ui desk GET & CSRF-protected POST work without exposing operator token.
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
-            page = await client.get("/ui")
-            assert page.status_code == 200
-            assert op not in page.text
-            match = re.search(r'name="desk-robot-csrf" content="([^"]+)"', page.text)
-            assert match is not None
-            csrf = match.group(1)
-
-            st = await client.get("/ui/api/pet/robot-01/desk")
-            assert st.status_code == 200
-            assert st.json()["session"]["session_epoch"] == 3
-
-            act = await client.post(
-                "/ui/api/pet/robot-01/desk/action",
-                headers={"X-Desk-Robot-UI-CSRF": csrf},
-                json={"action": "set_wheel_stall", "stalled": True},
+        failures = []
+        if first["objects"]:
+            failures.append(f"First swap is not an empty desk: {list(first['objects'])}")
+        if returned["objects"] != original["objects"]:
+            failures.append(
+                f"Game coordinates/hide lost: mayor={returned['objects'].get('blue block')}, "
+                f"keys={returned['objects'].get('red keys')}"
             )
-            assert act.status_code == 200
-            assert act.json()["desk"]["robot"]["wheel_stalled"] is True
+        if returned["obstacles"] != original["obstacles"]:
+            failures.append(f"Game divider lost: {returned['obstacles']}")
+        assert not failures, failures
+        assert returned_head.world.objects == saved_objects  # Includes non-UI metadata.
+        # Explicitly resetting the resumed game still resets the current scene.
+        changed = await action("reset", scene="default")
+        assert changed["objects"]["blue block"]["x_mm"] == 420
+        assert changed["objects"]["red keys"]["occluded"] is False
+        assert changed["obstacles"] == {}

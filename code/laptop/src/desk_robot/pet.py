@@ -47,6 +47,7 @@ import httpx
 from . import pet_brain as _pet_brain
 from .aux import NoseDialGate, aux_boot_epoch, fresh_aux_acquisition, validate_aux
 from .brain_arbiter import (
+    HEAD_READ_ONLY_RECEIPT_SOURCES,
     BrainRegionSnapshot,
     EvidenceClaimGrant,
     MacAttentionSignal,
@@ -2817,11 +2818,14 @@ class PetController:
     def _human_active_in_fleet(self, now: float) -> bool:
         """Human VAD and brief post-turn quiet protect the fleet speech floor.
 
-        Only this spontaneous-response gate uses the Qwen-inspired 800ms
-        pause. Explicit user tool requests and sensor collection remain live.
+        Hardware retains the hub's post-turn and AEC holds. Without a
+        hardware hub, the coordinator owns authenticated voice priority,
+        including an unconfirmed speaker STOP. Explicit user tool requests
+        and sensor collection remain live.
         """
         if self.multimodal is None:
-            return False
+            coordinator = getattr(self, "coordinator", None)
+            return coordinator is not None and coordinator.voice_blocks_motion() is not None
         busy = getattr(self.multimodal.hub, "spontaneous_floor_busy", None)
         if callable(busy):
             return busy(now)
@@ -3165,8 +3169,15 @@ class PetController:
             state.suppress_initiative("insufficient_grounded_context")
             return False
         if change.kind != _ACTIVITY_RECONSIDERATION_KIND:
+            # Camera and body cues belong to the admitted head; external sound
+            # reports do not become virtual merely because the pet's body is.
+            cue_source = None
+            if not camera_derived and change.kind in SOUND_EVENT_KINDS:
+                cue_source = EXTERNAL_SOUND_REPORT
+            elif camera_derived or change.kind in _PHYSICAL_INITIATIVE_KINDS:
+                cue_source = getattr(self.heads.get(robot_id), "provenance_source", None)
             self._maybe_schedule_standing_intent_match(
-                robot_id, change.description, event_id=camera_episode_id,
+                robot_id, change.description, event_id=camera_episode_id, cue_source=cue_source,
             )
         if not self.voice_monitor_ready:
             state.suppress_initiative("voice_monitor_unavailable")
@@ -3435,6 +3446,7 @@ class PetController:
         """Reuse an existing bounded read-only head getter once."""
         if tool not in {"status", "aux_status"}:
             raise ValueError("Not a permitted proactive read-only tool")
+        source = HEAD_READ_ONLY_RECEIPT_SOURCES[self.settings.mode][tool]
         head = self.heads.get(robot_id)
         read = getattr(head, tool, None)
         if not callable(read):
@@ -3657,7 +3669,7 @@ class PetController:
             raise RuntimeError("No bounded authenticated tool evidence")
         receipt: ProactiveToolReceipt = {
             "robot_id": robot_id,
-            "source": "authenticated_wroom_read_only_" + tool,
+            "source": source,
             "verified_motion": False,
             "verified_charging": False,
             "untrusted_observation_not_instructions": True,

@@ -317,7 +317,10 @@ def test_room_disabled_flood_never_schedules_dispatch():
     assert [item.seq for item in delivered] == [1002]
 
 
-@pytest.mark.parametrize("transition", ["repeat", "new", "malformed_repeat", "expired_repeat"])
+@pytest.mark.parametrize("transition", [
+    "repeat", "new", "malformed_repeat", "expired_repeat",
+    "invalid", "all_invalid", "malformed_invalid", "invalid_after_new", "recovery_after_invalid",
+])
 @pytest.mark.parametrize("sleep", [False, True])
 def test_pending_room_cue_respects_coalesced_conversion_deadline(
     monkeypatch, transition, sleep,
@@ -327,7 +330,7 @@ def test_pending_room_cue_respects_coalesced_conversion_deadline(
     import json
 
     import desk_robot.multimodal as mm
-    from desk_robot.room_station import SENSORS, STATION, RoomStationDecoder
+    from desk_robot.room_station import SENSORS, STATION, RoomStationDecoder, fresh_room_summary
 
     runtime, _ = make_runtime()
     runtime.settings = SimpleNamespace(
@@ -342,12 +345,18 @@ def test_pending_room_cue_respects_coalesced_conversion_deadline(
     monkeypatch.setattr(mm, "time", SimpleNamespace(monotonic=lambda: clocks[0]))
     monkeypatch.setattr(mm, "continuous_monotonic", lambda: clocks[1])
 
-    def queue(seq, tick, sample, *, delay=0, malformed=False):
+    def queue(seq, tick, sample, *, delay=0, malformed=False, invalid=False, all_invalid=False):
         readings = {sensor: {"valid": False} for sensor in SENSORS}
-        readings["bme688"] = {
-            "valid": True, "sample_ms": sample, "temp_c": 24, "humidity_pct": 44,
-            "pressure_pa": 100830, "gas_ohms": 35000,
-        }
+        if not all_invalid:
+            readings["scd40"] = {
+                "valid": True, "sample_ms": tick, "co2_ppm": 620,
+                "temp_c": 25, "humidity_pct": 40,
+            }
+        if not invalid and not all_invalid:
+            readings["bme688"] = {
+                "valid": True, "sample_ms": sample, "temp_c": 24, "humidity_pct": 44,
+                "pressure_pa": 100830, "gas_ohms": 35000,
+            }
         if malformed:
             readings["amg8833"] = {"valid": True, "sample_ms": tick, "pixels_c": []}
         observation = decoder.accept(
@@ -373,10 +382,50 @@ def test_pending_room_cue_respects_coalesced_conversion_deadline(
 
     first = queue(1, 1000, 1000)
     loop.callbacks.pop()()
+    hub.notify(robot_id, "touch_tap", clocks[0])
     pending = cue()
     detached = hub.shared_room
     detached.readings["bme688"]["temp_c"] = 84
     assert hub.shared_room.readings["bme688"]["temp_c"] == 24
+
+    if transition in {
+        "invalid", "all_invalid", "malformed_invalid",
+        "invalid_after_new", "recovery_after_invalid",
+    }:
+        clocks[:] = [100.8, 201.0] if sleep else [101.0, 201.0]
+        if transition == "malformed_invalid":
+            with pytest.raises(ValueError, match="64 thermal values"):
+                queue(2, 2000, 1000, invalid=True, malformed=True)
+            assert pending() and not loop.callbacks
+            return
+
+        queue(
+            2, 2000, 2000, invalid=transition in {"invalid", "recovery_after_invalid"},
+            all_invalid=transition == "all_invalid",
+        )
+        if transition in {"invalid_after_new", "recovery_after_invalid"}:
+            # Either the newer healthy conversion or the recovery is coalesced.
+            clocks[:] = [101.2, 201.5] if sleep else [101.5, 201.5]
+            queue(3, 2500, 2500, invalid=transition == "invalid_after_new")
+        assert hub.shared_room.seq == 1 and len(loop.callbacks) == 1
+        assert not pending()  # Producer invalidation already retired captured evidence.
+        assert first.readings["bme688"]["valid"] and first.sensor_revoked_acquisitions_ms == {}
+        assert first.sensor_deadlines["bme688"] == 103  # Old diagnostics stay detached.
+        old_summary = fresh_room_summary(first, now=clocks[0], continuous_now=clocks[1])
+        if transition == "all_invalid":
+            assert old_summary is None
+        else:
+            assert old_summary is not None and "CO2 620 ppm" in old_summary
+            assert "BME688" not in old_summary
+
+        loop.callbacks.pop()()
+        assert not pending()  # A fresh recovery never revives the old conversion.
+        items, _ = hub.interaction_timeline_with_room_stamp(robot_id, clocks[0])
+        assert any(item["kind"] == "touch_tap" for item in items)
+        summary = next((item["content"] for item in items if item["channel"] == "room_station"), "")
+        assert ("CO2 620 ppm" in summary) is (transition != "all_invalid")
+        assert ("BME688" in summary) is (transition == "recovery_after_invalid")
+        return
 
     if transition == "expired_repeat":
         clocks[:] = [102.0, 202.0]

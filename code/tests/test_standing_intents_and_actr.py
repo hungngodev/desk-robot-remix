@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 from desk_robot.memory import MemoryStore, petrov_base_level_activation
 
@@ -21,53 +23,105 @@ def test_standing_intent_cas_lifecycle_and_ambiguous_reopen(tmp_path):
         source_event_id="evt_keys_1",
         now=t0,
     )
-    assert intent.state == "armed"
+    assert intent.state == "armed" and intent.revision == 1
+    assert store.update_standing_intent(intent.robot_id, intent.id) == intent
+    # Re-authorizing the same text at the same wall time still retires the older snapshot.
+    edited = store.update_standing_intent(
+        intent.robot_id, intent.id, message=intent.message, now=t0,
+    )
+    assert edited is not None and edited.revision == 2 and edited.updated_at == t0
+    assert store.claim_standing_intent(intent, "stale-edit", now=t0) is None
 
-    claimed = store.claim_standing_intent(intent.id, "att-1", now=t0 + 5.0)
-    assert claimed is not None and claimed.state == "claimed"
-    assert store.claim_standing_intent(intent.id, "att-2", now=t0 + 6.0) is None
+    claimed = store.claim_standing_intent(edited, "att-1", now=t0 + 5.0)
+    assert claimed is not None and claimed.state == "claimed" and claimed.revision == 3
+    assert store.claim_standing_intent(edited, "att-2", now=t0 + 6.0) is None
 
-    # Pre-floor rollback: claimed -> armed (wrong attempt_id fails)
-    assert store.release_standing_intent_claim(intent.id, "att-wrong", now=t0 + 7.0) is None
-    rolled_back = store.release_standing_intent_claim(intent.id, "att-1", now=t0 + 8.0)
-    assert rolled_back is not None and rolled_back.state == "armed"
-
-    reclaimed = store.claim_standing_intent(intent.id, "att-3", now=t0 + 9.0)
-    assert reclaimed is not None and reclaimed.state == "claimed"
-    delivered = store.mark_standing_intent_delivered(intent.id, "att-3", now=t0 + 10.0)
-    assert delivered is not None and delivered.state == "delivered"
-    assert store.claim_standing_intent(intent.id, "att-4", now=t0 + 11.0) is None
+    # Pre-floor rollback: claimed -> armed (wrong attempt_id fails).
+    assert store.release_standing_intent_claim(
+        replace(claimed, attempt_id="att-wrong"), now=t0 + 7.0,
+    ) is None
+    rolled_back = store.release_standing_intent_claim(claimed, now=t0 + 8.0)
+    assert rolled_back is not None and rolled_back.state == "armed" and rolled_back.revision == 4
+    assert store.claim_standing_intent(edited, "stale-released", now=t0 + 8.0) is None
+    reclaimed = store.claim_standing_intent(rolled_back, "att-3", now=t0 + 9.0)
+    assert reclaimed is not None and reclaimed.state == "claimed" and reclaimed.revision == 5
+    assert store.mark_standing_intent_delivered(claimed, now=t0 + 9.0) is None
+    delivered = store.mark_standing_intent_delivered(reclaimed, now=t0 + 10.0)
+    assert delivered is not None and delivered.state == "delivered" and delivered.revision == 6
+    assert store.claim_standing_intent(rolled_back, "att-4", now=t0 + 11.0) is None
     # Cannot cancel delivered intent.
-    assert store.cancel_standing_intent(intent.id, now=t0 + 12.0) is None
+    assert store.cancel_standing_intent(intent.robot_id, intent.id, now=t0 + 12.0) is None
+    assert store.get_standing_intent(intent.id) == delivered
 
     # Ambiguous delivery survives SQLite reopen; check-in succeeds at most once.
     amb = store.create_standing_intent(
         "robot-01", "timer", "tea", "Did you grab the tea?", now=t0,
     )
-    assert store.claim_standing_intent(amb.id, "att-amb", now=t0 + 1.0) is not None
-    marked = store.mark_standing_intent_ambiguous(amb.id, "att-amb", now=t0 + 2.0)
-    assert marked is not None and marked.state == "ambiguous"
+    claim = store.claim_standing_intent(amb, "att-amb", now=t0 + 1.0)
+    assert claim is not None
+    marked = store.mark_standing_intent_ambiguous(claim, now=t0 + 2.0)
+    assert marked is not None and marked.state == "ambiguous" and marked.revision == 3
 
     reopened = MemoryStore(root, ["robot-01"])
     persisted = reopened.get_standing_intent(amb.id)
-    assert persisted is not None and persisted.state == "ambiguous"
+    assert persisted == marked
     assert reopened.reserve_standing_intent_checkin(persisted, now=t0 + 20.0) is not None
+    reserved = reopened.get_standing_intent(amb.id)
+    assert reserved is not None and reserved.revision == 4 and reserved.checkin_count == 1
     assert reopened.reserve_standing_intent_checkin(persisted, now=t0 + 21.0) is None
+    assert reopened.get_standing_intent(amb.id) == reserved
 
     # cancel_standing_intent is terminal.
     canc = reopened.create_standing_intent("robot-01", "timer", "water", "Drink water", now=t0)
-    canceled = reopened.cancel_standing_intent(canc.id, now=t0 + 1.0)
-    assert canceled is not None and canceled.state == "canceled"
-    assert reopened.claim_standing_intent(canc.id, "att-c", now=t0 + 2.0) is None
+    canceled = reopened.cancel_standing_intent(canc.robot_id, canc.id, now=t0 + 1.0)
+    assert canceled is not None and canceled.state == "canceled" and canceled.revision == 2
+    assert reopened.claim_standing_intent(canc, "att-c", now=t0 + 2.0) is None
 
     # expire_due_intents marks overdue armed -> expired.
     due = reopened.create_standing_intent(
         "robot-01", "timer", " stretches", "Stretch break", deadline_at=t0 + 30.0, now=t0,
     )
     assert reopened.expire_due_intents("robot-01", now=t0 + 29.0) == 0
+    assert reopened.get_standing_intent(due.id) == due
     assert reopened.expire_due_intents("robot-01", now=t0 + 30.0) == 1
     expired = reopened.get_standing_intent(due.id)
-    assert expired is not None and expired.state == "expired"
+    assert expired is not None and expired.state == "expired" and expired.revision == 2
+    assert reopened.expire_due_intents("robot-01", now=t0 + 31.0) == 0
+    assert reopened.get_standing_intent(due.id) == expired
+
+
+def test_exact_claim_and_settlement_stay_with_same_pet_and_attempt(tmp_path):
+    store = MemoryStore(tmp_path / "memory", ["robot-01", "robot-02"])
+    stamp = 123.0
+    # Even an explicit internal ID collision must not move another robot's row.
+    first = store.create_standing_intent(
+        "robot-01", "observation", "keys", "First pet", intent_id="same", now=stamp,
+    )
+    second = store.create_standing_intent(
+        "robot-02", "observation", "keys", "Second pet", intent_id="same",
+        max_deliveries=2, now=stamp,
+    )
+    claim = store.claim_standing_intent(second, "first-attempt", now=stamp)
+    assert claim is not None and claim.robot_id == second.robot_id and claim.revision == 2
+    rolled_back = store.release_standing_intent_claim(claim, now=stamp)
+    assert rolled_back is not None and rolled_back.revision == 3
+    assert store.claim_standing_intent(second, "stale-match", now=stamp) is None
+    assert store.list_standing_intents(first.robot_id) == [first]
+
+    new_claim = store.claim_standing_intent(rolled_back, "next-attempt", now=stamp)
+    assert new_claim is not None and new_claim.revision == 4
+    assert store.mark_standing_intent_ambiguous(claim, now=stamp) is None
+    rearmed = store.mark_standing_intent_delivered(new_claim, now=stamp)
+    assert rearmed is not None and rearmed.state == "armed"
+    assert rearmed.revision == 5 and rearmed.delivery_count == 1
+    assert store.mark_standing_intent_delivered(new_claim, now=stamp) is None
+    final_claim = store.claim_standing_intent(rearmed, "final-attempt", now=stamp)
+    assert final_claim is not None
+    finished = store.mark_standing_intent_delivered(final_claim, now=stamp)
+    assert finished is not None and finished.state == "delivered"
+    assert finished.revision == 7 and finished.delivery_count == 2
+    assert store.list_standing_intents(second.robot_id) == [finished]
+    assert store.list_standing_intents(first.robot_id) == [first]
 
 
 def test_short_lived_ideas_persist_expire_dismiss_without_hardware_permission(tmp_path):

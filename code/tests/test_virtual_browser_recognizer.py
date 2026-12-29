@@ -28,13 +28,14 @@ const recognizers = [];
 const windowEvents = new Map();
 const permissionPosts = [];
 const turnPosts = [];
+const logs = [];
 const tick = () => new Promise(setImmediate);
 let enabled = true, epoch = 1, poll, finishListen, holdNextState = false;
 const delayedStates = [];
 const hardware = scenario === 'hardware';
 const media = () => hardware ? {mic_enabled: enabled, mic_available: false}
   : {mic_enabled: enabled, mic_available: enabled, mic_epoch: epoch};
-const response = body => ({ok: true, json: async () => body});
+const response = (body, status = 200) => ({ok: status === 200, status, json: async () => body});
 function setMic(next) {
   if (next !== enabled) epoch++;
   enabled = next;
@@ -43,7 +44,8 @@ function element(id) {
   if (!elements.has(id)) {
     elements.set(id, {
       hidden: id === 'browserMicBtn' && /id="browserMicBtn"[^>]*\bhidden\b/.test(html),
-      style: {}, append() {}, prepend() {}, setAttribute() {},
+      style: {}, value: '', disabled: false, setAttribute() {},
+      prepend(div) { if (id === 'log') logs.push(div.children[1]); },
       addEventListener(name, handler) { this['on' + name] = handler; },
     });
   }
@@ -61,7 +63,7 @@ SpeechRecognition.prototype.processLocally = false;
 vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
   document: {
     getElementById: element,
-    createElement: element,
+    createElement: () => ({children: [], append(...items) { this.children.push(...items); }}),
     querySelector: s => ({content: s.includes('csrf') ? 'csrf' : 'robot-01'}),
   },
   navigator: {language: 'en-US'},
@@ -77,12 +79,21 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
       holdNextState = false;
       return new Promise(resolve => delayedStates.push(() => resolve(snapshot)));
     }
+    if (url.endsWith('/desk')) return response({desk: {objects: {}, robot: {}}});
     if (url.endsWith('/listen')) {
       const receipt = {mic_epoch: epoch, voice_generation: 1};
       return new Promise(resolve => { finishListen = () => resolve(response(receipt)); });
     }
     if (url.endsWith('/turn')) {
       turnPosts.push(JSON.parse(options.body));
+      if (scenario === 'backend_unavailable') {
+        switch (turnPosts.length) {
+          case 1: return response({detail: 'Model backend unavailable'}, 503);
+          case 2: return response({detail: 'synthetic private backend diagnostic'}, 503);
+          case 3: return {ok:false, status:503, async json() { throw new SyntaxError('HTML'); }};
+          case 4: return response({detail: 'Model backend unavailable'}, 500);
+        }
+      }
       return response({text: 'synthetic reply'});
     }
     assert.ok(url.endsWith('/permissions'), url);
@@ -108,6 +119,23 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
 const click = id => element(id).onclick();
 (async () => {
   await tick();  // First server state reached the page.
+  if (scenario === 'backend_unavailable') {
+    const form = element('turnForm'), input = element('turnInput');
+    for (let i = 0; i < 5; i++) {
+      input.value = 'question ' + i;
+      form.onsubmit({preventDefault() {}});
+      await tick();
+      assert.equal(input.value, '');
+      assert.equal(input.disabled, false);
+    }
+    assert.equal(turnPosts.length, 5);
+    assert.deepEqual(logs.filter((_, i) => i % 2 === 1), [
+      'Model backend unavailable. Check the model and saved changes.',
+      'HTTP 503', 'HTTP 503', 'HTTP 500', 'synthetic reply',
+    ]);
+    console.log('recognizer checks completed');
+    return;
+  }
   if (hardware) {
     assert.equal(element('browserMicBtn').hidden, true);
     assert.match(element('indicators').innerHTML, /host audio cues: allowed/);
@@ -203,11 +231,7 @@ const click = id => element(id).onclick();
 """
 
 
-@pytest.mark.parametrize(
-    "scenario",
-    ["acknowledged", "failed_before_commit", "lost_after_commit", "superseded_enable", "pagehide"],
-)
-def test_virtual_recognizer_mute_blocks_new_starts_until_explicit_enable(scenario: str):
+def _run_browser_scenario(scenario: str):
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is unavailable for the virtual browser script test")
@@ -223,6 +247,18 @@ def test_virtual_recognizer_mute_blocks_new_starts_until_explicit_enable(scenari
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "recognizer checks completed"
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["acknowledged", "failed_before_commit", "lost_after_commit", "superseded_enable", "pagehide"],
+)
+def test_virtual_recognizer_mute_blocks_new_starts_until_explicit_enable(scenario: str):
+    _run_browser_scenario(scenario)
+
+
+def test_virtual_browser_reports_only_the_known_model_outage():
+    _run_browser_scenario("backend_unavailable")
 
 
 @pytest.mark.parametrize("mode", ["hardware", "simulation", "interactive"])

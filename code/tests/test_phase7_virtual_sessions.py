@@ -21,8 +21,10 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
+import desk_robot.memory as memory_module
 import httpx
 import pytest
 from desk_robot.api import create_app
@@ -61,6 +63,7 @@ from desk_robot.virtual_desk import (
     VirtualDeskWorld,
 )
 from desk_robot.virtual_mcp_head import VirtualMcpHead
+from test_memory_tombstone_budget import read_fence
 
 ROOT = Path(__file__).resolve().parents[2]
 _VERIFY_SPEC = importlib.util.spec_from_file_location(
@@ -613,8 +616,9 @@ async def test_s06_reminder_eligibility_uses_virtual_autostart_safety_status(
 
         intent = rt.memory.create_standing_intent(rid, "virtual", "blue keys", "Pack the keys.")
         if operation == "checkin":
-            assert rt.memory.claim_standing_intent(intent.id, "first_attempt")
-            assert rt.memory.mark_standing_intent_ambiguous(intent.id, "first_attempt")
+            claimed = rt.memory.claim_standing_intent(intent, "first_attempt")
+            assert claimed is not None
+            assert rt.memory.mark_standing_intent_ambiguous(claimed)
             reported = await rt.pet.check_ambiguous_standing_intents(rid)
         else:
             reported = await match_and_deliver_standing_intents(
@@ -704,6 +708,381 @@ async def test_s07_forget_mid_read_revocation_tombstone_and_survivor(tmp_path, m
     reopened = MemoryStore(tmp_path / "memory", ["robot-01"])
     assert reopened.get_episode("robot-01", "evt_secret_s07") is None
     assert reopened.get_episode("robot-01", "evt_keep_s07") is not None
+
+
+_S07_RID = "robot-01"
+_S07_PEER = "robot-02"
+_S07_EVENT = "selected-synthetic-event"
+_S07_CUE = "Synthetic desk review cue"
+_S07_ANNOTATION = "Synthetic operator annotation."
+
+
+async def _seed_s07_review(rt, client, existing=True):
+    mem = rt.memory
+    if existing:
+        assert mem.remember(
+            _S07_RID,
+            _S07_EVENT,
+            "Synthetic original episode",
+            kind="heard_human",
+            source_robot=_S07_RID,
+            witnessed=True,
+        )
+    assert mem.remember(
+        _S07_PEER,
+        _S07_EVENT,
+        "Unrelated peer episode",
+        kind="heard_human",
+        source_robot=_S07_PEER,
+        witnessed=True,
+    )
+    chosen = mem.record_outcome(
+        _S07_RID, event_id=_S07_EVENT, cue=_S07_CUE, chosen_action="speak", outcome="spoken"
+    )
+    peer = mem.record_outcome(
+        _S07_PEER, event_id=_S07_EVENT, cue="Peer cue", chosen_action="speak", outcome="spoken"
+    )
+    manual = mem.record_outcome(
+        _S07_RID, cue="Manual diagnostic", chosen_action="tool", outcome="observed"
+    )
+    feedback = await client.post(
+        f"/v1/pet/{_S07_RID}/feedback",
+        json={"event_id": _S07_EVENT, "outcome_id": chosen.id, "feedback": _S07_ANNOTATION},
+    )
+    assert feedback.status_code == 200 and feedback.json()["updated"] == 1, feedback.text
+    return chosen, peer, manual
+
+
+async def _seal_s07_review(rt, client, settings):
+    for event in ("unrelated-deletion-1", "unrelated-deletion-2"):
+        deleted = await client.delete(f"/v1/pet/{_S07_RID}/memories/{event}")
+        assert deleted.status_code == 200, deleted.text
+    assert read_fence(settings.memory_dir, _S07_RID) == (2, 1)
+    assert read_fence(settings.memory_dir, _S07_PEER) == (0, 0)
+
+
+@pytest.mark.parametrize(
+    "route,sealed,existing",
+    [
+        ("memories", False, True),
+        ("memories", True, True),
+        ("memories", True, False),
+        ("forget", False, True),
+        ("forget", True, True),
+        ("patch", False, True),
+        ("patch", True, True),
+    ],
+)
+async def test_selected_review_after_forgetting_event(
+    settings, tokens, monkeypatch, sealed, route, existing
+):
+    monkeypatch.setattr(memory_module, "_MAX_DELETED_EPISODE_IDS", 2)
+    settings.pet_autostart_enabled = False
+    app = create_app(settings)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app),
+            base_url="http://test",
+            headers={"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"},
+            trust_env=False,
+        ) as client,
+    ):
+        rt = app.state.runtime
+        chosen, peer, manual = await _seed_s07_review(rt, client, existing)
+
+        async def selection(robot, outcome):
+            r = await client.post(
+                f"/v1/pet/{robot}/review-selection",
+                json={"outcome_id": outcome.id},
+            )
+            assert r.status_code == 200, r.text
+            return f"/v1/review/{r.json()['selection_id']}"
+
+        local = await selection(_S07_RID, chosen)
+        second_local = await selection(_S07_RID, chosen)
+        other = await selection(_S07_PEER, peer)
+        diagnostic = await selection(_S07_RID, manual)
+        assert (await client.get(local)).status_code == 200
+        assert (await client.get(second_local)).status_code == 200
+        if sealed:
+            await _seal_s07_review(rt, client, settings)
+        if route == "patch":
+            corrected = await client.patch(
+                f"/v1/pet/{_S07_RID}/memories/{_S07_EVENT}",
+                json={"summary": "Corrected synthetic episode"},
+            )
+            assert corrected.status_code == 200 and corrected.json()["corrected"] is True, (
+                corrected.text
+            )
+            assert (
+                rt.memory.get_episode(_S07_RID, _S07_EVENT).summary == "Corrected synthetic episode"
+            )
+            assert (await client.get(local)).status_code == (200 if sealed else 410)
+            assert (await client.get(other)).status_code == 200
+            return
+        if route == "forget":
+            deleted = await client.post(
+                f"/v1/pet/{_S07_RID}/forget", json={"event_ids": [_S07_EVENT]}
+            )
+            assert deleted.status_code == 200 and deleted.json()["outcomes_cleared"] == 1, (
+                deleted.text
+            )
+            assert rt.memory.get_episode(_S07_RID, _S07_EVENT) is not None, (
+                "linked forget must retain episode"
+            )
+        else:
+            deleted = await client.delete(f"/v1/pet/{_S07_RID}/memories/{_S07_EVENT}")
+            assert deleted.status_code == 200 and deleted.json()["removed"] is existing, (
+                deleted.text
+            )
+            assert rt.memory.get_episode(_S07_RID, _S07_EVENT) is None
+        retained = rt.memory.get_outcome(_S07_RID, chosen.id)
+        if sealed:
+            assert retained is not None and not retained.cue and retained.feedback is None, retained
+        else:
+            assert retained is None
+        peer_resp = await client.get(other)
+        manual_resp = await client.get(diagnostic)
+        assert peer_resp.status_code == manual_resp.status_code == 200, (
+            peer_resp.text,
+            manual_resp.text,
+        )
+        assert peer_resp.json()["outcome"]["cue"] == "Peer cue"
+        assert manual_resp.json()["outcome"]["cue"] == "Manual diagnostic"
+        local_result = await client.get(local)
+        second_result = await client.get(second_local)
+        # Fresh, explicitly chosen retained diagnostics are different from the old access.
+        renewed = await client.post(
+            f"/v1/pet/{_S07_RID}/review-selection", json={"outcome_id": chosen.id}
+        )
+        if sealed:
+            assert renewed.status_code == 200, renewed.text
+            latest = await client.get(f"/v1/review/{renewed.json()['selection_id']}")
+            assert (
+                latest.status_code == 200
+                and _S07_CUE not in latest.text
+                and _S07_ANNOTATION not in latest.text
+            ), latest.text
+            assert (
+                latest.json()["outcome"]["cue"] == ""
+                and latest.json()["outcome"]["feedback"] is None
+            )
+        else:
+            assert renewed.status_code == 404, renewed.text
+        assert local_result.status_code == second_result.status_code == 410, (
+            local_result.text,
+            second_result.text,
+        )
+
+
+@pytest.mark.parametrize("mutation", ["delete", "sealed-delete", "peer", "current"])
+async def test_outcome_detail_does_not_publish_row_retired_while_waiting(
+    settings, tokens, monkeypatch, mutation
+):
+    monkeypatch.setattr(memory_module, "_MAX_DELETED_EPISODE_IDS", 2)
+    settings.pet_autostart_enabled = False
+    app = create_app(settings)
+    entered, release = Event(), Event()
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app),
+            base_url="http://test",
+            headers={"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"},
+            trust_env=False,
+        ) as client,
+    ):
+        rt = app.state.runtime
+        chosen, peer, manual = await _seed_s07_review(rt, client)
+        if mutation == "sealed-delete":
+            await _seal_s07_review(rt, client, settings)
+        mem = rt.memory
+        original = mem.get_outcome
+
+        def held(robot, outcome, *args, **kw):
+            row = original(robot, outcome, *args, **kw)
+            if robot == _S07_RID and outcome == chosen.id and not entered.is_set():
+                assert row is not None and row.cue == _S07_CUE and row.feedback == _S07_ANNOTATION
+                entered.set()
+                assert release.wait(5)
+            return row
+
+        monkeypatch.setattr(mem, "get_outcome", held)
+        read = asyncio.create_task(client.get(f"/v1/pet/{_S07_RID}/outcomes/{chosen.id}"))
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            if mutation in ("delete", "sealed-delete", "peer"):
+                robot = _S07_PEER if mutation == "peer" else _S07_RID
+                result = await client.delete(f"/v1/pet/{robot}/memories/{_S07_EVENT}")
+                assert result.status_code == 200 and result.json()["removed"] is True, result.text
+                assert mem.get_episode(robot, _S07_EVENT) is None
+            release.set()
+            result = await asyncio.wait_for(read, 3)
+            if mutation in ("delete", "sealed-delete"):
+                assert _S07_CUE not in result.text and _S07_ANNOTATION not in result.text, (
+                    result.text
+                )
+                assert result.status_code in (200, 404, 409, 410)
+            else:
+                assert result.status_code == 200 and result.json()["outcome"]["cue"] == _S07_CUE, (
+                    result.text
+                )
+                assert result.json()["outcome"]["feedback"] == _S07_ANNOTATION
+            assert (await client.get(f"/v1/pet/{_S07_RID}/outcomes/{manual.id}")).status_code == 200
+        finally:
+            release.set()
+            await asyncio.gather(read, return_exceptions=True)
+
+
+@pytest.mark.parametrize("sealed", [False, True])
+async def test_selected_review_does_not_resume_old_snapshot_after_episode_delete(
+    settings, tokens, monkeypatch, sealed
+):
+    monkeypatch.setattr(memory_module, "_MAX_DELETED_EPISODE_IDS", 2)
+    settings.pet_autostart_enabled = False
+    app = create_app(settings)
+    entered, release = Event(), Event()
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app),
+            base_url="http://test",
+            headers={"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"},
+            trust_env=False,
+        ) as client,
+    ):
+        rt = app.state.runtime
+        chosen, _, _ = await _seed_s07_review(rt, client)
+        sel = await client.post(
+            f"/v1/pet/{_S07_RID}/review-selection",
+            json={"outcome_id": chosen.id},
+        )
+        assert sel.status_code == 200
+        path = f"/v1/review/{sel.json()['selection_id']}"
+        if sealed:
+            await _seal_s07_review(rt, client, settings)
+        mem = rt.memory
+        original = mem.get_outcome
+
+        def held(robot, outcome, *args, **kw):
+            row = original(robot, outcome, *args, **kw)
+            if robot == _S07_RID and outcome == chosen.id and not entered.is_set():
+                assert row is not None and row.feedback == _S07_ANNOTATION
+                entered.set()
+                assert release.wait(5)
+            return row
+
+        monkeypatch.setattr(mem, "get_outcome", held)
+        read = asyncio.create_task(client.get(path))
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            deleted = await client.delete(f"/v1/pet/{_S07_RID}/memories/{_S07_EVENT}")
+            assert deleted.status_code == 200 and deleted.json()["removed"] is True
+            release.set()
+            result = await asyncio.wait_for(read, 3)
+            assert result.status_code == 410, result.text
+        finally:
+            release.set()
+            await asyncio.gather(read, return_exceptions=True)
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_linked_forget_retires_review_after_http_waiter_leaves(
+    settings, tokens, monkeypatch, disconnect
+):
+    monkeypatch.setattr(memory_module, "_MAX_DELETED_EPISODE_IDS", 2)
+    settings.pet_autostart_enabled = False
+    app = create_app(settings)
+    committed, release = Event(), Event()
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app),
+            base_url="http://test",
+            headers={"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"},
+            trust_env=False,
+        ) as client,
+    ):
+        rt = app.state.runtime
+        _, peer, manual = await _seed_s07_review(rt, client)
+        mem = rt.memory
+        blank = mem.record_outcome(
+            _S07_RID, event_id=_S07_EVENT, cue="", chosen_action="silence", outcome="suppressed"
+        )
+        linked = mem.create_standing_intent(
+            _S07_RID, "virtual", "keys", "Pack keys", source_event_id=_S07_EVENT
+        )
+        await _seal_s07_review(rt, client, settings)
+
+        async def select(robot, outcome):
+            response = await client.post(
+                f"/v1/pet/{robot}/review-selection",
+                json={"outcome_id": outcome.id},
+            )
+            assert response.status_code == 200, response.text
+            return f"/v1/review/{response.json()['selection_id']}"
+
+        local = await select(_S07_RID, blank)
+        second_local = await select(_S07_RID, blank)
+        other = await select(_S07_PEER, peer)
+        diagnostic = await select(_S07_RID, manual)
+        generation = dict(rt.conversation._private_memory_generation)
+        before_count = rt.memory_admission.committed_required_count
+        original = mem.forget_linked_context
+
+        def held(robot_id, **kwargs):
+            counts = original(robot_id, **kwargs)
+            committed.set()
+            assert release.wait(5)
+            return counts
+
+        monkeypatch.setattr(mem, "forget_linked_context", held)
+        body = {"event_ids": [_S07_EVENT]}
+        path = f"/v1/pet/{_S07_RID}/forget"
+        mutation = asyncio.create_task(client.post(path, json=body))
+        pending = app.state._has_pending_memory_mutations
+        try:
+            assert await asyncio.to_thread(committed.wait, 3)
+            assert mem.get_standing_intent(linked.id) is None
+            owned = pending(_S07_RID) and not pending(_S07_PEER)
+            if disconnect:
+                mutation.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await mutation
+            release.set()
+            if not disconnect:
+                response = await asyncio.wait_for(mutation, 3)
+                assert response.status_code == 200, response.text
+                assert response.json() == {
+                    "robot_id": _S07_RID, "ideas_deleted": 0, "intents_removed": 1,
+                    "projects_deleted": 0, "outcomes_cleared": 1, "local_only": True,
+                    "motor_authorized": False,
+                }
+        finally:
+            release.set()
+            await asyncio.gather(mutation, return_exceptions=True)
+            await asyncio.wait_for(app.state._drain_operator_memory_mutations(), 5)
+
+        assert (await client.get(local)).status_code == 410
+        assert (await client.get(second_local)).status_code == 410
+        assert owned and not pending()
+        assert rt.memory_admission.committed_required_count == before_count + 1
+        assert rt.conversation._private_memory_generation == {
+            **generation, _S07_RID: generation[_S07_RID] + 1,
+        }
+        assert mem.get_episode(_S07_RID, _S07_EVENT) is not None
+        assert (await client.get(other)).json()["outcome"]["cue"] == "Peer cue"
+        assert (await client.get(diagnostic)).json()["outcome"]["cue"] == "Manual diagnostic"
+
+        fresh = await select(_S07_RID, blank)
+        assert (await client.get(fresh)).status_code == 200
+        # Even no remaining linked rows does not preserve the now-retired access.
+        response = await client.post(path, json=body)
+        assert response.status_code == 200, response.text
+        assert response.json()["intents_removed"] == response.json()["outcomes_cleared"] == 0
+        assert (await client.get(fresh)).status_code == 410
+        assert rt.conversation._private_memory_generation[_S07_RID] == generation[_S07_RID] + 2
 
 
 # --- S08: Protocol idempotency, malformed MCP JSON-RPC, recovery ---
@@ -861,27 +1240,84 @@ async def test_s11_handling_contact_empty_closure_and_slip(tmp_path):
 # --- S12: Dock verification and unknown pins when stopped ---
 
 
-async def test_s12_dock_verification_and_stopped_observation():
-    world = VirtualDeskWorld()
-    head = VirtualDeskHead("robot-01", world)
+async def test_s12_dock_verification_and_stopped_observation(tmp_path, monkeypatch):
+    _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    seen = []
 
-    world.set_dock_state(ir_active=True, contact=False, seated=True, charging_current_ma=0)
-    assert world.dock.verified_charging is False
+    def model(request):
+        assert request.url.path == "/api/chat"
+        payload = json.loads(request.content)
+        context = json.loads(payload["messages"][-1]["content"])
+        if "tool_results" not in context:
+            target = "status" if context["text"] == "Read body status." else "aux_status"
+            return httpx.Response(200, json={"message": {"content": "", "tool_calls": [{
+                "id": "inspect-dock",
+                "function": {"name": "inspect", "arguments": {"target": target}},
+            }]}})
+        receipt, = context["tool_results"]
+        assert receipt["name"] == "inspect" and receipt["ok"]
+        seen.append(receipt["data"])
+        return httpx.Response(200, json={"message": {"content": json.dumps({
+            "action": "speak", "text": "I checked the current readings.",
+        })}})
 
-    world.set_dock_state(ir_active=True, contact=True, seated=True, charging_current_ma=-80)
-    assert world.dock.verified_charging is False
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as local:
+        runtime = await Runtime.create(
+            settings, chat=OllamaChat(settings, local), speaker=SimulatedSpeaker(),
+        )
+        async with _open_app(create_app(settings, runtime=runtime)) as (rt, client):
+            hdr = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui((await client.get("/ui")).text)}
+            path = "/ui/api/pet/robot-01"
 
-    world.set_dock_state(ir_active=True, contact=True, seated=True, charging_current_ma=400)
-    assert world.dock.verified_charging is True
-    aux_ok = validate_aux(await head.aux_status(), "robot-01")
-    assert aux_ok["dock"]["charge_indicated"] is True
-    assert aux_ok["dock"]["charging_verified"] is False
+            async def post(route, payload):
+                response = await client.post(path + route, headers=hdr, json=payload)
+                assert response.status_code == 200, response.text
+                return response.json()
 
-    world.set_dock_state(observing=False)
-    aux_stop = validate_aux(await head.aux_status(), "robot-01")
-    assert aux_stop["dock"]["valid"] is False
-    assert aux_stop["dock"]["charge_indicated"] is False
+            async def inspect(event_id, text):
+                response = await post("/turn", {"event_id": event_id, "text": text})
+                assert response["motor_authorized"] is False
+                receipt, = response["tool_results"]
+                assert receipt["data"] == seen[-1]
+                result = receipt["data"]
+                assert result["verified_motion"] is result["verified_charging"] is False
+                return result
 
+            cases = [
+                (True, False, 0, True, False),     # Seat alone
+                (True, True, -80, True, False),    # Reverse current
+                (True, True, 400, True, True),     # Simulated positive charging
+                (False, True, 400, True, False),   # IR lost
+                (True, True, 400, False, False),   # Observation stopped
+            ]
+            for index, (ir, contact, current, observing, indicated) in enumerate(cases):
+                desk = await post("/desk/action", {
+                    "action": "set_dock_state", "ir_active": ir, "contact": contact, "seated": True,
+                    "charging_current_ma": current, "observing": observing,
+                })
+                assert desk["desk"]["dock"]["verified_charging"] is indicated
+
+                result = await inspect(f"dock-{index}", "Is your dock charging?")
+                assert result["source"] == "virtual_read_only_aux_status"
+                data = result["data"]
+                assert data["sht41"]["temp_centi"] == 2350
+                if observing:
+                    assert data["dock_contacts"] == {
+                        "left_seated": True, "right_seated": True, "input_good": contact,
+                        "charge_indicated": indicated, "charging_verified": False,
+                    }
+                else:
+                    assert "dock_contacts" not in data
+
+            status = await inspect("dock-status", "Read body status.")
+            assert status["source"] == "virtual_read_only_status"
+            assert status["data"]["armed"] is False
+            aux_stop = validate_aux(await rt.coordinator.heads["robot-01"].aux_status(), "robot-01")
+            assert aux_stop["dock"]["valid"] is False
+            assert aux_stop["dock"]["charge_indicated"] is False
+            assert len(seen) == 6
 
 # --- S13: Optional sensor fault isolation & reconnect recovery ---
 
@@ -1022,6 +1458,84 @@ async def test_s15_recovery_repeatability_and_verify_system_contract(tmp_path):
             "test_phase[1-7]_*.py"
         ))
     assert len(verify_system.steps("all", tmp_path)) == 20
+
+
+@pytest.mark.parametrize("failure", ["transport", "http", "malformed"])
+async def test_s15_ui_reports_model_unavailable_and_recovers(tmp_path, monkeypatch, failure):
+    op, _ = _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    speaker = SimulatedSpeaker()
+    calls = []
+    mode = failure
+
+    async def model(request):
+        payload = json.loads(request.content)
+        calls.append((request.url, payload["model"]))
+        assert str(request.url) == settings.model_endpoint_url + "/api/chat"
+        assert payload["model"] == settings.model_name
+        if mode == "transport":
+            raise httpx.ConnectError("synthetic private backend diagnostic", request=request)
+        if mode == "http":
+            return httpx.Response(503, text="synthetic private backend diagnostic")
+        if mode == "malformed":
+            return httpx.Response(200, json={
+                "message": {"content": {"unexpected": "synthetic private backend diagnostic"}},
+            })
+        decision = {"action": "silence"} if mode == "silence" else {
+            "action": "speak", "text": "The same model is back.",
+        }
+        return httpx.Response(200, json={"message": {"content": json.dumps(decision)}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as local:
+        runtime = await Runtime.create(
+            settings, chat=OllamaChat(settings, local), speaker=speaker,
+        )
+        app = create_app(settings, runtime=runtime)
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://127.0.0.1", trust_env=False,
+        ) as client:
+            page = await client.get("/ui")
+            headers = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui(page.text)}
+            api = "/ui/api/pet/robot-01"
+            before = (await client.get(api + "/state")).json()
+
+            async def ask(event_id):
+                return await client.post(api + "/turn", headers=headers, json={
+                    "event_id": event_id, "text": "Hello Pip",
+                })
+
+            refused = await client.post(api + "/turn", json={"text": "Hello"})
+            assert refused.status_code == 403
+            assert calls == []
+            failed = await ask("ui_down")
+            direct = await client.post(
+                "/v1/pet/robot-01/turn", headers={"Authorization": f"Bearer {op}"},
+                json={"event_id": "operator_down", "text": "Hello Pip"},
+            )
+            assert direct.status_code == 503
+            assert direct.json() == {"detail": "Model backend unavailable"}
+            assert speaker.spoken == []
+            after_failure = (await client.get(api + "/state")).json()
+            assert after_failure["motion_enabled"] is before["motion_enabled"] is False
+            for key in ("camera_enabled", "source_epoch", "mic_enabled", "mic_epoch"):
+                assert after_failure["media"][key] == before["media"][key]
+
+            mode = "silence"
+            silence = await ask("valid_silence")
+            assert silence.status_code == 200
+            assert silence.json()["action"] == "silence"
+            assert speaker.spoken == []
+
+            mode = "healthy"
+            recovered = await ask("ui_recovered")
+            assert recovered.status_code == 200
+            assert recovered.json()["text"] == "The same model is back."
+            assert speaker.spoken == [("robot-01", "The same model is back.")]
+            assert len(calls) == 4
+            assert failed.status_code == 503, failed.text
+            assert failed.json() == direct.json()
 
 
 async def test_failed_virtual_synthesis_preserves_pending_reminder(tmp_path):

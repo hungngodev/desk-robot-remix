@@ -10,7 +10,6 @@ import base64
 import binascii
 import secrets
 import sqlite3
-import time
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict
@@ -115,11 +114,6 @@ class VoiceBrainTurnRequest(BaseModel):
     text: str = Field(min_length=1, max_length=800)
     active_target: str | None = Field(default=None, max_length=80)
     event_id: str | None = Field(default=None, pattern=_EVENT_ID_PATTERN)
-
-
-class ForgetContextRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    event_ids: list[str] = Field(min_length=1, max_length=64)
 
 
 class MacAttentionRequest(BaseModel):
@@ -262,6 +256,20 @@ async def _run_memory(fn, *args, **kwargs):
         raise HTTPException(503, "Local memory unavailable") from exc
 
 
+def retire_review_selections(app: FastAPI, robot_id: str, forgotten_ids: set[str]) -> None:
+    """Retire only the selected interactions whose memory owner forgot them."""
+    store = getattr(app.state, "review_selections", None)
+    if not isinstance(store, dict):
+        return
+    for sel_id, entry in tuple(store.items()):
+        if (
+            entry is not None
+            and entry.get("robot_id") == robot_id
+            and entry.get("event_id") in forgotten_ids
+        ):
+            store.pop(sel_id, None)
+
+
 def _resolve_runtime_and_settings(
     app: FastAPI,
     runtime: object | None,
@@ -283,10 +291,8 @@ def _resolve_runtime_and_settings(
     return active_runtime, active_settings, memory
 
 
-def _default_character(robot: RobotConfig | None) -> str:
-    if robot is None:
-        return ""
-    return str(getattr(robot, "persona", "") or "")
+def _default_behavior(robot: RobotConfig | None) -> tuple[str, tuple[str, ...]]:
+    return (robot.persona, robot.preferences) if robot is not None else ("", ())
 
 
 def register_pet_routes(
@@ -321,7 +327,7 @@ def register_pet_routes(
         if configured:
             for robot in configured:
                 profile = await _run_memory(
-                    memory.get_effective_behavior, robot.id, _default_character(robot),
+                    memory.get_effective_behavior, robot.id, *_default_behavior(robot),
                 )
                 items.append({
                     "robot_id": robot.id,
@@ -345,7 +351,7 @@ def register_pet_routes(
         _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
         robot = _require_robot(active_settings, memory, robot_id)
         profile = await _run_memory(
-            memory.get_effective_behavior, robot_id, _default_character(robot),
+            memory.get_effective_behavior, robot_id, *_default_behavior(robot),
         )
         habits = await _run_memory(memory.list_habits, robot_id)
         active_intents = await _run_memory(
@@ -437,8 +443,13 @@ def register_pet_routes(
             memory.get_behavior_revision, robot_id, outcome.revision,
         )
         current_profile = await _run_memory(
-            memory.get_effective_behavior, robot_id, _default_character(robot),
+            memory.get_effective_behavior, robot_id, *_default_behavior(robot),
         )
+        latest = await _run_memory(memory.get_outcome, robot_id, outcome_id)
+        if latest is None:
+            raise HTTPException(404, "Outcome not found")
+        if latest != outcome:
+            raise HTTPException(409, "Outcome changed during read")
         return {
             "robot_id": robot_id,
             "outcome": asdict(outcome),
@@ -460,6 +471,32 @@ def register_pet_routes(
             raise HTTPException(422, str(exc)) from exc
         if outcome is None:
             raise HTTPException(404, "Outcome not found")
+        if request.remote_inference:
+            # The operator may use an independent example, not a disguised real
+            # case. Do not create an assistant-readable link to the selected row.
+            return {
+                "fictional_only": True,
+                "read_only": True,
+                "replay": {
+                    "events": [
+                        {"relative_time_s": 0, "kind": "observation",
+                         "description": "A visitor sorts blue buttons."},
+                        {"relative_time_s": 1, "kind": "tool", "tool": "Look",
+                         "outcome": "observed", "description": "A yellow button is beside a cup."},
+                        {"relative_time_s": 2, "kind": "decision", "chosen_action": "speak",
+                         "description": "Point out the yellow button."},
+                        {"relative_time_s": 5, "kind": "playback", "outcome": "interrupted",
+                         "description": "The visitor speaks; playback completion is unknown."},
+                    ],
+                    "review_question": (
+                        "Was the timing choice appropriate, or did delivery fail?"
+                    ),
+                },
+                "owner_guidance": (
+                    "This invented example does not analyze the selected interaction. "
+                    "Review and edit it before you share it yourself."
+                ),
+            }
         store = _review_selections()
         while len(store) >= _MAX_REVIEW_SELECTIONS:
             store.pop(next(iter(store)))
@@ -468,13 +505,12 @@ def register_pet_routes(
             "robot_id": robot_id,
             "outcome_id": outcome.id,
             "event_id": outcome.event_id,
-            "remote_inference": bool(request.remote_inference),
         }
         return {
             "selection_id": selection_id,
             "robot_id": robot_id,
             "outcome_id": outcome.id,
-            "fictional_only": bool(request.remote_inference),
+            "fictional_only": False,
             "read_only": True,
         }
 
@@ -503,7 +539,6 @@ def register_pet_routes(
             raise HTTPException(410, "Review selection revoked or unknown")
         sel_robot = str(entry["robot_id"])
         sel_outcome = str(entry["outcome_id"])
-        remote_inference = bool(entry["remote_inference"])
         robot = _require_robot(active_settings, memory, sel_robot)
         outcome = await _run_memory(memory.get_outcome, sel_robot, sel_outcome)
         # Recheck revocation after the async read so mid-read revoke returns nothing.
@@ -512,34 +547,13 @@ def register_pet_routes(
         if outcome is None:
             store.pop(selection_id, None)
             raise HTTPException(410, "Selected outcome forgotten or expired")
-        if remote_inference:
-            return {
-                "selection_id": selection_id,
-                "fictional_only": True,
-                "read_only": True,
-                "replay": {
-                    "cue": "fictional_cue",
-                    "chosen_action": (
-                        outcome.chosen_action
-                        if outcome.chosen_action in {"speak", "express", "silence", "tool"}
-                        else "other"
-                    ),
-                    "outcome": (
-                        outcome.outcome
-                        if outcome.outcome in {"spoken", "suppressed", "displayed", "interrupted"}
-                        else "other"
-                    ),
-                    "relative_age_s": round(max(0.0, time.time() - outcome.created_at), 1),
-                    "has_feedback": outcome.feedback is not None,
-                },
-            }
         rev_profile = await _run_memory(
             memory.get_behavior_revision, sel_robot, outcome.revision,
         )
         if store.get(selection_id) is not entry:
             raise HTTPException(410, "Review selection revoked during read")
         current_profile = await _run_memory(
-            memory.get_effective_behavior, sel_robot, _default_character(robot),
+            memory.get_effective_behavior, sel_robot, *_default_behavior(robot),
         )
         # Settings reads can race revocation, forgetting or the retention deadline.
         latest = await _run_memory(memory.get_outcome, sel_robot, sel_outcome)
@@ -644,12 +658,13 @@ def register_pet_routes(
         active_runtime, active_settings, memory = _resolve_runtime_and_settings(
             app, runtime, settings,
         )
-        _require_robot(active_settings, memory, robot_id)
+        robot = _require_robot(active_settings, memory, robot_id)
         try:
             profile = await _run_memory(
                 memory.undo_behavior_revision,
                 robot_id,
                 request.target_revision,
+                *_default_behavior(robot),
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
@@ -720,7 +735,7 @@ def register_pet_routes(
             raise HTTPException(422, str(exc)) from exc
         if existing is None or existing.robot_id != robot_id:
             raise HTTPException(404, "Reminder not found")
-        canceled = await _run_memory(memory.cancel_standing_intent, intent_id)
+        canceled = await _run_memory(memory.cancel_standing_intent, robot_id, intent_id)
         if canceled is None:
             raise HTTPException(409, "Reminder is already terminal and cannot be canceled")
         return _serialize_intent(canceled)
@@ -865,30 +880,6 @@ def register_pet_routes(
             "pickup_authorized": False,
         }
 
-    @app.post("/v1/pet/{robot_id}/forget", dependencies=[Depends(op_dep)])
-    async def pet_forget_context(robot_id: str, request: ForgetContextRequest):
-        _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
-        _require_robot(active_settings, memory, robot_id)
-        try:
-            counts = await _run_memory(
-                memory.forget_linked_context,
-                robot_id,
-                event_ids=tuple(request.event_ids),
-            )
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from exc
-        forgotten_ids = set(request.event_ids)
-        store = _review_selections()
-        for sel_id in tuple(store.keys()):
-            entry = store.get(sel_id)
-            if (
-                entry is not None
-                and entry.get("robot_id") == robot_id
-                and entry.get("event_id") in forgotten_ids
-            ):
-                store.pop(sel_id, None)
-        return {"robot_id": robot_id, **counts, "local_only": True, "motor_authorized": False}
-
     @app.post("/v1/pet/{robot_id}/attention", dependencies=[Depends(op_dep)])
     async def pet_mac_attention(robot_id: str, request: MacAttentionRequest):
         active_runtime, active_settings, memory = _resolve_runtime_and_settings(
@@ -1015,7 +1006,7 @@ def register_pet_routes(
         _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
         robot = _require_robot(active_settings, memory, robot_id)
         profile = await _run_memory(
-            memory.get_effective_behavior, robot_id, _default_character(robot),
+            memory.get_effective_behavior, robot_id, *_default_behavior(robot),
         )
         return {
             "robot_id": robot_id,
@@ -1032,7 +1023,7 @@ def register_pet_routes(
         )
         robot = _require_robot(active_settings, memory, robot_id)
         current = await _run_memory(
-            memory.get_effective_behavior, robot_id, _default_character(robot),
+            memory.get_effective_behavior, robot_id, *_default_behavior(robot),
         )
         constraints = BehaviorConstraints(
             backoff_enabled=request.backoff_enabled,

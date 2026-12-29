@@ -181,8 +181,9 @@ def ambiguous(store, robot_id, *, intent_id=None, attempt_id="attempt-a", stamp=
         robot_id, "observation", "keys", "Pack the keys", intent_id=intent_id, now=stamp,
         source_event_id=source_event_id,
     )
-    assert store.claim_standing_intent(intent.id, attempt_id, now=stamp)
-    return store.mark_standing_intent_ambiguous(intent.id, attempt_id, now=stamp)
+    claimed = store.claim_standing_intent(intent, attempt_id, now=stamp)
+    assert claimed is not None
+    return store.mark_standing_intent_ambiguous(claimed, now=stamp)
 
 
 def test_refund_capabilities_are_consumed_even_with_identical_wall_stamps(tmp_path):
@@ -193,10 +194,13 @@ def test_refund_capabilities_are_consumed_even_with_identical_wall_stamps(tmp_pa
     assert take
     write = take(123.0)
     assert write and write()
-    assert memory.get_standing_intent(intent.id).checkin_count == 0
+    restored = memory.get_standing_intent(intent.id)
+    assert restored is not None and restored.checkin_count == 0
+    assert restored.revision == intent.revision + 2
     # Both old capability and already-run write are forever consumed, even
     # if the next exact reservation has the same wall stamp and attempt id.
-    again = memory.reserve_standing_intent_checkin(intent, now=123.0)
+    assert memory.reserve_standing_intent_checkin(intent, now=123.0) is None
+    again = memory.reserve_standing_intent_checkin(restored, now=123.0)
     assert again
     assert take(123.0) is None
     assert write() is False
@@ -206,7 +210,9 @@ def test_refund_capabilities_are_consumed_even_with_identical_wall_stamps(tmp_pa
     assert memory.get_standing_intent(intent.id).checkin_count == 0
 
 
-@pytest.mark.parametrize("retirement", ["edit", "cancel", "forget", "new_attempt"])
+@pytest.mark.parametrize(
+    "retirement", ["edit", "same_clock_edit", "cancel", "forget", "new_attempt"],
+)
 def test_refund_miss_cannot_mutate_another_owner(tmp_path, retirement):
     memory = MemoryStore(tmp_path / "memory", ["robot-01", "robot-02"])
     rid = "robot-01"
@@ -217,10 +223,11 @@ def test_refund_miss_cannot_mutate_another_owner(tmp_path, retirement):
     assert take
     write = take(123.0)
     assert write
-    if retirement == "edit":
-        assert memory.update_standing_intent(intent.id, message="New text", now=124.0)
+    if retirement in ("edit", "same_clock_edit"):
+        at = 123.0 if retirement == "same_clock_edit" else 124.0
+        assert memory.update_standing_intent(rid, intent.id, message="New text", now=at)
     if retirement == "cancel":
-        assert memory.cancel_standing_intent(intent.id, now=123.0)
+        assert memory.cancel_standing_intent(rid, intent.id, now=123.0)
     if retirement in ("forget", "new_attempt"):
         memory.forget_linked_context(rid, event_ids=("cue-a",))
         assert memory.get_standing_intent(intent.id) is None
@@ -426,7 +433,9 @@ async def test_quiet_and_resume_retire_pending_reservation_before_speech(tmp_pat
 def test_stale_unspent_snapshot_cannot_reserve_after_operator_edit(tmp_path):
     memory = MemoryStore(tmp_path / "memory", ["robot-01"])
     intent = ambiguous(memory, "robot-01")
-    updated = memory.update_standing_intent(intent.id, message="Different reminder", now=124.0)
+    updated = memory.update_standing_intent(
+        intent.robot_id, intent.id, message="Different reminder", now=124.0,
+    )
     assert updated
     assert memory.reserve_standing_intent_checkin(intent, now=125.0) is None
     assert memory.get_standing_intent(intent.id).checkin_count == 0

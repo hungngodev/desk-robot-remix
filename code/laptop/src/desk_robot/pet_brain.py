@@ -19,6 +19,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from .brain_arbiter import (
+    HEAD_READ_ONLY_RECEIPT_SOURCES,
     PRIORITY_STOP,
     proactive_battery_claim_violates_receipt,
     proactive_unverified_action_claim,
@@ -241,11 +242,12 @@ def load_effective_behavior(
     revision = 0
     get_behavior = getattr(memory, "get_effective_behavior", None)
     if callable(get_behavior):
-        profile = get_behavior(robot_id, default_character=robot.persona)
+        profile = get_behavior(
+            robot_id, default_character=robot.persona, default_preferences=prefs,
+        )
         character = profile.character or robot.persona
         revision = profile.revision
-        if profile.revision > 0:
-            prefs = tuple(profile.preferences)
+        prefs = tuple(profile.preferences)
         synced = getattr(host, "_synced_constraints", None)
         if isinstance(synced, dict):
             synced[robot_id] = getattr(profile, "constraints", None)
@@ -1215,7 +1217,11 @@ def build_active_tool_registry(
                 if isinstance(exc, UnreachableProactiveAux)
                 else "no_fresh_optional_evidence"
             )
-            unavailable = unavailable_proactive_aux(robot_id, reason=reason)
+            unavailable = unavailable_proactive_aux(
+                robot_id,
+                source=HEAD_READ_ONLY_RECEIPT_SOURCES[host.settings.mode]["aux_status"],
+                reason=reason,
+            )
             if state_bag is not None:
                 state_bag["last_inspect_receipt"] = unavailable
                 if reason == "head_unreachable":
@@ -1431,7 +1437,7 @@ def build_active_tool_registry(
                     "requires_mac_confirmation": True,
                     "reason": "identity_uncertain",
                 }
-            canceled = host.memory.cancel_standing_intent(intent_id)
+            canceled = host.memory.cancel_standing_intent(robot_id, intent_id)
             return {
                 "canceled": canceled is not None,
                 "intent_id": intent_id,
@@ -1466,7 +1472,7 @@ def build_active_tool_registry(
             )
             update_scope = scope if "scope" in call.arguments and raw_scope is not None else None
             updated = update_fn(
-                intent_id,
+                robot_id, intent_id,
                 trigger_kind=(
                     str(call.arguments["trigger_kind"]).strip()
                     if call.arguments.get("trigger_kind")
@@ -1860,7 +1866,7 @@ def _strip_expired_fuel_from_summaries(
                 entry["data"] = updated
             else:
                 entry["data"] = unavailable_proactive_aux(
-                    robot_id, reason="no_fresh_optional_evidence",
+                    robot_id, source=data["source"], reason="no_fresh_optional_evidence",
                 )
         cleaned.append(entry)
     return cleaned
@@ -1956,7 +1962,9 @@ async def run_brain_turn(
         )
 
     explicit_event_id = _valid_event_id(turn.source_event_id)
-    completed_map: dict[str, dict[str, BrainDecision]] | None = getattr(
+    # A present None retires a turn that applied a tool effect but failed
+    # before its reply. Never retain the original exception or replay the work.
+    completed_map: dict[str, dict[str, BrainDecision | None]] | None = getattr(
         host, "_completed_turns", None,
     )
     inflight_map: dict[tuple[str, str], asyncio.Future[BrainDecision]] | None = getattr(
@@ -1976,8 +1984,11 @@ async def run_brain_turn(
             pass
     inflight_key = (robot_id, explicit_event_id) if explicit_event_id is not None else None
     if explicit_event_id is not None and proactive is None and not evaluate_only:
-        cached = completed_map.get(robot_id, {}).get(explicit_event_id)
-        if cached is not None:
+        robot_cache = completed_map.get(robot_id, {})
+        if explicit_event_id in robot_cache:
+            cached = robot_cache[explicit_event_id]
+            if cached is None:
+                raise RuntimeError("Previous turn applied a tool effect before its reply failed")
             return cached
         existing_future = inflight_map.get(inflight_key) if inflight_key is not None else None
         if existing_future is not None and not existing_future.done():
@@ -2076,14 +2087,14 @@ async def run_brain_turn(
         executed_tools: set[str] = set()
         local_recall_permissions: dict[str, Callable[[], bool]] = {}
 
-        def _cache(resolved: BrainDecision) -> None:
+        def _cache(resolved: BrainDecision | None) -> None:
             if explicit_event_id is not None and proactive is None and not evaluate_only:
                 robot_cache = completed_map.setdefault(robot_id, {})
                 # A retry can acknowledge a finished read, but cannot renew its
                 # camera grant, sensor lifetime or access to a forgotten memory.
                 robot_cache[explicit_event_id] = (
                     BrainDecision(action="silence", turn_generation=resolved.turn_generation)
-                    if executed_tools & READ_ONLY_ACTIVE_TOOLS
+                    if resolved is not None and executed_tools & READ_ONLY_ACTIVE_TOOLS
                     else resolved
                 )
                 while len(robot_cache) > _MAX_COMPLETED_TURNS_PER_ROBOT:
@@ -2453,6 +2464,8 @@ async def run_brain_turn(
             executed_tools.update(call.name for call in round_calls)
             motion_ready = approach_motion_ready(host, robot_id)
             state_bag["head_unreachable_seen"] = False
+            caller_task = asyncio.current_task()
+            prior_cancellations = caller_task.cancelling() if caller_task is not None else 0
             try:
                 results = await registry.execute_batch(
                     round_calls,
@@ -2476,6 +2489,11 @@ async def run_brain_turn(
                     )
                     return _silence(state.last_initiative_suppression, action="tool")
                 raise
+            completed_effect = completed_effect or any(map(_completed_tool_effect, results))
+            if caller_task is not None and caller_task.cancelling() > prior_cancellations:
+                # The scheduler may have recovered a receipt at the canceled
+                # await boundary. Retire it before propagating caller cancellation.
+                raise asyncio.CancelledError
             if turn_state.generation != start_gen:
                 return _silence("cancelled_barge_in", action="tool")
             if proactive is not None and not _model_context_permitted():
@@ -2503,7 +2521,6 @@ async def run_brain_turn(
                     state.suppressed += 1
                     state.last_initiative_suppression = "read_only_tool_unavailable"
                     return _silence("read_only_tool_unavailable", action="tool")
-            completed_effect = completed_effect or any(map(_completed_tool_effect, results))
             if not local_model:
                 local_recall = next(
                     (r for r in results if r.name == "recall" and r.data.get("local_reply")),
@@ -2895,9 +2912,13 @@ async def run_brain_turn(
         )
         return _settle(resolved)
     except BaseException as exc:
-        if completed_effect and local_recall_permissions:
-            # Retrying failed playback must not repeat a write from the same tool batch.
-            _cache(BrainDecision(action="silence", turn_generation=start_gen))
+        if completed_effect:
+            # The model or delivery may fail after a real tool effect completed.
+            # Keep the event settled; a retry must not repeat that effect.
+            _cache(
+                BrainDecision(action="silence", turn_generation=start_gen)
+                if local_recall_permissions else None
+            )
         if owned_future is not None and not owned_future.done():
             owned_future.set_exception(exc)
         raise
@@ -2967,6 +2988,7 @@ def _standing_intent_blocked(
     return (
         host._closed
         or not host.voice_monitor_ready
+        or host._human_active_in_fleet(time.monotonic())
         or host.is_quiet(robot_id)
         or host._quiet_hours_active()
         or host._timed_quiet_active(robot_id)
@@ -3020,31 +3042,28 @@ async def match_and_deliver_standing_intents(
         if not query_tokens or not query_tokens.issubset(cue_tokens):
             continue
         attempt_id = f"att_{uuid.uuid4().hex[:12]}"
-        claimed = host.memory.claim_standing_intent(intent.id, attempt_id, now=_current_ts())
+        claimed = host.memory.claim_standing_intent(intent, attempt_id, now=_current_ts())
         if claimed is None:
             continue
         if _blocked(claimed.deadline_at):
-            host.memory.release_standing_intent_claim(
-                intent.id, attempt_id, now=_current_ts(),
-            )
+            host.memory.release_standing_intent_claim(claimed, now=_current_ts())
             continue
         try:
             sent = await host.conversation.say_proactive(
                 robot,
                 claimed.message,
-                permission_check=lambda d=claimed.deadline_at: not _blocked(d),
+                permission_check=lambda item=claimed: (
+                    not _blocked(item.deadline_at)
+                    and host.memory.get_standing_intent(item.id) == item
+                ),
                 deliberate=False,
                 utterance_id=attempt_id,
             )
         except asyncio.CancelledError:
-            host.memory.mark_standing_intent_ambiguous(
-                intent.id, attempt_id, now=_current_ts(),
-            )
+            host.memory.mark_standing_intent_ambiguous(claimed, now=_current_ts())
             raise
         except Exception:
-            host.memory.mark_standing_intent_ambiguous(
-                intent.id, attempt_id, now=_current_ts(),
-            )
+            host.memory.mark_standing_intent_ambiguous(claimed, now=_current_ts())
             continue
         if sent:
             speaker = host.conversation.speaker
@@ -3063,19 +3082,15 @@ async def match_and_deliver_standing_intents(
                     else bool(getattr(speaker, "last_playback_confirmed", False))
                 )
             if speaker_confirmed:
-                host.memory.mark_standing_intent_delivered(
-                    intent.id, attempt_id, now=_current_ts(),
-                )
-                delivered_ids.append(intent.id)
+                if host.memory.mark_standing_intent_delivered(
+                    claimed, now=_current_ts(),
+                ) is not None:
+                    delivered_ids.append(claimed.id)
             else:
                 # Bytes transmitted without head playback confirmation -> Q8 check-in path.
-                host.memory.mark_standing_intent_ambiguous(
-                    intent.id, attempt_id, now=_current_ts(),
-                )
+                host.memory.mark_standing_intent_ambiguous(claimed, now=_current_ts())
         else:
-            host.memory.release_standing_intent_claim(
-                intent.id, attempt_id, now=_current_ts(),
-            )
+            host.memory.release_standing_intent_claim(claimed, now=_current_ts())
     return delivered_ids
 
 

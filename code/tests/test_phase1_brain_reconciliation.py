@@ -312,7 +312,9 @@ async def test_reminder_scope_persists_migrates_and_cascades_on_forget(tmp_path)
 
         # Reopen SQLite store to confirm persistence & update preserving scope.
         reopened = MemoryStore(pet.settings.memory_dir, [r.id for r in pet.settings.robots])
-        assert reopened.get_standing_intent(intent_id).scope == "shared"
+        reopened_intent = reopened.get_standing_intent(intent_id)
+        assert reopened_intent is not None
+        assert reopened_intent.scope == "shared" and reopened_intent.revision == 1
         updated = (await reg.execute_batch(
             [ToolCall("c2", "remind", {
                 "op": "update",
@@ -325,6 +327,9 @@ async def test_reminder_scope_persists_migrates_and_cascades_on_forget(tmp_path)
             motion_ready=False,
         ))[0]
         assert updated.ok and updated.data["scope"] == "shared"
+        updated_intent = reopened.get_standing_intent(intent_id)
+        assert updated_intent is not None and updated_intent.revision == 2
+        assert updated_intent.scope == "shared"
 
         # Invalid scope rejected strictly.
         bad = (await reg.execute_batch(
@@ -358,13 +363,15 @@ async def test_reminder_scope_persists_migrates_and_cascades_on_forget(tmp_path)
         await pet.close()
 
 
-def test_legacy_standing_intents_table_migrates_scope_column(tmp_path):
+@pytest.mark.parametrize("has_scope", [False, True])
+def test_existing_standing_intents_table_migrates_scope_and_revision(tmp_path, has_scope):
     mem_dir = tmp_path / "legacy_mem"
     mem_dir.mkdir(parents=True)
     db_path = mem_dir / "robot-01.sqlite3"
     conn = sqlite3.connect(db_path)
+    scope_column = ", scope TEXT NOT NULL DEFAULT 'private'" if has_scope else ""
     conn.execute(
-        """CREATE TABLE standing_intents (
+        f"""CREATE TABLE standing_intents (
                id TEXT PRIMARY KEY,
                robot_id TEXT NOT NULL,
                trigger_kind TEXT NOT NULL,
@@ -379,21 +386,36 @@ def test_legacy_standing_intents_table_migrates_scope_column(tmp_path):
                source_event_id TEXT,
                created_at REAL NOT NULL,
                updated_at REAL NOT NULL
+               {scope_column}
            )"""
     )
-    conn.execute(
-        """INSERT INTO standing_intents VALUES (
-               'si_legacy1', 'robot-01', 'observation', 'keys', 'Grab keys',
-               'armed', NULL, NULL, 0, 1, 0, NULL, 100.0, 100.0
-           )"""
+    values = (
+        "si_legacy1", "robot-01", "observation", "keys", "Grab keys",
+        "armed", None, None, 0, 1, 0, None, 100.0, 100.0,
     )
+    if has_scope:
+        values = (
+            "si_legacy1", "robot-01", "observation", "keys", "Grab keys",
+            "ambiguous", None, "existing-attempt", 1, 2, 1, None, 100.0, 101.0, "shared",
+        )
+    marks = ",".join("?" for _ in values)
+    conn.execute(f"INSERT INTO standing_intents VALUES ({marks})", values)
     conn.commit()
     conn.close()
 
     store = MemoryStore(mem_dir, ["robot-01"])
     migrated = store.get_standing_intent("si_legacy1")
-    assert migrated is not None
-    assert migrated.scope == "private"
+    assert migrated is not None and migrated.revision == 1
+    if has_scope:
+        assert (
+            migrated.scope, migrated.state, migrated.attempt_id,
+            migrated.delivery_count, migrated.max_deliveries, migrated.checkin_count,
+            migrated.updated_at,
+        ) == ("shared", "ambiguous", "existing-attempt", 1, 2, 1, 101.0)
+    else:
+        assert migrated.scope == "private" and migrated.state == "armed"
+    reopened = MemoryStore(mem_dir, ["robot-01"])
+    assert reopened.get_standing_intent(migrated.id) == migrated
 
 
 # --- 4. Outcome event_id + POST /feedback + mixed feedback classification ---

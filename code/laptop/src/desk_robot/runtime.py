@@ -277,6 +277,7 @@ class Runtime:
         self.pet.attention = self.attention
         self.virtual_media: VirtualMediaHub | None = None
         self.device_sessions: DeviceSessionManager | None = None
+        self._suspended_virtual_games: dict[str, VirtualDeskWorld] = {}
         if settings.mode == "simulation":
             self.virtual_media = VirtualMediaHub(
                 [r.id for r in settings.robots],
@@ -592,14 +593,30 @@ class Runtime:
         return None
 
     def replace_virtual_body(self, robot_id: str) -> VirtualDeskWorld:
-        if self.device_sessions is None or self.world_for(robot_id) is None:
+        active = self.world_for(robot_id)
+        if self.device_sessions is None or active is None:
             raise ValueError("No interactive virtual body")
-        world = VirtualDeskWorld()
+        saved = self._suspended_virtual_games.get(robot_id)
+        if saved is None:
+            suspended = active.copy_scene_for_body()
+            world = VirtualDeskWorld()
+            world.objects.clear()
+        else:
+            suspended = None
+            world = saved.copy_scene_for_body()
+        # Each activation has a fresh head and world, even when resuming a game.
+        # A retired head must never mutate the scene the current body observes.
+        world.head_boot = (active.head_boot + 1) & 0xFFFFFFFF or 1
+        world.body_boot = (active.body_boot + 1) & 0xFFFFFFFF or 1
         self.device_sessions.swap_device(
             robot_id,
             new_head=VirtualDeskHead(robot_id, world, clock=time.monotonic),
             runtime=self,
         )
+        if suspended is not None:
+            self._suspended_virtual_games[robot_id] = suspended
+        else:
+            self._suspended_virtual_games.pop(robot_id, None)
         return world
 
     def _start_virtual_interactive(self) -> None:
@@ -607,13 +624,11 @@ class Runtime:
         if self._virtual_started:
             return
         self._virtual_started = True
-        self.pet.set_voice_monitor_ready(True)
         has_bridge_token = bool(os.environ.get(self.settings.speech_bridge_token_env, "").strip())
-        if (
-            any(robot.device_id for robot in self.settings.robots)
-            and has_bridge_token
-            and self._voice_task is None
-        ):
+        configured = has_bridge_token and any(r.device_id for r in self.settings.robots)
+        self.pet.set_voice_monitor_ready(not configured)
+        if configured and self._voice_task is None:
+            self.coordinator.set_voice_state(monitor_enforced=True, monitor_ready=False)
             self.voice_events = VoiceEventListener(
                 self.client,
                 url=self.settings.speech_bridge_url,
@@ -843,37 +858,21 @@ class Runtime:
         if self._closed:
             return
         visual = self.multimodal
-        if visual is None:
-            if self._voice_stop_unconfirmed:
-                raise RuntimeError("Unconfirmed speaker STOP without voice owner")
-            return
         # The authenticated snapshot describes the server state before
         # asynchronous decoder STOP. Later live VAD edges supersede it.
         voice_edges_at_snapshot = self._voice_edge_generation
         # A start may be missing from the replay ring after reconnect.
         # Active VAD from the authenticated server is enough to stop any
         # currently playing unsolicited or group speech before reconciliation.
+        # A finite visual barge hold is not an explicit VAD start. Without
+        # hardware vision, the runtime's existing speech-floor set owns VAD.
+        previously_active = (
+            {rid for rid in visual.hub.robots if visual.hub.voice_until[rid] == float("inf")}
+            if visual is not None else set(self._voice_speech_active or ())
+        )
         recovered_starts = self._recovered_voice_starts(active)
-        missing_starts = [
-            robot_id for robot_id in active
-            # A finite seven-second AEC barge hold is NOT an explicit VAD
-            # start. An authenticated active snapshot must upgrade it to
-            # a real turn, preempt old camera work and start speech frames.
-            if visual.hub.voice_until[robot_id] != float("inf")
-            or robot_id in recovered_starts
-        ]
-        # Reconnect must also reconcile the volatile conversation turn
-        # clock, so a delayed transmitted sentence cannot revive after barge.
-        # This is read-only state, independent of the urgent physical STOP.
-        # A reconnect snapshot can contain speech edges missed by the
-        # ordered event stream. Merely setting hub.voice_until did not cancel
-        # other pets' optional JPEGs or prime the speaking head's camera.
-        # Reuse the exact live VAD owner after the urgent audio abort.
-        missing_ends = [
-            robot_id for robot_id in visual.hub.robots
-            if robot_id not in active
-            and visual.hub.voice_until[robot_id] == float("inf")
-        ]
+        missing_starts = (active - previously_active) | recovered_starts
+        missing_ends = previously_active - active
         preempt_error = None
         prepared_epochs: dict[str, int] = {}
         # Camera preparation already set voice_until=inf on a failed STOP.
@@ -945,25 +944,26 @@ class Runtime:
                 if preempt_error is not None:
                     raise preempt_error
                 return
-            for robot_id in sorted(set(missing_starts) | prepared_epochs.keys()):
-                if callable(prepare):
-                    token = prepared_epochs.get(robot_id)
-                    if type(token) is int:
-                        visual.start_speech_frames(
-                            robot_id, prepared_epoch=token,
-                        )
+            if visual is not None:
+                for robot_id in sorted(missing_starts | prepared_epochs.keys()):
+                    if callable(prepare):
+                        token = prepared_epochs.get(robot_id)
+                        if type(token) is int:
+                            visual.start_speech_frames(
+                                robot_id, prepared_epoch=token,
+                            )
+                        else:
+                            visual.start_speech_frames(robot_id)
                     else:
-                        visual.start_speech_frames(robot_id)
-                else:
-                    visual.voice_started(robot_id)
-        # A lost speech_end must stop that head's optional 1 FPS sampler,
-        # not just clear the speaker lease in the hub.
+                        visual.voice_started(robot_id)
+        # A lost speech_end also stops an optional camera sampler, if present.
         for robot_id in sorted(missing_ends):
-            attention = self.attention
             if attention is not None:
                 attention.human_ended(robot_id, time.monotonic())
-            visual.voice_ended(robot_id)
-        visual.hub.reconcile_speech_snapshot(active, time.monotonic())
+            if visual is not None:
+                visual.voice_ended(robot_id)
+        if visual is not None:
+            visual.hub.reconcile_speech_snapshot(active, time.monotonic())
         # A transport outage cancels optional camera workers without
         # pretending a still-active human stopped speaking. Resume their
         # sampler ONLY after the authenticated monitor is healthy again.

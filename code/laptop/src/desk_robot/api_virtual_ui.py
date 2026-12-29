@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Literal
 from urllib.parse import urlparse
 
+import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -28,6 +29,8 @@ from .config import Settings
 from .expression_policy import derive_expression_style
 from .proactive_brain import InteractionTurn
 from .simulator import LocalVirtualSpeaker
+from .speech_adapters import ModelDecisionError
+from .streamed_ollama import OllamaStreamProviderError
 
 UI_SESSION_COOKIE = "desk_robot_ui_session"
 UI_CSRF_HEADER = "x-desk-robot-ui-csrf"
@@ -387,7 +390,15 @@ def _render_ui_html(
       headers: {{ 'Content-Type': 'application/json', 'X-Desk-Robot-UI-CSRF': csrf }},
       body: JSON.stringify(body || {{}}),
     }});
-    if (!res.ok) throw new Error(`HTTP ${{res.status}}`);
+    if (!res.ok) {{
+      if (path === '/turn' && res.status === 503) {{
+        const error = await res.json().catch(() => null);
+        if (error?.detail === 'Model backend unavailable') {{
+          throw new Error('Model backend unavailable. Check the model and saved changes.');
+        }}
+      }}
+      throw new Error(`HTTP ${{res.status}}`);
+    }}
     return res.json();
   }}
 
@@ -687,37 +698,47 @@ def _render_ui_html(
     document.getElementById('previewPhase').textContent = 'phase: listening (interrupted)';
   }});
 
-  let keysHidden = false;
-  let wheelsStalled = false;
+  let deskState = null;
+  const deskMoveKeys = document.getElementById('deskMoveKeys');
+  const deskHideKeys = document.getElementById('deskHideKeys');
+  deskMoveKeys.disabled = deskHideKeys.disabled = true;
+  function renderDesk(desk) {{
+    if (!desk) return;
+    deskState = desk;
+    const keys = desk.objects?.['red keys'];
+    deskMoveKeys.disabled = deskHideKeys.disabled = !keys;
+    deskHideKeys.textContent = keys?.occluded ? 'Show Keys' : 'Hide Keys';
+    document.getElementById('deskInfo').textContent = `desk: epoch ${{desk.world_epoch}}`;
+  }}
   async function deskAction(body) {{
     const r = await postJson('/desk/action', body);
-    const e = r && r.desk ? r.desk.world_epoch : '?';
-    document.getElementById('deskInfo').textContent = `desk: epoch ${{e}}`;
+    renderDesk(r.desk);
   }}
-  document.getElementById('deskMoveKeys').addEventListener('click', () =>
+  if ({str(mode == "simulation" and virtual_interactive).lower()}) {{
+    fetch(apiBase + '/desk', {{ credentials: 'same-origin' }})
+      .then(res => res.ok ? res.json() : null)
+      .then(r => {{ if (!deskState && r?.desk) renderDesk(r.desk); }})
+      .catch(() => {{ /* Desk controls remain unavailable. */ }});
+  }}
+  deskMoveKeys.addEventListener('click', () =>
     deskAction({{ action: 'move_object', name: 'red keys', x_mm: 520, y_mm: 240 }}));
-  document.getElementById('deskHideKeys').addEventListener('click', () => {{
-    keysHidden = !keysHidden;
-    deskAction({{ action: 'set_occluded', name: 'red keys', occluded: keysHidden }});
+  deskHideKeys.addEventListener('click', () => {{
+    const keys = deskState?.objects?.['red keys'];
+    if (keys) deskAction({{ action: 'set_occluded', name: 'red keys', occluded: !keys.occluded }});
   }});
-  document.getElementById('deskStallBtn').addEventListener('click', () => {{
-    wheelsStalled = !wheelsStalled;
-    deskAction({{ action: 'set_wheel_stall', stalled: wheelsStalled }});
-  }});
+  document.getElementById('deskStallBtn').addEventListener('click', () =>
+    deskAction({{ action: 'set_wheel_stall', stalled: !deskState?.robot?.wheel_stalled }}));
   document.getElementById('swapBodyBtn').onclick = async () => {{
     stopMedia();
     turnId++;
     try {{
       await deskAction({{ action: 'swap_body' }});
-      keysHidden = wheelsStalled = false;
       await refresh();
       addLog('System', 'Switched virtual body. Motion is off.', '');
     }} catch (err) {{ addLog('System', err.message, ''); }}
   }};
-  document.getElementById('deskResetBtn').addEventListener('click', () => {{
-    keysHidden = false; wheelsStalled = false;
-    deskAction({{ action: 'reset', scene: 'default' }});
-  }});
+  document.getElementById('deskResetBtn').addEventListener('click', () =>
+    deskAction({{ action: 'reset', scene: 'default' }}));
 
 }})();
 </script>
@@ -895,10 +916,17 @@ def register_virtual_ui_routes(
             is_directed=True,
             source_event_id=event_id,
         )
-        decision = await rt.pet.run_brain_turn(
-            robot_id, turn,
-            session_valid=(lambda: _mic_current(robot_id, epoch)) if epoch is not None else None,
-        )
+        try:
+            decision = await rt.pet.run_brain_turn(
+                robot_id, turn,
+                session_valid=(
+                    (lambda: _mic_current(robot_id, epoch)) if epoch is not None else None
+                ),
+            )
+        except (ModelDecisionError, OllamaStreamProviderError, httpx.HTTPError) as exc:
+            raise HTTPException(503, "Model backend unavailable") from exc
+        except RuntimeError as exc:
+            raise HTTPException(503, "Pet brain turn unavailable") from exc
         return {
             "robot_id": robot_id,
             "event_id": event_id,
@@ -1117,6 +1145,9 @@ def register_virtual_ui_routes(
         media = getattr(rt, "virtual_media", None)
         if media is not None:
             st = media.status(robot_id)
+            if act == "reset" and st.get("source") == "virtual_desk":
+                # An explicit world reset retires evidence from the old virtual scene.
+                st = media.set_source(robot_id, "virtual_desk")
             if st.get("source") == "virtual_desk" and st.get("camera_enabled"):
                 jpeg = world.render_pet_camera()
                 with contextlib.suppress(PermissionError, ValueError):

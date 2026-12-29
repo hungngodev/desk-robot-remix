@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from aiohttp.test_utils import TestServer
 from desk_robot import cli, vision
 from desk_robot.api import create_app
 from desk_robot.config import RobotConfig, Settings, load_settings
@@ -33,6 +34,8 @@ from desk_robot.speech_adapters import OllamaChat
 from desk_robot.virtual_media import VirtualMediaHub
 from fastapi.testclient import TestClient
 from PIL import Image
+from test_server_bridge import bridge as bridge
+from test_server_bridge import conn as bridge_conn
 
 ROOT = Path(__file__).resolve().parents[2]
 VIRTUAL_CONFIG = ROOT / "code" / "config" / "virtual-pet.toml"
@@ -211,6 +214,264 @@ async def test_virtual_runtime_start_stop_idempotent_and_restartable(tmp_path):
     await rt.close()
     assert rt.process_shutdown_confirmed is True
     assert rt._virtual_started is False
+
+
+@pytest.mark.parametrize(
+    "scenario", ["bootstrap", "live_edge", "disconnect", "unmapped", "unauthorized"],
+)
+async def test_virtual_runtime_reconciles_authenticated_voice_without_hardware_vision(
+    bridge, tmp_path, monkeypatch, scenario,
+):
+    """The configured virtual listener consumes the actual authenticated VAD producer."""
+    _set_tokens(monkeypatch)
+    settings = _virtual_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    rid = settings.robots[0].id
+    head = bridge_conn("mac-01")
+    head.client_listen_mode = "auto"
+    bridge.register(head)
+
+    def start_voice():
+        assert not bridge.observe_idle_human_voice(head, True)
+        assert bridge.observe_idle_human_voice(head, True)
+
+    async def wait_until(predicate):
+        async with asyncio.timeout(5):
+            while not predicate():
+                await asyncio.sleep(0)
+
+    # The bridge fixture uses an in-memory registered head, never a board.
+    if scenario in {"bootstrap", "unmapped", "unauthorized"}:
+        start_voice()
+    producer = bridge.create_app()
+    responses = []
+
+    async def observe_response(request, response):
+        if request.path == "/events":
+            responses.append(response.status)
+
+    producer.on_response_prepare.append(observe_response)
+    server = TestServer(producer)
+    await server.start_server()
+    try:
+        settings.speech_bridge_url = str(server.make_url("/")).rstrip("/")
+        if scenario != "unmapped":
+            settings.robots[0].device_id = head.device_id
+        if scenario == "unauthorized":
+            monkeypatch.setenv(settings.speech_bridge_token_env, "w" * 40)
+        app = create_app(settings)
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app),
+                base_url="http://127.0.0.1", trust_env=False,
+            ) as user,
+        ):
+            rt = app.state.runtime
+
+            async def face():
+                response = await user.get(f"/ui/api/pet/{rid}/state")
+                assert response.status_code == 200
+                return response.json()["face"]
+
+            assert (await user.get("/ui")).status_code == 200
+            listener = rt.voice_events
+            if scenario == "unmapped":
+                assert listener is None
+                assert not responses
+                assert await face() == "neutral"
+                assert rt.pet.voice_monitor_ready
+                return
+            if scenario == "unauthorized":
+                await wait_until(
+                    lambda: listener.last_error is not None and not rt.pet.voice_monitor_ready
+                )
+                assert listener.cursor is None
+                assert not listener.monitor_ready
+                assert rt._voice_turn_generations is None
+                assert 401 in responses
+                return
+            if scenario != "bootstrap":
+                await wait_until(lambda: listener.monitor_ready and listener.cursor == 0)
+                assert await face() == "neutral"
+                start_voice()
+            await wait_until(lambda: listener.monitor_ready and listener.cursor == 1)
+            assert rt._voice_turn_generations == {rid: 1}
+            assert rt.multimodal is None
+            observed = (await face(), rt.coordinator.voice_blocks_motion())
+            assert observed == ("listening", "Voice priority: human speech active")
+
+            # An unchanged authoritative snapshot can be polled repeatedly
+            # without restarting the face/STOP owner for the same open turn.
+            virtual_head = rt.coordinator.heads[rid]
+            next_responses = len(responses) + 2
+            await wait_until(lambda: len(responses) >= next_responses)
+            assert [event for event, _ in virtual_head.face_events].count("face_listening") == 1
+
+            if scenario == "disconnect":
+                bridge.unregister(head)  # No speech_end edge; snapshot alone retires it.
+                await wait_until(lambda: rt._voice_turn_generations == {})
+                next_responses = len(responses) + 1
+                await wait_until(lambda: len(responses) >= next_responses)
+                assert listener.cursor == 1
+                assert listener.monitor_ready
+            else:
+                for _ in range(40):  # 800 ms of synthetic negative VAD PCM.
+                    bridge.observe_idle_human_voice(head, False, b"\0" * 640)
+                await wait_until(lambda: listener.cursor == 2)
+            assert rt.coordinator.voice_blocks_motion() is None
+    finally:
+        await server.close()
+        if bridge.connections.get(head.device_id) is head:
+            bridge.unregister(head)
+
+
+@pytest.mark.parametrize(
+    "mode", ["live_pending", "live_active", "browser_only", "monitor_outage"],
+)
+async def test_virtual_floor_priority_preserves_observations_and_directed_turns(
+    tmp_path, monkeypatch, bridge, mode,
+):
+    auth = _set_tokens(monkeypatch)
+    settings = _virtual_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    settings.camera_enabled = False
+    rid = settings.robots[0].id
+    head = bridge_conn("mac-01")
+    head.client_listen_mode = "auto"
+    bridge.register(head)
+    if mode != "browser_only":
+        settings.robots[0].device_id = head.device_id
+    server = TestServer(bridge.create_app())
+    await server.start_server()
+    settings.speech_bridge_url = str(server.make_url("/")).rstrip("/")
+    if mode == "monitor_outage":
+        monkeypatch.setenv(settings.speech_bridge_token_env, "w" * 40)
+
+    class Planner:
+        def __init__(self):
+            self.events = []
+
+        async def decide(self, context, tools, *, turn_generation=0):
+            kind = context.get("event", {}).get("kind")
+            self.events.append(kind)
+            text = {
+                "sound_clap": "Was that a clap?",
+                "whistle": "Was that a whistle?",
+            }.get(kind, "I got your typed request.")
+            return BrainDecision(action="speak", text=text, turn_generation=turn_generation)
+
+    planner, speaker = Planner(), SimulatedSpeaker(confirm_playback=True)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def wait_until(predicate):
+        async with asyncio.timeout(5):
+            while not predicate():
+                await asyncio.sleep(0)
+
+    try:
+        rt = await Runtime.create(settings, chat=planner, speaker=speaker)
+        app = create_app(settings, runtime=rt)
+        original_preempt = rt._preempt_audio_floor
+
+        async def pending_live_stop():
+            if not entered.is_set():
+                entered.set()
+                await release.wait()
+            return await original_preempt()
+
+        if mode == "live_pending":
+            monkeypatch.setattr(rt, "_preempt_audio_floor", pending_live_stop)
+
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app),
+                base_url="http://127.0.0.1", headers=auth, trust_env=False,
+            ) as user,
+        ):
+            assert (await user.post(f"/v1/pet/{rid}/start")).raise_for_status().json()["enabled"]
+            listener = rt.voice_events
+
+            async def offer(kind, desc):
+                response = await user.post(f"/v1/pet/{rid}/sound-event", json={
+                    "kind": kind, "description": desc,
+                })
+                assert response.status_code == 200, response.text
+                return response.json()["admitted"]
+
+            async def settled():
+                await wait_until(lambda: rt.pet._speech_task is None or rt.pet._speech_task.done())
+
+            try:
+                if mode == "browser_only":
+                    assert listener is None and rt.pet.voice_monitor_ready
+                elif mode == "monitor_outage":
+                    await wait_until(
+                        lambda: listener.last_error is not None and not rt.pet.voice_monitor_ready
+                    )
+                    assert listener.cursor is None
+                else:
+                    await wait_until(lambda: listener.monitor_ready and listener.cursor == 0)
+                    assert not bridge.observe_idle_human_voice(head, True)
+                    assert bridge.observe_idle_human_voice(head, True)
+                    if mode == "live_pending":
+                        await wait_until(entered.is_set)
+                        assert listener.cursor == 0 and rt.pet.voice_monitor_ready
+                        assert rt.coordinator.voice_blocks_motion() == (
+                            "Voice priority: speaker STOP unconfirmed"
+                        )
+                    else:
+                        await wait_until(lambda: listener.monitor_ready and listener.cursor == 1)
+                        assert rt.coordinator.voice_blocks_motion() == (
+                            "Voice priority: human speech active"
+                        )
+
+                # Exercise the ordinary API before allowing a pending real STOP to finish.
+                admitted = await offer("sound_clap", "A clap near the desk.")
+                await settled()
+                if mode == "live_pending":
+                    assert listener.cursor == 0 and rt.pet.voice_monitor_ready
+                observed = (admitted, planner.events.count("sound_clap"), tuple(speaker.spoken))
+            finally:
+                release.set()
+
+            if mode == "live_pending":
+                await wait_until(lambda: listener.monitor_ready and listener.cursor == 1)
+            stored = await user.get(f"/v1/pet/{rid}/memories")
+            records = stored.raise_for_status().json()["records"]
+            assert any(row["kind"] == "sound_clap" for row in records)
+            assert rt.coordinator.has_motion_authority(rid) is False
+            if mode == "browser_only":
+                assert observed == (True, 1, ((rid, "Was that a clap?"),))
+                return
+
+            # Directed text is not an unsolicited remark and remains usable.
+            directed = await user.post(
+                f"/v1/pet/{rid}/turn", json={"text": "Pip, can you respond?"},
+            )
+            assert directed.status_code == 200, directed.text
+            assert directed.json()["text"] == "I got your typed request.", directed.text
+            assert not directed.json()["motor_authorized"]
+
+            if mode != "monitor_outage":
+                for _ in range(40):
+                    bridge.observe_idle_human_voice(head, False, b"\0" * 640)
+                await wait_until(lambda: listener.monitor_ready and listener.cursor == 2)
+                assert rt.coordinator.voice_blocks_motion() is None
+                assert await offer("whistle", "A new whistle nearby.")
+                await settled()
+                assert planner.events.count("whistle") == 1
+                assert (rid, "Was that a whistle?") in speaker.spoken
+            assert observed == (False, 0, ())
+            assert planner.events.count("sound_clap") == 0
+            assert (rid, "Was that a clap?") not in speaker.spoken
+            assert rt.coordinator.has_motion_authority(rid) is False
+    finally:
+        release.set()
+        await server.close()
+        if bridge.connections.get(head.device_id) is head:
+            bridge.unregister(head)
 
 
 # --- Step 2.4: Real end-to-end text turn, idempotency & pronoun scoping ---
@@ -701,6 +962,208 @@ def test_http_media_endpoints_validate_and_isolate_webcam_frame(tmp_path, monkey
         )
         assert ok.status_code == 200
         assert ok.json()["can_locate_on_virtual_desk"] is False
+
+
+@pytest.mark.parametrize(
+    ("stage", "disruption"),
+    [
+        ("detector", "none"), ("detector", "reset"),
+        ("planner", "none"), ("planner", "reset"), ("planner", "same_reset"),
+        ("planner", "body_swap"), ("planner", "stop"), ("planner", "webcam_reset"),
+    ],
+)
+async def test_virtual_desk_reset_retires_only_pre_reset_desk_look(
+    tmp_path, monkeypatch, stage, disruption,
+):
+    _set_tokens(monkeypatch)
+    webcam = disruption == "webcam_reset"
+    settings = _virtual_settings(tmp_path, vision_model="fixture-vision" if webcam else "")
+    settings.pet_autostart_enabled = False
+    ready, release = asyncio.Event(), asyncio.Event()
+    rounds, detector_hits, vlm_calls = [], [], []
+
+    async def model(request):
+        assert request.url.path == "/api/chat"
+        message = json.loads(request.content)["messages"][-1]
+        if "images" in message:
+            assert webcam
+            vlm_calls.append(len(message["images"]))
+            return httpx.Response(200, json={"message": {"content": json.dumps({
+                "answer": "A red object is visible in the webcam frame.",
+                "visually_supported": True, "confidence": 0.95,
+            })}})
+        context = json.loads(message["content"])
+        if not rounds:
+            rounds.append([])
+            return httpx.Response(200, json={"message": {"content": "", "tool_calls": [{
+                "id": "reset-look", "function": {"name": "look", "arguments": {
+                    "focus": "red keys", "question": "What can you see?",
+                }},
+            }]}})
+        results = context.get("tool_results", [])
+        rounds.append(results)
+        if stage == "planner" and len(rounds) == 2:
+            ready.set()
+            await release.wait()
+        hit = any(row["ok"] and row["data"].get("detected") for row in results)
+        sentence = (
+            "The webcam shows a red object." if webcam and results and results[0]["ok"]
+            else "The red keys are visible." if hit else "I cannot confirm the red keys."
+        )
+        return httpx.Response(200, json={"message": {"content": json.dumps({
+            "action": "speak", "text": sentence, "active_target": "red keys",
+        })}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as provider:
+        rt = Runtime(
+            settings, chat=OllamaChat(settings, provider), speaker=SimulatedSpeaker(),
+            scene=vision.OllamaScene(
+                provider, url=settings.model_endpoint_url, model=settings.vision_model,
+            ) if webcam else None,
+        )
+        app = create_app(settings, runtime=rt)
+        rid = "robot-01"
+        api = f"/ui/api/pet/{rid}"
+        detect = rt.coordinator.vision.detect
+
+        async def detect_with_delay(jpeg, focus):
+            hits = await detect(jpeg, focus)
+            detector_hits.append(bool(hits))
+            if stage == "detector" and len(detector_hits) == 1:
+                ready.set()
+                await release.wait()
+            return hits
+
+        monkeypatch.setattr(rt.coordinator.vision, "detect", detect_with_delay)
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://127.0.0.1", trust_env=False,
+            ) as client,
+        ):
+            page = await client.get("/ui")
+            assert page.status_code == 200
+            csrf = page.text.split('name="desk-robot-csrf" content="')[1].split('"')[0]
+            headers = {"X-Desk-Robot-UI-CSRF": csrf}
+
+            async def post(path, payload):
+                response = await client.post(api + path, headers=headers, json=payload)
+                assert response.status_code == 200, response.text
+                return response.json()
+
+            async def media_state():
+                response = await client.get(api + "/state")
+                assert response.status_code == 200, response.text
+                return response.json()["media"]
+
+            if webcam:
+                media = await post("/media/source", {"source": "webcam"})
+                # Use rendered pixels as a synthetic webcam fixture, never a real webcam.
+                jpeg = rt.world_for(rid).render_pet_camera()
+                await post("/media/frame", {
+                    "source": "webcam", "jpeg_base64": base64.b64encode(jpeg).decode("ascii"),
+                    "expected_epoch": media["source_epoch"],
+                })
+
+            pending = asyncio.create_task(post("/turn", {
+                "text": "Where are the red keys?", "event_id": "before-desk-reset",
+            }))
+            try:
+                try:
+                    await asyncio.wait_for(ready.wait(), 2)
+                    before = await media_state()
+                    before_frame = rt.virtual_media.latest_frame(rid)
+                    if not webcam:
+                        assert detector_hits == [True]
+                    if disruption in {"reset", "same_reset", "webcam_reset"}:
+                        same_scene = disruption == "same_reset"
+                        result = await post("/desk/action", {
+                            "action": "reset",
+                            "scene": "default" if same_scene else "red_tape_blue_keys",
+                        })
+                        assert ("red keys" in result["desk"]["objects"]) is same_scene
+                    elif disruption == "body_swap":
+                        await post("/desk/action", {"action": "swap_body"})
+                    elif disruption == "stop":
+                        await post("/stop", {})
+                    after = await media_state()
+                finally:
+                    release.set()
+                reply = await asyncio.wait_for(pending, 2)
+            finally:
+                if not pending.done():
+                    pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+
+            resets_desk = disruption in {"reset", "same_reset"}
+            if webcam:
+                assert vlm_calls == [1] and rt.virtual_media.latest_frame(rid) is before_frame
+                look, = reply["tool_results"]
+                assert look["ok"] and look["data"]["source"] == "webcam"
+                assert look["data"]["can_locate_on_virtual_desk"] is False
+                assert reply["text"] == "The webcam shows a red object."
+            elif disruption == "none":
+                assert reply["text"] == "The red keys are visible."
+                assert reply["tool_results"][0]["data"]["detected"] is True
+            elif stage == "detector":
+                look, = rounds[1]
+                assert look["status"] == "canceled" and not look["data"]
+                assert reply["text"] == "I cannot confirm the red keys."
+            else:
+                # The old frame was already admitted before reset/STOP. The
+                # later answer must retire, not claim that the model never saw it.
+                look, = rounds[1]
+                assert look["ok"] and look["data"]["detected"] is True
+                assert reply["action"] == "silence"
+                assert not reply["text"] and not reply["tool_results"]
+
+            expected_epoch = before["source_epoch"] + int(resets_desk or disruption == "body_swap")
+            assert after["source_epoch"] == expected_epoch
+            assert after["mic_epoch"] == before["mic_epoch"] + int(disruption == "body_swap")
+            assert after["camera_enabled"] == before["camera_enabled"]
+            assert after["mic_enabled"] == before["mic_enabled"]
+
+            if resets_desk:
+                assert rt.virtual_media.latest_frame(rid) is not before_frame
+                rounds.clear()
+                fresh = await post("/turn", {
+                    "text": "Look at the red keys now.", "event_id": "after-desk-reset",
+                })
+                assert fresh["tool_results"][0]["data"]["detected"] is (disruption == "same_reset")
+
+
+async def test_virtual_desk_reset_preserves_disabled_camera(tmp_path, monkeypatch):
+    _set_tokens(monkeypatch)
+    settings = _virtual_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    rt = Runtime(settings, chat=SimulatedChat(), speaker=SimulatedSpeaker())
+    app = create_app(settings, runtime=rt)
+    rid = "robot-01"
+    api = f"/ui/api/pet/{rid}"
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1", trust_env=False,
+        ) as client,
+    ):
+        page = await client.get("/ui")
+        assert page.status_code == 200
+        csrf = page.text.split('name="desk-robot-csrf" content="')[1].split('"')[0]
+        headers = {"X-Desk-Robot-UI-CSRF": csrf}
+        disabled = await client.post(
+            api + "/permissions", headers=headers, json={"camera_enabled": False},
+        )
+        assert disabled.status_code == 200
+        before = disabled.json()["media"]
+        reset = await client.post(api + "/desk/action", headers=headers, json={"action": "reset"})
+        assert reset.status_code == 200
+        after = (await client.get(api + "/state")).json()["media"]
+        assert after["source_epoch"] == before["source_epoch"] + 1
+        assert not after["camera_enabled"] and not after["camera_capture_active"]
+        assert rt.virtual_media.latest_frame(rid) is None
+        assert after["mic_epoch"] == before["mic_epoch"]
+        assert after["mic_enabled"] == before["mic_enabled"]
 
 
 # --- Step 2.7: One-command desk-robot launch & scoped teardown ---

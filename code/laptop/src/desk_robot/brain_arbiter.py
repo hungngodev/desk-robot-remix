@@ -962,14 +962,27 @@ def _claim_number(match: re.Match[str]) -> tuple[float | None, int]:
     return _parse_claim_number(match.group(1)), start
 
 
+# Both the receipt producer and the numeric claim check use these exact source names.
+HEAD_READ_ONLY_RECEIPT_SOURCES = {
+    "hardware": {
+        "status": "authenticated_wroom_read_only_status",
+        "aux_status": "authenticated_wroom_read_only_aux_status",
+    },
+    "simulation": {
+        "status": "virtual_read_only_status",
+        "aux_status": "virtual_read_only_aux_status",
+    },
+}
+
+
 def _validated_receipt_power_bounds(
     receipt: Mapping[str, object] | None,
 ) -> tuple[float | None, int | None, float | None]:
     if not isinstance(receipt, Mapping):
         return None, None, None
-    if receipt.get("source") not in (
-        "authenticated_wroom_read_only_status",
-        "authenticated_wroom_read_only_aux_status",
+    if not any(
+        receipt.get("source") in sources.values()
+        for sources in HEAD_READ_ONLY_RECEIPT_SOURCES.values()
     ):
         return None, None, None
     data = receipt.get("data")
