@@ -1612,24 +1612,30 @@ def build_active_tool_registry(
             title = str(call.arguments.get("title") or "").strip()[:120]
             summary = str(call.arguments.get("summary") or "").strip()[:240]
             origin_idea = call.arguments.get("idea_id")
+            origin_idea_id = (
+                origin_idea.strip()
+                if isinstance(origin_idea, str) and origin_idea.strip()
+                else None
+            )
+            # A rootless source replay can return a different requested project.
+            proposed_id = (
+                f"proj_{uuid.uuid4().hex[:16]}" if origin_idea_id is None else None
+            )
             proj = host.memory.create_project(
                 robot_id,
                 title,
                 summary,
                 last_verified_step=str(call.arguments.get("last_verified_step") or "")[:240],
                 next_experiment=str(call.arguments.get("next_experiment") or "")[:240],
-                origin_idea_id=(
-                    str(origin_idea).strip()
-                    if isinstance(origin_idea, str) and origin_idea.strip()
-                    else None
-                ),
+                origin_idea_id=origin_idea_id,
                 source_event_id=_valid_event_id(turn.source_event_id),
+                project_id=proposed_id,
                 reconsider_at=(
                     float(reconsider_raw) if type(reconsider_raw) in (int, float) else None
                 ),
             )
             return {
-                "created": True,
+                "created": proposed_id is None or proj.id == proposed_id,
                 "project_id": proj.id,
                 "revision": proj.revision,
                 "state": proj.state,
