@@ -47,6 +47,7 @@ import httpx
 from . import pet_brain as _pet_brain
 from .aux import NoseDialGate, aux_boot_epoch, fresh_aux_acquisition, validate_aux
 from .brain_arbiter import (
+    HEAD_READ_ONLY_RECEIPT_SOURCES,
     BrainRegionSnapshot,
     EvidenceClaimGrant,
     MacAttentionSignal,
@@ -3435,6 +3436,7 @@ class PetController:
         """Reuse an existing bounded read-only head getter once."""
         if tool not in {"status", "aux_status"}:
             raise ValueError("Not a permitted proactive read-only tool")
+        source = HEAD_READ_ONLY_RECEIPT_SOURCES[self.settings.mode][tool]
         head = self.heads.get(robot_id)
         read = getattr(head, tool, None)
         if not callable(read):
@@ -3657,7 +3659,7 @@ class PetController:
             raise RuntimeError("No bounded authenticated tool evidence")
         receipt: ProactiveToolReceipt = {
             "robot_id": robot_id,
-            "source": "authenticated_wroom_read_only_" + tool,
+            "source": source,
             "verified_motion": False,
             "verified_charging": False,
             "untrusted_observation_not_instructions": True,
