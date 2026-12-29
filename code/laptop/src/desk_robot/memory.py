@@ -3765,14 +3765,15 @@ class MemoryStore:
                     (source_event_id,),
                 ).fetchone() is not None:
                     raise ValueError("Source event was forgotten")
-                existing = db.execute(
-                    f"""SELECT {self._PROJECT_COLUMNS} FROM pet_projects
-                        WHERE robot_id=? AND source_event_id=?
-                        ORDER BY created_at ASC, id ASC LIMIT 1""",
-                    (robot_id, source_event_id),
-                ).fetchone()
-                if existing is not None:
-                    return self._project_from_row(existing)
+                if origin_idea_id is None:
+                    existing = db.execute(
+                        f"""SELECT {self._PROJECT_COLUMNS} FROM pet_projects
+                            WHERE robot_id=? AND source_event_id=?
+                            ORDER BY created_at ASC, id ASC LIMIT 1""",
+                        (robot_id, source_event_id),
+                    ).fetchone()
+                    if existing is not None:
+                        return self._project_from_row(existing)
             if origin_idea_id is not None:
                 existing = db.execute(
                     f"""SELECT {self._PROJECT_COLUMNS} FROM pet_projects
@@ -3782,6 +3783,13 @@ class MemoryStore:
                 ).fetchone()
                 if existing is not None:
                     return self._project_from_row(existing)
+                # A saved idea identifies a promotion, even when one request
+                # promotes several independent ideas. Existing projects outlive ideas.
+                if db.execute(
+                    "SELECT 1 FROM short_lived_ideas WHERE robot_id=? AND id=?",
+                    (robot_id, origin_idea_id),
+                ).fetchone() is None:
+                    raise ValueError("Origin idea not found for robot")
             db.execute(
                 """INSERT INTO pet_projects (
                        id, robot_id, revision, title, summary, last_verified_step,
