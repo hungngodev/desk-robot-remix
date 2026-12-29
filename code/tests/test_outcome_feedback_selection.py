@@ -5,13 +5,15 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 
+import desk_robot.memory as memory_module
 import pytest
 from desk_robot.api import create_app
-from desk_robot.memory import MemoryStore
+from desk_robot.memory import MemoryStore, MemoryWriteSealed
 from desk_robot.pet_brain import load_effective_behavior
 from desk_robot.proactive_brain import BrainDecision
 from desk_robot.simulator import SimulatedSpeaker
 from fastapi.testclient import TestClient
+from test_memory_tombstone_budget import read_fence
 from test_phase7_virtual_sessions import _make_settings, _open_app, _set_env_tokens
 
 _RID = "robot-01"
@@ -26,8 +28,8 @@ def feedback_app(tmp_path, monkeypatch):
     return create_app(settings), {"Authorization": f"Bearer {op}"}
 
 
-def _signal(memory):
-    return next((h.value for h in memory.list_habits(_RID) if h.key == "feedback_signal"), None)
+def _signal(memory, robot_id=_RID):
+    return next((h.value for h in memory.list_habits(robot_id) if h.key == "feedback_signal"), None)
 
 
 @pytest.mark.parametrize("select_outcome", [False, True])
@@ -273,6 +275,89 @@ def test_forget_preserves_replacement_feedback_habit(feedback_app, manual):
             )
             assert response.status_code == 200
             assert (signal() is not None) == (manual or event_id == event_a)
+
+
+@pytest.mark.parametrize("route", ["forget", "memories"])
+@pytest.mark.parametrize("explicit", [False, True])
+async def test_sealed_episode_store_rejects_feedback_after_forget(
+    feedback_app, monkeypatch, route, explicit,
+):
+    # Same small-cap fixture used by the persistent deletion fence tests.
+    monkeypatch.setattr(memory_module, "_MAX_DELETED_EPISODE_IDS", 2)
+    app, auth = feedback_app
+    peer = "robot-02"
+    event = "feedback-target"
+    async with _open_app(app) as (rt, client):
+        mem = rt.memory
+        rows = {}
+        for robot_id, event_id in [
+            (_RID, "old-note-a"), (_RID, "old-note-b"), (_RID, event),
+            (_RID, "kept-note"), (peer, event),
+        ]:
+            assert mem.remember(
+                robot_id, event_id, f"heard {event_id}", kind="heard_human",
+                source_robot=robot_id, witnessed=True,
+            )
+            rows[robot_id, event_id] = mem.record_outcome(
+                robot_id, event_id=event_id, cue="helpful response",
+                chosen_action="speak", outcome="spoken",
+            )
+
+        async def feedback(robot_id, event_id, text="Helpful"):
+            payload = {"event_id": event_id, "feedback": text}
+            if explicit:
+                payload["outcome_id"] = rows[robot_id, event_id].id
+            result = await client.post(
+                f"/v1/pet/{robot_id}/feedback", headers=auth, json=payload,
+            )
+            assert result.status_code == 200, result.text
+            return result.json()["updated"]
+
+        assert await feedback(_RID, event) == 1
+        assert _signal(mem) == {"signal": "positive", "event_id": event}
+        assert await feedback(peer, event, "Not helpful") == 1
+        for old_event in ("old-note-a", "old-note-b"):
+            deleted = await client.delete(f"{_PET}/memories/{old_event}", headers=auth)
+            assert deleted.status_code == 200 and deleted.json()["removed"]
+            assert await feedback(_RID, old_event) == 0
+        assert read_fence(mem.root, _RID) == (2, 1)
+        with pytest.raises(MemoryWriteSealed):
+            mem.remember(
+                _RID, "next-note", "heard next", kind="heard_human",
+                source_robot=_RID, witnessed=True,
+            )
+
+        kept = rows[_RID, "kept-note"]
+        assert mem.get_outcome(_RID, kept.id) == kept
+        assert mem.get_episode(_RID, "kept-note").summary == "heard kept-note"
+        forgotten = (
+            await client.post(f"{_PET}/forget", headers=auth, json={"event_ids": [event]})
+            if route == "forget"
+            else await client.delete(f"{_PET}/memories/{event}", headers=auth)
+        )
+        assert forgotten.status_code == 200, forgotten.text
+        assert _signal(mem) is None
+
+        # A repeated annotation must not resurrect a forgotten teaching event.
+        updated = await feedback(_RID, event)
+        learned = _signal(mem)
+        assert _signal(mem, peer) == {"signal": "negative", "event_id": event}
+        assert await feedback(peer, event) == 1
+        assert _signal(mem, peer) == {"signal": "positive", "event_id": event}
+        assert read_fence(mem.root, peer) == (0, 0)
+        assert read_fence(mem.root, _RID) == (2, 1)
+        assert (updated, learned) == (0, None)
+
+        # A sealed store retains history but cannot attach new event-derived feedback.
+        assert await feedback(_RID, "kept-note") == 0
+        assert mem.get_outcome(_RID, kept.id) == kept
+        assert _signal(mem) is None
+        manual = await client.post(
+            f"{_PET}/habits", headers=auth,
+            json={"key": "feedback_signal", "value": {"signal": "uncertain"}, "source": "manual"},
+        )
+        assert manual.status_code == 200, manual.text
+        assert _signal(mem) == {"signal": "uncertain"}
 
 
 def test_old_habit_database_can_learn_and_forget_after_upgrade(tmp_path):

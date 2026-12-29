@@ -3892,10 +3892,13 @@ class MemoryStore:
         cutoff = ts - _OUTCOME_RETENTION_S
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
+            # Once sealed, a missing tombstone no longer proves an event was not forgotten.
             rows = db.execute(
                 """SELECT id, outcome FROM interaction_outcomes
                     WHERE robot_id=? AND event_id=? AND created_at >= ?
                       AND (? IS NULL OR id=?)
+                      AND EXISTS (SELECT 1 FROM deletion_fence_guard
+                                  WHERE singleton=1 AND writes_sealed=0)
                       AND NOT EXISTS (SELECT 1 FROM deleted_episode_ids WHERE event_id=?)
                     LIMIT 2""",
                 (robot_id, event_id, cutoff, outcome_id, outcome_id, event_id),
