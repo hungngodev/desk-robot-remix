@@ -13,6 +13,7 @@ from desk_robot.pet_brain import build_active_tool_registry
 from desk_robot.proactive_brain import InteractionTurn, ToolCall, TurnState
 from desk_robot.speech_adapters import OllamaChat
 from fastapi.testclient import TestClient
+from standing_cue_fixture import seed_witness
 
 _ROBOT = "robot-01"
 _SOURCE = "one_reminder_request"
@@ -75,7 +76,8 @@ async def test_terminal_reminder_replay_returns_state_without_new_save(tmp_path,
     elif terminal == "delivered":
         intent = store.get_standing_intent(intent_id)
         assert intent is not None
-        claimed = store.claim_standing_intent(intent, "attempt_1", now=_DEADLINE - 1)
+        source = seed_witness(store, intent.robot_id, intent.trigger_query)
+        claimed = store.claim_standing_intent(intent, "attempt_1", source=source, now=_DEADLINE - 1)
         assert claimed is not None
         assert store.mark_standing_intent_delivered(claimed)
     else:
