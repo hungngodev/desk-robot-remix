@@ -24,6 +24,11 @@ func decode(_ message: [String: Any]) -> AVAudioPCMBuffer? {
     return buffer
 }
 
+func micMenuTitle(_ status: String, retry: Bool?) -> String {
+    let pending = retry.map { " · Retry saving " + ($0 ? "ON" : "OFF") } ?? ""
+    return "Pip · " + status + pending
+}
+
 // Each capture task owns its tap. Revoke the task before removing the tap.
 final class Device: NSObject {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -33,6 +38,8 @@ final class Device: NSObject {
     var playback: String?
     var epoch = 0
     var enabled = false
+    var micStatus = "starting"
+    var micRetry: Bool?
     var revision = 0
     var phrase = 0
     var recognition: SFSpeechRecognitionTask?
@@ -52,12 +59,28 @@ final class Device: NSObject {
             self, selector: #selector(waking), name: NSWorkspace.didWakeNotification, object: nil)
     }
 
+    func showMicStatus() {
+        item.button?.title = micMenuTitle(micStatus, retry: micRetry)
+        if let retry = micRetry {
+            let choice = retry ? "ON" : "OFF"
+            item.button?.toolTip = "Click to retry saving microphone \(choice). Restart may restore the previous saved choice."
+        } else {
+            item.button?.toolTip = "Click to mute or enable Pip's microphone"
+        }
+    }
+
     func status(_ text: String) {
-        item.button?.title = "Pip · " + text
+        micStatus = text
+        showMicStatus()
         emit(["event": "mic", "epoch": epoch, "status": text])
     }
 
     @objc func toggle() {
+        if let retry = micRetry {
+            // Retry means the displayed save action, not a new live toggle.
+            emit(["event": "toggle", "epoch": epoch, "retry": retry])
+            return
+        }
         if enabled {
             enabled = false
             reset()
@@ -210,6 +233,18 @@ final class Device: NSObject {
             listen()
             return
         }
+        if op == "mic_save" {
+            guard let grant = message["epoch"] as? Int, grant == epoch else { return }
+            if let retry = message["retry"] as? Bool {
+                micRetry = retry
+            } else if message["retry"] is NSNull {
+                micRetry = nil
+            } else {
+                return
+            }
+            showMicStatus()
+            return
+        }
         guard let id = message["id"] as? String else { return }
         if op == "stop" { end(id, false); return }
         guard op == "play" else { return }
@@ -235,6 +270,9 @@ if CommandLine.arguments.contains("--self-check") {
         precondition(decoded.floatChannelData![0][0] == -1 && decoded.frameLength == 2)
     }
     precondition(decode(["rate": 0, "pcm": "AQ=="]) == nil)
+    precondition(micMenuTitle("muted", retry: false) == "Pip · muted · Retry saving OFF")
+    precondition(micMenuTitle("muted", retry: true) == "Pip · muted · Retry saving ON")
+    precondition(micMenuTitle("listening", retry: nil) == "Pip · listening")
     exit(0)
 }
 let app = NSApplication.shared
