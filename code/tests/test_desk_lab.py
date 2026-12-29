@@ -128,3 +128,58 @@ def test_launch_reports_missing_lab_before_creating_credentials(tmp_path, monkey
     with pytest.raises(ValueError, match="--extra lab"):
         cli._launch_virtual_pet(args, profile, tmp_path / "private.env")
     assert not (tmp_path / "private.env").exists()
+
+
+@pytest.mark.parametrize("label", ["red keys", "wrapped candy"])
+async def test_grasp_geometry_moves_with_jaws_without_changing_camera_pose(label):
+    pytest.importorskip("mujoco")
+    from desk_robot.desk_lab import LabDesk
+    from desk_robot.virtual_desk import VirtualDeskHead
+
+    world = LabDesk()
+    world.objects = {label: world.objects[label]}
+    world.move_object(label, 380, 300)
+    head = VirtualDeskHead("pip", world)
+    await head.command("arm")
+    resting = world._scene()
+    n_geoms = world._model.ngeom
+    eye = resting.cam("eyes").xpos.copy()
+    await head.command("grip 110")
+    assert world.held_object == label
+    closed = world._scene()
+    assert world._model.ngeom == n_geoms
+    image = await head.snapshot()
+    heights = closed.geom_xpos[:, 2].copy()
+    await head.command("lift 110")
+    raised = world._scene()
+    assert raised.cam("eyes").xpos == pytest.approx(eye)
+    # Count both jaws and all parts of the object. Geometry is the oracle,
+    # while the pet sees only the scene through the fixed onboard camera.
+    moved = raised.geom_xpos[:, 2] - heights
+    assert len(moved[moved > 0]) == (6 if label == "red keys" else 3)
+    assert all(distance == pytest.approx(0.020) for distance in moved if distance > 0)
+    assert await head.snapshot() != image
+    await head.command("lift 60")
+    await head.command("grip 60")
+    assert world.held_object is None
+    assert await head.snapshot() == image
+
+
+def test_virtual_floor_beams_distinguish_jaw_interference_from_support():
+    pytest.importorskip("mujoco")
+    from desk_robot.desk_lab import LabDesk
+
+    class ObstructedDesk(LabDesk):
+        def floor_sites_mm(self):
+            return ((55, 22), (55, -22), (-55, 22), (-55, -22))
+
+    obstructed = ObstructedDesk()
+    assert obstructed._scene().sensordata[4:] == pytest.approx([.006, .006, .022, .022])
+    assert obstructed.measure_floor_safe() == [False, False, True, True]
+    desk = LabDesk()
+    for angle in range(60, 111, 5):
+        desk.lift_angle = angle
+        assert desk._scene().sensordata[4:] == pytest.approx([.022] * 4)
+        assert all(desk.measure_floor_safe())
+    desk.x_mm = 816
+    assert desk.measure_floor_safe() == [False, False, True, True]

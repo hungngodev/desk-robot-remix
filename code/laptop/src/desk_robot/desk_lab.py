@@ -8,7 +8,15 @@ from xml.etree.ElementTree import Element, SubElement, tostring
 
 from PIL import Image
 
-from .virtual_desk import _MAX_TOF_MM, _MIN_TOF_MM, VirtualDeskWorld
+from .virtual_desk import (
+    _MAX_TOF_MM,
+    _MIN_TOF_MM,
+    JAW_CENTER_MM,
+    JAW_HALF_LENGTH_MM,
+    JAW_HALF_WIDTH_MM,
+    JAW_SIDE_MM,
+    VirtualDeskWorld,
+)
 
 
 def _metres(*values: float) -> str:
@@ -27,17 +35,19 @@ class LabDesk(VirtualDeskWorld):
         super().__post_init__()
 
     def _scene(self):
-        objects = tuple(
-            (o.shape, o.x_mm, o.y_mm, o.color_rgb, o.radius_mm)
-            for o in self.objects.values()
-            if not o.occluded and o.name != self.held_object
-        )
+        objects = []
+        for obj in self.objects.values():
+            if not obj.occluded:
+                held = obj.name == self.held_object
+                xy = self._held_xy if held else (obj.x_mm, obj.y_mm)
+                objects.append((obj.shape, xy, obj.color_rgb, obj.radius_mm, held))
         layout = (
             self.width_mm,
             self.height_mm,
             self.radius_mm,
             tuple(self.obstacles.values()),
-            objects,
+            self.floor_sites_mm(),
+            tuple(objects),
             self.dock.x_mm,
             self.dock.y_mm,
         )
@@ -54,6 +64,9 @@ class LabDesk(VirtualDeskWorld):
             0.15 if self.lifted_off_desk else 0,
         )
         data.mocap_quat[0] = (math.cos(half), 0, 0, math.sin(half))
+        data.mocap_pos[1] = data.mocap_pos[0]
+        data.mocap_pos[1, 2] += self.jaw_lift_mm / 1000
+        data.mocap_quat[1] = data.mocap_quat[0]
         self._mj.mj_forward(self._model, data)
         return data
 
@@ -99,11 +112,14 @@ class LabDesk(VirtualDeskWorld):
                 size=_metres(x, y, 55),
                 rgba=".38 .4 .42 1",
             )
-        for shape, x, y, rgb, radius in objects:
+        rig = SubElement(body, "body", name="pip", mocap="true")
+        jaws = SubElement(body, "body", name="jaws", mocap="true")
+        for shape, (x, y), rgb, radius, held in objects:
+            parent = jaws if held else body
             color = " ".join(str(c / 255) for c in rgb) + " 1"
             if shape == "candy":
                 SubElement(
-                    body, "geom", type="mesh", mesh="wrapper", pos=_metres(x, y, 14), rgba=color
+                    parent, "geom", type="mesh", mesh="wrapper", pos=_metres(x, y, 14), rgba=color
                 )
                 continue
             if shape == "tape":
@@ -113,7 +129,7 @@ class LabDesk(VirtualDeskWorld):
                         for t in (i * math.pi / 8, (i + 1) * math.pi / 8)
                     ]
                     SubElement(
-                        body,
+                        parent,
                         "geom",
                         type="capsule",
                         size=_metres(radius * 0.2),
@@ -123,7 +139,7 @@ class LabDesk(VirtualDeskWorld):
                 continue
             if shape == "key":
                 SubElement(
-                    body,
+                    parent,
                     "geom",
                     type="cylinder",
                     size=".011 .002",
@@ -132,7 +148,7 @@ class LabDesk(VirtualDeskWorld):
                 )
                 for offset in (-18, -11):
                     SubElement(
-                        body,
+                        parent,
                         "geom",
                         type="box",
                         size=".005 .002 .002",
@@ -143,8 +159,7 @@ class LabDesk(VirtualDeskWorld):
                 "key": ("box", _metres(4, radius, 2), 2),
                 "block": ("box", _metres(radius, radius, radius), radius),
             }[shape]
-            SubElement(body, "geom", type=kind, pos=_metres(x, y, z), size=size, rgba=color)
-        rig = SubElement(body, "body", name="pip", mocap="true")
+            SubElement(parent, "geom", type=kind, pos=_metres(x, y, z), size=size, rgba=color)
         SubElement(
             rig,
             "geom",
@@ -169,11 +184,11 @@ class LabDesk(VirtualDeskWorld):
                 rgba=".13 .15 .18 1",
             )
             SubElement(
-                rig,
+                jaws,
                 "geom",
                 type="box",
-                size=".016 .003 .007",
-                pos=_metres(66, side * 22, 9),
+                size=_metres(JAW_HALF_LENGTH_MM, JAW_HALF_WIDTH_MM, 7),
+                pos=_metres(JAW_CENTER_MM, side * JAW_SIDE_MM, 9),
                 rgba=".31 .36 .40 1",
             )
         sensors = SubElement(scene, "sensor")
@@ -181,9 +196,9 @@ class LabDesk(VirtualDeskWorld):
             name = f"range{i}"
             SubElement(rig, "site", name=name, pos="0 0 .032", zaxis=axis, rgba="0 0 0 0")
             SubElement(sensors, "rangefinder", site=name)
-        for i, (x, y) in enumerate(((1, 1), (1, -1), (-1, 1), (-1, -1))):
+        for i, (x, y) in enumerate(self.floor_sites_mm()):
             name = f"floor{i}"
-            pos = _metres(x * self.radius_mm, y * self.radius_mm * 0.4, 22)
+            pos = _metres(x, y, 22)
             SubElement(rig, "site", name=name, pos=pos, zaxis="0 0 -1", rgba="0 0 0 0")
             SubElement(sensors, "rangefinder", site=name)
         return self._mj.MjModel.from_xml_string(tostring(scene, encoding="unicode"))

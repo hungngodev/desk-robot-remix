@@ -45,8 +45,12 @@ _FUEL_CONVERSION_MS = 250  # AccessorySensors::power, MAX17048
 _DOCK_SAMPLE_MS = 100
 _SIDE_SAMPLE_MS = 60  # Minimum distinct acquisition interval in SideRangeEvents.
 _NEC_BURST_MS = 150  # Approximate classic NEC frame and the station 1 quiet gap.
-_GRIP_REACH_MM = 85.0
-_GRIP_MAX_YAW_RAD = 0.65
+# Shared with the MuJoCo jaw boxes. Stroke is a synthetic fixture until measured.
+JAW_CENTER_MM = 66.0
+JAW_HALF_LENGTH_MM = 16.0
+JAW_SIDE_MM = 22.0
+JAW_HALF_WIDTH_MM = 3.0
+_LIFT_STROKE_MM = 20.0
 
 _COLOR_RANGES: dict[str, tuple[tuple[int, int], tuple[int, int], tuple[int, int]]] = {
     "red": ((160, 255), (0, 90), (0, 90)),
@@ -285,6 +289,7 @@ class VirtualDeskWorld:
     grip_angle: int = 60
     lift_angle: int = 60
     held_object: str | None = None
+    _held_xy: tuple[float, float] = field(default=(0.0, 0.0), init=False, repr=False)
     jaw_force_raw: int = 120
     force_excess: bool = False
     wheel_stalled: bool = False
@@ -471,8 +476,9 @@ class VirtualDeskWorld:
         if self.held_object is not None and self.held_object in self.objects:
             obj = self.objects[self.held_object]
             yaw_rad = self.yaw_mrad / 1000.0
-            obj.x_mm = self.x_mm + 40.0 * math.cos(yaw_rad)
-            obj.y_mm = self.y_mm + 40.0 * math.sin(yaw_rad)
+            forward, left = self._held_xy
+            obj.x_mm = self.x_mm + forward * math.cos(yaw_rad) - left * math.sin(yaw_rad)
+            obj.y_mm = self.y_mm + forward * math.sin(yaw_rad) + left * math.cos(yaw_rad)
 
     def step(self, dt_ms: int) -> None:
         """Advance the clock and integrate the current bounded motion command."""
@@ -495,19 +501,18 @@ class VirtualDeskWorld:
         if not self.armed:
             self.last_motion_ms = self.clock.now_ms
 
+    def floor_sites_mm(self) -> tuple[tuple[float, float], ...]:
+        # Keep the two forward beams outside the swept jaw boxes at y = ±19–25 mm.
+        r = self.radius_mm
+        return ((r, 38.0), (r, -38.0), (-r, r * 0.4), (-r, -r * 0.4))
+
     def measure_floor_safe(self) -> list[bool]:
         if self.lifted_off_desk:
             return [False, False, False, False]
         m = _DESK_EDGE_MARGIN_MM
         yaw = self.yaw_mrad / 1000.0
-        offsets = (
-            (self.radius_mm, self.radius_mm * 0.4),
-            (self.radius_mm, -self.radius_mm * 0.4),
-            (-self.radius_mm, self.radius_mm * 0.4),
-            (-self.radius_mm, -self.radius_mm * 0.4),
-        )
         safe: list[bool] = []
-        for ox, oy in offsets:
+        for ox, oy in self.floor_sites_mm():
             sx = self.x_mm + ox * math.cos(yaw) - oy * math.sin(yaw)
             sy = self.y_mm + ox * math.sin(yaw) + oy * math.cos(yaw)
             safe.append(m <= sx <= self.width_mm - m and m <= sy <= self.height_mm - m)
@@ -550,6 +555,8 @@ class VirtualDeskWorld:
         if name not in self.objects:
             raise KeyError(f"Unknown desk object: {name}")
         obj = self.objects[name]
+        if name == self.held_object:
+            self.release_object()
         obj.x_mm = float(x_mm)
         obj.y_mm = float(y_mm)
 
@@ -580,7 +587,34 @@ class VirtualDeskWorld:
     def set_spectator_yaw(self, yaw_rad: float) -> None:
         self.spectator_yaw_rad = float(yaw_rad)
 
-    def inject_slip(self) -> None:
+    @property
+    def jaw_lift_mm(self) -> float:
+        return _LIFT_STROKE_MM * max(0.0, min(1.0, (self.lift_angle - 60) / 50))
+
+    def close_jaws(self) -> None:
+        if self.held_object is not None:
+            return
+        self.jaw_force_raw = 140
+        if self.jaw_lift_mm > 0:
+            return
+        yaw = self.yaw_mrad / 1000.0
+        cos, sin = math.cos(yaw), math.sin(yaw)
+        candidate = None
+        for obj in self.objects.values():
+            dx, dy = obj.x_mm - self.x_mm, obj.y_mm - self.y_mm
+            forward, left = dx * cos + dy * sin, dy * cos - dx * sin
+            if (obj.occluded or abs(forward - JAW_CENTER_MM) > JAW_HALF_LENGTH_MM
+                    or abs(left) > JAW_SIDE_MM - JAW_HALF_WIDTH_MM):
+                continue
+            if candidate is not None or not obj.liftable or self._ray_blocked(obj.x_mm, obj.y_mm):
+                return
+            candidate = obj, (forward, left)
+        if candidate is not None:
+            obj, self._held_xy = candidate
+            self.held_object = obj.name
+            self.jaw_force_raw = 2400 + round(obj.weight_g * 50)
+
+    def release_object(self) -> None:
         self.held_object = None
         self.jaw_force_raw = 120
 
@@ -630,6 +664,7 @@ class VirtualDeskWorld:
         self.armed = False
         self.lift_attached = False
         self.grip_attached = False
+        self.grip_angle = self.lift_angle = 60
         self.stop_motion()
         self.command_timeout_latched = False
         self.held_object = None
@@ -715,7 +750,7 @@ class VirtualDeskWorld:
         half_fov = math.radians(38.0)
         visible: list[tuple[float, DeskObject, float]] = []
         for obj in self.objects.values():
-            if obj.occluded or obj.name == self.held_object:
+            if obj.occluded:
                 continue
             dx, dy = obj.x_mm - self.x_mm, obj.y_mm - self.y_mm
             dist = math.hypot(dx, dy)
@@ -734,7 +769,8 @@ class VirtualDeskWorld:
         visible.sort(key=lambda item: item[0], reverse=True)
         for dist, obj, rel in visible:
             cx = int(round((width / 2.0) - (rel / half_fov) * (width * 0.42)))
-            cy = int(round(height * 0.52))
+            lift = self.jaw_lift_mm if obj.name == self.held_object else 0.0
+            cy = int(round(height * (0.52 - lift / dist * 0.5)))
             scale = max(0.55, min(1.35, 240.0 / dist))
             col = obj.color_rgb
             if obj.shape == "key":
@@ -1139,25 +1175,6 @@ class VirtualDeskHead:
             },
         }
 
-    def _find_graspable_object(self) -> DeskObject | None:
-        w = self.world
-        yaw = w.yaw_mrad / 1000.0
-        for obj in w.objects.values():
-            if obj.occluded or not obj.liftable:
-                continue
-            dx, dy = obj.x_mm - w.x_mm, obj.y_mm - w.y_mm
-            dist = math.hypot(dx, dy)
-            if dist > _GRIP_REACH_MM:
-                continue
-            rel = math.atan2(dy, dx) - yaw
-            while rel > math.pi:
-                rel -= 2.0 * math.pi
-            while rel < -math.pi:
-                rel += 2.0 * math.pi
-            if abs(rel) <= _GRIP_MAX_YAW_RAD:
-                return obj
-        return None
-
     async def command(self, command: str) -> dict[str, object]:
         self.sync_world()
         op = validate_command(command)
@@ -1205,16 +1222,9 @@ class VirtualDeskHead:
             angle = int(command.split()[1])
             w.grip_angle = angle
             if angle >= 95:
-                target = self._find_graspable_object()
-                if target is not None:
-                    w.held_object = target.name
-                    w.jaw_force_raw = 2400 + round(target.weight_g * 50)
-                else:
-                    w.held_object = None
-                    w.jaw_force_raw = 140
+                w.close_jaws()
             else:
-                w.held_object = None
-                w.jaw_force_raw = 120
+                w.release_object()
         elif op == "lift":
             angle = int(command.split()[1])
             if angle >= 95 and w.force_excess:

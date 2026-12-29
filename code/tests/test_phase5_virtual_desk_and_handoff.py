@@ -403,7 +403,7 @@ async def test_virtual_desk_grasp_contact_empty_closure_slip_and_force_excess():
     assert w.jaw_force_raw > 2000
 
     # Slip drops object and resets jaw force.
-    w.inject_slip()
+    w.release_object()
     assert w.held_object is None
     assert w.jaw_force_raw < 500
 
@@ -604,3 +604,54 @@ async def test_body_swap_twice_preserves_identity_and_virtual_ui_desk_routes(
         assert changed["objects"]["blue block"]["x_mm"] == 420
         assert changed["objects"]["red keys"]["occluded"] is False
         assert changed["obstacles"] == {}
+
+
+@pytest.mark.parametrize("label", ["red keys", "wrapped candy"])
+async def test_held_target_stays_in_the_jaws_until_release(label):
+    world = VirtualDeskWorld()
+    world.objects = {label: world.objects[label]}
+    world.move_object(label, 366, 300)
+    head = VirtualDeskHead("robot-01", world)
+    vision = HonestDeskVision()
+
+    async def center():
+        hit, = await vision.detect(await head.snapshot(), label)
+        return hit.center
+
+    await head.command("arm")
+    ground = await center()
+    await head.command("grip 110")
+    assert await center() == ground
+    await head.command("lift 110")
+    raised = await center()
+    assert raised[1] < ground[1]
+    await head.command("drive 20 20 100")
+    world.step(100)
+    assert await center() == raised
+    await head.command("lift 60")
+    await head.command("grip 60")
+    await head.command("lift 110")
+    assert await center() == ground
+    assert world.held_object is None
+    assert world.objects[label].x_mm == pytest.approx(371)
+
+
+@pytest.mark.parametrize("fault", ["two", "blocked", "raised", "off_axis", "behind_jaws"])
+async def test_virtual_grasp_requires_one_target_inside_clear_lowered_jaws(fault):
+    world = VirtualDeskWorld()
+    head = VirtualDeskHead("robot-01", world)
+    world.move_object("red keys", 366, 300)
+    await head.command("arm")
+    if fault == "two":
+        world.move_object("wrapped candy", 372, 310)
+    elif fault == "blocked":
+        world.add_obstacle(DeskObstacle("wall", 356, 280, 5, 40))
+    elif fault == "raised":
+        await head.command("lift 110")
+    elif fault == "off_axis":
+        world.move_object("red keys", 366, 335)
+    else:
+        world.move_object("red keys", 340, 300)
+    await head.command("grip 110")
+    assert world.held_object is None
+    assert world.jaw_force_raw < 500

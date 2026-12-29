@@ -1523,7 +1523,7 @@ async def test_s11_handling_contact_empty_closure_and_slip(tmp_path):
         await head.command("grip 110")
         assert world.held_object == obj_name
         assert world.jaw_force_raw > 2000
-        world.inject_slip()
+        world.release_object()
         assert world.held_object is None
         assert world.jaw_force_raw < 500
         world.move_object(obj_name, 750.0, 300.0)
