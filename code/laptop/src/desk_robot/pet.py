@@ -1708,7 +1708,10 @@ class PetController:
         self._clear_deferred_speech(state)
         owned_for_robot = self._cancel_owned_tasks(
             robot_id=robot_id,
-            kinds=frozenset({"face_cue", "deferred_speech", "dock_inhibit", "proactive_read"}),
+            kinds=frozenset({
+                "face_cue", "deferred_speech", "dock_inhibit", "proactive_read",
+                "terminal_accounting",
+            }),
         )
         tasks_list = [
             t for t in (state.task, state.touch_task, state.aux_task,
@@ -4401,19 +4404,6 @@ class PetController:
             session_valid=session_valid,
         )
 
-    def _record_brief_outcome(
-        self,
-        robot_id: str,
-        *,
-        turn: InteractionTurn,
-        action: str,
-        outcome: str,
-        revision: int,
-    ) -> None:
-        _pet_brain.record_brief_outcome(
-            self, robot_id, turn=turn, action=action, outcome=outcome, revision=revision,
-        )
-
     def _maybe_schedule_standing_intent_match(
         self, robot_id: str, cue: _pet_brain.StandingCue,
     ) -> None:
@@ -5136,6 +5126,37 @@ class PetController:
 
         return newer_human_turn
 
+    def _release_speech_floor(self, robot_id: str, *, scheduled_activity: bool) -> bool:
+        """Retire only this task's completed optional planner/speaker ownership."""
+        task = asyncio.current_task()
+        if task is None or self._speech_tasks.get(robot_id) is not task:
+            return False
+        state = self.states[robot_id]
+        if (scheduled_activity
+                and state.last_activity_decision in {"consider", "speak_candidate"}):
+            state.last_activity_decision = "defer"
+        self._speech_tasks.pop(robot_id)
+        state.active_camera_id = None
+        if self._speech_robot == robot_id:
+            self._speech_robot = None
+            self._speech_participants = frozenset()
+            self._speech_non_focus_exempt = True
+        return True
+
+    def _begin_terminal_accounting(
+        self, robot_id: str, *, scheduled_activity: bool, generation: int,
+    ) -> None:
+        # No remaining planner or speaker work. Keep the SAME task owned for
+        # pause/close while the bounded native memory worker finishes.
+        task = asyncio.current_task()
+        if task is not None and self._release_speech_floor(
+            robot_id, scheduled_activity=scheduled_activity,
+        ):
+            self._register_owned_task(
+                task, robot_id=robot_id, kind="terminal_accounting",
+                generation=generation, record_errors=False,
+            )
+
     async def _speak(
         self, robot_id: str, change: SceneChange, generation: int, *, offered_at: float,
         social_peer_id: str | None = None, offered_continuous_at: float | None = None,
@@ -5288,18 +5309,12 @@ class PetController:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            state.last_error = f"{type(exc).__name__}: {str(exc)[:120]}"
+            if self._owned_task_meta.get(asyncio.current_task()) != (
+                robot_id, "terminal_accounting",
+            ):
+                state.last_error = f"{type(exc).__name__}: {str(exc)[:120]}"
         finally:
-            if (scheduled_activity
-                    and state.last_activity_decision in {"consider", "speak_candidate"}):
-                state.last_activity_decision = "defer"
-            if self._speech_tasks.get(robot_id) is asyncio.current_task():
-                self._speech_tasks.pop(robot_id, None)
-                state.active_camera_id = None
-                if self._speech_robot == robot_id:
-                    self._speech_robot = None
-                    self._speech_participants = frozenset()
-                    self._speech_non_focus_exempt = True
+            self._release_speech_floor(robot_id, scheduled_activity=scheduled_activity)
 
     async def close(self) -> None:
         self._closed = True

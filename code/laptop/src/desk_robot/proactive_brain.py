@@ -642,6 +642,7 @@ class TurnState:
         """Only the current nonoptional turn can commit conversational context."""
         if self._generation == generation and self._priority != PRIORITY_INITIATIVE:
             self._active_target = target
+            self._pending_target = None
 
     def set_pending_target(self, generation: int, target: TargetReference) -> None:
         if self._generation == generation and self._priority != PRIORITY_INITIATIVE:

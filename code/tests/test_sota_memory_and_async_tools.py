@@ -33,7 +33,11 @@ from desk_robot.async_tool_scheduler import (
 )
 from desk_robot.config import secret
 from desk_robot.memory import MemoryStore
-from desk_robot.memory_worker import MemoryAdmissionController, MemoryWriteBackpressure
+from desk_robot.memory_worker import (
+    DIRECTED_TERMINAL_SOURCE,
+    MemoryAdmissionController,
+    MemoryWriteBackpressure,
+)
 from desk_robot.runtime import Runtime
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -1098,7 +1102,119 @@ async def test_memory_admission_controller_fairness_coalesce_receipt_and_shutdow
 
 
 @pytest.mark.asyncio
-async def test_optional_memory_submit_failure_releases_reservation():
+async def test_directed_terminal_has_one_exact_optional_slot_without_stealing_required(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    ctrl = MemoryAdmissionController(optional_workers=8, per_robot_optional_limit=4)
+    rid, peer = "robot-01", "robot-02"
+    db_path = tmp_path / "admitted.sqlite3"
+    releases = {"ordinary": threading.Event(), "direct": threading.Event()}
+    entered: dict[str, threading.Event] = {}
+    tasks: dict[str, asyncio.Task] = {}
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("CREATE TABLE commits(tag TEXT PRIMARY KEY)")
+
+    def commit(tag, gate=None):
+        if gate is not None:
+            entered[tag].set()
+            assert releases[gate].wait(6), "Test did not release admitted native worker"
+        with closing(sqlite3.connect(db_path, timeout=3)) as db, db:
+            db.execute("INSERT INTO commits VALUES (?)", (tag,))
+
+    async def submit(tag, robot, *, directed=False, gate=None, coalescable=False):
+        return await ctrl.submit_optional(
+            request_id=tag, robot_id=robot,
+            source=DIRECTED_TERMINAL_SOURCE if directed else "peer_conversation",
+            kind="outcome" if directed else "own_utterance",
+            consent_epoch=0, observed_at=1.0, coalescable=coalescable,
+            write=lambda: commit(tag, gate),
+        )
+
+    async def start(tag, robot, *, directed=False, gate="ordinary"):
+        entered[tag] = threading.Event()
+        task = asyncio.create_task(submit(tag, robot, directed=directed, gate=gate))
+        tasks[tag] = task
+        assert await asyncio.to_thread(entered[tag].wait, 2), (
+            f"Expected actual admitted {tag}; "
+            + str(task.exception() if task.done() else "pending")
+        )
+        return task
+
+    try:
+        for i in range(4):
+            await start(f"ordinary-{i}", rid)
+        # Genuine directed terminal source is one distinct, noncoalescable
+        # slot in the same optional capacity, not another scheduler.
+        direct = await start("direct-1", rid, directed=True, gate="direct")
+        with pytest.raises(MemoryWriteBackpressure, match="Per-robot optional memory quota busy"):
+            await submit("ordinary-refused", rid)
+        with pytest.raises(MemoryWriteBackpressure, match="Per-robot optional memory quota busy"):
+            await submit("direct-refused", rid, directed=True)
+        with pytest.raises(ValueError, match="cannot be coalesced"):
+            await submit("invalid-coalesce", peer, directed=True, coalescable=True)
+        for i in range(3):
+            await start(f"peer-{i}", peer)
+        assert ctrl.metrics()["pending_count"] == 8
+        with pytest.raises(MemoryWriteBackpressure, match="Global optional memory capacity busy"):
+            await submit("global-refused", peer, directed=True)
+
+        required = await ctrl.submit_required(
+            request_id="required", robot_id=rid, write=lambda: commit("required"),
+        )
+        assert required.committed and required.lane == "required"
+        assert ctrl.metrics()["pending_count"] == 8
+
+        direct.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await direct
+        with pytest.raises(MemoryWriteBackpressure, match="Per-robot optional memory quota busy"):
+            await submit("still-owned-refused", rid, directed=True)
+        assert ctrl.metrics()["pending_count"] == 8
+        releases["direct"].set()
+        async with asyncio.timeout(3):
+            while ctrl._optional_in_flight.get((rid, True), 0):
+                await asyncio.sleep(.005)
+        assert ctrl.metrics()["pending_count"] == 7
+
+        # Actual native retirement, not caller cancellation, restores only
+        # the directed class slot; four ordinary selected-pet slots remain.
+        fresh = await start("direct-2", rid, directed=True)
+        assert ctrl.metrics()["pending_count"] == 8
+        releases["ordinary"].set()
+        receipt = await fresh
+        assert receipt.committed and receipt.lane == "optional" and not receipt.coalesced
+        await ctrl.drain()
+        all_results = await asyncio.gather(*tasks.values(), return_exceptions=True)
+        assert sum(isinstance(item, asyncio.CancelledError) for item in all_results) == 1
+        assert all(
+            isinstance(item, asyncio.CancelledError) or item.committed for item in all_results
+        )
+        with closing(sqlite3.connect(db_path)) as db:
+            actual = {row[0] for row in db.execute("SELECT tag FROM commits")}
+        assert actual == {
+            "required", "direct-1", "direct-2",
+            *(f"ordinary-{i}" for i in range(4)), *(f"peer-{i}" for i in range(3)),
+        }
+        assert ctrl.metrics()["dropped_optional_counts"] == {rid: 3, peer: 1}
+        assert ctrl.metrics()["pending_count"] == 0
+        assert ctrl.metrics()["committed_required_count"] == 1
+        assert not ctrl._optional_in_flight
+        assert await ctrl.seal_and_drain(timeout_s=1)
+        with pytest.raises(MemoryWriteBackpressure, match="Memory admission is sealed"):
+            await submit("sealed-refused", rid, directed=True)
+        assert not ctrl.has_pending()
+    finally:
+        for event in releases.values():
+            event.set()
+        await asyncio.gather(*tasks.values(), return_exceptions=True)
+        await ctrl.drain()
+        ctrl.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("directed", [False, True])
+async def test_optional_memory_submit_failure_releases_reservation(directed):
     ctrl = MemoryAdmissionController(optional_workers=1, clock=lambda: 100.0)
     executed: list[bool] = []
     try:
@@ -1109,14 +1225,15 @@ async def test_optional_memory_submit_failure_releases_reservation():
                 await ctrl.submit_optional(
                     request_id="rejected-write",
                     robot_id=robot_id,
-                    source="touch",
-                    kind="pet_touch",
+                    source=DIRECTED_TERMINAL_SOURCE if directed else "touch",
+                    kind="outcome" if directed else "pet_touch",
                     consent_epoch=1,
                     observed_at=100.0,
                     write=lambda: executed.append(True),
+                    coalescable=not directed,
                 )
         assert not executed
-        assert not ctrl.has_pending()
+        assert not ctrl.has_pending() and not ctrl._optional_in_flight
         assert ctrl.metrics()["admitted_optional_count"] == 0
     finally:
         ctrl.close()

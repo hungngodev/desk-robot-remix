@@ -16,6 +16,7 @@ import unicodedata
 import uuid
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any
 
 from .brain_arbiter import (
@@ -37,7 +38,7 @@ from .memory import (
     voice_recall_local_window,
     voice_recall_scope,
 )
-from .memory_worker import MemoryWriteBackpressure
+from .memory_worker import DIRECTED_TERMINAL_SOURCE, MemoryWriteBackpressure
 from .pet_proactive import (
     PROACTIVE_DEFAULT_TOOLS,
     NoFreshProactiveEvidence,
@@ -1824,7 +1825,7 @@ def build_active_tool_registry(
     })
 
 
-def record_brief_outcome(
+async def record_brief_outcome(
     host: Any,
     robot_id: str,
     *,
@@ -1834,6 +1835,7 @@ def record_brief_outcome(
     revision: int,
     playback_confirmed: bool = False,
     confirmed_style_order: int | None = None,
+    source: str = "brain_outcome",
 ) -> None:
     recorder = getattr(host.memory, "record_outcome", None)
     if not callable(recorder):
@@ -1851,7 +1853,9 @@ def record_brief_outcome(
         and action == "speak" and outcome == "spoken"
     )
     try:
-        recorder(
+        # Preserve the terminal event's time, not the eventual worker/SQL time.
+        write = partial(
+            recorder,
             robot_id,
             revision=max(0, int(revision)),
             event_id=event_id,
@@ -1860,8 +1864,20 @@ def record_brief_outcome(
             outcome=persisted_outcome[:40],
             confirmed_style_role=turn.role if teach_style else None,
             confirmed_style_order=confirmed_style_order if teach_style else None,
+            now=time.time(),
+        )
+        await host.conversation.memory_admission.submit_optional(
+            request_id=event_id or f"outcome_{uuid.uuid4().hex}",
+            robot_id=robot_id,
+            source=source,
+            kind="outcome",
+            consent_epoch=0,
+            observed_at=time.monotonic(),
+            write=write,
+            coalescable=False,
         )
     except Exception:
+        # The response and any accepted effect do not depend on a best-effort log.
         pass
 
 
@@ -2043,13 +2059,27 @@ async def run_brain_turn(
                     else "model_context_superseded"
                 )
             )
-        record_brief_outcome(
+        blocked_generation = turn_state.generation
+        blocked_observer_generation = state.generation
+        if proactive is not None and not evaluate_only:
+            host._begin_terminal_accounting(
+                robot_id, scheduled_activity=proactive.scheduled_activity,
+                generation=proactive.generation,
+            )
+        await record_brief_outcome(
             host, robot_id, turn=turn, action="silence", outcome="blocked_quiet", revision=0,
         )
         return BrainDecision(
             action="silence",
-            active_target=turn_state.active_target,
-            turn_generation=turn_state.generation,
+            active_target=(
+                turn_state.active_target
+                if turn_state.generation == blocked_generation
+                and state.generation == blocked_observer_generation
+                and not host._closed and not host_stopped(host, robot_id)
+                and (session_valid is None or session_valid())
+                else None
+            ),
+            turn_generation=blocked_generation,
         )
 
     def _plan_current() -> bool:
@@ -2143,8 +2173,16 @@ async def run_brain_turn(
     transmitted = False
     local_reply_grant: Callable[[], bool] | None = None
     completed_effect = False
+    prepared_terminal: BrainDecision | None = None
     admitted_target: TargetReference | None = None
     planning_target_ref: TargetReference | None = None
+
+    def _retire_unsent_bid() -> None:
+        nonlocal bid_id
+        if bid_id is not None and not transmitted:
+            host.proactive_bids.cancel_neutral(bid_id, reason="not_transmitted")
+            host._bid_fences.pop(bid_id, None)
+            bid_id = None
 
     def _retired_reply() -> BrainDecision | None:
         return owned_settlement.retired if owned_settlement is not None else None
@@ -2392,6 +2430,45 @@ async def run_brain_turn(
                     # A failed optional authority allocation cannot negate the actual ACK.
                     pass
 
+        terminal_source = (
+            DIRECTED_TERMINAL_SOURCE
+            if proactive is None and not evaluate_only and active_turn.role == "human"
+            and active_turn.is_directed and active_turn.priority == PRIORITY_HUMAN_SPEECH
+            else "brain_outcome"
+        )
+
+        async def _record_terminal(
+            resolved: BrainDecision, *, action: str, outcome: str,
+        ) -> bool:
+            nonlocal prepared_terminal
+            prepared_terminal = resolved
+            owner_conversation = host.conversation
+            owner_stop = owner_conversation.stop_generation
+            owner_observer_generation = state.generation
+            if proactive is not None and not evaluate_only:
+                _retire_unsent_bid()
+                host._begin_terminal_accounting(
+                    robot_id, scheduled_activity=proactive.scheduled_activity,
+                    generation=proactive.generation,
+                )
+            await record_brief_outcome(
+                host, robot_id, turn=outcome_turn, action=action,
+                outcome=outcome, revision=behavior_rev,
+                playback_confirmed=playback_confirmed,
+                confirmed_style_order=style_order,
+                source=terminal_source,
+            )
+            return (
+                _source_current()
+                and not host._closed
+                and turn_state.generation == start_gen
+                and state.generation == owner_observer_generation
+                and host.conversation is owner_conversation
+                and owner_conversation.stop_generation == owner_stop
+                and not host_stopped(host, robot_id)
+                and (session_valid is None or session_valid())
+            )
+
         # Q21: When endpoint is remote and the user clearly asks about saved local
         # memory, answer strictly from local SQLite without touching the remote API.
         if (
@@ -2453,16 +2530,15 @@ async def run_brain_turn(
             current = still_valid_local()
             if not _source_current():
                 return _settle(BrainDecision(action="silence", turn_generation=start_gen))
-            record_brief_outcome(
-                host, robot_id, turn=outcome_turn, action="speak" if current else "silence",
+            blank = BrainDecision(action="silence", turn_generation=start_gen)
+            terminal_current = await _record_terminal(
+                blank, action="speak" if current else "silence",
                 outcome="local_recall_spoken" if sent else "local_recall_suppressed",
-                revision=behavior_rev,
-                playback_confirmed=playback_confirmed,
             )
             # Retries may cross device sessions or memory revisions. Only the
             # current origin receives the private text, not the shared cache.
-            replay = _settle(BrainDecision(action="silence", turn_generation=start_gen))
-            if not current:
+            replay = _settle(blank)
+            if not current or not terminal_current or not still_valid_local():
                 return replay
             return BrainDecision(
                 action="speak",
@@ -2593,9 +2669,21 @@ async def run_brain_turn(
                 skip_expire_ideas=bool(proactive is not None and proactive.scheduled_activity),
             )
 
-        def _silence(
-            outcome: str, *, action: str = "silence",
+        def _silence_result(
             tool_results: tuple[dict[str, object], ...] = (),
+        ) -> BrainDecision:
+            return BrainDecision(
+                action="silence",
+                active_target=(
+                    turn_state.active_target if turn_state.generation == start_gen else None
+                ),
+                turn_generation=start_gen,
+                tool_results=tool_results,
+            )
+
+        async def _silence(
+            outcome: str, *, action: str = "silence",
+            projection: Callable[[], BrainDecision] | None = None,
         ) -> BrainDecision:
             if not _source_current():
                 return _settle(BrainDecision(action="silence", turn_generation=start_gen))
@@ -2606,23 +2694,15 @@ async def run_brain_turn(
                 and outcome == "silence"
                 and not executed_tools
             )
+            result = projection or _silence_result
+            resolved = result()
             if not evaluate_only and not idle_noop:
-                record_brief_outcome(
-                    host, robot_id, turn=outcome_turn, action=action,
-                    outcome=outcome, revision=behavior_rev,
-                    playback_confirmed=playback_confirmed,
-                    confirmed_style_order=style_order,
-                )
-            return _settle(BrainDecision(
-                action="silence",
-                active_target=(
-                    turn_state.active_target if turn_state.generation == start_gen else None
-                ),
-                turn_generation=start_gen,
-                tool_results=tool_results,
-            ))
+                if not await _record_terminal(resolved, action=action, outcome=outcome):
+                    return _settle(BrainDecision(action="silence", turn_generation=start_gen))
+                resolved = result()
+            return _settle(resolved)
 
-        def _visual_silence(*, submitted: bool = False) -> BrainDecision:
+        def _visual_silence_result() -> BrainDecision:
             current_rows: tuple[dict[str, object], ...] = ()
             if (
                 visual_admission and _reply_owner_current()
@@ -2637,13 +2717,16 @@ async def run_brain_turn(
                     for index, row in enumerate(tool_summaries)
                     if index not in look_summaries or look_summaries[index][1]()
                 )
-            return _silence(
+            return _silence_result(current_rows)
+
+        async def _visual_silence(*, submitted: bool = False) -> BrainDecision:
+            return await _silence(
                 "spoken" if submitted else "visual_evidence_retired",
                 action="speak" if submitted else "tool",
-                tool_results=current_rows,
+                projection=_visual_silence_result,
             )
 
-        def _recall_silence() -> BrainDecision:
+        def _recall_silence_result() -> BrainDecision:
             # The invalidated read cannot authorize a reply or renew its receipt.
             # Acknowledge unrelated completed calls without reissuing data.
             receipts = tuple(
@@ -2651,7 +2734,12 @@ async def run_brain_turn(
                 for row in tool_summaries
                 if row["name"] != "recall"
             ) if _reply_owner_current() else ()
-            return _silence("memory_evidence_retired", action="tool", tool_results=receipts)
+            return _silence_result(receipts)
+
+        async def _recall_silence() -> BrainDecision:
+            return await _silence(
+                "memory_evidence_retired", action="tool", projection=_recall_silence_result,
+            )
 
         async def _invoke_decide(*, allow_tools: bool = True) -> BrainDecision | None:
             if proactive is None:
@@ -2717,9 +2805,9 @@ async def run_brain_turn(
 
         decision = await _invoke_decide(allow_tools=max_tool_rounds > 0)
         if decision is None:
-            return _silence(state.last_initiative_suppression or "expired")
+            return await _silence(state.last_initiative_suppression or "expired")
         if turn_state.generation != start_gen:
-            return _silence("cancelled_barge_in")
+            return await _silence("cancelled_barge_in")
 
         for round_idx in range(max_tool_rounds):
             if decision.action != "tool" or not decision.tool_calls:
@@ -2729,7 +2817,7 @@ async def run_brain_turn(
                 state.last_initiative_suppression = "tool_candidate_superseded"
                 if proactive.scheduled_activity:
                     state.last_activity_decision = "defer"
-                return _silence("tool_candidate_superseded", action="tool")
+                return await _silence("tool_candidate_superseded", action="tool")
             if (
                 local_model
                 and proactive is None
@@ -2794,7 +2882,7 @@ async def run_brain_turn(
                         if _model_context_permitted()
                         else "tool_result_superseded"
                     )
-                    return _silence(state.last_initiative_suppression, action="tool")
+                    return await _silence(state.last_initiative_suppression, action="tool")
                 raise
             completed_effect = completed_effect or any(map(_completed_tool_effect, results))
             if caller_task is not None and caller_task.cancelling() > prior_cancellations:
@@ -2802,15 +2890,15 @@ async def run_brain_turn(
                 # await boundary. Retire it before propagating caller cancellation.
                 raise asyncio.CancelledError
             if not _source_current():
-                return _silence("memory_evidence_retired", action="tool")
+                return await _silence("memory_evidence_retired", action="tool")
             if turn_state.generation != start_gen:
-                return _silence("cancelled_barge_in", action="tool")
+                return await _silence("cancelled_barge_in", action="tool")
             if proactive is not None and not _model_context_permitted():
                 state.suppressed += 1
                 state.last_initiative_suppression = "tool_result_superseded"
                 if proactive.scheduled_activity:
                     state.last_activity_decision = "defer"
-                return _silence("tool_result_superseded", action="tool")
+                return await _silence("tool_result_superseded", action="tool")
             if proactive is not None:
                 # The registry refused a repeated inspection without reading
                 # the head. Finish through the loop rejection and face cue path.
@@ -2829,14 +2917,14 @@ async def run_brain_turn(
                         if _model_context_permitted()
                         else "tool_result_superseded"
                     )
-                    return _silence(state.last_initiative_suppression, action="tool")
+                    return await _silence(state.last_initiative_suppression, action="tool")
                 if (
                     state_bag["head_unreachable_seen"]
                     and (evidence is None or evidence.receipt is None)
                 ):
                     state.suppressed += 1
                     state.last_initiative_suppression = "read_only_tool_unavailable"
-                    return _silence("read_only_tool_unavailable", action="tool")
+                    return await _silence("read_only_tool_unavailable", action="tool")
             if not local_model:
                 local_recall = next(
                     (r for r in results if r.name == "recall" and r.data.get("local_reply")),
@@ -2909,16 +2997,16 @@ async def run_brain_turn(
                 allow_tools=(round_idx + 1) < max_tool_rounds,
             )
             if not _recall_current():
-                return _recall_silence()
+                return await _recall_silence()
             if decision is None:
                 if visual_admission and not _vision_current():
-                    return _visual_silence()
-                return _silence(state.last_initiative_suppression or "expired", action="tool")
+                    return await _visual_silence()
+                return await _silence(state.last_initiative_suppression or "expired", action="tool")
             if turn_state.generation != start_gen:
-                return _silence("cancelled_barge_in", action="tool")
+                return await _silence("cancelled_barge_in", action="tool")
 
             if not _vision_current():
-                return _visual_silence()
+                return await _visual_silence()
 
         if proactive is not None and not _model_context_permitted():
             if decision.action == "speak" and not evaluate_only:
@@ -2960,7 +3048,7 @@ async def run_brain_turn(
                 )
             if proactive.scheduled_activity:
                 state.last_activity_decision = "defer"
-            return _silence(state.last_initiative_suppression or "model_context_superseded")
+            return await _silence(state.last_initiative_suppression or "model_context_superseded")
 
         speak_text = decision.text.strip()
         max_chars = getattr(constraints, "max_utterance_chars", None)
@@ -3015,13 +3103,13 @@ async def run_brain_turn(
                     state.suppress_initiative("unverified_or_contradictory_battery_claim")
                     if proactive.scheduled_activity:
                         state.last_activity_decision = "defer"
-                return _silence("unverified_or_contradictory_battery_claim")
+                return await _silence("unverified_or_contradictory_battery_claim")
             if proactive_unverified_action_claim(proposed_text, has_verified_motion_receipt=False):
                 if proactive is not None:
                     state.suppress_initiative("unverified_physical_action_claim")
                     if proactive.scheduled_activity:
                         state.last_activity_decision = "defer"
-                return _silence("unverified_physical_action_claim")
+                return await _silence("unverified_physical_action_claim")
 
         if proactive is not None:
             if not (
@@ -3048,7 +3136,7 @@ async def run_brain_turn(
                 state.suppress_initiative("proactive_tool_loop_rejected")
                 if proactive.scheduled_activity:
                     state.last_activity_decision = "defer"
-                return _silence("proactive_tool_loop_rejected", action="tool")
+                return await _silence("proactive_tool_loop_rejected", action="tool")
             if decision.action != "speak":
                 host._record_non_speak_decision(
                     state,
@@ -3056,14 +3144,14 @@ async def run_brain_turn(
                     scheduled_activity=proactive.scheduled_activity,
                     context_permitted=_model_context_permitted(),
                 )
-                return _silence(
+                return await _silence(
                     "tool_only" if executed_tools else "silence",
                     action=decision.action,
                 )
             if not speak_text:
                 state.suppressed += 1
                 state.last_initiative_suppression = "model_reply_not_concise"
-                return _silence("model_reply_not_concise")
+                return await _silence("model_reply_not_concise")
             if proactive.scheduled_activity:
                 state.last_activity_decision = "speak_candidate"
             if evaluate_only:
@@ -3197,20 +3285,15 @@ async def run_brain_turn(
                 active_target=decision.active_target or active_turn.active_target,
                 turn_generation=start_gen,
             )
-            record_brief_outcome(
-                host,
-                robot_id,
-                turn=outcome_turn,
-                action=resolved.action,
+            if not await _record_terminal(
+                resolved, action=resolved.action,
                 outcome="spoken" if transmitted else "suppressed",
-                revision=behavior_rev,
-                playback_confirmed=playback_confirmed,
-                confirmed_style_order=style_order,
-            )
+            ):
+                return BrainDecision(action="silence", turn_generation=start_gen)
             return resolved
 
         if not _source_current():
-            return _silence("memory_evidence_retired")
+            return await _silence("memory_evidence_retired")
         if decision.mood and decision.mood != "none":
             cue = host._head_face_event(robot_id)
             event = model_mood_event(decision.mood)
@@ -3246,7 +3329,7 @@ async def run_brain_turn(
                 return measurements_current() and (not visual_admission or _vision_current())
 
             if not prepare_measurement_reply():
-                return _silence("unverified_or_contradictory_battery_claim")
+                return await _silence("unverified_or_contradictory_battery_claim")
             if still_valid() and admission_valid():
                 try:
                     sent = await conversation.say_proactive(
@@ -3267,11 +3350,11 @@ async def run_brain_turn(
                     if conversation.speaker_stop_unconfirmed:
                         raise
                     if not _recall_current():
-                        return _recall_silence()
+                        return await _recall_silence()
                     if owner_revoked:
-                        return _silence("interrupted", action=decision.action)
+                        return await _silence("interrupted", action=decision.action)
                     if local_speech and not _vision_current(require_freshness=False):
-                        return _visual_silence()
+                        return await _visual_silence()
                     raise
                 outcome_label = "spoken" if sent else "suppressed"
             else:
@@ -3279,17 +3362,28 @@ async def run_brain_turn(
             if local_speech and outcome_label != "spoken" and not measurements_current():
                 # Typed may survive a normal TTS outage, but must not offer an
                 # expired current measurement that was never handed off.
-                return _silence("unverified_or_contradictory_battery_claim")
+                return await _silence("unverified_or_contradictory_battery_claim")
         elif executed_tools:
             outcome_label = "tool_only"
         if not _reply_owner_current():
-            return _silence("interrupted", action=decision.action)
+            return await _silence("interrupted", action=decision.action)
         if not _recall_current():
-            return _recall_silence()
+            return await _recall_silence()
         if local_reply_grant is not None:
             # A remote planner selected recall. Only this caller may receive the local answer.
-            replay = _silence(outcome_label, action=decision.action)
-            if outcome_label == "spoken" and local_reply_grant() and _vision_current():
+            replay = _silence_result()
+            terminal_current = (
+                await _record_terminal(replay, action=decision.action, outcome=outcome_label)
+                if not evaluate_only else _reply_owner_current()
+            )
+            replay = _settle(
+                _silence_result() if terminal_current
+                else BrainDecision(action="silence", turn_generation=start_gen),
+            )
+            if (
+                terminal_current and outcome_label == "spoken"
+                and local_reply_grant() and _recall_current() and _vision_current()
+            ):
                 receipts = tuple(
                     {key: row[key] for key in ("call_id", "name", "ok", "status")}
                     for row in tool_summaries
@@ -3304,17 +3398,13 @@ async def run_brain_turn(
             if outcome_label == "spoken" and speak_text:
                 _append_conversation_history(host, robot_id, role="assistant", text=speak_text)
         if not _vision_current():
-            return _visual_silence(submitted=outcome_label == "spoken")
+            return await _visual_silence(submitted=outcome_label == "spoken")
         if decision.active_target is not None and (
             planning_target_ref is None or planning_target_ref.text != decision.active_target
         ):
             planning_target_ref = TargetReference(decision.active_target, turn_event_id)
         final_target = planning_target_ref.text if planning_target_ref is not None else None
         turn_state.set_active_target(start_gen, planning_target_ref)
-        if claim_receipts is not None and claim_receipts[0] and not required_claims:
-            # The truthful limitation does not re-export an expired numerical
-            # fact as current. Keep the original acquisition records intact.
-            tool_summaries = _project_current_aux_summaries(robot_id, tool_summaries)
         resolved = BrainDecision(
             action=decision.action,
             text=speak_text,
@@ -3324,18 +3414,34 @@ async def run_brain_turn(
             turn_generation=start_gen,
             tool_results=tuple(dict(item) for item in tool_summaries),
         )
-        record_brief_outcome(
-            host, robot_id, turn=outcome_turn, action=resolved.action,
-            outcome=outcome_label, revision=behavior_rev,
-            playback_confirmed=playback_confirmed,
-            confirmed_style_order=style_order,
-        )
+        if not await _record_terminal(resolved, action=resolved.action, outcome=outcome_label):
+            return _settle(BrainDecision(action="silence", turn_generation=start_gen))
+        # Reproject outward authority after the log wait without a second
+        # outcome, another action, or a new write to history/target state.
+        if claim_receipts is not None and claim_receipts[0] and not required_claims:
+            # The truthful limitation must not re-export any expired sibling
+            # field as current after the terminal wait. Keep the acquisition intact.
+            tool_summaries = _project_current_aux_summaries(robot_id, tool_summaries)
+            resolved = replace(resolved, tool_results=tuple(tool_summaries))
+        if not _recall_current():
+            return _settle(_recall_silence_result())
+        if not _vision_current():
+            return _settle(_visual_silence_result())
+        if local_speech and outcome_label != "spoken" and not measurements_current():
+            return _settle(BrainDecision(action="silence", turn_generation=start_gen))
         return _settle(resolved)
     except BaseException as exc:
         retired = _retired_reply()
         if retired is not None:
             # The owner may have retired before any turn was accepted.
             _store_completed_turn(completed_map, robot_id, explicit_event_id, retired)
+        elif prepared_terminal is not None:
+            # A completed response/effect may outlive its canceled waiter in the
+            # existing memory worker. Never replay it or publish private data.
+            blank = BrainDecision(
+                action="silence", turn_generation=prepared_terminal.turn_generation,
+            )
+            _settle(blank)
         elif completed_effect:
             # The model or delivery may fail after a real tool effect completed.
             # Keep the event settled; a retry must not repeat that effect.
@@ -3354,9 +3460,7 @@ async def run_brain_turn(
             _release_turn_settlement(inflight_map, inflight_key, owned_settlement)
         if start_gen is not None:
             turn_state.finish(start_gen)
-        if bid_id is not None and not transmitted:
-            host.proactive_bids.cancel_neutral(bid_id, reason="not_transmitted")
-            host._bid_fences.pop(bid_id, None)
+        _retire_unsent_bid()
 
 
 @dataclass(frozen=True, slots=True)

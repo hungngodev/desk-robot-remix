@@ -11,6 +11,10 @@ from dataclasses import dataclass
 from threading import BoundedSemaphore, Lock
 from typing import Literal
 
+# Internal source for the admitted human-directed turn's terminal diagnostic.
+# It shares the existing optional executor, never the required mutation reserve.
+DIRECTED_TERMINAL_SOURCE = "human_directed_terminal"
+
 
 class MemoryWriteBackpressure(RuntimeError):
     """Optional memory admission exhausted; no transaction was submitted."""
@@ -153,7 +157,7 @@ class MemoryAdmissionController:
         self._clock = clock
         self._lock = Lock()
         self._sealed = False
-        self._optional_in_flight: dict[str, int] = {}
+        self._optional_in_flight: dict[tuple[str, bool], int] = {}
         self._coalesce_slots: dict[tuple[str, str, str, int], _CoalescedSlot] = {}
         self._pending_futures: set[Future[object]] = set()
         self._required_receipts: dict[tuple[str, str], MemoryCommitReceipt] = {}
@@ -192,6 +196,11 @@ class MemoryAdmissionController:
         coalescable: bool = True,
     ) -> MemoryCommitReceipt:
         key = (robot_id, source, kind, consent_epoch)
+        directed_terminal = source == DIRECTED_TERMINAL_SOURCE
+        if directed_terminal and coalescable:
+            raise ValueError("Directed terminal diagnostics cannot be coalesced")
+        quota_key = (robot_id, directed_terminal)
+        quota_limit = 1 if directed_terminal else self._per_robot_optional_limit
         now = self._clock()
         slot: _CoalescedSlot | None = None
         with self._lock:
@@ -217,7 +226,7 @@ class MemoryAdmissionController:
                     coalesced=True,
                     observed_at=observed_at,
                 )
-            if self._optional_in_flight.get(robot_id, 0) >= self._per_robot_optional_limit:
+            if self._optional_in_flight.get(quota_key, 0) >= quota_limit:
                 self.dropped_optional_counts[robot_id] = (
                     self.dropped_optional_counts.get(robot_id, 0) + 1
                 )
@@ -227,7 +236,7 @@ class MemoryAdmissionController:
                     self.dropped_optional_counts.get(robot_id, 0) + 1
                 )
                 raise MemoryWriteBackpressure("Global optional memory capacity busy")
-            self._optional_in_flight[robot_id] = self._optional_in_flight.get(robot_id, 0) + 1
+            self._optional_in_flight[quota_key] = self._optional_in_flight.get(quota_key, 0) + 1
             if coalescable:
                 slot = _CoalescedSlot(observed_at=observed_at, write=write)
                 self._coalesce_slots[key] = slot
@@ -257,12 +266,14 @@ class MemoryAdmissionController:
             with self._lock:
                 if done is not None:
                     self._pending_futures.discard(done)
-                self._optional_in_flight[robot_id] = max(
-                    0, self._optional_in_flight.get(robot_id, 1) - 1
-                )
+                remaining = self._optional_in_flight[quota_key] - 1
+                if remaining:
+                    self._optional_in_flight[quota_key] = remaining
+                else:
+                    del self._optional_in_flight[quota_key]
                 if slot is not None and self._coalesce_slots.get(key) is slot:
                     del self._coalesce_slots[key]
-            self._optional_slots.release()
+                self._optional_slots.release()
 
         try:
             with self._lock:

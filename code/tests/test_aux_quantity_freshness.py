@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import threading
 import wave
 from io import BytesIO
 
@@ -354,4 +355,214 @@ async def test_actual_native_quantity_admission_and_receipt(
             await asyncio.gather(
                 *(t for t in (owner, pending_clip) if t is not None), return_exceptions=True
             )
+            await voice.close()
+
+
+@pytest.mark.parametrize(
+    ("stage", "hold", "expect_take", "typed_available"),
+    [("taken", 1.04, True, True), ("outage", 0.02, False, True), ("outage", 0.56, False, False)],
+    ids=[
+        "both-expired-after-owned-take",
+        "fresh-typed-fallback",
+        "expired-typed-after-record-wait",
+    ],
+)
+async def test_mixed_readonly_aux_terminal_wait_keeps_only_current_outward_authority(
+    tmp_path,
+    monkeypatch,
+    stage,
+    hold,
+    expect_take,
+    typed_available,
+):
+    TEXT = "The battery is at 82 percent. Humidity is 44 percent."
+    op, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    cfg = _make_settings(tmp_path)
+    cfg.pet_autostart_enabled = False
+    cfg.camera_enabled = False
+    app = create_app(cfg)
+    entered = asyncio.Event()
+    clips = asyncio.Queue()
+    reads, receipts, admitted, handed, model_calls = [], [], [], [], []
+    wav = BytesIO()
+    with wave.open(wav, "wb") as w:
+        w.setparams((1, 2, 16000, 0, "NONE", ""))
+        w.writeframes(bytes(320))
+
+    def ages():
+        (receipt,) = receipts
+        (original,) = reads
+        return clock_ages(rt, receipt, original)
+
+    async def provider(request):
+        data = json.loads(request.content)
+        if request.url.path == "/v1/audio/speech":
+            assert data["input"] == TEXT
+            admitted.append(ages())
+            entered.set()
+            return (
+                httpx.Response(503)
+                if stage == "outage"
+                else httpx.Response(200, content=wav.getvalue())
+            )
+        assert request.url.path == "/api/chat" and request.url.host == "127.0.0.1"
+        ctx = json.loads(data["messages"][-1]["content"])
+        model_calls.append(ctx)
+        assert ctx["role"] == "human"
+        if not ctx.get("tool_results"):
+            return httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "mixed-aux-single-read",
+                                "function": {
+                                    "name": "inspect",
+                                    "arguments": {"target": "aux_status"},
+                                },
+                            }
+                        ],
+                    }
+                },
+            )
+        (row,) = ctx["tool_results"]
+        assert row["ok"] and row["call_id"] == "mixed-aux-single-read"
+        receipt = row["data"]
+        assert receipt["source"] == "virtual_read_only_aux_status"
+        assert receipt["data"]["fuel_gauge"]["soc_centi"] == 8200
+        assert receipt["data"]["sht41"]["rh_centi"] == 4400
+        assert receipt["verified_motion"] is False
+        receipts.append(receipt)
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "action": "speak",
+                            "text": TEXT,
+                        }
+                    )
+                }
+            },
+        )
+
+    def send(command):
+        if command["op"] == "play":
+            handed.append(ages())
+            clips.put_nowait(command)
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.MockTransport(provider), trust_env=False) as model,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app),
+            base_url="http://127.0.0.1",
+            headers={"Authorization": "Bearer " + op},
+            trust_env=False,
+        ) as user,
+    ):
+        rt = app.state.runtime
+        rt.conversation.chat.client = rt.conversation.speaker.client = model
+        head = rt.device_sessions.current(RID).head
+        read = head.aux_status
+
+        async def record_actual():
+            sample = await read()
+            reads.append(sample)
+            return sample
+
+        monkeypatch.setattr(head, "aux_status", record_actual)
+        voice = MacVoice(rt, send)
+        voice.attach()
+        await voice.event(
+            {
+                "event": "mic",
+                "status": "listening",
+                "epoch": rt.virtual_media.status(RID)["mic_epoch"],
+            }
+        )
+        owner = asyncio.create_task(
+            user.post(
+                API + "/turn",
+                json={
+                    "event_id": "mixed-native-quantity",
+                    "text": "What are the current measured battery and humidity?",
+                },
+            )
+        )
+        pending_clip = asyncio.create_task(clips.get())
+        own_id = None
+        record_ready, record_release = threading.Event(), threading.Event()
+        record = rt.memory.record_outcome
+        recorded = []
+        owner_thread = threading.get_ident()
+
+        def held_record(*args, **kwargs):
+            if kwargs.get("event_id") == "mixed-native-quantity":
+                assert owner_thread != threading.get_ident()
+                recorded.append(kwargs["outcome"])
+                record_ready.set()
+                assert record_release.wait(5)
+            return record(*args, **kwargs)
+
+        monkeypatch.setattr(rt.memory, "record_outcome", held_record)
+        try:
+            await asyncio.wait_for(entered.wait(), 4)
+            assert len(admitted) == 1 and admitted[0][0] < 0.5 and admitted[0][1] < 1
+            if stage == "taken":
+                command = await asyncio.wait_for(pending_clip, 3)
+                assert len(handed) == 1 and handed[0][0] < 0.5 and handed[0][1] < 1
+                speaker = rt.conversation.speaker
+                assert speaker.playback_key(RID) == command["id"]
+                own_id = speaker.last_playback_receipt_for(RID).utterance_id
+                await voice.event({"event": "ended", "id": command["id"], "played": True})
+            assert await asyncio.to_thread(record_ready.wait, 3)
+            assert not owner.done()
+            await asyncio.sleep(hold)
+            before_release = ages()
+            assert (before_release[0] < 0.5) is (hold < 0.5)
+            if stage == "taken":
+                assert before_release[1] >= 1
+            else:
+                assert before_release[1] < 1 and not handed
+            record_release.set()
+            result = (await asyncio.wait_for(owner, 4)).raise_for_status().json()
+            observed_take = bool(handed)
+            if observed_take:
+                assert own_id and rt.conversation.speaker.last_playback_confirmed_for(
+                    RID,
+                    utterance_id=own_id,
+                )
+            else:
+                assert not rt.conversation.speaker.last_playback_confirmed_for(RID)
+            assert len(reads) == len(receipts) == 1 and len(model_calls) == 2
+            assert not result["motor_authorized"] and not rt.coordinator.has_motion_authority(RID)
+            (stored,) = [
+                row
+                for row in rt.memory.list_outcomes(RID)
+                if row.event_id == "mixed-native-quantity"
+            ]
+            # Typed fallback after a real TTS outage is not a native playback.
+            assert (stored.outcome == "spoken_confirmed") is observed_take
+            if stage == "outage":
+                assert stored.chosen_action == "speak" and stored.outcome == "suppressed"
+            assert recorded == [stored.outcome]
+            assert observed_take is expect_take
+            assert result["action"] == ("speak" if typed_available else "silence")
+            assert result["text"] == (TEXT if typed_available else "")
+            if expect_take:
+                assert handed[0][0] < 0.5 and handed[0][1] < 1
+            # Actual acquired historical receipt remains intact on successful reply.
+            if typed_available:
+                assert result["tool_results"][0]["data"] == receipts[0]
+        finally:
+            record_release.set()
+            for task in (owner, pending_clip):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(owner, pending_clip, return_exceptions=True)
             await voice.close()

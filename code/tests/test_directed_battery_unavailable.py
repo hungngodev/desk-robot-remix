@@ -5,6 +5,9 @@ Actual virtual sensor and correlated inert Mac audio handoff, not hardware.
 
 import asyncio
 import json
+import sqlite3
+import threading
+import time
 import wave
 from io import BytesIO
 
@@ -245,5 +248,128 @@ async def test_actual_directed_battery_expiry_reply(tmp_path, monkeypatch, case)
         finally:
             if pending is not None and not pending.done():
                 await asyncio.gather(pending, return_exceptions=True)
+            await asyncio.gather(*acks, return_exceptions=True)
+            await voice.close()
+
+
+@pytest.mark.parametrize("locked", [False, True])
+async def test_battery_limitation_reprojects_independent_original_aux_after_terminal(
+    tmp_path, monkeypatch, locked,
+):
+    op, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    cfg = _make_settings(tmp_path)
+    cfg.pet_autostart_enabled = False
+    cfg.camera_enabled = False
+    original, receipts, model_calls, synths, clips, acks, recorder_ages = [], [], [], [], [], [], []
+    acquired, released = threading.Event(), threading.Event()
+    errors = []
+    writer = None
+    wav = BytesIO()
+    with wave.open(wav, "wb") as stream:
+        stream.setparams((1, 2, 16000, 0, "NONE", ""))
+        stream.writeframes(bytes(320))
+
+    def ages():
+        return clock_ages(rt, receipts[0], original[0])
+
+    def hold_sql():
+        try:
+            with sqlite3.connect(rt.memory.root / f"{RID}.sqlite3", timeout=2.0) as db:
+                db.execute("BEGIN IMMEDIATE")
+                acquired.set()
+                time.sleep(0.72)
+                db.rollback()
+        except BaseException as exc:
+            errors.append(exc)
+            acquired.set()
+        finally:
+            released.set()
+
+    async def provider(request):
+        nonlocal writer
+        payload = json.loads(request.content)
+        if request.url.path == "/v1/audio/speech":
+            synths.append((payload["input"], ages()))
+            return httpx.Response(200, content=wav.getvalue())
+        assert request.url.path == "/api/chat"
+        context = json.loads(payload["messages"][-1]["content"])
+        model_calls.append(context)
+        if not context.get("tool_results"):
+            assert context["text"] == "What is the current battery percentage?"
+            return tool_call("battery", "aux_status")
+        row, = context["tool_results"]
+        assert row["ok"] and row["data"]["source"] == "virtual_read_only_aux_status"
+        receipts.append(row["data"])
+        assert receipts[0]["data"]["fuel_gauge"]["soc_centi"] == 8200
+        assert receipts[0]["data"]["sht41"]["rh_centi"] == 4400
+        await asyncio.sleep(0.52)
+        if locked:
+            writer = threading.Thread(target=hold_sql, daemon=True)
+            writer.start()
+            assert await asyncio.to_thread(acquired.wait, 2.0)
+            assert not errors and not released.is_set()
+        assert ages()[0] >= 0.5 and ages()[1] < 1.0
+        return answer("speak", "The battery is at 82 percent.")
+
+    def send(command):
+        if command["op"] == "play":
+            clips.append((command["id"], ages()))
+            acks.append(asyncio.create_task(voice.event(
+                {"event": "ended", "id": command["id"], "played": True},
+            )))
+
+    async with _open_app(create_app(cfg)) as (rt, client), httpx.AsyncClient(
+        transport=httpx.MockTransport(provider), trust_env=False,
+    ) as mock:
+        rt.conversation.chat.client = rt.conversation.speaker.client = mock
+        head = rt.device_sessions.current(RID).head
+        real_read = head.aux_status
+        real_record = rt.memory.record_outcome
+
+        async def read():
+            raw = await real_read()
+            original.append(raw)
+            return raw
+
+        def record(robot, **kwargs):
+            if kwargs.get("event_id") == "battery-terminal-age":
+                recorder_ages.append((ages(), released.is_set()))
+                result = real_record(robot, **kwargs)
+                recorder_ages.append((ages(), released.is_set()))
+                return result
+            return real_record(robot, **kwargs)
+
+        monkeypatch.setattr(head, "aux_status", read)
+        monkeypatch.setattr(rt.memory, "record_outcome", record)
+        voice = MacVoice(rt, send)
+        voice.attach()
+        try:
+            reply = (await client.post(
+                API + "/turn", headers={"Authorization": "Bearer " + op},
+                json={
+                    "event_id": "battery-terminal-age",
+                    "text": "What is the current battery percentage?",
+                },
+            )).raise_for_status().json()
+            assert reply["action"] == "speak" and reply["text"] == "No current battery reading."
+            assert not reply["motor_authorized"]
+            assert len(original) == len(receipts) == len(synths) == len(clips) == 1
+            assert len(model_calls) == 2 and len(recorder_ages) == 2
+            assert rt.conversation.speaker.last_playback_receipt_for(RID).confirmed
+            assert 0.5 <= recorder_ages[0][0][0] and recorder_ages[0][0][1] < 1.0
+            assert (recorder_ages[1][0][1] >= 1.0) is locked
+            row, = reply["tool_results"]
+            assert "fuel_gauge" not in row["data"]["data"]
+            # Original acquired evidence is not mutated or refreshed.
+            assert receipts[0]["data"]["fuel_gauge"]["soc_centi"] == 8200
+            assert receipts[0]["data"]["sht41"]["rh_centi"] == 4400
+            data = row["data"]["data"]
+            print("battery limitation original clocks", locked, recorder_ages, data)
+            assert ("sht41" in data) is not locked
+        finally:
+            if writer is not None:
+                await asyncio.to_thread(writer.join, 2.0)
+                assert not writer.is_alive() and not errors
             await asyncio.gather(*acks, return_exceptions=True)
             await voice.close()
