@@ -78,6 +78,8 @@ def _line(item, scope, need, offer):
     stock = _count(role, item.get("reported_owned_total", 0), 0)
     ordered = _count(role, item.get("ordered_unreceived_total", 0), 0)
     paid = _usd(role, item["prior_paid_usd"]) if "prior_paid_usd" in item else Decimal(0)
+    if ordered and not paid:
+        raise ValueError(f"{role}: reconcile the prior payment for undelivered units")
     if role == "xiao_sense" and (paid != Decimal("13.67") or stock + ordered != 1):
         raise ValueError("xiao_sense: reconcile prior payment before changing this order")
     missing = _count(role, need) - stock - ordered
@@ -91,6 +93,34 @@ def _line(item, scope, need, offer):
         return Line(role, name, scope, need, 0, None, paid, action)
     order, cost, source, seller = _listing(role, offer, missing)
     return Line(role, name, scope, need, order, cost, paid, source, seller, offer["sku"])
+
+
+def _check_wiring(plan, by_role):
+    """Check installed quantities before crediting stock, packs or bundled parts."""
+    def require(quantity, *roles):
+        for role in roles:
+            if role not in by_role or by_role[role].need != quantity:
+                raise ValueError(f"{role}: selected wiring requires {quantity} per unit")
+
+    bus = plan["bus"]
+    require(1, "xiao_sense", "max30102", "touch_electrodes", "ads1115",
+            "fsr_divider_belly_ain0", "fsr_divider_jaw_ain1", "rgb_carrier")
+    require(2, "i2c_mux", "stepper", "uln2003", "mg90s", "fsr")
+    require(len(bus["mux_ranges"]["channels"]), "cliff_obstacle")
+    # The NC bumper loop and independent dock seat inputs use the same switch
+    # SKU, but each requires its own pair. Both emitter branches need drivers.
+    require(2, "bumper", "dock_seat_switches", "dock_spring_contacts", "dock_contact_targets",
+            "dock_ir_receivers", "dock_ir_emitter_channels", "dock_ir_transistor_channels",
+            "emitter_carrier")
+    require(1, "dock_contacts", "dock_fixture", "dock_p1j_dc_harness", "assembly",
+            "room_ext_3v3_regulator", "room_power_branch_parts", "room_ventilated_enclosure")
+    require(1, "ina226", "pack_shunt", "cap_power", "switch_power", "bq24075_charger_candidate",
+            "protected_ntc_pack", "boost_5v_candidate", "amp_vin_branch_leads_connector",
+            "amp_vin_branch_protection", "amp_local_decoupling", "haptic_driver")
+    paths = plan["actuator_reset_bias_profiles"]["stepper"]["paths"]
+    # Separate GPIO35 pull-up and haptic trigger pulldown in addition to the actuators.
+    require(sum(path["per_robot_qty"] for path in paths) + 2, "bias_10k")
+    require(3, "bypass_100nf")  # amplifier, one-shot and RGB buffer
 
 
 def project(plan) -> list[Line]:
@@ -166,6 +196,7 @@ def project(plan) -> list[Line]:
     if len({row.role for row in rows}) != len(rows):
         raise ValueError("Duplicate subcomponent charge")
     by_role = {row.role: row for row in rows}
+    _check_wiring(plan, by_role)
     # A kit price includes the advertised magnet only for a newly ordered kit.
     # Reused boards provide no assurance that the magnet was retained.
     kits = next(p for p in parts if p["id"] == "encoder_magnets")["kit_bundled_candidates"]

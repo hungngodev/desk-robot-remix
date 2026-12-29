@@ -139,6 +139,51 @@ def test_reject_missing_scope_or_layering_a_second_gauge(plan):
         pip_cart.project(plan)
 
 
+@pytest.mark.parametrize(("assembly", "component"), [
+    ("dock_contacts", "dock_seat_switches"),
+    ("fsr", "fsr_divider_jaw_ain1"),
+    ("switch_power", "bias_10k"),
+    ("shared_room_controller", "room_ext_3v3_regulator"),
+    ("dock_ir_transistor_channels", "emitter_carrier"),
+])
+def test_missing_wiring_cannot_reduce_the_basket(plan, assembly, component):
+    parents = plan["parts"] + plan["linked_subassemblies"]
+    parent = next(p for p in parents if p["id"] == assembly)
+    children = parent["order_review"]["required_subcomponents"]
+    children.remove(next(p for p in children if p["id"] == component))
+    with pytest.raises(ValueError, match=component):
+        pip_cart.checkout_template(plan)
+
+
+@pytest.mark.parametrize(("role", "quantity"), [
+    ("i2c_mux", 1), ("cliff_obstacle", 7), ("bumper", 1), ("mg90s", 1),
+])
+def test_reject_quantity_below_the_wired_requirement(plan, role, quantity):
+    next(p for p in plan["parts"] if p["id"] == role)["per_robot"] = quantity
+    with pytest.raises(ValueError, match=role):
+        pip_cart.render(plan)
+
+
+def test_renaming_the_paid_bundle_cannot_erase_the_receipt(plan):
+    sense = next(p for p in plan["parts"] if p["id"] == "xiao_sense")
+    sense.update(id="replacement", reported_owned_total=1, ordered_unreceived_total=0)
+    del sense["prior_paid_usd"]
+    with pytest.raises(ValueError, match="xiao_sense"):
+        pip_cart.render(plan)
+
+
+def test_partial_order_requires_its_paid_total_and_prices_only_the_balance(plan):
+    sensors = next(p for p in plan["parts"] if p["id"] == "cliff_obstacle")
+    sensors["ordered_unreceived_total"] = 2
+    with pytest.raises(ValueError, match="cliff_obstacle"):
+        pip_cart.project(plan)
+    sensors["prior_paid_usd"] = "2.99"
+    row = next(row for row in pip_cart.project(plan) if row.role == "cliff_obstacle")
+    assert row.order == 6 and row.cost == Decimal("8.97")
+    assert row.paid == Decimal("2.99")
+    assert "$302.20 accounted for" in pip_cart.render(plan)
+
+
 def test_seller_minima_hold_when_stock_covers_part_of_a_pack(plan):
     sensors = next(p for p in plan["parts"] if p["id"] == "cliff_obstacle")
     sensors["reported_owned_total"] = 3
