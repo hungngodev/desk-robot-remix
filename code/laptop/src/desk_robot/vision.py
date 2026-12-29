@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from typing import Callable, Protocol, TypeGuard
+from typing import Callable, Literal, Protocol, TypeGuard
 
 from PIL import Image
 
@@ -567,6 +567,8 @@ class SceneChange:
     kind: str
     description: str
     confidence: float
+    sighting: Literal["discovery", "demonstration", "depiction", "ambiguous"] | None = None
+    subject: str | None = None
 
 
 VISION_ABSTENTION = "I can't tell from my camera right now."
@@ -638,7 +640,13 @@ class OllamaScene:
             "Return ONLY JSON with notable (boolean), kind (one of person, hand, "
             "key, candy, object, scene, none), description (a short truthful "
             "description of what visibly CHANGED, max 180 characters), "
-            "confidence (number 0 to 1). Say notable=false when unsure, "
+            "confidence (number 0 to 1), sighting (discovery only for one clearly "
+            "distinguishable physical object newly visible in the newer frame, "
+            "demonstration for an example being shown, depiction for a photo, "
+            "drawing or screen, ambiguous for lookalikes or multiple candidates, "
+            "otherwise null), subject (copy the exact object phrase and its visible "
+            "attributes from description, excluding nearby objects, or null). "
+            "Never infer ownership. Say notable=false when unsure, "
             "only brightness changed, the view is blurred or obscured, "
             "or no visible real event. Do not "
             "guess a person's identity, location, emotions or intent. "
@@ -659,7 +667,14 @@ class OllamaScene:
             or not 0.8 <= confidence <= 1
         ):
             return None
-        return SceneChange(kind, summary.strip(), float(confidence))
+        sighting, subject = value.get("sighting"), value.get("subject")
+        if sighting not in ("discovery", "demonstration", "depiction", "ambiguous"):
+            sighting = None
+        if not valid_visual_text(subject, 1, 120) or subject not in summary:
+            subject = None
+            if sighting == "discovery":
+                sighting = None
+        return SceneChange(kind, summary.strip(), float(confidence), sighting, subject)
 
     @staticmethod
     def _require_admission(admit: Callable[[], bool] | None) -> None:

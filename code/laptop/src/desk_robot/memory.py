@@ -97,6 +97,55 @@ def _reminder_trigger_kinds(source: str | None, kind: str, camera: bool) -> set[
     return {"virtual"} if source == "virtual" else generic | {kind}
 
 
+_POSSESSIVE_RE = re.compile(r"\b(?:my|mine|our|ours|your|yours|his|her|hers|their|theirs)\b|'s\b")
+
+
+def visual_trigger_terms(query: str) -> frozenset[str]:
+    """Preserve all object qualifiers, including ownership, across tool paraphrases."""
+    return intent_tokens(query) - {"a", "an", "the"}
+
+
+@dataclass(frozen=True, slots=True)
+class _ReminderEvidence:
+    kinds: frozenset[str]
+    terms: frozenset[str]
+
+    def matches(self, kind: str, query: str) -> bool:
+        if kind.casefold() not in self.kinds:
+            return False
+        if "visual" in self.kinds:
+            # Only the requester can refine an ownership requirement to
+            # observable details with a directed edit of the trigger.
+            if _POSSESSIVE_RE.search(query.casefold().replace("\u2019", "'")):
+                return False
+            terms = visual_trigger_terms(query)
+        else:
+            terms = intent_tokens(query)
+        return bool(terms and terms.issubset(self.terms))
+
+
+def _reminder_evidence(
+    source: str | None, kind: str, camera: bool, summary: str, discovery_subject: str | None,
+) -> _ReminderEvidence | None:
+    """Use identical subject-scoped evidence at insertion and claim."""
+    kinds = _reminder_trigger_kinds(source, kind, camera)
+    normalized = unicodedata.normalize("NFC", summary).casefold().replace("\u2019", "'")
+    if not kinds or _NEGATED_CUE_RE.search(normalized):
+        return None
+    if source == "head" and camera:
+        # A comparison can describe a single newly visible thing. Other
+        # objects mentioned in the caption and inferred owners are unverified.
+        if (
+            kind in ("hand", "person") or _POSSESSIVE_RE.search(normalized)
+            or type(discovery_subject) is not str or not discovery_subject
+            or discovery_subject not in summary
+            or not intent_tokens(discovery_subject).issubset(intent_tokens(summary))
+        ):
+            return None
+        summary = discovery_subject
+    return _ReminderEvidence(frozenset(kinds), intent_tokens(summary))
+
+
 # Submitted speech remains an outcome diagnostic, not proof of playback.
 CONFIRMED_SPEECH_OUTCOMES = {
     "spoken": "spoken_confirmed",
@@ -1185,7 +1234,10 @@ class MemoryStore:
         )
         # Old camera receipts alone cannot distinguish a virtual scene from
         # a physical one. Keep those episodes readable with no inferred origin.
-        if "reminder_source" not in {row[1] for row in db.execute("PRAGMA table_info(memories)")}:
+        columns = {row[1] for row in db.execute("PRAGMA table_info(memories)")}
+        if "discovery_subject" not in columns:
+            db.execute("ALTER TABLE memories ADD COLUMN discovery_subject TEXT")
+        if "reminder_source" not in columns:
             db.execute(
                 """ALTER TABLE memories ADD COLUMN reminder_source TEXT
                    CHECK(reminder_source IN ('head','virtual','external_sound_report'))"""
@@ -1877,12 +1929,14 @@ class MemoryStore:
         confidence: float = 1.0,
         camera_provenance: CameraProvenance | None = None,
         cue_source: str | None | EllipsisType = ...,
+        discovery_subject: str | None = None,
     ) -> StoredObservation | None:
         """Retain an automatic eyewitness with exactly the eligible revisions at INSERT."""
         return self._retain_episode(
             robot_id, event_id, summary, kind=kind, source_robot=robot_id,
             witnessed=True, observed_at=observed_at, confidence=confidence,
             camera_provenance=camera_provenance, cue_source=cue_source,
+            discovery_subject=discovery_subject,
         )
 
     def _retain_episode(
@@ -1903,6 +1957,7 @@ class MemoryStore:
         insert_token: str | None = None,
         can_commit: Callable[[], bool] | None = None,
         cue_source: str | None | EllipsisType = ...,
+        discovery_subject: str | None = None,
     ) -> StoredObservation | None:
         """Shared validation and one transaction for every actual episode insert."""
         if (type(robot_id) is not str or type(source_robot) is not str
@@ -1995,16 +2050,22 @@ class MemoryStore:
             if self._source_event_replay_fenced(db, event_id):
                 return None
             reminder_source = _reminder_source(cue_source)
+            if (
+                reminder_source != "head" or camera_provenance is None
+                or type(discovery_subject) is not str or len(discovery_subject) > 120
+                or discovery_subject not in summary.strip()
+            ):
+                discovery_subject = None
             cursor = db.execute(
                 """INSERT OR IGNORE INTO memories
                    (event_id,source_robot,witnessed,kind,summary,observed_at,confidence,
                     relay_token,operator_edited,native_heard_turn,last_access_at,access_count,
-                    reminder_source)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,1,?)""",
+                    reminder_source,discovery_subject)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,1,?,?)""",
                 (
                     event_id, source_robot, int(witnessed), kind, summary.strip(),
                     float(when), float(confidence), relay_token, int(relay_operator_edited),
-                    native_heard_turn, float(when), reminder_source,
+                    native_heard_turn, float(when), reminder_source, discovery_subject,
                 ),
             )
             # Keep a bounded episodic store; rich long term semantic memory can
@@ -2047,8 +2108,10 @@ class MemoryStore:
                 db, robot_id, event_id,
             ) == (summary.strip(), 0):
                 matched = self._eligible_standing_intents(
-                    db, robot_id, summary,
-                    _reminder_trigger_kinds(reminder_source, kind, camera_provenance is not None),
+                    db, robot_id, _reminder_evidence(
+                        reminder_source, kind, camera_provenance is not None,
+                        summary.strip(), discovery_subject,
+                    ),
                 )
             return StoredObservation(event_id, matched)
 
@@ -2578,7 +2641,8 @@ class MemoryStore:
             # source, firsthand/peer attribution, kind, time and confidence stay
             # immutable, and the existing FTS UPDATE trigger refreshes search.
             return db.execute(
-                "UPDATE memories SET summary=?,relay_token=NULL,operator_edited=1 "
+                "UPDATE memories SET summary=?,relay_token=NULL,operator_edited=1,"
+                "discovery_subject=NULL "
                 "WHERE event_id=?",
                 (clean, event_id),
             ).rowcount == 1
@@ -3292,13 +3356,9 @@ class MemoryStore:
         return None
 
     def _eligible_standing_intents(
-        self, db: sqlite3.Connection, robot_id: str, summary: str, trigger_kinds: set[str],
+        self, db: sqlite3.Connection, robot_id: str, evidence: _ReminderEvidence | None,
     ) -> tuple[StandingIntent, ...]:
-        if not trigger_kinds:
-            return ()
-        tokens = intent_tokens(summary)
-        normalized = unicodedata.normalize("NFC", summary).casefold().replace("\u2019", "'")
-        if not tokens or _NEGATED_CUE_RE.search(normalized):
+        if evidence is None:
             return ()
         rows = db.execute(
             f"""SELECT {self._INTENT_COLUMNS} FROM standing_intents
@@ -3311,11 +3371,7 @@ class MemoryStore:
         matched = []
         for row in rows:
             intent = self._intent_from_row(row)
-            if (
-                intent.trigger_kind.casefold() in trigger_kinds
-                and (query := intent_tokens(intent.trigger_query))
-                and query.issubset(tokens)
-            ):
+            if evidence.matches(intent.trigger_kind, intent.trigger_query):
                 matched.append(intent)
         return tuple(matched)
 
@@ -3378,17 +3434,20 @@ class MemoryStore:
                 # generation. Never adopt a later revision as that observation.
                 if self._witnessed_episode_revision_tx(db, robot_id, event_id) != (summary, 0):
                     return None
-                evidence = db.execute(
-                    """SELECT m.reminder_source, m.kind, c.event_id IS NOT NULL, i.trigger_kind
+                row = db.execute(
+                    """SELECT m.reminder_source, m.kind, c.event_id IS NOT NULL,
+                              m.discovery_subject, i.trigger_kind, i.trigger_query
                        FROM memories AS m
                        LEFT JOIN camera_provenance AS c ON c.event_id=m.event_id
                        JOIN standing_intents AS i ON i.robot_id=? AND i.id=?
                        WHERE m.event_id=?""",
                     (robot_id, intent_id, event_id),
                 ).fetchone()
-                if evidence is None or evidence[3].casefold() not in _reminder_trigger_kinds(
-                    evidence[0], evidence[1], bool(evidence[2]),
-                ):
+                if row is None:
+                    return None
+                origin, kind, camera, subject, trigger, query = row
+                evidence = _reminder_evidence(origin, kind, bool(camera), summary, subject)
+                if evidence is None or not evidence.matches(trigger, query):
                     return None
             cursor = db.execute(sql, params)
             if cursor.rowcount != 1:

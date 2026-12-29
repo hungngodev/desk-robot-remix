@@ -615,12 +615,17 @@ def build_working_context(
                 source_category = "physical_sensor_event"
             else:
                 source_category = "camera_model_assessment"
-            raw["event"] = {
+            event: dict[str, object] = {
                 "kind": change.kind,
                 "source_category": source_category,
                 "description": change.description,
                 "confidence": change.confidence,
             }
+            if proactive.camera_derived and change.sighting:
+                event["sighting"] = change.sighting
+                event["subject"] = change.subject
+                event["ownership"] = "unknown"
+            raw["event"] = event
         raw["mac_monotonic_offered_at"] = proactive.offered_at
         pctx = proactive.context
         if getattr(pctx, "room", None) is not None:
@@ -654,9 +659,16 @@ def build_working_context(
         projects = _load_local_active_projects(host, robot_id, query_text=query_text)
         if projects:
             raw["active_projects"] = projects
-        intents = _load_local_active_intents(host, robot_id)
-        if intents:
-            raw["standing_intents"] = intents
+        if host.settings.mode != "hardware" or host.settings.voice_memory_tools_enabled:
+            intents = _load_local_active_intents(host, robot_id)
+            if proactive is not None and proactive.camera_derived:
+                # A visual candidate can inform a question. Only the standing
+                # owner may submit the private message for playback.
+                for item in intents:
+                    if item["scope"] == "private":
+                        item.pop("message")
+            if intents:
+                raw["standing_intents"] = intents
         hub = getattr(host.multimodal, "hub", None)
         if hub is not None and callable(getattr(hub, "recent_events", None)):
             events = [
@@ -1551,6 +1563,21 @@ def build_active_tool_registry(
         if not trigger_query or not message:
             raise ValueError("remind op='create' requires non-empty trigger_query and message")
         trigger_kind = str(call.arguments.get("trigger_kind") or "observation").strip()
+        # Reuse the native parser for an explicit visual condition. A model
+        # shortening "my keys" to "keys" must not broaden a commitment.
+        from .api_native_omni_routes import parse_spoken_reminder
+
+        robots = getattr(host.settings, "robots", ())
+        spoken = parse_spoken_reminder(
+            turn.text, robot_name=next((r.name for r in robots if r.id == robot_id), ""),
+            fleet_names=tuple(r.name for r in robots if r.id != robot_id),
+        )
+        if spoken is not None and spoken[0] == "visual":
+            requested = _memory.visual_trigger_terms(spoken[1])
+            if trigger_kind != "virtual" or requested.isdisjoint({"virtual", "simulated"}):
+                trigger_kind = "visual"
+                if not requested.issubset(_memory.visual_trigger_terms(trigger_query)):
+                    trigger_query = spoken[1]
         deadline_raw = call.arguments.get("deadline_at")
         deadline_at = (
             float(deadline_raw)

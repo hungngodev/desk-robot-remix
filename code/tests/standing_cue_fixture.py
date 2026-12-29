@@ -24,6 +24,7 @@ def seed_witness(
     stamp = time.time()
     assert store.remember_observation(
         robot_id, event_id, summary, kind="scene", cue_source=cue_source,
+        discovery_subject=summary,
         observed_at=stamp, camera_provenance=CameraProvenance(stamp, stamp),
     )
     return event_id, summary.strip()
@@ -46,7 +47,7 @@ async def match_stored_standing_cue(
     observation = await asyncio.to_thread(
         pet.memory.remember_observation,
         robot_id, f"fixture-{uuid.uuid4().hex}", summary,
-        kind="scene", cue_source=cue_source,
+        kind="scene", cue_source=cue_source, discovery_subject=summary,
         observed_at=stamp, camera_provenance=CameraProvenance(stamp, stamp),
     )
     assert observation is not None

@@ -41,6 +41,7 @@ def test_automatic_source_at_insert_and_claim(tmp_path, kind, source, camera, al
     receipt = store.remember_observation(
         rid, "cue", summary, kind=kind, cue_source=source, observed_at=123,
         camera_provenance=CameraProvenance(123, 124) if camera else None,
+        discovery_subject=summary if camera else None,
     )
     assert receipt is not None
     # Try every claim, even those the automatic matcher should never schedule.
@@ -55,16 +56,17 @@ def test_automatic_source_at_insert_and_claim(tmp_path, kind, source, camera, al
     assert {intent.trigger_kind for intent in receipt.matched_intents} == allowed
 
 
-def test_preexisting_camera_memory_has_no_automatic_reminder_authority(tmp_path):
+@pytest.mark.parametrize("missing_column", ["reminder_source", "discovery_subject"])
+def test_preexisting_camera_memory_has_no_automatic_reminder_authority(tmp_path, missing_column):
     rid, summary = "robot-01", "Red keys"
     store = MemoryStore(tmp_path, [rid])
     intent = store.create_standing_intent(rid, "visual", "keys", "Pack them.")
     assert store.remember_observation(
         rid, "old", summary, kind="scene", observed_at=123,
-        camera_provenance=CameraProvenance(123, 124), cue_source="virtual",
+        camera_provenance=CameraProvenance(123, 124), cue_source=None, discovery_subject=summary,
     )
     with store._connect(rid) as db:
-        db.execute("ALTER TABLE memories DROP COLUMN reminder_source")
+        db.execute(f"ALTER TABLE memories DROP COLUMN {missing_column}")
     reopened = MemoryStore(tmp_path, [rid])
     assert reopened.get_episode(rid, "old").summary == summary
     assert reopened.get_camera_provenance(rid, "old") == CameraProvenance(123, 124)
@@ -73,6 +75,7 @@ def test_preexisting_camera_memory_has_no_automatic_reminder_authority(tmp_path)
     receipt = reopened.remember_observation(
         rid, "new", summary, kind="scene", observed_at=125,
         camera_provenance=CameraProvenance(125, 126), cue_source=None,
+        discovery_subject=summary,
     )
     assert receipt.matched_intents == (intent,)
     assert reopened.claim_standing_intent(intent, "fresh-claim", source=("new", summary))
