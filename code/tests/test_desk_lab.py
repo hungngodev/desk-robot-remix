@@ -149,6 +149,8 @@ async def test_grasp_geometry_moves_with_jaws_without_changing_camera_pose(label
     closed = world._scene()
     assert world._model.ngeom == n_geoms
     image = await head.snapshot()
+    vision = HonestDeskVision()
+    initial, = await vision.detect(image, label)
     heights = closed.geom_xpos[:, 2].copy()
     await head.command("lift 110")
     raised = world._scene()
@@ -158,7 +160,9 @@ async def test_grasp_geometry_moves_with_jaws_without_changing_camera_pose(label
     moved = raised.geom_xpos[:, 2] - heights
     assert len(moved[moved > 0]) == (6 if label == "red keys" else 3)
     assert all(distance == pytest.approx(0.020) for distance in moved if distance > 0)
-    assert await head.snapshot() != image
+    lifted, = await vision.detect(await head.snapshot(), label)
+    assert lifted.observed_label == initial.observed_label
+    assert lifted.center[1] < initial.center[1]
     await head.command("lift 60")
     await head.command("grip 60")
     assert world.held_object is None

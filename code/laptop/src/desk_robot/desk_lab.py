@@ -177,11 +177,15 @@ class LabDesk(VirtualDeskWorld):
             pos="0 0 .028",
             rgba=".18 .23 .26 1",
         )
+        # The whole lab head sits back so the lens can see the lift at x = 80 mm.
+        head_x = 10
         SubElement(
-            rig, "geom", type="box", size=".027 .028 .027", pos=".018 0 .084", rgba=".94 .96 1 1"
+            rig, "geom", type="box", size=".027 .028 .027",
+            pos=_metres(head_x, 0, 84), rgba=".94 .96 1 1",
         )
         SubElement(
-            rig, "camera", name="eyes", pos=".046 0 .093", xyaxes="0 -1 0 .423 0 .906", fovy="94"
+            rig, "camera", name="eyes", pos=_metres(head_x + 28, 0, 93),
+            xyaxes="0 -1 0 .423 0 .906", fovy="94",
         )
         for side in (-1, 1):
             SubElement(

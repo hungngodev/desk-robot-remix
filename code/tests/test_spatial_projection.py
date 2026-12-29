@@ -227,5 +227,5 @@ def test_lab_dwell_abstains_when_only_the_target_is_in_view():
     farther = evaluate(eye_height_mm=450, eye_distance_mm=900)
     assert farther["eye"]["visibility"] == "visible"
     assert 0 < farther["eye"]["row_px"] < 2
-    assert 76 < farther["camera"]["desk_start_x_mm"] < 77
+    assert 68 < farther["camera"]["desk_start_x_mm"] < 69
     assert farther["coverage"] > 0
