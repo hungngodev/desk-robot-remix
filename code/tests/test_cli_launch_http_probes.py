@@ -126,7 +126,9 @@ def test_cli_launch_profile_ownership(
     monkeypatch.setattr(cli, "_probe_local_http", lambda _url: effects.append("probe"))
     monkeypatch.setattr(
         api, "create_app",
-        lambda settings: effects.append(("app", settings.mode, settings.virtual_interactive)),
+        lambda settings, **kw: effects.append(
+            ("app", settings.mode, settings.virtual_interactive),
+        ),
     )
     monkeypatch.setattr(
         cli, "_run_uvicorn_server", lambda *_args, **_kwargs: effects.append("serve"),

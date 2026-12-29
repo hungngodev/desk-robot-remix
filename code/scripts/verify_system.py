@@ -101,6 +101,8 @@ def steps(suite: str, build: Path) -> list[tuple[str, list[str], Path, int]]:
             "tests/test_phase5_virtual_desk_and_handoff.py",
             "tests/test_phase6_device_interfaces_and_docs.py",
             "tests/test_phase7_virtual_sessions.py",
+            "tests/test_virtual_dashboard.py",
+            "tests/test_mac_voice.py",
         ]
         jobs += [
             (

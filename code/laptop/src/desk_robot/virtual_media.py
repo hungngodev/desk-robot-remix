@@ -117,6 +117,7 @@ class VirtualMediaHub:
         camera_enabled: bool = True,
         mic_enabled: bool = True,
     ) -> None:
+        self.mic_changed = None
         initial_source: MediaSource = "virtual_desk" if camera_enabled else "none"
         self._states: dict[str, _RobotMediaState] = {
             rid: _RobotMediaState(
@@ -153,11 +154,15 @@ class VirtualMediaHub:
         if st.mic_enabled != enabled:
             st.mic_epoch += 1
             st.mic_enabled = enabled
+            if self.mic_changed:
+                self.mic_changed(robot_id)
         return self.status(robot_id)
 
     def retire_device(self, robot_id: str) -> None:
         st = self._state(robot_id)
         st.mic_epoch += 1
+        if self.mic_changed:
+            self.mic_changed(robot_id)
         self.set_source(robot_id, st.source)
 
     def desk_epoch(self, robot_id: str) -> int | None:
@@ -186,6 +191,8 @@ class VirtualMediaHub:
         if capability == "mic":
             st.mic_epoch += 1
         st.faults[capability] = clean_reason
+        if capability == "mic" and self.mic_changed:
+            self.mic_changed(robot_id)
         if capability == "camera":
             st.source_epoch += 1
             st.capture_active = False
@@ -199,6 +206,8 @@ class VirtualMediaHub:
             raise ValueError("Invalid media capability")
         st = self._state(robot_id)
         st.faults[capability] = None
+        if capability == "mic" and self.mic_changed:
+            self.mic_changed(robot_id)
         return self.status(robot_id)
 
     def ingest_frame(

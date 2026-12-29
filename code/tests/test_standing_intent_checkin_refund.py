@@ -8,6 +8,7 @@ import time
 import wave
 from io import BytesIO
 from threading import Event
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -62,6 +63,8 @@ async def test_authorized_checkin_disposition(tmp_path, monkeypatch, disposition
     ):
         rt.conversation.chat.client = mock
         rt.conversation.speaker.client = mock
+        speaker = rt.conversation.speaker
+        speaker.output = Mock()
         rt.pet._last_housekeeping_at[rid] = time.monotonic()
         csrf = _csrf_from_ui((await client.get("/ui")).text)
         api = f"/ui/api/pet/{rid}"
@@ -80,7 +83,7 @@ async def test_authorized_checkin_disposition(tmp_path, monkeypatch, disposition
             return response
 
         async def key(excluding=None):
-            current = (await client.get(api + "/state")).json()["playback_key"]
+            current = speaker.playback_key(rid)
             return current if current != excluding else None
 
         async def healthy():
@@ -88,8 +91,8 @@ async def test_authorized_checkin_disposition(tmp_path, monkeypatch, disposition
             return (state.last_safety_fault, state.last_safety_ready) == ("none", True)
 
         async def acknowledge(clip, played):
-            await post("/playback", {"key": clip})
-            await post("/playback", {"key": clip, "played": played})
+            assert speaker.take_audio(rid, clip, "mac")
+            assert speaker.finish_playback(rid, clip, "mac", played)
 
         await until(healthy)
         created = await client.post(f"/v1/pet/{rid}/reminders", headers=auth, json={

@@ -341,6 +341,7 @@ class Runtime:
         self._voice_stop_unconfirmed = False
         self._voice_speech_active: set[str] = set()
         self._virtual_started: bool = False
+        self.local_voice = False
 
     def _on_room_observation(
         self, observation: RoomObservation, *, epoch: int | None = None,
@@ -625,7 +626,10 @@ class Runtime:
             return
         self._virtual_started = True
         has_bridge_token = bool(os.environ.get(self.settings.speech_bridge_token_env, "").strip())
-        configured = has_bridge_token and any(r.device_id for r in self.settings.robots)
+        configured = (
+            not self.local_voice and has_bridge_token
+            and any(r.device_id for r in self.settings.robots)
+        )
         self.pet.set_voice_monitor_ready(not configured)
         if configured and self._voice_task is None:
             self.coordinator.set_voice_state(monitor_enforced=True, monitor_ready=False)

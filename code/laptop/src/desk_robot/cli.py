@@ -1078,7 +1078,7 @@ def _launch_virtual_pet(
             )
             browser_timer.daemon = True
             browser_timer.start()
-        _run_uvicorn_server(create_app(settings), host=args.host, port=args.port)
+        _run_uvicorn_server(create_app(settings, local_voice=True), host=args.host, port=args.port)
         return report
     finally:
         if browser_timer is not None:

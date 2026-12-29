@@ -1994,16 +1994,18 @@ async def run_brain_turn(
         if existing_future is not None and not existing_future.done():
             return await asyncio.shield(existing_future)
 
+    prior_target = turn_state.active_target
+    if turn.role == "human" and turn.is_directed and not evaluate_only and proactive is None:
+        prior_target = turn_state.pending_target or prior_target
     inherit_target = (
-        turn.active_target is not None
-        or _should_inherit_active_target(turn.text, turn_state.active_target)
+        turn.active_target is not None or _should_inherit_active_target(turn.text, prior_target)
     )
     if turn.turn_generation > 0 and turn.turn_generation == turn_state.generation:
         start_gen = turn_state.generation
         active_target = (
             turn.active_target
             if turn.active_target is not None
-            else (turn_state.active_target if inherit_target else None)
+            else (prior_target if inherit_target else None)
         )
     else:
         snap = turn_state.try_advance(
@@ -2018,7 +2020,7 @@ async def run_brain_turn(
                 turn_generation=turn_state.generation,
             )
         start_gen = snap.value
-        active_target = snap.active_target
+        active_target = turn.active_target or (prior_target if inherit_target else None)
     owned_future: asyncio.Future[BrainDecision] | None = None
     if inflight_key is not None and proactive is None and not evaluate_only:
         try:
@@ -2238,12 +2240,12 @@ async def run_brain_turn(
         evidence = proactive.evidence if proactive is not None else None
 
         speaker = host.conversation.speaker
-        browser_speech = (
+        local_speech = (
             host.settings.mode == "simulation" and isinstance(speaker, LocalVirtualSpeaker)
         )
         # Age guards admission; an already handed-off clip remains subject to consent.
         visual_admission = proactive is None and (
-            browser_speech
+            local_speech
             or (host.settings.mode == "hardware" and isinstance(speaker, KokoroHeadSpeaker))
         )
 
@@ -2440,6 +2442,8 @@ async def run_brain_turn(
                 and decision.active_target is not None
             ):
                 planning_target = decision.active_target
+                if turn_state.generation == start_gen:
+                    turn_state.pending_target = planning_target
             round_calls = decision.tool_calls
             if planning_target != active_turn.active_target:
                 # Apply the corrected target only as a default for the relevant reads.
@@ -2860,7 +2864,7 @@ async def run_brain_turn(
                         return _recall_silence()
                     if owner_revoked:
                         return _silence("interrupted", action=decision.action)
-                    if browser_speech and not _vision_current(require_freshness=False):
+                    if local_speech and not _vision_current(require_freshness=False):
                         return _visual_silence()
                     raise
                 outcome_label = "spoken" if sent else "suppressed"

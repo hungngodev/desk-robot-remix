@@ -1,4 +1,4 @@
-"""Score operator-declared live Xiaozhi interruption records.
+"""Score operator-declared live Xiaozhi or virtual Mac interruption records.
 
 The proposed audible A2 gate requires both distance populations and controls.
 The 120 ms I2S cutoff is reported separately, not part of that gate.
@@ -450,18 +450,71 @@ def evaluate(records: list[dict]) -> dict:
     }
 
 
+def evaluate_mac(records: list[dict]) -> dict:
+    """Score one browser-closed session without inventing head or motor measurements."""
+    human, control, quiet = _partition_records(records)
+    if len(human) != 20:
+        raise ValueError("Need exactly 20 Mac interruptions")
+    for field in ("revision", "model", "voice", "audio_config_id", "robot_id"):
+        value = human[0].get(field)
+        if (not isinstance(value, str) or not value.strip() or len(value) > 128
+                or any(row.get(field) != value for row in records)):
+            raise ValueError(f"Need one Mac session with matching {field}")
+    if not re.fullmatch("[0-9a-f]{40}", human[0]["revision"]):
+        raise ValueError("Need the full tested commit")
+    if any(row.get("browser_closed") is not True for row in records):
+        raise ValueError("Mac voice trials require the browser closed")
+    fast = understood = 0
+    previous_stop = -1.0
+    for row in human:
+        start = _number(row.get("human_onset_ms"), "human onset")
+        end = _number(row.get("audible_stop_ms"), "last audible sound")
+        uncertainty = _number(row.get("uncertainty_ms"), "timing uncertainty")
+        if (start < 0 or start <= previous_stop or end <= start or uncertainty < 0
+                or math.ulp(end) > 0.001):
+            raise ValueError("Need distinct chronological acoustic trials on a rebased clock")
+        previous_stop = end
+        correct, retired = _human_outcome(row)
+        fast += int(retired and end - start + uncertainty <= 500)
+        understood += int(correct)
+    echo = _echo_control(control)
+    quiet_result = _quiet_control(quiet)
+    if echo["robot_only_false_vad_starts"] is None:
+        raise ValueError("Record voice activations during playback")
+    return {
+        "revision": human[0]["revision"], "trials": 20, "within_500_ms": fast,
+        "understood": understood, "speech_seconds": echo["robot_speech_seconds"],
+        "echo_activations": echo["robot_only_false_vad_starts"],
+        "self_interruptions": echo["self_interruptions"], **quiet_result,
+        "meets_mac_targets": (
+            fast >= 19 and understood >= 18
+            and echo["robot_only_false_vad_starts"] == echo["self_interruptions"] == 0
+            and quiet_result["quiet_unsolicited_speech_events"] == 0
+            and quiet_result["quiet_unsolicited_motion_events"] == 0
+        ),
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("file", type=Path)
-    path = parser.parse_args().file
+    parser.add_argument("--mac", action="store_true", help="Score the virtual Mac session")
+    args = parser.parse_args()
+    path = args.file
     if not path.is_file() or path.stat().st_size > 200000:
-        raise ValueError("Missing or oversized physical audio trial log")
+        raise ValueError("Missing or oversized audio trial log")
     contents = path.read_text(encoding="utf-8")
     try:
         records = parse_trial_jsonl(contents)
     except ValueError as exc:
         parser.exit(1, f"{exc}\n")
-    print(json.dumps(evaluate(records), indent=2))
+    if args.mac:
+        result = evaluate_mac(records)
+        print(json.dumps(result, indent=2))
+        if not result["meets_mac_targets"]:
+            parser.exit(1)
+    else:
+        print(json.dumps(evaluate(records), indent=2))
 
 
 if __name__ == "__main__":

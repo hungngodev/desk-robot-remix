@@ -519,6 +519,7 @@ class TurnState:
     def __init__(self) -> None:
         self._generation = 0
         self._active_target: str | None = None
+        self.pending_target: str | None = None
         self._priority: int = PRIORITY_INITIATIVE
         self._active_turn_priority: int | None = None
         self._active_turn_gen: int = 0
@@ -551,6 +552,7 @@ class TurnState:
         preserve_target: bool = True,
     ) -> TurnGeneration:
         """Increment generation, cancel obsolete in-flight calls, optionally keep target."""
+        self.pending_target = None
         self._generation += 1
         self._priority = priority
         self._active_turn_priority = priority
@@ -581,6 +583,7 @@ class TurnState:
     def finish(self, generation: int) -> None:
         """Release the active-turn priority lock once `generation` exits."""
         if self._active_turn_gen == generation:
+            self.pending_target = None
             self._active_turn_priority = None
 
     def set_active_target(self, generation: int, target: str | None) -> None:
@@ -594,7 +597,10 @@ class TurnState:
 
     def on_human_speech_onset(self) -> TurnGeneration:
         """PRIORITY_HUMAN_SPEECH (1): cut obsolete audio/tools, preserve active target."""
-        return self.advance(priority=PRIORITY_HUMAN_SPEECH, preserve_target=True)
+        pending = self.pending_target
+        onset = self.advance(priority=PRIORITY_HUMAN_SPEECH, preserve_target=True)
+        self.pending_target = pending
+        return onset
 
     def on_tool_reply(self, *, active_target: str | None = None) -> TurnGeneration:
         return self.advance(

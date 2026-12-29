@@ -10,7 +10,6 @@ and zero paid APIs. Hardware qualification flags remain False throughout.
 from __future__ import annotations
 
 import asyncio
-import base64
 import contextlib
 import importlib.util
 import json
@@ -23,6 +22,7 @@ from io import BytesIO
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import desk_robot.memory as memory_module
 import httpx
@@ -229,7 +229,11 @@ async def test_s01_bootstrap_restart_single_pet_and_motion_off(tmp_path, monkeyp
 # --- S02: Conversation barge-in correction & stale lookup discard ---
 
 
-async def test_s02_conversation_barge_in_correction_and_stale_lookup_discard(tmp_path):
+@pytest.mark.parametrize("occluded", [True, False])
+@pytest.mark.parametrize("spoken", [True, False])
+async def test_s02_conversation_barge_in_correction_and_stale_lookup_discard(
+    tmp_path, occluded, spoken,
+):
     first_started = asyncio.Event()
     release_first = asyncio.Event()
     look_calls: list[str] = []
@@ -244,11 +248,19 @@ async def test_s02_conversation_barge_in_correction_and_stale_lookup_discard(tmp
             self.n += 1
             text = str(context.get("text") or "")
             if "red ones" in text:
+                if not context.get("tool_results"):
+                    assert context["active_target"] == "keys"
+                    return BrainDecision(
+                        action="tool", active_target="red keys",
+                        tool_calls=(ToolCall("corrected", "look", {}, turn_generation),),
+                    )
+                seen, = context["tool_results"]
+                assert seen["ok"] and seen["data"]["target"] == "red keys"
+                assert seen["data"]["source"] == "virtual_desk"
                 return BrainDecision(
-                    action="speak",
-                    text="Your red keys are by the mug.",
-                    mood="happy",
-                    active_target="red keys",
+                    action="speak", active_target="red keys",
+                    text=("Red keys visible." if seen["data"]["detected"]
+                          else "No red keys in view."),
                 )
             if not context.get("tool_results"):
                 return BrainDecision(
@@ -265,7 +277,11 @@ async def test_s02_conversation_barge_in_correction_and_stale_lookup_discard(tmp
                 active_target="keys",
             )
 
-    settings, memory, heads, spk, _, pet = _make_pet(tmp_path, chat=_BargeInChat())
+    settings = _make_settings(tmp_path)
+    spk = SimulatedSpeaker(confirm_playback=True)
+    rt = Runtime(settings, chat=_BargeInChat(), speaker=spk)
+    pet = rt.pet
+    rt.world_for("robot-01").set_occluded("red keys", occluded)
     try:
         orig_build = pet._build_active_tool_registry
 
@@ -275,8 +291,9 @@ async def test_s02_conversation_barge_in_correction_and_stale_lookup_discard(tmp
 
             async def _slow_look(call, turn):
                 look_calls.append(str(call.arguments.get("focus")))
-                first_started.set()
-                await release_first.wait()
+                if len(look_calls) == 1:
+                    first_started.set()
+                    await release_first.wait()
                 return await orig_look(call, turn)
 
             reg._handlers["look"] = _slow_look
@@ -293,13 +310,16 @@ async def test_s02_conversation_barge_in_correction_and_stale_lookup_discard(tmp
         first_generation = pet.turn_states["robot-01"].generation
 
         # Human interrupts with the correction before the first lookup finishes.
+        if spoken:
+            await pet.interrupt("robot-01")
+        gen = pet.turn_states["robot-01"].generation if spoken else 0
         t2 = InteractionTurn(
-            "robot-01", 0, "human", "I mean the red ones.",
+            "robot-01", gen, "human", "I mean the red ones.",
             priority=PRIORITY_HUMAN_SPEECH, is_directed=True, source_event_id="ev_s02_2",
         )
         d2 = await pet.run_brain_turn("robot-01", t2)
         assert d2.active_target == "red keys"
-        assert d2.text == "Your red keys are by the mug."
+        assert d2.text == ("No red keys in view." if occluded else "Red keys visible.")
 
         # Release the stale lookup last: it must NOT overwrite target or emit stale speech.
         release_first.set()
@@ -311,9 +331,10 @@ async def test_s02_conversation_barge_in_correction_and_stale_lookup_discard(tmp
         assert replay == d1
         assert pet.turn_states["robot-01"].active_target == "red keys"
         assert all("STALE_KEYS_REPLY" not in line for _, line in spk.spoken)
-        assert look_calls == ["keys"]
+        assert look_calls == ["keys", "red keys"]
     finally:
-        await pet.close()
+        release_first.set()
+        await rt.close()
 
 
 # --- S03: Agency, contrasting characters, day-15 project return, error != silence ---
@@ -1572,6 +1593,7 @@ async def test_ui_real_speaker_only_confirms_current_playback(tmp_path, monkeypa
         hdr = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui(page.text)}
         api = "/ui/api/pet/robot-01"
         speaker = rt.conversation.speaker
+        speaker.output = Mock()
         ready = asyncio.Event()
 
         async def synth(request):
@@ -1587,34 +1609,28 @@ async def test_ui_real_speaker_only_confirms_current_playback(tmp_path, monkeypa
                 utterance = f"reminder-{path}"
                 say = asyncio.create_task(speaker.say(robot, "Test", utterance_id=utterance))
                 await ready.wait()
-                key = (await client.get(api + "/state")).json()["playback_key"]
+                key = speaker.playback_key(robot.id)
                 assert key and not speaker.last_playback_confirmed_for(robot.id)
-                url = api + "/playback"
-                done = {"key": key, "played": True}
-                assert (await client.post(url, headers=hdr, json=done)).status_code == 409
-                take = await client.post(url, headers=hdr, json={"key": key})
-                assert base64.b64decode(take.json()["wav"]) == wav_bytes.getvalue()
+                assert not speaker.finish_playback(robot.id, key, "mac", True)
+                assert speaker.take_audio(robot.id, key, "mac") == wav_bytes.getvalue()
+                assert not speaker.finish_playback(robot.id, key, "other", True)
                 assert not speaker.last_playback_confirmed_for(robot.id)
-                if path:
-                    payload = {}
-                    if path == "listen":
-                        media = (await client.get(api + "/state")).json()["media"]
-                        payload = {"mic_epoch": media["mic_epoch"]}
-                    elif path == "quiet":
-                        payload = {"quiet": True}
+                if path == "listen":
+                    await rt.pet.interrupt(robot.id)
+                elif path:
+                    payload = {"quiet": True} if path == "quiet" else {}
                     stop = await client.post(api + "/" + path, headers=hdr, json=payload)
                     assert stop.status_code == 200
                     if path == "quiet":
                         await client.post(api + "/quiet", headers=hdr, json={"quiet": False})
-                ack = await client.post(url, headers=hdr, json=done)
-                assert ack.status_code == (409 if interrupt else 200)
+                assert speaker.finish_playback(robot.id, key, "mac", True) is not interrupt
                 await say
                 assert speaker.last_playback_confirmed_for(robot.id) is not interrupt
                 assert speaker.last_playback_confirmed_for(
                     robot.id, utterance_id=utterance,
                 ) is not interrupt
                 assert not speaker.last_playback_confirmed_for(robot.id, utterance_id="other")
-                assert (await client.post(url, headers=hdr, json=done)).status_code == 409
+                assert not speaker.finish_playback(robot.id, key, "mac", True)
 
 
 @pytest.mark.parametrize("take_before_stop", [False, True], ids=["unclaimed", "taken"])
@@ -1646,8 +1662,8 @@ async def test_ui_stop_retires_a_directed_reply(tmp_path, monkeypatch, take_befo
         headers = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui((await client.get("/ui")).text)}
         robot = "robot-01"
         api = f"/ui/api/pet/{robot}"
-        playback = api + "/playback"
         speaker = rt.conversation.speaker
+        speaker.output = Mock()
         speaker.client = server
         rt.conversation.chat = Planner()
 
@@ -1659,17 +1675,14 @@ async def test_ui_stop_retires_a_directed_reply(tmp_path, monkeypatch, take_befo
         pending = [asyncio.create_task(ask("old-browser-turn", "Old reply."))]
         try:
             await asyncio.wait_for(ready.wait(), 2)
-            key = (await client.get(api + "/state")).json()["playback_key"]
+            key = speaker.playback_key(robot)
             assert key and speaker.last_playback_receipt_for(robot).status == "admitted"
             if take_before_stop:
-                first_take = await client.post(playback, headers=headers, json={"key": key})
-                assert base64.b64decode(first_take.json()["wav"]) == wav_bytes.getvalue()
+                assert speaker.take_audio(robot, key, "mac") == wav_bytes.getvalue()
                 assert speaker.last_playback_receipt_for(robot).status == "transmitted"
             assert (await client.post(api + "/stop", headers=headers)).status_code == 200
-            for payload in ({"key": key}, {"key": key, "played": True}):
-                result = await client.post(playback, headers=headers, json=payload)
-                assert result.status_code == 409 and "wav" not in result.json()
-
+            assert speaker.take_audio(robot, key, "mac") is None
+            assert not speaker.finish_playback(robot, key, "mac", True)
             receipt = speaker.last_playback_receipt_for(robot)
             assert receipt.status == "aborted" and not receipt.confirmed
             origin = await asyncio.wait_for(pending[0], 2)
@@ -1681,14 +1694,11 @@ async def test_ui_stop_retires_a_directed_reply(tmp_path, monkeypatch, take_befo
             ready.clear()
             pending.append(asyncio.create_task(ask("new-browser-turn", "New reply.")))
             await asyncio.wait_for(ready.wait(), 2)
-            fresh_key = (await client.get(api + "/state")).json()["playback_key"]
+            fresh_key = speaker.playback_key(robot)
             assert fresh_key and fresh_key != key
-            taken = await client.post(playback, headers=headers, json={"key": fresh_key})
-            assert base64.b64decode(taken.json()["wav"]) == wav_bytes.getvalue()
-            acknowledged = await client.post(
-                playback, headers=headers, json={"key": fresh_key, "played": True},
-            )
-            assert acknowledged.status_code == 200
+            assert speaker.take_audio(robot, fresh_key, "mac") == wav_bytes.getvalue()
+            assert not speaker.finish_playback(robot, key, "mac", True)
+            assert speaker.finish_playback(robot, fresh_key, "mac", True)
             fresh = await asyncio.wait_for(pending[-1], 2)
             assert fresh.status_code == 200 and fresh.json()["text"] == "New reply."
             assert speaker.last_playback_confirmed_for(robot)
@@ -1768,6 +1778,7 @@ async def test_ui_direct_look_expires_only_before_clip_handoff(tmp_path, monkeyp
 
         rt.conversation.chat.client = provider
         speaker = rt.conversation.speaker
+        speaker.output = Mock()
         speaker.client = provider
         desk = await post("/desk/action", {"action": "reset", "scene": "red_tape_blue_keys"})
         assert desk.status_code == 200
@@ -1776,12 +1787,10 @@ async def test_ui_direct_look_expires_only_before_clip_handoff(tmp_path, monkeyp
         try:
             await asyncio.wait_for(synth_ready.wait(), 2)
             prior = await state()
-            key = prior["playback_key"]
+            key = speaker.playback_key(rid)
             assert key
             if stage != "before_take":
-                taken = await post("/playback", {"key": key})
-                assert taken.status_code == 200
-                assert base64.b64decode(taken.json()["wav"]) == wav.getvalue()
+                assert speaker.take_audio(rid, key, "mac") == wav.getvalue()
                 assert speaker.last_playback_receipt_for(rid).status == "transmitted"
 
             if stage in {"before_take", "after_take"}:
@@ -1803,13 +1812,10 @@ async def test_ui_direct_look_expires_only_before_clip_handoff(tmp_path, monkeyp
             else:
                 assert current["media"]["camera_available"] is (stage == "fresh")
             accepted = stage in {"fresh", "after_take"}
-            assert current["playback_key"] == (key if accepted else None)
+            assert speaker.playback_key(rid) == (key if accepted else None)
             if stage == "before_take":
-                denied = await post("/playback", {"key": key})
-                assert denied.status_code == 409 and "wav" not in denied.json()
-
-            ack = await post("/playback", {"key": key, "played": True})
-            assert ack.status_code == (200 if accepted else 409)
+                assert speaker.take_audio(rid, key, "mac") is None
+            assert speaker.finish_playback(rid, key, "mac", True) is accepted
             reply = await asyncio.wait_for(origin, 2)
             assert reply.status_code == 200, reply.text
             body = reply.json()
@@ -1828,8 +1834,8 @@ async def test_ui_direct_look_expires_only_before_clip_handoff(tmp_path, monkeyp
             assert speaker.last_playback_receipt_for(rid).status == (
                 "completed" if accepted else "aborted"
             )
-            assert (await post("/playback", {"key": key, "played": True})).status_code == 409
-            assert (await state())["playback_key"] is None
+            assert not speaker.finish_playback(rid, key, "mac", True)
+            assert speaker.playback_key(rid) is None
             if stage == "camera_off":
                 assert (await post("/permissions", {"camera_enabled": True})).status_code == 200
             retry = await asyncio.wait_for(post("/turn", request), 2)
@@ -1843,25 +1849,16 @@ async def test_ui_direct_look_expires_only_before_clip_handoff(tmp_path, monkeyp
             await asyncio.gather(origin, return_exceptions=True)
 
 
-async def test_ui_local_recognition_respects_mic_grant(tmp_path, monkeypatch):
+async def test_browser_cannot_claim_the_microphone_or_playback(tmp_path, monkeypatch):
     _set_env_tokens(monkeypatch)
-    app = create_app(_make_settings(tmp_path))
-    async with _open_app(app) as (rt, client):
-        rt.conversation.chat = SimulatedChat()
-        rt.conversation.speaker = SimulatedSpeaker()
+    async with _open_app(create_app(_make_settings(tmp_path))) as (_, client):
         hdr = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui((await client.get("/ui")).text)}
         api = "/ui/api/pet/robot-01"
-        await client.post(api + "/permissions", headers=hdr, json={"mic_enabled": True})
-        epoch = (await client.get(api + "/state")).json()["media"]["mic_epoch"]
-        onset = await client.post(api + "/listen", headers=hdr, json={"mic_epoch": epoch})
-        assert onset.status_code == 200
-        payload = {"text": "Hello Pip", **onset.json()}
-        turn = await client.post(api + "/turn", headers=hdr, json=payload)
-        assert turn.status_code == 200 and turn.json()["text"]
-        for enabled in (False, True):
-            await client.post(api + "/permissions", headers=hdr, json={"mic_enabled": enabled})
-            late = await client.post(api + "/turn", headers=hdr, json=payload)
-            assert late.status_code == 403
+        assert "playback_key" not in (await client.get(api + "/state")).json()
+        for route in ("/listen", "/playback"):
+            assert (await client.post(api + route, headers=hdr, json={})).status_code == 404
+        payload = {"text": "Hello", "mic_epoch": 1, "voice_generation": 1}
+        assert (await client.post(api + "/turn", headers=hdr, json=payload)).status_code == 422
 
 
 async def test_revoke_while_settings_loading(tmp_path, monkeypatch):

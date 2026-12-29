@@ -28,7 +28,6 @@ from .brain_arbiter import PRIORITY_HUMAN_SPEECH
 from .config import Settings
 from .expression_policy import derive_expression_style
 from .proactive_brain import InteractionTurn
-from .simulator import LocalVirtualSpeaker
 from .speech_adapters import ModelDecisionError
 from .streamed_ollama import OllamaStreamProviderError
 
@@ -132,20 +131,7 @@ def _require_valid_session(
     return session
 
 
-class _UIPlayback(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    key: str = Field(pattern=r"^[0-9a-f]{32}$")
-    played: bool | None = None
-
-
-class _UIListen(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    mic_epoch: int = Field(ge=1)
-
-
 class _UITurnPayload(BaseModel):
-    mic_epoch: int | None = Field(default=None, strict=True, ge=1)
-    voice_generation: int | None = Field(default=None, strict=True, ge=1)
     model_config = ConfigDict(extra="forbid")
     text: str = Field(min_length=1, max_length=800)
     event_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,96}$")
@@ -218,9 +204,8 @@ def _render_ui_html(
     safe_id = html.escape(robot_id, quote=True)
     safe_name = html.escape(robot_name, quote=True)
     safe_csrf = html.escape(csrf_token, quote=True)
-    browser_mic = mode == "simulation" and virtual_interactive
-    permission_label = "Browser mic" if browser_mic else "Host audio cues"
-    browser_only = "" if browser_mic else " hidden disabled"
+    interactive = mode == "simulation" and virtual_interactive
+    permission_label = "Mac mic" if interactive else "Host audio cues"
     head_mic_status = (
         '<span class="pill">Head microphone: status unavailable</span>'
         if mode == "hardware" else ""
@@ -313,7 +298,6 @@ def _render_ui_html(
     </div>
     <div class="row" id="indicators"></div>
     <div class="row">
-      <button id="browserMicBtn" type="button"{browser_only}>Start Browser Mic</button>
       <button id="browserCamBtn" type="button">Send Webcam Frame</button>
       <video id="webcamPreview" autoplay muted playsinline
              style="display:none;width:120px;border-radius:6px"></video>
@@ -410,10 +394,10 @@ def _render_ui_html(
     document.getElementById('jobLabel').textContent = `job: ${{st.job_state || 'idle'}}`;
     const m = st.media || {{}};
     document.getElementById('sourceSel').value = m.source || 'none';
-    const micOpen = browserMic ? micReady(m) : m.mic_enabled;
+    const micOpen = m.mic_enabled;
     const pills = [
       ['cam', m.camera_enabled, m.camera_capture_active ? 'capturing' : 'idle'],
-      [browserMic ? 'browser mic' : 'host audio cues', micOpen, micOpen ? 'allowed' : 'off'],
+      ['{permission_label}', micOpen, st.mac_mic ?? (micOpen ? 'allowed' : 'off')],
       ['motion', st.motion_enabled, st.motion_enabled ? 'on' : 'off'],
       ['quiet', st.quiet, st.quiet ? 'quiet' : 'open'],
       ['vision', m.vision_available, m.vision_available ? 'ready' : 'off'],
@@ -423,27 +407,9 @@ def _render_ui_html(
     ).join('');
   }}
 
-  const micButton = document.getElementById('browserMicBtn');
-  const browserMic = !micButton.hidden;
   const video = document.getElementById('webcamPreview');
   let recognition = null, camera = null, playing = null;
   let cameraRequest = 0, refreshId = 0, turnId = 0;
-  // After a local mute, only a successful explicit enable can reopen capture.
-  let micAdmission = 'initial';
-
-  function micReady(media) {{
-    const epoch = media?.mic_epoch;
-    return media?.mic_available === true && Number.isSafeInteger(epoch) && epoch > 0
-      && (micAdmission === 'initial' || micAdmission === epoch);
-  }}
-
-  function stopMic() {{
-    const old = recognition;
-    recognition = null;
-    if (old) old.abort();
-    micButton.textContent = 'Start Browser Mic';
-  }}
-
   function stopCamera() {{
     cameraRequest++;
     if (camera) camera.getTracks().forEach(t => t.stop());
@@ -451,44 +417,9 @@ def _render_ui_html(
     video.style.display = 'none';
   }}
 
-  function stopAudio() {{
-    const old = playing;
-    playing = null;
-    if (old && old.audio) {{
-      old.audio.pause();
-      old.audio.removeAttribute('src');
-      old.audio.load();
-    }}
-  }}
-
   function stopMedia() {{
-    stopMic();
     stopCamera();
-    stopAudio();
     turnId++;
-  }}
-
-  function playOnce(key) {{
-    const clip = {{ key }};
-    playing = clip;
-    async function finish(played) {{
-      if (clip !== playing || clip.done) return;
-      clip.done = true;
-      try {{ await postJson('/playback', {{ key, played }}); }}
-      catch {{ addLog('Pip', 'Playback was interrupted.', ''); }}
-    }}
-    postJson('/playback', {{ key }}).then(async data => {{
-      if (playing !== clip) return;
-      const audio = new Audio('data:audio/wav;base64,' + data.wav);
-      clip.audio = audio;
-      audio.onended = () => finish(true);
-      audio.onerror = () => finish(false);
-      try {{ await audio.play(); }}
-      catch {{
-        addLog('Pip', 'Audio unavailable. Allow local playback in this tab.', '');
-        await finish(false);
-      }}
-    }}).catch(() => {{ /* Another tab took the clip or it was cancelled. */ }});
   }}
 
   async function refresh() {{
@@ -497,11 +428,7 @@ def _render_ui_html(
     if (!res.ok) {{ stopMedia(); throw new Error('Reopen the pet to reconnect.'); }}
     const state = await res.json();
     if (id !== refreshId) return;
-    if (micAdmission !== 'changing' && !state.media.mic_enabled) micAdmission = 'closed';
-    if (!micReady(state.media) || state.media.mic_epoch !== curState.media?.mic_epoch) stopMic();
     if (!state.media.camera_available || state.media.source !== 'webcam') stopCamera();
-    if (playing && playing.key !== state.playback_key) stopAudio();
-    if (!playing && state.playback_key) playOnce(state.playback_key);
     if (!previewTimer) renderState(state);
     else curState = state;
     return state;
@@ -521,13 +448,12 @@ def _render_ui_html(
     if (log.childElementCount > 80) log.lastChild.remove();
   }}
 
-  async function submitTurn(text, voice = {{}}) {{
+  async function submitTurn(text) {{
     const current = ++turnId;
-    stopAudio();
     const eventId = 'ui_' + crypto.randomUUID();
     addLog('You', text, '');
     try {{
-      const out = await postJson('/turn', {{ text, event_id: eventId, ...voice }});
+      const out = await postJson('/turn', {{ text, event_id: eventId }});
       if (current !== turnId) return;
       addLog(curState.name || 'Pip', out.text || '(' + out.action + ')', out.active_target || '');
       await refresh();
@@ -542,48 +468,6 @@ def _render_ui_html(
     const text = input.value.trim();
     if (text) {{ input.value = ''; submitTurn(text); }}
   }});
-
-  micButton.onclick = () => {{
-    if (recognition) {{ stopMic(); return; }}
-    const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!micReady(curState.media)) return addLog('System', 'Enable Mic first.', '');
-    if (!Speech || !('processLocally' in Speech.prototype)) {{
-      return addLog('System', 'On-device speech recognition unavailable. Type instead.', '');
-    }}
-    const mic = new Speech();
-    const epoch = curState.media.mic_epoch;
-    mic.processLocally = true;
-    mic.lang = navigator.language;
-    mic.continuous = true;
-    recognition = mic;
-    let onset;
-    function begin() {{
-      stopAudio();
-      turnId++;
-      return postJson('/listen', {{ mic_epoch: epoch }}).catch(() => null);
-    }}
-    mic.onspeechstart = () => {{ if (recognition === mic) onset = begin(); }};
-    mic.onresult = async e => {{
-      if (recognition !== mic) return;
-      const words = Array.from(e.results).slice(e.resultIndex)
-        .filter(r => r.isFinal).map(r => r[0].transcript).join(' ').trim();
-      if (!words) return;
-      const started = onset || begin();
-      onset = null;
-      const receipt = await started;
-      if (receipt && recognition === mic) submitTurn(words, receipt);
-    }};
-    mic.onerror = e => {{
-      if (recognition !== mic) return;
-      stopMic();
-      addLog('System', 'Local speech unavailable. Check the offline language pack.', e.error);
-    }};
-    mic.onend = () => {{ if (recognition === mic) stopMic(); }};
-    try {{
-      mic.start();
-      micButton.textContent = 'Stop Browser Mic';
-    }} catch (err) {{ stopMic(); addLog('System', err.message, ''); }}
-  }};
 
   document.getElementById('browserCamBtn').onclick = async () => {{
     if (!curState.media?.camera_available || curState.media.source !== 'webcam') {{
@@ -624,38 +508,23 @@ def _render_ui_html(
     const next = !(curState.media && curState.media.camera_enabled);
     postJson('/permissions', {{ camera_enabled: next }}).then(refresh);
   }});
-  document.getElementById('micBtn').addEventListener('click', async () => {{
-    if (micAdmission === 'changing' || !curState.media) return;
-    const next = !curState.media.mic_enabled || (browserMic && (
-      micAdmission === 'closed'
-      || (Number.isSafeInteger(micAdmission) && micAdmission !== curState.media.mic_epoch)
-    ));
-    micAdmission = 'changing';
-    stopMic();
-    if (!previewTimer) renderState(curState);
+  document.getElementById('micBtn').addEventListener('click', async ev => {{
+    const button = ev.currentTarget;
+    if (!curState.media || button.disabled) return;
+    button.disabled = true;
     try {{
-      const {{ media }} = await postJson('/permissions', {{ mic_enabled: next }});
-      const current = (await refresh())?.media;
-      const epoch = media?.mic_epoch;
-      micAdmission = browserMic && next && media?.mic_enabled === true
-        && Number.isSafeInteger(epoch) && epoch > 0
-        && current?.mic_epoch === epoch && current.mic_available
-        ? epoch : 'closed';
+      await postJson('/permissions', {{ mic_enabled: !curState.media.mic_enabled }});
+      await refresh();
     }} catch (err) {{
-      micAdmission = 'closed';
-      stopMic();
       addLog('System', String(err.message), 'Mic permission not confirmed');
-    }}
-    if (!previewTimer) renderState(curState);
+    }} finally {{ button.disabled = false; }}
   }});
   document.getElementById('motionBtn').addEventListener('click', () =>
     postJson('/permissions', {{ motion_enabled: !curState.motion_enabled }}).then(refresh));
   document.getElementById('quietBtn').onclick = () => {{
-    stopAudio();
     postJson('/quiet', {{ quiet: !curState.quiet }}).then(refresh);
   }};
   document.getElementById('stopBtn').onclick = () => {{
-    stopAudio();
     turnId++;
     postJson('/stop', {{}}).then(refresh);
   }};
@@ -790,7 +659,6 @@ def register_virtual_ui_routes(
                 "source_epoch": 0,
             }
         )
-        speaker = rt.conversation.speaker
         profile = rt.memory.get_effective_behavior(robot_id, robot.persona)
         return {
             "robot_id": robot_id,
@@ -805,9 +673,7 @@ def register_virtual_ui_routes(
             "quiet": bool(pet.is_quiet(robot_id)),
             "expression_style": derive_expression_style(profile.character).as_dict(),
             "media": media_status,
-            "playback_key": (
-                speaker.playback_key(robot_id) if isinstance(speaker, LocalVirtualSpeaker) else None
-            ),
+            "mac_mic": getattr(rt, "mac_mic", None),
             "local_only": True,
         }
 
@@ -857,59 +723,15 @@ def register_virtual_ui_routes(
         require_configured_robot(settings, robot_id)
         return JSONResponse(_state_payload(robot_id), headers={"Cache-Control": "no-store"})
 
-    @app.post("/ui/api/pet/{robot_id}/playback")
-    async def ui_playback(robot_id: str, request: Request, payload: _UIPlayback):
-        session = _require_valid_session(request, store, require_csrf=True)
-        require_configured_robot(settings, robot_id)
-        speaker = app.state.runtime.conversation.speaker
-        if not isinstance(speaker, LocalVirtualSpeaker):
-            raise HTTPException(409, "No virtual speaker")
-        if payload.played is None:
-            audio = speaker.take_audio(robot_id, payload.key, session.session_id)
-            if audio:
-                return JSONResponse(
-                    {"wav": base64.b64encode(audio).decode("ascii")},
-                    headers={"Cache-Control": "no-store"},
-                )
-        elif speaker.finish_playback(robot_id, payload.key, session.session_id, payload.played):
-            return {"accepted": True}
-        raise HTTPException(409, "Clip unavailable or no longer current")
-
-    def _mic_current(robot_id: str, epoch: int) -> bool:
-        media = app.state.runtime.virtual_media
-        if not settings.virtual_interactive or media is None:
-            return False
-        status = media.status(robot_id)
-        return bool(status["mic_available"] and epoch == status["mic_epoch"])
-
-    @app.post("/ui/api/pet/{robot_id}/listen")
-    async def ui_listen(robot_id: str, request: Request, payload: _UIListen):
-        _require_valid_session(request, store, require_csrf=True)
-        require_configured_robot(settings, robot_id)
-        if not _mic_current(robot_id, payload.mic_epoch):
-            raise HTTPException(403, "Microphone disabled or changed")
-        rt = app.state.runtime
-        await rt.pet.interrupt(robot_id)
-        return {
-            "mic_epoch": payload.mic_epoch,
-            "voice_generation": rt.pet.turn_states[robot_id].generation,
-        }
-
     @app.post("/ui/api/pet/{robot_id}/turn")
     async def ui_pet_turn(robot_id: str, request: Request, payload: _UITurnPayload):
         _require_valid_session(request, store, require_csrf=True)
         require_configured_robot(settings, robot_id)
         rt = app.state.runtime
-        epoch, generation = payload.mic_epoch, payload.voice_generation
-        if epoch is not None or generation is not None:
-            if epoch is None or generation is None or not _mic_current(robot_id, epoch):
-                raise HTTPException(403, "Microphone disabled or changed")
-            if rt.pet.turn_states[robot_id].generation != generation:
-                raise HTTPException(409, "Speech superseded")
         event_id = payload.event_id or f"ui_{uuid.uuid4().hex[:12]}"
         turn = InteractionTurn(
             robot_id=robot_id,
-            turn_generation=generation or 0,
+            turn_generation=0,
             role="human",
             text=payload.text,
             priority=PRIORITY_HUMAN_SPEECH,
@@ -917,12 +739,7 @@ def register_virtual_ui_routes(
             source_event_id=event_id,
         )
         try:
-            decision = await rt.pet.run_brain_turn(
-                robot_id, turn,
-                session_valid=(
-                    (lambda: _mic_current(robot_id, epoch)) if epoch is not None else None
-                ),
-            )
+            decision = await rt.pet.run_brain_turn(robot_id, turn)
         except (ModelDecisionError, OllamaStreamProviderError, httpx.HTTPError) as exc:
             raise HTTPException(503, "Model backend unavailable") from exc
         except RuntimeError as exc:

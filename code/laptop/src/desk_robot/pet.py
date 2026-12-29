@@ -1943,7 +1943,7 @@ class PetController:
 
     async def _cancel_speech(self, robot_id: str) -> None:
         speaker = getattr(self.conversation, "speaker", None)
-        cancel_clip = getattr(speaker, "cancel_browser_playback", None)
+        cancel_clip = getattr(speaker, "cancel_local_playback", None)
         if cancel_clip is not None:
             cancel_clip(robot_id)
         task = self._active_speech_task_for(robot_id)
@@ -2823,6 +2823,8 @@ class PetController:
         including an unconfirmed speaker STOP. Explicit user tool requests
         and sensor collection remain live.
         """
+        if getattr(self, "mac_listening", False):
+            return True
         if self.multimodal is None:
             coordinator = getattr(self, "coordinator", None)
             return coordinator is not None and coordinator.voice_blocks_motion() is not None

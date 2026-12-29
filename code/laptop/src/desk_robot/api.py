@@ -153,7 +153,9 @@ async def _bounded_cleanup(coro, *, seconds: float, message: str):
     return await _bounded_head_reply(coro, seconds=seconds, timeout_message=message)
 
 
-def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
+def create_app(
+    settings: Settings, runtime: Runtime | None = None, *, local_voice: bool = False,
+) -> FastAPI:
     security = HTTPBearer(auto_error=False)
 
     @asynccontextmanager
@@ -162,6 +164,8 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
             # Separate operator and model credentials: models cannot mint motion permits.
             app.state.operator_token, app.state.tool_token = api_credentials(settings)
             owner = runtime if runtime is not None else await Runtime.create(settings)
+            if local_voice:
+                owner.local_voice = True
             conversation = inspect.getattr_static(owner, "conversation", None)
             if isinstance(conversation, Conversation):
                 conversation._has_pending_memory_mutations = (
@@ -170,7 +174,13 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
             return owner
 
         async with runtime_lifespan(app.state, create_runtime=create_runtime):
-            yield
+            if local_voice:
+                from .mac_voice import mac_voice_session
+
+                async with mac_voice_session(app.state.runtime):
+                    yield
+            else:
+                yield
 
     app = FastAPI(title="Desk robot controls", version="0.1.0", lifespan=lifespan)
     app.add_middleware(

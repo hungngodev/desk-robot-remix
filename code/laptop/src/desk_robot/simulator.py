@@ -396,7 +396,7 @@ class SimulatedSpeaker:
 
 
 @dataclass
-class _BrowserPlayback:
+class _LocalPlayback:
     key: str
     audio: bytes
     finished: asyncio.Future[bool]
@@ -406,7 +406,7 @@ class _BrowserPlayback:
 
 
 class LocalVirtualSpeaker:
-    """Synthesize locally. Only the browser playing this clip may confirm delivery."""
+    """Synthesize locally. Only the audio device playing this clip may confirm delivery."""
 
     supports_permission_checks = True
     supports_utterance_correlation = True
@@ -424,7 +424,8 @@ class LocalVirtualSpeaker:
         self._max_history = _validate_max_history(max_history)
         self._synth_timeout_s = max(0.1, float(synth_timeout_s))
         self._receipts: dict[str, PlaybackReceipt] = {}
-        self._pending: dict[str, _BrowserPlayback] = {}
+        self._pending: dict[str, _LocalPlayback] = {}
+        self.output = None
         self.spoken: list[dict[str, object]] = []
         self.active_robot: str | None = None
         self.audio_available = False
@@ -451,7 +452,7 @@ class LocalVirtualSpeaker:
             self.muted or self.disconnected or (clip.permitted and not clip.permitted())
             or (clip.owner is None and clip.may_take and not clip.may_take())
         ):
-            self.cancel_browser_playback(robot_id)
+            self.cancel_local_playback(robot_id)
             return None
         return clip.key
 
@@ -478,10 +479,12 @@ class LocalVirtualSpeaker:
     async def session(self, robots, *, passive: bool = False):
         yield
 
-    def cancel_browser_playback(self, rid: str) -> None:
+    def cancel_local_playback(self, rid: str) -> None:
         clip = self._pending.pop(rid, None)
         if clip and not clip.finished.done():
             clip.finished.set_result(False)
+            if clip.owner and self.output:
+                self.output.stop(clip.key)
         receipt = self._receipts.get(rid)
         if receipt and receipt.status in ("admitted", "transmitted"):
             self._receipts[rid] = replace(receipt, status="aborted", confirmed=False)
@@ -489,7 +492,7 @@ class LocalVirtualSpeaker:
             self.active_robot = None
 
     async def interrupt(self, robot) -> None:
-        self.cancel_browser_playback(robot.id if hasattr(robot, "id") else str(robot))
+        self.cancel_local_playback(robot.id if hasattr(robot, "id") else str(robot))
 
     async def _synthesize(self, robot, text: str) -> bytes:
         url = self.settings.kokoro_url.strip().rstrip("/")
@@ -528,7 +531,7 @@ class LocalVirtualSpeaker:
         admission_check: Callable[[], bool] | None = None,
     ) -> bool:
         rid = robot.id
-        self.cancel_browser_playback(rid)
+        self.cancel_local_playback(rid)
         receipt = PlaybackReceipt(
             utterance_id=utterance_id or f"utt_{uuid.uuid4().hex}",
             robot_id=rid, device_id=getattr(robot, "device_id", "") or rid,
@@ -549,19 +552,23 @@ class LocalVirtualSpeaker:
             self.audio_available = bool(audio)
             if not audio:
                 return False
-            clip = _BrowserPlayback(
+            clip = _LocalPlayback(
                 uuid.uuid4().hex, audio, asyncio.get_running_loop().create_future(),
                 permission_check, admission_check,
             )
             self._pending[rid] = clip
-            # No browser has received the clip until a session claims it.
-            await asyncio.wait({clip.finished}, timeout=3)
+            if self.output is None:
+                return False
+            self.output.submit(rid, clip.key)
+            deadline = time.monotonic() + 65
+            while not clip.finished.done():
+                if self.playback_key(rid) is None or time.monotonic() >= deadline:
+                    self.cancel_local_playback(rid)
+                    break
+                await asyncio.wait({clip.finished}, timeout=0.1)
             if clip.owner is None:
                 return False
-            try:
-                played = await asyncio.wait_for(clip.finished, timeout=65)
-            except TimeoutError:
-                played = False
+            played = clip.finished.result()
             if on_transmitted:
                 on_transmitted()
             if played and (not permission_check or permission_check()):
@@ -577,6 +584,8 @@ class LocalVirtualSpeaker:
             if self._receipts.get(rid) is receipt or (
                 clip is not None and self._pending.get(rid) is clip
             ):
+                if clip and not clip.finished.done():
+                    self.cancel_local_playback(rid)
                 self._pending.pop(rid, None)
                 self._receipts[rid] = replace(
                     receipt, status=status, confirmed=status == "completed",
