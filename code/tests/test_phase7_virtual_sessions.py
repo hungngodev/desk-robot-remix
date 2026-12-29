@@ -554,8 +554,8 @@ async def test_s06_delivery_evidence_gating_ambiguous_and_retired_receipt(tmp_pa
         assert first_try == []
         after_unconf = memory.get_standing_intent(rem.id)
         assert after_unconf.state == "ambiguous"
-        assert memory.record_standing_intent_checkin(rem.id) is True
-        assert memory.record_standing_intent_checkin(rem.id) is False
+        assert memory.reserve_standing_intent_checkin(after_unconf) is not None
+        assert memory.reserve_standing_intent_checkin(after_unconf) is None
 
         # Confirmed playback completes a fresh reminder cleanly to delivered.
         rem2 = memory.create_standing_intent(

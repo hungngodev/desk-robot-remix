@@ -51,8 +51,8 @@ def test_standing_intent_cas_lifecycle_and_ambiguous_reopen(tmp_path):
     reopened = MemoryStore(root, ["robot-01"])
     persisted = reopened.get_standing_intent(amb.id)
     assert persisted is not None and persisted.state == "ambiguous"
-    assert reopened.record_standing_intent_checkin(amb.id, now=t0 + 20.0) is True
-    assert reopened.record_standing_intent_checkin(amb.id, now=t0 + 21.0) is False
+    assert reopened.reserve_standing_intent_checkin(persisted, now=t0 + 20.0) is not None
+    assert reopened.reserve_standing_intent_checkin(persisted, now=t0 + 21.0) is None
 
     # cancel_standing_intent is terminal.
     canc = reopened.create_standing_intent("robot-01", "timer", "water", "Drink water", now=t0)

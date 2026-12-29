@@ -1765,6 +1765,7 @@ class Conversation:
         deliberate: bool = False,
         claim_deadline: dict[str, object] | None = None,
         on_transmitted: Callable[[], None] | None = None,
+        on_transmission_attempted: Callable[[], None] | None = None,
         utterance_id: str | None = None,
     ) -> bool:
         """Reuse exactly one speaker/session owner for optional autonomous remarks.
@@ -1838,6 +1839,8 @@ class Conversation:
                     def mark_transmission() -> None:
                         nonlocal transmission_attempted
                         transmission_attempted = True
+                        if on_transmission_attempted is not None:
+                            on_transmission_attempted()
 
                     try:
                         if not await self._say_with_permission(
