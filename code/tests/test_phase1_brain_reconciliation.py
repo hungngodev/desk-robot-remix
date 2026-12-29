@@ -18,6 +18,7 @@ from desk_robot.brain_context import memory_provenance_label
 from desk_robot.config import RobotConfig, Settings
 from desk_robot.conversation import Conversation
 from desk_robot.memory import Memory, MemoryStore
+from desk_robot.operations import OperationError
 from desk_robot.pet import PetController
 from desk_robot.pet_brain import (
     build_active_tool_registry,
@@ -552,7 +553,9 @@ async def test_approach_validates_max_steps_strictly(tmp_path):
             return (SimpleNamespace(status="planned", reason=None), None, None)
 
     class FakeCoord:
-        def navigate(self, robot_id, *, label, session_id, turn_id, turn_current, max_steps=None):
+        async def approach(
+            self, robot_id, *, label, session_id, turn_id, turn_current, max_steps=None,
+        ):
             assert turn_current()
             nav_calls.append(max_steps)
             return SimpleNamespace(id="job-1", state="queued")
@@ -790,9 +793,8 @@ def test_memory_provenance_label_uses_strict_bool_for_operator_edited():
 
 
 @pytest.mark.parametrize("edge", ["correction", "stop", "initiative"])
-async def test_brain_route_ownership_follows_directed_turn(tmp_path, edge):
+async def test_brain_route_ownership_follows_directed_turn(tmp_path, edge, monkeypatch):
     cfg = _make_settings(tmp_path)
-    cfg.robots[0].motion_enabled = True
     rt = Runtime(cfg)
     rid = "robot-01"
     head = SpatialHead(rid)
@@ -803,7 +805,8 @@ async def test_brain_route_ownership_follows_directed_turn(tmp_path, edge):
 
     def route(robot_id, *, label, session_id, turn_id, max_steps, **kwargs):
         assert label == "red keys"
-        job = navigate(robot_id, goal=(4, 2), start=(2, 2), heading=0,
+        x = 2 + head.x_mm // 20
+        job = navigate(robot_id, goal=(x + 2, 2), start=(x, 2), heading=0,
                        max_steps=max_steps, **kwargs)
         jobs.append(job)
         return job
@@ -827,7 +830,12 @@ async def test_brain_route_ownership_follows_directed_turn(tmp_path, edge):
 
     head.command = command
     try:
-        await rt.coordinator.operator_arm(rid)
+        now = time.monotonic()
+        head.monotonic = lambda: now
+        monkeypatch.setattr("desk_robot.controller.time", SimpleNamespace(monotonic=lambda: now))
+        monkeypatch.setattr("desk_robot.controller.continuous_monotonic", lambda: now)
+        await rt.apply_owner_permissions(rid, motion_enabled=True)
+        now += 301.0
         rt.pet.states[rid].enabled = True
         await rt.pet._touch_from_body(rid, rt.pet.states[rid].generation)
         registry = build_active_tool_registry(rt.pet, rid)
@@ -836,15 +844,71 @@ async def test_brain_route_ownership_follows_directed_turn(tmp_path, edge):
             turn, ts, motion_ready=True,
         )
         job, = jobs
+        assert rid not in rt.coordinator.permits
         await rt.coordinator.tasks[job.id]
         assert head.commands[-1] == "halt"
         assert not head.armed
         if edge == "initiative":
             assert job.state == "succeeded" and head.x_mm == 40
+            now += 301.0
+            gen = ts.advance(priority=PRIORITY_HUMAN_SPEECH).value
+            await rt.pet._touch_from_body(rid, rt.pet.states[rid].generation)
+            await registry.execute_batch(
+                [ToolCall("again", "approach", {"target": "red keys", "max_steps": 1}, gen)],
+                InteractionTurn(rid, gen, "human", "Closer", is_directed=True),
+                ts, motion_ready=True,
+            )
+            assert len(jobs) == 2
+            await rt.coordinator.tasks[jobs[1].id]
+            assert jobs[1].state == "succeeded" and head.x_mm == 60, jobs[1].error
+            assert rid not in rt.coordinator.permits
         else:
             assert head.x_mm == 20
             assert job.state == "cancelled" and job.result is None
             assert "turn" in job.error
         assert not any(k.startswith("_") for k in job.data())
+    finally:
+        await rt.close()
+
+
+@pytest.mark.parametrize("retire", ["turn", "off_on", "fault", "planner"])
+async def test_pet_approach_never_leaves_manual_authority(tmp_path, retire):
+    rt = Runtime(_make_settings(tmp_path))
+    rid = "robot-01"
+    coord = rt.coordinator
+    head = SpatialHead(rid)
+    coord.heads[rid] = rt.pet.heads[rid] = head
+    ts = rt.pet.turn_states[rid]
+    gen = ts.advance(priority=PRIORITY_HUMAN_SPEECH).value
+
+    async def preflight(robot_id):
+        if retire == "turn":
+            ts.on_stop()
+        elif retire == "off_on":
+            await rt.apply_owner_permissions(robot_id, motion_enabled=False)
+            await rt.apply_owner_permissions(robot_id, motion_enabled=True)
+        elif retire == "fault":
+            head.safety_ready = False
+            await rt.pet._touch_from_body(rid, rt.pet.states[rid].generation)
+
+    try:
+        await rt.apply_owner_permissions(rid, motion_enabled=True)
+        _seed_safe_grid(rt.spatial, rid, head)
+        rt.pet.states[rid].enabled = True
+        await rt.pet._touch_from_body(rid, rt.pet.states[rid].generation)
+        coord._hardware_preflight = preflight
+        results = await build_active_tool_registry(rt.pet, rid).execute_batch(
+            [ToolCall("go", "approach", {"target": "unseen"}, gen)],
+            InteractionTurn(rid, gen, "human", "Go there", is_directed=True),
+            ts, motion_ready=True,
+        )
+        if retire == "turn":
+            assert not results
+        else:
+            assert not results[0].data.get("dispatched")
+        assert not coord.jobs and rid not in coord.permits
+        assert set(head.commands) <= {"halt"}
+        with pytest.raises(OperationError, match="permit"):
+            coord.navigate(rid, goal=(4, 2), start=(2, 2), heading=0)
     finally:
         await rt.close()

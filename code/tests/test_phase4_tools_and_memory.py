@@ -943,11 +943,12 @@ async def test_approach_max_steps_bounds_and_unavailable_planner(tmp_path):
                 SimpleNamespace(status="planned", reason=None), None, None,
             ),
         )
-        pet.coordinator = SimpleNamespace(
-            navigate=lambda rid, **kw: (
-                nav_calls.append(kw) or SimpleNamespace(id="job-1", state="queued")
-            ),
-        )
+
+        async def approach(rid, **kw):
+            nav_calls.append(kw)
+            return SimpleNamespace(id="job-1", state="queued")
+
+        pet.coordinator = SimpleNamespace(approach=approach)
         pet.turn_states["robot-01"].on_human_speech_onset()
         robot = pet.settings.robot("robot-01")
         reg = pet._build_active_tool_registry(
@@ -1385,7 +1386,7 @@ async def test_preseal_motion_generation_survives_only_original_grant(
         plan.append((rid, kw))
         return SimpleNamespace(status='planned', reason=None), None, None
 
-    def navigate(rid, **kw):
+    async def approach(rid, **kw):
         nav.append((rid, kw))
         return SimpleNamespace(id=f'fixture-job-{len(nav)}', state='queued')
 
@@ -1393,7 +1394,7 @@ async def test_preseal_motion_generation_survives_only_original_grant(
         states={RID: SimpleNamespace(grid=SimpleNamespace(anchored=True), envelope=object())},
         plan_navigation=planned,
     )
-    pet.coordinator = SimpleNamespace(navigate=navigate)
+    pet.coordinator = SimpleNamespace(approach=approach)
     actual_read = conv._run_tracked_memory_read
 
     async def tracked_read(fn, *args, **kwargs):

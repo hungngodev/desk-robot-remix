@@ -1715,7 +1715,7 @@ def build_active_tool_registry(
             raise ValueError("approach max_steps must be an integer in 1..12")
         target = str(call.arguments.get("target") or turn.active_target or "").strip()[:80]
         coordinator = getattr(host, "coordinator", None)
-        navigate = getattr(coordinator, "navigate", None)
+        approach = getattr(coordinator, "approach", None)
         out: dict[str, object] = {
             "target": target or None,
             "pickup_authorized": False,
@@ -1725,7 +1725,7 @@ def build_active_tool_registry(
         }
         if max_steps is not None:
             out["max_steps"] = max_steps
-        if not target or not callable(navigate):
+        if not target or not callable(approach):
             out["reason"] = "missing_target" if not target else "spatial_planner_unavailable"
             return out
         # The tool returns while the coordinator still owns future drive commands.
@@ -1735,12 +1735,13 @@ def build_active_tool_registry(
 
         def turn_current() -> bool:
             return (
-                not turns.superseded_since(generation, priority=priority)
+                approach_motion_ready(host, robot_id, motion_generation=motion_generation)
+                and not turns.superseded_since(generation, priority=priority)
                 and (source_current is None or source_current())
             )
 
         try:
-            job = navigate(
+            job = await approach(
                 robot_id,
                 label=target,
                 session_id=f"brain-{robot_id}",

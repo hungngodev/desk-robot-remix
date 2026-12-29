@@ -586,6 +586,41 @@ class Coordinator:
         return dict(entry) if isinstance(entry, dict) else None
 
     async def operator_arm(self, robot_id: str, *, require_low_battery: bool = False):
+        await self._authorize_one_job(robot_id, require_low_battery=require_low_battery)
+        return {
+            "robot_id": robot_id,
+            "operator_permit": True,
+            "expires_in_seconds": 30,
+            "physical_armed": False,
+            "note": "One bounded job may consume this permit; no idle keepalive",
+        }
+
+    async def approach(
+        self, robot_id: str, *, label: str, session_id: str, turn_id: str,
+        turn_current: Callable[[], bool], max_steps: int | None,
+    ) -> Job:
+        """Admit one pet request under the owner's live Motion choice."""
+        camera = self._camera_motion_grant()
+        memory = self.settings.voice_memory_consent_generation
+        if not turn_current():
+            raise OperationError("Approach superseded before preflight")
+        await self._authorize_one_job(robot_id)
+        # No await between grant, final validation and consumption.
+        try:
+            self._require_camera_motion_grant(camera)
+            if not turn_current() or memory != self.settings.voice_memory_consent_generation:
+                raise OperationError("Approach superseded during preflight")
+            return self.navigate(
+                robot_id, label=label, session_id=session_id, turn_id=turn_id,
+                max_steps=max_steps, turn_current=turn_current,
+            )
+        finally:
+            if robot_id in self.permits:
+                self._retire_permit(robot_id)
+
+    async def _authorize_one_job(
+        self, robot_id: str, *, require_low_battery: bool = False,
+    ) -> None:
         robot = self.robot(robot_id)
         if self.closed:
             raise OperationError("Coordinator closing")
@@ -633,13 +668,6 @@ class Coordinator:
         deadlines = getattr(self, "_permit_continuous_deadlines", None)
         if deadlines is not None:
             deadlines[robot_id] = request_started.continuous_s + 30
-        return {
-            "robot_id": robot_id,
-            "operator_permit": True,
-            "expires_in_seconds": 30,
-            "physical_armed": False,
-            "note": "One bounded job may consume this permit; no idle keepalive",
-        }
 
     async def stop(self, robot_id: str):
         """An explicit requested HALT may recover host motion admission."""

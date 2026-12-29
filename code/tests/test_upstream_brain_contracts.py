@@ -366,7 +366,9 @@ async def test_all_seven_active_tools_real_contracts(tmp_path):
             pytest.fail("Preplanning from (0, 0) would consume a search before localization")
 
     class FakeCoordinator:
-        def navigate(self, robot_id, *, label, session_id, turn_id, turn_current, max_steps=None):
+        async def approach(
+            self, robot_id, *, label, session_id, turn_id, turn_current, max_steps=None,
+        ):
             if label == "blocked":
                 from desk_robot.operations import OperationError
 
