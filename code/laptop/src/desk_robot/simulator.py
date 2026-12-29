@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from io import BytesIO
+from logging import getLogger
 
 import httpx
 import numpy as np
@@ -546,6 +547,9 @@ class LocalVirtualSpeaker:
         try:
             if self.muted or self.disconnected or (permission_check and not permission_check()):
                 return False
+            synthesis_requested = (
+                self.client is not None and is_local_endpoint(self.settings.kokoro_url)
+            )
             audio = await self.synthesize(robot, text)
             if self._receipts.get(rid) is not receipt:
                 return False
@@ -553,6 +557,14 @@ class LocalVirtualSpeaker:
                 return False
             self.audio_available = bool(audio)
             if not audio:
+                if (
+                    synthesis_requested and not self.muted and not self.disconnected
+                    and (admission_check is None or admission_check())
+                ):
+                    getLogger(__name__).warning(
+                        "Local voice synthesis unavailable. Check Kokoro and the selected voice. "
+                        "Typed chat is still available."
+                    )
                 return False
             clip = _LocalPlayback(
                 uuid.uuid4().hex, audio, asyncio.get_running_loop().create_future(),
