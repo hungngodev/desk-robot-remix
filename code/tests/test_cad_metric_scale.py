@@ -1,11 +1,13 @@
 """Guard native-scale source geometry and the provisional Fusion import contract."""
 
 import ast
+import json
 import math
 import re
 import shutil
 import struct
 import subprocess
+import sys
 from pathlib import Path
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
@@ -172,3 +174,35 @@ def test_gy530_fit_cup_preserves_nominal_board_clearance(tmp_path):
     # Use the pocket corners at the floor, excluding the removal notch.
     corners = [(x, y) for x, y, z in vertices if z == 1.5 and x >= 2]
     _assert_native_dimensions([(x, y, 0) for x, y in corners], (25.7, 12.7, 0))
+
+
+@pytest.mark.skipif(shutil.which("openscad") is None, reason="Needs OpenSCAD CLI")
+def test_fit_kit_reports_tray_conflict_and_rejects_changed_mesh(tmp_path):
+    script = ROOT / "code/scripts/export_fit_kit.py"
+    command = [sys.executable, str(script), "--output", str(tmp_path)]
+
+    def run(*args):
+        return subprocess.run(command + list(args), capture_output=True, text=True, timeout=180)
+
+    export = run()
+    assert export.returncode == 0, export.stderr
+    verified = run("--verify")
+    assert verified.returncode == 0, verified.stderr
+    report = json.loads(verified.stdout)
+    assert report == json.loads(export.stdout)
+    assert report["hardware_fit_verified"] is False
+    screen = report["source_chassis_battery_footprint"]
+    assert screen["candidate_tray_xy_mm"] == [107.6, 40.6]
+    assert screen["flat_tray_any_yaw_impossible"] is True
+    mesh = tmp_path / "fit_stls/battery_boost_tray.stl"
+    data = bytearray(mesh.read_bytes())
+    mesh.write_bytes(data[:-1])
+    truncated = run("--verify")
+    assert truncated.returncode != 0
+    assert "Invalid binary STL triangles: battery_boost_tray.stl" in truncated.stderr
+
+    data[0] ^= 1  # Change the STL header while leaving every triangle intact.
+    mesh.write_bytes(data)
+    changed = run("--verify")
+    assert changed.returncode != 0
+    assert "STL changed: fit_stls/battery_boost_tray.stl" in changed.stderr

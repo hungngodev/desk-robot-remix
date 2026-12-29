@@ -39,12 +39,14 @@ installed. The mesh verifier rejects altered installed quantities or coupon
 labels, forged provisional quantities, non-millimeter units, mismatched part
 identities, duplicate JSON keys and nonfinite manifest numbers. When the original stepper chassis STL is present, the manifest also
 compares the exported battery tray against that source chassis outer footprint.
-An oversized tray is a visible axis-aligned packaging conflict, not a reason
-to remove the protected battery. Even a successful bounding-box screen could
-never prove interior or diagonal clearance, motor sweep, service access, or
-real physical fit. Final assembly print quantities come only after real parts are fitted,
-licensed, and qualified; this provisional export does not create another
-purchase or production parts list.
+The current 107.6 × 40.6 mm tray includes two 8 mm mounting tabs.
+Its span exceeds the stepper chassis outer diagonal of 103.892 mm.
+No flat rotation fits inside this reference footprint. The 91.6 mm
+dimension on the paper drawing covers only the tray walls. Preserve
+the original mesh and protection hardware. Check an external mount
+or a larger chassis against wheel travel, cable exit, dock and servo
+sweep before printing an assembly. A passing mesh check covers
+geometry and source consistency only.
 
 Source [one_robot_adapter_kit.scad](one_robot_adapter_kit.scad) is original CC0 parametric geometry. It can produce **seven** separate provisional parts:
 
