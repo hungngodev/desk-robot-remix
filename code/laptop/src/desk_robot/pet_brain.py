@@ -124,6 +124,53 @@ def _should_inherit_active_target(text: str, prior_target: str | None) -> bool:
 
 
 @dataclass(frozen=True, slots=True)
+class SceneCheckpoint:
+    change: SceneChange
+    received_at: float
+    received_continuous_at: float | None
+    generation: int
+    camera_generation: int | None
+    consent: int
+    desk_revision: int | None
+
+    def permitted(self, host: Any, robot_id: str) -> bool:
+        state = host.states[robot_id]
+        if not state.enabled or state.generation != self.generation:
+            return False
+        if not host._camera_generation_current(robot_id, self.camera_generation):
+            return False
+        if self.desk_revision is not None:
+            return (
+                host.virtual_media is not None
+                and host.virtual_media.desk_view_revision(robot_id) == self.desk_revision
+            )
+        return (
+            host.settings.camera_enabled
+            and host.settings.camera_consent_generation == self.consent
+            and (host.settings.mode != "hardware" or host.settings.voice_vision_tools_enabled)
+        )
+
+    def summary(self, host: Any, robot_id: str) -> dict[str, object] | None:
+        if not self.permitted(host, robot_id):
+            return None
+        age, _ = validate_elapsed_with_sleep(
+            self.received_at, self.received_continuous_at, require_continuous=True,
+        )
+        if age is None or age > host.max_observation_age:
+            return None
+        return {
+            "kind": self.change.kind,
+            "description": self.change.description[:200],
+            "confidence": self.change.confidence,
+            "age_ms": round(age * 1000),
+            "source": "virtual_desk" if self.desk_revision is not None else (
+                "sense_camera" if host.settings.mode == "hardware" else "simulation"
+            ),
+            "historical_not_current": True,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class ProactiveTurnContext:
     """Typed safety, freshness, evidence, and bid context for autonomous brain turns."""
 
@@ -445,15 +492,13 @@ def build_working_context(
         if isinstance(item, Mapping) and item.get("content")
     ]
     observations: dict[str, object] = {}
-    last_change = getattr(state, "last_change", None)
-    if last_change is not None and getattr(last_change, "kind", None) not in SOUND_EVENT_KINDS:
-        observations["latest_change"] = {
-            "kind": getattr(last_change, "kind", None),
-            "description": str(getattr(last_change, "description", ""))[:200],
-            "confidence": getattr(last_change, "confidence", None),
-        }
+    checkpoint = getattr(state, "scene_checkpoint", None)
+    if local_model and proactive is None and checkpoint is not None:
+        summary = checkpoint.summary(host, robot_id)
+        if summary is not None:
+            observations["latest_change"] = summary
     last_event = getattr(state, "last_event", None)
-    if isinstance(last_event, ExternalSoundReport):
+    if local_model and isinstance(last_event, ExternalSoundReport):
         if state.enabled and state.generation == last_event.generation:
             age, _ = validate_elapsed_with_sleep(
                 last_event.received_at, last_event.received_continuous_at, require_continuous=True,
@@ -463,8 +508,8 @@ def build_working_context(
                     "kind": last_event.kind, "description": last_event.description,
                     "receipt_age_s": age,
                 }
-    elif last_event:
-        observations["last_event"] = str(last_event)[:160]
+    elif local_model and isinstance(last_event, str) and last_event:
+        observations["last_event"] = last_event[:160]
     observations["battery_low"] = getattr(state, "last_battery_low", None)
     observations["dock_charging_inhibited"] = bool(host.is_dock_charging_inhibited(robot_id))
     observations["safety_fault"] = getattr(state, "last_safety_fault", None)
@@ -2518,9 +2563,13 @@ async def run_brain_turn(
                 and (session_valid is None or session_valid())
             )
 
+        scene_context: SceneCheckpoint | None = None
+
         def _vision_current(
             *, require_freshness: bool = True, require_current_view: bool = True,
         ) -> bool:
+            if scene_context is not None and not scene_context.permitted(host, robot_id):
+                return False
             return all(
                 fresh(require_current_view=require_current_view) if require_freshness else scope()
                 for scope, fresh in (*look_summaries.values(), *pending_looks.values())
@@ -2641,11 +2690,14 @@ async def run_brain_turn(
             if proactive is None:
                 if not _turn_permitted():
                     return None
+                nonlocal scene_context
                 context = _build_context()
+                if "latest_change" in context["observations"]:
+                    scene_context = state.scene_checkpoint
                 available_tools = _round_available_tools(allow_tools)
                 # Working context can spend the remaining Look lifetime in SQLite.
                 if (
-                    (look_summaries or pending_looks or local_recall_permissions)
+                    (scene_context or look_summaries or pending_looks or local_recall_permissions)
                     and not _turn_permitted()
                 ):
                     return None
@@ -3149,7 +3201,7 @@ async def run_brain_turn(
                         or proactive.camera_derived
                         or proactive.scheduled_activity
                         or proactive.change.kind == "battery_low"
-                        or (local_speech and (look_summaries or pending_looks))
+                        or (local_speech and (scene_context or look_summaries or pending_looks))
                     )
                     else None
                 ),
@@ -3261,7 +3313,7 @@ async def run_brain_turn(
                     admission_check=(
                         admission_valid
                         if required_claims or limitation_reply
-                        or (visual_admission and (look_summaries or pending_looks))
+                        or (visual_admission and (scene_context or look_summaries or pending_looks))
                         else None
                     ),
                     deliberate=active_turn.is_directed,

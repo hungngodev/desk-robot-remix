@@ -50,7 +50,7 @@ class CameraRobotState(Protocol):
     suppressed: int
     last_initiative_suppression: str | None
     events: int
-    last_event: str | None
+    last_event: str | SceneChange | None
     last_error: str | None
     gate: VisualChangeGate
     last_person_face_cue_at: float | None
@@ -529,7 +529,7 @@ async def observe_camera_loop(
                         # A revoked camera guess may not even become a
                         # public pet status event or speech candidate.
                         state.events += 1
-                        state.last_event = change.description
+                        state.last_event = change
                         person_cue = (
                             (lambda rid=robot_id, ch=change, gen=generation, rec=received,
                              pe=preemption_epoch, ccg=camera_consent_generation,

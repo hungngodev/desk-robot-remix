@@ -503,8 +503,9 @@ class PetState:
     last_activity_decision: str | None = None
     personality_wait_anchor: float | None = None
     stale_camera_events: int = 0
-    last_event: str | ExternalSoundReport | None = None
+    last_event: str | SceneChange | ExternalSoundReport | None = None
     last_change: SceneChange | None = field(default=None, repr=False)
+    scene_checkpoint: _pet_brain.SceneCheckpoint | None = field(default=None, repr=False)
     last_scene_frame_at: float | None = None  # latest processed Mac receipt, this robot only
     camera_writes: dict[str, bool] = field(default_factory=dict, repr=False)
     active_camera_id: str | None = field(default=None, repr=False)
@@ -607,7 +608,7 @@ class PetState:
 
     @property
     def last_event_text(self) -> str | None:
-        if isinstance(self.last_event, ExternalSoundReport):
+        if isinstance(self.last_event, (ExternalSoundReport, SceneChange)):
             return self.last_event.description
         return self.last_event
 
@@ -2808,6 +2809,7 @@ class PetController:
         if state.last_hub_generation != hub_generation:
             state.gate.reset()
             state.last_scene_frame_at = None
+            state.scene_checkpoint = None
             state.last_hub_generation = hub_generation
         return hub_generation
 
@@ -3185,7 +3187,6 @@ class PetController:
             if admitted_social_grant is None else admitted_social_grant
         )
         state = self.states[robot_id]
-        state.last_change = change
         state.last_initiative_gate_reason = None
         scheduled_quiet = self._quiet_hours_active()
         now = time.monotonic()
@@ -3267,6 +3268,18 @@ class PetController:
             state.low_value_speech_candidates += 1
             state.suppress_initiative("insufficient_grounded_context")
             return False
+        if camera_derived:
+            media = self.virtual_media if self.settings.virtual_interactive else None
+            checkpoint = _pet_brain.SceneCheckpoint(
+                change, offered_at, offered_continuous_at, generation,
+                camera_generation, admitted_camera_grant,
+                media.desk_view_revision(robot_id) if media is not None else None,
+            )
+            previous = state.scene_checkpoint
+            if (previous is None or not previous.permitted(self, robot_id)
+                    or offered_at > previous.received_at):
+                state.scene_checkpoint = checkpoint
+        state.last_change = change
         external_report = not camera_derived and change.kind in SOUND_EVENT_KINDS
         if (
             observation is not None and observation.matched_intents

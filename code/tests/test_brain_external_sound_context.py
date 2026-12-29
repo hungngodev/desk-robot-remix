@@ -75,3 +75,47 @@ async def test_directed_turn_keeps_sound_report_source_and_original_age(settings
             assert "latest_change" not in other and "external_sound_report" not in other
     finally:
         await pet.close()
+
+
+async def test_camera_checkpoint_preserves_scope_and_receipt_order(settings, tmp_path):
+    rid = settings.robots[0].id
+    memory = MemoryStore(tmp_path, [rid])
+    chat = Conversation(settings, object(), SimulatedSpeaker(), memory=memory)
+    pet = PetController(settings, {rid: SimulatedHead(rid)}, chat, memory, SimulatedScene())
+    state = pet.states[rid]
+    state.enabled = True
+    pet.voice_monitor_ready = False
+    now = time.monotonic()
+
+    def offer(name, age):
+        pet._consider_speech(
+            rid, SceneChange("object", name, 0.97), state.generation, camera_derived=True,
+            received_at=now - age, received_continuous_at=now - age,
+        )
+
+    def facts(local=True):
+        return pet.build_working_context(rid, include_private=local)["observations"]
+
+    try:
+        with (
+            patch("desk_robot.pet.time", wraps=time) as clock,
+            patch("desk_robot.sleep_clock.time", clock),
+            patch("desk_robot.pet.continuous_monotonic", return_value=now) as awake,
+            patch("desk_robot.sleep_clock.continuous_monotonic", awake),
+        ):
+            clock.monotonic.return_value = now
+            offer("red keys", 0.1)
+            assert state.scene_checkpoint is not None, state.last_initiative_suppression
+            offer("old keys", 0.4)
+            state.last_event = SceneChange("object", "old keys", 0.97)
+            assert facts()["latest_change"]["description"] == "red keys"
+            assert facts()["latest_change"]["source"] == "simulation"
+            assert facts()["latest_change"]["age_ms"] == 100
+            assert "last_event" not in facts()
+            assert "latest_change" not in facts(False)
+            awake.return_value += pet.max_observation_age + 1
+            assert "latest_change" not in facts()
+            offer("very late", 2 * pet.max_observation_age)
+            assert "latest_change" not in facts()
+    finally:
+        await pet.close()
