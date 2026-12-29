@@ -69,6 +69,7 @@ class Detection:
     label: str
     confidence: float
     box: tuple[float, float, float, float]
+    observed_label: str | None = None
 
     @property
     def center(self):

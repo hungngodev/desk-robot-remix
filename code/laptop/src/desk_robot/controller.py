@@ -39,6 +39,7 @@ from .grasp_feedback import (
     verify_grasp_hold,
 )
 from .motion_authority import HostStopState, StopConfirmationTracker
+from .object_detector import select_unique_detection
 from .object_search import ObjectSearchResult, summarize_search_observation
 from .object_targets import ObjectTarget
 from .operations import OperationError, dispatch_job_command, require_active_operation
@@ -2505,24 +2506,21 @@ class Coordinator:
                 self._pickup_live_media(robot_id, camera_grant)
             return await self.vision.detect(jpeg, target)
 
-        objects = [
-            d
-            for d in await _bounded_head_reply(
-                detect_current(), seconds=15.0,
-                timeout_message="Pickup vision inference timeout",
-            )
-            if d.label == target
-            and d.confidence >= c.min_confidence
-            and 0 <= d.box[0] < d.box[2] <= c.image_width
-            and 0 <= d.box[1] < d.box[3] <= c.image_height
-        ]
-        if len(objects) != 1:
+
+        results = await _bounded_head_reply(
+            detect_current(), seconds=15.0,
+            timeout_message="Pickup vision inference timeout",
+        )
+        _, detection = select_unique_detection(
+            results, target, c.image_width, c.image_height, c.min_confidence,
+        )
+        if detection is None:
             raise OperationError("Lost or ambiguous target; stop and request operator intervention")
         if self.settings.mode == "hardware":
             self._pickup_live_media(robot_id, camera_grant)
             if _stamp_age_s(ClockStamp(jpeg_received_at, jpeg_received_cont)) > 2.0:
                 raise OperationError("Pickup visual evidence expired during inference")
-        return objects[0], jpeg_received_at
+        return detection, jpeg_received_at
 
     async def _pickup(
         self, job: Job, target: str, c: Calibration,

@@ -819,11 +819,6 @@ def _classify_blob(
     return "candy"
 
 
-@dataclass(frozen=True)
-class DeskDetection(Detection):
-    observed_label: str
-
-
 class HonestDeskVision:
     """Pixel-only detector: classifies color + silhouette with zero world label access."""
 
@@ -837,7 +832,7 @@ class HonestDeskVision:
         }) > 1:
             return []
         return [
-            DeskDetection(label, 0.92, box, f"{color} {shape}")
+            Detection(label, 0.92, box, observed_label=f"{color} {shape}")
             for color, shape, box in self._blobs(jpeg, want_color)
             if want_shape is None or shape == want_shape
         ]

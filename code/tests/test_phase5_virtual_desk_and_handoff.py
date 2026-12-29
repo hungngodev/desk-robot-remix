@@ -13,6 +13,7 @@ import pytest
 from desk_robot.api import create_app
 from desk_robot.aux import validate_aux
 from desk_robot.config import RobotConfig, Settings
+from desk_robot.object_detector import select_unique_detection
 from desk_robot.runtime import Runtime
 from desk_robot.simulator import SimulatedChat, SimulatedSpeaker
 from desk_robot.spatial_bracket import BracketError
@@ -114,6 +115,7 @@ async def test_honest_desk_vision_red_tape_blue_keys_occlusion_and_spectator():
     blue_hits = await vis.detect(jpeg, "blue keys")
     tape_hits = await vis.detect(jpeg, "red tape")
     assert len(blue_hits) == 1
+    assert select_unique_detection(blue_hits, "blue keys", 320, 240, 0.85)[0] == "camera_seen"
     assert len(tape_hits) == 1
 
     # Spectator yaw and face changes NEVER alter the pet's fixed camera pixels.

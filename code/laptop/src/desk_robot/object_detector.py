@@ -101,8 +101,9 @@ def _frame_valid(frame: DetectorFrame, query: ObjectQuery, owner: ObjectOwner,
     return None
 
 
-def _checked_detection(results: object, label: str, width: int, height: int,
-                       threshold: float) -> tuple[str, Detection | None]:
+def select_unique_detection(
+    results: object, label: str, width: int, height: int, threshold: float,
+) -> tuple[str, Detection | None]:
     """A low score is uncertain, not a trustworthy negative observation."""
     if type(results) is not list or len(results) > 128:
         return "invalid_detector_result", None
@@ -339,8 +340,7 @@ async def detect_object_frame(
         reason = live()
         if reason:
             return reject(reason)
-        outcome, best = _checked_detection(results, query.label, width, height,
-                                           min_confidence)
+        outcome, best = select_unique_detection(results, query.label, width, height, min_confidence)
         if outcome == "invalid_detector_result":
             return reject(outcome)
         if outcome in ("inconclusive_low_confidence", "inconclusive_multiple_candidates"):

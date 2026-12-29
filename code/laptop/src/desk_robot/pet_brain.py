@@ -75,8 +75,7 @@ from .simulator import LocalVirtualSpeaker
 from .sleep_clock import continuous_monotonic, is_valid_clock_sample, validate_elapsed_with_sleep
 from .speech_adapters import KokoroHeadSpeaker, SpeechPermissionRevoked
 from .transport import HeadError
-from .virtual_desk import DeskDetection
-from .vision import VISION_ABSTENTION, OllamaScene, SceneChange
+from .vision import VISION_ABSTENTION, Detection, OllamaScene, SceneChange
 
 logger = logging.getLogger(__name__)
 _EVENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
@@ -1044,7 +1043,7 @@ def build_active_tool_registry(
                     result["target"] = label
                     result["detected"] = bool(detections)
                     result["boxes"] = [list(d.box) for d in detections[:8]]
-                    if all(isinstance(d, DeskDetection) for d in detections[:8]):
+                    if all(isinstance(d, Detection) and d.observed_label for d in detections[:8]):
                         result["visible_matches"] = [d.observed_label for d in detections[:8]]
                 scene = host.scene
 
