@@ -326,6 +326,154 @@ async def test_virtual_runtime_reconciles_authenticated_voice_without_hardware_v
             bridge.unregister(head)
 
 
+@pytest.mark.parametrize(
+    "mode", ["live_pending", "live_active", "browser_only", "monitor_outage"],
+)
+async def test_virtual_floor_priority_preserves_observations_and_directed_turns(
+    tmp_path, monkeypatch, bridge, mode,
+):
+    auth = _set_tokens(monkeypatch)
+    settings = _virtual_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    settings.camera_enabled = False
+    rid = settings.robots[0].id
+    head = bridge_conn("mac-01")
+    head.client_listen_mode = "auto"
+    bridge.register(head)
+    if mode != "browser_only":
+        settings.robots[0].device_id = head.device_id
+    server = TestServer(bridge.create_app())
+    await server.start_server()
+    settings.speech_bridge_url = str(server.make_url("/")).rstrip("/")
+    if mode == "monitor_outage":
+        monkeypatch.setenv(settings.speech_bridge_token_env, "w" * 40)
+
+    class Planner:
+        def __init__(self):
+            self.events = []
+
+        async def decide(self, context, tools, *, turn_generation=0):
+            kind = context.get("event", {}).get("kind")
+            self.events.append(kind)
+            text = {
+                "sound_clap": "Was that a clap?",
+                "whistle": "Was that a whistle?",
+            }.get(kind, "I got your typed request.")
+            return BrainDecision(action="speak", text=text, turn_generation=turn_generation)
+
+    planner, speaker = Planner(), SimulatedSpeaker(confirm_playback=True)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def wait_until(predicate):
+        async with asyncio.timeout(5):
+            while not predicate():
+                await asyncio.sleep(0.01)
+
+    try:
+        rt = await Runtime.create(settings, chat=planner, speaker=speaker)
+        app = create_app(settings, runtime=rt)
+        original_preempt = rt._preempt_audio_floor
+
+        async def pending_live_stop():
+            if not entered.is_set():
+                entered.set()
+                await release.wait()
+            return await original_preempt()
+
+        if mode == "live_pending":
+            monkeypatch.setattr(rt, "_preempt_audio_floor", pending_live_stop)
+
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app),
+                base_url="http://127.0.0.1", headers=auth, trust_env=False,
+            ) as user,
+        ):
+            assert (await user.post(f"/v1/pet/{rid}/start")).raise_for_status().json()["enabled"]
+            listener = rt.voice_events
+
+            async def offer(kind, desc):
+                response = await user.post(f"/v1/pet/{rid}/sound-event", json={
+                    "kind": kind, "description": desc,
+                })
+                assert response.status_code == 200, response.text
+                return response.json()["admitted"]
+
+            async def settled():
+                await wait_until(lambda: rt.pet._speech_task is None or rt.pet._speech_task.done())
+
+            try:
+                if mode == "browser_only":
+                    assert listener is None and rt.pet.voice_monitor_ready
+                elif mode == "monitor_outage":
+                    await wait_until(
+                        lambda: listener.last_error is not None and not rt.pet.voice_monitor_ready
+                    )
+                    assert listener.cursor is None
+                else:
+                    await wait_until(lambda: listener.monitor_ready and listener.cursor == 0)
+                    assert not bridge.observe_idle_human_voice(head, True)
+                    assert bridge.observe_idle_human_voice(head, True)
+                    if mode == "live_pending":
+                        await wait_until(entered.is_set)
+                        assert listener.cursor == 0 and rt.pet.voice_monitor_ready
+                        assert rt.coordinator.voice_blocks_motion() == (
+                            "Voice priority: speaker STOP unconfirmed"
+                        )
+                    else:
+                        await wait_until(lambda: listener.monitor_ready and listener.cursor == 1)
+                        assert rt.coordinator.voice_blocks_motion() == (
+                            "Voice priority: human speech active"
+                        )
+
+                # Exercise the ordinary API before allowing a pending real STOP to finish.
+                admitted = await offer("sound_clap", "A clap near the desk.")
+                await settled()
+                if mode == "live_pending":
+                    assert listener.cursor == 0 and rt.pet.voice_monitor_ready
+                observed = (admitted, planner.events.count("sound_clap"), tuple(speaker.spoken))
+            finally:
+                release.set()
+
+            if mode == "live_pending":
+                await wait_until(lambda: listener.monitor_ready and listener.cursor == 1)
+            stored = await user.get(f"/v1/pet/{rid}/memories")
+            records = stored.raise_for_status().json()["records"]
+            assert any(row["kind"] == "sound_clap" for row in records)
+            assert rt.coordinator.has_motion_authority(rid) is False
+            if mode == "browser_only":
+                assert observed == (True, 1, ((rid, "Was that a clap?"),))
+                return
+
+            # Directed text is not an unsolicited remark and remains usable.
+            directed = await user.post(
+                f"/v1/pet/{rid}/turn", json={"text": "Pip, can you respond?"},
+            )
+            assert directed.status_code == 200, directed.text
+            assert directed.json()["text"] == "I got your typed request.", directed.text
+            assert not directed.json()["motor_authorized"]
+
+            if mode != "monitor_outage":
+                for _ in range(40):
+                    bridge.observe_idle_human_voice(head, False, b"\0" * 640)
+                await wait_until(lambda: listener.monitor_ready and listener.cursor == 2)
+                assert rt.coordinator.voice_blocks_motion() is None
+                assert await offer("whistle", "A new whistle nearby.")
+                await settled()
+                assert planner.events.count("whistle") == 1
+                assert (rid, "Was that a whistle?") in speaker.spoken
+            assert observed == (False, 0, ())
+            assert planner.events.count("sound_clap") == 0
+            assert (rid, "Was that a clap?") not in speaker.spoken
+            assert rt.coordinator.has_motion_authority(rid) is False
+    finally:
+        release.set()
+        await server.close()
+        if bridge.connections.get(head.device_id) is head:
+            bridge.unregister(head)
+
+
 # --- Step 2.4: Real end-to-end text turn, idempotency & pronoun scoping ---
 
 
