@@ -1440,6 +1440,17 @@ def build_active_tool_registry(
         op = str(call.arguments.get("op") or "create").strip().casefold()
         identity_uncertain = bool(call.arguments.get("identity_uncertain", False))
         bystander_present = bool(call.arguments.get("bystander_present", False))
+        source_event_id = _valid_event_id(turn.source_event_id)
+
+        def needs_confirmation(intent: StandingIntent) -> bool:
+            # A current native or Mac voice session owns the utterance, not a
+            # verified person. Only a correction to its own exact saved request
+            # can bypass Mac confirmation of a later spoken mutation.
+            return identity_uncertain or (
+                (state_bag or {}).get("session_valid") is not None
+                and (source_event_id is None or intent.source_event_id != source_event_id)
+            )
+
         raw_scope = call.arguments.get("scope")
         if raw_scope is None:
             scope = "private"
@@ -1471,7 +1482,7 @@ def build_active_tool_registry(
                     "state": None,
                     "error": "standing_intent_not_found_for_robot",
                 }
-            if identity_uncertain:
+            if needs_confirmation(existing):
                 # Q6 / Q10: keep reminder open and require Mac confirmation when uncertain.
                 return {
                     "canceled": False,
@@ -1481,7 +1492,7 @@ def build_active_tool_registry(
                     "reason": "identity_uncertain",
                 }
             canceled = host.memory.cancel_standing_intent(
-                robot_id, intent_id, source_event_id=_valid_event_id(turn.source_event_id),
+                robot_id, intent_id, source_event_id=source_event_id,
             )
             return {
                 "canceled": canceled is not None,
@@ -1498,7 +1509,7 @@ def build_active_tool_registry(
                     "state": None,
                     "error": "standing_intent_not_found_for_robot",
                 }
-            if identity_uncertain:
+            if needs_confirmation(existing):
                 return {
                     "updated": False,
                     "intent_id": intent_id,
@@ -1535,7 +1546,7 @@ def build_active_tool_registry(
                 ),
                 deadline_at=deadline_val,
                 scope=update_scope,
-                source_event_id=_valid_event_id(turn.source_event_id),
+                source_event_id=source_event_id,
             )
             return {
                 "updated": updated is not None,
@@ -1565,7 +1576,7 @@ def build_active_tool_registry(
             message,
             deadline_at=deadline_at,
             scope=scope,
-            source_event_id=_valid_event_id(turn.source_event_id),
+            source_event_id=source_event_id,
         )
         saved = intent.state not in ("canceled", "delivered", "expired")
         return {
