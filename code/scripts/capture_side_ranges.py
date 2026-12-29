@@ -46,6 +46,8 @@ def _reading(body: object, robot: str, side: str, elapsed_ms: float):
     data = body.get("side_ranges")
     if not isinstance(data, dict):
         raise RuntimeError("Actual WROOM side_ranges data required")
+    if body.get("provenance_source") == "virtual" or data.get("provenance_source") == "virtual":
+        raise RuntimeError("Virtual side ranges cannot be captured as physical trials")
     channel = SIDES[side]
     mm, age, stamps = data.get("mm"), data.get("age_ms"), data.get("sample_ms")
     present, valid, boot = (

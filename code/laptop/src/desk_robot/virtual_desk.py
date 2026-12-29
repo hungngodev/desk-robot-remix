@@ -23,6 +23,8 @@ from PIL import Image, ImageDraw
 from pydantic import BaseModel, ConfigDict, Field
 
 from .command_framing import drive_arguments, expected_ack, validate_command
+from .dock_ir import dock_beacon_code, validate_ir
+from .dock_timing import DOCK_OBSERVATION_MAX_AGE_MS
 from .expression_policy import simulated_face_state
 from .object_detector import DetectorFrame
 from .private_files import read_private_text, replace_private_text
@@ -39,6 +41,10 @@ _TURN_MRAD_PER_PWM_MS = 0.025
 _DESK_EDGE_MARGIN_MM = 30.0
 _MAX_TOF_MM = 1300
 _MIN_TOF_MM = 30
+_FUEL_CONVERSION_MS = 250  # AccessorySensors::power, MAX17048
+_DOCK_SAMPLE_MS = 100
+_SIDE_SAMPLE_MS = 60  # Minimum distinct acquisition interval in SideRangeEvents.
+_NEC_BURST_MS = 150  # Approximate classic NEC frame and the station 1 quiet gap.
 _GRIP_REACH_MM = 85.0
 _GRIP_MAX_YAW_RAD = 0.65
 
@@ -136,11 +142,22 @@ class DockStation:
     y_mm: float = 300.0
     yaw_mrad: int = 0
     tag_id: int = 0
-    ir_active: bool = True
+    beacon_id: int = 1
+    left_ir: bool = True
+    right_ir: bool = True
     contact: bool = False
-    seated: bool = False
+    left_seated: bool = False
+    right_seated: bool = False
     charging_current_ma: int = 0
     observing: bool = True
+
+    @property
+    def ir_active(self) -> bool:
+        return self.left_ir and self.right_ir
+
+    @property
+    def seated(self) -> bool:
+        return self.left_seated and self.right_seated
 
     @property
     def verified_charging(self) -> bool:
@@ -205,6 +222,43 @@ def _ray_aabb_distance(
     return tmin if tmin >= 0 else None
 
 
+@dataclass(slots=True)
+class _Acquisition:
+    """A device clock with a nonzero uint32 sequence, independent of polling."""
+
+    seq: int = 0
+    at_ms: int = 0
+
+    def record(self, count: int, at_ms: int) -> None:
+        self.seq = (self.seq - 1 + count) % 0xffffffff + 1
+        self.at_ms = at_ms
+
+    def advance(self, now: int, period: int, *, edge: bool = False) -> int:
+        count, age = divmod(now - self.at_ms, period)
+        if not self.seq or edge:
+            count, age = 1, 0
+        if count:
+            self.record(count, now - age)
+        return count
+
+
+@dataclass(slots=True)
+class _Instruments:
+    boot_id: int
+    fuel: _Acquisition = field(default_factory=_Acquisition)
+    cell_mv: int = 0
+    soc_centi: int = 0
+    dock: _Acquisition = field(default_factory=_Acquisition)
+    dock_pins: tuple[bool, ...] | None = None
+    pack: _Acquisition = field(default_factory=_Acquisition)
+    pack_ma: int = 0
+    beacon: _Acquisition = field(default_factory=_Acquisition)
+    left_ir: _Acquisition = field(default_factory=_Acquisition)
+    right_ir: _Acquisition = field(default_factory=_Acquisition)
+    side: _Acquisition = field(default_factory=_Acquisition)
+    sides_mm: list[int] = field(default_factory=list)
+
+
 @dataclass
 class VirtualDeskWorld:
     """Single source of truth for desk geometry, physics, sensors, and evaluator state."""
@@ -244,11 +298,46 @@ class VirtualDeskWorld:
     dock: DockStation = field(default_factory=DockStation)
     objects: dict[str, DeskObject] = field(default_factory=dict)
     obstacles: dict[str, DeskObstacle] = field(default_factory=dict)
+    _samples: _Instruments = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.last_motion_ms = self.clock.now_ms
         if not self.objects:
             self._seed_default_objects()
+        self._samples = _Instruments(self.body_boot)
+        self._sample_instruments()
+
+    def _sample_instruments(self) -> None:
+        """Advance each instrument on world time. Repeated reads replay its last result."""
+        now = self.clock.now_ms
+        if self._samples.boot_id != self.body_boot:
+            self._samples = _Instruments(self.body_boot)
+        samples = self._samples
+        if samples.fuel.advance(now, _FUEL_CONVERSION_MS):
+            samples.cell_mv, samples.soc_centi = self.cell_mv, self.soc_centi
+        if samples.side.advance(now, _SIDE_SAMPLE_MS):
+            _, samples.sides_mm = self.measure_ranges_mm()
+        d = self.dock
+        bursts = samples.beacon.advance(now, _NEC_BURST_MS)
+        if not d.observing:
+            samples.dock_pins = None
+            samples.pack_ma = 0
+            return
+        # Pin changes are observable immediately. Optical changes alone cannot
+        # supply any of the three fresh clear-pin readings needed to release a latch.
+        pins = (d.left_seated, d.right_seated, d.contact, d.verified_charging)
+        samples.dock.advance(now, _DOCK_SAMPLE_MS, edge=pins != samples.dock_pins)
+        pack_ma = d.charging_current_ma if d.contact and d.seated else 0
+        samples.pack.advance(
+            now, _DOCK_SAMPLE_MS, edge=samples.dock_pins is None or pack_ma != samples.pack_ma,
+        )
+        samples.dock_pins, samples.pack_ma = pins, pack_ma
+        if bursts:
+            # A masked receiver misses this burst and keeps its last receipt.
+            if d.left_ir:
+                samples.left_ir.record(bursts, samples.beacon.at_ms)
+            if d.right_ir:
+                samples.right_ir.record(bursts, samples.beacon.at_ms)
 
     def _seed_default_objects(self) -> None:
         self.objects = {
@@ -298,6 +387,7 @@ class VirtualDeskWorld:
             dock=DockStation(
                 x_mm=self.dock.x_mm, y_mm=self.dock.y_mm,
                 yaw_mrad=self.dock.yaw_mrad, tag_id=self.dock.tag_id,
+                beacon_id=self.dock.beacon_id,
             ),
             obstacles=self.obstacles.copy(),
         )
@@ -368,6 +458,7 @@ class VirtualDeskWorld:
                     obj.y_mm = self.y_mm + 40.0 * math.sin(nyaw)
             self.last_motion_ms = max(self.last_motion_ms, end_ms)
         self.clock.advance_ms(dt_ms)
+        self._sample_instruments()
         self._apply_watchdog(self.clock.now_ms)
         if not self.armed:
             self.last_motion_ms = self.clock.now_ms
@@ -465,21 +556,36 @@ class VirtualDeskWorld:
         self,
         *,
         ir_active: bool | None = None,
+        left_ir: bool | None = None,
+        right_ir: bool | None = None,
         contact: bool | None = None,
         seated: bool | None = None,
+        left_seated: bool | None = None,
+        right_seated: bool | None = None,
         charging_current_ma: int | None = None,
         observing: bool | None = None,
     ) -> None:
+        self._sample_instruments()
+        d = self.dock
         if ir_active is not None:
-            self.dock.ir_active = bool(ir_active)
-        if contact is not None:
-            self.dock.contact = bool(contact)
+            d.left_ir = d.right_ir = ir_active
         if seated is not None:
-            self.dock.seated = bool(seated)
+            d.left_seated = d.right_seated = seated
+        if left_ir is not None:
+            d.left_ir = left_ir
+        if right_ir is not None:
+            d.right_ir = right_ir
+        if left_seated is not None:
+            d.left_seated = left_seated
+        if right_seated is not None:
+            d.right_seated = right_seated
+        if contact is not None:
+            d.contact = contact
         if charging_current_ma is not None:
-            self.dock.charging_current_ma = int(charging_current_ma)
+            d.charging_current_ma = charging_current_ma
         if observing is not None:
-            self.dock.observing = bool(observing)
+            d.observing = observing
+        self._sample_instruments()
 
     def reset(self, scene: str = "default") -> None:
         self.world_epoch += 1
@@ -516,6 +622,7 @@ class VirtualDeskWorld:
             "origin": self.origin,
             "body_boot": self.body_boot,
             "clock_ms": self.clock.now_ms,
+            "fuel": {"cell_mv": self.cell_mv, "soc_centi": self.soc_centi},
             "robot": {
                 "x_mm": round(self.x_mm, 2),
                 "y_mm": round(self.y_mm, 2),
@@ -531,8 +638,12 @@ class VirtualDeskWorld:
                 "y_mm": self.dock.y_mm,
                 "tag_id": self.dock.tag_id,
                 "ir_active": self.dock.ir_active,
+                "left_ir": self.dock.left_ir,
+                "right_ir": self.dock.right_ir,
                 "contact": self.dock.contact,
                 "seated": self.dock.seated,
+                "left_seated": self.dock.left_seated,
+                "right_seated": self.dock.right_seated,
                 "charging_current_ma": self.dock.charging_current_ma,
                 "observing": self.dock.observing,
                 "verified_charging": self.dock.verified_charging,
@@ -757,6 +868,8 @@ class VirtualDeskHead:
             if now > self._last_tick_ms:
                 self.world.step(now - self._last_tick_ms)
                 self._last_tick_ms = now
+                return
+        self.world._sample_instruments()  # Replays may advance the clock directly.
 
     @property
     def servos_attached(self) -> bool:
@@ -766,15 +879,17 @@ class VirtualDeskHead:
         self.sync_world()
         now_ms = self.world.clock.now_ms
         watchdog_ms = self.world._apply_watchdog(now_ms)
-        front_mm, sides_mm = self.world.measure_ranges_mm()
+        front_mm, _ = self.world.measure_ranges_mm()
+        samples = self.world._samples
         valid_mask = 0
         side_mm_out = [0, 0, 0]
-        for idx, val in enumerate(sides_mm):
+        for idx, val in enumerate(samples.sides_mm):
             if val >= _MIN_TOF_MM:
                 valid_mask |= 1 << idx
                 side_mm_out[idx] = val
         return {
             "robot_id": self.id,
+            "provenance_source": self.provenance_source,
             "armed": self.world.armed,
             "motor": {"m0": self.world.motor[0], "m1": self.world.motor[1]},
             "drive_ms": max(0, self.world.drive_deadline_ms - now_ms),
@@ -793,10 +908,17 @@ class VirtualDeskHead:
                 "mm": max(0, front_mm),
                 "age_ms": 10,
             },
+            # Share the body epoch without inventing an inertial measurement.
+            "imu": {"boot_id": self.world.body_boot, "valid": False},
             "side_ranges": {
+                "provenance_source": self.provenance_source,
+                "boot_id": self.world.body_boot,
+                "present_mask": 7,
                 "valid_mask": valid_mask,
                 "mm": side_mm_out,
-                "age_ms": [10, 10, 10],
+                "age_ms": [now_ms - samples.side.at_ms] * 3,
+                "sample_ms": [samples.side.at_ms & 0xffffffff] * 3,
+                "motion_certified": False,
             },
             "safety": {
                 "required": True,
@@ -874,18 +996,49 @@ class VirtualDeskHead:
             except PoseError as exc:
                 raise HeadError(f"Rejected pose receipt: {exc}") from exc
 
+    async def ir_status(self) -> dict[str, object]:
+        """Read the last terminal NEC burst seen by each independent receiver."""
+        self.sync_world()
+        samples = self.world._samples
+        d = self.world.dock
+        now = self.world.clock.now_ms
+        code = dock_beacon_code(d.beacon_id)
+        data = {
+            "provenance_source": self.provenance_source,
+            "robot_id": self.id, "motor_authorized": False,
+            "charging_authorized": False, "physical_qualified": False,
+        }
+        for side, receiver, visible in (
+            ("left", samples.left_ir, d.left_ir), ("right", samples.right_ir, d.right_ir),
+        ):
+            age = min(now - receiver.at_ms, 0xffffffff) if receiver.seq else 0xffffffff
+            valid = d.observing and visible and age <= DOCK_OBSERVATION_MAX_AGE_MS
+            data[f"{side}_seq"] = receiver.seq
+            data[f"{side}_age_ms"] = age
+            data[f"{side}_valid"] = valid
+            data[f"{side}_code"] = code if valid else 0
+        match = (
+            data["left_valid"] and data["right_valid"]
+            and abs(samples.left_ir.at_ms - samples.right_ir.at_ms) <= 120
+        )
+        data.update(match=match, code=code if match else 0)
+        return validate_ir(data, self.id, require_receiver_codes=True)
+
     async def aux_status(self) -> dict[str, object]:
         self.sync_world()
         self._aux_seq += 1
         seq = self._aux_seq
         w = self.world
         d = w.dock
+        samples = w._samples
+        dock_age = min(w.clock.now_ms - samples.dock.at_ms, 0xffffffff)
         # shunt_uv = pack_ma * 5 to match aux._validate_pack_current()
-        pack_ma = d.charging_current_ma if d.observing and d.contact and d.seated else 0
+        pack_ma = samples.pack_ma
         shunt_uv = pack_ma * 5
         dock_valid = bool(d.observing)
         return {
             "robot_id": self.id,
+            "provenance_source": self.provenance_source,
             "pulse": {
                 "present": True,
                 "valid": True,
@@ -926,19 +1079,19 @@ class VirtualDeskHead:
                 "age_ms": 50,
             },
             "power": {
-                "cell_mv": w.cell_mv,
-                "soc_centi": w.soc_centi,
+                "cell_mv": samples.cell_mv,
+                "soc_centi": samples.soc_centi,
                 "bus_mv": 5000 if d.seated and d.observing else w.cell_mv,
                 "shunt_uv": shunt_uv,
                 "fuel_valid": True,
                 "monitor_valid": True,
                 "current_calibrated": False,
-                "fuel_seq": seq,
-                "fuel_age_ms": 50,
+                "fuel_seq": samples.fuel.seq,
+                "fuel_age_ms": w.clock.now_ms - samples.fuel.at_ms,
                 "pack_ma": pack_ma,
-                "pack_valid": True,
-                "pack_seq": seq,
-                "pack_age_ms": 50,
+                "pack_valid": dock_valid,
+                "pack_seq": samples.pack.seq,
+                "pack_age_ms": min(w.clock.now_ms - samples.pack.at_ms, 0xffffffff),
             },
             "proximity": {
                 "raw": 40,
@@ -954,13 +1107,13 @@ class VirtualDeskHead:
             "dock": {
                 "present": dock_valid,
                 "valid": dock_valid,
-                "left_seated": d.seated if dock_valid else False,
-                "right_seated": d.seated if dock_valid else False,
+                "left_seated": d.left_seated if dock_valid else False,
+                "right_seated": d.right_seated if dock_valid else False,
                 "input_good": d.contact if dock_valid else False,
-                "charge_indicated": (pack_ma > 0 and d.ir_active) if dock_valid else False,
+                "charge_indicated": d.verified_charging,
                 "charging_verified": False,
-                "seq": seq,
-                "age_ms": 20 if dock_valid else 0,
+                "seq": samples.dock.seq,
+                "age_ms": dock_age,
             },
         }
 

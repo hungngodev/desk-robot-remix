@@ -172,6 +172,7 @@ class _UIDeskActionPayload(BaseModel):
         "set_wheel_stall",
         "set_lifted",
         "set_dock_state",
+        "set_fuel",
         "swap_body",
         "reset",
     ]
@@ -185,8 +186,14 @@ class _UIDeskActionPayload(BaseModel):
     lifted: bool | None = None
     scene: str | None = Field(default=None, max_length=48)
     ir_active: bool | None = None
+    left_ir: bool | None = Field(default=None, strict=True)
+    right_ir: bool | None = Field(default=None, strict=True)
     contact: bool | None = None
     seated: bool | None = None
+    left_seated: bool | None = Field(default=None, strict=True)
+    right_seated: bool | None = Field(default=None, strict=True)
+    cell_mv: int | None = Field(default=None, strict=True, ge=2500, le=4500)
+    soc_centi: int | None = Field(default=None, strict=True, ge=0, le=10000)
     charging_current_ma: int | None = Field(default=None, strict=True, ge=-5000, le=5000)
     observing: bool | None = None
 
@@ -1041,7 +1048,7 @@ def register_virtual_ui_routes(
         media = getattr(rt, "virtual_media", None)
         prior_view = (
             world.render_pet_camera()
-            if act not in ("reset", "swap_body", "set_wheel_stall", "set_dock_state")
+            if act not in ("reset", "swap_body", "set_wheel_stall", "set_dock_state", "set_fuel")
             and media is not None and media.desk_epoch(robot_id) is not None
             else None
         )
@@ -1082,11 +1089,19 @@ def register_virtual_ui_routes(
                 world.set_wheel_stall(bool(payload.stalled))
             elif act == "set_lifted":
                 world.set_lifted(bool(payload.lifted))
+            elif act == "set_fuel":
+                if payload.cell_mv is None or payload.soc_centi is None:
+                    raise HTTPException(422, "set_fuel requires cell_mv and soc_centi")
+                world.cell_mv, world.soc_centi = payload.cell_mv, payload.soc_centi
             elif act == "set_dock_state":
                 world.set_dock_state(
                     ir_active=payload.ir_active,
+                    left_ir=payload.left_ir,
+                    right_ir=payload.right_ir,
                     contact=payload.contact,
                     seated=payload.seated,
+                    left_seated=payload.left_seated,
+                    right_seated=payload.right_seated,
                     charging_current_ma=payload.charging_current_ma,
                     observing=payload.observing,
                 )

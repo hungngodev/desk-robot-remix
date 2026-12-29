@@ -20,6 +20,7 @@ from .handling import HandlingGate
 from .pet_aux import admit_boot_epoch, sensor_counter_advance
 from .sensor_event_contract import has_fresh_floor_loss, has_fresh_floor_support
 from .side_ranging import SideRangeCalibration, SideRangeEvents
+from .virtual_desk import VirtualDeskHead
 from .vision import SceneChange
 
 
@@ -152,6 +153,22 @@ class BodySensorHost(Protocol):
     ) -> None: ...
     async def _cancel_speech(self, robot_id: str) -> None: ...
     def _clear_deferred_speech(self, state: Any) -> None: ...
+
+
+def sensor_source_allowed(
+    host: BodySensorHost, robot_id: str, source: object, frame: object = None,
+) -> bool:
+    """Only the configured virtual desk may provide simulated sensor observations."""
+    virtual = host.settings.mode == "simulation"
+    if isinstance(frame, dict) and (frame.get("provenance_source") == "virtual") != virtual:
+        return False
+    if not virtual:
+        return not isinstance(source, VirtualDeskHead)
+    active = host.heads.get(robot_id)
+    return (
+        isinstance(active, VirtualDeskHead) and active.id == robot_id
+        and (source is None or source is active)
+    )
 
 
 async def observe_imu(
@@ -628,12 +645,19 @@ async def observe_side_ranges(
     offered_turn_gen: int | None = None,
     source_head: object | None = None,
 ) -> None:
-    """Read real WROOM channels 5..7 with no new drive authority."""
+    """Admit read-only channels 5..7 through the same per-boot acquisition fence."""
     robot = host.settings.robot(robot_id)
-    if (host.settings.mode != "hardware" or not state.enabled
-            or state.generation != generation):
+    source_head = source_head if source_head is not None else host.heads.get(robot_id)
+    if (not state.enabled or state.generation != generation or host._closed
+            or not sensor_source_allowed(host, robot_id, source_head, body)):
         return
-    near_mm = verified_side_threshold(host, state, robot)
+    virtual = host.settings.mode == "simulation"
+    if virtual and body.get("robot_id") != robot_id:
+        return
+    near_mm = (
+        (robot.side_near_threshold_mm or 150) if virtual
+        else verified_side_threshold(host, state, robot)
+    )
     if near_mm is None:
         return
     side_quiet_rev = state.quiet_revision
@@ -644,14 +668,14 @@ async def observe_side_ranges(
         request_elapsed_ms=request_elapsed_ms,
         continuous_at=received_continuous_at,
     )
-    source_head = source_head if source_head is not None else host.heads.get(robot_id)
     source_boot = state.side_events.active_boot_id
     for direction, mm in detected:
         if not state.enabled or state.generation != generation:
             return
         change = SceneChange(
             "side_object",
-            f"My physical {direction} distance sensor noticed an object "
+            f"My {'virtual' if virtual else 'physical'} {direction} distance sensor "
+            f"noticed an object "
             f"about {mm} mm away; this is not a mapped obstacle",
             1.0,
         )

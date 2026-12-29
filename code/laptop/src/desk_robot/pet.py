@@ -112,6 +112,9 @@ from .pet_body import (
 from .pet_body import (
     observe_touch as _body_observe_touch,
 )
+from .pet_body import (
+    sensor_source_allowed,
+)
 from .pet_camera import (
     CameraMultimodalAdapter as _CameraMultimodalAdapter,
 )
@@ -1675,9 +1678,8 @@ class PetController:
             state.touch_task = asyncio.create_task(
                 self._poll_touch(robot_id, state.generation)
             )
-        # Aux is a lower-priority read-only task. Never start it in simulation,
-        # and never let optional I2C responses gate the cliff-stop path.
-        if (self.settings.mode == "hardware"
+        # Keep read-only auxiliary polling independent of the cliff-stop path.
+        if (sensor_source_allowed(self, robot_id, self.heads[robot_id])
                 and callable(getattr(self.heads[robot_id], "aux_status", None))):
             state.aux_task = asyncio.create_task(
                 self._poll_aux(robot_id, state.generation)
@@ -2395,12 +2397,12 @@ class PetController:
         received_continuous_at: float | None = None,
         source_head: object | None = None,
     ) -> None:
-        """Record only real, fresh and optionally calibrated sensor transitions."""
+        """Admit fresh observations from the active body using the same sensor owners."""
         if received_at is None:
             received_at = time.monotonic()
             if received_continuous_at is None:
                 received_continuous_at = continuous_monotonic()
-        if self.settings.mode != "hardware":
+        if not sensor_source_allowed(self, robot_id, source_head, data):
             return
         data = validate_aux(data, robot_id)
         state = self.states[robot_id]
@@ -2423,6 +2425,14 @@ class PetController:
         changes = result.changes
         source_head = source_head if source_head is not None else self.heads.get(robot_id)
         source_boot = state.last_aux_boot_id
+        if self.settings.mode != "hardware":
+            # Virtual evidence cannot reserve physical retries or dispatch a dock job.
+            await self._publish_aux_changes(
+                robot_id, generation, changes, received_at,
+                received_continuous_at=received_continuous_at,
+                source_head=source_head, source_boot=source_boot,
+            )
+            return
         power = result.power
         fuel_boot = power.fuel_boot
         fuel_seq = power.fuel_seq
@@ -2692,7 +2702,7 @@ class PetController:
         received_cont = continuous_monotonic()
 
         def _body_request_elapsed_ms(end: tuple[float, float] | None = None) -> float:
-            if self.settings.mode != "hardware":
+            if not sensor_source_allowed(self, robot_id, source_head):
                 return 0.0
             elapsed_s = None
             if end is None or None not in (request_started_cont, *end):
