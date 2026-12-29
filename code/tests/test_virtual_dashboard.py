@@ -33,6 +33,8 @@ const logs = [];
 const tick = () => new Promise(setImmediate);
 let enabled = true;
 const hardware = scenario === 'hardware';
+const bodyResume = scenario === 'body_resume';
+let petEnabled = true, petGeneration = 1, stateReads = 0, swaps = 0, starts = 0;
 const media = () => ({mic_enabled: enabled, camera_enabled: true});
 const response = (body, status = 200) => ({ok: status === 200, status, json: async () => body});
 function element(id) {
@@ -58,8 +60,27 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
   },
   crypto: {randomUUID: () => 'fixture'},
   async fetch(url, options) {
-    if (url.endsWith('/state')) return response({media: media()});
-    if (url.endsWith('/desk')) return response({desk: {objects: {}, robot: {}}});
+    if (url.endsWith('/state')) {
+      if (bodyResume && ++stateReads === 2) return response({}, 503);
+      return response({media: media(), pet_enabled: petEnabled, pet_generation: petGeneration});
+    }
+    if (url.endsWith('/desk')) return response({
+      desk: {objects: bodyResume ? {'red keys': {occluded:false}} : {}, robot: {}, world_epoch:1}
+    });
+    if (url.endsWith('/desk/action')) {
+      assert.ok(bodyResume);
+      assert.deepEqual(JSON.parse(options.body), {action:'swap_body'});
+      swaps++;
+      petEnabled = false;
+      return response({ok:true, pet_enabled:false, pet_generation:++petGeneration,
+        desk:{objects:{}, robot:{}, world_epoch:2}});
+    }
+    if (url.endsWith('/start')) {
+      assert.ok(bodyResume);
+      if (++starts === 1) return response({error:'Previous pet task still shutting down'}, 409);
+      petEnabled = true;
+      return response({enabled:true, pet_generation:++petGeneration});
+    }
     if (url.endsWith('/turn')) {
       turnPosts.push(JSON.parse(options.body));
       if (scenario === 'backend_unavailable') {
@@ -101,6 +122,31 @@ const click = id => element(id).onclick({currentTarget: element(id)});
       'Model backend unavailable. Check the model and saved changes.',
       'HTTP 503', 'HTTP 503', 'HTTP 500', 'synthetic reply',
     ]);
+    console.log('dashboard checks completed');
+    return;
+  }
+  if (bodyResume) {
+    assert.equal(element('resumeBtn').disabled, true);
+    assert.equal(element('deskMoveKeys').disabled, false);
+    await click('swapBodyBtn');
+    assert.equal(swaps, 1);
+    assert.equal(stateReads, 2);
+    assert.equal(element('deskMoveKeys').disabled, true);
+    assert.match(element('deskInfo').textContent, /epoch 2/);
+    assert.match(logs.join(' '),
+      /Switched virtual body. Motion is off. Pet paused; use Resume pet/);
+    assert.match(element('indicators').innerHTML, /Status unavailable · retrying/);
+    assert.equal(element('resumeBtn').disabled, false);
+    assert.equal(element('resumeBtn').textContent, 'Resume pet');
+    await click('resumeBtn');
+    assert.match(logs.join(' '), /Pet is still finishing its previous work/);
+    assert.equal(element('resumeBtn').disabled, false);
+    await click('resumeBtn');
+    assert.equal(swaps, 1);
+    assert.equal(starts, 2);
+    assert.equal(element('resumeBtn').disabled, true);
+    assert.equal(element('resumeBtn').textContent, 'Pet active');
+    assert.match(element('deskInfo').textContent, /epoch 2/);
     console.log('dashboard checks completed');
     return;
   }
@@ -155,6 +201,10 @@ def test_virtual_browser_reports_only_the_known_model_outage():
     _run_browser_scenario("backend_unavailable")
 
 
+def test_committed_body_swap_remains_visible_during_status_outage_and_resume_retry():
+    _run_browser_scenario("body_resume")
+
+
 @pytest.mark.parametrize("mode", ["hardware", "simulation", "interactive"])
 async def test_authorized_dashboard_labels_mic_permission_not_capture(fleet, tokens, mode):
     fleet.mode = "hardware" if mode == "hardware" else "simulation"
@@ -188,10 +238,16 @@ async def test_authorized_dashboard_labels_mic_permission_not_capture(fleet, tok
         assert "browserMicBtn" not in page.text
         assert "SpeechRecognition" not in page.text and "new Audio(" not in page.text
         assert ("Head microphone: status unavailable" in page.text) == (mode == "hardware")
+        assert ('id="resumeBtn"' in page.text) == browser
 
         csrf = page.text.split('name="desk-robot-csrf" content="')[1].split('"')[0]
         headers = {"X-Desk-Robot-UI-CSRF": csrf}
-        original = (await client.get(url + "/state")).json()["media"]
+        original_state = (await client.get(url + "/state")).json()
+        original = original_state["media"]
+        if not browser:
+            denied = await client.post(url + "/start", headers=headers)
+            assert denied.status_code == 409
+            assert not (await client.get(url + "/state")).json()["pet_enabled"]
         epoch = original.get("mic_epoch", 1)
         listen = await client.post(url + "/listen", headers=headers, json={"mic_epoch": epoch})
         assert listen.status_code == 404
@@ -235,14 +291,14 @@ const ctx = vm.createContext({
   document:{getElementById:element}, setEyes(){},
   fresh, failed, recovered, failedState, recoveredState, logs, pending,
   crypto:{randomUUID(){return 'local-fixture'}},
-  async refresh(){}, addLog(who,text,meta){logs.push([who,text,meta])},
+  async refresh(){}, async refreshStatus(){}, addLog(who,text,meta){logs.push([who,text,meta])},
   postJson(path) {
     if (path === '/stop') return Promise.resolve({});
     assert.equal(path, '/turn');
     return new Promise(resolve=>pending.push(resolve));
   },
 });
-vm.runInContext('let curState,turnId=0;'+
+vm.runInContext('let curState,turnId=0,petActionId=0,renderedPet=null;'+
   section('function renderState(st)','const video')+
   section('async function submitTurn(text','document.getElementById(\'turnForm\')')+
   section("document.getElementById('stopBtn').onclick","document.getElementById('sourceSel').onchange"),

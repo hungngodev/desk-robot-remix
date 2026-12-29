@@ -24,8 +24,10 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .api_ingress import require_configured_robot
+from .api_lifecycle import require_runtime_ready
 from .brain_arbiter import PRIORITY_HUMAN_SPEECH
 from .config import Settings
+from .controller import OperationError
 from .expression_policy import derive_expression_style
 from .proactive_brain import InteractionTurn
 from .speech_adapters import ModelDecisionError
@@ -206,6 +208,10 @@ def _render_ui_html(
     safe_csrf = html.escape(csrf_token, quote=True)
     interactive = mode == "simulation" and virtual_interactive
     permission_label = "Mac mic" if interactive else "Host audio cues"
+    resume_button = (
+        '<button id="resumeBtn" type="button" disabled>Resume pet</button>'
+        if interactive else ""
+    )
     head_mic_status = (
         '<span class="pill">Head microphone: status unavailable</span>'
         if mode == "hardware" else ""
@@ -287,6 +293,7 @@ def _render_ui_html(
       {head_mic_status}
       <button id="motionBtn" type="button">Motion</button>
       <button id="quietBtn" type="button">Quiet</button>
+      {resume_button}
     </div>
     <div class="row">
       <label class="meta" for="sourceSel">Input source:</label>
@@ -381,6 +388,9 @@ def _render_ui_html(
           throw new Error('Model backend unavailable. Check the model and saved changes.');
         }}
       }}
+      if (path === '/start' && res.status === 409) {{
+        throw new Error('Pet is still finishing its previous work. Try Resume pet again.');
+      }}
       throw new Error(`HTTP ${{res.status}}`);
     }}
     return res.json();
@@ -388,6 +398,7 @@ def _render_ui_html(
 
   function renderState(st) {{
     curState = st || {{}};
+    renderResume(st.pet_enabled, st.pet_generation);
     setEyes(st.face || 'neutral');
     document.getElementById('faceLabel').textContent = `face: ${{st.face || 'neutral'}}`;
     document.getElementById('targetLabel').textContent = `target: ${{st.active_target || 'none'}}`;
@@ -409,9 +420,26 @@ def _render_ui_html(
     ).join('');
   }}
 
+  function renderResume(enabled, generation) {{
+    const button = document.getElementById('resumeBtn');
+    if (!button || typeof enabled !== 'boolean' || !Number.isSafeInteger(generation)
+        || generation < 0) return false;
+    // A current pause (including an observer fault within the same generation)
+    // cannot be undone by an older successful start response.
+    if (renderedPet && (generation < renderedPet.generation
+        || (generation === renderedPet.generation && !renderedPet.enabled && enabled))) {{
+      return false;
+    }}
+    renderedPet = {{enabled, generation}};
+    button.disabled = enabled;
+    button.textContent = enabled ? 'Pet active' : 'Resume pet';
+    return true;
+  }}
+
   const video = document.getElementById('webcamPreview');
   let recognition = null, camera = null, playing = null;
   let cameraRequest = 0, refreshId = 0, turnId = 0;
+  let petActionId = 0, renderedSwapId = 0, renderedPet = null;
   function stopCamera() {{
     cameraRequest++;
     if (camera) camera.getTracks().forEach(t => t.stop());
@@ -450,7 +478,10 @@ def _render_ui_html(
     if (id !== refreshId) return;
     if (!state.media.camera_available || state.media.source !== 'webcam') stopCamera();
     if (!previewTimer) renderState(state);
-    else curState = state;
+    else {{
+      curState = state;
+      renderResume(state.pet_enabled, state.pet_generation);
+    }}
     return state;
   }}
 
@@ -590,9 +621,27 @@ def _render_ui_html(
   document.getElementById('quietBtn').onclick = () => {{
     postJson('/quiet', {{ quiet: !curState.quiet }}).then(refresh);
   }};
-  document.getElementById('stopBtn').onclick = () => {{
+  document.getElementById('stopBtn').onclick = async () => {{
+    const action = ++petActionId;
     turnId++;
-    postJson('/stop', {{}}).then(refresh);
+    try {{ await postJson('/stop', {{}}); }}
+    catch (err) {{
+      if (action === petActionId) addLog('System', err.message, 'STOP not confirmed');
+      return;
+    }}
+    if (action === petActionId) await refreshStatus();
+  }};
+  const resumeBtn = document.getElementById('resumeBtn');
+  if (resumeBtn) resumeBtn.onclick = async () => {{
+    const action = ++petActionId;
+    let receipt;
+    try {{ receipt = await postJson('/start', {{}}); }}
+    catch (err) {{
+      if (action === petActionId) addLog('System', err.message, 'Pet not resumed');
+      return;
+    }}
+    if (action !== petActionId || !renderResume(receipt.enabled, receipt.pet_generation)) return;
+    await refreshStatus();
   }};
   document.getElementById('sourceSel').onchange = ev => {{
     stopCamera();
@@ -664,13 +713,26 @@ def _render_ui_html(
   document.getElementById('deskStallBtn').addEventListener('click', () =>
     deskAction({{ action: 'set_wheel_stall', stalled: !deskState?.robot?.wheel_stalled }}));
   document.getElementById('swapBodyBtn').onclick = async () => {{
+    const action = ++petActionId;
     stopMedia();
     turnId++;
-    try {{
-      await deskAction({{ action: 'swap_body' }});
-      await refresh();
-      addLog('System', 'Switched virtual body. Motion is off.', '');
-    }} catch (err) {{ addLog('System', err.message, ''); }}
+    let receipt;
+    try {{ receipt = await postJson('/desk/action', {{ action: 'swap_body' }}); }}
+    catch (err) {{
+      if (action === petActionId) addLog('System', err.message, '');
+      return;
+    }}
+    // A later STOP retires the activity receipt, not the committed body.
+    // Only a newer successfully rendered switch supersedes that desk receipt.
+    if (action < renderedSwapId) return;
+    renderedSwapId = action;
+    renderDesk(receipt.desk);
+    const current = action === petActionId &&
+      renderResume(receipt.pet_enabled, receipt.pet_generation);
+    const message = 'Switched virtual body. Motion is off.';
+    addLog('System', current && !receipt.pet_enabled
+      ? message + ' Pet paused; use Resume pet.' : message, '');
+    if (current) await refreshStatus();
   }};
   document.getElementById('deskResetBtn').addEventListener('click', () =>
     deskAction({{ action: 'reset', scene: 'default' }}));
@@ -735,6 +797,8 @@ def register_virtual_ui_routes(
             "job_state": latest_job.state if latest_job is not None else "idle",
             "job_id": latest_job.id if latest_job is not None else None,
             "motion_enabled": bool(robot.motion_enabled),
+            "pet_enabled": pet.states[robot_id].enabled,
+            "pet_generation": pet.states[robot_id].generation,
             "motion_resets_on_restart": True,
             "quiet": bool(pet.is_quiet(robot_id)),
             "expression_style": derive_expression_style(profile.character).as_dict(),
@@ -850,6 +914,16 @@ def register_virtual_ui_routes(
         require_configured_robot(settings, robot_id)
         ack, _ = await stop_pet_and_audio(robot_id, quiet=False, explicit_recovery=True)
         return ack
+
+    @app.post("/ui/api/pet/{robot_id}/start")
+    async def ui_pet_start(robot_id: str, request: Request):
+        _require_valid_session(request, store, require_csrf=True)
+        require_configured_robot(settings, robot_id)
+        if settings.mode != "simulation" or not settings.virtual_interactive:
+            raise HTTPException(409, "Virtual pet resume unavailable")
+        await require_runtime_ready(request)
+        pet = app.state.runtime.pet
+        return {**pet.start(robot_id), "pet_generation": pet.states[robot_id].generation}
 
     @app.post("/ui/api/pet/{robot_id}/media/source")
     async def ui_media_source(
@@ -1027,7 +1101,12 @@ def register_virtual_ui_routes(
                 await rt.coordinator.heads[robot_id].command("disarm")
                 world = rt.replace_virtual_body(robot_id)
                 if was_active and state.generation == generation + 1 and not state.pause_inflight:
-                    rt.pet.start(robot_id)
+                    try:
+                        rt.pet.start(robot_id)
+                    except OperationError:
+                        # The body has been committed. A task still shutting down
+                        # keeps the pet paused until the owner explicitly resumes.
+                        pass
             elif act == "reset":
                 world.reset(payload.scene or "default")
         except KeyError as exc:
@@ -1043,4 +1122,8 @@ def register_virtual_ui_routes(
                     media.retire_desk_view(robot_id)
                 with contextlib.suppress(PermissionError, ValueError):
                     media.ingest_frame(robot_id, jpeg, source="virtual_desk")
-        return {"ok": True, "robot_id": robot_id, "desk": world.truth_snapshot()}
+        return {
+            "ok": True, "robot_id": robot_id, "desk": world.truth_snapshot(),
+            "pet_enabled": rt.pet.states[robot_id].enabled,
+            "pet_generation": rt.pet.states[robot_id].generation,
+        }
