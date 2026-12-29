@@ -29,13 +29,13 @@ PHYSICAL_INITIATIVE_KINDS = frozenset({
     "touch", "touch_tap", "touch_double", "touch_hold", "petting_zone",
     "squeeze", "hand_wave", "nose_twist", "nearby_object", "battery_low",
     "magnet", "pir", "bumper", "handling_tilt", "handling_shake",
-    "side_object", "paw_contact", "ambient_shift", "nfc_tag",
+    "side_object", "paw_reflectance", "ambient_shift", "nfc_tag",
     "sound_clap", "whistle",
 })
 
 DIRECT_INTERACTION_KINDS = frozenset({
     "touch", "touch_tap", "touch_double", "petting_zone", "squeeze",
-    "hand_wave", "nose_twist", "paw_contact", "nfc_tag", "magnet",
+    "hand_wave", "nose_twist", "nfc_tag", "magnet",
 })
 
 # Human VAD and a safety fault can schedule a corroborating camera look,

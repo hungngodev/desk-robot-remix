@@ -979,12 +979,12 @@ def test_all_new_physical_interactions_trigger_camera_without_extra_sensor_drive
     hub.offer("robot-01", image(), 100.0, source="proactive")
     hub.offer("robot-02", image(), 100.0, source="proactive")
     assert not hub.due("robot-01", 100.2)
-    for kind in ("paw_contact", "ambient_shift", "nfc_tag"):
+    for kind in ("paw_reflectance", "ambient_shift", "nfc_tag"):
         hub.notify("robot-01", kind, 100.25)
     assert hub.due("robot-01", 100.3)
     assert not hub.due("robot-02", 100.3)
     assert [x["kind"] for x in hub.recent_events("robot-01", 100.3)] == [
-        "paw_contact", "ambient_shift", "nfc_tag",
+        "paw_reflectance", "ambient_shift", "nfc_tag",
     ]
     assert hub.recent_events("robot-02", 100.3) == []
 
@@ -1118,7 +1118,7 @@ async def test_live_sensor_edge_reuses_stream_and_never_starts_competing_snapsho
     visual.start_streams()
     try:
         assert visual.stream_owns_camera("robot-01")
-        visual.sensor_event("robot-01", "paw_contact")
+        visual.sensor_event("robot-01", "paw_reflectance")
         visual.sensor_event("robot-01", "petting_zone")
         assert not visual.sensor_burst_pending("robot-01")
         assert "robot-01" not in visual._sensor_tasks
@@ -1143,10 +1143,10 @@ async def test_live_sensor_edge_reuses_stream_and_never_starts_competing_snapsho
         assert head.captures == 0
         assert [event["kind"] for event in visual.hub.recent_events(
             "robot-01", time.monotonic()
-        )][-3:] == ["paw_contact", "petting_zone", "nfc_tag"]
+        )][-3:] == ["paw_reflectance", "petting_zone", "nfc_tag"]
         # No stream frame or reconnection is a license to fall back to
         # an incompatible single-shot capture path.
-        visual.sensor_event("robot-01", "paw_contact")
+        visual.sensor_event("robot-01", "paw_reflectance")
         await asyncio.sleep(.04)
         assert head.captures == 0
         assert not visual.sensor_burst_pending("robot-01")
@@ -1158,7 +1158,7 @@ async def test_sensor_burst_uses_existing_camera_owner_and_coalesces_requests():
     heads = {"robot-01": Head(), "robot-02": Head()}
     visual = MultimodalOrchestrator(config(), heads, Vision(), asyncio.Lock())
     try:
-        for kind in ("paw_contact", "ambient_shift", "nfc_tag", "petting_zone"):
+        for kind in ("paw_reflectance", "ambient_shift", "nfc_tag", "petting_zone"):
             visual.sensor_event("robot-01", kind)
         async with asyncio.timeout(2):
             while not visual.hub.frames["robot-01"]:
@@ -1464,7 +1464,7 @@ async def test_sensor_two_frame_burst_is_bounded_and_camera_serial():
         Vision(), asyncio.Lock(),
     )
     try:
-        visual.sensor_event("robot-01", "paw_contact")
+        visual.sensor_event("robot-01", "paw_reflectance")
         assert visual.sensor_burst_pending("robot-01")
         assert not visual.sensor_burst_pending("robot-02")
         async with asyncio.timeout(3):
@@ -1475,11 +1475,11 @@ async def test_sensor_two_frame_burst_is_bounded_and_camera_serial():
                 await asyncio.sleep(.01)
         frames = list(visual.hub.frames["robot-01"])
         assert frames[0].source == frames[1].source == "sensor"
-        assert frames[0].trigger_kind == frames[1].trigger_kind == "paw_contact"
+        assert frames[0].trigger_kind == frames[1].trigger_kind == "paw_reflectance"
         timeline = visual.hub.interaction_timeline("robot-01", time.monotonic())
         camera = [cue for cue in timeline if cue["channel"] == "camera"]
         assert len(camera) == 2
-        assert all(cue["trigger_kind"] == "paw_contact" for cue in camera)
+        assert all(cue["trigger_kind"] == "paw_reflectance" for cue in camera)
         assert all(cue["exposure_timestamp_verified"] is False for cue in camera)
         assert frames[0].received_at < frames[1].received_at
         assert head.captures == 2
@@ -1543,7 +1543,7 @@ async def test_human_vad_cancels_pending_sensor_camera_before_speech_frames():
         Vision(), asyncio.Lock(),
     )
     try:
-        visual.sensor_event("robot-01", "paw_contact")
+        visual.sensor_event("robot-01", "paw_reflectance")
         await asyncio.wait_for(first.entered.wait(), timeout=1)
         visual.voice_started("robot-01")
         async with asyncio.timeout(2):
@@ -5344,7 +5344,7 @@ def test_timeline_retained_edges_keep_original_age_and_priority(evicted):
     hub = CameraFrameHub(["robot-01", "robot-02"])
     robot = "robot-01"
     stamp = 100.0
-    edges = [("safety_fault", stamp), ("paw_contact", stamp), ("human_voice", stamp)]
+    edges = [("safety_fault", stamp), ("touch_tap", stamp), ("human_voice", stamp)]
     hub.latest_safety_fault[robot] = stamp
     hub.latest_safety_fault_detail[robot] = "cliff"
     hub.latest_direct_interaction[robot] = edges[1]

@@ -199,7 +199,7 @@ class RobotConfig(BaseModel):
     squeeze_raw_commissioning: BellySqueezeCommissioning | None = None
     proximity_near_raw_threshold: int | None = Field(default=None, strict=True, ge=25, le=245)
     battery_low_percent: int = Field(default=20, strict=True, ge=5, le=40)
-    # An actual measured optical contact threshold, NOT a heart-rate model.
+    # Calibrate against raw paw IR readings. Reflectance cannot establish touch.
     paw_contact_ir_raw_threshold: int | None = Field(default=None, strict=True, ge=1000, le=250000)
     # Ambient change thresholds use actual SHT41 readings, never guessed room conditions.
     ambient_temp_change_centi: int | None = Field(default=None, strict=True, ge=100, le=2000)

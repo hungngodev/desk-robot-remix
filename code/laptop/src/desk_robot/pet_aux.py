@@ -38,9 +38,9 @@ class AuxSensorState(Protocol):
     last_aux_boot_id: int | None
     retired_aux_boot_ids: set[int]
     last_paw_seq: int | None
-    last_paw_contact: bool | None
-    paw_contact_streak: int
-    paw_release_streak: int
+    paw_ir_high: bool | None
+    paw_high_streak: int
+    paw_low_streak: int
     last_ambient_seq: int | None
     ambient_baseline: tuple[int, int] | None
     ambient_pending: tuple[bool, bool]
@@ -150,8 +150,8 @@ def reset_aux_state_on_read_error(state: AuxSensorState) -> None:
     state.last_gesture_events = None
     if state.last_aux_boot_id is None:
         state.last_paw_seq = None
-    state.last_paw_contact = None
-    state.paw_contact_streak = state.paw_release_streak = 0
+    state.paw_ir_high = None
+    state.paw_high_streak = state.paw_low_streak = 0
     if state.last_aux_boot_id is None:
         state.last_ambient_seq = None
     state.ambient_baseline = None
@@ -170,8 +170,8 @@ def reset_aux_state_on_boot_change(state: AuxSensorState, boot_id: int) -> None:
     state.last_aux_boot_id = boot_id
     state.last_gesture_events = None
     state.last_paw_seq = None
-    state.last_paw_contact = None
-    state.paw_contact_streak = state.paw_release_streak = 0
+    state.paw_ir_high = None
+    state.paw_high_streak = state.paw_low_streak = 0
     state.last_ambient_seq = None
     state.ambient_baseline = None
     state.ambient_pending = (False, False)
@@ -196,8 +196,8 @@ def _observe_paw(
     request_elapsed_ms: float,
     changes: list[SceneChange],
 ) -> None:
-    # The MAX30102 is an optical *paw contact* source only. Never
-    # manufacture a BPM, identity or health claim from raw LED values.
+    # A reflective object can raise the MAX30102 signal without touching
+    # the paw. Confidence applies only to the confirmed optical change.
     # A new hardware FIFO acquisition counter is compulsory; HTTP
     # replay of an old response cannot supply a second confirmation.
     threshold = robot.paw_contact_ir_raw_threshold
@@ -211,36 +211,38 @@ def _observe_paw(
         advance = sensor_counter_advance(seq, state.last_paw_seq)
         if advance == 0:
             pass  # Replayed or backwards sample cannot reset a live baseline.
-        elif advance is None or advance > 1000 or state.last_paw_contact is None:
-            # Only a newer sample can rebuild contact state after a gap.
-            state.last_paw_contact = paw["ir"] >= threshold
-            state.paw_contact_streak = state.paw_release_streak = 0
-        elif not state.last_paw_contact:
-            state.paw_contact_streak = (
-                state.paw_contact_streak + 1 if paw["ir"] >= threshold else 0
+        elif advance is None or advance > 1000 or state.paw_ir_high is None:
+            # Only a newer sample can rebuild the optical baseline after a gap.
+            state.paw_ir_high = paw["ir"] >= threshold
+            state.paw_high_streak = state.paw_low_streak = 0
+        elif not state.paw_ir_high:
+            state.paw_high_streak = (
+                state.paw_high_streak + 1 if paw["ir"] >= threshold else 0
             )
-            if state.paw_contact_streak >= 2:
-                state.last_paw_contact = True
-                state.paw_contact_streak = 0
+            if state.paw_high_streak >= 2:
+                state.paw_ir_high = True
+                state.paw_high_streak = 0
                 changes.append(SceneChange(
-                    "paw_contact", "Someone placed a finger on my optical paw pad", 1.0
+                    "paw_reflectance",
+                    "Infrared reflectance at my paw reached the threshold on two readings",
+                    1.0,
                 ))
         else:
-            # 25 percent release hysteresis avoids LED contact chatter.
-            state.paw_release_streak = (
-                state.paw_release_streak + 1
+            # Rearm only after two readings below 75 percent of the threshold.
+            state.paw_low_streak = (
+                state.paw_low_streak + 1
                 if paw["ir"] < threshold * 3 // 4 else 0
             )
-            if state.paw_release_streak >= 2:
-                state.last_paw_contact = False
-                state.paw_release_streak = 0
+            if state.paw_low_streak >= 2:
+                state.paw_ir_high = False
+                state.paw_low_streak = 0
         if advance != 0:
             state.last_paw_seq = seq
     else:
         if state.last_aux_boot_id is None:
             state.last_paw_seq = None
-        state.last_paw_contact = None
-        state.paw_contact_streak = state.paw_release_streak = 0
+        state.paw_ir_high = None
+        state.paw_high_streak = state.paw_low_streak = 0
 
 
 def _observe_ambient(

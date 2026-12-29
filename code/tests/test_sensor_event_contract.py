@@ -141,7 +141,7 @@ def test_sensor_event_registry_has_explicit_wire_sources(body_wire_objects):
         "stable_putdown": "status.safety", "squeeze": "aux.force",
         "hand_wave": "aux.proximity", "nearby_object": "aux.proximity",
         "nose_twist": "aux.angles", "battery_low": "aux.power",
-        "paw_contact": "aux.pulse", "ambient_shift": "aux.climate",
+        "paw_reflectance": "aux.pulse", "ambient_shift": "aux.climate",
         "nfc_tag": "aux.nfc",
     }
     assert set(sources) == TRIGGERS - {"human_voice"} - SOUND_EVENT_KINDS

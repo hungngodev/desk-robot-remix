@@ -570,9 +570,9 @@ class PetState:
     last_aux_boot_id: int | None = None
     retired_aux_boot_ids: set[int] = field(default_factory=set, repr=False)
     last_paw_seq: int | None = None
-    last_paw_contact: bool | None = None
-    paw_contact_streak: int = 0
-    paw_release_streak: int = 0
+    paw_ir_high: bool | None = None
+    paw_high_streak: int = 0
+    paw_low_streak: int = 0
     last_ambient_seq: int | None = None
     ambient_baseline: tuple[int, int] | None = None
     ambient_pending: tuple[bool, bool] = (False, False)
@@ -1661,8 +1661,8 @@ class PetController:
         state.last_aux_boot_id = None
         state.retired_aux_boot_ids.clear()
         state.last_paw_seq = None
-        state.last_paw_contact = None
-        state.paw_contact_streak = state.paw_release_streak = 0
+        state.paw_ir_high = None
+        state.paw_high_streak = state.paw_low_streak = 0
         state.last_ambient_seq = None
         state.ambient_baseline = None
         state.ambient_pending = (False, False)

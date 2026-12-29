@@ -204,7 +204,7 @@ def test_evicted_touch_cannot_displace_fault_or_leave_unbounded_clocks(monkeypat
     state = ledger._state("pet")
     kinds = (
         "touch_tap", "safety_fault", "handling_tilt", "handling_shake",
-        "side_object", "paw_contact", "ambient_shift", "touch_double",
+        "side_object", "paw_reflectance", "ambient_shift", "touch_double",
     )
     for burst in range(1000):
         for index, kind in enumerate(kinds):
