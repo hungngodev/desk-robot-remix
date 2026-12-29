@@ -52,6 +52,8 @@ CONFIRMED_SPEECH_OUTCOMES = {
     "spoken": "spoken_confirmed",
     "local_recall_spoken": "local_recall_spoken_confirmed",
 }
+# SQLite INTEGER is signed; never wrap an issued style authority.
+_MAX_RESPONSE_STYLE_ORDER = (1 << 63) - 1
 
 _FEEDBACK_STOP_RE = re.compile(
     r"\b(?:stop|quit|shut up|leave me alone|don'?t do (?:that|this)|never do (?:that|this))\b",
@@ -1010,6 +1012,10 @@ class MemoryStore:
         self._standing_lock = Lock()
         self._standing_leases: set[StandingSourceLease] = set()
         self._standing_mutations: dict[object, tuple[str, frozenset[str], frozenset[str]]] = {}
+        # Share a short, in-process ordering authority between the actual ACK
+        # owner and explicit habit mutations. Never hold it across SQLite I/O.
+        self._response_style_lock = Lock()
+        self._response_style_orders: dict[str, int] = {}
         self._protect_memory_root()
         self.initial_manual_quiet: set[str] = set()
         self.initial_input_permissions: dict[str, tuple[bool | None, bool | None]] = {}
@@ -1051,7 +1057,9 @@ class MemoryStore:
                        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                        manual_quiet INTEGER NOT NULL CHECK(manual_quiet IN (0,1)),
                        camera_enabled INTEGER CHECK(camera_enabled IN (0,1)),
-                       mic_enabled INTEGER CHECK(mic_enabled IN (0,1))
+                       mic_enabled INTEGER CHECK(mic_enabled IN (0,1)),
+                       response_style_order INTEGER NOT NULL DEFAULT 0
+                           CHECK(response_style_order >= 0)
                    )"""
             )
             columns = {row[1] for row in db.execute("PRAGMA table_info(pet_settings)")}
@@ -1065,14 +1073,23 @@ class MemoryStore:
                     "ALTER TABLE pet_settings ADD COLUMN mic_enabled "
                     "INTEGER CHECK(mic_enabled IN (0,1))"
                 )
+            if "response_style_order" not in columns:
+                db.execute(
+                    "ALTER TABLE pet_settings ADD COLUMN response_style_order "
+                    "INTEGER NOT NULL DEFAULT 0 CHECK(response_style_order >= 0)"
+                )
             row = db.execute(
-                "SELECT manual_quiet, camera_enabled, mic_enabled FROM pet_settings "
-                "WHERE singleton=1"
+                "SELECT manual_quiet, camera_enabled, mic_enabled, response_style_order "
+                "FROM pet_settings WHERE singleton=1"
             ).fetchone()
+            style_order = 0 if row is None else row[3]
+            if type(style_order) is not int or not 0 <= style_order <= _MAX_RESPONSE_STYLE_ORDER:
+                raise ValueError("Invalid stored response style order")
+            self._response_style_orders[robot] = style_order
             if row is not None:
                 if row[0] == 1:
                     self.initial_manual_quiet.add(robot)
-                camera, mic = row[1:]
+                camera, mic = row[1:3]
                 if any(
                     value is not None and (type(value) is not int or value not in (0, 1))
                     for value in (camera, mic)
@@ -4068,6 +4085,7 @@ class MemoryStore:
         feedback: str | None = None,
         outcome_id: str | None = None,
         confirmed_style_role: str | None = None,
+        confirmed_style_order: int | None = None,
         now: float | None = None,
     ) -> InteractionOutcome:
         self._require_robot(robot_id)
@@ -4082,13 +4100,15 @@ class MemoryStore:
         clean_outcome = self._bound_metadata_str(outcome, _MAX_OUTCOME_LEN, "outcome")
         if not clean_action or not clean_outcome:
             raise ValueError("chosen_action and outcome must be nonempty")
-        if confirmed_style_role is not None and (
+        if (confirmed_style_role is not None or confirmed_style_order is not None) and (
             event_id is None or clean_action != "speak"
             or clean_outcome != CONFIRMED_SPEECH_OUTCOMES["spoken"]
             or type(confirmed_style_role) is not str
             or confirmed_style_role not in {
                 "human", "observation", "initiative", "pet", "tool", "event",
             }
+            or type(confirmed_style_order) is not int
+            or not 0 < confirmed_style_order <= _MAX_RESPONSE_STYLE_ORDER
         ):
             raise ValueError("Confirmed response style requires an event-linked speech outcome")
         clean_feedback = (
@@ -4133,7 +4153,10 @@ class MemoryStore:
                 (resolved_id,),
             ).fetchone()
             assert row is not None
-            if confirmed_style_role is not None:
+            if (
+                confirmed_style_order is not None
+                and self._advance_response_style_floor(db, confirmed_style_order)
+            ):
                 self._write_habit(
                     db, robot_id, "last_response_style",
                     json.dumps(
@@ -4263,6 +4286,38 @@ class MemoryStore:
 
     # --- Visible, Resettable Learned Habits ---
 
+    def capture_response_style_order(self, robot_id: str) -> int | None:
+        """Allocate at an affirmative ACK or an acquired explicit mutation transaction."""
+        self._require_robot(robot_id)
+        with self._response_style_lock:
+            order = self._response_style_orders[robot_id]
+            if order == _MAX_RESPONSE_STYLE_ORDER:
+                return None
+            order += 1
+            self._response_style_orders[robot_id] = order
+            return order
+
+    @staticmethod
+    def _advance_response_style_floor(db: sqlite3.Connection, order: int) -> bool:
+        # Commit the per-pet watermark in the same transaction as the style.
+        # Forget may remove a learned row, but must not revive superseded learning.
+        return db.execute(
+            """INSERT INTO pet_settings(singleton,manual_quiet,response_style_order)
+               VALUES (1,0,?)
+               ON CONFLICT(singleton) DO UPDATE SET
+                   response_style_order=excluded.response_style_order
+               WHERE excluded.response_style_order > pet_settings.response_style_order""",
+            (order,),
+        ).rowcount == 1
+
+    def _retire_pending_response_styles(self, db: sqlite3.Connection, robot_id: str) -> None:
+        order = self.capture_response_style_order(robot_id)
+        # At saturation, explicit operator choices remain valid and deny every
+        # previously issued token, while optional learning can no longer allocate.
+        self._advance_response_style_floor(
+            db, order if order is not None else _MAX_RESPONSE_STYLE_ORDER,
+        )
+
     def set_habit(
         self,
         robot_id: str,
@@ -4286,6 +4341,8 @@ class MemoryStore:
         ts = self._coerce_now(now)
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
+            if key == "last_response_style":
+                self._retire_pending_response_styles(db, robot_id)
             self._write_habit(db, robot_id, key, value_json, clean_source, ts, None)
         return LearnedHabit(
             robot_id=robot_id,
@@ -4338,6 +4395,7 @@ class MemoryStore:
         self._require_robot(robot_id)
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
+            self._retire_pending_response_styles(db, robot_id)
             return db.execute(
                 "DELETE FROM learned_habits WHERE robot_id=?", (robot_id,),
             ).rowcount
