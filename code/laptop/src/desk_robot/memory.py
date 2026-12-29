@@ -464,15 +464,23 @@ class StoredObservation:
 
 
 @dataclass(eq=False, slots=True)
-class StandingSourceLease:
-    """Transient authority for one existing source-matcher owner, never a row cache."""
+class StandingLease:
+    """Transient authority for one standing reminder owner, never a row cache."""
 
     robot_id: str
-    source_event_id: str
+    source_event_id: str | None
     source_retired: bool = False
     target: StandingIntent | None = None
     attempt_id: str | None = None
     target_retired: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class StandingCheckinReservation:
+    """The exact committed check-in allowance and its one-shot refund capability."""
+
+    intent: StandingIntent
+    take_refund: Callable[[float], Callable[[], bool] | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1035,7 +1043,7 @@ class MemoryStore:
         # Only transient active leases and admitted mutation selectors. Never
         # hold this lock while touching SQLite, awaiting, or calling a speaker.
         self._standing_lock = Lock()
-        self._standing_leases: set[StandingSourceLease] = set()
+        self._standing_leases: set[StandingLease] = set()
         self._standing_mutations: dict[object, tuple[str, frozenset[str], frozenset[str]]] = {}
         # Share a short, in-process ordering authority between the actual ACK
         # owner and explicit habit mutations. Never hold it across SQLite I/O.
@@ -3189,13 +3197,13 @@ class MemoryStore:
         assert row is not None
         return self._intent_from_row(row)
 
-    def open_standing_lease(self, robot_id: str, source_event_id: str) -> StandingSourceLease:
-        lease = StandingSourceLease(robot_id, source_event_id)
+    def open_standing_lease(self, robot_id: str, source_event_id: str | None) -> StandingLease:
+        lease = StandingLease(robot_id, source_event_id)
         with self._standing_lock:
             self._standing_leases.add(lease)
         return lease
 
-    def close_standing_lease(self, lease: StandingSourceLease) -> None:
+    def close_standing_lease(self, lease: StandingLease) -> None:
         with self._standing_lock:
             self._standing_leases.discard(lease)
 
@@ -3205,48 +3213,54 @@ class MemoryStore:
                 if lease.robot_id == robot_id and lease.source_event_id == event_id:
                     lease.source_retired = True
 
-    def standing_source_current(self, lease: StandingSourceLease) -> bool:
+    def standing_source_current(self, lease: StandingLease) -> bool:
         with self._standing_lock:
             return lease in self._standing_leases and not lease.source_retired
 
     def bind_standing_target(
-        self, lease: StandingSourceLease, matched: StandingIntent, attempt_id: str,
+        self, lease: StandingLease, matched: StandingIntent, attempt_id: str,
     ) -> None:
         with self._standing_lock:
             lease.target = matched
             lease.attempt_id = attempt_id
             lease.target_retired = False
 
-    def bind_standing_claim(self, lease: StandingSourceLease, claimed: StandingIntent) -> bool:
-        # The claim may have committed and been canceled before its caller
-        # resumes. Do not replace an already retired binding with that receipt.
+    def bind_standing_receipt(self, lease: StandingLease, receipt: StandingIntent) -> bool:
+        # A claim or check-in reservation can commit before its caller resumes.
+        # Do not replace an already retired binding with that receipt.
         with self._standing_lock:
-            if lease.target_retired or not self._standing_target_matches(lease, claimed):
+            if lease.target_retired or not self._standing_target_matches(lease, receipt):
                 return False
-            lease.target = claimed
+            lease.target = receipt
             return True
 
     @staticmethod
-    def _standing_target_matches(lease: StandingSourceLease, prior: StandingIntent) -> bool:
+    def _standing_target_matches(lease: StandingLease, prior: StandingIntent) -> bool:
         target = lease.target
         if target is None or target.robot_id != prior.robot_id or target.id != prior.id:
             return False
         return target == prior or (
-            target.state == "armed" and prior.state == "claimed"
-            and prior.revision == target.revision + 1
+            prior.revision == target.revision + 1
             and prior.attempt_id == lease.attempt_id
+            and (
+                (target.state == "armed" and prior.state == "claimed")
+                or (
+                    target.state == prior.state == "ambiguous"
+                    and target.checkin_count == 0 and prior.checkin_count == 1
+                )
+            )
         )
 
     def standing_target_current(
-        self, lease: StandingSourceLease, claimed: StandingIntent, *, first_transfer: bool = False,
+        self, lease: StandingLease, receipt: StandingIntent, *, first_transfer: bool = False,
     ) -> bool:
         with self._standing_lock:
             if (lease not in self._standing_leases or lease.target_retired
-                    or lease.target != claimed):
+                    or lease.target != receipt):
                 return False
             return not first_transfer or not any(
-                robot_id == claimed.robot_id and (
-                    claimed.id in intent_ids or claimed.source_event_id in request_ids
+                robot_id == receipt.robot_id and (
+                    receipt.id in intent_ids or receipt.source_event_id in request_ids
                 )
                 for robot_id, intent_ids, request_ids in self._standing_mutations.values()
             )
@@ -3465,31 +3479,29 @@ class MemoryStore:
 
     def reserve_standing_intent_checkin(
         self, intent: StandingIntent, *, now: float | None = None,
-    ) -> Callable[[float], Callable[[], bool] | None] | None:
-        """Spend one check-in; return a one-shot off-loop refund for definitely-unsent speech."""
+    ) -> StandingCheckinReservation | None:
+        """Spend one check-in and retain its exact committed refund authority."""
         robot_id = self._require_robot(intent.robot_id)
         intent_id = self._validate_entity_id(intent.id, "standing intent ID")
         if intent.attempt_id is None:
             return None
         attempt_id = self._validate_entity_id(intent.attempt_id, "attempt ID")
         ts = self._coerce_now(now)
-        with self._connect(robot_id) as db:
-            db.execute("BEGIN IMMEDIATE")
-            reserved = db.execute(
-                """UPDATE standing_intents
-                      SET checkin_count=1, updated_at=?, revision=revision+1
-                    WHERE robot_id=? AND id=? AND revision=? AND state='ambiguous' AND attempt_id=?
-                      AND updated_at=? AND deadline_at IS ? AND checkin_count=0""",
-                (ts, robot_id, intent_id, intent.revision, attempt_id,
-                 intent.updated_at, intent.deadline_at),
-            ).rowcount == 1
-        if not reserved:
+        reserved = self._cas_standing_intent(
+            robot_id, intent_id,
+            """UPDATE standing_intents
+                  SET checkin_count=1, updated_at=?, revision=revision+1
+                WHERE robot_id=? AND id=? AND revision=? AND state='ambiguous' AND attempt_id=?
+                  AND updated_at=? AND deadline_at IS ? AND checkin_count=0""",
+            (ts, robot_id, intent_id, intent.revision, attempt_id,
+             intent.updated_at, intent.deadline_at),
+        )
+        if reserved is None:
             return None
 
         # Consume this exact reservation's refund before doing I/O, even on
         # a miss or uncertain commit. Neither an old revision nor a refused
         # refund may affect a later reservation sharing the same wall timestamp.
-        reserved_revision = intent.revision + 1
         refund_once = Lock()
 
         def take_refund(refunded_at: float) -> Callable[[], bool] | None:
@@ -3501,21 +3513,20 @@ class MemoryStore:
             def refund() -> bool:
                 if not write_once.acquire(blocking=False):
                     return False
-                with self._connect(robot_id) as db:
-                    db.execute("BEGIN IMMEDIATE")
-                    return db.execute(
-                        """UPDATE standing_intents
-                              SET checkin_count=0, updated_at=?, revision=revision+1
-                            WHERE robot_id=? AND id=? AND revision=?
-                              AND state='ambiguous' AND attempt_id=?
-                              AND updated_at=? AND deadline_at IS ? AND checkin_count=1""",
-                        (refund_ts, robot_id, intent_id, reserved_revision,
-                         attempt_id, ts, intent.deadline_at),
-                    ).rowcount == 1
+                return self._cas_standing_intent(
+                    reserved.robot_id, reserved.id,
+                    """UPDATE standing_intents
+                          SET checkin_count=0, updated_at=?, revision=revision+1
+                        WHERE robot_id=? AND id=? AND revision=?
+                          AND state='ambiguous' AND attempt_id=?
+                          AND updated_at=? AND deadline_at IS ? AND checkin_count=1""",
+                    (refund_ts, reserved.robot_id, reserved.id, reserved.revision,
+                     reserved.attempt_id, reserved.updated_at, reserved.deadline_at),
+                ) is not None
 
             return refund
 
-        return take_refund
+        return StandingCheckinReservation(reserved, take_refund)
 
     def update_standing_intent(
         self,

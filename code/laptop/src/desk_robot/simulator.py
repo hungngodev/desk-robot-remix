@@ -392,6 +392,7 @@ class _LocalPlayback:
     finished: asyncio.Future[bool]
     permitted: Callable[[], bool] | None
     may_take: Callable[[], bool] | None
+    on_handoff: Callable[[bool], None] | None
     owner: str | None = None
 
 
@@ -440,6 +441,9 @@ class LocalVirtualSpeaker:
             self.muted or self.disconnected or (clip.permitted and not clip.permitted())
             or (clip.owner is None and clip.may_take and not clip.may_take())
         ):
+            if clip.owner is None and clip.on_handoff is not None:
+                clip.on_handoff(False)
+                clip.on_handoff = None
             self.cancel_local_playback(robot_id)
             return None
         return clip.key
@@ -452,6 +456,9 @@ class LocalVirtualSpeaker:
             return None
         clip.owner = session
         self._receipts[robot_id] = replace(self._receipts[robot_id], status="transmitted")
+        if clip.on_handoff is not None:
+            clip.on_handoff(True)
+            clip.on_handoff = None
         return clip.audio
 
     def finish_playback(self, robot_id: str, key: str, session: str, played: bool) -> bool:
@@ -470,6 +477,14 @@ class LocalVirtualSpeaker:
     def cancel_local_playback(self, rid: str) -> None:
         clip = self._pending.pop(rid, None)
         if clip and not clip.finished.done():
+            # Explicit owner retirement can cancel a published key without
+            # another playback_key probe. Observe it at this actual boundary,
+            # not after a generic synthesis or transport failure.
+            if (
+                clip.owner is None and clip.on_handoff is not None
+                and clip.permitted is not None and not clip.permitted()
+            ):
+                clip.on_handoff(False)
             clip.finished.set_result(False)
             if clip.owner and self.output:
                 self.output.stop(clip.key)
@@ -515,7 +530,7 @@ class LocalVirtualSpeaker:
         text: str,
         *,
         permission_check: Callable[[], bool] | None = None,
-        on_transmitted: Callable[[], None] | None = None,
+        on_handoff: Callable[[bool], None] | None = None,
         claim_deadline: object = None,
         utterance_id: str | None = None,
         admission_check: Callable[[], bool] | None = None,
@@ -539,6 +554,9 @@ class LocalVirtualSpeaker:
             )
             audio = await self.synthesize(robot, text)
             if self._receipts.get(rid) is not receipt:
+                # This exact admission retired before a clip could exist.
+                if on_handoff is not None:
+                    on_handoff(False)
                 return False
             if permission_check and not permission_check():
                 return False
@@ -555,7 +573,7 @@ class LocalVirtualSpeaker:
                 return False
             clip = _LocalPlayback(
                 uuid.uuid4().hex, audio, asyncio.get_running_loop().create_future(),
-                permission_check, admission_check,
+                permission_check, admission_check, on_handoff,
             )
             self._pending[rid] = clip
             if self.output is None:
@@ -570,8 +588,6 @@ class LocalVirtualSpeaker:
             if clip.owner is None:
                 return False
             played = clip.finished.result()
-            if on_transmitted:
-                on_transmitted()
             if played and (not permission_check or permission_check()):
                 status = "completed"
                 _append_bounded(self.spoken, {

@@ -3511,6 +3511,28 @@ def _standing_intent_blocked(
     )
 
 
+async def _finish_standing_owner(pending: asyncio.Task):
+    while not pending.done():
+        try:
+            await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            continue
+        except Exception:
+            break
+    return pending.result()
+
+
+async def _settle_standing_write(write: Callable[[], Any]):
+    pending = asyncio.create_task(asyncio.to_thread(write))
+    try:
+        return await asyncio.shield(pending)
+    except asyncio.CancelledError:
+        # Pet.close can report an outstanding owner, not a false clean
+        # shutdown while a native SQLite transaction is still executing.
+        await _finish_standing_owner(pending)
+        raise
+
+
 async def match_and_deliver_standing_intents(
     host: Any, robot_id: str, cue: StandingCue,
     *, now: float | None = None,
@@ -3571,25 +3593,8 @@ async def match_and_deliver_standing_intents(
 
     expired_checked = False
 
-    async def finish_owned(pending: asyncio.Task):
-        while not pending.done():
-            try:
-                await asyncio.shield(pending)
-            except asyncio.CancelledError:
-                continue
-            except Exception:
-                break
-        return pending.result()
-
     async def settle(operation, claimed: StandingIntent):
-        pending = asyncio.create_task(asyncio.to_thread(operation, claimed, now=_current_ts()))
-        try:
-            return await asyncio.shield(pending)
-        except asyncio.CancelledError:
-            # Pet.close can report an outstanding owner, not a false clean
-            # shutdown while a native SQLite transaction is still executing.
-            await finish_owned(pending)
-            raise
+        return await _settle_standing_write(partial(operation, claimed, now=_current_ts()))
 
     async def claim(intent: StandingIntent, attempt_id: str):
         claimed = None
@@ -3616,7 +3621,7 @@ async def match_and_deliver_standing_intents(
             receipt = await asyncio.shield(pending)
         except asyncio.CancelledError:
             try:
-                await finish_owned(pending)
+                await _finish_standing_owner(pending)
             except (MemoryWriteBackpressure, sqlite3.Error, OSError, ValueError):
                 pass
             if claimed is not None:
@@ -3644,7 +3649,7 @@ async def match_and_deliver_standing_intents(
                 if claimed is None:
                     break
                 if (
-                    not memory.bind_standing_claim(lease, claimed)
+                    not memory.bind_standing_receipt(lease, claimed)
                     or _blocked(claimed.deadline_at)
                     or not _current_cue()
                 ):
@@ -3763,58 +3768,118 @@ async def check_ambiguous_standing_intents(
         return []
 
     checked_in: list[str] = []
-    for intent in ambiguous:
-        if intent.checkin_count > 0 or _blocked(intent.deadline_at):
-            continue
+    # A check-in does not have a new qualifying observation.
+    lease = memory.open_standing_lease(robot_id, None)
+    try:
+        for intent in ambiguous:
+            if (
+                intent.checkin_count > 0 or intent.attempt_id is None
+                or _blocked(intent.deadline_at)
+            ):
+                continue
 
-        take_refund: Callable[[float], Callable[[], bool] | None] | None = None
+            # A mutation can commit after reservation but before our result
+            # returns. Bind the exact old target before native admission.
+            memory.bind_standing_target(lease, intent, intent.attempt_id)
+            reservation: _memory.StandingCheckinReservation | None = None
 
-        def reserve(item=intent) -> None:
-            nonlocal take_refund
-            take_refund = memory.reserve_standing_intent_checkin(item, now=_current_ts())
+            def reserve(item=intent) -> None:
+                nonlocal reservation
+                reservation = memory.reserve_standing_intent_checkin(item, now=_current_ts())
 
-        # A canceled or unacknowledged reservation may still commit in its own
-        # worker. Do not send or refund without its exact successful receipt.
-        if not await write_optional(reserve, "reserve_checkin") or take_refund is None:
-            continue
-        attempted = False
-        sent = False
-
-        def mark_attempted() -> None:
-            nonlocal attempted
-            attempted = True
-
-        try:
-            sent = await conversation.say_proactive(
-                robot,
-                _DISCREET_CHECKIN_MESSAGE,
-                permission_check=lambda d=intent.deadline_at: not _blocked(d),
-                on_transmission_attempted=mark_attempted,
-                deliberate=False,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            sent = False
-        finally:
-            # A false or canceled result after the actual speaker call is
-            # uncertain. Only refund if that boundary was never entered,
-            # after the conversation has already released its speech floor.
-            if not sent and not attempted:
-                refund = take_refund(_current_ts())
+            async def refund_reservation(
+                receipt: _memory.StandingCheckinReservation | None,
+            ) -> None:
+                if receipt is None:
+                    return
+                refund = receipt.take_refund(_current_ts())
                 if refund is not None:
-                    await write_optional(refund, "refund_checkin")
+                    try:
+                        # Settle already admitted work, even when the optional
+                        # lane is sealed or at capacity.
+                        await _settle_standing_write(refund)
+                    except (sqlite3.Error, OSError, ValueError):
+                        pass
 
-        def record(delivered=sent) -> None:
-            memory.record_outcome(
-                robot_id,
-                revision=0,
-                cue="reminder:ambiguous_checkin",
-                chosen_action="checkin",
-                outcome="spoken" if delivered else "suppressed",
-            )
+            pending = asyncio.create_task(write_optional(reserve, "reserve_checkin"))
+            try:
+                committed = await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                # Keep the same owner alive through its actual native result.
+                # No speaker was invoked; the exact allowance is unsent.
+                await _finish_standing_owner(pending)
+                await refund_reservation(reservation)
+                raise
+            if not committed or reservation is None:
+                continue
+            reserved = reservation.intent
+            bound = memory.bind_standing_receipt(lease, reserved)
+            attempted = taken = denied = sent = False
+            local_speaker = isinstance(conversation.speaker, LocalVirtualSpeaker)
 
-        await write_optional(record, "checkin_outcome")
-        if sent:
-            checked_in.append(intent.id)
-    return checked_in
+            def permitted(item=reserved) -> bool:
+                nonlocal denied
+                allowed = (
+                    not _blocked(item.deadline_at)
+                    and memory.standing_target_current(lease, item)
+                )
+                denied |= not allowed
+                return allowed
+
+            def admit(item=reserved) -> bool:
+                # The adapter may also probe this to decide whether a failed
+                # synthesis deserves a warning. Only an actual handoff refusal
+                # can establish a pending-target denial for the refund.
+                return (
+                    not _blocked(item.deadline_at)
+                    and memory.standing_target_current(lease, item, first_transfer=True)
+                )
+
+            def mark_attempted() -> None:
+                nonlocal attempted
+                attempted = True
+
+            def mark_handoff(possible: bool) -> None:
+                nonlocal taken, denied
+                taken |= possible
+                denied |= not possible
+
+            try:
+                sent = bound and await conversation.say_proactive(
+                    robot,
+                    _DISCREET_CHECKIN_MESSAGE,
+                    permission_check=permitted,
+                    admission_check=admit,
+                    on_transmission_attempted=mark_attempted,
+                    on_local_handoff=mark_handoff,
+                    deliberate=False,
+                )
+            except asyncio.CancelledError:
+                if local_speaker and not taken:
+                    permitted()  # Actual cancellation may precede a local guard probe.
+                raise
+            except Exception:
+                sent = False
+            finally:
+                # A published local key is not a handoff. Refund a denied or
+                # retired local owner only before any device takes its bytes.
+                # An uncertain hardware attempt or ordinary TTS failure remains
+                # spent, irrespective of the eventual acknowledgement.
+                if not sent and (not attempted or (local_speaker and not taken and denied)):
+                    await refund_reservation(reservation)
+
+            def record(delivered=sent) -> None:
+                memory.record_outcome(
+                    robot_id,
+                    revision=0,
+                    cue="reminder:ambiguous_checkin",
+                    chosen_action="checkin",
+                    outcome="spoken" if delivered else "suppressed",
+                )
+
+            await write_optional(record, "checkin_outcome")
+            if sent:
+                checked_in.append(intent.id)
+        return checked_in
+    finally:
+        memory.close_standing_lease(lease)
