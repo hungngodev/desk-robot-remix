@@ -1002,8 +1002,9 @@ async def test_ambiguous_standing_intent_checks_in_at_most_once_across_restart(t
     intent = store1.create_standing_intent(
         "robot-01", "observation", "keys", "Pack your keys!",
     )
-    assert store1.claim_standing_intent(intent.id, "att-1") is not None
-    assert store1.mark_standing_intent_ambiguous(intent.id, "att-1") is not None
+    claimed = store1.claim_standing_intent(intent, "att-1")
+    assert claimed is not None
+    assert store1.mark_standing_intent_ambiguous(claimed) is not None
 
     # Simulate restart by reopening SQLite store.
     store2 = MemoryStore(tmp_path / "memory", ["robot-01"])
