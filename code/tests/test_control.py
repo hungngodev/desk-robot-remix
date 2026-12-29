@@ -1689,6 +1689,213 @@ async def test_hardware_pickup_refuses_snapshot_without_live_camera_before_jaw_m
         await c.close()
 
 
+@pytest.fixture
+async def connected_motion_camera(settings, monkeypatch, request):
+    """Single MJPEG owner, paired test clock and explicit packet delivery."""
+    from io import BytesIO
+    from unittest.mock import AsyncMock
+
+    import desk_robot.controller as control
+    import desk_robot.multimodal as media
+    from desk_robot.vision import Detection
+    from PIL import Image
+
+    settings.mode = "hardware"
+    settings.voice_vision_tools_enabled = True
+    c, head = make(settings)
+    rid = head.id
+    now = 100.0
+    packets = asyncio.Queue()
+    waiting = asyncio.Queue()
+    size = getattr(request, "param", (64, 48))
+
+    async def stream():
+        seq = 0
+        while True:
+            jpeg, consumed, reboot = await packets.get()
+            if jpeg is None:
+                head._stream_connected = False
+                consumed.set()
+                return
+            seq += 1
+            head._last_camera = (1, seq, seq * 250000)
+            yield jpeg, now
+            if reboot:
+                # A new head boot can invalidate the handoff before the
+                # bounded waiter resumes, without any socket outage.
+                head._last_camera = (2, 1, 250000)
+                yield jpeg, now
+            consumed.set()
+
+    async def send(at, *, patch=False, corrupt=False, disconnect=False, reboot=False):
+        nonlocal now
+        now = at
+        image = Image.new("L", size, 100)
+        if patch:
+            image.paste(250, (20, 12, 29, 15) if size == (64, 48) else (30, 24, 48, 36))
+        buffer = BytesIO()
+        image.save(buffer, "JPEG", quality=100)
+        jpeg = b"broken" if corrupt else buffer.getvalue()
+        consumed = asyncio.Event()
+        await packets.put((None if disconnect else jpeg, consumed, reboot))
+        await asyncio.wait_for(consumed.wait(), timeout=5)
+
+    monkeypatch.setattr(control, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(control, "_clock_stamp", lambda: control.ClockStamp(now, now))
+    monkeypatch.setattr(media, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: now))
+    monkeypatch.setattr(media, "continuous_monotonic", lambda: now)
+    head._stream_connected = True
+    head.stream_frames = stream
+    head.snapshot = AsyncMock(side_effect=AssertionError("second camera request"))
+    c.vision.detect = AsyncMock(return_value=[Detection("key", .95, (20, 12, 29, 15))])
+    mm = media.MultimodalOrchestrator(settings, c.heads, c.vision, asyncio.Lock())
+    c.multimodal = mm
+    grant = settings.camera_consent_generation
+    mm._stream_tasks[rid] = asyncio.create_task(mm._consume_stream(rid, head, camera_grant=grant))
+    calibration = SimpleNamespace(image_width=size[0], image_height=size[1], min_confidence=.8)
+    bounded = media._bounded_head_reply
+
+    async def observe_request(coro, **kwargs):
+        if isinstance(coro, asyncio.Future):
+            waiting.put_nowait(coro)
+        return await bounded(coro, **kwargs)
+
+    monkeypatch.setattr(media, "_bounded_head_reply", observe_request)
+
+    def observe():
+        return asyncio.create_task(
+            c._observe(rid, "key", calibration, after=100.5, camera_grant=grant)
+        )
+
+    try:
+        for at in (100., 100.25, 100.5):
+            await send(at)
+        yield SimpleNamespace(c=c, head=head, rid=rid, mm=mm, send=send, observe=observe,
+                              waiting=waiting, ring=mm.hub.frames[rid])
+    finally:
+        await mm.close()
+        await c.close()
+
+
+@pytest.mark.parametrize("case", ["static", "change", "speech", "ambiguous", "corrupt_first"])
+async def test_pickup_stream_wakes_on_next_receipt_without_advancing_idle_gate(
+    connected_motion_camera, case,
+):
+    rig = connected_motion_camera
+    if case == "speech":
+        rig.mm.hub.voice_until[rig.rid] = 110.
+    if case == "ambiguous":
+        from desk_robot.vision import Detection
+
+        rig.c.vision.detect.return_value.append(Detection("key", 0.25, (4, 12, 13, 15)))
+    pickup = rig.observe()
+    try:
+        request = await asyncio.wait_for(rig.waiting.get(), timeout=5)
+        await rig.send(100.75, corrupt=case == "corrupt_first")
+        if case == "corrupt_first":
+            assert not request.done()
+            await rig.send(101.)
+        assert request.done(), "still waiting despite a fresh, post-action receipt"
+        if case == "ambiguous":
+            with pytest.raises(OperationError, match="ambiguous"):
+                await pickup
+        else:
+            _, received = await pickup
+            assert received == (101. if case == "corrupt_first" else 100.75)
+        rig.c.vision.detect.assert_awaited_once()
+        for i in range(5 if case == "corrupt_first" else 4, 11):
+            await rig.send(100 + .25 * i, patch=case == "change" and i >= 6)
+        assert rig.mm.status(rig.rid)["software_timings"]["stream_frames_received"] == 11
+        expected = {
+            "change": [100.5, 101.5, 102.0],
+            "speech": [100.5, 101.5, 102.5],
+        }.get(case, [100., 100.5])
+        assert [f.received_at for f in rig.ring] == expected
+        rig.head.snapshot.assert_not_awaited()
+    finally:
+        pickup.cancel()
+        await asyncio.gather(pickup, return_exceptions=True)
+
+
+@pytest.mark.parametrize("case", ["cut", "corrupt", "disconnect", "regrant", "stop", "reboot"])
+async def test_pickup_stream_retires_pending_request(
+    connected_motion_camera, settings, monkeypatch, case,
+):
+    rig = connected_motion_camera
+    pickup = rig.observe()
+    job = Job("pending", rig.rid, "pickup", state="running")
+    rig.c.jobs[job.id] = job
+    rig.c.tasks[job.id] = pickup
+    request = await asyncio.wait_for(rig.waiting.get(), timeout=5)
+    if case == "stop":
+        await rig.c.stop(rig.rid)
+        assert pickup.cancelled() and rig.head.commands == ["halt"]
+    else:
+        if case in ("cut", "corrupt"):
+            if case == "corrupt":
+                await rig.send(101., corrupt=True)
+            expected = "no packets" if case == "cut" else "no eligible"
+            loop = asyncio.get_running_loop()
+            real_time = loop.time
+            monkeypatch.setattr(loop, "time", lambda: real_time() + 3)
+        elif case == "reboot":
+            await rig.send(100.75, reboot=True)
+            expected = "camera stalled"
+        elif case == "regrant":
+            settings.voice_vision_tools_enabled = False
+            settings.voice_vision_tools_enabled = True
+            expected = "consent revoked"
+        else:
+            await rig.send(101., disconnect=True)
+            expected = "connected live XIAO"
+        with pytest.raises(OperationError, match=expected):
+            await pickup
+    assert request.done()
+    rig.c.vision.detect.assert_not_awaited()
+    if case in ("stop", "cut", "corrupt"):
+        await rig.send(101.25)
+        await rig.send(101.5)
+        assert [f.received_at for f in rig.ring] == [100., 100.5]
+
+
+@pytest.mark.parametrize("connected_motion_camera", [(96, 96)], indirect=True)
+async def test_exploration_stream_waits_for_proactive_frame_after_stop(
+    connected_motion_camera, monkeypatch,
+):
+    from unittest.mock import AsyncMock
+
+    rig = connected_motion_camera
+    await rig.head.command("arm")
+    rig.c._assert_armed_health = AsyncMock(return_value={"armed": True})
+    original_sleep = asyncio.sleep
+
+    async def pulse_delay(seconds):
+        if seconds == 0.12:
+            # Eligible for normal publication, but received before STOP.
+            await rig.send(101., patch=True)
+        elif seconds == 0.35:
+            raise OperationError("finished one pulse")
+        else:
+            await original_sleep(seconds)
+
+    monkeypatch.setattr(asyncio, "sleep", pulse_delay)
+    task = asyncio.create_task(rig.c._explore(Job("live", rig.rid, "exploration")))
+    try:
+        request = await asyncio.wait_for(rig.waiting.get(), timeout=5)
+        assert rig.ring[-1].received_at == 101. and rig.head.commands[-1] == "stop"
+        rig.mm.hub.voice_until[rig.rid] = 101.3
+        await rig.send(101.25)
+        assert not request.done()
+        await rig.send(101.5)
+        with pytest.raises(OperationError, match="finished one pulse"):
+            await task
+        assert rig.head.commands.count("drive 20 20 100") == 1
+        rig.head.snapshot.assert_not_awaited()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 async def test_hardware_pickup_consumes_distinct_stream_frames_not_snapshot(settings):
     from desk_robot.calibration import Calibration
 
@@ -1700,8 +1907,8 @@ async def test_hardware_pickup_consumes_distinct_stream_frames_not_snapshot(sett
     async def forbidden_snapshot():
         raise AssertionError("Pickup duplicated live stream with a physical snapshot")
 
-    async def no_fresh_frame(_robot_id, _after, *, timeout_s):
-        return False
+    async def no_fresh_frame(_robot_id, _after, *, sources, timeout_s):
+        return None
 
     head.snapshot = forbidden_snapshot
     c.multimodal = SimpleNamespace(
@@ -1711,7 +1918,7 @@ async def test_hardware_pickup_consumes_distinct_stream_frames_not_snapshot(sett
         hub=SimpleNamespace(frames={"robot-01": [SimpleNamespace(
             source="proactive", jpeg=jpeg, received_at=time.monotonic()
         )]}),
-        wait_for_proactive_frame=no_fresh_frame,
+        wait_for_motion_frame=no_fresh_frame,
     )
     cals = Calibration.load(settings.robots[0].calibration)
     try:
@@ -1793,8 +2000,8 @@ async def test_hardware_exploration_camera_grant_checked_after_health_await(
             await release.wait()
         return {"armed": True}
 
-    async def no_new_frame(_robot_id, _after, *, timeout_s):
-        return False
+    async def no_new_frame(_robot_id, _after, *, sources, timeout_s):
+        return None
 
     c._assert_armed_health = gated_health
     c.multimodal = SimpleNamespace(
@@ -1804,7 +2011,7 @@ async def test_hardware_exploration_camera_grant_checked_after_health_await(
         hub=SimpleNamespace(frames={"robot-01": [SimpleNamespace(
             source="proactive", jpeg=jpeg, received_at=time.monotonic()
         )]}),
-        wait_for_proactive_frame=no_new_frame,
+        wait_for_motion_frame=no_new_frame,
     )
     task = asyncio.create_task(
         c._explore(Job("camera-grant-gated", "robot-01", "exploration"))
@@ -1847,14 +2054,14 @@ async def test_hardware_exploration_uses_live_hub_frames_not_individual_snapshot
     frames = [SimpleNamespace(
         source="proactive", jpeg=jpeg, received_at=time.monotonic()
     )]
-    async def no_new_frame(_robot_id, _after, *, timeout_s):
-        return False
+    async def no_new_frame(_robot_id, _after, *, sources, timeout_s):
+        return None
     c.multimodal = SimpleNamespace(
         settings=settings,
         stream_owns_camera=lambda _robot_id: True,
         status=lambda _robot_id: {"camera_stream_connected": True},
         hub=SimpleNamespace(frames={"robot-01": frames}),
-        wait_for_proactive_frame=no_new_frame,
+        wait_for_motion_frame=no_new_frame,
     )
     try:
         # A new frame permits one physically guarded pulse; the same
@@ -1879,14 +2086,14 @@ async def test_hardware_exploration_rejects_stale_stream_receipt_before_drive(se
     frames = [SimpleNamespace(
         source="proactive", jpeg=jpeg, received_at=time.monotonic() - 15.0
     )]
-    async def stale_stream(_robot_id, _after, *, timeout_s):
-        return False
+    async def stale_stream(_robot_id, _after, *, sources, timeout_s):
+        return None
     c.multimodal = SimpleNamespace(
         settings=settings,
         stream_owns_camera=lambda _robot_id: True,
         status=lambda _robot_id: {"camera_stream_connected": True},
         hub=SimpleNamespace(frames={"robot-01": frames}),
-        wait_for_proactive_frame=stale_stream,
+        wait_for_motion_frame=stale_stream,
     )
     try:
         with pytest.raises(OperationError, match="camera stalled"):
@@ -2639,20 +2846,20 @@ async def test_tactile_pickup_fleet_owner_covers_contact_release_and_halt(
     head.command = command
     frames = []
 
-    async def wait_for_frame(robot_id, after, *, timeout_s):
+    async def wait_for_frame(robot_id, after, *, sources, timeout_s):
         assert robot_id == head.id
         jpeg = await head.snapshot()
         frames[:] = [SimpleNamespace(
             source="proactive", jpeg=jpeg, received_at=time.monotonic(),
         )]
-        return True
+        return frames[0]
 
     c.multimodal = SimpleNamespace(
         settings=settings,
         stream_owns_camera=lambda _id: True,
         status=lambda _id: {"camera_stream_connected": True},
         hub=SimpleNamespace(frames={head.id: frames}),
-        wait_for_proactive_frame=wait_for_frame,
+        wait_for_motion_frame=wait_for_frame,
     )
     try:
         await c.operator_arm(head.id)
@@ -3245,18 +3452,18 @@ async def test_hardware_guarded_pickup_rejects_lateral_or_rear_target_before_gri
     c.heads.update({"robot-01": head, "robot-02": HardwareStatusHead("robot-02")})
     frames = []
 
-    async def wait_for_frame(robot_id, after, *, timeout_s):
+    async def wait_for_frame(robot_id, after, *, sources, timeout_s):
         frames[:] = [SimpleNamespace(
             source="proactive", jpeg=await head.snapshot(), received_at=time.monotonic(),
         )]
-        return True
+        return frames[0]
 
     c.multimodal = SimpleNamespace(
         settings=settings,
         stream_owns_camera=lambda _id: True,
         status=lambda _id: {"camera_stream_connected": True},
         hub=SimpleNamespace(frames={"robot-01": frames}),
-        wait_for_proactive_frame=wait_for_frame,
+        wait_for_motion_frame=wait_for_frame,
     )
     try:
         await c.operator_arm("robot-01")
@@ -3586,11 +3793,11 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
 
     frames = []
 
-    async def wait_for_frame(robot_id, after, *, timeout_s):
+    async def wait_for_frame(robot_id, after, *, sources, timeout_s):
         frames[:] = [SimpleNamespace(
             source="proactive", jpeg=await head.snapshot(), received_at=time.monotonic(),
         )]
-        return True
+        return frames[0]
 
     async def aux_status():
         return {"robot_id": "robot-01", "force": {
@@ -3606,7 +3813,7 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
         stream_owns_camera=lambda _id: True,
         status=lambda _id: {"camera_stream_connected": True},
         hub=SimpleNamespace(frames={"robot-01": frames}),
-        wait_for_proactive_frame=wait_for_frame,
+        wait_for_motion_frame=wait_for_frame,
     )
     try:
         await c.operator_arm("robot-01")
@@ -3731,11 +3938,11 @@ async def test_hardware_pickup_fails_promptly_on_slip_during_lift_and_hold(
 
     frames = []
 
-    async def wait_for_frame(robot_id, after, *, timeout_s):
+    async def wait_for_frame(robot_id, after, *, sources, timeout_s):
         frames[:] = [SimpleNamespace(
             source="proactive", jpeg=await head.snapshot(), received_at=time.monotonic(),
         )]
-        return True
+        return frames[0]
 
     head.status = status
     head.command = command
@@ -3745,7 +3952,7 @@ async def test_hardware_pickup_fails_promptly_on_slip_during_lift_and_hold(
         stream_owns_camera=lambda _id: True,
         status=lambda _id: {"camera_stream_connected": True},
         hub=SimpleNamespace(frames={"robot-01": frames}),
-        wait_for_proactive_frame=wait_for_frame,
+        wait_for_motion_frame=wait_for_frame,
     )
     try:
         await c.operator_arm("robot-01")

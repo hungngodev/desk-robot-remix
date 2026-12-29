@@ -97,6 +97,31 @@ def _dock_hold_result(
     return result
 
 
+async def _motion_frame(
+    media, robot_id: str, after: float, *, operation: Literal["exploration", "pickup"],
+):
+    """Reuse only a fresh post-action frame, or ask the current stream for one."""
+    sources = ("proactive", "speech") if operation == "pickup" else ("proactive",)
+
+    def eligible(frame) -> bool:
+        return (
+            frame.source in sources and frame.received_at > after
+            and _stamp_age_s(ClockStamp(
+                frame.received_at, getattr(frame, "received_continuous_at", None),
+            )) <= 1.0
+        )
+
+    for frame in reversed(media.hub.frames[robot_id]):
+        if eligible(frame):
+            return frame
+
+    try:
+        frame = await media.wait_for_motion_frame(robot_id, after, sources=sources, timeout_s=2.0)
+    except TimeoutError as exc:
+        raise OperationError(f"Live {operation} camera stalled ({exc})") from exc
+    return frame if frame is not None and eligible(frame) else None
+
+
 async def _motion_image_size(jpeg: bytes, *, max_bytes: int) -> tuple[int, int]:
     """Validate pixels on the existing bounded native worker, not the motion loop."""
     try:
@@ -1840,34 +1865,13 @@ class Coordinator:
                         "Hardware exploration requires connected live XIAO camera stream"
                     )
 
-                def newest():
-                    now_stamp = _clock_stamp()
-                    return next((
-                        frame for frame in reversed(media.hub.frames[job.robot_id])
-                        if frame.source == "proactive"
-                        and frame.received_at > last_live_frame_at
-                        and _stamp_age_s(
-                            ClockStamp(
-                                frame.received_at,
-                                getattr(frame, "received_continuous_at", None),
-                            ),
-                            now_stamp,
-                        ) <= 1.0
-                    ), None)
-
-                frame = newest()
-                if frame is None:
-                    received = await _bounded_head_reply(
-                        media.wait_for_proactive_frame(
-                            job.robot_id, last_live_frame_at, timeout_s=2.0
-                        ), seconds=2.5,
-                        timeout_message="Live exploration camera stalled",
-                    )
-                    if not received:
-                        raise OperationError("Live exploration camera stalled")
-                    frame = newest()
+                frame = await _motion_frame(
+                    media, job.robot_id, last_live_frame_at, operation="exploration",
+                )
                 require_camera_grant()
-                if (frame is None or not media.stream_owns_camera(job.robot_id)
+                if frame is None:
+                    raise OperationError("Live exploration camera stalled")
+                if (self.multimodal is not media or not media.stream_owns_camera(job.robot_id)
                         or not media.settings.voice_vision_tools_enabled
                         or not media.status(job.robot_id)["camera_stream_connected"]):
                     # Connection can drop during frame preparation. A
@@ -1926,6 +1930,9 @@ class Coordinator:
             await self._motion_command(job, "drive 20 20 100")
             await asyncio.sleep(0.12)
             await _bounded_pulse_stop(head, job.robot_id)
+            if camera_grant is not None:
+                # A receipt buffered during the pulse cannot describe its result.
+                last_live_frame_at = max(last_live_frame_at, time.monotonic())
             steps += 1
             if len(job.events) >= 96:
                 job.events.pop(0)
@@ -2451,32 +2458,8 @@ class Coordinator:
             # as exploration and voice, never fall back to /api/camera.jpg.
             media = self._pickup_live_media(robot_id, camera_grant)
 
-            def newest():
-                now_stamp = _clock_stamp()
-                return next((
-                    frame for frame in reversed(media.hub.frames[robot_id])
-                    if frame.source in ("proactive", "speech")
-                    and frame.received_at > after
-                    and _stamp_age_s(
-                        ClockStamp(
-                            frame.received_at,
-                            getattr(frame, "received_continuous_at", None),
-                        ),
-                        now_stamp,
-                    ) <= 1.0
-                ), None)
-
-            frame = newest()
-            if frame is None:
-                await _bounded_head_reply(
-                    media.wait_for_proactive_frame(
-                        robot_id, after, timeout_s=2.0
-                    ), seconds=2.5,
-                    timeout_message="Live pickup camera stalled",
-                )
-                frame = newest()
-            self._pickup_live_media(robot_id, camera_grant)
-            if frame is None:
+            frame = await _motion_frame(media, robot_id, after, operation="pickup")
+            if self._pickup_live_media(robot_id, camera_grant) is not media or frame is None:
                 raise OperationError("Live pickup camera stalled")
             jpeg = frame.jpeg
             jpeg_received_at = frame.received_at
