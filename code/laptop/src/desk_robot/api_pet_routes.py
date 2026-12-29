@@ -262,6 +262,20 @@ async def _run_memory(fn, *args, **kwargs):
         raise HTTPException(503, "Local memory unavailable") from exc
 
 
+def retire_review_selections(app: FastAPI, robot_id: str, forgotten_ids: set[str]) -> None:
+    """Retire only the selected interactions whose memory owner forgot them."""
+    store = getattr(app.state, "review_selections", None)
+    if not isinstance(store, dict):
+        return
+    for sel_id, entry in tuple(store.items()):
+        if (
+            entry is not None
+            and entry.get("robot_id") == robot_id
+            and entry.get("event_id") in forgotten_ids
+        ):
+            store.pop(sel_id, None)
+
+
 def _resolve_runtime_and_settings(
     app: FastAPI,
     runtime: object | None,
@@ -439,6 +453,11 @@ def register_pet_routes(
         current_profile = await _run_memory(
             memory.get_effective_behavior, robot_id, _default_character(robot),
         )
+        latest = await _run_memory(memory.get_outcome, robot_id, outcome_id)
+        if latest is None:
+            raise HTTPException(404, "Outcome not found")
+        if latest != outcome:
+            raise HTTPException(409, "Outcome changed during read")
         return {
             "robot_id": robot_id,
             "outcome": asdict(outcome),
@@ -877,16 +896,7 @@ def register_pet_routes(
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-        forgotten_ids = set(request.event_ids)
-        store = _review_selections()
-        for sel_id in tuple(store.keys()):
-            entry = store.get(sel_id)
-            if (
-                entry is not None
-                and entry.get("robot_id") == robot_id
-                and entry.get("event_id") in forgotten_ids
-            ):
-                store.pop(sel_id, None)
+        retire_review_selections(app, robot_id, set(request.event_ids))
         return {"robot_id": robot_id, **counts, "local_only": True, "motor_authorized": False}
 
     @app.post("/v1/pet/{robot_id}/attention", dependencies=[Depends(op_dep)])
