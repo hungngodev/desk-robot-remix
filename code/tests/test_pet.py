@@ -9707,6 +9707,7 @@ async def test_proactive_ollama_tool_round_trip_is_bounded_and_grounded(
         assert second["tool_results"][-1]["name"] == "inspect"
         receipt = second["tool_results"][-1]["data"]
         assert receipt["robot_id"] == "robot-01"
+        assert receipt["source"] == "virtual_read_only_status"
         assert receipt["data"]["battery"]["percent"] == percent
         assert receipt["verified_motion"] is False
         assert receipt["verified_charging"] is False
@@ -9813,7 +9814,7 @@ async def test_proactive_mac_does_not_claim_invalid_dock_charger_evidence(
     )
     try:
         receipt = await pet._proactive_tool_receipt("robot-01", "aux_status")
-        assert receipt["source"] == "authenticated_wroom_read_only_aux_status"
+        assert receipt["source"] == "virtual_read_only_aux_status"
         assert receipt["verified_charging"] is False
         assert "dock_contacts" not in receipt["data"]
         assert receipt["data"]["fuel_gauge"]["qualified"] is False
@@ -10377,7 +10378,7 @@ async def test_proactive_sensors_enter_ollama_tool_history_as_validated_raw_fiel
         await wait_for(lambda: pet._speech_task is None)
         assert len(chat.history) == 2
         receipt = chat.history[-1]["tool_results"][-1]["data"]
-        assert receipt["source"] == "authenticated_wroom_read_only_aux_status"
+        assert receipt["source"] == "virtual_read_only_aux_status"
         assert receipt["data"]["sht41"]["temp_centi"] == 2225
         assert receipt["data"]["bmp280"]["pressure_pa"] == 100927
         assert receipt["data"]["fuel_gauge"]["qualified"] is False
