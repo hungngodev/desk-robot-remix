@@ -111,7 +111,10 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
                 "focus": {
                     "type": ["string", "null"],
                     "maxLength": 80,
-                    "description": "Optional object or region to focus on.",
+                    "description": (
+                        "Object label only, including color and noun. "
+                        "Exclude possessives and location clues."
+                    ),
                 },
                 "question": {
                     "type": ["string", "null"],

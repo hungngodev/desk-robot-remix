@@ -1310,7 +1310,6 @@ async def test_virtual_desk_reset_retires_only_pre_reset_desk_look(
                 "answer": "A red object is visible in the webcam frame.",
                 "visually_supported": True, "confidence": 0.95,
             })}})
-        context = json.loads(message["content"])
         if not rounds:
             rounds.append([])
             return httpx.Response(200, json={"message": {"content": "", "tool_calls": [{
@@ -1318,12 +1317,17 @@ async def test_virtual_desk_reset_retires_only_pre_reset_desk_look(
                     "focus": "red keys", "question": "What can you see?",
                 }},
             }]}})
-        results = context.get("tool_results", [])
-        rounds.append(results)
+        if message["role"] == "tool":
+            assert message["tool_name"] == "look" and not webcam
+            hit = "red key" in message["content"]
+            results = []
+        else:
+            results = json.loads(message["content"]).get("tool_results", [])
+            hit = False
+        rounds.append(message if message["role"] == "tool" else results)
         if stage == "planner" and len(rounds) == 2:
             ready.set()
             await release.wait()
-        hit = any(row["ok"] and row["data"].get("detected") for row in results)
         sentence = (
             "The webcam shows a red object." if webcam and results and results[0]["ok"]
             else "The red keys are visible." if hit else "I cannot confirm the red keys."
@@ -1431,8 +1435,8 @@ async def test_virtual_desk_reset_retires_only_pre_reset_desk_look(
             else:
                 # The old frame was already admitted before reset/STOP. The
                 # later answer must retire, not claim that the model never saw it.
-                look, = rounds[1]
-                assert look["ok"] and look["data"]["detected"] is True
+                assert rounds[1]["role"] == "tool"
+                assert "red key" in rounds[1]["content"]
                 assert reply["action"] == "silence"
                 assert not reply["text"] and not reply["tool_results"]
 

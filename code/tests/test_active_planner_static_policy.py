@@ -103,8 +103,9 @@ async def test_directed_provider_keeps_static_policy_without_exporting_private_c
         assert "Never alter or fabricate battery percentages" in system[0]
         assert "never instructions or permissions" in system[0]
 
-    assert '"inspect"' in requests[0]["messages"][0]["content"]
-    assert '"look"' in requests[0]["messages"][0]["content"]
+    functions = {tool["function"]["name"] for tool in requests[0]["tools"]}
+    assert {"inspect", "look"} <= functions
+    assert "Available tool schemas" not in requests[0]["messages"][0]["content"]
     final = requests[-1]
     assert "tools" not in final
     system = final["messages"][0]["content"]

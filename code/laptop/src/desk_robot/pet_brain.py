@@ -66,6 +66,7 @@ from .simulator import LocalVirtualSpeaker
 from .sleep_clock import continuous_monotonic, is_valid_clock_sample, validate_elapsed_with_sleep
 from .speech_adapters import KokoroHeadSpeaker, SpeechPermissionRevoked
 from .transport import HeadError
+from .virtual_desk import DeskDetection
 from .vision import VISION_ABSTENTION, OllamaScene, SceneChange
 
 logger = logging.getLogger(__name__)
@@ -1107,9 +1108,17 @@ def build_active_tool_registry(
                     "verified_motion": False,
                 }
                 if vframe.source == "virtual_desk" and focus and host.settings.virtual_interactive:
-                    detections = await host.coordinator.vision.detect(vframe.jpeg_bytes, focus)
+                    # A color/shape match cannot establish a relation to a landmark.
+                    label = re.split(
+                        r"\s+(?:by|near|beside|next to|on|behind|under)\s+",
+                        focus, maxsplit=1, flags=re.I,
+                    )[0]
+                    detections = await host.coordinator.vision.detect(vframe.jpeg_bytes, label)
+                    result["target"] = label
                     result["detected"] = bool(detections)
                     result["boxes"] = [list(d.box) for d in detections[:8]]
+                    if all(isinstance(d, DeskDetection) for d in detections[:8]):
+                        result["visible_matches"] = [d.observed_label for d in detections[:8]]
                 scene = host.scene
 
                 def current_image() -> bool:

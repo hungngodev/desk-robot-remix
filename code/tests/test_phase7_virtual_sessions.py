@@ -279,7 +279,28 @@ async def test_s02_conversation_barge_in_correction_and_stale_lookup_discard(
 
     settings = _make_settings(tmp_path)
     spk = SimulatedSpeaker(confirm_playback=True)
-    rt = Runtime(settings, chat=_BargeInChat(), speaker=spk)
+    def native(request):
+        messages = json.loads(request.content)["messages"]
+        reply = messages[-1]
+        if reply["role"] == "user":
+            context = json.loads(reply["content"])
+            corrected = "red ones" in context["text"]
+            if corrected:
+                assert context["active_target"] == "keys"
+            focus = "red keys" if corrected else "keys"
+            return httpx.Response(200, json={"message": {"content": "", "tool_calls": [{
+                "function": {"name": "look", "arguments": {"focus": focus}},
+            }]}})
+        assert reply["role"] == "tool" and reply["tool_name"] == "look"
+        assert "laptop" not in reply["content"] and "blue key" not in reply["content"]
+        assert ("red key" in reply["content"]) is not occluded
+        assert ("No matching items" in reply["content"]) is occluded
+        text = "No red keys in view." if occluded else "Red keys visible."
+        return httpx.Response(200, json={"message": {"content": text}})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(native))
+    chat = OllamaChat(settings, client) if spoken else _BargeInChat()
+    rt = Runtime(settings, chat=chat, speaker=spk)
     pet = rt.pet
     rt.world_for("robot-01").set_occluded("red keys", occluded)
     try:
@@ -314,7 +335,7 @@ async def test_s02_conversation_barge_in_correction_and_stale_lookup_discard(
             await pet.interrupt("robot-01")
         gen = pet.turn_states["robot-01"].generation if spoken else 0
         t2 = InteractionTurn(
-            "robot-01", gen, "human", "I mean the red ones.",
+            "robot-01", gen, "human", "I mean the red ones by the laptop.",
             priority=PRIORITY_HUMAN_SPEECH, is_directed=True, source_event_id="ev_s02_2",
         )
         d2 = await pet.run_brain_turn("robot-01", t2)
@@ -334,6 +355,7 @@ async def test_s02_conversation_barge_in_correction_and_stale_lookup_discard(
         assert look_calls == ["keys", "red keys"]
     finally:
         release_first.set()
+        await client.aclose()
         await rt.close()
 
 
@@ -2017,16 +2039,16 @@ async def test_ui_direct_look_expires_only_before_clip_handoff(tmp_path, monkeyp
     def model(request):
         payload = json.loads(request.content)
         if request.url.path == "/api/chat":
-            context = json.loads(payload["messages"][-1]["content"])
-            if "tool_results" not in context:
+            messages = payload["messages"]
+            if messages[-1]["role"] == "user":
                 trace.append("look")
                 return httpx.Response(200, json={"message": {"content": "", "tool_calls": [{
                     "id": "keys", "function": {"name": "look", "arguments": {"focus": "blue keys"}},
                 }]}})
             trace.append("answer")
-            seen, = context["tool_results"]
-            assert seen["ok"] and seen["data"]["source"] == "virtual_desk"
-            assert seen["data"]["detected"] is True
+            assert messages[-1]["role"] == "tool" and messages[-1]["tool_name"] == "look"
+            assert "blue key" in messages[-1]["content"]
+            assert messages[-2]["tool_calls"][0]["function"]["arguments"]["focus"] == "blue keys"
             return httpx.Response(200, json={"message": {"content": json.dumps({
                 "action": "speak", "text": sentence, "active_target": "blue keys",
             })}})
@@ -2182,11 +2204,11 @@ async def test_visible_objects_come_from_the_interactive_desks_camera(tmp_path, 
         assert await vision.detect(pixels, "mug") == []
         assert len(await vision.detect(pixels, "blue keys")) == 1
 
-        async def look():
+        async def look(focus="blue keys"):
             state = rt.pet.turn_states[robot]
             gen = state.on_human_speech_onset().value
-            turn = InteractionTurn(robot, gen, "human", "Find blue keys", is_directed=True)
-            calls = [ToolCall(f"look_{gen}", "look", {"focus": "blue keys"}, gen)]
+            turn = InteractionTurn(robot, gen, "human", f"Find {focus}", is_directed=True)
+            calls = [ToolCall(f"look_{gen}", "look", {"focus": focus}, gen)]
             result, = await rt.pet._build_active_tool_registry(robot).execute_batch(
                 calls, turn, state,
             )
@@ -2194,6 +2216,10 @@ async def test_visible_objects_come_from_the_interactive_desks_camera(tmp_path, 
             return result.data
 
         assert (await look())["detected"] is True
+        near = await look("blue keys near the laptop")
+        assert near["target"] == "blue keys"
+        assert near["visible_matches"] == ["blue key"]
+        assert (await look("purple keys near blue keys"))["visible_matches"] == []
         response = await client.post(path, headers=hdr, json={
             "action": "set_occluded", "name": "blue keys", "occluded": True,
         })
