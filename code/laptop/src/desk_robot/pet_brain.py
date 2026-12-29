@@ -62,7 +62,7 @@ from .simulator import LocalVirtualSpeaker
 from .sleep_clock import continuous_monotonic, is_valid_clock_sample, validate_elapsed_with_sleep
 from .speech_adapters import KokoroHeadSpeaker, SpeechPermissionRevoked
 from .transport import HeadError
-from .vision import SceneChange
+from .vision import VISION_ABSTENTION, OllamaScene, SceneChange
 
 logger = logging.getLogger(__name__)
 _EVENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
@@ -975,6 +975,7 @@ def build_active_tool_registry(
     async def handle_look(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
         turn_gen = turn.turn_generation
         source_epoch = None
+        session_current = (state_bag or {}).get("session_valid")
         grant = host.settings.camera_consent_generation
         camera_scope: Callable[[], bool] | None = None
         camera_age: Callable[[], bool] | None = None
@@ -988,6 +989,8 @@ def build_active_tool_registry(
                 and (not host.settings.voice_vision_tools_enabled
                      or host.settings.camera_consent_generation != grant)
             ):
+                return False
+            if session_current is not None and not session_current():
                 return False
             if host.multimodal is not mm:
                 return False
@@ -1095,9 +1098,34 @@ def build_active_tool_registry(
                     detections = await host.coordinator.vision.detect(vframe.jpeg_bytes, focus)
                     result["detected"] = bool(detections)
                     result["boxes"] = [list(d.box) for d in detections[:8]]
-                answer = getattr(host.scene, "answer", None)
+                scene = host.scene
+
+                def current_image() -> bool:
+                    return (
+                        _look_permitted()
+                        and host.scene is scene
+                        and virtual_media.latest_frame(robot_id) is vframe
+                        and virtual_media.status(
+                            robot_id, vision_model=host.settings.local_vision_model,
+                        )["vision_available"]
+                    )
+
+                answer = getattr(scene, "answer", None)
                 if vstatus["vision_available"] and callable(answer):
-                    description = await answer(question, [vframe.jpeg_bytes])
+                    if not current_image():
+                        raise RuntimeError("camera_consent_revoked_or_superseded")
+                    if isinstance(scene, OllamaScene):
+                        if not is_local_endpoint(scene.url):
+                            raise RuntimeError("observation_unavailable")
+                        description = await answer(
+                            question, [vframe.jpeg_bytes], admit=current_image,
+                        )
+                    else:
+                        description = await answer(question, [vframe.jpeg_bytes])
+                    if not current_image():
+                        raise RuntimeError("camera_consent_revoked_or_superseded")
+                    if description == VISION_ABSTENTION:
+                        raise RuntimeError("observation_unavailable")
                     if isinstance(description, str):
                         result["description"] = description.strip()[:400]
                 if not _look_permitted() or virtual_media.latest_frame(robot_id) is not vframe:
@@ -1113,6 +1141,10 @@ def build_active_tool_registry(
             looked = await mm.look(
                 robot_id, question, turn_is_current=_look_permitted, on_validated=keep_receipt,
             )
+            if not _look_permitted():
+                raise RuntimeError("camera_consent_revoked_or_superseded")
+            if looked["answer"] == VISION_ABSTENTION:
+                raise RuntimeError("observation_unavailable")
             result = {
                 "source": looked["source"], "target": focus or None,
                 "description": looked["answer"], "vlm_source": "multimodal_look",
@@ -1122,6 +1154,8 @@ def build_active_tool_registry(
                 "captured": True, "verified_motion": False,
             }
         else:
+            if host.settings.mode == "hardware":
+                raise RuntimeError("camera_unavailable")
             # Head-only simulation fixtures have no streaming camera owner.
             jpeg = await host.heads[robot_id].snapshot()
             if not _look_permitted():
@@ -2156,6 +2190,7 @@ async def run_brain_turn(
         look_summaries: dict[int, tuple[Callable[[], bool], Callable[[], bool]]] = {}
         state_bag: dict[str, Any] = {
             "visual_checks": pending_looks,
+            "session_valid": session_valid,
             "latest_hardware_receipt": None,
             "last_inspect_receipt": None,
             "head_unreachable_seen": False,
@@ -2295,8 +2330,7 @@ async def run_brain_turn(
                 available_tools = _round_available_tools(allow_tools)
                 # Working context can spend the remaining Look lifetime in SQLite.
                 if (
-                    visual_admission and (look_summaries or pending_looks)
-                    and not _turn_permitted()
+                    (look_summaries or pending_looks) and not _turn_permitted()
                 ):
                     return None
                 return await decide_fn(context, available_tools, turn_generation=start_gen)
@@ -2777,7 +2811,7 @@ async def run_brain_turn(
             _append_conversation_history(host, robot_id, role="user", text=active_turn.text)
             if outcome_label == "spoken" and speak_text:
                 _append_conversation_history(host, robot_id, role="assistant", text=speak_text)
-        if visual_admission and not _vision_current():
+        if not _vision_current():
             return _visual_silence(submitted=outcome_label == "spoken")
         final_target = (
             decision.active_target

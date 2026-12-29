@@ -64,7 +64,7 @@ from .sleep_clock import (
     is_valid_clock_sample,
     validate_elapsed_with_sleep,
 )
-from .vision import OllamaScene, OllamaVisionReplyError, valid_visual_text
+from .vision import VISION_ABSTENTION, OllamaScene, OllamaVisionReplyError, valid_visual_text
 from .vision_admission import (
     FrameAdmissionDropped,
     LatestFrameAdmission,
@@ -3215,7 +3215,7 @@ class MultimodalOrchestrator:
         # never a second camera/VLM agent or evidence of motion success.
         self.hub.remember_tool(
             robot_id, "visual_look",
-            "observation_unavailable" if answer == "I can't tell from my camera right now."
+            "observation_unavailable" if answer == VISION_ABSTENTION
             else answer, completed_at,
             oldest_camera_frame_at=min(frame.received_at for frame in chosen),
             question=question,

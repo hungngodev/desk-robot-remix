@@ -17,7 +17,7 @@ from desk_robot.brain_arbiter import PRIORITY_HUMAN_SPEECH
 from desk_robot.config import RobotConfig, Settings
 from desk_robot.conversation import Conversation
 from desk_robot.memory import MemoryStore, ProjectRevisionConflict
-from desk_robot.multimodal import MultimodalOrchestrator
+from desk_robot.multimodal import CameraFrameHub, MultimodalOrchestrator
 from desk_robot.pet import PetController
 from desk_robot.pet_brain import (
     _load_local_active_ideas,
@@ -351,13 +351,13 @@ async def test_look_revoked_mid_inference_and_express_display_status(tmp_path):
         started = asyncio.Event()
         release = asyncio.Event()
 
-        class SlowSnapHead(SimulatedHead):
-            async def snapshot(self):
-                started.set()
-                await release.wait()
-                return b"\xff\xd8\xff\xe0"
+        async def look(robot_id, question, *, turn_is_current, on_validated):
+            assert turn_is_current()
+            started.set()
+            await release.wait()
+            return {"answer": "A blue book."}
 
-        pet.heads["robot-01"] = SlowSnapHead("robot-01")
+        pet.multimodal = SimpleNamespace(look=look, hub=CameraFrameHub(list(pet.states)))
         pet.turn_states["robot-01"].on_human_speech_onset()
         reg = pet._build_active_tool_registry("robot-01")
         turn = InteractionTurn("robot-01", 1, "human", "look now", is_directed=True)
@@ -365,7 +365,7 @@ async def test_look_revoked_mid_inference_and_express_display_status(tmp_path):
         task = asyncio.create_task(
             reg.execute_batch([ToolCall("lk1", "look", {}, 1)], turn, pet.turn_states["robot-01"])
         )
-        await started.wait()
+        await asyncio.wait_for(started.wait(), timeout=5)
         settings.voice_vision_tools_enabled = False
         release.set()
         res = await task
@@ -705,7 +705,8 @@ async def test_approach_max_steps_bounds_and_unavailable_planner(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "retire", ["none", "regrant", "disconnect", "interrupt", "reboot", "mute", "expiry", "retry"],
+    "retire",
+    ["none", "regrant", "disconnect", "interrupt", "reboot", "mute", "expiry", "retry", "session"],
 )
 async def test_physical_look_bridges_trigger_and_camera_owner_across_tool_rounds(
     tmp_path, retire, monkeypatch,
@@ -772,7 +773,14 @@ async def test_physical_look_bridges_trigger_and_camera_owner_across_tool_rounds
         turn = InteractionTurn(
             rid, 0, "human", "What changed?", is_directed=True, source_event_id="desk_scene_1",
         )
-        reply = await pet.run_brain_turn(rid, turn, chat=Brain())
+        reply = await pet.run_brain_turn(
+            rid, turn, chat=Brain(), session_valid=lambda: retire != "session" or not seen,
+        )
+        if retire == "session":
+            assert reply.action == "silence" and not spk.spoken
+            assert seen == [[before.jpeg, after.jpeg]] and len(calls) == 1
+            assert not mm._metrics[rid]["visual_answers"]
+            return
         if retire == "retry":
             assert reply.text == "The red shape moved"
             settings.voice_vision_tools_enabled = False

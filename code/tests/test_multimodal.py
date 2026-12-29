@@ -1,7 +1,9 @@
 """Voice-first, motion-aware desk camera orchestration, all offline mocks."""
 import asyncio
+import base64
 import json
 import time
+from contextlib import aclosing
 from io import BytesIO
 from types import SimpleNamespace
 
@@ -17,7 +19,11 @@ from desk_robot.multimodal import (
     _validate_prepared_raster,
     change_fraction,
 )
+from desk_robot.pet import PetController
+from desk_robot.pet_brain import build_active_tool_registry
+from desk_robot.proactive_brain import InteractionTurn, ToolCall, TurnState
 from desk_robot.scene_motion import _scene_change_mask
+from desk_robot.sleep_clock import continuous_monotonic
 from desk_robot.transport import HttpHead
 from desk_robot.vision import OllamaScene, VisualChangeGate
 from PIL import Image, ImageDraw
@@ -205,6 +211,122 @@ async def test_snapshot_keeps_original_stream_receipt_and_device_clock(already_s
             assert time.monotonic() - frame.received_at >= 0.4
         finally:
             await service.close()
+
+
+@pytest.mark.parametrize(
+    "case", ["expired", "prior_turn", "missing", "abstains", "initiative"],
+)
+async def test_direct_physical_brain_look_uses_canonical_same_turn_camera(case, monkeypatch):
+    rid = "robot-01"
+    peer = "robot-02"
+    question = "What is beside my mug?"
+    token_env = "DESK_ROBOT_PHYSICAL_LOOK_TEST_TOKEN"
+    monkeypatch.setenv(token_env, "inert-camera-receipt-token-0123456789")
+    settings = config()
+    settings.mode = "hardware"
+    settings.camera_consent_generation = 3
+    settings.model_endpoint_url = "http://127.0.0.1:11434"
+    robot = SimpleNamespace(id=rid, head_url="http://pip-head.invalid", token_env=token_env)
+    old = image("maroon", square=True)
+    fresh = image("navy", square=True)
+    submitted = []
+    accepted = {_prepare(old)[0]: "prior red", _prepare(fresh)[0]: "current blue"}
+
+    def part(jpeg, sequence):
+        header = (
+            "--deskrobotframe\r\n"
+            "Content-Type: image/jpeg\r\n"
+            f"Content-Length: {len(jpeg)}\r\n"
+            f"X-Desk-Camera-Robot-Id: {rid}\r\n"
+            "X-Desk-Camera-Boot: 71\r\n"
+            f"X-Desk-Camera-Sequence: {sequence}\r\n"
+            f"X-Desk-Camera-Complete-Us: {1_240_000 + sequence * 1000}\r\n\r\n"
+        ).encode("ascii")
+        return header + jpeg + b"\r\n"
+
+    class Frames(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield part(old, 10)
+            yield part(fresh, 11)
+
+    def respond(request):
+        if request.url.path == "/api/camera.permission":
+            grant = request.method == "POST"
+            return httpx.Response(200, json={
+                "robot_id": rid, "head_boot": 71, "generation": 17 + grant,
+                "enabled": grant, "lease_limit_ms": 3000,
+            })
+        if request.url.path == "/api/camera.mjpg":
+            return httpx.Response(200, stream=Frames(), headers={
+                "content-type": "multipart/x-mixed-replace; boundary=deskrobotframe",
+            })
+        assert request.url.path == "/api/chat"
+        messages = json.loads(request.content)["messages"]
+        assert question in messages[0]["content"]
+        jpeg, = (base64.b64decode(item, validate=True) for item in messages[0]["images"])
+        label = accepted[jpeg]
+        submitted.append(label)
+        return httpx.Response(200, json={"message": {"content": json.dumps({
+            "answer": label, "visually_supported": case != "abstains", "confidence": 0.9,
+        })}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond), trust_env=False) as client:
+        head = HttpHead(
+            robot, client, strict_capture=True,
+            camera_grant=lambda: (settings.camera_consent_generation, True),
+        )
+        scene = OllamaScene(client, url=settings.model_endpoint_url, model=settings.vision_model)
+        heads = {rid: head, peer: Head()}
+        mm = MultimodalOrchestrator(settings, heads, scene, asyncio.Lock())
+        try:
+            async with aclosing(head.stream_frames()) as stream:
+                prior, original_time = await anext(stream)
+                mm._sync_camera_boot(rid)
+                age = 7.0 if case in ("expired", "missing") else 0.0
+                mm.hub.offer_prepared(
+                    rid, _prepare(prior), original_time - age, source="speech",
+                    source_identity=head._last_camera,
+                    received_continuous_at=continuous_monotonic() - age,
+                )
+                mm.hub.offer(
+                    peer, image("green", square=True), time.monotonic(), source="proactive",
+                )
+                mm._voice_turn_at[rid] = time.monotonic()
+                if case == "missing":
+                    await stream.aclose()
+                else:
+                    pixels, received_at = await anext(stream)
+                    assert pixels == fresh and received_at >= mm._voice_turn_at[rid]
+
+                turn_state = TurnState()
+                turn_state.on_human_speech_onset()
+                direction = case != "initiative"
+                turn = InteractionTurn(
+                    rid, turn_state.generation, "human" if direction else "initiative",
+                    question, is_directed=direction,
+                )
+                host = SimpleNamespace(
+                    settings=settings, states={rid: object()}, turn_states={rid: turn_state},
+                    multimodal=mm, heads=heads, scene=scene,
+                    max_observation_age=5.0, _observation_age_s=PetController._observation_age_s,
+                )
+                registry = build_active_tool_registry(host, rid)
+                tool = ToolCall("direct-look", "look", {"question": question}, turn.turn_generation)
+                result, = await registry.execute_batch([tool], turn, turn_state)
+        finally:
+            await mm.close()
+
+    if case in ("missing", "abstains"):
+        assert submitted == ([] if case == "missing" else ["current blue"])
+        assert result.status == "failed" and not result.ok and not result.data
+        if case == "abstains":
+            assert result.error == "observation_unavailable"
+    else:
+        expected = "current blue"
+        assert submitted == [expected]
+        assert result.ok and result.data["description"] == expected
+        assert result.data["captured"] is True
+        assert mm._metrics[rid]["visual_questions"] == 1
 
 
 async def test_authenticated_stream_propagates_device_clock_without_snapshot():
