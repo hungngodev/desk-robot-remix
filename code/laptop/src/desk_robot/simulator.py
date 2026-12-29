@@ -623,7 +623,7 @@ class SimulatedChat:
             return ToolCall(
                 call_id=f"sim-recall-{turn_generation}",
                 name="recall",
-                arguments={"op": "search", "query": active_target or text[:120], "limit": 5},
+                arguments={"op": "search", "query": active_target or text[:120]},
                 turn_generation=turn_generation,
             )
         if "remind" in tools and "remind" in lowered:

@@ -414,7 +414,7 @@ async def test_all_six_active_tools_real_contracts(tmp_path):
 
     # 2. recall 2-step search -> read
     search_res = await _call(
-        ToolCall("t-rec-s", "recall", {"op": "search", "query": "blue mug", "limit": 3}),
+        ToolCall("t-rec-s", "recall", {"op": "search", "query": "blue mug"}),
     )
     assert search_res.ok
     matched_ids = [m["event_id"] for m in search_res.data["memories"]]

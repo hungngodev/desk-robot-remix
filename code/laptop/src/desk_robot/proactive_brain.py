@@ -157,8 +157,8 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
     },
     "recall": {
         "description": (
-            "Two-step local memory lookup: search returns compact snippets, "
-            "standing intents, and sightings; read fetches full episode details."
+            "Two-step local memory lookup: search returns up to three compact episode "
+            "snippets, standing intents, and sightings; read fetches full episode details."
         ),
         "parameters": {
             "type": "object",
@@ -183,7 +183,6 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
                     "maxItems": 10,
                     "description": "Episode IDs to expand for op='read'.",
                 },
-                "limit": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5},
             },
             "additionalProperties": False,
         },

@@ -119,7 +119,7 @@ def test_active_tool_inventory_matches_registry_and_validates_examples():
     examples: dict[str, dict[str, object]] = {
         "look": {"focus": "red keys"},
         "inspect": {"target": "status"},
-        "recall": {"op": "search", "query": "keys", "limit": 3},
+        "recall": {"op": "search", "query": "keys"},
         "express": {"mood": "happy"},
         "remind": {
             "op": "create", "trigger_query": "keys", "message": "Grab keys", "scope": "private",
@@ -130,6 +130,107 @@ def test_active_tool_inventory_matches_registry_and_validates_examples():
     for name, args in examples.items():
         cleaned = validate_tool_arguments(name, args)  # type: ignore[arg-type]
         assert isinstance(cleaned, dict)
+
+
+async def test_recall_search_uses_current_bounded_schema(tmp_path):
+    from desk_robot.api_pet_routes import register_pet_routes
+    from desk_robot.speech_adapters import OllamaChat
+    from fastapi import FastAPI
+
+    settings, memory, _, _, conversation, pet = _make_pet(tmp_path)
+    rid = "robot-01"
+    contexts = []
+    schemas = []
+
+    def model(request):
+        body = json.loads(request.content)
+        context = json.loads(body["messages"][-1]["content"])
+        contexts.append(context)
+        if len(contexts) < 3:
+            arguments = {"op": "search", "scope": "memory", "query": "ceramic mug"}
+            if len(contexts) == 1:
+                schema = next(item["function"] for item in body["tools"]
+                              if item["function"]["name"] == "recall")
+                schemas.append(schema["parameters"]["properties"])
+                arguments["limit"] = 1
+            call = {
+                "id": f"recall-{len(contexts)}",
+                "function": {"name": "recall", "arguments": arguments},
+            }
+            return httpx.Response(200, json={"message": {"content": "", "tool_calls": [call]}})
+        return httpx.Response(200, json={"message": {"content": json.dumps({
+            "action": "silence", "text": "", "mood": "none", "tool_calls": [],
+        })}})
+
+    try:
+        for label in ("red", "blue", "green"):
+            assert memory.remember(
+                rid, label, f"A {label} ceramic mug.", kind="heard_human",
+                source_robot=rid, witnessed=True,
+            )
+        assert memory.remember(
+            rid, "peer-mug", "Another ceramic mug.", kind="peer_utterance",
+            source_robot="robot-02", witnessed=False,
+        )
+        app = FastAPI()
+        token = "o" * 40
+        app.state.operator_token = token
+        register_pet_routes(
+            app, SimpleNamespace(settings=settings, memory=memory, pet=pet),
+            None, settings=settings, apply_mutation=create_memory_mutation_owner(app, settings),
+        )
+        async with (
+            httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as local,
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app), base_url="http://127.0.0.1", trust_env=False,
+                headers={"Authorization": f"Bearer {token}"},
+            ) as client,
+        ):
+            conversation.chat = OllamaChat(settings, local)
+            response = await client.post(
+                f"/v1/pet/{rid}/turn",
+                json={"event_id": "mugs", "text": "Recall our ceramic mugs."},
+            )
+            assert response.status_code == 200, response.text
+            refused, current = response.json()["tool_results"]
+            assert not refused["ok"] and refused["data"] == {}
+            assert refused["error"] == "invalid_arguments:Unexpected properties: ['limit']"
+            assert "limit" not in schemas[0]
+            assert current["ok"] and current["call_id"] != refused["call_id"]
+            rows = current["data"]["memory_recall"]["episodes"]
+            assert {row["event_id"] for row in rows} == {"red", "blue", "green"}
+            assert contexts[-1]["tool_results"] == [refused, current]
+    finally:
+        await pet.close()
+
+
+async def test_default_simulated_recall_uses_current_schema(settings, tokens):
+    for robot in settings.robots:
+        robot.motion_enabled = False
+    rid = settings.robots[0].id
+    app = create_app(settings)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://127.0.0.1", trust_env=False,
+            headers={"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"},
+        ) as client,
+    ):
+        runtime = app.state.runtime
+        assert isinstance(runtime.conversation.chat, SimulatedChat)
+        for label in ("red", "green", "blue"):
+            assert runtime.memory.remember(
+                rid, label, f"A {label} ceramic mug.", kind="heard_human",
+                source_robot=rid, witnessed=True,
+            )
+        response = await client.post(
+            f"/v1/pet/{rid}/turn", json={"event_id": "sim-recall", "text": "Recall ceramic mug."},
+        )
+        assert response.status_code == 200, response.text
+        receipt, = response.json()["tool_results"]
+        assert receipt["ok"], receipt
+        rows = receipt["data"]["memory_recall"]["episodes"]
+        assert {row["event_id"] for row in rows} == {"red", "green", "blue"}
 
 
 async def test_episode_read_distinguishes_an_operator_edit_from_an_uncertain_transcript(tmp_path):
