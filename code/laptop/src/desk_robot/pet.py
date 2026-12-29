@@ -45,7 +45,14 @@ from typing import (
 import httpx
 
 from . import pet_brain as _pet_brain
-from .aux import NoseDialGate, aux_boot_epoch, fresh_aux_acquisition, validate_aux
+from .aux import (
+    NoseDialGate,
+    aux_boot_epoch,
+    bmp280_pressure_fields,
+    fresh_aux_acquisition,
+    sht41_measurement_fields,
+    validate_aux,
+)
 from .brain_arbiter import (
     HEAD_READ_ONLY_RECEIPT_SOURCES,
     PRIORITY_INITIATIVE,
@@ -3623,29 +3630,16 @@ class PetController:
 
             climate = result.get("climate")
             if novel("climate", climate, CLIMATE_SAMPLE_MAX_AGE_MS):
-                if (type(climate.get("temp_centi")) is int
-                        and -4500 <= climate["temp_centi"] <= 13000
-                        and type(climate.get("rh_centi")) is int
-                        and 0 <= climate["rh_centi"] <= 10000):
+                climate_fields = sht41_measurement_fields(climate)
+                if climate_fields:
                     pending_seq[(robot_id, "climate")] = (boot, climate["seq"])
-                    selected["sht41"] = {
-                        "temp_centi": climate["temp_centi"],
-                        "rh_centi": climate["rh_centi"],
-                    }
+                    selected.update(climate_fields)
             bmp = result.get("bmp280")
             if novel("bmp280", bmp, PRESSURE_SAMPLE_MAX_AGE_MS):
-                if (bmp.get("present") is True
-                        and type(bmp.get("chip_id")) is int
-                        and bmp["chip_id"] == 0x58
-                        and type(bmp.get("temp_centi")) is int
-                        and -4000 <= bmp["temp_centi"] <= 8500
-                        and type(bmp.get("pressure_pa")) is int
-                        and 30000 <= bmp["pressure_pa"] <= 120000):
+                pressure_fields = bmp280_pressure_fields(bmp)
+                if pressure_fields:
                     pending_seq[(robot_id, "bmp280")] = (boot, bmp["seq"])
-                    selected["bmp280"] = {
-                        "pressure_pa": bmp["pressure_pa"],
-                        "physically_verified": False,
-                    }
+                    selected.update(pressure_fields)
             power = result.get("power")
             if isinstance(power, dict) and novel(
                 "fuel", {

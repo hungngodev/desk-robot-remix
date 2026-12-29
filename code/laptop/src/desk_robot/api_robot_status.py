@@ -18,7 +18,13 @@ from fastapi.responses import JSONResponse, Response
 
 from . import sleep_clock
 from .api_ingress import require_configured_robot
-from .aux import aux_boot_epoch, fresh_aux_acquisition, ina226_monitor_warning
+from .aux import (
+    aux_boot_epoch,
+    bmp280_pressure_fields,
+    fresh_aux_acquisition,
+    ina226_monitor_warning,
+    sht41_measurement_fields,
+)
 from .brain_arbiter import HEAD_READ_ONLY_RECEIPT_SOURCES
 from .config import Settings
 from .readiness import derive_capability_readiness
@@ -128,37 +134,6 @@ def _status_summary(data: dict, *, host_stop: Mapping[str, object] | None = None
     return summary
 
 
-def _climate_measurement(reading, previous_seq, elapsed_ms):
-    if not fresh_aux_acquisition(
-        reading, previous_seq=previous_seq, max_age_ms=CLIMATE_SAMPLE_MAX_AGE_MS,
-        elapsed_ms=elapsed_ms,
-    ):
-        return None
-    if not (type(reading.get("temp_centi")) is int
-            and -4500 <= reading["temp_centi"] <= 13000
-            and type(reading.get("rh_centi")) is int
-            and 0 <= reading["rh_centi"] <= 10000):
-        return None
-    return {"temp_centi": reading["temp_centi"], "rh_centi": reading["rh_centi"]}
-
-
-def _bmp_measurement(reading, previous_seq, elapsed_ms):
-    if not fresh_aux_acquisition(
-        reading, previous_seq=previous_seq, max_age_ms=PRESSURE_SAMPLE_MAX_AGE_MS,
-        elapsed_ms=elapsed_ms,
-    ):
-        return None
-    if not (reading.get("present") is True
-            and type(reading.get("chip_id")) is int
-            and reading["chip_id"] == 0x58
-            and type(reading.get("temp_centi")) is int
-            and -4000 <= reading["temp_centi"] <= 8500
-            and type(reading.get("pressure_pa")) is int
-            and 30000 <= reading["pressure_pa"] <= 120000):
-        return None
-    return {"pressure_pa": reading["pressure_pa"], "physically_verified": False}
-
-
 def _power_diagnostics(data: dict) -> dict:
     power = data.get("power")
     if isinstance(power, dict) and "monitor_fault" in power:
@@ -202,16 +177,21 @@ class _AuxReceiptCursor:
         measurements = {}
         ages = {}
         pending_seq: dict[tuple[str, str], tuple[int, int]] = {}
-        for sensor, field, age_key, measure in (
-            ("climate", "sht41", "climate_age_s", _climate_measurement),
-            ("bmp280", "bmp280", "pressure_age_s", _bmp_measurement),
+        for sensor, age_key, max_age_ms, project in (
+            ("climate", "climate_age_s", CLIMATE_SAMPLE_MAX_AGE_MS, sht41_measurement_fields),
+            ("bmp280", "pressure_age_s", PRESSURE_SAMPLE_MAX_AGE_MS, bmp280_pressure_fields),
         ):
             reading = data.get(sensor)
             key = (robot_id, sensor)
-            value = measure(reading, self.previous_seq(key, boot), elapsed_ms)
-            if value is not None:
+            if not fresh_aux_acquisition(
+                reading, previous_seq=self.previous_seq(key, boot),
+                max_age_ms=max_age_ms, elapsed_ms=elapsed_ms,
+            ):
+                continue
+            fields = project(reading)
+            if fields:
                 pending_seq[key] = (boot, reading["seq"])
-                measurements[field] = value
+                measurements.update(fields)
                 ages[age_key] = (reading["age_ms"] + elapsed_ms) / 1000
         if not measurements:
             return
