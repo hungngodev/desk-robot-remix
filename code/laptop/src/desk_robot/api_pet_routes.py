@@ -10,7 +10,6 @@ import base64
 import binascii
 import secrets
 import sqlite3
-import time
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict
@@ -474,6 +473,32 @@ def register_pet_routes(
             raise HTTPException(422, str(exc)) from exc
         if outcome is None:
             raise HTTPException(404, "Outcome not found")
+        if request.remote_inference:
+            # The operator may use an independent example, not a disguised real
+            # case. Do not create an assistant-readable link to the selected row.
+            return {
+                "fictional_only": True,
+                "read_only": True,
+                "replay": {
+                    "events": [
+                        {"relative_time_s": 0, "kind": "observation",
+                         "description": "A visitor sorts blue buttons."},
+                        {"relative_time_s": 1, "kind": "tool", "tool": "Look",
+                         "outcome": "observed", "description": "A yellow button is beside a cup."},
+                        {"relative_time_s": 2, "kind": "decision", "chosen_action": "speak",
+                         "description": "Point out the yellow button."},
+                        {"relative_time_s": 5, "kind": "playback", "outcome": "interrupted",
+                         "description": "The visitor speaks; playback completion is unknown."},
+                    ],
+                    "review_question": (
+                        "Was the timing choice appropriate, or did delivery fail?"
+                    ),
+                },
+                "owner_guidance": (
+                    "This invented example does not analyze the selected interaction. "
+                    "Review and edit it before you share it yourself."
+                ),
+            }
         store = _review_selections()
         while len(store) >= _MAX_REVIEW_SELECTIONS:
             store.pop(next(iter(store)))
@@ -482,13 +507,12 @@ def register_pet_routes(
             "robot_id": robot_id,
             "outcome_id": outcome.id,
             "event_id": outcome.event_id,
-            "remote_inference": bool(request.remote_inference),
         }
         return {
             "selection_id": selection_id,
             "robot_id": robot_id,
             "outcome_id": outcome.id,
-            "fictional_only": bool(request.remote_inference),
+            "fictional_only": False,
             "read_only": True,
         }
 
@@ -517,7 +541,6 @@ def register_pet_routes(
             raise HTTPException(410, "Review selection revoked or unknown")
         sel_robot = str(entry["robot_id"])
         sel_outcome = str(entry["outcome_id"])
-        remote_inference = bool(entry["remote_inference"])
         robot = _require_robot(active_settings, memory, sel_robot)
         outcome = await _run_memory(memory.get_outcome, sel_robot, sel_outcome)
         # Recheck revocation after the async read so mid-read revoke returns nothing.
@@ -526,27 +549,6 @@ def register_pet_routes(
         if outcome is None:
             store.pop(selection_id, None)
             raise HTTPException(410, "Selected outcome forgotten or expired")
-        if remote_inference:
-            return {
-                "selection_id": selection_id,
-                "fictional_only": True,
-                "read_only": True,
-                "replay": {
-                    "cue": "fictional_cue",
-                    "chosen_action": (
-                        outcome.chosen_action
-                        if outcome.chosen_action in {"speak", "express", "silence", "tool"}
-                        else "other"
-                    ),
-                    "outcome": (
-                        outcome.outcome
-                        if outcome.outcome in {"spoken", "suppressed", "displayed", "interrupted"}
-                        else "other"
-                    ),
-                    "relative_age_s": round(max(0.0, time.time() - outcome.created_at), 1),
-                    "has_feedback": outcome.feedback is not None,
-                },
-            }
         rev_profile = await _run_memory(
             memory.get_behavior_revision, sel_robot, outcome.revision,
         )
