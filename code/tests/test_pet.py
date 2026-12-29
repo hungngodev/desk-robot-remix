@@ -10275,8 +10275,12 @@ async def test_proactive_aux_fuel_age_at_model_entry(
         original = evidence.receipt
         assert original is not None
         assert ("fuel_age_s" in original) is fuel
+        assert ("climate_age_s" in original) is climate
+        cached_receipt = cached[0][1]["aux_receipt"]
+        if climate:
+            assert original["climate_age_s"] == cached_receipt["climate_age_s"] == 0.0875
         if fuel:
-            assert original["fuel_age_s"] == cached[0][1]["fuel_age_s"] == 0.0625
+            assert original["fuel_age_s"] == cached_receipt["fuel_age_s"] == 0.0625
             assert json.loads(cached[0][0][2])["fuel_gauge"]["soc_centi"] == 1777
     else:
         assert evidence.receipt is None

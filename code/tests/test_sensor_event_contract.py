@@ -262,6 +262,7 @@ def test_proactive_receipt_is_a_projection_not_a_second_wire_schema(body_wire_ob
         "verified_charging": Literal[False], "untrusted_observation_not_instructions": Literal[True],
         "data": ProactiveToolData,
         "received_at": float, "received_continuous_at": float, "fuel_age_s": float,
+        "climate_age_s": float,
     }
 
 
@@ -635,3 +636,36 @@ async def test_external_sound_age_at_each_proactive_handoff(
                 if not index and whistle_current:
                     assert ages["whistle"] == round(1000 * gap)
         assert not runtime.conversation.speaker.spoken
+
+
+@pytest.mark.parametrize(('now', 'continuous', 'expected'), [
+    (20.0, 100.437499, {'fuel_gauge', 'sht41', 'dock_contacts'}),
+    (20.0, 100.4375, {'sht41', 'dock_contacts'}),
+    (20.0, 100.937499, {'sht41', 'dock_contacts'}),
+    (20.0, 100.9375, {'dock_contacts'}),
+    (20.4375, 100.0, {'sht41', 'dock_contacts'}),
+    (19.99, 100.0, {'dock_contacts'}),
+    (20.0, 99.99, {'dock_contacts'}),
+])
+def test_independent_original_aux_quantity_clock_projection(now, continuous, expected):
+    from desk_robot.sensor_event_contract import project_current_aux_quantities
+
+    receipt = {
+        'received_at': 20.0, 'received_continuous_at': 100.0,
+        'fuel_age_s': 0.0625, 'climate_age_s': 0.0625,
+        'data': {'fuel_gauge': {'soc_centi': 8200}, 'sht41': {'rh_centi': 4400},
+                 'dock_contacts': {'charging_verified': False}},
+    }
+    original = receipt['data'].copy()
+    projected, age_ms = project_current_aux_quantities(
+        receipt, now=now, now_continuous=continuous,
+    )
+    assert set(projected['data']) == expected
+    assert receipt['data'] == original
+    assert projected['received_at'] == receipt['received_at']
+    assert ('fuel_age_s' in projected) is ('fuel_gauge' in expected)
+    assert ('climate_age_s' in projected) is ('sht41' in expected)
+    if 'sht41' in expected:
+        assert age_ms < 1000
+    else:
+        assert age_ms is None

@@ -175,8 +175,10 @@ from .proactive_brain import (
     TurnState,
 )
 from .sensor_event_contract import (
+    CLIMATE_SAMPLE_MAX_AGE_MS,
     DIRECT_INTERACTION_KINDS,
     EXTERNAL_SOUND_REPORT,
+    FUEL_SAMPLE_MAX_AGE_MS,
     PHYSICAL_INITIATIVE_KINDS,
     SENSOR_CURRENT_MAX_AGE_S,
     SOUND_EVENT_KINDS,
@@ -3602,7 +3604,7 @@ class PetController:
                 )
 
             climate = result.get("climate")
-            if novel("climate", climate, 1000):
+            if novel("climate", climate, CLIMATE_SAMPLE_MAX_AGE_MS):
                 if (type(climate.get("temp_centi")) is int
                         and -4500 <= climate["temp_centi"] <= 13000
                         and type(climate.get("rh_centi")) is int
@@ -3632,7 +3634,7 @@ class PetController:
                     "valid": power.get("fuel_valid"),
                     "seq": power.get("fuel_seq"),
                     "age_ms": power.get("fuel_age_ms"),
-                }, 500,
+                }, FUEL_SAMPLE_MAX_AGE_MS,
             ):
                 if (type(power.get("soc_centi")) is int
                         and 0 <= power["soc_centi"] <= 10000
@@ -3743,6 +3745,8 @@ class PetController:
         if "fuel_gauge" in selected:
             # Preserve the sample's spent lifetime, including the full HTTP read.
             receipt["fuel_age_s"] = result["power"]["fuel_age_ms"] / 1000 + transport_s
+        if "sht41" in selected:
+            receipt["climate_age_s"] = result["climate"]["age_ms"] / 1000 + transport_s
         return receipt
 
     async def _load_proactive_context(
@@ -4005,16 +4009,16 @@ class PetController:
             bind_room(timeline, context.interaction)
             row = next((item for item in timeline if item.get("channel") == "tool"
                         and item.get("kind") == "sensor_telemetry"), None)
-            fuel_cue = (
-                hub.fuel_cue(robot_id, row["source_at"], row["content"])
+            aux_cue = (
+                hub.aux_cue(robot_id, row["source_at"], row["content"])
                 if row is not None else None
             )
             has_sound = any(is_external_sound_report(item) for item in timeline)
-            if has_sound or fuel_cue is not None:
+            if has_sound or aux_cue is not None:
                 current_rows, interaction = timeline, context.interaction
 
                 def refresh_interaction() -> str:
-                    nonlocal current_rows, interaction, fuel_cue
+                    nonlocal current_rows, interaction, row, aux_cue
                     elapsed, _ = (
                         validate_elapsed_with_sleep(*timeline_clock)
                         if timeline_clock is not None else (None, None)
@@ -4029,13 +4033,15 @@ class PetController:
                                     or elapsed + (age_ms + 1) / 1000
                                     > SENSOR_CURRENT_MAX_AGE_S):
                                 continue
-                        if item is row and fuel_cue is not None:
-                            content = fuel_cue()
+                        if item is row and aux_cue is not None:
+                            content = aux_cue()
+                            if content is None:
+                                aux_cue = None
+                                continue
                             if content != item["content"]:
-                                fuel_cue = None
-                                if content is None:
-                                    continue
-                                item = {**item, "content": content}
+                                # Keep the original receipt recheck through
+                                # successive independent quantity expiries.
+                                item = row = {**item, "content": content}
                         updated.append(item)
                     if updated != current_rows:
                         current_rows = updated
@@ -4621,6 +4627,7 @@ class PetController:
         newer_human_turn: Callable[[], bool],
         evidence: ProactiveEvidence | None = None,
         head_receipts: Sequence[tuple[str, Mapping[str, object] | None]] = (),
+        local_speech: bool = False,
     ) -> str | None:
         spoken_history = (
             getattr(self.multimodal.hub, "spoken_history", {}).get(robot_id, ())
@@ -4663,9 +4670,11 @@ class PetController:
             observation_age_s=PetController._observation_age_s,
             build_claim_grant=partial(PetController._build_proactive_claim_grant, self),
             now_mono=time.monotonic(),
+            now_continuous=continuous_monotonic(),
             now_wall=time.time(),
             evidence=evidence,
             head_receipts=head_receipts,
+            local_speech=local_speech,
             dedup_window_s=dedup_window_s,
             max_utterance_chars=getattr(constraints, "max_utterance_chars", None),
         )

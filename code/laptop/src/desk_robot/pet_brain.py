@@ -57,12 +57,14 @@ from .proactive_brain import (
 from .sensor_event_contract import (
     DIRECT_INTERACTION_KINDS,
     EXTERNAL_SOUND_REPORT,
-    FUEL_SAMPLE_MAX_AGE_MS,
     PHYSICAL_INITIATIVE_KINDS,
     SOUND_EVENT_KINDS,
     TOUCH_EVENT_KINDS,
     ExternalSoundReport,
+    aux_claim_quantity,
+    current_aux_quantity_age,
     is_int_in_range,
+    project_current_aux_quantities,
 )
 from .simulator import LocalVirtualSpeaker
 from .sleep_clock import continuous_monotonic, is_valid_clock_sample, validate_elapsed_with_sleep
@@ -596,7 +598,7 @@ def build_working_context(
             if interaction:
                 raw["interaction_cues"] = interaction
     if tool_summaries:
-        raw["tool_results"] = _strip_expired_fuel_from_summaries(host, robot_id, tool_summaries)
+        raw["tool_results"] = _project_current_aux_summaries(robot_id, tool_summaries)
     if include_private is None:
         return redact_context_for_endpoint(raw, endpoint_url=endpoint_url)
     return raw
@@ -690,16 +692,10 @@ def _cache_live_hardware_receipt(
     )
     facts = {key: data[key] for key in order if key in data}
     summary = json.dumps(facts, separators=(",", ":"))
-    if "fuel_age_s" in receipt:
-        facts_no_fuel = {k: v for k, v in facts.items() if k != "fuel_gauge"}
+    if target == "aux_status" and ("fuel_age_s" in receipt or "climate_age_s" in receipt):
         remember(
-            robot_id,
-            hub_kind,
-            summary,
-            receipt["received_at"],
-            fuel_age_s=receipt["fuel_age_s"],
-            received_continuous_at=receipt["received_continuous_at"],
-            without_fuel=json.dumps(facts_no_fuel, separators=(",", ":")) if facts_no_fuel else "",
+            robot_id, hub_kind, summary, receipt["received_at"],
+            aux_receipt={**receipt, "data": facts},
         )
     else:
         remember(robot_id, hub_kind, summary, time.monotonic())
@@ -1880,43 +1876,40 @@ def record_feedback_fact(
             pass
 
 
-def _fuel_expired(host: Any, receipt: object) -> bool:
-    if not isinstance(receipt, Mapping) or "fuel_age_s" not in receipt:
-        return False
-    age = receipt["fuel_age_s"]
-    if not is_valid_clock_sample(age):
-        return True
+def _claim_quantity_current(receipt: Mapping[str, object], field: int) -> bool:
+    quantity = aux_claim_quantity(receipt, field)
+    if quantity is None:
+        return True  # existing status receipt contract
     try:
-        elapsed = host._observation_age_s(
-            receipt.get("received_at"), receipt.get("received_continuous_at"),
-        )
+        return current_aux_quantity_age(
+            receipt, quantity, now=time.monotonic(), now_continuous=continuous_monotonic(),
+        ) is not None
     except OSError:
-        return True
-    return elapsed is None or age + elapsed >= FUEL_SAMPLE_MAX_AGE_MS / 1000
+        return False
 
 
-def _strip_expired_fuel_from_summaries(
-    host: Any, robot_id: str, tool_summaries: Sequence[Mapping[str, object]],
+def _project_current_aux_summaries(
+    robot_id: str, tool_summaries: Sequence[Mapping[str, object]],
 ) -> list[dict[str, object]]:
     cleaned: list[dict[str, object]] = []
+    try:
+        now, continuous_now = time.monotonic(), continuous_monotonic()
+    except OSError:
+        now = continuous_now = -1.0
     for item in tool_summaries:
         entry = dict(item)
-        data = entry.get("data")
-        if entry.get("name") == "inspect" and _fuel_expired(host, data):
-            inner = data.get("data")
-            siblings = (
-                {k: v for k, v in inner.items() if k != "fuel_gauge"}
-                if isinstance(inner, Mapping)
-                else {}
+        receipt = entry.get("data")
+        if (entry.get("name") == "inspect" and isinstance(receipt, Mapping)
+                and isinstance(receipt.get("data"), Mapping)
+                and any(key in receipt["data"] for key in ("fuel_gauge", "sht41"))):
+            projected, _ = project_current_aux_quantities(
+                receipt, now=now, now_continuous=continuous_now,
             )
-            if siblings:
-                updated = {k: v for k, v in data.items() if k != "fuel_age_s"}
-                updated["data"] = siblings
-                entry["data"] = updated
-            else:
-                entry["data"] = unavailable_proactive_aux(
-                    robot_id, source=data["source"], reason="no_fresh_optional_evidence",
+            entry["data"] = (
+                projected if projected["data"] else unavailable_proactive_aux(
+                    robot_id, source=receipt["source"], reason="no_fresh_optional_evidence",
                 )
+            )
         cleaned.append(entry)
     return cleaned
 
@@ -2838,6 +2831,7 @@ async def run_brain_turn(
                     newer_human_turn=proactive.newer_human_turn,
                     evidence=evidence,
                     head_receipts=head_receipts,
+                    local_speech=local_speech,
                 )
                 if clean_check is not None or state.suppressed == before_suppressed:
                     state.suppress_initiative(
@@ -2858,23 +2852,30 @@ async def run_brain_turn(
         if speak_text and type(max_chars) is int and max_chars > 0:
             speak_text = speak_text[:max_chars]
 
+        required_claims: tuple[tuple[int, Mapping[str, object]], ...] = ()
         if decision.action == "speak" and speak_text:
-            if power_claim_receipts(
-                speak_text,
-                head_receipts,
-                current=lambda receipt: not _fuel_expired(host, receipt),
-            ) is None:
+            claim_receipts = power_claim_receipts(
+                speak_text, head_receipts, current=_claim_quantity_current,
+            )
+            if claim_receipts is None:
                 if proactive is not None:
                     state.suppress_initiative("unverified_or_contradictory_battery_claim")
                     if proactive.scheduled_activity:
                         state.last_activity_decision = "defer"
                 return _silence("unverified_or_contradictory_battery_claim")
+            required_claims, _ = claim_receipts
             if proactive_unverified_action_claim(speak_text, has_verified_motion_receipt=False):
                 if proactive is not None:
                     state.suppress_initiative("unverified_physical_action_claim")
                     if proactive.scheduled_activity:
                         state.last_activity_decision = "defer"
                 return _silence("unverified_physical_action_claim")
+
+        def measurements_current() -> bool:
+            # Do not rematch or substitute a different reading after admission.
+            return all(
+                _claim_quantity_current(receipt, field) for field, receipt in required_claims
+            )
 
         if proactive is not None:
             if not (
@@ -2951,6 +2952,7 @@ async def run_brain_turn(
                 newer_human_turn=proactive.newer_human_turn,
                 evidence=evidence,
                 head_receipts=head_receipts,
+                local_speech=local_speech,
             )
             conversation = host.conversation
             stop_generation = conversation.stop_generation
@@ -2967,10 +2969,13 @@ async def run_brain_turn(
                 )
 
             def still_current() -> bool:
-                return current_context() and evidence.permitted()
+                return current_context() and evidence.permitted() and measurements_current()
 
             def admission_current() -> bool:
-                return _plan_current() and (not local_speech or _vision_current())
+                return (
+                    _plan_current() and (not local_speech or _vision_current())
+                    and evidence.permitted() and measurements_current()
+                )
 
             def mark_bid_transmitted() -> None:
                 bid = host.proactive_bids._bids.get(bid_id) if bid_id is not None else None
@@ -2997,11 +3002,12 @@ async def run_brain_turn(
             if clean is not None and await conversation.say_proactive(
                 robot,
                 clean,
-                permission_check=still_current,
+                permission_check=current_context if local_speech else still_current,
                 admission_check=(
                     admission_current
                     if (
-                        proactive.camera_derived
+                        required_claims or evidence.claim_max_age_s is not None
+                        or proactive.camera_derived
                         or proactive.scheduled_activity
                         or proactive.change.kind == "battery_low"
                         or (local_speech and (look_summaries or pending_looks))
@@ -3015,8 +3021,10 @@ async def run_brain_turn(
                 on_transmitted=on_transmitted,
                 utterance_id=utterance_id,
                 **(
+                    # Mac native take uses admission_check for source age;
+                    # the physical bridge alone receives its existing grant.
                     {"claim_deadline": claim_deadline}
-                    if claim_deadline is not None
+                    if claim_deadline is not None and not local_speech
                     else {}
                 ),
             ):
@@ -3087,15 +3095,21 @@ async def run_brain_turn(
                     and (active_turn.is_directed or not host.is_quiet(robot_id))
                 )
 
-            if still_valid() and (not visual_admission or _vision_current()):
+            def admission_valid() -> bool:
+                return measurements_current() and (not visual_admission or _vision_current())
+
+            if not measurements_current():
+                return _silence("unverified_or_contradictory_battery_claim")
+            if still_valid() and admission_valid():
                 try:
                     sent = await conversation.say_proactive(
                         robot,
                         speak_text,
                         permission_check=still_valid,
                         admission_check=(
-                            _vision_current
-                            if visual_admission and (look_summaries or pending_looks)
+                            admission_valid
+                            if required_claims
+                            or (visual_admission and (look_summaries or pending_looks))
                             else None
                         ),
                         deliberate=active_turn.is_directed,
@@ -3115,6 +3129,10 @@ async def run_brain_turn(
                 outcome_label = "spoken" if sent else "suppressed"
             else:
                 outcome_label = "suppressed"
+            if local_speech and outcome_label != "spoken" and not measurements_current():
+                # Typed may survive a normal TTS outage, but must not offer an
+                # expired current measurement that was never handed off.
+                return _silence("unverified_or_contradictory_battery_claim")
         elif executed_tools:
             outcome_label = "tool_only"
         if not _reply_owner_current():
