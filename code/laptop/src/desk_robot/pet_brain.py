@@ -30,6 +30,7 @@ from .conversation import parse_timed_quiet_duration_s
 from .expression_policy import ExpressionStyle, model_mood_event
 from .memory import (
     CONFIRMED_SPEECH_OUTCOMES,
+    BehaviorConstraints,
     StandingIntent,
     voice_recall_local_window,
     voice_recall_scope,
@@ -240,18 +241,19 @@ def approach_motion_ready(
 
 def load_effective_behavior(
     host: Any, robot_id: str,
-) -> tuple[str, tuple[str, ...], tuple[dict[str, object], ...], int]:
-    """Load effective character, preferences, and local-only learned habits."""
+) -> tuple[str, tuple[str, ...], tuple[dict[str, object], ...], int, BehaviorConstraints | None]:
+    """Load one behavior revision, its constraints, and local-only learned habits."""
     robot = host.settings.robot(robot_id)
     memory = getattr(host, "memory", None)
     if memory is None or (
         getattr(host.settings, "mode", None) == "hardware"
         and not getattr(host.settings, "voice_memory_tools_enabled", False)
     ):
-        return robot.persona, tuple(robot.preferences), (), 0
+        return robot.persona, tuple(robot.preferences), (), 0, None
     character = robot.persona
     prefs = tuple(robot.preferences)
     revision = 0
+    constraints = None
     get_behavior = getattr(memory, "get_effective_behavior", None)
     if callable(get_behavior):
         profile = get_behavior(
@@ -260,9 +262,10 @@ def load_effective_behavior(
         character = profile.character or robot.persona
         revision = profile.revision
         prefs = tuple(profile.preferences)
-        synced = getattr(host, "_synced_constraints", None)
-        if isinstance(synced, dict):
-            synced[robot_id] = getattr(profile, "constraints", None)
+        constraints = getattr(profile, "constraints", None)
+        sync = getattr(host, "sync_behavior_constraints", None)
+        if callable(sync) and constraints is not None:
+            sync(robot_id, profile)
     habits: list[dict[str, object]] = []
     list_habits = getattr(memory, "list_habits", None)
     if callable(list_habits) and is_local_endpoint(
@@ -272,11 +275,13 @@ def load_effective_behavior(
             {"key": h.key, "value": h.value, "source": h.source}
             for h in list_habits(robot_id)
         ]
-    return character, prefs, tuple(habits), revision
+    return character, prefs, tuple(habits), revision, constraints
 
 
-def load_behavior_constraints(host: Any, robot_id: str) -> Any:
-    """Return active BehaviorConstraints (all lenient/inactive by default)."""
+def load_behavior_constraints(
+    host: Any, robot_id: str,
+) -> tuple[int, BehaviorConstraints] | None:
+    """Load the durable revision and constraints without private behavior context."""
     memory = getattr(host, "memory", None)
     get_behavior = getattr(memory, "get_effective_behavior", None) if memory is not None else None
     if callable(get_behavior):
@@ -286,7 +291,7 @@ def load_behavior_constraints(host: Any, robot_id: str) -> Any:
             )
             constraints = getattr(profile, "constraints", None)
             if constraints is not None:
-                return constraints
+                return profile.revision, constraints
         except Exception:
             pass
     return None
@@ -431,7 +436,7 @@ def build_working_context(
     character, prefs, habits, _rev = (
         effective_behavior
         if effective_behavior is not None
-        else host._load_effective_behavior(robot_id)
+        else host._load_effective_behavior(robot_id)[:4]
     )
     conv = getattr(host, "conversation", None)
     histories = getattr(conv, "histories", None)
@@ -634,7 +639,7 @@ def build_host_proactive_history(
 ) -> list[dict[str, Any]]:
     endpoint_url = getattr(host.settings, "model_endpoint_url", "")
     local_model = is_local_endpoint(endpoint_url)
-    character, prefs, habits, _rev = host._load_effective_behavior(robot_id)
+    character, prefs, habits, _rev, _constraints = host._load_effective_behavior(robot_id)
     mac_attention = getattr(host, "mac_attention", {}).get(robot_id) if local_model else None
     ideas = _load_local_active_ideas(host, robot_id) if local_model else ()
     return _proactive_build_history(
@@ -2237,19 +2242,13 @@ async def run_brain_turn(
                     await cue("face_listening")
                 except (HeadError, OSError, TimeoutError, asyncio.TimeoutError):
                     pass
-        synced_constraints = getattr(host, "_synced_constraints", None)
-        _character, _prefs, _habits, behavior_rev = host._load_effective_behavior(robot_id)
-        if (
-            isinstance(synced_constraints, dict)
-            and robot_id in synced_constraints
-            and (
-                getattr(host.settings, "mode", None) != "hardware"
-                or getattr(host.settings, "voice_memory_tools_enabled", False)
-            )
-        ):
-            constraints = synced_constraints[robot_id]
-        else:
-            constraints = load_behavior_constraints(host, robot_id)
+        _character, _prefs, _habits, behavior_rev, constraints = (
+            host._load_effective_behavior(robot_id)
+        )
+        if constraints is None:
+            # Operator constraints also apply when a private profile is not admitted.
+            policy = load_behavior_constraints(host, robot_id)
+            constraints = policy[1] if policy is not None else None
         if (
             local_model
             and getattr(host.settings, "mac_attention_enabled", False)

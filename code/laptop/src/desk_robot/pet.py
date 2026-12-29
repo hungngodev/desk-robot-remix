@@ -71,7 +71,13 @@ from .expression_policy import cooldown_pending as _cooldown_pending
 from .expression_policy import model_mood_event
 from .handling import HandlingGate
 from .mac_attention import collect_mac_attention
-from .memory import MemoryStore, MemoryWriteSealed, StandingIntent
+from .memory import (
+    BehaviorConstraints,
+    BehaviorProfile,
+    MemoryStore,
+    MemoryWriteSealed,
+    StandingIntent,
+)
 from .memory_worker import MemoryWriteBackpressure
 from .motion_authority import HostStopState
 from .observation_policy import receipt_age_is_current
@@ -727,7 +733,7 @@ class PetController:
         self.mac_attention: dict[str, MacAttentionSignal] = {}
         self._manual_mac_attention_until: dict[str, float] = {}
         self._last_mac_attention_poll_at: float = -math.inf
-        self._synced_constraints: dict[str, Any] = {}
+        self._synced_constraints: dict[str, tuple[int, BehaviorConstraints] | None] = {}
         self._last_housekeeping_at: dict[str, float] = {}
         self._scheduled_quiet = quiet_hours_active(getattr(settings, "pet_quiet_hours", None))
         self._vision_lock = asyncio.Lock()
@@ -2913,11 +2919,12 @@ class PetController:
         while not self._closed:
             override_interval = None
             for rid in self.states:
-                constraints = (
+                policy = (
                     self._synced_constraints[rid]
                     if rid in self._synced_constraints
                     else _pet_brain.load_behavior_constraints(self, rid)
                 )
+                constraints = policy[1] if policy is not None else None
                 val = getattr(constraints, "activity_interval_s", None)
                 if type(val) in (int, float) and val > 0:
                     override_interval = (
@@ -4254,7 +4261,9 @@ class PetController:
 
     def _load_effective_behavior(
         self, robot_id: str,
-    ) -> tuple[str, tuple[str, ...], tuple[dict[str, object], ...], int]:
+    ) -> tuple[
+        str, tuple[str, ...], tuple[dict[str, object], ...], int, BehaviorConstraints | None,
+    ]:
         return _pet_brain.load_effective_behavior(self, robot_id)
 
     def _build_proactive_history(
@@ -4277,15 +4286,27 @@ class PetController:
             available_tools=available_tools,
         )
 
-    def sync_behavior_constraints(self, robot_id: str) -> Any:
-        """Load persisted BehaviorConstraints and sync backoff state immediately."""
-        constraints = _pet_brain.load_behavior_constraints(self, robot_id)
-        self._synced_constraints[robot_id] = constraints
-        if constraints is not None:
-            self.proactive_bids.set_backoff_enabled(
-                bool(getattr(constraints, "backoff_enabled", False)),
-                robot_id=robot_id,
-            )
+    def sync_behavior_constraints(
+        self, robot_id: str, profile: BehaviorProfile | None = None,
+    ) -> BehaviorConstraints | None:
+        """Apply the latest known durable policy, without rereading a committed profile."""
+        policy = (
+            (profile.revision, profile.constraints)
+            if profile is not None
+            else _pet_brain.load_behavior_constraints(self, robot_id)
+        )
+        if policy is None:
+            # A failed read cannot erase an already applied revision.
+            self._synced_constraints.setdefault(robot_id, None)
+            return None
+        current = self._synced_constraints.get(robot_id)
+        if current is not None and policy[0] < current[0]:
+            return current[1]
+        self._synced_constraints[robot_id] = policy
+        constraints = policy[1]
+        self.proactive_bids.set_backoff_enabled(
+            constraints.backoff_enabled, robot_id=robot_id,
+        )
         return constraints
 
     def set_manual_mac_attention(
@@ -4633,7 +4654,8 @@ class PetController:
             getattr(self.multimodal.hub, "spoken_history", {}).get(robot_id, ())
             if self.multimodal is not None else ()
         )
-        constraints = _pet_brain.load_behavior_constraints(self, robot_id)
+        policy = _pet_brain.load_behavior_constraints(self, robot_id)
+        constraints = policy[1] if policy is not None else None
         dedup_window_s = float(getattr(constraints, "dedup_window_s", 0.0) or 0.0)
         return _proactive_validate_candidate(
             settings=self.settings,
