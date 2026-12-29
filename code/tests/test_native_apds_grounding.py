@@ -54,9 +54,12 @@ def _packet(stage):
         physically_qualified=False,
     )
     prox = raw["proximity"]
-    if stage in ("late_apds", "pressure_slow", "pressure_sensor_readings", "generic_compound"):
+    if stage in (
+        "late_apds", "pressure_slow", "pressure_sensor_readings", "generic_compound",
+        "named_apds", "named_apds_comma", "named_pressure", "named_mixed",
+    ):
         raw["bmp280"] = _bmp(seq=124, age_ms=100)
-    if stage == "humidity_slow":
+    if stage in ("humidity_slow", "named_pressure", "named_mixed"):
         raw["climate"] = _climate(seq=123, age_ms=100)
     if stage in ("stale_raw", "held_gesture"):
         prox["age_ms"] = 250
@@ -100,6 +103,11 @@ def _packet(stage):
         "humidity_slow",
         "generic",
         "generic_compound",
+        "named_apds",
+        "named_apds_comma",
+        "named_pressure",
+        "named_mixed",
+        "named_peer",
         "retire",
     ],
 )
@@ -130,12 +138,20 @@ async def test_actual_signed_native_apds_freshness(tmp_path, monkeypatch, native
     raw = _packet(stage)
     cfg = RobotConfig(
         id=rid,
-        name="Pip",
+        name="Nori" if stage.startswith("named_") else "Pip",
         device_id=device,
         head_url="http://127.0.0.1:8080",
         token_env="DESK_ROBOT_HEAD_01_TOKEN",
         motion_enabled=False,
     )
+    peer = None
+    if stage == "named_peer":
+        monkeypatch.setenv("DESK_ROBOT_HEAD_02_TOKEN", "j" * 40)
+        peer = RobotConfig(
+            id="robot-02", name="Mochi", device_id="mac-02", voice="am_adam",
+            head_url="http://127.0.0.2:8080", token_env="DESK_ROBOT_HEAD_02_TOKEN",
+            motion_enabled=False,
+        )
     settings = Settings(
         mode="hardware",
         pet_autostart_enabled=False,
@@ -145,7 +161,7 @@ async def test_actual_signed_native_apds_freshness(tmp_path, monkeypatch, native
         vision_model="local-fixture",
         memory_dir=tmp_path / "memory",
         trials_file=tmp_path / "trials.csv",
-        robots=[cfg],
+        robots=[cfg, peer] if peer else [cfg],
         pet_quiet_hours=None,
     )
     reads, signed, polls, prompts, source_clocks, projections, deadline_checks = (
@@ -159,6 +175,9 @@ async def test_actual_signed_native_apds_freshness(tmp_path, monkeypatch, native
     )
     head_entered, head_release, model_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
     voice_generation = 7
+
+    def generations():
+        return {rid: voice_generation, **({peer.id: 11} if peer else {})}
 
     async def head_http(req):
         assert req.url.path == "/api/aux"
@@ -185,15 +204,16 @@ async def test_actual_signed_native_apds_freshness(tmp_path, monkeypatch, native
                     "events": [],
                     "active_human_robots": [],
                     "stale_human_robots": [],
-                    "voice_turn_generations": {rid: voice_generation},
+                    "voice_turn_generations": generations(),
                 },
             )
         if req.url.path == "/interrupt":
-            assert json.loads(req.content)["device_id"] == device
+            target = json.loads(req.content)["device_id"]
+            assert target == device or peer is not None and target == peer.device_id
             return httpx.Response(
                 200,
                 json={
-                    "device_id": device,
+                    "device_id": target,
                     "interrupted": True,
                     "head_flush_requested": True,
                     "head_flush_acknowledged": True,
@@ -214,6 +234,8 @@ async def test_actual_signed_native_apds_freshness(tmp_path, monkeypatch, native
                 return await actual_head.aux_status()
 
         heads = {rid: InertHead(rid)}
+        if peer is not None:
+            heads[peer.id] = SimulatedHead(peer.id)
         voice_client = httpx.AsyncClient(
             transport=httpx.MockTransport(bridge_http), trust_env=False
         )
@@ -243,7 +265,8 @@ async def test_actual_signed_native_apds_freshness(tmp_path, monkeypatch, native
                 while not rt.pet.voice_monitor_ready:
                     await asyncio.sleep(0.025)
             assert (
-                polls and rt.voice_events.monitor_ready and rt._voice_turn_generations == {rid: 7}
+                polls and rt.voice_events.monitor_ready
+                and rt._voice_turn_generations == generations()
             )
 
             class ActualHttpx:
@@ -290,6 +313,8 @@ async def test_actual_signed_native_apds_freshness(tmp_path, monkeypatch, native
             project = module.filter_fresh_facts_for_speech
 
             def capture_projection(facts, sample_times, **kwargs):
+                assert kwargs["robot_name"] == session._robot_name
+                assert kwargs["fleet_names"] == session._fleet_pet_names
                 projected, deadlines = project(facts, sample_times, **kwargs)
                 projections.append((kwargs["now_mono"], kwargs["now_cont"], tuple(deadlines)))
                 return projected, deadlines
@@ -318,6 +343,11 @@ async def test_actual_signed_native_apds_freshness(tmp_path, monkeypatch, native
                 "humidity_slow": "What is the current humidity?",
                 "generic": "Show your sensor readings",
                 "generic_compound": "Check the pressure and show all sensor readings.",
+                "named_apds": "Hey Nori check your proximity and pressure",
+                "named_apds_comma": "Hey Nori, check your proximity and pressure.",
+                "named_pressure": "Hey Nori read your BMP280 pressure",
+                "named_mixed": "Hey Nori read your BMP280 pressure and humidity",
+                "named_peer": "Hey Mochi check your proximity and pressure",
             }.get(stage, _APDS_QUESTION)
             first_context = True
 
@@ -335,6 +365,7 @@ async def test_actual_signed_native_apds_freshness(tmp_path, monkeypatch, native
                         "held_raw": 0.20,
                         "held_gesture": 0.20,
                         "pressure_slow": 1.05,
+                        "named_pressure": 1.05,
                         "pressure_sensor_readings": 0.25,
                         "humidity_slow": 0.25,
                     }.get(stage, 0)
@@ -381,9 +412,12 @@ async def test_actual_signed_native_apds_freshness(tmp_path, monkeypatch, native
                         "pressure_slow",
                         "pressure_sensor_readings",
                         "generic_compound",
+                        "named_apds", "named_apds_comma", "named_pressure", "named_mixed",
                     ):
                         parts.append("Pressure is 101325 Pa.")
-                    if "humidity_centi" in fact.get("sht41", {}) and stage == "humidity_slow":
+                    if "humidity_centi" in fact.get("sht41", {}) and stage in (
+                        "humidity_slow", "named_mixed",
+                    ):
                         parts.append("Humidity is 44.2%.")
                     reply = " ".join(parts) if parts else "No current reading is available."
                     model_started.set()
@@ -393,6 +427,10 @@ async def test_actual_signed_native_apds_freshness(tmp_path, monkeypatch, native
             http = Http()
             await session._load_private_persona(http)
             assert session._live_transcript_enabled and session._mac_context_verified
+            assert session._robot_name == cfg.name
+            assert set(session._fleet_pet_names) == {
+                robot.name for robot in settings.robots
+            }
 
             @asynccontextmanager
             async def client():
@@ -430,6 +468,12 @@ async def test_actual_signed_native_apds_freshness(tmp_path, monkeypatch, native
             await feed("first", 0, question)
             worker = asyncio.create_task(session._readonly_tool_worker())
             try:
+                if stage == "named_peer":
+                    assert session._tool_speech_turn is None and session._readonly_queue.empty()
+                    await asyncio.sleep(0.3)
+                    assert not reads and not signed and not prompts
+                    assert session.outgoing.empty() and not session.native_tool_audio_queued
+                    return
                 if stage == "late_apds":
                     # The original signed read and fact are already retained;
                     # the accepted second clause cannot cause a second acquisition.
@@ -482,13 +526,18 @@ async def test_actual_signed_native_apds_freshness(tmp_path, monkeypatch, native
                 start_mono, start_cont, prox = source_clocks[0]
                 now_mono, now_cont, deadlines = projections[0]
                 elapsed = max(now_mono - start_mono, now_cont - start_cont)
-                if stage in ("pressure_slow", "pressure_sensor_readings", "humidity_slow"):
+                if stage in (
+                    "pressure_slow", "pressure_sensor_readings", "humidity_slow", "named_pressure",
+                    "named_mixed",
+                ):
                     assert _RAW not in fact and _GESTURE not in fact
                     assert session.native_tool_audio_queued == 1
-                    if stage == "humidity_slow":
+                    if stage in ("humidity_slow", "named_mixed"):
                         assert fact["sht41"]["humidity_centi"] == 4420
-                    else:
+                    if stage != "humidity_slow":
                         assert fact["bmp280"]["pressure_pa"] == 101325
+                    if stage == "named_pressure":
+                        assert "sht41" not in fact
                     return
 
                 # A real scheduler may spend more than 100ms beyond the normal
@@ -548,7 +597,7 @@ async def test_actual_signed_native_apds_freshness(tmp_path, monkeypatch, native
                     assert session.native_tool_audio_queued == 1
                 else:
                     assert session.outgoing.empty() and not session.native_tool_audio_queued
-                if stage in ("late_apds", "generic_compound"):
+                if stage in ("late_apds", "generic_compound", "named_apds", "named_apds_comma"):
                     assert fact["bmp280"]["pressure_pa"] == 101325
                 if stage == "retire":
                     assert prox["seq"] == 201 and prox["raw"] == 71 and prox["gesture"] == 2
@@ -574,6 +623,9 @@ async def test_actual_signed_native_apds_freshness(tmp_path, monkeypatch, native
     "question, requested",
     [
         (_APDS_QUESTION, True),
+        ("Hey Nori check your proximity and pressure", True),
+        ("Hey Nori, check your proximity and pressure", True),
+        ("Hey Mochi check your proximity and pressure", False),
         ("Read your APDS9960", True),
         ("Show your sensor readings", True),
         ("Could you show me all current sensor readings?", True),
@@ -592,7 +644,9 @@ async def test_actual_signed_native_apds_freshness(tmp_path, monkeypatch, native
 def test_final_apds_request_scope(native, question, requested):
     from desk_robot_voice_intents import aux_apds_requested
 
-    assert aux_apds_requested(question) is requested
+    assert aux_apds_requested(
+        question, robot_name="Nori", fleet_names=("Nori", "Mochi"),
+    ) is requested
 
 
 def test_independent_apds_sample_deadlines_on_paired_original_clocks(native):
@@ -614,6 +668,7 @@ def test_independent_apds_sample_deadlines_on_paired_original_clocks(native):
             now_mono=64.01,
             now_cont=100 + transit_ms / 1000,
             question=_PRESSURE + " " + _APDS_QUESTION,
+            robot_name="Nori", fleet_names=("Nori", "Mochi"),
         )
         return facts[0], deadlines
 
