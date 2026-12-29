@@ -84,6 +84,34 @@ def test_checkout_uses_seller_quantities_for_packages_and_loose_pieces(plan):
     }
 
 
+def test_touch_materials_use_one_lead_per_zone_and_one_roll_each(plan):
+    rows = {row.role: row for row in pip_cart.project(plan)}
+    leads = rows["touch_electrodes"]
+    assert (leads.need, leads.order) == (8, 10)
+    assert rows["touch_foil"].order == rows["touch_insulation"].order == 1
+    assert rows["assembly"].cost is None
+    stores = pip_cart.checkout_template(plan)["stores"]
+    assert stores["dfrobot.com"]["items"]["touch_electrodes"] == {
+        "sku": "FIT0030", "order_quantity": 1, "units_per_order": 10,
+        "line_total_usd": "1.80",
+    }
+    assert stores["lcsc.com"]["items"]["touch_insulation"] == {
+        "sku": "C165257", "order_quantity": 1, "units_per_order": 1,
+        "line_total_usd": "1.06",
+    }
+
+
+def test_reusing_electrode_leads_preserves_both_tapes_and_shell_assembly(plan):
+    leads = next(p for p in plan["parts"] if p["id"] == "touch_electrodes")
+    leads["reported_owned_total"] = 7
+    assert next(row for row in pip_cart.project(plan) if row.role == leads["id"]).order == 10
+    leads["reported_owned_total"] = 8
+    rows = {row.role: row for row in pip_cart.project(plan)}
+    assert rows["touch_electrodes"].order == 0
+    assert rows["touch_foil"].order == rows["touch_insulation"].order == 1
+    assert rows["assembly"].cost is None
+
+
 @pytest.mark.parametrize(
     "field, value",
     [
@@ -129,15 +157,15 @@ def test_reject_double_counting_and_orphaned_bindings(plan):
 def test_published_buyer_view_tracks_plan_and_never_grants_release(plan):
     sheet = pip_cart.render(plan)
     assert sheet == (HARDWARE / "pip-cart.md").read_text()
-    assert "$290.52" in sheet and "$304.19" in sheet and "$4.19 over" in sheet
-    assert "$256.80" in sheet and "$47.39 saved" in sheet and "21 open rows" in sheet
+    assert "$283.39" in sheet and "$297.06" in sheet and "at most $2.94" in sheet
+    assert "$249.67" in sheet and "$47.39 saved" in sheet and "20 open rows" in sheet
     assert "Quote needed" not in sheet
     assert "delivery ZIP" not in sheet and "HOLD" in sheet
     # Show the selected basket difference separately from the incomplete alternatives.
     imu = next(p for p in plan["parts"] if p["id"] == "imu")
     imu["order_review"]["quote"]["unit_price_usd"] = "31.94"
     updated = pip_cart.render(plan)
-    assert "$334.19" in updated and "$34.19 over" in updated and "$286.80" in updated
+    assert "$327.06" in updated and "$27.06 over" in updated and "$279.67" in updated
     assert "HOLD" in updated
 
 
@@ -213,7 +241,7 @@ def test_missing_wiring_cannot_reduce_the_basket(plan, assembly, component):
 
 @pytest.mark.parametrize(("role", "quantity"), [
     ("i2c_mux", 1), ("cliff_obstacle", 7), ("bumper", 1), ("mg90s", 1),
-    ("max17048", 2), ("as5600", 1), ("amp", 4),
+    ("max17048", 2), ("as5600", 1), ("amp", 4), ("touch_electrodes", 7),
 ])
 def test_reject_quantity_different_from_the_wired_requirement(plan, role, quantity):
     next(p for p in plan["parts"] if p["id"] == role)["per_robot"] = quantity
@@ -240,7 +268,7 @@ def test_partial_order_requires_its_paid_total_and_prices_only_the_balance(plan)
     assert row.paid == Decimal("2.99")
     store = pip_cart.checkout_template(plan)["stores"]["aliexpress.com"]
     assert store["items"]["cliff_obstacle"]["order_quantity"] == 3
-    assert "$304.19 accounted for" in pip_cart.render(plan)
+    assert "$297.06 accounted for" in pip_cart.render(plan)
 
 
 def test_seller_minima_hold_when_stock_covers_part_of_a_pack(plan):

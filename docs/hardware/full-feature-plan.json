@@ -462,18 +462,44 @@
     },
     {
       "id": "touch_electrodes",
-      "name": "Copper tape touch electrode and insulating backing set",
-      "per_robot": 1,
+      "name": "CAP1188 electrode leads, 23 cm F/F before trimming, one per zone",
+      "per_robot": 8,
       "reported_owned_total": 0,
-      "notes": "Eight zones per pet, not more controllers",
+      "notes": "Inspect the reported DuPont ribbons first. Count only individual signal leads with verified fit and available length, allocated once. Check foil and backing stock separately. Quote fabrication under assembly.",
       "group": "pet",
       "order_review": {
-        "selection_summary": "Eight zones per pet, not more controllers",
+        "selection_summary": "CS1 through CS8 each need an independent lead. One bag supplies ten before trimming, with two unallocated. Foil and polyimide rolls are separate.",
         "disposition": "subassembly",
-        "sourcing_blockers": [
-          "Choose the eight electrode dimensions, foil or pad material, insulation and lead lengths for the printed shell."
+        "qualification_status": "HOLD",
+        "vendor": "DFRobot",
+        "sku": "FIT0030",
+        "product_url": "https://www.dfrobot.com/product-356.html",
+        "spec_sources": [
+          "https://www.dfrobot.com/product-356.html",
+          "https://electropeak.com/cap1188-capacitive-touch-module",
+          "https://www.microchip.com/content/dam/mchp/documents/OTH/ProductDocuments/DataSheets/CAP1188.pdf#page=11",
+          "https://www.microchip.com/content/dam/mchp/documents/OTH/ProductDocuments/DataSheets/CAP1188.pdf#page=14"
         ],
-        "quote_gap": "Eight electrode zones. Check scrap first. Allow one roll of each listed tape, then size pads and quote eight insulated leads with the shell.",
+        "published_compatibility": "The SEN-25-020 listing describes 0.1-inch headers. FIT0030 female housings fit adjacent 0.1-inch male pins. Retain one housing at the board and trim the foil end to the shortest practical route.",
+        "sourcing_blockers": [
+          "Verify male pin access on CS1 through CS8, pad geometry, backing coverage, lead route and clearance inside the shell. Quote electrode fabrication, terminations and strain relief under assembly."
+        ],
+        "post_delivery_checks": [
+          "Check pad isolation, continuity, baseline capacitance, individual touches and adjacent-zone crosstalk with the final shell and harness."
+        ],
+        "quote": {
+          "price_basis": "package",
+          "units_per_package": 10,
+          "package_price_usd": "1.80",
+          "listing_identity": {
+            "vendor": "DFRobot",
+            "sku": "FIT0030",
+            "product_url": "https://www.dfrobot.com/product-356.html"
+          },
+          "observed_on": "2026-12-29",
+          "evidence_kind": "manufacturer_listing",
+          "checkout_verified": false
+        },
         "required_subcomponents": [
           {
             "id": "touch_foil",
@@ -494,18 +520,20 @@
           },
           {
             "id": "touch_insulation",
-            "name": "Polyimide insulating tape, 0.5 inch roll",
+            "name": "Polyimide backing, BEST 12 mm × 33 m × 0.06 mm roll",
             "quantity_per_unit": 1,
             "fleet_quantity": 5,
             "cost_binding": "separate_candidate",
             "qualification_status": "HOLD",
-            "vendor": "SparkFun",
-            "sku": "PRT-25578",
-            "product_url": "https://www.sparkfun.com/polyimide-tape-5.html",
+            "vendor": "BEST",
+            "sku": "C165257",
+            "product_url": "https://www.lcsc.com/product-detail/C165257.html",
+            "notes": "LCSC C165257, MPN 12mm. Centering one 5 mm strip leaves 3.5 mm per side. Check the actual pad width, tabs, edge coverage and adhesion before cutting.",
             "quote": {
-              "unit_price_usd": "9.99",
+              "unit_price_usd": "1.0647",
               "observed_on": "2026-12-29",
               "evidence_kind": "indexed_seller_listing",
+              "price_url": "https://www.lcsc.com/category/1731.html",
               "checkout_verified": false
             }
           }
@@ -925,7 +953,7 @@
       "notes": "One rated assembly kit; no high current DuPont wires. Include a rated Schottky diode only in the external 5V feed to XIAO Sense (anode on fused robot boost, cathode on XIAO 5V) so USB flashing cannot backfeed servos. Source reuse: Seeed official XIAO external 5V instructions and MIT cgro00/desk-robot 1N5817 diode plus 470uF local 5V servo bulk. These are reference components, NOT proof this robot's two motor plus two servo supply is adequately sized. Design a local MAX98357A 0.1uF plus 10uF bypass per manufacturer, separately verify diode current and heat, power rail ripple, connector polarity and boost transients.",
       "group": "pet",
       "order_review": {
-        "selection_summary": "One rated assembly kit; no high current DuPont wires. Must include: 1N5817 Schottky (head 5V backfeed block), 470uF >=10V servo bulk cap, MAX98357A 0.1uF + 10uF bypass caps, main power switch, fuse + holder, GPIO35 bumper pull-up resistor, per-profile actuator reset-bias pulldowns, and Kapton insulating backing for touch foil.",
+        "selection_summary": "One rated assembly kit; no high current DuPont wires. Must include: 1N5817 Schottky (head 5V backfeed block), 470uF >=10V servo bulk cap, MAX98357A 0.1uF + 10uF bypass caps, main power switch, fuse + holder, GPIO35 bumper pull-up resistor and per-profile actuator reset-bias pulldowns.",
         "disposition": "subassembly",
         "sourcing_blockers": [
           "Price switch, fuse, holder, remaining keyed leads and independent fail-low rail cutoff. Deduct the SSH094 amplifier pair if included. Electrode backing is already counted under touch_electrodes. Check conductor ratings, head diode current and drop, actual external bias and capacitor derating. The 12-piece 10 kOhm line uses the DigiKey 10+ tier."
@@ -1496,7 +1524,7 @@
       "notes": "Parent assembly includes reported filament, printed chassis/head/gripper, two physical wheel-encoder brackets or qualified integrated mounts, magnet fixtures, optic and camera alignment, each pet's dock fit fixtures, fasteners/inserts/insulated cables and proper rated power connectors. These passive parts are owned here and MUST NOT be charged again as linked encoder purchases. Exact printed mass, actual mount, revision, pack fit and delivered consumables remain unresolved.",
       "group": "pet",
       "order_review": {
-        "quote_gap": "Freeze revisions and slice the chassis, head, gripper and both brackets. Count inserts, fasteners, connectors, leads and filament net of stock.",
+        "quote_gap": "Slice the chassis, head, gripper and both brackets. Quote hardware, filament and harness net of stock. Include fabrication, termination and strain relief for eight touch pads. Exclude the listed leads and tapes.",
         "selection_summary": "Parent assembly includes reported filament, printed chassis/head/gripper, two physical wheel-encoder brackets or qualified integrated mounts, magnet fixtures, optic and camera alignment, each pet's dock fit fixtures, fasteners/inserts/insulated cables and proper rated power connectors. These passive parts are owned here and MUST NOT be charged again as linked encoder purchases. Exact printed mass, actual mount, revision, pack fit and delivered consumables remain unresolved.",
         "disposition": "subassembly",
         "sourcing_blockers": [

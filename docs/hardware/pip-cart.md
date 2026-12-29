@@ -2,7 +2,7 @@
 
 **Purchasing HOLD** · One robot, one dock and one shared station. Delivered cap **$300.00** (USD).
 
-**$304.19 accounted for** = $290.52 in 51 listing lines + $13.67 prior spend including Sense. This basket is **$4.19 over the cap** before 21 open rows, shipping, sales tax, duties, fees and any other prior receipts.
+**$297.06 accounted for** = $283.39 in 52 listing lines + $13.67 prior spend including Sense. That leaves **at most $2.94** before 20 open rows, shipping, sales tax, duties, fees and any other prior receipts.
 
 Listings are dated price observations. Recheck stock, exact options, seller minima and checkout totals. Unpriced rows can overlap quoted components. Quote only the missing material or work. No order, fit or power approval follows from this sheet.
 
@@ -18,14 +18,14 @@ The same lines grouped by store, before shipping and tax. Count each line once.
 | --- | ---: | ---: |
 | 7semi.com | 4 | $42.42 |
 | aliexpress.com | 2 | $14.55 |
-| dfrobot.com | 1 | $5.90 |
+| dfrobot.com | 2 | $7.70 |
 | digikey.com | 19 | $41.99 |
 | electropeak.com | 5 | $16.34 |
 | hlktech.net | 1 | $2.46 |
-| lcsc.com | 4 | $2.43 |
+| lcsc.com | 5 | $3.49 |
 | pololu.com | 2 | $23.90 |
 | seeedstudio.com | 2 | $26.49 |
-| sparkfun.com | 6 | $39.39 |
+| sparkfun.com | 5 | $29.40 |
 | store-usa.arduino.cc | 1 | $25.70 |
 | superstitionhobbies.com | 1 | $1.99 |
 | trcelectronics.com | 2 | $24.97 |
@@ -42,9 +42,9 @@ These replace individual listings only if the checks pass. The selected basket a
 | [7Semi ES-12170](https://7semi.com/bme688-environmental-sensor-nano-breakout-qwiic/) · 1 × $14.86 · 2026-12-29 | $14.86 | $7.13 | Check address, heater load, pull-ups, connector pitch and fit. |
 | [RobotShop 34-00015](https://www.robotshop.com/products/interlink-electronics-circular-fsr-short-34-00015) · 2 × $7.30 · 2026-12-29 | $14.60 | $4.10 | Confirm 34-00015 solder tabs and 12.7 mm active diameter against the Interlink drawing. Reprice additional freight before switching. |
 
-With all these changes the same partial basket including prior spend would be **$256.80** ($47.39 saved). Cap minus that subtotal is $43.20. Include the extra shipment if testing one range two-pack before the other three. The complete delivered total and the minimum overrun remain unknown.
+With all these changes the same partial basket including prior spend would be **$249.67** ($47.39 saved). Cap minus that subtotal is $50.33. Include the extra shipment if testing one range two-pack before the other three. The complete delivered total and the minimum overrun remain unknown.
 
-## Pip · $153.66 listed
+## Pip · $146.53 listed
 
 | Part | Need | Listing, order size and observation date | USD |
 | --- | ---: | --- | ---: |
@@ -54,8 +54,9 @@ With all these changes the same partial basket including prior spend would be **
 | MAX98357A I2S mono amplifier | 1 | [TENSTAR ROBOT MAX98357A-BGA](https://www.aliexpress.com/item/1005008660121858.html) · 1 × 3-pack @ $2.59 · 2026-12-04 | $2.59 |
 | Challenge Electronics CS20-02P110-04-1X 8 ohm 2 watt 20 x 16 mm speaker | 1 | [Challenge Electronics CS20-02P110-04-1X](https://www.digikey.com/en/products/detail/challenge-electronics/CS20-02P110-04-1X/30407069) · 1 × $3.24 · 2026-12-29 | $3.24 |
 | CAP1188 8 zone capacitive touch breakout | 1 | [ElectroPeak SEN-25-020](https://electropeak.com/cap1188-capacitive-touch-module) · 1 × $6.95 · 2026-12-29 | $6.95 |
+| CAP1188 electrode leads, 23 cm F/F before trimming, one per zone | 8 | [DFRobot FIT0030](https://www.dfrobot.com/product-356.html) · 1 × 10-pack @ $1.80 · 2026-12-29 | $1.80 |
 | Conductive adhesive copper foil, 5 mm by 50 ft roll | 1 | [SparkFun PRT-13827](https://www.sparkfun.com/copper-tape-conductive-adhesive-5mm-50ft.html) · 1 × $6.25 · 2026-12-29 | $6.25 |
-| Polyimide insulating tape, 0.5 inch roll | 1 | [SparkFun PRT-25578](https://www.sparkfun.com/polyimide-tape-5.html) · 1 × $9.99 · 2026-12-29 | $9.99 |
+| Polyimide backing, BEST 12 mm × 33 m × 0.06 mm roll | 1 | [BEST C165257](https://www.lcsc.com/product-detail/C165257.html) · [1 × $1.0647](https://www.lcsc.com/category/1731.html) · 2026-12-29 | $1.06 |
 | APDS9960 gesture proximity color light module | 1 | [ElectroPeak SEN-24-027](https://electropeak.com/apds-9960-infrared-gesture-sensor-module) · 1 × $2.25 · 2026-12-29 | $2.25 |
 | FSR402 type force sensing resistor | 2 | [Interlink Electronics 34-00015](https://www.digikey.com/en/products/detail/interlink-electronics/34-00015/5416350) · 2 × $9.35 · 2026-12-29 | $18.70 |
 | ADS1115 4 channel ADC breakout | 1 | [ElectroPeak COM-05-045](https://electropeak.com/ads1115-16-bit-adc-4-channel-programmable-gain-amplifier-b00soy52cu) · 1 × $1.96 · 2026-12-29 | $1.96 |
@@ -116,7 +117,6 @@ With all these changes the same partial basket including prior spend would be **
 | --- | --- | ---: | --- |
 | Pip | MG90S positional servo | 2 | Recount, 1 documented |
 | Pip | MAX30102 optical heartbeat paw pad breakout | 1 | Recount, 0 documented |
-| Pip | Copper tape touch electrode and insulating backing set | 1 | Eight electrode zones. Check scrap first. Allow one roll of each listed tape, then size pads and quote eight insulated leads with the shell. |
 | Pip | 3.3 V FSR resistance-divider assembly (belly AIN0) | 1 | Quote solder-tab termination, strain relief and a measuring resistor. Calibrate 3.3 V AIN0 separately. Existing bias resistors are allocated. |
 | Pip | 3.3 V FSR resistance-divider assembly (jaw AIN1) | 1 | Quote a second solder-tab termination, strain relief and a jaw measuring resistor. Calibrate 3.3 V AIN1 independently. |
 | Pip | RGB buffer mounting and enable wiring | 1 | Quote assembly and default-disabled OE control. Adapter and third 100 nF capacitor listed separately. |
@@ -128,7 +128,7 @@ With all these changes the same partial basket including prior spend would be **
 | Pip | AO3400 haptic driver with CD74HC123 hardware one-shot, flyback and pulldown | 1 | Replace obsolete AO3400 after review. Quote carrier and switched supply. |
 | Dock | Keyed charging contacts and alignment switch set | 1 | Price carrier, shrouds, keying, independent seat validation and normally off current-limited interlock. Verify target overlap, travel, seating force and contact drop. |
 | Dock | Printed docking cradle, printed camera marker and 5V charging input | 1 | Quote cradle, optical baffles, marker and retention hardware with the prints. |
-| Pip | Filament, printed chassis/head/gripper mounts, fasteners, inserts, insulated harness | 1 | Freeze revisions and slice the chassis, head, gripper and both brackets. Count inserts, fasteners, connectors, leads and filament net of stock. |
+| Pip | Filament, printed chassis/head/gripper mounts, fasteners, inserts, insulated harness | 1 | Slice the chassis, head, gripper and both brackets. Quote hardware, filament and harness net of stock. Include fabrication, termination and strain relief for eight touch pads. Exclude the listed leads and tapes. |
 | Station | Room station power branch decoupling, terminals and >200 mA 5 V VBUS wiring for LD2410C | 1 | Price radar wiring on a separate >200 mA VBUS branch, terminals and bypass parts. Verify USB and LDO thermal budget. |
 | Station | Ventilated stationary USB enclosure | 1 | Slice vented case with robot prints. Check sensor airflow and temperature bias. |
 | Pip | BQ24075 power path with real TS input and no duplicate gauge | 1 | Quote a complete carrier with pack TS, CHG and PGOOD, thermal review and input limiting. A bare IC price excludes the board. |

@@ -111,13 +111,14 @@ def _check_wiring(plan, by_role):
 
     bus = plan["bus"]
     require(1, "xiao_sense", "wroom", "oled", "imu", "head_touch", "max30102", "amp", "speaker",
-            "cap1188", "touch_electrodes", "touch_foil", "touch_insulation", "ads1115",
+            "cap1188", "touch_foil", "touch_insulation", "ads1115",
             "fsr_divider_belly_ain0", "fsr_divider_jaw_ain1", "rgb", "logic_level", "rgb_adapter",
             "rgb_carrier", "apds9960", "reed", "pir", "bmp280", "sht41", "pn532", "mcp23017")
     require(1, "haptic_motor", "haptic_driver", "timer_ic", "timer_r", "timer_c",
             "gate_pd", "gate_r", "flyback")
     require(2, "i2c_mux", "stepper", "uln2003", "mg90s", "fsr")
     require(3, "as5600", "encoder_magnets")
+    require(8, "touch_electrodes")  # One lead per CAP1188 input, CS1 through CS8.
     lanes = bus["mux_ranges"]["channels"]
     if (len(lanes) != 8 or {lane["channel"] for lane in lanes} != set(range(8))
             or plan["range_breakout_power_contract"]["modules_per_robot"] != 8):
