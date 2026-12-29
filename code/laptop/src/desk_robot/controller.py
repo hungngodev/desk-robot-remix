@@ -2959,6 +2959,13 @@ class Coordinator:
                 )
                 raise OperationError(f"Navigation blocked by body safety: {fault}")
 
+    def _navigation_horizon_us(self) -> int:
+        # A virtual stepper needs several seconds to cross one cell. The planner
+        # caps each route at the original map and query expiration.
+        if self.settings.mode == "simulation" and self.settings.virtual_interactive:
+            return int(self.settings.max_job_seconds * 1_000_000)
+        return 1_500_000
+
     def navigate(
         self,
         robot_id: str,
@@ -2999,6 +3006,7 @@ class Coordinator:
         admitted_query = (
             spatial.make_query(
                 robot_id, label=label, session_id=session_id, turn_id=turn_id,
+                horizon_us=self._navigation_horizon_us(),
             )
             if label is not None else None
         )
@@ -3200,6 +3208,7 @@ class Coordinator:
                 session_id=session_id,
                 turn_id=turn_id,
                 query=admitted_query,
+                horizon_us=self._navigation_horizon_us(),
                 extra_current=lambda: (
                     self.voice_blocks_motion() is None
                     and not self.dock_inhibited(job.robot_id)
@@ -3313,20 +3322,27 @@ class Coordinator:
             from .spatial_grid import CELL_MM
 
             nonlocal receipt
-            # One acknowledgement covers one pulse. The route keeps its original deadline.
+
             def dispatch():
                 _check_dispatch(start, end)
 
-            for _ in range(80 if turn_to is not None else 12):
+            if not measured_sim:
                 await self._motion_command(job, command, dispatch_check=dispatch)
                 await asyncio.sleep(0.05)
                 await _bounded_pulse_stop(head, job.robot_id)
-                if not measured_sim:
-                    return
+                return
+
+            # Pose rounds to mm and mrad. Allow equal samples during ramp-up.
+            last_progress = receipt.sample_us
+            while True:
+                await self._motion_command(job, command, dispatch_check=dispatch)
+                await asyncio.sleep(0.05)
                 before = receipt
                 receipt = await _observe_live_pose()
                 await self._health_for_job(job, require_front_clearance=True)
                 dispatch()
+                if receipt.sample_us - before.sample_us >= 150_000:
+                    raise OperationError("Navigation halted: missed virtual drive renewal")
                 state = spatial.state(job.robot_id)
                 transform = state.map_to_odom
                 if transform is None:
@@ -3337,27 +3353,35 @@ class Coordinator:
                 if turn_to is not None:
                     target = turn_to * math.pi / 2
                     remaining = abs(wrap_yaw_rad(target - new.yaw_rad))
-                    if cell != start or remaining >= abs(wrap_yaw_rad(target - old.yaw_rad)):
+                    progress = abs(wrap_yaw_rad(target - old.yaw_rad)) - remaining
+                    if cell != start:
                         break
-                    if remaining <= 0.025:
-                        return
+                    arrived = remaining <= 0.025
                 else:
                     dx, dy = end[0] - start[0], end[1] - start[1]
                     progress = dx * (new.x_mm - old.x_mm) + dy * (new.y_mm - old.y_mm)
                     drift = wrap_yaw_rad(new.yaw_rad - cur_heading * math.pi / 2)
-                    if cell not in (start, end) or progress <= 0 or abs(drift) > math.pi / 6:
+                    if cell not in (start, end) or abs(drift) > math.pi / 6:
                         break
-                    if cell == end:
-                        # Rounded odometry can cross a boundary before the wheels do.
-                        cx, cy = (end[0] + 0.5) * CELL_MM, (end[1] + 0.5) * CELL_MM
-                        offset = dx * (new.x_mm - cx) + dy * (new.y_mm - cy)
-                        margin = max(1, state.envelope.localization_error_mm)
-                        if abs(offset) <= CELL_MM / 2 - margin:
-                            return
-                        if offset > 0:
-                            break
+                    cx, cy = (end[0] + 0.5) * CELL_MM, (end[1] + 0.5) * CELL_MM
+                    offset = dx * (new.x_mm - cx) + dy * (new.y_mm - cy)
+                    margin = max(1, state.envelope.localization_error_mm)
+                    arrived = cell == end and abs(offset) <= CELL_MM / 2 - margin
+                    if offset > 0 and not arrived:
+                        break
+                if progress < 0 or receipt.sample_us - last_progress > 800_000:
+                    break
+                if progress > 0:
+                    last_progress = receipt.sample_us
+                if arrived:
+                    await _bounded_pulse_stop(head, job.robot_id)
+                    return
             spatial.invalidate_robot(job.robot_id, reason="pose_odometry_divergence")
             raise OperationError("Navigation halted: no verified progress along the route")
+
+        def _pulse(left: int, right: int) -> str:
+            speed, duration = (40, 200) if measured_sim else (20, 100)
+            return f"drive {speed * left} {speed * right} {duration}"
 
         def _turn_once(target_heading: int) -> str:
             if not self._directional_clearance_ready(job.robot_id):
@@ -3374,7 +3398,7 @@ class Coordinator:
                 direction = -turn_sign
             else:
                 raise OperationError("Navigation refused uncalibrated 180-degree spin")
-            return f"drive {20 * direction} {-20 * direction} 100"
+            return _pulse(direction, -direction)
 
         try:
             if len(route.cells) <= 1 and (
@@ -3421,7 +3445,7 @@ class Coordinator:
                             }
                         await _verify_step_authority(prev_cell, next_cell)
                     await _move_edge(
-                        f"drive {20 * forward_sign} {20 * forward_sign} 100", prev_cell, next_cell,
+                        _pulse(forward_sign, forward_sign), prev_cell, next_cell,
                     )
                     job.events.append(f"nav step {next_cell} heading={cur_heading}")
                     prev_cell = next_cell

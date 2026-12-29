@@ -321,7 +321,7 @@ async def test_virtual_desk_pose_aux_cliff_and_ranges_validate_cleanly():
 
     # Driving into desk edge triggers cliff fault latch.
     w.reset("default")
-    w.x_mm = w.width_mm - 90.0
+    w.x_mm = w.width_mm - 85.05
     await h.command("arm")
     await h.command("drive 40 40 150")
     w.step(150)
@@ -704,7 +704,7 @@ async def test_held_target_stays_in_the_jaws_until_release(label):
     await head.command("lift 110")
     assert await center() == ground
     assert world.held_object is None
-    assert world.objects[label].x_mm == pytest.approx(385)
+    assert world.objects[label].x_mm - 380 == pytest.approx(0.050101792)
 
 
 @pytest.mark.parametrize("label", ["red keys", "wrapped candy"])

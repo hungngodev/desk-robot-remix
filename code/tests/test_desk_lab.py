@@ -169,7 +169,7 @@ async def test_grasp_geometry_moves_with_jaws_without_changing_camera_pose(label
     assert await head.snapshot() == image
 
 
-@pytest.mark.parametrize("yaw_mrad", [785, 1571, -1571, 3140])
+@pytest.mark.parametrize("yaw_mrad", [785, 1571, -1571, 3141])
 async def test_key_ring_pose_survives_grip_turn_release_and_body_swap(yaw_mrad):
     pytest.importorskip("mujoco")
     from desk_robot.desk_lab import LabDesk

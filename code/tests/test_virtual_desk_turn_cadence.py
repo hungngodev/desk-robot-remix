@@ -4,9 +4,13 @@ import math
 
 import pytest
 from desk_robot.desk_lab import LabDesk
+from desk_robot.operations import dispatch_job_command
 from desk_robot.spatial_pose import decode_pose
 from desk_robot.transport import HeadError
 from desk_robot.virtual_desk import DeskObstacle, VirtualDeskHead, VirtualDeskWorld
+
+# Host StepperDrive trace, 1 ms output service, nominal wheel dimensions.
+PHASE_MM = math.pi * 32.5 / 4075.7728
 
 
 @pytest.fixture(params=[VirtualDeskWorld, LabDesk])
@@ -16,19 +20,92 @@ def world(request):
     return request.param()
 
 
+async def test_dispatched_pulse_starts_without_advancing_and_stop_resets_the_ramp(world):
+    head = VirtualDeskHead("robot-01", world)
+
+    async def send(command):
+        await dispatch_job_command(head, command, lambda: None, robot_id=head.id)
+
+    await send("armdrive")
+    await send("drive 20 20 100")
+    world.step(50)
+    await send("stop")
+    assert world.x_mm == 300
+    await send("drive 20 20 100")
+    for dt, phases in [(55, 0), (1, 1), (34, 1), (1, 2), (29, 2)]:
+        world.step(dt)
+        assert world.x_mm - 300 == pytest.approx(phases * PHASE_MM)
+    assert not any(world.motor) and (await head.pose())["x_mm"] == 300
+    await send("drive 20 20 56")
+    world.step(56)  # Lease expiry wins over a phase due on the same tick.
+    assert world.x_mm - 300 == pytest.approx(2 * PHASE_MM)
+
+
+async def test_renewal_keeps_ramp_but_keepalive_only_refreshes_watchdog(world):
+    head = VirtualDeskHead("robot-01", world)
+    await head.command("armdrive")
+    for dt in (140, 140, 140, 83):
+        await head.command("drive 40 40 200")
+        world.step(dt)
+    assert world.x_mm - 300 == pytest.approx(40 * PHASE_MM)  # 503 ms
+    assert (await head.pose())["x_mm"] == 301
+    await head.command("keepalive")
+    world.step(117)
+    assert world.armed and not any(world.motor)
+    stopped = world.x_mm
+    await head.command("drive 40 40 200")
+    world.step(200)
+    assert world.x_mm - stopped == pytest.approx(7 * PHASE_MM)
+    assert world.command_timeout_latched and not world.armed
+    with pytest.raises(HeadError, match="safety interlock"):
+        await head.command("drive 40 40 200")
+
+
+async def test_renewed_reversal_decelerates_to_zero_before_ramping_back(world):
+    head = VirtualDeskHead("robot-01", world)
+    await head.command("armdrive")
+    await head.command("drive 20 20 200")
+    world.step(100)
+    await head.command("drive -20 -20 200")
+    world.step(155)
+    assert world.x_mm - 300 == pytest.approx(2 * PHASE_MM)
+    world.step(1)  # First reverse phase at 256 ms.
+    assert world.x_mm - 300 == pytest.approx(PHASE_MM)
+    world.step(35)
+    assert world.x_mm == pytest.approx(300)
+
+
+async def test_unequal_wheels_reach_independent_rates_and_zero_resets_only_one(world):
+    head = VirtualDeskHead("robot-01", world)
+    await head.command("armdrive")
+    # StepperDrive counts through 999 ms of renewals at 140 ms intervals.
+    for dt in (140,) * 7 + (19,):
+        await head.command("drive 40 20 200")
+        world.step(dt)
+    assert world.yaw_mrad == pytest.approx((110 - 68) * PHASE_MM * 10)
+    await head.command("drive 0 20 200")
+    world.step(1)
+    await head.command("drive 40 20 200")
+    world.step(55)
+    # Right phases at 1006, 1019, 1032, 1045 ms. Left starts again at 1056 ms.
+    assert world.yaw_mrad == pytest.approx((110 - 72) * PHASE_MM * 10)
+    world.step(1)
+    assert world.yaw_mrad == pytest.approx((111 - 72) * PHASE_MM * 10)
+
+
 @pytest.mark.parametrize(
-    ("initial_yaw", "pwm", "expected_yaw"),
-    [(0, 20, 50), (0, 1, 2), (1234, -20, 1184), (3140, 20, -3093), (-3140, -20, 3093)],
+    ("initial_yaw", "percent", "expected_yaw"),
+    [(0, 20, 1), (0, 1, 0), (1234, -20, 1233), (3141, 20, -3141), (-3141, -20, 3141)],
 )
 @pytest.mark.parametrize("refresh_ms", [1, 10, 100])
 async def test_interactive_pure_turn_is_independent_of_status_polling(
-    initial_yaw, pwm, expected_yaw, refresh_ms,
+    initial_yaw, percent, expected_yaw, refresh_ms,
 ):
     elapsed_ms = 0
     world = VirtualDeskWorld(yaw_mrad=initial_yaw)
     head = VirtualDeskHead("robot-01", world, clock=lambda: elapsed_ms / 1000)
     await head.command("armdrive")
-    await head.command(f"drive {pwm} {-pwm} 100")
+    await head.command(f"drive {percent} {-percent} 100")
 
     for sample_ms in range(refresh_ms, 101, refresh_ms):
         elapsed_ms = sample_ms
@@ -48,20 +125,20 @@ async def test_fractional_turn_preserves_stop_lift_and_cliff_guards():
     head = VirtualDeskHead("robot-01", world, clock=lambda: elapsed_ms / 1000)
     await head.command("armdrive")
     await head.command("drive 20 -20 100")
-    elapsed_ms = 3
+    elapsed_ms = 60
     await head.command("stop")
     stopped = world.yaw_mrad
-    assert stopped == 1.5
-    elapsed_ms = 10
+    assert stopped == pytest.approx(20 * PHASE_MM)
+    elapsed_ms = 70
     await head.status()
     assert world.yaw_mrad == stopped
 
     await head.command("drive 20 -20 100")
-    elapsed_ms = 11
+    elapsed_ms = 130
     head.sync_world()
     world.set_lifted(True)
     lifted = world.yaw_mrad
-    elapsed_ms = 50
+    elapsed_ms = 150
     status = await head.status()
     assert not status["armed"] and not any(world.motor)
     assert not status["safety"]["ready"] and world.yaw_mrad == lifted
@@ -73,7 +150,7 @@ async def test_fractional_turn_preserves_stop_lift_and_cliff_guards():
     world.x_mm = world.width_mm - 85
     await head.command("armdrive")
     await head.command("drive 20 -20 100")
-    elapsed_ms = 51
+    elapsed_ms = 210
     status = await head.status()
     assert not status["armed"] and status["safety"]["fault"] == "floor_out_of_range"
     assert not any(world.motor)
@@ -101,14 +178,14 @@ async def test_coarse_and_fine_steps_stop_at_same_floor_sample(world):
     head = VirtualDeskHead("robot-01", world)
     for interval in (160, 10, 1):
         world.reset()
-        world.x_mm = 810
+        world.x_mm = 814.92
         await head.command("armdrive")
         await head.command("drive 40 40 160")
         for _ in range(160 // interval):
             world.step(interval)
         assert not world.armed and not any(world.motor)
         assert world.cliff_fault_sensor == 0
-        assert world.x_mm == 815
+        assert world.x_mm - 814.92 == pytest.approx(3 * PHASE_MM)
 
 
 async def test_status_finds_unsafe_floor_and_controls_do_not_trust_a_previous_poll(world):
@@ -118,7 +195,7 @@ async def test_status_finds_unsafe_floor_and_controls_do_not_trust_a_previous_po
     assert status["safety"]["fault"] == "floor_out_of_range"
     assert not status["safety"]["ready"]
     world.reset()
-    world.x_mm = 810
+    world.x_mm = 815
     await head.command("armdrive")
     await head.command("drive 40 40 50")
     world.step(50)
@@ -135,20 +212,20 @@ async def test_wheel_path_cannot_skip_a_thin_corner(world):
     for interval in (160, 1):
         world.reset()
         world.yaw_mrad = math.pi * 250
-        # The expanded corner spans x >= 310 and y <= 310.02. Both ends
-        # of a single 1 ms drive increment miss that intersection.
-        world.add_obstacle(DeskObstacle("corner", 365, 250, 2, 5.02))
+        # The expanded corner spans x >= 300.040 and y <= 300.045.
+        # Both ends of the third diagonal half-step miss the intersection.
+        world.add_obstacle(DeskObstacle("corner", 355.04, 240, 2, 5.045))
         await head.command("armdrive")
         await head.command("drive 40 40 160")
         for _ in range(160 // interval):
             world.step(interval)
-        assert 309.8 < world.x_mm < 310
+        assert world.x_mm - 300 == pytest.approx(2 * PHASE_MM / math.sqrt(2))
         assert not any(world.motor)
         world.remove_obstacle("corner")
         await head.command("armdrive")
         await head.command("drive 40 40 160")
         world.step(160)
-        assert world.x_mm > 320
+        assert world.x_mm - 300 == pytest.approx(6 * PHASE_MM / math.sqrt(2))
 
 
 @pytest.mark.parametrize("pin", ["left_seated", "right_seated", "contact"])
@@ -156,7 +233,7 @@ async def test_each_dock_contact_cancels_drive_and_preserves_servo_hold(world, p
     head = VirtualDeskHead("robot-01", world)
     await head.command("arm")
     await head.command("drive 40 40 160")
-    world.step(20)
+    world.step(60)
     assert world.x_mm > 300
     stopped = world.x_mm
     world.set_dock_state(**{pin: True})
@@ -224,7 +301,7 @@ async def test_closure_requires_clear_jaws_and_payload(world, x, y, clear):
     assert (world.jaw_force_raw > 2000) is clear
 
 
-@pytest.mark.parametrize("interval", [180, 1])
+@pytest.mark.parametrize("interval", [140, 1])
 async def test_raised_payload_stops_before_a_thin_wall(world, interval):
     head = VirtualDeskHead("robot-01", world)
     world.move_object("wrapped candy", 380, 300)
@@ -233,12 +310,13 @@ async def test_raised_payload_stops_before_a_thin_wall(world, interval):
     await head.command("grip 110")
     assert world.held_object == "wrapped candy"
     await head.command("lift 110")
-    await head.command("drive 40 40 200")
-    for _ in range(180 // interval):
-        world.step(interval)
-    # The wrapper starts 1 mm short of the wall and moves 0.1 mm per tick.
-    assert world.objects["wrapped candy"].x_mm == pytest.approx(380.9)
-    assert world.x_mm == pytest.approx(300.9)
+    for _ in range(4):
+        await head.command("drive 40 40 200")
+        for _ in range(140 // interval):
+            world.step(interval)
+    # The wrapper starts 1 mm short of the wall. Phase 40 would cross it.
+    assert world.objects["wrapped candy"].x_mm - 380 == pytest.approx(39 * PHASE_MM)
+    assert world.x_mm - 300 == pytest.approx(39 * PHASE_MM)
     assert not any(world.motor)
     assert world.held_object == "wrapped candy" and world.jaw_force_raw > 2000
     assert (await head.status())["safety"]["ready"]
@@ -247,17 +325,17 @@ async def test_raised_payload_stops_before_a_thin_wall(world, interval):
 @pytest.mark.parametrize("interval", [100, 1])
 async def test_turn_checks_the_outer_jaw_but_keeps_the_gap_clear(world, interval):
     head = VirtualDeskHead("robot-01", world)
-    # Left jaw tip passes through y=330 during this turn. A second obstacle
+    # Left jaw tip passes through y=325.065 on phase two. A second obstacle
     # sits between the jaws, beyond the chassis and outside both swept tips.
     world.add_obstacle(DeskObstacle("in_gap", 372, 299, 1, 2))
-    world.add_obstacle(DeskObstacle("corner", 378, 330, 4, 1))
+    world.add_obstacle(DeskObstacle("corner", 378, 325.065, 4, 1))
     await head.command("armdrive")
     await head.command("drive 40 -40 100")
     for _ in range(100 // interval):
         world.step(interval)
-    assert 60 <= world.yaw_mrad <= 62
+    assert world.yaw_mrad == pytest.approx(20 * PHASE_MM)
     assert not any(world.motor)
     world.remove_obstacle("corner")
-    await head.command("drive 40 -40 30")
-    world.step(30)
-    assert 90 <= world.yaw_mrad <= 92
+    await head.command("drive 40 -40 100")
+    world.step(100)
+    assert world.yaw_mrad == pytest.approx(3 * 20 * PHASE_MM)

@@ -36,8 +36,10 @@ from .vision import Detection, SceneChange
 ObjectShape = Literal["key", "tape", "block", "candy"]
 BODY_IDLE_WATCHDOG_MS = 500
 BODY_ACTIVE_WHEEL_WATCHDOG_MS = 200
-_WHEEL_MM_PER_PWM_MS = 0.0025
-_TURN_MRAD_PER_PWM_MS = 0.025
+# Nominal 28BYJ-48 gearing, CAD wheel envelope and host odometry test track.
+# These predict commanded travel without slip, not measured wheel output.
+_HALF_STEP_MM = math.pi * 32.5 / 4075.7728
+_TRACK_MM = 100.0
 _DESK_EDGE_MARGIN_MM = 30.0
 PET_CAMERA_WIDTH = 320
 PET_CAMERA_HEIGHT = 240
@@ -182,10 +184,34 @@ class DockStation:
         )
 
 
-def _wrap_mrad(yaw_mrad: float) -> float:
-    # Integer PWM differences and milliseconds yield 0.0125 mrad increments.
-    # Preserve that resolution without accumulating floating point error.
-    return round((yaw_mrad + 3141.5) % 6283 - 3141.5, 4)
+@dataclass(slots=True)
+class _Stepper:
+    """StepperDrive.cpp at 1 ms service with immediate phase commits."""
+
+    rate_milli: int = 0  # thousandths of a half-step per second
+    phase_age_ms: int = 0
+
+    def stop(self) -> None:
+        self.rate_milli = self.phase_age_ms = 0
+
+    def tick(self, percent: int) -> int:
+        # At acceptance the retained phase energizes without advancing. Each
+        # subsequent ms ramps by 320 half-steps/s² toward 400/s at full scale.
+        if not percent:
+            return 0
+        target = percent * 4000  # command_framing already bounds this to ±40%.
+        if self.rate_milli * target < 0:
+            target = 0
+        self.rate_milli += max(-320, min(320, target - self.rate_milli))
+        if not self.rate_milli:
+            self.phase_age_ms = 0
+            return 0
+        self.phase_age_ms += 1
+        # Compare against the current period, discarding any timing overshoot.
+        if self.phase_age_ms * abs(self.rate_milli) < 1_000_000:
+            return 0
+        self.phase_age_ms = 0
+        return 1 if self.rate_milli > 0 else -1
 
 
 def _segment_intersects_aabb(
@@ -291,6 +317,8 @@ class VirtualDeskWorld:
     lift_attached: bool = False
     grip_attached: bool = False
     motor: tuple[int, int] = (0, 0)
+    _left: _Stepper = field(default_factory=_Stepper, init=False, repr=False)
+    _right: _Stepper = field(default_factory=_Stepper, init=False, repr=False)
     drive_deadline_ms: int = 0
     last_control_ms: int = 0
     last_motion_ms: int = 0
@@ -411,9 +439,17 @@ class VirtualDeskWorld:
         scene.objects = {name: replace(obj) for name, obj in self.objects.items()}
         return scene
 
+    def _set_drive(self, left: int, right: int, deadline_ms: int) -> None:
+        self.motor = (left, right)
+        self.drive_deadline_ms = deadline_ms
+        self.last_motion_ms = self.clock.now_ms
+        if not left:
+            self._left.stop()
+        if not right:
+            self._right.stop()
+
     def stop_motion(self) -> None:
-        self.motor = (0, 0)
-        self.drive_deadline_ms = 0
+        self._set_drive(0, 0, 0)
 
     def force_disarm(self) -> None:
         """Detach both servos and leave the payload at its last desk position."""
@@ -503,22 +539,22 @@ class VirtualDeskWorld:
         return False
 
     def _advance_wheels(self, elapsed_ms: int) -> None:
-        # One command-clock tick per integration step, bounded by the active
-        # watchdog. Sweep each segment so even a grazing corner stops the body.
-        left, right = self.motor
-        dist = (left + right) * 0.5 * _WHEEL_MM_PER_PWM_MS
-        dyaw = (left - right) * 0.5 * _TURN_MRAD_PER_PWM_MS
         payload = None
         if self.held_object is not None and self.held_object in self.objects:
             payload = self.objects[self.held_object], self._held_xy
         for _ in range(elapsed_ms):
+            left = self._left.tick(self.motor[0])
+            right = self._right.tick(self.motor[1])
+            if self.wheel_stalled or not (left or right):
+                continue
+            dist = (left + right) * 0.5 * _HALF_STEP_MM
+            # Keep the virtual camera/calibration convention for positive turns.
+            dyaw = (left - right) * _HALF_STEP_MM * 1000 / _TRACK_MM
             x, y, yaw = self.x_mm, self.y_mm, self.yaw_mrad
             direction = (yaw + dyaw / 2) / 1000.0
-            # Accumulated binary error must not turn 50 × 0.1 mm into a
-            # threshold crossing when the sensor lands exactly on the margin.
-            nx = round(x + dist * math.cos(direction), 9)
-            ny = round(y + dist * math.sin(direction), 9)
-            nyaw = _wrap_mrad(yaw + dyaw)
+            nx = x + dist * math.cos(direction)
+            ny = y + dist * math.sin(direction)
+            nyaw = math.remainder(yaw + dyaw, 1000 * math.tau)
             if any(
                 _segment_intersects_aabb(x, y, nx, ny, obs, pad=self.radius_mm)
                 for obs in self.obstacles.values()
@@ -547,10 +583,10 @@ class VirtualDeskWorld:
             self._enforce_interlocks()
         if self.armed and any(self.motor):
             active_dl = self.last_control_ms + BODY_ACTIVE_WHEEL_WATCHDOG_MS
-            idle_dl = self.last_control_ms + BODY_IDLE_WATCHDOG_MS
-            end_ms = min(target_ms, self.drive_deadline_ms, active_dl, idle_dl)
+            # BodyControl ticks before the phase service on each deadline.
+            end_ms = min(target_ms, self.drive_deadline_ms - 1, active_dl - 1)
             elapsed = max(0, end_ms - self.last_motion_ms)
-            if elapsed > 0 and not self.wheel_stalled:
+            if elapsed > 0:
                 self._advance_wheels(elapsed)
             self.last_motion_ms = max(self.last_motion_ms, end_ms)
         self.clock.advance_ms(dt_ms)
@@ -1250,7 +1286,6 @@ class VirtualDeskHead:
                 raise HeadError("Body retains actuator PWM; preserve its hold")
             w.armed = True
             w.stop_motion()
-            w.last_motion_ms = now_ms
             if op == "arm":
                 w.lift_attached = True
                 w.grip_attached = True
@@ -1270,9 +1305,7 @@ class VirtualDeskHead:
             raise HeadError("Actuator disarmed")
         if op == "drive":
             left, right, duration = drive_arguments(command)
-            w.last_motion_ms = now_ms
-            w.motor = (left, right)
-            w.drive_deadline_ms = now_ms + duration
+            w._set_drive(left, right, now_ms + duration)
         elif op == "grip":
             angle = int(command.split()[1])
             w.grip_angle = angle

@@ -2583,7 +2583,7 @@ async def test_spatial_host_suspend_clears_clock_reference_and_rejects_stale_que
 @pytest.mark.parametrize(
     "localized,stalled,elapsed_ms",
     [(False, True, 50), (False, False, 50), (True, True, 50),
-     (True, False, 50), (True, False, 33), (True, False, 72)],
+     (True, False, 50), (True, False, 33), (True, False, 72), (True, False, 165)],
 )
 async def test_virtual_waypoint_requires_measured_travel(
     settings, tmp_path, monkeypatch, backend, localized, stalled, elapsed_ms,
@@ -2634,9 +2634,13 @@ async def test_virtual_waypoint_requires_measured_travel(
         await rt.coordinator.tasks[job.id]
         drives = [c for c in head.commands if c.startswith("drive ")]
         assert not any(world.motor)
-        if stalled:
-            assert job.state == "failed" and "progress" in job.error
+        assert set(drives) == {"drive 40 40 200"}
+        if elapsed_ms == 165:
+            assert job.state == "failed" and "missed virtual drive renewal" in job.error
             assert len(drives) == 1
+        elif stalled:
+            assert job.state == "failed" and "progress" in job.error
+            assert 800 < len(drives) * elapsed_ms <= 800 + elapsed_ms
             assert world.x_mm == 310
         else:
             assert job.state == "succeeded", job.error
