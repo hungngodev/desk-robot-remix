@@ -13,7 +13,6 @@ import pytest
 from desk_robot.api import create_app
 from desk_robot.aux import validate_aux
 from desk_robot.config import RobotConfig, Settings
-from desk_robot.pet_brain import match_and_deliver_standing_intents
 from desk_robot.runtime import Runtime
 from desk_robot.simulator import SimulatedChat, SimulatedSpeaker
 from desk_robot.spatial_bracket import BracketError
@@ -26,6 +25,7 @@ from desk_robot.virtual_desk import (
     VirtualDeskHead,
     VirtualDeskWorld,
 )
+from standing_cue_fixture import match_stored_standing_cue
 
 
 def _make_settings(tmp_path: Path, *, mode: str = "simulation") -> Settings:
@@ -505,7 +505,7 @@ async def test_body_swap_twice_preserves_identity_and_virtual_ui_desk_routes(
             rid, "Block game", "Guess the moved mayor",
             last_verified_step="round 2", source_event_id="s14-project",
         )
-        assert await match_and_deliver_standing_intents(
+        assert await match_stored_standing_cue(
             runtime.pet, rid, "red keys", cue_source="virtual",
         ) == []
         identity = await get_json(f"{api}/profile", auth)
