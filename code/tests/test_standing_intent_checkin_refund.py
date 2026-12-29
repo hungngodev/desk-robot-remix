@@ -15,9 +15,10 @@ import pytest
 from desk_robot.api import create_app
 from desk_robot.memory import MemoryStore
 from desk_robot.memory_worker import MemoryWriteBackpressure
-from desk_robot.pet_brain import host_stopped, match_and_deliver_standing_intents
+from desk_robot.pet_brain import host_stopped
 from desk_robot.runtime import Runtime
 from desk_robot.simulator import SimulatedChat, SimulatedSpeaker
+from standing_cue_fixture import match_stored_standing_cue, seed_witness
 from test_phase7_virtual_sessions import (
     _csrf_from_ui,
     _make_settings,
@@ -112,7 +113,7 @@ async def test_authorized_checkin_disposition(tmp_path, monkeypatch, disposition
             response = await post("/quiet", {"quiet": quiet})
             assert response.json()["quiet"] is quiet
 
-        initial = start(match_and_deliver_standing_intents(
+        initial = start(match_stored_standing_cue(
             rt.pet, rid, "silver wrench", cue_source="virtual",
         ))
         try:
@@ -143,7 +144,7 @@ async def test_authorized_checkin_disposition(tmp_path, monkeypatch, disposition
                 assert not host_stopped(rt.pet, rid)
                 await until(healthy)
                 # The original reminder remains ambiguous, not rearmed.
-                assert await match_and_deliver_standing_intents(
+                assert await match_stored_standing_cue(
                     rt.pet, rid, "silver wrench", cue_source="virtual",
                 ) == []
                 later = start(rt.pet.check_ambiguous_standing_intents(rid))
@@ -184,7 +185,8 @@ def ambiguous(store, robot_id, *, intent_id=None, attempt_id="attempt-a", stamp=
         robot_id, "observation", "keys", "Pack the keys", intent_id=intent_id, now=stamp,
         source_event_id=source_event_id,
     )
-    claimed = store.claim_standing_intent(intent, attempt_id, now=stamp)
+    source = seed_witness(store, robot_id, "keys on desk")
+    claimed = store.claim_standing_intent(intent, attempt_id, source=source, now=stamp)
     assert claimed is not None
     return store.mark_standing_intent_ambiguous(claimed, now=stamp)
 
