@@ -73,12 +73,12 @@ class UnreachableProactiveAux(NoFreshProactiveEvidence):
 
 
 def unavailable_proactive_aux(
-    robot_id: str, *, reason: Literal["head_unreachable", "no_fresh_optional_evidence"],
+    robot_id: str, *, source: str,
+    reason: Literal["head_unreachable", "no_fresh_optional_evidence"],
 ) -> dict[str, Any]:
     return {
         "robot_id": robot_id,
-        "source": ("mac_read_only_aux_status" if reason == "head_unreachable"
-                   else "authenticated_wroom_read_only_aux_status"),
+        "source": "mac_read_only_aux_status" if reason == "head_unreachable" else source,
         "available": False,
         "reason": reason,
         "verified_motion": False,
