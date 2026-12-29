@@ -761,6 +761,9 @@ class Runtime:
         finally:
             turn = self.pet.turn_states[robot_id]
             turn.finish(turn.on_stop().value)
+            self.pet._cancel_owned_tasks(
+                robot_id=robot_id, kinds=frozenset({"mac_voice_turn"}),
+            )
 
     async def start(self):
         """Bridge Xiaozhi's real voice interruption into Mac speech cancellation."""
