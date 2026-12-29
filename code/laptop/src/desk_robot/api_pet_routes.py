@@ -1091,7 +1091,6 @@ def register_pet_routes(
             return media.status(robot_id, vision_model=active_settings.local_vision_model)
         return {
             "camera_enabled": bool(active_settings.camera_enabled),
-            "camera_capture_active": False,
             "camera_available": bool(active_settings.voice_vision_tools_enabled),
             **audio_permission_fields(active_settings),
             "mic_available": (

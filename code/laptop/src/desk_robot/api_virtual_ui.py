@@ -440,7 +440,7 @@ def _render_ui_html(
     document.getElementById('sourceSel').value = m.source || 'none';
     const audioAllowed = m.{audio_permission};
     const pills = [
-      ['cam', m.camera_enabled, m.camera_capture_active ? 'capturing' : 'idle'],
+      ['cam', m.camera_enabled, cameraCaptureLabel()],
       ['{permission_label}', audioAllowed, {audio_status}],
       ['motion', st.motion_enabled, st.motion_enabled ? 'on' : 'off'],
       ['quiet', st.quiet, st.quiet ? 'quiet' : 'open'],
@@ -449,7 +449,8 @@ def _render_ui_html(
     ];
     document.getElementById('indicators').innerHTML = pills.map(
       ([k, on, txt]) =>
-        `<span class="pill${{on === null ? '' : on ? ' on' : ' off'}}">${{k}}: ${{txt}}</span>`,
+        `<span class="pill${{on === null ? '' : on ? ' on' : ' off'}}"` +
+        `${{k === 'cam' ? ' id="cameraCapture"' : ''}}>${{k}}: ${{txt}}</span>`,
     ).join('');
   }}
 
@@ -473,11 +474,25 @@ def _render_ui_html(
   let recognition = null, camera = null, playing = null;
   let cameraRequest = 0, refreshId = 0, turnId = 0;
   let petActionId = 0, renderedSwapId = 0, renderedPet = null;
+  function cameraCaptureLabel() {{
+    // Only this page owns its one-shot webcam stream. A received image is not
+    // proof of an active capture, and physical head capture is unobserved here.
+    if ({str(mode == "hardware").lower()}) return 'capture status unavailable';
+    return camera?.getTracks().some(track => track.readyState === 'live')
+      ? 'capturing' : 'idle';
+  }}
+
+  function updateCameraCapture() {{
+    const pill = document.getElementById('cameraCapture');
+    if (pill) pill.textContent = `cam: ${{cameraCaptureLabel()}}`;
+  }}
+
   function stopCamera() {{
     cameraRequest++;
     if (camera) camera.getTracks().forEach(t => t.stop());
     camera = video.srcObject = null;
     video.style.display = 'none';
+    updateCameraCapture();
   }}
 
   function stopMedia() {{
@@ -509,11 +524,13 @@ def _render_ui_html(
       throw err;
     }}
     if (id !== refreshId) return;
-    if (!state.media.camera_available || state.media.source !== 'webcam') stopCamera();
+    if (!state.media.camera_available || state.media.source !== 'webcam'
+        || state.media.source_epoch !== curState.media?.source_epoch) stopCamera();
     if (!previewTimer) renderState(state);
     else {{
       curState = state;
       renderResume(state.pet_enabled, state.pet_generation);
+      updateCameraCapture();
     }}
     return state;
   }}
@@ -570,6 +587,7 @@ def _render_ui_html(
       const stream = await navigator.mediaDevices.getUserMedia({{ video: true, audio: false }});
       if (id !== cameraRequest) {{ stream.getTracks().forEach(t => t.stop()); return; }}
       camera = video.srcObject = stream;
+      updateCameraCapture();
       video.style.display = 'block';
       await video.play();
       if (id !== cameraRequest) return;
@@ -832,7 +850,6 @@ def register_virtual_ui_routes(
             if media is not None
             else {
                 "camera_enabled": settings.camera_enabled,
-                "camera_capture_active": False,
                 "camera_available": False,
                 **audio_permission_fields(settings),
                 "mic_available": None if settings.mode == "hardware" else False,

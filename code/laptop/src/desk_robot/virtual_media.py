@@ -65,7 +65,6 @@ class _RobotMediaState:
     source_epoch: int = 1
     desk_view_revision: int = 0
     desk_frame: VirtualFrame | None = None
-    capture_active: bool = False
     latest_frame: VirtualFrame | None = None
     faults: dict[str, str | None] = field(
         default_factory=lambda: {
@@ -143,7 +142,6 @@ class VirtualMediaHub:
         st.camera_enabled = enabled
         if not enabled:
             st.source_epoch += 1
-            st.capture_active = False
             st.latest_frame = None
         elif st.source == "none":
             st.source = "virtual_desk"
@@ -210,7 +208,6 @@ class VirtualMediaHub:
         st = self._state(robot_id)
         st.source = source  # type: ignore[assignment]
         st.source_epoch += 1
-        st.capture_active = False
         st.latest_frame = None
         return self.status(robot_id)
 
@@ -228,7 +225,6 @@ class VirtualMediaHub:
             self.mic_changed(robot_id)
         if capability == "camera":
             st.source_epoch += 1
-            st.capture_active = False
             st.latest_frame = None
         return self.status(robot_id)
 
@@ -275,7 +271,6 @@ class VirtualMediaHub:
             jpeg_bytes=bytes(jpeg_bytes),
         )
         st.latest_frame = frame
-        st.capture_active = source == "webcam"
         return frame
 
     def latest_frame(self, robot_id: str) -> VirtualFrame | None:
@@ -359,9 +354,6 @@ class VirtualMediaHub:
         return {
             "virtual_desk_available": self.desk_epoch(robot_id) is not None,
             "camera_enabled": st.camera_enabled,
-            "camera_capture_active": st.capture_active and st.camera_enabled and (
-                st.faults["camera"] is None
-            ),
             "camera_available": st.camera_enabled and st.faults["camera"] is None,
             "mic_enabled": st.mic_enabled,
             "mic_epoch": st.mic_epoch,

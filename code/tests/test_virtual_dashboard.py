@@ -441,8 +441,9 @@ const ctx = vm.createContext({
     return new Promise(resolve=>pending.push(resolve));
   },
 });
-vm.runInContext('let curState,turnId=0,petActionId=0,renderedPet=null;'+
+vm.runInContext('let curState,turnId=0,petActionId=0,renderedPet=null,camera=null;'+
   section('function renderState(st)','const video')+
+  section('function cameraCaptureLabel()','function updateCameraCapture()')+
   section('async function submitTurn(text','document.getElementById(\'turnForm\')')+
   section("document.getElementById('stopBtn').onclick","document.getElementById('sourceSel').onchange"),
   ctx);
