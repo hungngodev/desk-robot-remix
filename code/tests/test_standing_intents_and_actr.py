@@ -11,9 +11,10 @@ import pytest
 from desk_robot.api_native_omni_routes import (
     SpokenTimer,
     UnclearReminderTime,
+    is_privacy_revocation_utterance,
     parse_spoken_reminder,
 )
-from desk_robot.conversation import Conversation
+from desk_robot.conversation import Conversation, parse_timed_quiet_duration_s
 from desk_robot.memory import CameraProvenance, MemoryStore, petrov_base_level_activation
 from desk_robot.pet import PetController
 from desk_robot.pet_brain import build_working_context
@@ -77,6 +78,21 @@ def test_legacy_timer_expiry_never_becomes_a_due_time(tmp_path):
     assert store.claim_standing_intent(intent, "old", source=None, now=199) is None
     edited = store.update_standing_intent(rid, intent.id, due_at=150)
     assert store.due_timer(rid, now=199) == edited
+
+
+@pytest.mark.parametrize("prefix", ["Pip, ", "Pip ", "Hey Pip, ", "Hey, Pip! "])
+def test_addressed_requests_follow_the_named_pet(prefix):
+    owner = {"robot_name": "Pip", "fleet_names": ("Pip Two",)}
+    other = {"robot_name": "Pip Two", "fleet_names": ("Pip",)}
+    request = prefix + "remind me in 2 seconds to check the tea"
+    assert parse_spoken_reminder(request, **owner).delay_s == 2
+    assert parse_spoken_reminder(request, **other) is None
+    assert parse_spoken_reminder("Pip Two, remind me to stretch", **owner) is None
+    assert parse_spoken_reminder("Pippin, remind me to stretch", **owner) is None
+    assert parse_timed_quiet_duration_s(prefix + "be quiet for a minute", **owner) == 60
+    assert parse_timed_quiet_duration_s(prefix + "be quiet for a minute", **other) is None
+    assert is_privacy_revocation_utterance(prefix + "don't remember this", **owner)
+    assert not is_privacy_revocation_utterance(prefix + "don't remember this", **other)
 
 
 def test_spoken_timer_preserves_visual_requests_and_asks_for_ambiguous_delays():

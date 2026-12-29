@@ -24,8 +24,11 @@ from .api_memory_mutations import retire_forgotten_turns
 from .brain_context import compose_brain_context
 from .config import Settings
 from .controller import OperationError
-from .conversation import parse_spoken_duration_s, parse_timed_quiet_duration_s
-from .realtime_omni_protocol import MAX_PET_NAME_INPUT, pet_name_key
+from .conversation import (
+    parse_spoken_duration_s,
+    parse_timed_quiet_duration_s,
+    strip_spoken_address,
+)
 from .sensor_event_contract import is_finite_number
 from .sleep_clock import continuous_monotonic, validate_elapsed_with_sleep
 
@@ -61,33 +64,6 @@ _INDIRECT_OR_TOOL_RE = re.compile(
 )
 
 
-def _strip_addressed_prefix(
-    text: str, *, robot_name: str, fleet_names: tuple[str, ...] = (),
-) -> str | None:
-    """Strip an optional 'hey <robot>' prefix; return None if addressed to a sibling."""
-    collapsed = " ".join(text.split())
-    if not collapsed or len(collapsed) > 240:
-        return None
-    if collapsed[:4].casefold() != "hey ":
-        return collapsed
-    tail = collapsed[4:]
-    keys = {pet_name_key(name) for name in (robot_name, *fleet_names)}
-    matched = None
-    for end in range(min(len(tail), MAX_PET_NAME_INPUT), 0, -1):
-        if end < len(tail) and tail[end] not in " ,!.?:":
-            continue
-        key = pet_name_key(tail[:end])
-        if key == "robot" or (key is not None and key in keys):
-            matched = (key, tail[end + 1:].strip())
-            break
-    if matched is None:
-        return None
-    key, body = matched
-    if key not in ("robot", pet_name_key(robot_name)):
-        return None
-    return body
-
-
 def is_privacy_revocation_utterance(
     text: str, *, robot_name: str = "", fleet_names: tuple[str, ...] = (),
 ) -> bool:
@@ -102,7 +78,7 @@ def is_privacy_revocation_utterance(
     if collapsed[0] in ("'", "\u2018") and collapsed[-1] in ("'", "\u2019"):
         return False
     if robot_name:
-        stripped = _strip_addressed_prefix(
+        stripped = strip_spoken_address(
             collapsed, robot_name=robot_name, fleet_names=fleet_names,
         )
         if stripped is None:
@@ -140,7 +116,7 @@ def parse_spoken_reminder(
     if raw[0] in ("'", "\u2018") and raw[-1] in ("'", "\u2019"):
         return None
     if robot_name:
-        stripped = _strip_addressed_prefix(
+        stripped = strip_spoken_address(
             raw, robot_name=robot_name, fleet_names=fleet_names,
         )
         if stripped is None:
