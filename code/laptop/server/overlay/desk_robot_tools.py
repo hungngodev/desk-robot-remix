@@ -243,7 +243,7 @@ def _valid_visual_receipt(result):
     if (
         result.get("source") != "authenticated_xiao_camera_and_local_vlm"
         or type(result.get("frames_used")) is not int
-        or not 1 <= result["frames_used"] <= 2
+        or not 1 <= result["frames_used"] <= 3
         or not isinstance(result.get("answer"), str)
         or not 1 <= len(result["answer"].strip()) <= 2000
         or result.get("motor_authorized") is not False

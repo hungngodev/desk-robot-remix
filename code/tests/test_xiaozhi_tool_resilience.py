@@ -223,6 +223,14 @@ async def test_legacy_and_native_shared_tool_bridge_rejects_wrong_pet_receipt(
     },
     {
         "robot_id": "robot-01",
+        "answer": "A key is visible",
+        "source": "authenticated_xiao_camera_and_local_vlm",
+        "frames_used": 4,
+        "motor_authorized": False,
+        "charging_authorized": False,
+    },
+    {
+        "robot_id": "robot-01",
         "answer": "",
         "source": "authenticated_xiao_camera_and_local_vlm",
         "frames_used": 1,
@@ -254,15 +262,16 @@ async def test_readonly_visual_tool_requires_real_mac_camera_and_vlm_contract(
     assert "answer" not in outcome
 
 
+@pytest.mark.parametrize("frames", [2, 3])
 async def test_readonly_visual_tool_accepts_only_real_source_labeled_vlm_reply(
-    bridge_tools, monkeypatch,
+    bridge_tools, monkeypatch, frames,
 ):
     original = httpx.AsyncClient
     confirmed = {
         "robot_id": "robot-01",
         "answer": "A small red object might be a key",
         "source": "authenticated_xiao_camera_and_local_vlm",
-        "frames_used": 2,
+        "frames_used": frames,
         "motor_authorized": False,
         "charging_authorized": False,
     }

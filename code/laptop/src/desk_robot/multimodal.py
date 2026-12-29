@@ -64,7 +64,13 @@ from .sleep_clock import (
     is_valid_clock_sample,
     validate_elapsed_with_sleep,
 )
-from .vision import VISION_ABSTENTION, OllamaScene, OllamaVisionReplyError, valid_visual_text
+from .vision import (
+    TEMPORAL_WORDS,
+    VISION_ABSTENTION,
+    OllamaScene,
+    OllamaVisionReplyError,
+    valid_visual_text,
+)
 from .vision_admission import (
     FrameAdmissionDropped,
     LatestFrameAdmission,
@@ -77,13 +83,6 @@ from .vision_admission import (
 _HEARD_REPLAY_SECONDS = 90.0
 _HEARD_REPLAY_MAX_IDS = 1024
 _VISUAL_FRAME_MAX_AGE_S = 6.0
-
-TEMPORAL_WORDS = re.compile(
-    r"\b(chang(?:e|ed|ing)|mov(?:e|ed|ing)|happen(?:ed|ing)?|"
-    r"before|after|just|appear(?:ed)?|disappear(?:ed)?|"
-    r"pick(?:ed)?|put|drop(?:ped)?)\b", re.I
-)
-
 
 # Shared finite-number admission contract across sensor and host timestamps.
 _finite = is_finite_number
@@ -835,12 +834,23 @@ class CameraFrameHub:
         latest = fresh[-1]
         if not TEMPORAL_WORDS.search(question) or len(fresh) < 2:
             return [latest]
-        # A motion peak marks the AFTER frame, not the BEFORE frame.
-        # Comparing that peak with a subsequent identical latest frame would
-        # make a freshly added object appear unchanged. Use the frame directly
-        # preceding the strongest transition, then the latest observation.
-        # If the strongest transition is the newest frame, choose its
-        # predecessor. All frames must belong to this exact robot identity.
+        # Each score belongs to the frame AFTER a transition. Two substantial
+        # transitions can leave identical endpoints, so keep a view between
+        # them even when the second change (e.g. a sleeve) is much larger.
+        changes = [
+            i for i in range(1, len(fresh))
+            if fresh[i].motion_fraction >= _STREAM_VISUAL_CHANGE_MIN_FRACTION
+        ]
+        if len(changes) >= 2:
+            # For competing events use speech onset, then a sensor-triggered
+            # observation, otherwise the most recent completed change.
+            onset = self.voice_started_at[robot_id]
+            if fresh[0].received_at <= onset <= now:
+                event = min(changes[:-1], key=lambda i: abs(fresh[i].received_at - onset))
+            else:
+                event = max(changes[:-1], key=lambda i: (fresh[i].trigger_kind is not None, i))
+            return [fresh[event - 1], fresh[event], latest]
+        # A persistent change needs its predecessor and the latest settled view.
         transition = max(
             range(1, len(fresh)),
             key=lambda index: fresh[index].motion_fraction,
@@ -3152,7 +3162,7 @@ class MultimodalOrchestrator:
         # claim a scene is still current or delay new user turns.
         model_started = time.monotonic()
         model_started_cont = continuous_monotonic()
-        # Both images of a temporal comparison must still be fresh.
+        # Every image of a temporal comparison must still be fresh.
         if not self._look_frames_fresh(
             chosen, model_started, now_continuous=model_started_cont,
         ):

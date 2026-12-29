@@ -25,7 +25,7 @@ from desk_robot.proactive_brain import InteractionTurn, ToolCall, TurnState
 from desk_robot.scene_motion import _scene_change_mask
 from desk_robot.sleep_clock import continuous_monotonic
 from desk_robot.transport import HttpHead
-from desk_robot.vision import OllamaScene, VisualChangeGate
+from desk_robot.vision import VISION_ABSTENTION, OllamaScene, VisualChangeGate
 from PIL import Image, ImageDraw
 
 
@@ -552,8 +552,8 @@ async def test_continuous_camera_feed_populates_proactive_hub_without_snapshot_p
 
 
 
-async def test_small_object_stream_change_reaches_two_frame_semantic_confirmation():
-    """A 0.88 percent object must not wait for the slow idle VLM heartbeat."""
+@pytest.fixture
+def small_patch():
     background = Image.new("L", (64, 48), 100)
     with_object = background.copy()
     # This is exactly 27 high contrast pixels out of the 3,072 pixel
@@ -567,8 +567,12 @@ async def test_small_object_stream_change_reaches_two_frame_semantic_confirmatio
         frame.save(output, "JPEG", quality=100, subsampling=0)
         return output.getvalue()
 
-    before = encoded(background)
-    after = encoded(with_object)
+    return encoded(background), encoded(with_object)
+
+
+async def test_small_object_stream_change_reaches_two_frame_semantic_confirmation(small_patch):
+    """A 0.88 percent object must not wait for the slow idle VLM heartbeat."""
+    before, after = small_patch
     old_gray, new_gray = _prepare(before)[1], _prepare(after)[1]
     fraction = change_fraction(old_gray, new_gray)
     assert 0.008 <= fraction < 0.01
@@ -1661,6 +1665,106 @@ def test_temporal_question_selects_older_and_latest_in_same_robot():
     assert chosen[0].jpeg != chosen[1].jpeg
     assert len(hub.selected("robot-01", "What is on the desk?", 11.1)) == 1
     assert hub.selected("robot-01", "What is it?", 18.0) == []
+
+
+@pytest.mark.parametrize(("pattern", "expected"), [
+    ("010", [100, 101, 102]),
+    ("011", [100, 102]),
+    ("100", [100, 102]),
+    ("000", [100, 102]),
+    ("0100", [100, 101, 103]),
+])
+def test_temporal_evidence_preserves_brief_and_settled_views(
+    small_patch, pattern, expected, monkeypatch,
+):
+    now = 100 + len(pattern) - 0.75
+    monkeypatch.setattr("desk_robot.multimodal.time", SimpleNamespace(monotonic=lambda: now))
+    hub = CameraFrameHub(["pip"], max_frames=4)
+    for stamp, state in enumerate(pattern, start=100):
+        hub.offer_prepared(
+            "pip", _prepare(small_patch[int(state)]), float(stamp), source="proactive",
+            source_identity=(1, stamp, stamp * 1000), received_continuous_at=float(stamp),
+        )
+    for question in ("What changed?", "What passed by?", "What did I just show you?"):
+        chosen = hub.selected("pip", question, now, now_continuous=now)
+        assert [frame.source_identity[1] for frame in chosen] == expected
+        for stamp, frame in zip(expected, chosen, strict=True):
+            with Image.open(BytesIO(frame.jpeg)) as im:
+                assert (im.convert("L").getpixel((24, 13)) > 180) == (pattern[stamp - 100] == "1")
+    latest = hub.frames["pip"][-1]
+    assert hub.selected("pip", "Where are my keys now?", now, now_continuous=now) == [latest]
+    assert hub.selected("pip", "Is there just one key?", now, now_continuous=now) == [latest]
+    hub.discard_video("pip")
+    assert hub.selected("pip", "What passed by?", now, now_continuous=now) == []
+
+
+@pytest.mark.parametrize("trigger", ["human_voice", "touch_tap"])
+def test_temporal_look_preserves_small_event_during_larger_later_motion(
+    small_patch, trigger, monkeypatch,
+):
+    monkeypatch.setattr("desk_robot.multimodal.time", SimpleNamespace(monotonic=lambda: 103.25))
+    hub = CameraFrameHub(["pip"], max_frames=4)
+    blank, patch = small_patch
+    for stamp, jpeg in enumerate((blank, patch, blank, image(square=True)), start=100):
+        if stamp == 101:
+            hub.notify("pip", trigger, 100.9)
+        sensor = trigger == "touch_tap" and stamp == 101
+        hub.offer_prepared(
+            "pip", _prepare(jpeg), float(stamp), source="sensor" if sensor else "speech",
+            trigger_kind=trigger if sensor else None, received_continuous_at=float(stamp),
+        )
+    chosen = hub.selected("pip", "What did I just show you?", 103.25, now_continuous=103.25)
+    assert [frame.received_at for frame in chosen] == [100, 101, 103]
+    assert chosen[-1].motion_fraction > chosen[1].motion_fraction
+    assert chosen[1].jpeg == _prepare(patch)[0]
+
+
+@pytest.mark.parametrize("question", ["What changed?", "What passed by?"])
+async def test_temporal_look_delivers_labeled_event_and_actual_latest(
+    small_patch, monkeypatch, question,
+):
+    rid = "robot-01"
+    monkeypatch.setattr("desk_robot.multimodal.time", SimpleNamespace(monotonic=lambda: 102.25))
+    monkeypatch.setattr("desk_robot.multimodal.continuous_monotonic", lambda: 202.25)
+    messages = []
+
+    def record(request):
+        messages.extend(json.loads(request.content)["messages"])
+        reply = {"answer": "A light patch appeared.", "visually_supported": True, "confidence": .9}
+        return httpx.Response(200, json={"message": {"content": json.dumps(reply)}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(record)) as client:
+        scene = OllamaScene(client, url="http://local:11434", model="local-vlm")
+        head = Head()
+        service = MultimodalOrchestrator(config(), {rid: head}, scene, asyncio.Lock())
+        try:
+            before, during = map(_prepare, small_patch)
+            for stamp, prepared in enumerate((before, during, before), start=100):
+                service.hub.offer_prepared(
+                    rid, prepared, float(stamp), source="speech",
+                    received_continuous_at=stamp + 100.0,
+                )
+            receipt = await service.look(rid, question)
+            assert receipt["frames_used"] == 3 and receipt["answer"] == "A light patch appeared."
+            assert receipt["latest_frame_age_ms"] == 250
+            assert receipt["oldest_frame_age_ms"] == 2250
+            assert receipt["oldest_frame_continuous_age_ms"] == 2250
+            assert head.captures == 0
+            (message,) = messages
+            assert [base64.b64decode(s) for s in message["images"]] == [
+                before[0], during[0], before[0],
+            ]
+            assert "intervening" in message["content"] and "latest" in message["content"]
+            current = await service.look(rid, "Where are my keys now?")
+            assert current["frames_used"] == 1 and current["answer"] == VISION_ABSTENTION
+            assert await scene.answer(question, [before[0]] * 3) == VISION_ABSTENTION
+            with pytest.raises(ValueError, match="Real bounded"):
+                await scene.answer("Where are my keys now?", [before[0], during[0], before[0]])
+            with pytest.raises(ValueError, match="Real bounded"):
+                await scene.answer(question, [during[0]] * 4)
+            assert len(messages) == 1
+        finally:
+            await service.close()
 
 
 async def test_voice_vision_tool_gets_real_authenticated_head_frames_without_actuation():
