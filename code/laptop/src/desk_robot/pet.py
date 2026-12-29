@@ -1897,7 +1897,7 @@ class PetController:
         """
         turn_state = self.turn_states.get(robot_id)
         if turn_state is not None:
-            turn_state.on_human_speech_onset()
+            turn_state.interrupt_for_human()
         return await self.finish_interruption(robot_id)
 
     async def finish_interruption(self, robot_id: str) -> PetStatus:

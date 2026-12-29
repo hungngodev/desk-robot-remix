@@ -444,9 +444,9 @@ def register_native_omni_routes(
             pet = getattr(app.state.runtime, "pet", None)
             turn_states = getattr(pet, "turn_states", None)
             turn_state = turn_states.get(robot_id) if isinstance(turn_states, dict) else None
-            on_onset = getattr(turn_state, "on_human_speech_onset", None)
-            if callable(on_onset):
-                on_onset()
+            interrupt = getattr(turn_state, "interrupt_for_human", None)
+            if callable(interrupt):
+                interrupt()
 
         last_heard_map = getattr(app.state, "_last_heard_event_ids", None)
         if not isinstance(last_heard_map, dict):

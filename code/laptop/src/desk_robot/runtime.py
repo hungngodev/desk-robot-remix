@@ -1301,7 +1301,7 @@ class Runtime:
             pet_turn_state = getattr(getattr(self, "pet", None), "turn_states", {}).get(robot_id)
             if pet_turn_state is not None:
                 with report(optional=True):
-                    pet_turn_state.on_human_speech_onset()
+                    pet_turn_state.interrupt_for_human()
         prepare = getattr(visual, "prepare_human_turn", None)
         # The VAD producer is authenticated already. Fence old camera/tool
         # work synchronously BEFORE awaiting slow audio STOP. This does not

@@ -605,6 +605,11 @@ class TurnState:
         self.pending_target = pending
         return onset
 
+    def interrupt_for_human(self) -> None:
+        """Cancel obsolete work without reserving a reply for a signal-only interruption."""
+        self.on_human_speech_onset()
+        self._active_turn_priority = None
+
     def on_tool_reply(self, *, active_target: str | None = None) -> TurnGeneration:
         return self.advance(
             priority=PRIORITY_TOOL_REPLY,

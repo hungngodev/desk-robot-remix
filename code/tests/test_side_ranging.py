@@ -241,12 +241,13 @@ async def test_side_offers_keep_the_packet_receipt_through_storage(
 
     async def delayed_store(robot_id, change):
         nonlocal continuous, turn
-        await store(robot_id, change)
+        stored = await store(robot_id, change)
         if memory.count(robot) == 1:
             if reason == "event_expired_before_admission":
                 continuous += 30
             else:
                 turn += 1  # Same awake timestamp as the packet.
+        return stored
 
     monkeypatch.setattr(pet, "_store_observation", delayed_store)
     try:

@@ -862,6 +862,9 @@ def register_pet_routes(
             raise HTTPException(503, "Model backend unavailable") from exc
         except RuntimeError as exc:
             raise HTTPException(503, "Pet brain turn unavailable") from exc
+        finally:
+            if turn_gen:
+                turn_states[robot_id].finish(turn_gen)
         current_tool_context(owner, robot_id, "Voice brain turn superseded during execution")
         return {
             "robot_id": robot_id,
