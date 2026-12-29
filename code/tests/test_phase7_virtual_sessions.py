@@ -790,20 +790,20 @@ async def test_selected_review_after_forgetting_event(
         rt = app.state.runtime
         chosen, peer, manual = await _seed_s07_review(rt, client, existing)
 
-        async def selection(robot, outcome, remote=False):
+        async def selection(robot, outcome):
             r = await client.post(
                 f"/v1/pet/{robot}/review-selection",
-                json={"outcome_id": outcome.id, "remote_inference": remote},
+                json={"outcome_id": outcome.id},
             )
             assert r.status_code == 200, r.text
             return f"/v1/review/{r.json()['selection_id']}"
 
         local = await selection(_S07_RID, chosen)
-        fictional = await selection(_S07_RID, chosen, True)
+        second_local = await selection(_S07_RID, chosen)
         other = await selection(_S07_PEER, peer)
         diagnostic = await selection(_S07_RID, manual)
         assert (await client.get(local)).status_code == 200
-        assert (await client.get(fictional)).status_code == 200
+        assert (await client.get(second_local)).status_code == 200
         if sealed:
             await _seal_s07_review(rt, client, settings)
         if route == "patch":
@@ -850,7 +850,7 @@ async def test_selected_review_after_forgetting_event(
         assert peer_resp.json()["outcome"]["cue"] == "Peer cue"
         assert manual_resp.json()["outcome"]["cue"] == "Manual diagnostic"
         local_result = await client.get(local)
-        remote_result = await client.get(fictional)
+        second_result = await client.get(second_local)
         # Fresh, explicitly chosen retained diagnostics are different from the old access.
         renewed = await client.post(
             f"/v1/pet/{_S07_RID}/review-selection", json={"outcome_id": chosen.id}
@@ -869,9 +869,9 @@ async def test_selected_review_after_forgetting_event(
             )
         else:
             assert renewed.status_code == 404, renewed.text
-        assert local_result.status_code == remote_result.status_code == 410, (
+        assert local_result.status_code == second_result.status_code == 410, (
             local_result.text,
-            remote_result.text,
+            second_result.text,
         )
 
 
@@ -935,9 +935,8 @@ async def test_outcome_detail_does_not_publish_row_retired_while_waiting(
 
 
 @pytest.mark.parametrize("sealed", [False, True])
-@pytest.mark.parametrize("remote", [False, True])
 async def test_selected_review_does_not_resume_old_snapshot_after_episode_delete(
-    settings, tokens, monkeypatch, sealed, remote
+    settings, tokens, monkeypatch, sealed
 ):
     monkeypatch.setattr(memory_module, "_MAX_DELETED_EPISODE_IDS", 2)
     settings.pet_autostart_enabled = False
@@ -956,7 +955,7 @@ async def test_selected_review_does_not_resume_old_snapshot_after_episode_delete
         chosen, _, _ = await _seed_s07_review(rt, client)
         sel = await client.post(
             f"/v1/pet/{_S07_RID}/review-selection",
-            json={"outcome_id": chosen.id, "remote_inference": remote},
+            json={"outcome_id": chosen.id},
         )
         assert sel.status_code == 200
         path = f"/v1/review/{sel.json()['selection_id']}"
@@ -1015,16 +1014,16 @@ async def test_linked_forget_retires_review_after_http_waiter_leaves(
         )
         await _seal_s07_review(rt, client, settings)
 
-        async def select(robot, outcome, remote=False):
+        async def select(robot, outcome):
             response = await client.post(
                 f"/v1/pet/{robot}/review-selection",
-                json={"outcome_id": outcome.id, "remote_inference": remote},
+                json={"outcome_id": outcome.id},
             )
             assert response.status_code == 200, response.text
             return f"/v1/review/{response.json()['selection_id']}"
 
         local = await select(_S07_RID, blank)
-        remote = await select(_S07_RID, blank, True)
+        second_local = await select(_S07_RID, blank)
         other = await select(_S07_PEER, peer)
         diagnostic = await select(_S07_RID, manual)
         generation = dict(rt.conversation._private_memory_generation)
@@ -1065,7 +1064,7 @@ async def test_linked_forget_retires_review_after_http_waiter_leaves(
             await asyncio.wait_for(app.state._drain_operator_memory_mutations(), 5)
 
         assert (await client.get(local)).status_code == 410
-        assert (await client.get(remote)).status_code == 410
+        assert (await client.get(second_local)).status_code == 410
         assert owned and not pending()
         assert rt.memory_admission.committed_required_count == before_count + 1
         assert rt.conversation._private_memory_generation == {
