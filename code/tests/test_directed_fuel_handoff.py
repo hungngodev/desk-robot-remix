@@ -117,12 +117,14 @@ async def test_directed_model_reentry_projects_fuel_from_each_receipt(
     assert speaker.spoken == [(robot, answer)]
     assert reads == ([1, 2] if read_again else [1])
     original = requests[1]["tool_results"][0]["data"]
+    assert original["source"] == "virtual_read_only_aux_status"
     if initial_fuel:
         assert original["fuel_age_s"] == 0.1875
         assert original["data"]["fuel_gauge"]["soc_centi"] == 5200
 
     received = {entry["call_id"]: entry["data"] for entry in requests[-1]["tool_results"]}
     old = received["first-aux"]
+    assert old["source"] == original["source"]
     assert ("fuel_age_s" in old) is old_current
     assert ("fuel_gauge" in old.get("data", {})) is old_current
     assert old["verified_charging"] is False
@@ -135,6 +137,7 @@ async def test_directed_model_reentry_projects_fuel_from_each_receipt(
     assert look["captured"] is True and look["verified_motion"] is False
     if read_again:
         fresh = received["second-aux"]
+        assert fresh["source"] == "virtual_read_only_aux_status"
         assert fresh["fuel_age_s"] == 0.125
         assert fresh["data"]["fuel_gauge"]["soc_centi"] == 6600
     if initial_fuel:
