@@ -1403,6 +1403,123 @@ async def test_human_vad_during_native_speaker_handoff_cannot_restart_old_tts(
     assert not current.client_is_speaking
 
 
+
+@pytest.mark.parametrize(("votes", "stop_packet"), [
+    ("11111111111", 2),
+    ("01100111111", 4),
+    ("11000000000", None),
+])
+async def test_pinned_silero_window_stops_once_without_losing_opening_pcm(
+    bridge, monkeypatch, votes, stop_packet,
+):
+    """Replay 60 ms arrivals through real Silero voting, installed dispatch and STOP."""
+    import ast
+    from collections import deque
+
+    import numpy as np
+
+    root = ROOT / "upstream/xiaozhi-esp32-server/main/xiaozhi-server"
+    spec = importlib.util.spec_from_file_location(
+        "overlay_onset", ROOT / "laptop/server/install_overlay.py"
+    )
+    overlay = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(overlay)
+
+    def extract(source, name, **bindings):
+        tree = ast.parse(source)
+        tree.body = [node for node in tree.body if getattr(node, "name", None) == name]
+        exec(compile(tree, name, "exec"), bindings)
+        return bindings[name]
+
+    class Receiver:
+        async def receive_audio(self, conn, pcm, voice):
+            heard.append(pcm)
+
+    async def no_voice(conn, voice):
+        pass
+
+    handler = extract(
+        overlay.files(root)["core/handle/receiveAudioHandle.py"], "handleAudioMessage",
+        no_voice_close_connect=no_voice,
+    )
+    vad = extract(
+        (root / "core/providers/vad/silero.py").read_text(), "VADProvider",
+        VADProviderBase=object, np=np, time=time,
+    )
+    probabilities = iter(votes)
+    head = conn("mac-01")
+    bridge.register(head)
+    head.vad = object.__new__(vad)
+    head.vad.vad_threshold, head.vad.vad_threshold_low = 0.5, 0.3
+    head.vad.frame_window_threshold = 3
+    head.vad.silence_threshold_ms = 800
+    head.vad.session = SimpleNamespace(
+        run=lambda _, inputs: (np.array(float(next(probabilities))), inputs["state"]),
+    )
+    head.client_voice_window = deque(maxlen=5)
+    head.client_audio_buffer = bytearray()
+    head.client_have_voice = head.last_is_voice = head.client_aec = False
+    head.client_listen_mode = "realtime"
+    head.client_is_speaking = True
+    head.session_id = "head"
+    head.asr = Receiver()
+    head.clear_queues = lambda: None
+    head.clearSpeakStatus = lambda: setattr(head, "client_is_speaking", False)
+    sent, heard = [], []
+
+    async def send(frame):
+        sent.append((len(heard) + 1, json.loads(frame)))
+
+    async def noop(*args):
+        pass
+
+    head.websocket = SimpleNamespace(send=send)
+    monkeypatch.setitem(sys.modules, "desk_robot_native_omni", SimpleNamespace(
+        route_audio=lambda *_: False, on_barge=noop, preempt_others_for_human=noop,
+    ))
+    frames = [bytes([i]) * 1920 for i in range(6)]
+    for pcm in frames:
+        await handler(head, pcm)
+    assert heard == frames
+    assert sent == ([] if stop_packet is None else [(stop_packet, {
+        "type": "tts", "state": "stop", "session_id": "head",
+        "flush": True, "flush_generation": 1,
+    })])
+    assert bridge.voice_event_cursor == int(stop_packet is not None)
+
+
+def test_idle_silero_confirmation_immediately_owns_one_turn(bridge):
+    from collections import deque
+
+    head = conn("mac-01")
+    head.client_listen_mode = "auto"
+    head.vad = SimpleNamespace(frame_window_threshold=3)
+    head.client_voice_window = deque([True, True, True], maxlen=5)
+    bridge.register(head)
+    assert bridge.observe_idle_human_voice(head, True, bytes(1920))
+    assert not bridge.observe_idle_human_voice(head, True, bytes(1920))
+    assert bridge.voice_turn_generation["mac-01"] == 1
+
+
+@pytest.mark.parametrize("veto", [
+    "device_aec_configured", "device_aec_reference_healthy", "microphone_privacy_muted",
+])
+async def test_windowed_voice_cannot_override_echo_or_privacy_veto(bridge, veto):
+    from collections import deque
+
+    head = conn("mac-01")
+    head.client_is_speaking = True
+    head.client_listen_mode = "realtime"
+    head.vad = SimpleNamespace(frame_window_threshold=3)
+    head.client_voice_window = deque([True, True, True], maxlen=5)
+    setattr(head, veto, veto == "microphone_privacy_muted")
+    bridge.register(head)
+    for _ in range(3):
+        assert not await bridge.interrupt_for_normal_voice(head, True)
+    assert bridge.voice_event_cursor == 0
+    assert not head.client_abort
+
+
 async def test_normal_xiaozhi_realtime_listening_barges_into_its_own_tts(bridge):
     sent, cleared = [], []
 

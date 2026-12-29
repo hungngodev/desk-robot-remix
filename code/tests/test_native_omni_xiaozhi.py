@@ -2219,6 +2219,80 @@ async def test_native_handoff_slow_old_stop_does_not_block_human_fleet_floor(
         module._output_owner = None
 
 
+@pytest.mark.parametrize("release", ["silence", "gap", "new_playback", "echo_fault", "mute"])
+async def test_possible_speech_ducks_only_current_native_pcm_until_release(
+    native, monkeypatch, tmp_path, release,
+):
+    """Exercise the actual mic route, native resampler, main frames and padded tail."""
+    from collections import deque
+
+    module, _ = native
+    head, sent = connection()
+    monkeypatch.setenv("DESK_ROBOT_DEVICE_MAP", json.dumps({"robot-01": head.device_id}))
+    monkeypatch.setenv("DESK_ROBOT_OMNI_ROBOTS", "robot-01")
+    bridge = installed_bridge(monkeypatch, tmp_path)
+    bridge.register(head)
+    session = module.NativeOmniSession(
+        head, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+    )
+    module._sessions[head.device_id] = session
+    session.connected = True
+    session.wire.response_id = "r"
+    head.vad = SimpleNamespace(frame_window_threshold=3)
+    head.client_voice_window = deque(maxlen=5)
+    now = [100.]
+    monkeypatch.setattr(module, "continuous_monotonic", lambda: now[0])
+
+    heard, levels = [], []
+    monkeypatch.setitem(sys.modules, "opuslib_next", SimpleNamespace(
+        Encoder=lambda *_: SimpleNamespace(encode=lambda pcm, _: pcm), APPLICATION_AUDIO="audio",
+    ))
+
+    async def state(kind, generation, *, response_id=None):
+        head.client_is_speaking = kind == "start"
+        if kind == "stop":
+            session.closed = True
+        return True
+
+    async def feed(*votes):
+        head.client_voice_window.extend(votes)
+        pcm = bytes([len(heard) + 1]) * 1920
+        assert not await bridge.interrupt_for_normal_voice(head, False)
+        assert module.route_audio(head, pcm, False)
+        heard.append(pcm)
+
+    async def send(packet, generation, *, response_id=None):
+        levels.append(int.from_bytes(packet[:2], "little", signed=True))
+        if len(levels) == 1:
+            await feed(True)
+        elif len(levels) == 2:
+            if release == "silence":
+                await feed(False, False)
+            elif release == "gap":
+                now[0] += 1.0
+            elif release == "new_playback":
+                assert session._begin_head_playback("r", generation)
+            elif release == "echo_fault":
+                head.device_aec_reference_healthy = False
+            else:
+                head.microphone_privacy_muted = True
+        elif len(levels) == 3:
+            head.device_aec_reference_healthy = True
+            head.microphone_privacy_muted = False
+            await feed(False, True)
+        return True
+
+    session._send_device_state = state
+    session._send_device_opus = send
+    session.outgoing.put_nowait(("r", (8000).to_bytes(2, "little") * (1440 * 3 + 480)))
+    session.outgoing.put_nowait(("r", None))
+    await session._play()
+    assert levels == [8000, 2000, 8000, 2000]
+    assert [session.incoming.get_nowait().pcm16k for _ in heard] == heard
+    assert not sent and not head.client_abort and bridge.voice_event_cursor == 0
+
+
 async def test_native_audio_refused_by_mac_speaker_never_sends_stop_or_records_history(
     native, monkeypatch,
 ):

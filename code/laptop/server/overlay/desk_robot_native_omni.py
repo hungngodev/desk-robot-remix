@@ -732,6 +732,7 @@ class NativeOmniSession:
         self._playback_generation = -1
         self._head_playback_counter = uuid.uuid4().int & 0x7ffffffe
         self._head_playback: HeadPlaybackContext | None = None
+        self._duck_candidate: tuple[HeadPlaybackContext, float, int] | None = None
         self._head_i2s_prefix = I2sTransmissionPrefix()
         # Consent comes from THIS pet's authenticated Mac context. Never
         # persist a microphone transcript unless separately enabled there.
@@ -890,6 +891,16 @@ class NativeOmniSession:
                 pcm, speech, received_at, received_continuous_at, peer_turn=self._peer_turn,
             ))
             self._last_mic_received_at = received_at
+            if captured_at is None and self._head_playback is not None:
+                # Staged pre-roll is for recognition, never a new playback cue.
+                self._duck_candidate = None
+                if not speech and getattr(self.conn, "client_voice_window", None):
+                    import desk_robot_bridge as bridge
+                    if bridge.possible_barge_in(self.conn):
+                        self._duck_candidate = (
+                            self._head_playback, received_continuous_at,
+                            getattr(self.conn, "microphone_privacy_epoch", 0),
+                        )
             self._peer_flush = None  # Even equal-clock PCM is a new input boundary.
         except asyncio.QueueFull:
             # Never quietly drop a block of live speech and then hallucinate
@@ -3331,6 +3342,24 @@ class NativeOmniSession:
             return False
         return self._head_i2s_prefix.accept(committed_ms)
 
+    def _playback_pcm(self, pcm: bytes, generation: int) -> bytes:
+        """Reachy-style early ducking on unsent native PCM, never on encoded packets."""
+        candidate = self._duck_candidate
+        if candidate is None:
+            return pcm
+        import desk_robot_bridge as bridge
+        playback, received, epoch = candidate
+        # Two 32 ms negative votes release the cue. Expire even if the mic
+        # stream stops. No delayed gain callback can affect another reply.
+        now = _preroll_continuous_time()
+        if (self._head_playback is playback and self._head_playback_current(generation)
+                and getattr(self.conn, "microphone_privacy_epoch", 0) == epoch
+                and now is not None and 0 <= now - received <= 0.064
+                and bridge.possible_barge_in(self.conn)):
+            return audioop.mul(pcm, 2, 0.25)
+        self._duck_candidate = None
+        return pcm
+
     async def _play(self) -> None:
         """24k model PCM to the SAME Xiaozhi 16k Opus speaker.
 
@@ -3376,6 +3405,7 @@ class NativeOmniSession:
                 if current_response is not None and generation == self._generation:
                     tail = framer.padded_tail()
                     if tail:
+                        tail = self._playback_pcm(tail, generation)
                         delivered = await self._send_device_opus(
                             encoder.encode(tail, FRAME_SAMPLES), generation,
                             response_id=response_id,
@@ -3480,7 +3510,7 @@ class NativeOmniSession:
             while framer.has_frame() and generation == self._generation:
                 delivered = False
                 if self._audio_response_current(response_id, generation):
-                    frame = framer.pop_frame()
+                    frame = self._playback_pcm(framer.pop_frame(), generation)
                     delivered = await self._send_device_opus(
                         encoder.encode(frame, FRAME_SAMPLES), generation,
                         response_id=response_id,
