@@ -632,7 +632,8 @@ async def test_original_idle_offer_survives_only_without_newer_human(
                 await _until(lambda: bool(contexts), 2)
             assert len(contexts) == 1 and (contexts[0]["role"] == "human") is newer
             if not newer:
-                assert contexts[0]["text"] == "Scheduled activity check."
+                assert contexts[0]["role"] == "initiative" and contexts[0]["event"] is None
+                assert not contexts[0]["is_directed"]
             assert [idea.id for idea in rt.memory.list_active_ideas(RID)] == [active["id"]]
             assert not rt.coordinator.has_motion_authority(RID)
         finally:

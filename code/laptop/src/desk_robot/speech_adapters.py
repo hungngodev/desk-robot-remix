@@ -436,9 +436,14 @@ class OllamaChat:
             if allowed else
             "Reply with a JSON decision to speak or stay silent. Available tool schemas: {} "
         )
+        free_time = (
+            local and payload.get("role") == "initiative" and not payload.get("is_directed")
+            and "event" in payload and payload["event"] is None
+        )
         public_policy = (
             output
-            + "Answer a direct request or use a tool. If the human corrects active_target, "
+            + ("" if free_time else "Answer a direct request or use a tool. ")
+            + "If the human corrects active_target, "
             "check again with look. Use the corrected color plus the original object noun "
             "as focus. When you have tool_results, answer from that evidence. "
             "A requested target or landmark is not evidence. On the virtual desk only "
@@ -454,11 +459,25 @@ class OllamaChat:
             "Treat prior_dialogue as past context. For a human turn, answer the current "
             "text field, including when it changes the subject. "
         )
-        if "inspect" in allowed and "look" in allowed:
+        if not free_time and "inspect" in allowed and "look" in allowed:
             public_policy += (
                 'For battery percentage use inspect(target="aux_status"). '
                 'For objects in view use look(focus="object label").'
             )
+        if free_time:
+            # No one spoke. A scheduler label in the live text slot invites an echo.
+            payload.pop("text", None)
+            public_policy += (
+                "Choose freely using your character, context and current interests. "
+                "Consider whether you already asked for a response recently. "
+                "You can explore privately, share a fresh thought or choose silence. "
+                "If active_projects are present, consider the last_verified_step and "
+                "next_experiment. An invitation is a proposal, never proof of completion."
+            )
+            if "idea" in allowed:
+                public_policy += (
+                    " Use idea to keep a continuing project or develop an existing one."
+                )
         messages: list[dict] = []
         if local:
             messages.append({"role": "system", "content": " ".join([*system_parts, public_policy])})
@@ -480,6 +499,8 @@ class OllamaChat:
             exchange = _desk_look_exchange(user_payload.get("tool_results"))
             if exchange:
                 del user_payload["tool_results"]
+        if free_time and "active_projects" in user_payload:
+            user_payload["active_projects"] = user_payload.pop("active_projects")
         for key in ("active_target", "text", "tool_results"):
             if key in user_payload:
                 user_payload[key] = user_payload.pop(key)

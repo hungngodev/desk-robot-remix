@@ -24,7 +24,7 @@ import unicodedata
 import uuid
 from collections import OrderedDict, deque
 from concurrent.futures import Future
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from threading import Event, Lock
@@ -3135,7 +3135,7 @@ class PetController:
         state.last_activity_decision = "consider"
         change = SceneChange(
             _ACTIVITY_RECONSIDERATION_KIND,
-            "Scheduled activity reconsideration with no new perception",
+            "A free moment with no new event or request.",
             1.0,
         )
         self._speech_robot = robot_id
@@ -3906,6 +3906,16 @@ class PetController:
         memory = sorted(
             selected_memory.values(), key=lambda item: item.observed_at
         )[-6:]
+        prior_remarks = []
+        if scheduled_activity:
+            # Own words can repeat an invitation or reintroduce a paused project.
+            # Give the planner a sense of recent speech without quoting it back.
+            prior_remarks = [
+                item.summary for item in memory
+                if item.kind == "own_utterance" and item.source_robot == robot_id
+                and item.witnessed and not item.operator_edited
+            ]
+            memory = [item for item in memory if item.kind != "own_utterance"]
         # Pure context formatter owns provenance labels and length caps.
         # The existing camera hub owns all transient sensor/tool events.
         # No second model, audio stack or memory database is introduced.
@@ -4049,6 +4059,8 @@ class PetController:
         # separate speech trigger, past memory, or motor permission.
         timeline.extend(activity)
         timeline.extend(continuity)
+        if scheduled_activity:
+            timeline = [row for row in timeline if row.get("channel") != "robot_speech"]
         # This is a consent fence for camera, ASR and tool context ONLY.
         # Physical WROOM events and read-only jobs are independently allowed.
         live_context_used = (
@@ -4063,6 +4075,16 @@ class PetController:
                 relevant_memory[0].event_id if relevant_memory else None
             ),
         )
+        if prior_remarks:
+            unique = {line.casefold() for line in prior_remarks}
+            summary = (
+                f"Recent speech (playback unverified): {len(prior_remarks)} sends, "
+                f"{len(unique)} distinct, "
+                f"{sum(self._is_response_seeking_text(line) for line in prior_remarks)} questions."
+            )
+            recent = " ".join((context.recent, summary)).strip()
+            if len(recent) <= 600:
+                context = replace(context, recent=recent)
         if evidence is not None and self.multimodal is not None:
             def bind_room(rows, interaction):
                 if room_current is None or evidence.room_current is not None:
@@ -5056,7 +5078,7 @@ class PetController:
             role="initiative" if scheduled_activity else "observation",
             priority=PRIORITY_INITIATIVE,
             text=(
-                "Scheduled activity check."
+                change.description
                 if scheduled_activity
                 else f"{change.kind}: {change.description}"
             ),
@@ -5282,7 +5304,7 @@ class PetController:
                 role="initiative" if scheduled_activity else "observation",
                 priority=PRIORITY_INITIATIVE,
                 text=(
-                    "Scheduled activity check."
+                    change.description
                     if scheduled_activity
                     else f"{change.kind}: {change.description}"
                 ),

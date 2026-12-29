@@ -235,8 +235,10 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
     },
     "idea": {
         "description": (
-            "Save, revisit, or retire a short-lived local idea, or promote/update/"
-            "pause/retire a long-lived project."
+            "For a continuing project use op=promote_project with title, summary and "
+            "next_experiment (idea_id optional). Use update_project, pause_project or "
+            "retire_project with project_id for an existing one. "
+            "Only temporary ideas use save, revisit or retire."
         ),
         "parameters": {
             "type": "object",
@@ -419,6 +421,15 @@ def _require_nonblank(args: Mapping[str, object], key: str, label: str) -> None:
         raise ValueError(f"{label} requires non-empty {key}")
 
 
+def requests_project_creation(arguments: Mapping[str, object]) -> bool:
+    """A project-shaped save needs a project receipt, even when sent as a temporary idea."""
+    op = arguments.get("op", "save")
+    fields = ("project_id", "title", "last_verified_step", "next_experiment", "expected_revision")
+    return op == "promote_project" or (
+        op == "save" and any(arguments.get(key) not in (None, "") for key in fields)
+    )
+
+
 def validate_tool_arguments(
     name: ActiveToolName, arguments: Mapping[str, object],
 ) -> dict[str, object]:
@@ -461,6 +472,11 @@ def validate_tool_arguments(
     elif name == "idea":
         op = str(cleaned.get("op") if cleaned.get("op") is not None else "save")
         if op == "save":
+            if requests_project_creation(cleaned):
+                raise ValueError(
+                    "save is temporary only. Nothing stored. Use promote_project with title "
+                    "for a new project or update_project with project_id."
+                )
             _require_nonblank(cleaned, "summary", "idea op='save'")
         elif op in ("revisit", "retire"):
             _require_nonblank(cleaned, "idea_id", f"idea op='{op}'")
@@ -534,6 +550,7 @@ class TurnState:
         self._active_target: TargetReference | None = None
         self._pending_target: tuple[int, TargetReference] | None = None
         self._admitted_target: TargetReference | None = None
+        self._initiative_projects: set[str] = set()
         self._priority: int = PRIORITY_INITIATIVE
         self._active_turn_priority: int | None = None
         self._active_turn_gen: int = 0
@@ -591,6 +608,7 @@ class TurnState:
         if priority != PRIORITY_INITIATIVE:
             self._pending_target = None
         self._admitted_target = None
+        self._initiative_projects.clear()
         self._generation += 1
         if PRIORITY_STOP <= priority <= PRIORITY_INITIATIVE:
             self._last_accepted_generation[priority] = self._generation
@@ -628,7 +646,17 @@ class TurnState:
             if self._priority != PRIORITY_INITIATIVE:
                 self._pending_target = None
             self._admitted_target = None
+            self._initiative_projects.clear()
             self._active_turn_priority = None
+
+    def bind_initiative_projects(self, generation: int, project_ids: Sequence[str]) -> None:
+        if self._generation == generation and self._active_turn_priority == PRIORITY_INITIATIVE:
+            self._initiative_projects.update(project_ids)
+
+    def retire_project_context(self, project_id: str) -> None:
+        """An owner edit supersedes initiative planned from the old revision."""
+        if project_id in self._initiative_projects:
+            self.interrupt_for_human()
 
     def set_active_target(self, generation: int, target: TargetReference | None) -> None:
         """Only the current nonoptional turn can commit conversational context."""

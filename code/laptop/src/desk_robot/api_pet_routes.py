@@ -397,8 +397,17 @@ def register_pet_routes(
     async def update_pet_project(
         robot_id: str, project_id: str, request: ProjectUpdateRequest,
     ):
-        _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
+        active_runtime, active_settings, memory = _resolve_runtime_and_settings(
+            app, runtime, settings,
+        )
         _require_robot(active_settings, memory, robot_id)
+
+        def retire_previous_project() -> None:
+            pet = getattr(active_runtime, "pet", None)
+            turn = getattr(pet, "turn_states", {}).get(robot_id)
+            if turn is not None:
+                turn.retire_project_context(project_id)
+
         reconsider_arg: object = (
             request.reconsider_at
             if "reconsider_at" in request.model_fields_set
@@ -418,7 +427,7 @@ def register_pet_routes(
                     reconsider_at=reconsider_arg,
                 ),
                 robot_id, project_id, request.expected_revision,
-                invalidate=lambda: None, privacy_reads=False,
+                invalidate=retire_previous_project, privacy_reads=False,
             )
         except KeyError as exc:
             raise HTTPException(404, "Project not found") from exc

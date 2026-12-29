@@ -250,14 +250,14 @@ async def test_scheduled_activity_inspection_drops_scheduler_label_from_query(tm
     try:
         change = SceneChange(
             "activity_reconsideration",
-            "Scheduled activity reconsideration with no new perception",
+            "A free moment with no new event or request.",
             1.0,
         )
         turn = InteractionTurn(
             robot_id=robot,
             turn_generation=0,
             role="initiative",
-            text="Scheduled activity check.",
+            text=change.description,
             is_directed=False,
         )
         proactive = ProactiveTurnContext(

@@ -332,19 +332,15 @@ async def test_pickup_context_never_substitutes_a_stock_line(fleet, tmp_path, ki
         core="",
         interaction="Possible upright lift; not confirmed pickup. Chess game unfinished.",
     )
-    change = SceneChange(kind, "Fresh contextual evidence", 1.0)
     scheduled = kind == "activity_reconsideration"
+    change = SceneChange(kind, "A free moment." if scheduled else "Fresh contextual evidence", 1.0)
     try:
         for expected in (None, "Shall we finish that chess game?"):
             turn = InteractionTurn(
                 robot_id=rid,
                 turn_generation=0,
                 role="initiative" if scheduled else "observation",
-                text=(
-                    "Scheduled activity check."
-                    if scheduled
-                    else f"{kind}: Fresh contextual evidence"
-                ),
+                text=change.description if scheduled else f"{kind}: {change.description}",
                 is_directed=False,
             )
             proactive = ProactiveTurnContext(

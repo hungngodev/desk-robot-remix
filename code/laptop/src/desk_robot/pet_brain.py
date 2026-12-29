@@ -57,6 +57,7 @@ from .proactive_brain import (
     proactive_spatial_recall_receipt,
     recall_memory_read,
     redact_context_for_endpoint,
+    requests_project_creation,
 )
 from .sensor_event_contract import (
     DIRECT_INTERACTION_KINDS,
@@ -1759,6 +1760,8 @@ def build_active_tool_registry(
         )
         return {
             "saved": True,
+            "kind": "temporary_idea",
+            "expires_at": saved.expires_at,
             "idea_id": saved.id,
             "state": saved.state,
             "reconsider_at": saved.reconsider_at,
@@ -2320,6 +2323,7 @@ async def run_brain_turn(
         endpoint_url = host.settings.model_endpoint_url
         local_model = is_local_endpoint(endpoint_url)
         executed_tools: set[str] = set()
+        unconfirmed_project_save = False
         seen_call_ids: set[str] = set()
         local_recall_permissions: dict[str, Callable[[], bool]] = {}
         scene_context: SceneCheckpoint | None = None
@@ -2804,6 +2808,8 @@ async def run_brain_turn(
                     return None
                 available = _round_available_tools(allow_tools)
                 model_context = _build_context()
+                if projects := model_context.get("active_projects"):
+                    turn_state.bind_initiative_projects(start_gen, [p["id"] for p in projects])
                 if sighting_current is not None and not _turn_permitted():
                     declined_turn = True
                     return None
@@ -2937,6 +2943,15 @@ async def run_brain_turn(
                     return await _silence(state.last_initiative_suppression, action="tool")
                 raise
             completed_effect = completed_effect or any(map(_completed_tool_effect, results))
+            if any(
+                call.name == "idea" and requests_project_creation(call.arguments)
+                for call in round_calls
+            ):
+                # A corrected call in a later round can establish the missing receipt.
+                unconfirmed_project_save = not any(
+                    res.name == "idea" and res.ok and res.data.get("project_id")
+                    and "created" in res.data for res in results
+                )
             if caller_task is not None and caller_task.cancelling() > prior_cancellations:
                 # The scheduler may have recovered a receipt at the canceled
                 # await boundary. Retire it before propagating caller cancellation.
@@ -3106,6 +3121,11 @@ async def run_brain_turn(
             return await _silence(state.last_initiative_suppression or "model_context_superseded")
 
         speak_text = decision.text.strip()
+        if unconfirmed_project_save and decision.action == "speak":
+            if proactive is not None:
+                state.suppress_initiative("unconfirmed_project_save")
+                return await _silence("unconfirmed_project_save", action="tool")
+            speak_text = "I couldn't verify that the project was saved."
         max_chars = getattr(constraints, "max_utterance_chars", None)
         if speak_text and type(max_chars) is int and max_chars > 0:
             speak_text = speak_text[:max_chars]

@@ -130,14 +130,20 @@ async def test_project_update_and_pause_receipts_are_truthful_to_next_planner(
 @asynccontextmanager
 async def _authorized_project_session(tmp_path, token, model, *, two_pets=False):
     settings = _make_settings(tmp_path, two_pets=two_pets)
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as provider,
+        _project_app(settings, token, provider) as session,
+    ):
+        yield session
+
+
+@asynccontextmanager
+async def _project_app(settings, token, provider):
     settings.pet_autostart_enabled = False
     settings.camera_enabled = False
     runtime = Runtime(settings, speaker=SimulatedSpeaker(confirm_playback=True))
     app = create_app(settings, runtime=runtime)
-    async with (
-        _open_app(app) as (rt, client),
-        httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as provider,
-    ):
+    async with _open_app(app) as (rt, client):
         rt.conversation.chat.client = provider
         auth = {"Authorization": f"Bearer {token}"}
         page = (await client.get("/ui")).raise_for_status()
@@ -444,3 +450,46 @@ async def test_rootless_project_creation_receipts_keep_source_identity_truthful(
         assert before == (len(requests), rt.pet.turn_states["robot-01"].generation)
         assert not rt.conversation.speaker.spoken
         assert await projects() == [other] and await projects("robot-02") == [peer]
+
+
+@pytest.mark.parametrize("case", ["mixed", "retry", "temporary", "missing_root"])
+async def test_temporary_idea_cannot_confirm_a_continuing_project(tmp_path, monkeypatch, case):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    claim = "I've saved the guessing game as a continuing project!"
+    invitation = "Want to pick a color?"
+    project = {"title": "Block game", "next_experiment": "Guess a color"}
+
+    def model(request):
+        context = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        results = context.get("tool_results", [])
+        if not results:
+            args = {"op": "save", "summary": "Guess which block moved.", "context_tags": ["game"]}
+            if case == "missing_root":
+                args = {"op": "promote_project", "idea_id": "missing", **project}
+            elif case != "temporary":
+                args.update(project)
+            return _native_project_calls([args])
+        if case == "retry" and len(results) == 1:
+            assert not results[0]["ok"] and "promote_project" in results[0]["error"]
+            return httpx.Response(200, json={"message": {"content": "", "tool_calls": [{
+                "id": "corrected", "function": {
+                    "name": "idea", "arguments": {"op": "promote_project", **project},
+                },
+            }]}})
+        text = invitation if case == "temporary" else f"{claim} {invitation}"
+        content = json.dumps({"action": "speak", "text": text})
+        return httpx.Response(200, json={"message": {"content": content}})
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, ask, projects):
+        result = await ask("save-blocks", "Please save the game as a continuing project.")
+        first = result["tool_results"][0]
+        assert first["ok"] == (case == "temporary")
+        assert bool(rt.memory.list_active_ideas("robot-01")) == (case == "temporary")
+        assert bool(await projects()) == (case == "retry")
+        assert (claim in result["text"]) == (case == "retry")
+        if case in ("temporary", "retry"):
+            assert invitation in result["text"]
+        else:
+            assert result["text"] == "I couldn't verify that the project was saved."
+        assert rt.conversation.speaker.spoken == [("robot-01", result["text"])]
