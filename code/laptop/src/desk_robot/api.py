@@ -54,7 +54,7 @@ from .config import Settings, api_credentials, secret
 from .controller import OperationError
 from .conversation import Conversation, conversation_turns
 from .operations import bounded_head_reply as _bounded_head_reply
-from .runtime import InputPermissionSaveError, Runtime
+from .runtime import InputPermissionSaveError, Runtime, audio_permission_fields
 from .streamed_ollama import OllamaStreamProviderError
 from .transport import HeadError
 
@@ -1109,6 +1109,7 @@ def create_app(
         camera_enabled: bool | None = None,
         mic_enabled: bool | None = None,
         motion_enabled: bool | None = None,
+        host_audio_cues_enabled: bool | None = None,
     ) -> dict[str, object]:
         active_rt = app.state.runtime
         robot = settings.robot(robot_id)
@@ -1116,19 +1117,21 @@ def create_app(
         await active_rt.apply_owner_permissions(
             robot_id, camera_enabled=camera_enabled, mic_enabled=mic_enabled,
             motion_enabled=motion_enabled,
+            host_audio_cues_enabled=host_audio_cues_enabled,
         )
         media_status = (
             media.status(robot_id, vision_model=settings.local_vision_model)
             if media is not None
             else {
                 "camera_enabled": bool(settings.camera_enabled),
-                "mic_enabled": bool(settings.mic_enabled),
+                **audio_permission_fields(settings),
+                **({"mic_available": None} if settings.mode == "hardware" else {}),
             }
         )
         return {
             "robot_id": robot_id,
             "camera_enabled": bool(settings.camera_enabled),
-            "mic_enabled": bool(settings.mic_enabled),
+            **audio_permission_fields(settings),
             "motion_enabled": bool(robot.motion_enabled),
             "motion_resets_on_restart": True,
             "quiet": bool(active_rt.pet.is_quiet(robot_id)),

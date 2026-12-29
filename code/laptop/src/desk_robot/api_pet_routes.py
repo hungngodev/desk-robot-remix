@@ -36,6 +36,7 @@ from .memory import (
 )
 from .pet_brain import record_feedback_fact
 from .proactive_brain import InteractionTurn
+from .runtime import audio_permission_fields
 from .speech_adapters import ModelDecisionError
 from .streamed_ollama import OllamaStreamProviderError
 
@@ -158,6 +159,7 @@ class PermissionsUpdateRequest(BaseModel):
     camera_enabled: bool | None = None
     mic_enabled: bool | None = None
     motion_enabled: bool | None = None
+    host_audio_cues_enabled: bool | None = None
 
 
 class MediaSourceRequest(BaseModel):
@@ -1091,8 +1093,10 @@ def register_pet_routes(
             "camera_enabled": bool(active_settings.camera_enabled),
             "camera_capture_active": False,
             "camera_available": bool(active_settings.voice_vision_tools_enabled),
-            "mic_enabled": bool(active_settings.mic_enabled),
-            "mic_available": bool(active_settings.mic_enabled),
+            **audio_permission_fields(active_settings),
+            "mic_available": (
+                None if active_settings.mode == "hardware" else bool(active_settings.mic_enabled)
+            ),
             "vision_available": bool(active_settings.local_vision_model.strip()),
             "speech_available": True,
             "typed_chat_available": True,
@@ -1111,7 +1115,7 @@ def register_pet_routes(
         return {
             "robot_id": robot_id,
             "camera_enabled": bool(active_settings.camera_enabled),
-            "mic_enabled": bool(active_settings.mic_enabled),
+            **audio_permission_fields(active_settings),
             "motion_enabled": bool(robot.motion_enabled) if robot is not None else False,
             "motion_resets_on_restart": True,
             "quiet": bool(pet.is_quiet(robot_id)) if pet is not None else False,
@@ -1127,12 +1131,13 @@ def register_pet_routes(
         await active_runtime.apply_owner_permissions(
             robot_id, camera_enabled=request.camera_enabled, mic_enabled=request.mic_enabled,
             motion_enabled=request.motion_enabled,
+            host_audio_cues_enabled=request.host_audio_cues_enabled,
         )
         pet = getattr(active_runtime, "pet", None)
         return {
             "robot_id": robot_id,
             "camera_enabled": bool(active_settings.camera_enabled),
-            "mic_enabled": bool(active_settings.mic_enabled),
+            **audio_permission_fields(active_settings),
             "motion_enabled": bool(robot.motion_enabled) if robot is not None else False,
             "motion_resets_on_restart": True,
             "quiet": bool(pet.is_quiet(robot_id)) if pet is not None else False,

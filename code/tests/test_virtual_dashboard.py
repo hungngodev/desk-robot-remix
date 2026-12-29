@@ -35,7 +35,10 @@ let enabled = true;
 const hardware = scenario === 'hardware';
 const bodyResume = scenario === 'body_resume';
 let petEnabled = true, petGeneration = 1, stateReads = 0, swaps = 0, starts = 0;
-const media = () => ({mic_enabled: enabled, camera_enabled: true});
+const audioField = hardware ? 'host_audio_cues_enabled' : 'mic_enabled';
+const media = () => hardware
+  ? {mic_enabled: null, mic_available: null, host_audio_cues_enabled: enabled, camera_enabled: true}
+  : {mic_enabled: enabled, camera_enabled: true};
 const response = (body, status = 200) => ({ok: status === 200, status, json: async () => body});
 function element(id) {
   if (!elements.has(id)) {
@@ -62,7 +65,8 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
   async fetch(url, options) {
     if (url.endsWith('/state')) {
       if (bodyResume && ++stateReads === 2) return response({}, 503);
-      return response({media: media(), pet_enabled: petEnabled, pet_generation: petGeneration});
+      return response({media: media(), pet_enabled: petEnabled, pet_generation: petGeneration,
+        mac_mic: hardware ? 'unavailable' : null});
     }
     if (url.endsWith('/desk')) return response({
       desk: {objects: bodyResume ? {'red keys': {occluded:false}} : {}, robot: {}, world_epoch:1}
@@ -99,7 +103,9 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
       if (permissionPosts.length % 2) throw new Error('lost response');
       return response({media: permissionPosts.at(-1)});
     }
-    const next = JSON.parse(options.body).mic_enabled;
+    const choice = JSON.parse(options.body);
+    assert.deepEqual(Object.keys(choice), [audioField]);
+    const next = choice[audioField];
     permissionPosts.push(next);
     enabled = next;
     return response({media: media()});
@@ -251,13 +257,26 @@ async def test_authorized_dashboard_labels_mic_permission_not_capture(fleet, tok
         epoch = original.get("mic_epoch", 1)
         listen = await client.post(url + "/listen", headers=headers, json={"mic_epoch": epoch})
         assert listen.status_code == 404
+        hardware = mode == "hardware"
+        audio_field = "host_audio_cues_enabled" if hardware else "mic_enabled"
+        if hardware:
+            assert original["mic_enabled"] is original["mic_available"] is None
+            rejected = await client.post(
+                url + "/permissions", headers=headers, json={"mic_enabled": False},
+            )
+            assert rejected.status_code == 409 and "physical BOOT mute" in rejected.json()["error"]
+            assert fleet.mic_enabled is original[audio_field]
         for index, enabled in enumerate((False, True, False), 1):
             changed = await client.post(
-                url + "/permissions", headers=headers, json={"mic_enabled": enabled},
+                url + "/permissions", headers=headers, json={audio_field: enabled},
             )
             assert changed.status_code == 200
+            assert changed.json()["media"][audio_field] is enabled
             media = (await client.get(url + "/state")).json()["media"]
-            assert media["mic_enabled"] is enabled
+            assert media[audio_field] is enabled
+            if hardware:
+                assert changed.json()["mic_enabled"] is None
+                assert media["mic_enabled"] is media["mic_available"] is None
             assert media["camera_available"] is original["camera_available"]
             if browser:
                 assert media["mic_epoch"] == epoch + index

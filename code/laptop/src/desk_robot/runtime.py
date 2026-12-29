@@ -62,6 +62,13 @@ class InputPermissionSaveError(RuntimeError):
     """A requested input choice could not be saved."""
 
 
+def audio_permission_fields(settings: Settings) -> dict[str, bool | None]:
+    """Report the configured host context policy separately from physical microphone state."""
+    if settings.mode == "hardware":
+        return {"mic_enabled": None, "host_audio_cues_enabled": bool(settings.mic_enabled)}
+    return {"mic_enabled": bool(settings.mic_enabled)}
+
+
 class Runtime:
     _camera_permission_tasks: set[asyncio.Task] | tuple[asyncio.Task, ...] = ()
     _close_task: asyncio.Task | None = None
@@ -579,10 +586,32 @@ class Runtime:
     async def apply_owner_permissions(
         self, robot_id: str, *, camera_enabled: bool | None = None,
         mic_enabled: bool | None = None, motion_enabled: bool | None = None,
+        host_audio_cues_enabled: bool | None = None,
     ) -> None:
         if self._closed:
             raise OperationError("Runtime no longer active")
         robot = self.settings.robot(robot_id)
+        unsupported = None
+        if self.settings.mode == "hardware":
+            if mic_enabled is not None:
+                unsupported = (
+                    "Hardware microphone uses the physical BOOT mute; "
+                    "use host_audio_cues_enabled for host context"
+                )
+                mic_enabled = None
+            else:
+                mic_enabled = host_audio_cues_enabled
+        elif host_audio_cues_enabled is not None:
+            unsupported = (
+                "Host audio cues control is only available for hardware; "
+                "use mic_enabled in simulation"
+            )
+            mic_enabled = False if mic_enabled is False else None
+        if unsupported:
+            # An unsupported field must never grant a new permission. Preserve
+            # supported explicit denials, including urgent motion retirement.
+            camera_enabled = False if camera_enabled is False else None
+            motion_enabled = False if motion_enabled is False else None
         requested = tuple(
             field for field, value in (
                 ("camera_enabled", camera_enabled), ("mic_enabled", mic_enabled),
@@ -610,6 +639,8 @@ class Runtime:
             if not motion_enabled:
                 await self.coordinator.stop_motion_only(robot_id)
         if request_id is None:
+            if unsupported:
+                raise OperationError(unsupported)
             return
 
         def current(field: str) -> bool:
@@ -651,6 +682,8 @@ class Runtime:
             raise OperationError("Input permission request superseded")
         if not receipt.committed:
             raise InputPermissionSaveError("Input permissions could not be saved")
+        if unsupported:
+            raise OperationError(unsupported)
 
     def _camera_permission_revoked(self, _settings) -> None:
         if self._closed:

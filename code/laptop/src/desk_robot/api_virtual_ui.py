@@ -29,6 +29,7 @@ from .config import Settings
 from .controller import OperationError
 from .expression_policy import derive_expression_style
 from .proactive_brain import InteractionTurn
+from .runtime import audio_permission_fields
 from .speech_adapters import ModelDecisionError
 from .streamed_ollama import OllamaStreamProviderError
 
@@ -143,6 +144,7 @@ class _UIPermissionsPayload(BaseModel):
     camera_enabled: bool | None = None
     mic_enabled: bool | None = None
     motion_enabled: bool | None = None
+    host_audio_cues_enabled: bool | None = None
 
 
 class _UIQuietPayload(BaseModel):
@@ -214,6 +216,11 @@ def _render_ui_html(
     safe_csrf = html.escape(csrf_token, quote=True)
     interactive = mode == "simulation" and virtual_interactive
     permission_label = "Mac mic" if interactive else "Host audio cues"
+    audio_permission = "host_audio_cues_enabled" if mode == "hardware" else "mic_enabled"
+    audio_status = (
+        "audioAllowed ? 'allowed' : 'off'" if mode == "hardware"
+        else "st.mac_mic ?? (audioAllowed ? 'allowed' : 'off')"
+    )
     resume_button = (
         '<button id="resumeBtn" type="button" disabled>Resume pet</button>'
         if interactive else ""
@@ -431,10 +438,10 @@ def _render_ui_html(
     document.getElementById('jobLabel').textContent = `job: ${{st.job_state || 'idle'}}`;
     const m = st.media || {{}};
     document.getElementById('sourceSel').value = m.source || 'none';
-    const micOpen = m.mic_enabled;
+    const audioAllowed = m.{audio_permission};
     const pills = [
       ['cam', m.camera_enabled, m.camera_capture_active ? 'capturing' : 'idle'],
-      ['{permission_label}', micOpen, st.mac_mic ?? (micOpen ? 'allowed' : 'off')],
+      ['{permission_label}', audioAllowed, {audio_status}],
       ['motion', st.motion_enabled, st.motion_enabled ? 'on' : 'off'],
       ['quiet', st.quiet, st.quiet ? 'quiet' : 'open'],
       ['vision model', m.vision_available ? null : false,
@@ -641,7 +648,7 @@ def _render_ui_html(
     }});
   }}
   inputControl('camBtn', 'camera_enabled');
-  inputControl('micBtn', 'mic_enabled');
+  inputControl('micBtn', '{audio_permission}');
   document.getElementById('motionBtn').addEventListener('click', () =>
     postJson('/permissions', {{ motion_enabled: !curState.motion_enabled }}).then(refresh));
   document.getElementById('quietBtn').onclick = () => {{
@@ -827,8 +834,8 @@ def register_virtual_ui_routes(
                 "camera_enabled": settings.camera_enabled,
                 "camera_capture_active": False,
                 "camera_available": False,
-                "mic_enabled": settings.mic_enabled,
-                "mic_available": False,
+                **audio_permission_fields(settings),
+                "mic_available": None if settings.mode == "hardware" else False,
                 "vision_available": bool(settings.local_vision_model.strip()),
                 "speech_available": True,
                 "typed_chat_available": True,
@@ -947,6 +954,7 @@ def register_virtual_ui_routes(
             camera_enabled=payload.camera_enabled,
             mic_enabled=payload.mic_enabled,
             motion_enabled=payload.motion_enabled,
+            host_audio_cues_enabled=payload.host_audio_cues_enabled,
         )
 
     @app.post("/ui/api/pet/{robot_id}/quiet")
