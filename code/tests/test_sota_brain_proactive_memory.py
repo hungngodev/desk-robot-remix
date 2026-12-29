@@ -1964,6 +1964,7 @@ async def test_1130_optional_aux_no_fresh_data_runs_second_pass_without_second_i
             tool_results = context.get("tool_results") or []
             assert len(tool_results) == 1
             receipt = tool_results[0]["data"]
+            assert receipt["source"] == "virtual_read_only_aux_status"
             assert receipt["available"] is False
             assert receipt["reason"] == "no_fresh_optional_evidence"
             assert receipt["verified_motion"] is False
