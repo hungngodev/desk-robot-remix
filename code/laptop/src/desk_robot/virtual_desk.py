@@ -1039,7 +1039,8 @@ def _classify_blob(
     max_wrapper_px = 2 * outer_mm * down / (PET_CAMERA_Z_MM - _LIFT_STROKE_MM - outer_mm)
     # Count actual support on each axis rather than accepting the
     # bounding box of a thin, tilted key or a hollow roll of tape.
-    row_support = blob.sum(axis=1).max()
+    rows = blob.sum(axis=1)
+    row_support = rows.max()
     columns = blob.sum(axis=0)
     column_support = columns.max()
     if min(row_support, column_support) > max_wrapper_px:
@@ -1060,11 +1061,18 @@ def _classify_blob(
     ends = max(columns[:quarter].mean(), columns[-quarter:].mean())
     if aspect >= 1.65 and middle <= ends + 0.25 * bh:
         return "key"
-    # Require a solid core and a taper of more than one pixel. At least
-    # one diameter spans the body, allowing one pixel of JPEG loss per end.
+    # A tilted key can taper like a wrapper but has its widest section
+    # off center. A tape roll can lose its visible hole when seen edge-on.
     spans_body = row_support >= bw - 2 or column_support >= bh - 2
     if (spans_body and interior.all() and middle > ends + 1
             and min(bw, bh) + 2 >= min_wrapper_px and max(bw, bh) <= max_wrapper_px):
+        # A convex wrapper has no narrow neck between two wider ends.
+        neck = np.minimum(np.maximum.accumulate(rows), np.maximum.accumulate(rows[::-1])[::-1])
+        if (max(bw, bh) > math.sqrt(3) * min(bw, bh)
+                or (neck - rows).max() > max(2, row_support / 4)
+                or center_row.sum() < 0.8 * row_support
+                or columns[bw // 2] < 0.8 * column_support):
+            return None
         return "candy"
     if area / (bw * bh) >= 0.78 and 0.75 <= aspect <= 1.33:
         return "block"
@@ -1123,7 +1131,16 @@ class HonestDeskVision:
                 & (pixels[:, :, 1] >= glo) & (pixels[:, :, 1] <= ghi)
                 & (pixels[:, :, 2] >= blo) & (pixels[:, :, 2] <= bhi)
             )
-            for x0, y0, x1, y1, area in _connected_blobs(mask):
+            blobs = _connected_blobs(mask)
+            for i, (x0, y0, x1, y1, area) in enumerate(blobs):
+                # A jaw or dock post can split a silhouette. Ignore small
+                # fragments and abstain when neither side dominates.
+                if any(
+                    min(y1, bottom) - max(y0, top) > max(0, left - x1, x0 - right)
+                    for j, (left, top, right, bottom, size) in enumerate(blobs)
+                    if i != j and 2 * size >= area
+                ):
+                    continue
                 if x0 == 0 or y0 == 0 or x1 == mask.shape[1] or y1 == mask.shape[0]:
                     continue  # A clipped block can look like a key.
                 detected_shape = _classify_blob(mask, x0, y0, x1, y1, area)

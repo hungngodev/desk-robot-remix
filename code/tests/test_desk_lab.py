@@ -678,3 +678,30 @@ async def test_partial_rotated_key_can_be_unknown_but_not_a_wrapper_or_roll(yaw)
     world.move_object("red keys", 380, 300)
     detections = await HonestDeskVision().detect(world.render_pet_camera(), "red")
     assert {d.observed_label for d in detections} <= {"red key"}
+
+
+@pytest.mark.parametrize("name,yaw,forward,left", [
+    ("red keys", 910, 230, -42), ("red keys", 1450, 230, -42),
+    ("red keys", 1720, 230, 42), ("red tape", 1180, 230, -42),
+    ("red tape", 1450, 85, 0), ("red tape", 1450, 200, -42),
+    ("red tape", 1450, 230, 42), ("red tape", 1720, 85, 0),
+    ("red tape", 1720, 230, 42),
+    ("red keys", 0, 82, -28), ("red keys", 250, 82, -28),
+    ("red keys", 1500, 165, -28), ("red keys", 3000, 82, -28),
+    ("red tape", 500, 82, 12), ("red tape", 3000, 82, 12),
+])
+async def test_one_obscured_object_cannot_become_two_or_change_kind(name, yaw, forward, left):
+    pytest.importorskip("mujoco")
+    from desk_robot.desk_lab import LabDesk
+
+    world = LabDesk()
+    obj = world.objects[name]
+    world.objects = {name: obj}
+    obj.yaw_mrad = yaw
+    world.move_object(name, world.x_mm + forward, world.y_mm + left)
+    jpeg = world.render_pet_camera()
+    vision = HonestDeskVision()
+    found = await vision.detect(jpeg, "red")
+    assert len(found) <= 1
+    if found:
+        assert found[0].observed_label == ("red key" if name == "red keys" else "red tape")
