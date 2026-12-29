@@ -1139,6 +1139,7 @@ def _make_overlap_test_session(
         microphone_privacy_epoch=privacy_epoch,
         websocket=FakeWs(),
     )
+    bridge.voice_turn_generation.setdefault(device_id, 0)
     bridge.connections[device_id] = conn
     session = native.NativeOmniSession(
         conn,

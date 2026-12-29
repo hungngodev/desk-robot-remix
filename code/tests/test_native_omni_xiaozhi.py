@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from xiaozhi_overlay import installed_bridge
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -87,6 +88,8 @@ def native(monkeypatch):
 
     fake_bridge = SimpleNamespace(
         connections={},
+        voice_turn_generation={"mac-01": 0},
+        BRIDGE_SESSION_ID="fixture-native-bridge",
         robot_for_device=lambda dev: "robot-01" if dev == "mac-01" else None,
         lease_stopping=False, lease_ids=frozenset(), lease_until=0.0,
         speaker_locks=locks,
@@ -4419,13 +4422,11 @@ async def test_native_retired_endpoint_cannot_claim_next_turn(endpoint):
 
 
 @pytest.mark.parametrize("endpoint", ["append", "commit"], indirect=True)
-async def test_native_new_onset_while_submitting_audio(endpoint, monkeypatch):
+async def test_native_new_onset_while_submitting_audio(endpoint, monkeypatch, tmp_path):
     session = endpoint.session
-    monkeypatch.delitem(sys.modules, "desk_robot_bridge")
     monkeypatch.setenv("DESK_ROBOT_DEVICE_MAP", json.dumps({"robot-01": session.device}))
-    import desk_robot_bridge as bridge
-
-    bridge.connections[session.device] = session.conn
+    bridge = installed_bridge(monkeypatch, tmp_path)
+    bridge.register(session.conn)
     if endpoint.mode == "commit":
         await endpoint.deliver(endpoint.ack, endpoint.asr)
     for expected in (False, True):
@@ -4445,6 +4446,24 @@ async def test_native_new_onset_while_submitting_audio(endpoint, monkeypatch):
                     dict(endpoint.asr, item_id="b"))
     assert session._heard_queue.qsize() == session._readonly_queue.qsize() == 1
     assert not session.closed and not endpoint.head
+
+
+def test_missing_native_generation_cannot_publish_as_first_turn(native, monkeypatch, tmp_path):
+    module, _ = native
+    conn, _ = connection()
+    monkeypatch.setenv("DESK_ROBOT_DEVICE_MAP", json.dumps({"robot-01": conn.device_id}))
+    bridge = installed_bridge(monkeypatch, tmp_path)
+    bridge.register(conn)
+    session = module.NativeOmniSession(
+        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1", model="fake", token="p" * 32,
+    )
+    session._live_transcript_enabled = True
+    assert session._voice_turn_generation() == 0
+    bridge.voice_turn_generation.clear()
+    session._accept_heard_transcript({"item_id": "lost", "transcript": "A private question"})
+    assert bridge.current_voice_turn_generations() == {}
+    assert session._voice_turn_generation() is None
+    assert session._heard_queue.empty()
 
 
 def test_native_audio_commit_clock_survives_delayed_asr_queue(native):
@@ -13563,6 +13582,7 @@ def _fleet_read_session(native, identity, device="mac-01"):
     module, bridge = native
     conn, _ = connection()
     conn.session_id, conn.device_id = identity, device
+    bridge.voice_turn_generation.setdefault(device, 0)
     bridge.connections[device] = conn
     session = module.NativeOmniSession(
         conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
@@ -14224,7 +14244,7 @@ async def test_native_battery_at_final_scene_check(
     (200, "age_ms", 0, False), (200, "seq", 0, False),
 ])
 async def test_native_pressure_at_prompt(
-    native_sensor_speech, settings, tokens, monkeypatch, age, missing, scene_ms, fresh,
+    native, native_sensor_speech, settings, tokens, monkeypatch, age, missing, scene_ms, fresh,
 ):
     from contextlib import asynccontextmanager
     from unittest.mock import AsyncMock, Mock
@@ -14239,13 +14259,14 @@ async def test_native_pressure_at_prompt(
     from test_multimodal_api import _signed_tool_headers
 
     make_session, make_http, clock, prompts = native_sensor_speech
+    _, bridge = native
+    bridge.voice_turn_generation["mac-01"] = 7
     robot = "robot-01"
     settings.mode = "hardware"
     settings.robots[0].device_id = "mac-01"
     settings.voice_vision_tools_enabled = True
     settings.voice_memory_tools_enabled = settings.voice_transcript_memory_enabled = False
     path = f"/v1/robots/{robot}/aux"
-    signed = _signed_tool_headers(settings, tokens, robot, path, 7, monkeypatch)
     data = sample()
     data["force"]["boot_id"] = data["proximity"]["boot_id"] = 123
     data.update(bmp280=_bmp(seq=0xffffffff, age_ms=age), climate=_climate(seq=0xffffffff))
@@ -14259,7 +14280,9 @@ async def test_native_pressure_at_prompt(
         ),
         multimodal=SimpleNamespace(hub=hub, _turn_epoch={robot: 3}),
         _voice_turn_generations={robot: 7},
-        voice_events=SimpleNamespace(monitor_ready=True, _event_generation=11),
+        voice_events=SimpleNamespace(
+            monitor_ready=True, _event_generation=11, bridge_session_id=bridge.BRIDGE_SESSION_ID,
+        ),
         pet=SimpleNamespace(
             voice_monitor_ready=True, states={robot: SimpleNamespace(enabled=True)},
             is_quiet=lambda _: False,
@@ -14284,7 +14307,11 @@ async def test_native_pressure_at_prompt(
     with TestClient(create_app(settings, runtime=runtime)) as client:
         async def call_aux(_conn, route, _payload):
             assert route == "aux-status"
-            response = client.get(path, headers=signed)
+            response = client.get(path, headers=_signed_tool_headers(
+                settings, tokens, robot, path, session._voice_turn_generation(), monkeypatch,
+                bridge_session_id=runtime.voice_events.bridge_session_id,
+            ))
+            response.raise_for_status()
             assert response.json()["bmp280"] == data["bmp280"]
             clock[:] = [64.010, 64.010]
             return response.json()
@@ -14583,6 +14610,7 @@ async def test_voice_memory_to_model(native, settings, tokens, tmp_path, monkeyp
     module, bridge = native
     conn, _ = connection()
     bridge.connections["mac-01"] = conn
+    bridge.voice_turn_generation["mac-01"] = 7
     session = module.NativeOmniSession(
         conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1", model="fake", token="p" * 32,
     )
@@ -14608,7 +14636,9 @@ async def test_voice_memory_to_model(native, settings, tokens, tmp_path, monkeyp
         coordinator=SimpleNamespace(robot=settings.robot), memory=memory,
         multimodal=SimpleNamespace(hub=CameraFrameHub([rid]), _turn_epoch={rid: 0}),
         _voice_turn_generations={rid: 7},
-        voice_events=SimpleNamespace(monitor_ready=True, _event_generation=0),
+        voice_events=SimpleNamespace(
+            monitor_ready=True, _event_generation=0, bridge_session_id=bridge.BRIDGE_SESSION_ID,
+        ),
         pet=SimpleNamespace(voice_monitor_ready=True),
         conversation=SimpleNamespace(_private_memory_generation={rid: 7}),
         start=AsyncMock(), close=AsyncMock(),
@@ -14621,7 +14651,9 @@ async def test_voice_memory_to_model(native, settings, tokens, tmp_path, monkeyp
             path = f"/v1/pet/{rid}/voice-context"
             params = {"query": payload["question"], "native_recall_turn": native_recall_turn}
             response = client.get(path, params=params, headers=_signed_tool_headers(
-                settings, tokens, rid, path, 7, monkeypatch, params=params,
+                settings, tokens, rid, path, session._voice_turn_generation(), monkeypatch,
+                params=params,
+                bridge_session_id=runtime.voice_events.bridge_session_id,
             ))
             assert old_turn not in response.text and "native_heard_turn" not in response.text
             response.raise_for_status()

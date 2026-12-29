@@ -99,6 +99,11 @@ def valid_bridge_session_id(value: object) -> bool:
     )
 
 
+def valid_voice_turn_generation(value: object) -> bool:
+    """Generation zero belongs to the first registered turn. Missing is never zero."""
+    return type(value) is int and 0 <= value <= 0x7FFFFFFFFFFFFFFF
+
+
 def tool_receipt_message(
     robot_id: str, device_id: str, bridge_session_id: str, generation: int,
     method: str, path: str, raw_query: str, body_sha256: str,
@@ -119,7 +124,7 @@ def tool_receipt_headers(
     """Sign one request for this actual process and native utterance."""
     if not valid_bridge_session_id(bridge_session_id):
         raise ValueError("Invalid Xiaozhi bridge session")
-    if type(generation) is not int or not 0 <= generation <= 0x7FFFFFFFFFFFFFFF:
+    if not valid_voice_turn_generation(generation):
         raise ValueError("Invalid Xiaozhi tool turn generation")
     # Same-host monotonic domain matches the Mac's freshness verifier.
     issued_us = time.monotonic_ns() // 1000

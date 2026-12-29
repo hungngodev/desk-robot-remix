@@ -33,6 +33,7 @@ def load_overlay(monkeypatch):
         if "desk_robot_bridge" not in sys.modules:
             stub = types.ModuleType("desk_robot_bridge")
             stub.connections = {}
+            stub.voice_turn_generation = {"mac-01": 0}
             stub.robot_for_device = lambda dev: "robot-01" if dev == "mac-01" else None
             stub._connection_ready = True
             monkeypatch.setitem(sys.modules, "desk_robot_bridge", stub)

@@ -34,7 +34,7 @@ from urllib.parse import urlsplit
 import aiohttp
 from aiohttp import web
 from desk_robot_json_strict import loads_strict
-from desk_robot_omni_wire import tool_receipt_headers
+from desk_robot_omni_wire import tool_receipt_headers, valid_voice_turn_generation
 from desk_robot_voice_intents import (
     continuous_clock_supported,
     continuous_monotonic,
@@ -277,9 +277,10 @@ def current_voice_turn_generations() -> dict[str, int]:
     These Xiaozhi source generations are not Mac camera turn counters.
     """
     return {
-        robot_id: voice_turn_generation.get(device, 0)
+        robot_id: generation
         for robot_id, device in device_map().items()
         if device in connections
+        and valid_voice_turn_generation(generation := voice_turn_generation.get(device))
     }
 
 
@@ -660,6 +661,8 @@ def register(conn):
             raise RuntimeError("Duplicate live Xiaozhi device identity")
         if existing is not conn:
             _retire_session_context(conn.device_id)
+            # Reconnects retain the generation advanced when the old socket retired.
+            voice_turn_generation.setdefault(conn.device_id, 0)
         connections[conn.device_id] = conn
 
 
@@ -2177,10 +2180,7 @@ async def forward_unified_turn(
         or "\x00" in device_id
     ):
         raise ValueError("Invalid device_id for unified brain turn")
-    if (
-        type(voice_turn_generation) is not int
-        or not 0 <= voice_turn_generation <= 0x7FFFFFFFFFFFFFFF
-    ):
+    if not valid_voice_turn_generation(voice_turn_generation):
         raise ValueError("Invalid voice_turn_generation for unified brain turn")
     raw_url = _validated_loopback_coordinator_url(base_url)
     auth_token = (

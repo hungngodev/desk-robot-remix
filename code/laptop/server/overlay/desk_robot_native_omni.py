@@ -113,6 +113,7 @@ try:
         I2sTransmissionPrefix,
         OmniDuplexWire,
         coordinator_base_url,
+        valid_voice_turn_generation,
         verify_native_server,
     )
 except ModuleNotFoundError:
@@ -120,6 +121,7 @@ except ModuleNotFoundError:
         I2sTransmissionPrefix,
         OmniDuplexWire,
         coordinator_base_url,
+        valid_voice_turn_generation,
         verify_native_server,
     )
 
@@ -1393,8 +1395,8 @@ class NativeOmniSession:
 
         if getattr(bridge, "connections", {}).get(self.device) is not self.conn:
             return None
-        gen = getattr(bridge, "voice_turn_generation", {}).get(self.device, 0)
-        return gen if type(gen) is int and gen >= 0 else None
+        gen = getattr(bridge, "voice_turn_generation", {}).get(self.device)
+        return gen if valid_voice_turn_generation(gen) else None
 
     def _accept_heard_transcript(self, event: dict) -> None:
         """Queue optional completed ASR without ever blocking mic or Opus."""

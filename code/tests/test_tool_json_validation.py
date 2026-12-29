@@ -80,11 +80,9 @@ def tools(monkeypatch):
         action=action, result=result
     )
     registry.register_function = lambda *args, **kwargs: lambda fn: fn
-    from desk_robot.realtime_omni_protocol import tool_receipt_headers
+    from desk_robot import realtime_omni_protocol as wire
 
-    wire = ModuleType("desk_robot_omni_wire")
-    wire.tool_receipt_headers = tool_receipt_headers
-    wire.coordinator_base_url = lambda: "http://127.0.0.1:8765"
+    monkeypatch.setattr(wire, "coordinator_base_url", lambda: "http://127.0.0.1:8765")
     monkeypatch.setitem(sys.modules, "desk_robot_bridge", bridge)
     monkeypatch.setitem(sys.modules, "plugins_func", ModuleType("plugins_func"))
     monkeypatch.setitem(sys.modules, "plugins_func.register", registry)

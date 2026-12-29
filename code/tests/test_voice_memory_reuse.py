@@ -42,7 +42,8 @@ def test_xiaozhi_memory_tool_calls_only_scoped_readonly_mac_endpoint():
     assert "req_headers = tool_receipt_headers(" in signed_fn
     assert "raw_query" in signed_fn and "body_sha256" in signed_fn
     assert 'receipt_token = os.environ.get("DESK_ROBOT_SPEECH_TOKEN", "")' in bridge
-    assert "bridge.BRIDGE_SESSION_ID" in signed_fn
+    assert 'session = getattr(bridge, "BRIDGE_SESSION_ID", None)' in bridge
+    assert "receipt_token, robot, conn.device_id, session," in signed_fn
     wire = (root / "laptop/src/desk_robot/realtime_omni_protocol.py").read_text()
     assert '"X-Desk-Robot-Tool-Receipt-Signature": signature' in wire
     assert '"desk_robot_memories"' in bridge
@@ -679,13 +680,15 @@ def test_voice_transcript_persists_across_sessions_without_unrelated_recall(
     async def noop():
         pass
 
-    def runtime():
+    def runtime(bridge_session_id):
         return SimpleNamespace(
             coordinator=SimpleNamespace(robot=settings.robot),
             memory=MemoryStore(root, ids),
             multimodal=SimpleNamespace(hub=CameraFrameHub(ids), _turn_epoch={robot.id: 0}),
             _voice_turn_generations={robot.id: 7},
-            voice_events=SimpleNamespace(monitor_ready=True, _event_generation=0),
+            voice_events=SimpleNamespace(
+                monitor_ready=True, _event_generation=0, bridge_session_id=bridge_session_id,
+            ),
             pet=SimpleNamespace(voice_monitor_ready=True),
             conversation=SimpleNamespace(
                 _private_memory_generation=dict.fromkeys(ids, 0),
@@ -694,7 +697,7 @@ def test_voice_transcript_persists_across_sessions_without_unrelated_recall(
         )
 
     robot.device_id = "mac-01"
-    first = runtime()
+    first = runtime("original-bridge")
     with TestClient(create_app(settings, runtime=first)) as client:
         stamp = time.monotonic_ns() // 1000
         heard = client.post(
@@ -711,7 +714,7 @@ def test_voice_transcript_persists_across_sessions_without_unrelated_recall(
         assert heard.json()["episode_persisted"] is True
         assert heard.json()["speaker_identity_verified"] is False
 
-    second = runtime()
+    second = runtime("reopened-bridge")
     assert second.memory is not first.memory
     with TestClient(create_app(settings, runtime=second)) as client:
         startup = client.get(f"/v1/pet/{robot.id}/omni-context", headers=headers)
@@ -721,12 +724,13 @@ def test_voice_transcript_persists_across_sessions_without_unrelated_recall(
         assert "red mug" not in data["instructions"]
         path = f"/v1/pet/{robot.id}/voice-context"
         prior_id = f"omni_{'a'*12}_{'b'*20}"
-        def recall(turn, query):
+        def recall(turn, query, *, source=second):
             params = {"native_recall_turn": turn}
             if query is not None:
                 params["query"] = query
             return client.get(path, params=params, headers=_signed_tool_headers(
                 settings, tokens, robot.id, path, 7, monkeypatch, params=params,
+                bridge_session_id=source.voice_events.bridge_session_id,
             ))
 
         def durably_hear(event_id, turn):
@@ -741,6 +745,8 @@ def test_voice_transcript_persists_across_sessions_without_unrelated_recall(
         current = "a" * 12 + ":0"
         unsigned = client.get(path, headers=headers, params={"native_recall_turn": current})
         assert unsigned.status_code == 409
+        stale = recall(current, "red mug", source=first)
+        assert stale.status_code == 409 and "red mug" not in stale.text
         for query in (None, "red mug"):
             result = recall(current, query)
             assert result.status_code == 200 and not result.json()["matched"]

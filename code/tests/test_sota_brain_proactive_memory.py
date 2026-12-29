@@ -115,6 +115,7 @@ def _sample_native_module(monkeypatch):
     locks: dict[str, asyncio.Lock] = {}
     fake_bridge = SimpleNamespace(
         connections={},
+        voice_turn_generation={"mac-01": 0},
         robot_for_device=lambda dev: "robot-01" if dev == "mac-01" else None,
         lease_stopping=False, lease_ids=frozenset(), lease_until=0.0,
         speaker_locks=locks,

@@ -465,11 +465,9 @@ async def test_vision_provider_failure_reaches_the_registered_look_tool(monkeypa
     reg.ToolType = SimpleNamespace(IOT_CTL=5)
     reg.ActionResponse = lambda action, result=None: SimpleNamespace(action=action, result=result)
     reg.register_function = lambda *args, **kwargs: lambda fn: fn
-    from desk_robot.realtime_omni_protocol import tool_receipt_headers
+    from desk_robot import realtime_omni_protocol as wire
 
-    wire = ModuleType("desk_robot_omni_wire")
-    wire.tool_receipt_headers = tool_receipt_headers
-    wire.coordinator_base_url = lambda: "http://127.0.0.1:8765"
+    monkeypatch.setattr(wire, "coordinator_base_url", lambda: "http://127.0.0.1:8765")
     bridge_mod = ModuleType("desk_robot_bridge")
     bridge_mod.BRIDGE_SESSION_ID = "fixture-bridge-session"
     bridge_mod.connections = {}

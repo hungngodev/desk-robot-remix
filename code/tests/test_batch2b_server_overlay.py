@@ -89,6 +89,7 @@ def bridge_tools(monkeypatch):
     )
     registered = SimpleNamespace(device_id="mac-head-01")
     bridge.connections = {"mac-head-01": registered}
+    bridge.voice_turn_generation = {registered.device_id: 0}
     registry = ModuleType("plugins_func.register")
     registry.Action = SimpleNamespace(REQLLM=3, NONE=1)
     registry.ToolType = SimpleNamespace(IOT_CTL=5)

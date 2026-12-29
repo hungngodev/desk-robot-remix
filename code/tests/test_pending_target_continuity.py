@@ -716,6 +716,7 @@ async def test_pending_prior_correction_cannot_outrank_accepted_current_final_ta
                         body,
                         tool_token=TOOL,
                         speech_token=BRIDGE,
+                        bridge_session_id=rt.voice_events.bridge_session_id,
                         receipt_id="b9" * 16,
                     )
                     b = asyncio.create_task(

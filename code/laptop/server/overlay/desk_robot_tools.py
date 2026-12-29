@@ -19,9 +19,19 @@ except ModuleNotFoundError:
     from desk_robot.json_strict import unique_json_pairs
 
 try:
-    from desk_robot_omni_wire import coordinator_base_url, tool_receipt_headers
+    from desk_robot_omni_wire import (
+        coordinator_base_url,
+        tool_receipt_headers,
+        valid_bridge_session_id,
+        valid_voice_turn_generation,
+    )
 except ModuleNotFoundError:
-    from desk_robot.realtime_omni_protocol import coordinator_base_url, tool_receipt_headers
+    from desk_robot.realtime_omni_protocol import (
+        coordinator_base_url,
+        tool_receipt_headers,
+        valid_bridge_session_id,
+        valid_voice_turn_generation,
+    )
 
 try:
     from desk_robot_voice_intents import continuous_monotonic, elapsed_with_sleep
@@ -475,8 +485,9 @@ async def call(conn, route, payload=None, *, native_recall_turn=None):
     # A slow VLM or job poll belongs to the exact current human utterance.
     # A newer speech_start, AEC barge, or head reconnect invalidates its
     # result even when the Mac completed its HTTP request successfully.
-    generation = getattr(bridge, "voice_turn_generation", {}).get(conn.device_id, 0)
-    if type(generation) is not int or not 0 <= generation <= 0x7fffffffffffffff:
+    session = getattr(bridge, "BRIDGE_SESSION_ID", None)
+    generation = getattr(bridge, "voice_turn_generation", {}).get(conn.device_id)
+    if not valid_bridge_session_id(session) or not valid_voice_turn_generation(generation):
         return {"error": "Robot tool turn identity invalid", "retried": False}
     try:
         coordinator_url = coordinator_base_url()
@@ -519,7 +530,7 @@ async def call(conn, route, payload=None, *, native_recall_turn=None):
                     send_kwargs["content"] = body_bytes
                 body_sha256 = hashlib.sha256(body_bytes).hexdigest()
                 req_headers = tool_receipt_headers(
-                    receipt_token, robot, conn.device_id, bridge.BRIDGE_SESSION_ID,
+                    receipt_token, robot, conn.device_id, session,
                     generation, method, parsed.path, raw_query, body_sha256,
                 )
                 if body_bytes:
@@ -534,12 +545,13 @@ async def call(conn, route, payload=None, *, native_recall_turn=None):
 
     def connection_current():
         return (connections.get(conn.device_id) is conn
-                and robot_for_device(conn.device_id) == robot)
+                and robot_for_device(conn.device_id) == robot
+                and getattr(bridge, "BRIDGE_SESSION_ID", None) == session)
 
     def turn_is_superseded():
+        current = getattr(bridge, "voice_turn_generation", {}).get(conn.device_id)
         return (
-            getattr(bridge, "voice_turn_generation", {}).get(conn.device_id, 0)
-            != generation
+            not valid_voice_turn_generation(current) or current != generation
             # Cancellation can precede the generation update during cleanup.
             or (signal is not None and signal.is_set())
         )

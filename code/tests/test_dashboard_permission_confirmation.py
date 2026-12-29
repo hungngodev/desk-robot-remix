@@ -232,8 +232,9 @@ async def test_permission_confirmation_outlives_display_failure(
                     lock.execute("BEGIN EXCLUSIVE")
                     response = await browser.get(path + "/state")
                     lock.rollback()
-                assert response.status_code == 500
-                states.append({"status": response.status_code, "body": None})
+                assert response.status_code == 503
+                assert response.json() == {"detail": "Local memory unavailable"}
+                states.append({"status": response.status_code, "body": response.json()})
                 return
             response = await browser.get(path + "/state", headers=denied)
             assert response.status_code == (403 if denied else 200)
@@ -260,6 +261,10 @@ async def test_permission_confirmation_outlives_display_failure(
             assert response.status_code == {"storage": 503, "auth": 403}.get(failure, 200)
             if failure:
                 assert saved() == previous
+                if failure == "storage":
+                    assert response.json() == {"detail": "Input permissions could not be saved"}
+                    unchanged = (await browser.get(path + "/state")).raise_for_status().json()
+                    assert unchanged["media"][key] is previous[key]
             else:
                 assert response.json()["media"][key] is next_value
                 assert saved() == {**previous, key: next_value}
@@ -303,6 +308,10 @@ async def test_permission_confirmation_outlives_display_failure(
             await choice(field, False)
             await status(failure=scenario.removeprefix("confirmed_"))
             assert saved()[field] is False
+            if scenario == "confirmed_storage":
+                # Check recovery before the user's next click can overwrite the choice.
+                recovered = (await browser.get(path + "/state")).raise_for_status().json()
+                assert recovered["media"][field] is False
             if scenario != "confirmed_auth":
                 await choice(field, True)
                 await status()

@@ -1279,6 +1279,7 @@ async def test_autonomous_low_battery_dock_and_charge_inhibition_lifecycle(
 ):
     """Qualified low-battery auto-dock covers initial/crossing low, voice deferral, and dock inhibition."""
     import asyncio
+    from unittest.mock import AsyncMock
 
     from desk_robot.dock_ir import dock_beacon_code
     from desk_robot.dock_vision import DockPose
@@ -1471,7 +1472,8 @@ async def test_autonomous_low_battery_dock_and_charge_inhibition_lifecycle(
     rt = Runtime(settings)
     rt.coordinator.heads[robot.id] = head
     rt.pet.heads[robot.id] = head
-    rt.conversation.speaker.interrupt = lambda _robot: asyncio.sleep(0)
+    monitor_lost = AsyncMock(return_value=None)
+    rt.conversation.speaker.monitor_lost = monitor_lost
     settings.mode = "hardware"
     settings.voice_vision_tools_enabled = True
     rt.pet.set_voice_monitor_ready(True)
@@ -1585,6 +1587,7 @@ async def test_autonomous_low_battery_dock_and_charge_inhibition_lifecycle(
     finally:
         state.enabled = False
         await rt.close()
+        monitor_lost.assert_awaited_once_with(robot)
 
 
 async def test_seated_robot_cannot_start_dock_approach_or_consume_permit(settings):
