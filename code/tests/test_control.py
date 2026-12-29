@@ -33,6 +33,7 @@ async def test_slow_pickup_visual_result_expires_without_motion(settings):
     c.multimodal = SimpleNamespace(
         settings=settings,
         stream_owns_camera=lambda _id: True,
+        motion_camera_scope=lambda _: lambda: True,
         status=lambda _id: {"camera_stream_connected": True},
         hub=SimpleNamespace(frames={"robot-01": [SimpleNamespace(
             source="proactive", jpeg=jpeg, received_at=time.monotonic()
@@ -1858,6 +1859,120 @@ async def test_pickup_stream_retires_pending_request(
         assert [f.received_at for f in rig.ring] == [100., 100.5]
 
 
+@pytest.mark.parametrize("stage", ["validation", "inference"])
+@pytest.mark.parametrize("change", ["none", "reboot", "subscription", "owner"])
+async def test_pickup_holds_original_camera_through_detector(
+    connected_motion_camera, stage, change, monkeypatch,
+):
+    from copy import copy
+
+    import desk_robot.controller as control
+
+    rig = connected_motion_camera
+    rig.head._stream_generation = 1
+    entered, resume = asyncio.Event(), asyncio.Event()
+    original_size = control._motion_image_size
+
+    async def validate(*args, **kwargs):
+        entered.set()
+        await resume.wait()
+        return await original_size(*args, **kwargs)
+
+    async def detect(*args):
+        entered.set()
+        await resume.wait()
+        return rig.c.vision.detect.return_value
+
+    if stage == "validation":
+        monkeypatch.setattr(control, "_motion_image_size", validate)
+    else:
+        rig.c.vision.detect.side_effect = detect
+    pickup = rig.observe()
+    try:
+        async with asyncio.timeout(5):
+            await rig.waiting.get()
+            await rig.send(100.75)
+            await entered.wait()
+            if change == "reboot":
+                await rig.send(101., reboot=True)
+            elif change == "subscription":
+                rig.head._stream_generation += 1
+            elif change == "owner":
+                rig.c.multimodal = copy(rig.mm)
+            else:
+                await rig.send(101.)
+            resume.set()
+            if change == "none":
+                assert (await pickup)[1] == 100.75
+            else:
+                with pytest.raises(OperationError, match="camera stalled"):
+                    await pickup
+            assert rig.c.vision.detect.await_count == int(stage == "inference" or change == "none")
+            assert not rig.head.commands
+    finally:
+        resume.set()
+        pickup.cancel()
+        await asyncio.gather(pickup, return_exceptions=True)
+
+
+@pytest.mark.parametrize("connected_motion_camera", [(96, 96)], indirect=True)
+@pytest.mark.parametrize("stage", ["health", "dispatch"])
+@pytest.mark.parametrize("operation", ["pickup", "exploration"])
+async def test_rechecks_camera_before_drive(
+    connected_motion_camera, stage, operation,
+):
+    rig = connected_motion_camera
+    checks = 0
+    send = rig.head.command
+    await send("arm")
+
+    async def health(*args, **kwargs):
+        nonlocal checks
+        checks += 1
+        observed = checks == 2 if operation == "exploration" else rig.c.vision.detect.await_count
+        if stage == "health" and observed:
+            await rig.send(101., reboot=True)
+        return {"armed": True}
+
+    async def command(value, *, dispatch_check):
+        if not value.startswith("drive "):
+            dispatch_check()
+            return await send(value)
+        if stage == "dispatch":
+            await rig.send(101., reboot=True)
+        dispatch_check()
+        raise AssertionError("drive dispatched with a retired camera")
+
+    rig.c._assert_armed_health = health
+    rig.head.supports_dispatch_check = True
+    rig.head.command = command
+    job = Job("live", rig.rid, operation)
+    if operation == "exploration":
+        with pytest.raises(OperationError, match="camera stalled"):
+            await rig.c._explore(job)
+        return
+    rig.c._uses_guarded_body_profile = lambda _: False
+    calibration = SimpleNamespace(
+        image_width=96, image_height=96, min_confidence=.8, turn_sign=1,
+        has_pickup_floor_clearance=lambda: True, grip_open=70, lift_down=80,
+        servo_settle_seconds=0., ground=lambda _: (2, 0), within=lambda _: True,
+        grip_ground_mm=(0, 0), alignment_tolerance_mm=1,
+    )
+    pickup = asyncio.create_task(rig.c._pickup(
+        job, "key", calibration, camera_grant=rig.c._camera_motion_grant(),
+    ))
+    try:
+        async with asyncio.timeout(5):
+            await rig.waiting.get()
+            await rig.send(100.75)
+            with pytest.raises(OperationError, match="camera stalled"):
+                await pickup
+        assert rig.head.commands == ["arm", "grip 70", "lift 80"]
+    finally:
+        pickup.cancel()
+        await asyncio.gather(pickup, return_exceptions=True)
+
+
 @pytest.mark.parametrize("connected_motion_camera", [(96, 96)], indirect=True)
 async def test_exploration_stream_waits_for_proactive_frame_after_stop(
     connected_motion_camera, monkeypatch,
@@ -1914,6 +2029,7 @@ async def test_hardware_pickup_consumes_distinct_stream_frames_not_snapshot(sett
     c.multimodal = SimpleNamespace(
         settings=settings,
         stream_owns_camera=lambda _id: True,
+        motion_camera_scope=lambda _: lambda: True,
         status=lambda _id: {"camera_stream_connected": True},
         hub=SimpleNamespace(frames={"robot-01": [SimpleNamespace(
             source="proactive", jpeg=jpeg, received_at=time.monotonic()
@@ -1950,6 +2066,7 @@ async def test_hardware_pickup_cannot_use_camera_frame_after_consent_revoke(sett
     c.multimodal = SimpleNamespace(
         settings=settings,
         stream_owns_camera=lambda _id: True,
+        motion_camera_scope=lambda _: lambda: True,
         status=lambda _id: {"camera_stream_connected": True},
         hub=SimpleNamespace(frames={"robot-01": [SimpleNamespace(
             source="proactive", jpeg=jpeg, received_at=time.monotonic()
@@ -2007,6 +2124,7 @@ async def test_hardware_exploration_camera_grant_checked_after_health_await(
     c.multimodal = SimpleNamespace(
         settings=settings,
         stream_owns_camera=lambda _robot_id: True,
+        motion_camera_scope=lambda _: lambda: True,
         status=lambda _robot_id: {"camera_stream_connected": True},
         hub=SimpleNamespace(frames={"robot-01": [SimpleNamespace(
             source="proactive", jpeg=jpeg, received_at=time.monotonic()
@@ -2059,6 +2177,7 @@ async def test_hardware_exploration_uses_live_hub_frames_not_individual_snapshot
     c.multimodal = SimpleNamespace(
         settings=settings,
         stream_owns_camera=lambda _robot_id: True,
+        motion_camera_scope=lambda _: lambda: True,
         status=lambda _robot_id: {"camera_stream_connected": True},
         hub=SimpleNamespace(frames={"robot-01": frames}),
         wait_for_motion_frame=no_new_frame,
@@ -2091,6 +2210,7 @@ async def test_hardware_exploration_rejects_stale_stream_receipt_before_drive(se
     c.multimodal = SimpleNamespace(
         settings=settings,
         stream_owns_camera=lambda _robot_id: True,
+        motion_camera_scope=lambda _: lambda: True,
         status=lambda _robot_id: {"camera_stream_connected": True},
         hub=SimpleNamespace(frames={"robot-01": frames}),
         wait_for_motion_frame=stale_stream,
@@ -2117,6 +2237,7 @@ async def test_hardware_exploration_rejects_reconnecting_camera_task(settings):
     c.multimodal = SimpleNamespace(
         settings=settings,
         stream_owns_camera=lambda _robot_id: True,
+        motion_camera_scope=lambda _: lambda: True,
         status=lambda _robot_id: {"camera_stream_connected": False},
         hub=SimpleNamespace(frames={"robot-01": [SimpleNamespace(
             source="proactive", jpeg=jpeg, received_at=time.monotonic()
@@ -2857,6 +2978,7 @@ async def test_tactile_pickup_fleet_owner_covers_contact_release_and_halt(
     c.multimodal = SimpleNamespace(
         settings=settings,
         stream_owns_camera=lambda _id: True,
+        motion_camera_scope=lambda _: lambda: True,
         status=lambda _id: {"camera_stream_connected": True},
         hub=SimpleNamespace(frames={head.id: frames}),
         wait_for_motion_frame=wait_for_frame,
@@ -3357,6 +3479,7 @@ async def test_pickup_calibration_identity_and_whitespace_validation(settings, t
     c.multimodal = SimpleNamespace(
         settings=settings,
         stream_owns_camera=lambda _id: True,
+        motion_camera_scope=lambda _: lambda: True,
         status=lambda _id: {"camera_stream_connected": True},
         hub=SimpleNamespace(frames={"robot-01": []}),
     )
@@ -3461,6 +3584,7 @@ async def test_hardware_guarded_pickup_rejects_lateral_or_rear_target_before_gri
     c.multimodal = SimpleNamespace(
         settings=settings,
         stream_owns_camera=lambda _id: True,
+        motion_camera_scope=lambda _: lambda: True,
         status=lambda _id: {"camera_stream_connected": True},
         hub=SimpleNamespace(frames={"robot-01": frames}),
         wait_for_motion_frame=wait_for_frame,
@@ -3811,6 +3935,7 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
     c.multimodal = SimpleNamespace(
         settings=settings,
         stream_owns_camera=lambda _id: True,
+        motion_camera_scope=lambda _: lambda: True,
         status=lambda _id: {"camera_stream_connected": True},
         hub=SimpleNamespace(frames={"robot-01": frames}),
         wait_for_motion_frame=wait_for_frame,
@@ -3950,6 +4075,7 @@ async def test_hardware_pickup_fails_promptly_on_slip_during_lift_and_hold(
     c.multimodal = SimpleNamespace(
         settings=settings,
         stream_owns_camera=lambda _id: True,
+        motion_camera_scope=lambda _: lambda: True,
         status=lambda _id: {"camera_stream_connected": True},
         hub=SimpleNamespace(frames={"robot-01": frames}),
         wait_for_motion_frame=wait_for_frame,

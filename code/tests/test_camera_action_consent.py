@@ -73,6 +73,7 @@ async def test_pickup_revocation_during_observe_never_grasps(
     head.commands.clear()
     controller.multimodal = SimpleNamespace(
         stream_owns_camera=lambda robot_id: True,
+        motion_camera_scope=lambda _: lambda: True,
         status=lambda robot_id: {"camera_stream_connected": True},
     )
 
@@ -156,6 +157,7 @@ async def test_pickup_revocation_before_detector_dispatch(settings, monkeypatch,
     )
     controller.multimodal = SimpleNamespace(
         stream_owns_camera=lambda robot_id: True,
+        motion_camera_scope=lambda _: lambda: True,
         status=lambda robot_id: {"camera_stream_connected": True},
         hub=SimpleNamespace(frames={"robot-01": [frame]}),
     )

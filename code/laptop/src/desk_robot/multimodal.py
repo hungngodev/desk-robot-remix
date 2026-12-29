@@ -1926,17 +1926,34 @@ class MultimodalOrchestrator:
                 delivered_generation = self.hub._generation[robot_id]
                 yield frame
 
+    def motion_camera_scope(self, robot_id: str) -> Callable[[], bool]:
+        """Bind motion evidence to this stream subscription, independent of speech turns."""
+        self._sync_camera_boot(robot_id)
+        scope = self._camera_scope(
+            robot_id, consent_generation=self._camera_grants[robot_id], include_connection=True,
+        )
+        head = self.heads[robot_id]
+        worker = self._stream_tasks.get(robot_id)
+        subscription = getattr(head, "_stream_generation", None)
+
+        def current() -> bool:
+            if (self.heads.get(robot_id) is not head
+                    or self._stream_tasks.get(robot_id) is not worker
+                    or not self.stream_owns_camera(robot_id)
+                    or not getattr(head, "_stream_connected", False)
+                    or getattr(head, "_stream_generation", None) != subscription):
+                return False
+            self._sync_camera_boot(robot_id)
+            return self._camera_scope_current(robot_id, scope)
+
+        return current
+
     async def wait_for_motion_frame(
         self, robot_id: str, after: float, *, sources: tuple[str, ...], timeout_s: float,
     ) -> CameraEvidence | None:
         """Wait for one private receipt on the current camera lease."""
-        scope = self._camera_scope(
-            robot_id, consent_generation=self._camera_grants[robot_id], include_connection=True,
-        )
-        if (not self._camera_scope_current(robot_id, scope)
-                or not self.stream_owns_camera(robot_id)
-                or not getattr(self.heads[robot_id], "_stream_connected", False)
-                or robot_id in self._motion_requests):
+        current = self.motion_camera_scope(robot_id)
+        if not current() or robot_id in self._motion_requests:
             return None
 
         metrics = self._metrics[robot_id]
@@ -1948,7 +1965,7 @@ class MultimodalOrchestrator:
                 request.reply, seconds=timeout_s, timeout_message="Motion frame timeout",
             )
             # A new boot or consent grant can race a completed future.
-            return frame if self._camera_scope_current(robot_id, scope) else None
+            return frame if current() else None
         except TimeoutError as exc:
             no_packets = metrics["stream_frames_received"] == before
             raise TimeoutError("no packets" if no_packets else "no eligible frame") from exc

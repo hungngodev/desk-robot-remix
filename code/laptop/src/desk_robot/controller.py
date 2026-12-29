@@ -1818,6 +1818,35 @@ class Coordinator:
             self.permits.pop(robot_id, None)
             return None
 
+    def _motion_camera_guard(
+        self, robot_id: str, grant: int | None, *, operation: Literal["pickup", "exploration"],
+    ) -> Callable[[], None]:
+        """A replacement camera cannot validate the previous owner's observations."""
+        if self.settings.mode != "hardware":
+            return lambda: None
+        media = self.multimodal
+        unavailable = f"Hardware {operation} requires connected live XIAO camera stream"
+        if media is None:
+            raise OperationError(unavailable)
+        current = media.motion_camera_scope(robot_id)
+
+        def require_current() -> None:
+            if operation == "exploration" and (
+                not self.settings.voice_vision_tools_enabled
+                or self.settings.camera_consent_generation != grant
+            ):
+                raise OperationError("Hardware exploration camera consent revoked")
+            self._require_camera_motion_grant(grant)
+            if (not self.settings.voice_vision_tools_enabled
+                    or not media.stream_owns_camera(robot_id)
+                    or not media.status(robot_id)["camera_stream_connected"]):
+                raise OperationError(unavailable)
+            if self.multimodal is not media or not current():
+                raise OperationError(f"Live {operation} camera stalled (source changed)")
+
+        require_current()
+        return require_current
+
     async def _explore(self, job: Job) -> dict:
         head = self.heads[job.robot_id]
         last_live_frame_at = float("-inf")
@@ -1826,13 +1855,9 @@ class Coordinator:
             if self.settings.mode == "hardware" else None
         )
 
-        def require_camera_grant() -> None:
-            # Revoking and immediately regranting consent must not revive
-            # a camera-based motion job started under the old grant.
-            if (camera_grant is not None
-                    and (not self.settings.voice_vision_tools_enabled
-                         or self.settings.camera_consent_generation != camera_grant)):
-                raise OperationError("Hardware exploration camera consent revoked")
+        require_camera = self._motion_camera_guard(
+            job.robot_id, camera_grant, operation="exploration",
+        )
 
         def require_motion_authority() -> None:
             if job.id in self.jobs and job.state != "running":
@@ -1847,38 +1872,19 @@ class Coordinator:
             if self.dock_inhibited(job.robot_id):
                 raise OperationError("Exploration halted: robot seated or powered on dock")
 
-        async def observe_camera() -> None:
+        async def observe_camera() -> Callable[[], None]:
             nonlocal last_live_frame_at
-            require_camera_grant()
+            require_camera()
             if self.settings.mode == "hardware":
                 # Hardware exploration MUST consume a genuinely NEW
                 # authenticated XIAO frame from the one Mac MJPEG owner.
                 # A successful but stale snapshot is not motion evidence.
-                media = self.multimodal
-                if (media is None
-                        or not media.settings.voice_vision_tools_enabled
-                        or not media.stream_owns_camera(job.robot_id)
-                        or not media.status(job.robot_id)["camera_stream_connected"]):
-                    # A reconnecting worker is NOT a live camera socket,
-                    # even if its asyncio task has not exited.
-                    raise OperationError(
-                        "Hardware exploration requires connected live XIAO camera stream"
-                    )
-
                 frame = await _motion_frame(
-                    media, job.robot_id, last_live_frame_at, operation="exploration",
+                    self.multimodal, job.robot_id, last_live_frame_at, operation="exploration",
                 )
-                require_camera_grant()
+                require_camera()
                 if frame is None:
                     raise OperationError("Live exploration camera stalled")
-                if (self.multimodal is not media or not media.stream_owns_camera(job.robot_id)
-                        or not media.settings.voice_vision_tools_enabled
-                        or not media.status(job.robot_id)["camera_stream_connected"]):
-                    # Connection can drop during frame preparation. A
-                    # recently cached receipt cannot certify a live stream.
-                    raise OperationError(
-                        "Hardware exploration camera frame expired or disconnected"
-                    )
                 last_live_frame_at = frame.received_at
                 last_live_frame_cont = getattr(frame, "received_continuous_at", None)
                 jpeg = frame.jpeg
@@ -1901,33 +1907,34 @@ class Coordinator:
                 raise OperationError("Exploration camera returned invalid JPEG") from exc
             if not 80 <= width <= 2048 or not 80 <= height <= 1536:
                 raise OperationError("Exploration camera returned invalid JPEG dimensions")
-            require_camera_grant()
-            if camera_grant is not None and (
-                _stamp_age_s(ClockStamp(last_live_frame_at, last_live_frame_cont)) > 1.0
-                or self.multimodal is not media
-                or not media.stream_owns_camera(job.robot_id)
-                or not media.status(job.robot_id)["camera_stream_connected"]
-            ):
-                raise OperationError("Exploration camera expired during JPEG validation")
+            stamp = ClockStamp(last_live_frame_at, last_live_frame_cont)
+
+            def require_fresh() -> None:
+                require_camera()
+                if camera_grant is not None and _stamp_age_s(stamp) > 1.0:
+                    raise OperationError("Exploration camera observation expired")
+
+            require_fresh()
+            return require_fresh
 
         steps = 0
         # This loop persists until a stop, quiet mode, failure, or disconnect.
         # There is no unbounded drive: every track movement expires after 100ms.
         while True:
             require_motion_authority()
-            require_camera_grant()
+            require_camera()
             await self._health_for_job(job, require_front_clearance=True)
             # The reused Sense camera source must be alive before and after
             # each short pulse; an image does not by itself prove a clear path.
-            await observe_camera()
+            require_fresh = await observe_camera()
             # A camera request can hang while a local cliff, touch or IMU
             # fault disarms WROOM. Never drive from a pre-camera verdict.
             await self._health_for_job(job, require_front_clearance=True)
             # A voice edge or operator revocation may arrive while health IO
             # is suspended, before the separate asynchronous STOP task runs.
             require_motion_authority()
-            require_camera_grant()
-            await self._motion_command(job, "drive 20 20 100")
+            require_fresh()
+            await self._motion_command(job, "drive 20 20 100", dispatch_check=require_fresh)
             await asyncio.sleep(0.12)
             await _bounded_pulse_stop(head, job.robot_id)
             if camera_grant is not None:
@@ -2417,8 +2424,8 @@ class Coordinator:
                 raise OperationError(
                     "Real pickup requires measured calibration bound to this robot and head device"
                 )
-            self._pickup_live_media(robot_id)
         camera_grant = self._camera_motion_grant()
+        self._motion_camera_guard(robot_id, camera_grant, operation="pickup")
         return self._submit(
             robot_id, "pickup",
             lambda job: self._pickup(
@@ -2436,18 +2443,6 @@ class Coordinator:
         calibration = await asyncio.to_thread(self._load_pickup_calibration, robot_id, target)
         return self._submit_pickup(robot_id, target, calibration)
 
-    def _pickup_live_media(
-        self, robot_id: str, camera_grant: int | None = None,
-    ):
-        """Never let hardware grasp use a stale or privately disabled camera."""
-        self._require_camera_motion_grant(camera_grant)
-        media = self.multimodal
-        if (media is None or not self.settings.voice_vision_tools_enabled
-                or not media.stream_owns_camera(robot_id)
-                or not media.status(robot_id)["camera_stream_connected"]):
-            raise OperationError("Hardware pickup requires connected live XIAO camera stream")
-        return media
-
     async def _observe(
         self, robot_id: str, target: str, c: Calibration,
         *, after: float = float("-inf"),
@@ -2456,10 +2451,10 @@ class Coordinator:
         if self.settings.mode == "hardware":
             # Grasp must share the SAME authenticated pushed XIAO MJPEG feed
             # as exploration and voice, never fall back to /api/camera.jpg.
-            media = self._pickup_live_media(robot_id, camera_grant)
-
-            frame = await _motion_frame(media, robot_id, after, operation="pickup")
-            if self._pickup_live_media(robot_id, camera_grant) is not media or frame is None:
+            require_camera = self._motion_camera_guard(robot_id, camera_grant, operation="pickup")
+            frame = await _motion_frame(self.multimodal, robot_id, after, operation="pickup")
+            require_camera()
+            if frame is None:
                 raise OperationError("Live pickup camera stalled")
             jpeg = frame.jpeg
             jpeg_received_at = frame.received_at
@@ -2480,13 +2475,13 @@ class Coordinator:
         if size != (c.image_width, c.image_height):
             raise OperationError("Camera resolution differs from measured calibration")
         if self.settings.mode == "hardware":
-            self._pickup_live_media(robot_id, camera_grant)
+            require_camera()
             if _stamp_age_s(ClockStamp(jpeg_received_at, jpeg_received_cont)) > 2.0:
                 raise OperationError("Pickup visual evidence expired during JPEG validation")
         async def detect_current() -> list[Detection]:
             # The queued inference may start after the operator opts out.
             if self.settings.mode == "hardware":
-                self._pickup_live_media(robot_id, camera_grant)
+                require_camera()
             return await self.vision.detect(jpeg, target)
 
 
@@ -2494,15 +2489,15 @@ class Coordinator:
             detect_current(), seconds=15.0,
             timeout_message="Pickup vision inference timeout",
         )
+        if self.settings.mode == "hardware":
+            require_camera()
+            if _stamp_age_s(ClockStamp(jpeg_received_at, jpeg_received_cont)) > 2.0:
+                raise OperationError("Pickup visual evidence expired during inference")
         _, detection = select_unique_detection(
             results, target, c.image_width, c.image_height, c.min_confidence,
         )
         if detection is None:
             raise OperationError("Lost or ambiguous target; stop and request operator intervention")
-        if self.settings.mode == "hardware":
-            self._pickup_live_media(robot_id, camera_grant)
-            if _stamp_age_s(ClockStamp(jpeg_received_at, jpeg_received_cont)) > 2.0:
-                raise OperationError("Pickup visual evidence expired during inference")
         return detection, jpeg_received_at
 
     async def _pickup(
@@ -2510,19 +2505,23 @@ class Coordinator:
         *, camera_grant: int | None = None,
     ) -> dict:
         head = self.heads[job.robot_id]
-        if self.settings.mode == "hardware":
-            # A missing camera must stop BEFORE jaw or lift preposition.
-            self._pickup_live_media(job.robot_id, camera_grant)
-            if not c.has_pickup_floor_clearance():
-                raise OperationError("Real pickup requires measured positive floor clearance")
+        # The pickup compares multiple views across the grasp, lift and placement.
+        # Bind all of them to the same camera before any jaw preposition.
+        require_camera = self._motion_camera_guard(
+            job.robot_id, camera_grant, operation="pickup",
+        )
+        if self.settings.mode == "hardware" and not c.has_pickup_floor_clearance():
+            raise OperationError("Real pickup requires measured positive floor clearance")
         last_live_frame_at = float("-inf")
 
         async def observe() -> tuple[Detection, float]:
             nonlocal last_live_frame_at
+            require_camera()
             result = await self._observe(
                 job.robot_id, target, c, after=last_live_frame_at,
                 camera_grant=camera_grant,
             )
+            require_camera()
             last_live_frame_at = result[1]
             return result
 
@@ -2535,15 +2534,20 @@ class Coordinator:
         async def send_command(
             command: str, *, dispatch_check: Callable[[], None] | None = None,
         ) -> None:
+            def check() -> None:
+                require_camera()
+                if dispatch_check is not None:
+                    dispatch_check()
+
             await _bounded_head_reply(
-                self._motion_command(job, command, dispatch_check=dispatch_check),
+                self._motion_command(job, command, dispatch_check=check),
                 seconds=2.5,
                 timeout_message="Pickup command acknowledgement timed out",
             )
 
         def require_fresh_observation() -> None:
             if self.settings.mode == "hardware":
-                self._pickup_live_media(job.robot_id, camera_grant)
+                require_camera()
                 if not 0 <= time.monotonic() - last_live_frame_at <= 2.0:
                     raise OperationError("Pickup visual evidence expired after health check")
 
@@ -2564,7 +2568,7 @@ class Coordinator:
                 )
         async def grasp_health() -> dict:
             body = await self._health_for_job(job)
-            self._pickup_live_media(job.robot_id, camera_grant)
+            require_camera()
             servo = body.get("servo")
             if not isinstance(servo, dict) or type(servo.get("settled")) is not bool:
                 raise OperationError("Pickup requires WROOM commanded servo telemetry")
@@ -2577,7 +2581,7 @@ class Coordinator:
             hold_check: Callable[[], Awaitable[None]] | None = None,
         ) -> None:
             body = await self._health_for_job(job)
-            self._pickup_live_media(job.robot_id, camera_grant)
+            require_camera()
             if "servo" not in body and not self._uses_guarded_body_profile(job.robot_id):
                 return
             prefetched = [body]
@@ -2649,8 +2653,8 @@ class Coordinator:
             if (self.settings.mode == "hardware"
                     and time.monotonic() - visual_received_at > 2.0):
                 raise OperationError("Pickup visual evidence expired before movement")
-            self._require_camera_motion_grant(camera_grant)
-            await send_command(command)  # exactly once: an uncertain ACK is a failure
+            require_camera()
+            await send_command(command, dispatch_check=require_fresh_observation)
             await asyncio.sleep(0.12)
             await _bounded_pulse_stop(head, job.robot_id)
             fence_observation()
@@ -2679,7 +2683,9 @@ class Coordinator:
             self._require_camera_motion_grant(camera_grant)
             tactile = await guarded_grasp(
                 head, c, robot_id=job.robot_id, health=grasp_health,
-                send_command=lambda command: self._motion_command(job, command),
+                send_command=lambda command: self._motion_command(
+                    job, command, dispatch_check=require_camera,
+                ),
                 hold_lease=hold_lease,
             )
             self._require_job_motion(job)
@@ -2727,6 +2733,7 @@ class Coordinator:
             await self._health_for_job(job)
             detection, _ = await observe()
             await check_hold()
+            require_camera()
             px, py = detection.center
             if not (a <= px <= x and b <= py <= y):
                 raise OperationError(
@@ -2770,6 +2777,7 @@ class Coordinator:
         fence_observation()
         lowered, _ = await observe()
         await check_hold()
+        require_camera()
         lowered_ground = c.ground(lowered.center)
         if (
             not c.within(lowered_ground)
