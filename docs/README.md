@@ -14,6 +14,8 @@ One complete expressive desk pet first (camera, speech, OLED eyes, tracks, lifti
 
 Preserved non-prose assets: [hardware/full-feature-plan.json](hardware/full-feature-plan.json) (component allocation), [hardware/wiring.md](hardware/wiring.md) (pin/bus/power wiring reference), [records/physical-trials.csv](records/physical-trials.csv) (physical trial ledger), `cad/` (meshes/STL/3MF/renders/reviews), `licenses/`.
 
+[Try the 3D desk](../code/README.md#inspect-the-3d-desk) · [Check the first-unit cart](hardware/pip-cart.md) · [Pair a Sense](../code/README.md#pair-and-start-one-physical-pip)
+
 ## Quickstart
 
 All Python commands run from `code/`:

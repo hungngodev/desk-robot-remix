@@ -778,6 +778,7 @@ def _build_parser() -> argparse.ArgumentParser:
     launch.add_argument("--host", default="127.0.0.1")
     launch.add_argument("--port", type=int, default=8765)
     launch.add_argument("--memory-dir", type=Path, default=None)
+    launch.add_argument("--world", choices=("desk", "mujoco"), help="Virtual sensor backend")
     launch.add_argument("--no-browser", action="store_true")
     launch.add_argument("--check-only", action="store_true")
     launch.add_argument("--start-ollama", action="store_true")
@@ -1060,6 +1061,12 @@ def _launch_virtual_pet(
         raise ValueError(
             "launch requires a virtual interactive simulation profile; use serve for other profiles"
         )
+    if args.world is not None:
+        settings.virtual_world = args.world
+    world = Runtime.virtual_desk_type(settings)
+    if args.check_only and settings.virtual_world == "mujoco":
+        # Render a disposable desk before opening services or touching saved play.
+        world().render_pet_camera()
     managed_procs: list[subprocess.Popen] = []
     browser_timer: threading.Timer | None = None
     previous_sigterm = None
@@ -1116,6 +1123,7 @@ def _launch_virtual_pet(
             report: dict[str, object] = {
                 "mode": settings.mode,
                 "virtual_interactive": bool(settings.virtual_interactive),
+                "virtual_world": settings.virtual_world,
                 "robot_id": settings.robots[0].id,
                 "motion_enabled": False,
                 "url": f"http://{args.host}:{args.port}/ui",

@@ -832,6 +832,8 @@ class HonestDeskVision:
                 & (pixels[:, :, 2] >= blo) & (pixels[:, :, 2] <= bhi)
             )
             for x0, y0, x1, y1, area in _connected_blobs(mask):
+                if x0 == 0 or y0 == 0 or x1 == mask.shape[1] or y1 == mask.shape[0]:
+                    continue  # A clipped block can look like a key.
                 detected_shape = _classify_blob(mask, x0, y0, x1, y1, area)
                 yield cname, detected_shape, (float(x0), float(y0), float(x1), float(y1))
 

@@ -1,11 +1,18 @@
 """A sensor should observe the same geometry as Pip's on-board camera."""
 
+import base64
 import math
+import sys
+from io import BytesIO
 
 import pytest
+from desk_robot import cli
+from desk_robot.api import create_app
 from desk_robot.config import Settings
 from desk_robot.runtime import Runtime
 from desk_robot.virtual_desk import DeskObstacle, HonestDeskVision
+from fastapi.testclient import TestClient
+from PIL import Image
 
 
 @pytest.mark.asyncio
@@ -75,3 +82,47 @@ async def test_restart_keeps_game_without_previous_authority_or_live_evidence(tm
         assert not reopened.settings.robot("pip").motion_enabled
     finally:
         await reopened.close()
+
+
+@pytest.mark.parametrize("backend", ["desk", "mujoco"])
+def test_camera_preview_is_local_and_does_not_change_capture(tmp_path, monkeypatch, backend):
+    if backend == "mujoco":
+        pytest.importorskip("mujoco")
+    for key in ("API", "TOOL", "SPEECH"):
+        monkeypatch.setenv(f"DESK_ROBOT_{key}_TOKEN", key * 16)
+    settings = Settings(
+        mode="simulation",
+        virtual_interactive=True,
+        virtual_world=backend,
+        pet_autostart_enabled=False,
+        robots=[{"id": "pip", "name": "Pip", "token_env": "PIP_HEAD_TOKEN"}],
+        camera_enabled=False,
+        memory_dir=tmp_path,
+    )
+    path = "/ui/api/pet/pip/desk/preview"
+    with TestClient(create_app(settings)) as client:
+        assert client.get(path).status_code == 403
+        assert client.get("/ui").is_success
+        assert client.get(path, headers={"origin": "https://outside.example"}).status_code == 403
+        response = client.get(path)
+        assert response.headers["cache-control"] == "no-store"
+        shot = response.json()
+        for key in ("onboard", "overhead"):
+            if key == "overhead" and backend == "desk":
+                assert shot[key] is None
+                continue
+            with Image.open(BytesIO(base64.b64decode(shot[key], validate=True))) as img:
+                assert img.format == "JPEG"
+                img.verify()
+        assert shot["onboard"] != shot["overhead"]
+        assert not settings.camera_enabled
+
+
+def test_launch_reports_missing_lab_before_creating_credentials(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "mujoco", None)
+    monkeypatch.delitem(sys.modules, "desk_robot.desk_lab", raising=False)
+    args = cli._build_parser().parse_args(["launch", "--world", "mujoco", "--check-only"])
+    profile = cli.load_settings(cli.ROOT / "config/virtual-pet.toml")
+    with pytest.raises(ValueError, match="--extra lab"):
+        cli._launch_virtual_pet(args, profile, tmp_path / "private.env")
+    assert not (tmp_path / "private.env").exists()

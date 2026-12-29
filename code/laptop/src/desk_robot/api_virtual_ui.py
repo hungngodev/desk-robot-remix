@@ -352,6 +352,13 @@ def _render_ui_html(
     <button id="deskResetBtn" type="button">Reset Desk</button>
     <button id="swapBodyBtn" type="button">Switch virtual body</button>
     <span id="deskInfo" class="pill">desk: ready</span>
+    <button type="button" id="previewDesk">Inspect simulated cameras</button>
+  </div>
+  <div id="deskPreview" hidden>
+    <figure><img id="eyeShot" width="320" alt="Pip's virtual camera">
+      <figcaption>Onboard view</figcaption></figure>
+    <figure id="observerFigure"><img id="overheadShot" width="320" alt="Virtual desk from above">
+      <figcaption>Overhead view · operator only</figcaption></figure>
   </div>
 </section>
 
@@ -688,6 +695,19 @@ def _render_ui_html(
     document.getElementById('previewPhase').textContent = 'phase: listening (interrupted)';
   }});
 
+  document.getElementById('previewDesk').addEventListener('click', async () => {{
+    const preview = document.getElementById('deskPreview');
+    preview.hidden = true;
+    const response = await fetch(apiBase + '/desk/preview', {{cache: 'no-store'}});
+    if (!response.ok) return addLog('System', 'Desk preview unavailable', '');
+    const shot = await response.json();
+    document.getElementById('eyeShot').src = 'data:image/jpeg;base64,' + shot.onboard;
+    document.getElementById('observerFigure').hidden = !shot.overhead;
+    if (shot.overhead) {{
+      document.getElementById('overheadShot').src = 'data:image/jpeg;base64,' + shot.overhead;
+    }}
+    preview.hidden = false;
+  }});
   let deskState = null;
   const deskMoveKeys = document.getElementById('deskMoveKeys');
   const deskHideKeys = document.getElementById('deskHideKeys');
@@ -1004,6 +1024,22 @@ def register_virtual_ui_routes(
             "rms": round(receipt.rms, 2),
             "speech_detected": receipt.speech_detected,
         }
+
+    @app.get("/ui/api/pet/{robot_id}/desk/preview")
+    async def ui_desk_preview(robot_id: str, request: Request):
+        _require_valid_session(request, store, require_csrf=False)
+        require_configured_robot(settings, robot_id)
+        if settings.mode != "simulation":
+            raise HTTPException(409, "Preview requires a virtual body")
+        world = app.state.runtime.world_for(robot_id)
+        if world is None:
+            raise HTTPException(503, "Virtual desk unavailable")
+        overhead = getattr(world, "observer_view", None)
+        return JSONResponse({
+            "onboard": base64.b64encode(world.render_pet_camera()).decode("ascii"),
+            "overhead": base64.b64encode(overhead()).decode("ascii") if overhead else None,
+            "sample_us": world.clock.now_us,
+        }, headers={"Cache-Control": "no-store"})
 
     @app.get("/ui/api/pet/{robot_id}/desk")
     async def ui_desk_state(robot_id: str, request: Request):

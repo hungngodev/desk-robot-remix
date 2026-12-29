@@ -57,6 +57,14 @@ class LabDesk(VirtualDeskWorld):
         visual = SubElement(scene, "visual")
         SubElement(visual, "global", offwidth="960", offheight="720")
         SubElement(visual, "headlight", ambient=".65 .65 .65", diffuse=".35 .35 .35")
+        assets = SubElement(scene, "asset")
+        SubElement(
+            assets,
+            "mesh",
+            name="wrapper",
+            scale=".014 .014 .014",
+            vertex="1 0 0 -1 0 0 0 1 0 0 -1 0 0 0 1 0 0 -1",
+        )
         body = SubElement(scene, "worldbody")
         cx, cy = self.width_mm / 2, self.height_mm / 2
         SubElement(
@@ -88,10 +96,46 @@ class LabDesk(VirtualDeskWorld):
             )
         for shape, x, y, rgb, radius in objects:
             color = " ".join(str(c / 255) for c in rgb) + " 1"
+            if shape == "candy":
+                SubElement(
+                    body, "geom", type="mesh", mesh="wrapper", pos=_metres(x, y, 14), rgba=color
+                )
+                continue
+            if shape == "tape":
+                for i in range(16):
+                    points = [
+                        (x, y + 0.8 * radius * math.sin(t), radius * (1 + 0.8 * math.cos(t)))
+                        for t in (i * math.pi / 8, (i + 1) * math.pi / 8)
+                    ]
+                    SubElement(
+                        body,
+                        "geom",
+                        type="capsule",
+                        size=_metres(radius * 0.2),
+                        fromto=_metres(*points[0], *points[1]),
+                        rgba=color,
+                    )
+                continue
+            if shape == "key":
+                SubElement(
+                    body,
+                    "geom",
+                    type="cylinder",
+                    size=".011 .002",
+                    pos=_metres(x, y + 17, 2),
+                    rgba=color,
+                )
+                for offset in (-18, -11):
+                    SubElement(
+                        body,
+                        "geom",
+                        type="box",
+                        size=".005 .002 .002",
+                        pos=_metres(x + 6, y + offset, 2),
+                        rgba=color,
+                    )
             kind, size, z = {
-                "key": ("box", _metres(7, radius * 1.3, 2), 2),
-                "candy": ("ellipsoid", _metres(14, 13, 9), 9),
-                "tape": ("cylinder", _metres(radius, 7), 7),
+                "key": ("box", _metres(4, radius, 2), 2),
                 "block": ("box", _metres(radius, radius, radius), radius),
             }[shape]
             SubElement(body, "geom", type=kind, pos=_metres(x, y, z), size=size, rgba=color)
@@ -108,8 +152,25 @@ class LabDesk(VirtualDeskWorld):
             rig, "geom", type="box", size=".027 .028 .027", pos=".018 0 .084", rgba=".94 .96 1 1"
         )
         SubElement(
-            rig, "camera", name="eyes", pos=".046 0 .093", xyaxes="0 -1 0 .423 0 .906", fovy="60"
+            rig, "camera", name="eyes", pos=".046 0 .093", xyaxes="0 -1 0 .423 0 .906", fovy="94"
         )
+        for side in (-1, 1):
+            SubElement(
+                rig,
+                "geom",
+                type="box",
+                size=".038 .009 .018",
+                pos=_metres(0, side * 49, 18),
+                rgba=".13 .15 .18 1",
+            )
+            SubElement(
+                rig,
+                "geom",
+                type="box",
+                size=".016 .003 .007",
+                pos=_metres(66, side * 22, 9),
+                rgba=".31 .36 .40 1",
+            )
         sensors = SubElement(scene, "sensor")
         for i, axis in enumerate(("1 0 0", "0 1 0", "0 -1 0", "-1 0 0")):
             name = f"range{i}"

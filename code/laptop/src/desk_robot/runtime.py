@@ -121,14 +121,24 @@ class Runtime:
         )
 
     @staticmethod
+    def virtual_desk_type(settings: Settings) -> type[VirtualDeskWorld]:
+        if settings.virtual_world == "desk":
+            return VirtualDeskWorld
+        try:
+            from .desk_lab import LabDesk
+        except ModuleNotFoundError as exc:
+            if exc.name != "mujoco":
+                raise
+            raise ValueError(
+                "For the 3D desk run uv sync --extra dev --extra lab --python 3.11 --locked"
+            ) from exc
+        return LabDesk
+
+    @staticmethod
     def _build_heads(settings: Settings, client: httpx.AsyncClient) -> dict:
         if settings.mode == "simulation":
             if settings.virtual_interactive:
-                world = VirtualDeskWorld
-                if settings.virtual_world == "mujoco":
-                    from .desk_lab import LabDesk
-
-                    world = LabDesk
+                world = Runtime.virtual_desk_type(settings)
                 return {
                     r.id: VirtualDeskHead(
                         r.id, world.resume(settings.memory_dir, r.id), clock=time.monotonic,

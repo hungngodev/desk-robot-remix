@@ -30,6 +30,31 @@ Useful options:
 - `--no-browser` — start the server without opening the `/ui` view automatically.
 - `--start-ollama` — optionally start local `ollama serve` if unreachable (only session-started processes stop on exit).
 
+### Inspect the 3D desk
+
+Install the optional lab once. Run these commands in `code/` with the same
+local model and speech services as the normal pet.
+
+```sh
+uv sync --extra dev --extra lab --python 3.11 --locked
+uv run --no-sync desk-robot launch --world mujoco --check-only
+uv run --no-sync desk-robot launch --world mujoco
+```
+
+The check renders a disposable desk, requests a model decision and synthesizes
+a sample without opening the microphone. Look for `virtual_world=mujoco`, a
+model decision and `voice_synthesis=wav`. This does not test audible playback.
+With the UI open, choose **Inspect simulated cameras**. Compare Pip's view with
+the operator's overhead image, move or hide the keys and inspect again. Leave
+the real Camera off to try this with no webcam. Only the onboard view feeds
+simulated vision. The Mac voice session can run with `--no-browser`.
+
+For isolated experiments add `--memory-dir data/private/lab` to both launches.
+After a normal shutdown the desk restores its objects and obstacles. Previous
+motion, sensor evidence and docking state expire. MuJoCo supplies the images
+and eight range rays. Motion uses the bounded virtual controller. Grip forces,
+slip, electrical loads and stopping distances still require independent checks.
+
 ## Pair and start one physical Pip
 
 Run these commands from `code/`. Use the actual Sense Wi-Fi **station** MAC and
