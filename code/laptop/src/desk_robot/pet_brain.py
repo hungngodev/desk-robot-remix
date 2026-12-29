@@ -32,8 +32,6 @@ from .memory import (
     CONFIRMED_SPEECH_OUTCOMES,
     BehaviorConstraints,
     StandingIntent,
-    voice_recall_local_window,
-    voice_recall_scope,
 )
 from .memory_worker import MemoryWriteBackpressure
 from .pet_proactive import (
@@ -763,8 +761,6 @@ async def _execute_local_recall(
             })
         return {"op": "read", "episodes": details}
 
-    raw_limit = arguments.get("limit", 5)
-    limit = int(raw_limit) if type(raw_limit) is int and 1 <= raw_limit <= 10 else 5
     fallback_query = "" if turn.role == "initiative" else turn.text
     raw_query = str(
         arguments.get("query") or turn.active_target or fallback_query
@@ -773,88 +769,24 @@ async def _execute_local_recall(
     memory_recall_payload: dict[str, object] | None = None
     intents: list[dict[str, object]] = []
     if include_memory:
-        tracked_read = getattr(
-            getattr(host, "conversation", None), "_run_tracked_memory_read", None,
+        mem_receipt = await proactive_memory_recall_receipt(
+            host,
+            robot_id,
+            query_hint=raw_query,
+            exclude_event_id=exclude_event_id,
         )
-        if callable(tracked_read):
-            mem_receipt = await proactive_memory_recall_receipt(
-                host,
-                robot_id,
-                query_hint=raw_query,
-                exclude_event_id=exclude_event_id,
-            )
-            raw_mem = mem_receipt.get("data", {}).get("memory_recall")
-            if isinstance(raw_mem, Mapping):
-                memory_recall_payload = dict(raw_mem)
-                for ep in raw_mem.get("episodes", ()):
-                    if isinstance(ep, Mapping):
-                        memories.append({
-                            "event_id": ep.get("event_id", ""),
-                            "kind": ep.get("kind", "unknown"),
-                            "created_at": ep.get("observed_at"),
-                            "witnessed": bool(ep.get("witnessed", False)),
-                            "snippet": str(ep.get("summary", ""))[:160],
-                        })
-        else:
-            speech_scope: str | None = None
-            time_scope: str | None = None
-            query: str | None = raw_query or None
-            if raw_query:
-                try:
-                    speech_scope, time_scope, query = voice_recall_scope(raw_query)
-                except ValueError:
-                    speech_scope, time_scope, query = None, None, raw_query
-            time_window: dict[str, float] = {}
-            if time_scope is not None:
-                try:
-                    since, until = voice_recall_local_window(time.time(), time_scope)
-                    time_window = {"since": since, "until": until}
-                except (ValueError, OSError, OverflowError):
-                    time_window = {}
-            if query and hasattr(memory, "search"):
-                search_kwargs: dict[str, object] = {
-                    "own_only": own_only, "limit": limit, **time_window,
-                }
-                if speech_scope is not None:
-                    search_kwargs["speech_scope"] = speech_scope
-                if exclude_event_id:
-                    search_kwargs["exclude_event_id"] = exclude_event_id
-                try:
-                    rows = memory.search(robot_id, query, **search_kwargs)
-                except TypeError:
-                    rows = memory.search(robot_id, query, own_only=own_only, limit=limit)
-                memories = [
-                    {
-                        "event_id": r.event_id,
-                        "kind": r.kind,
-                        "created_at": getattr(r, "observed_at", None),
-                        "witnessed": bool(getattr(r, "witnessed", False)),
-                        "snippet": r.summary[:160],
-                    }
-                    for r in rows
-                    if not exclude_event_id or getattr(r, "event_id", "") != exclude_event_id
-                ]
-            elif hasattr(memory, "recent"):
-                recent_kwargs: dict[str, object] = {
-                    "own_only": own_only, "limit": limit, **time_window,
-                }
-                if speech_scope is not None:
-                    recent_kwargs["speech_scope"] = speech_scope
-                try:
-                    rows = memory.recent(robot_id, **recent_kwargs)
-                except TypeError:
-                    rows = memory.recent(robot_id, own_only=own_only, limit=limit)
-                memories = [
-                    {
-                        "event_id": r.event_id,
-                        "kind": r.kind,
-                        "created_at": getattr(r, "observed_at", None),
-                        "witnessed": bool(getattr(r, "witnessed", False)),
-                        "snippet": r.summary[:160],
-                    }
-                    for r in rows
-                    if not exclude_event_id or getattr(r, "event_id", "") != exclude_event_id
-                ]
+        raw_mem = mem_receipt.get("data", {}).get("memory_recall")
+        if isinstance(raw_mem, Mapping):
+            memory_recall_payload = dict(raw_mem)
+            for ep in raw_mem.get("episodes", ()):
+                if isinstance(ep, Mapping):
+                    memories.append({
+                        "event_id": ep.get("event_id", ""),
+                        "kind": ep.get("kind", "unknown"),
+                        "created_at": ep.get("observed_at"),
+                        "witnessed": bool(ep.get("witnessed", False)),
+                        "snippet": str(ep.get("summary", ""))[:160],
+                    })
         intents = _load_local_active_intents(host, robot_id)
 
     sightings: list[dict[str, object]] = []
