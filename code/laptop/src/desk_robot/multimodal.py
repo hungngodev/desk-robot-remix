@@ -49,6 +49,7 @@ from .scene_motion import scene_change_mask as scene_change_mask
 from .sensor_event_contract import (  # public names
     DIRECT_INTERACTION_KINDS,
     EXTERNAL_SOUND_REPORT,
+    SENSOR_CURRENT_MAX_AGE_S,
     SOUND_EVENT_KINDS,
     TOUCH_BURST_WINDOW_S,
     TOUCH_EVENT_KINDS,
@@ -853,7 +854,7 @@ class CameraFrameHub:
                 age_s, _ = validate_elapsed_with_sleep(
                     stamp, continuous_at, now_monotonic=now,
                 )
-            if age_s is not None and 0 <= age_s <= 8:
+            if age_s is not None and 0 <= age_s <= SENSOR_CURRENT_MAX_AGE_S:
                 events.append((kind, stamp, age_s))
         return events
 
