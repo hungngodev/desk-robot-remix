@@ -673,7 +673,14 @@ class ActiveToolRegistry:
         *,
         endpoint_url: str,
         motion_ready: bool,
+        owner_current: Callable[[], bool] | None = None,
     ) -> ToolResult:
+        if owner_current is not None and not owner_current():
+            return ToolResult(
+                call_id=call.call_id, name=call.name,
+                turn_generation=call.turn_generation, ok=False,
+                error="turn_owner_superseded", status="canceled",
+            )
         if call.name == "remind" and not turn.is_directed:
             return ToolResult(
                 call_id=call.call_id,
@@ -773,6 +780,7 @@ class ActiveToolRegistry:
         *,
         endpoint_url: str = "http://127.0.0.1:11434",
         motion_ready: bool = False,
+        owner_current: Callable[[], bool] | None = None,
     ) -> tuple[ToolResult, ...]:
         """Run read-only tools concurrently; discard any result from a stale generation."""
         results: list[ToolResult] = []
@@ -802,7 +810,7 @@ class ActiveToolRegistry:
             )
         reads = [c for c in bound if c.name in READ_ONLY_ACTIVE_TOOLS]
         writes = [c for c in bound if c.name not in READ_ONLY_ACTIVE_TOOLS]
-        if reads:
+        if reads and (owner_current is None or owner_current()):
             tasks = []
             for call in reads:
                 task = asyncio.create_task(
@@ -812,6 +820,7 @@ class ActiveToolRegistry:
                         turn_state,
                         endpoint_url=endpoint_url,
                         motion_ready=motion_ready,
+                        owner_current=owner_current,
                     )
                 )
                 turn_state.register_task(call.call_id, task)
@@ -821,7 +830,9 @@ class ActiveToolRegistry:
                 if isinstance(outcome, ToolResult) and turn_state.accept_result(outcome):
                     results.append(outcome)
         for call in writes:
-            if call.turn_generation != turn_state.generation:
+            if call.turn_generation != turn_state.generation or (
+                owner_current is not None and not owner_current()
+            ):
                 break
             task = asyncio.create_task(
                 self._run_one(
@@ -830,6 +841,7 @@ class ActiveToolRegistry:
                     turn_state,
                     endpoint_url=endpoint_url,
                     motion_ready=motion_ready,
+                    owner_current=owner_current,
                 )
             )
             turn_state.register_task(call.call_id, task)
