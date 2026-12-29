@@ -687,37 +687,47 @@ def _render_ui_html(
     document.getElementById('previewPhase').textContent = 'phase: listening (interrupted)';
   }});
 
-  let keysHidden = false;
-  let wheelsStalled = false;
+  let deskState = null;
+  const deskMoveKeys = document.getElementById('deskMoveKeys');
+  const deskHideKeys = document.getElementById('deskHideKeys');
+  deskMoveKeys.disabled = deskHideKeys.disabled = true;
+  function renderDesk(desk) {{
+    if (!desk) return;
+    deskState = desk;
+    const keys = desk.objects?.['red keys'];
+    deskMoveKeys.disabled = deskHideKeys.disabled = !keys;
+    deskHideKeys.textContent = keys?.occluded ? 'Show Keys' : 'Hide Keys';
+    document.getElementById('deskInfo').textContent = `desk: epoch ${{desk.world_epoch}}`;
+  }}
   async function deskAction(body) {{
     const r = await postJson('/desk/action', body);
-    const e = r && r.desk ? r.desk.world_epoch : '?';
-    document.getElementById('deskInfo').textContent = `desk: epoch ${{e}}`;
+    renderDesk(r.desk);
   }}
-  document.getElementById('deskMoveKeys').addEventListener('click', () =>
+  if ({str(mode == "simulation" and virtual_interactive).lower()}) {{
+    fetch(apiBase + '/desk', {{ credentials: 'same-origin' }})
+      .then(res => res.ok ? res.json() : null)
+      .then(r => {{ if (!deskState && r?.desk) renderDesk(r.desk); }})
+      .catch(() => {{ /* Desk controls remain unavailable. */ }});
+  }}
+  deskMoveKeys.addEventListener('click', () =>
     deskAction({{ action: 'move_object', name: 'red keys', x_mm: 520, y_mm: 240 }}));
-  document.getElementById('deskHideKeys').addEventListener('click', () => {{
-    keysHidden = !keysHidden;
-    deskAction({{ action: 'set_occluded', name: 'red keys', occluded: keysHidden }});
+  deskHideKeys.addEventListener('click', () => {{
+    const keys = deskState?.objects?.['red keys'];
+    if (keys) deskAction({{ action: 'set_occluded', name: 'red keys', occluded: !keys.occluded }});
   }});
-  document.getElementById('deskStallBtn').addEventListener('click', () => {{
-    wheelsStalled = !wheelsStalled;
-    deskAction({{ action: 'set_wheel_stall', stalled: wheelsStalled }});
-  }});
+  document.getElementById('deskStallBtn').addEventListener('click', () =>
+    deskAction({{ action: 'set_wheel_stall', stalled: !deskState?.robot?.wheel_stalled }}));
   document.getElementById('swapBodyBtn').onclick = async () => {{
     stopMedia();
     turnId++;
     try {{
       await deskAction({{ action: 'swap_body' }});
-      keysHidden = wheelsStalled = false;
       await refresh();
       addLog('System', 'Switched virtual body. Motion is off.', '');
     }} catch (err) {{ addLog('System', err.message, ''); }}
   }};
-  document.getElementById('deskResetBtn').addEventListener('click', () => {{
-    keysHidden = false; wheelsStalled = false;
-    deskAction({{ action: 'reset', scene: 'default' }});
-  }});
+  document.getElementById('deskResetBtn').addEventListener('click', () =>
+    deskAction({{ action: 'reset', scene: 'default' }}));
 
 }})();
 </script>
