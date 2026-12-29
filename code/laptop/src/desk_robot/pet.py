@@ -177,7 +177,6 @@ from .pet_proactive import (
     validate_proactive_candidate_before_tts as _proactive_validate_candidate,
 )
 from .proactive_brain import (
-    PROACTIVE_DEFAULT_TOOLS,
     BrainDecision,
     InteractionTurn,
     ProactiveContextReceipt,
@@ -4275,26 +4274,6 @@ class PetController:
         str, tuple[str, ...], tuple[dict[str, object], ...], int, BehaviorConstraints | None,
     ]:
         return _pet_brain.load_effective_behavior(self, robot_id)
-
-    def _build_proactive_history(
-        self,
-        robot_id: str,
-        change: SceneChange,
-        context: Any,
-        *,
-        offered_at: float,
-        structured_initiative: bool = False,
-        available_tools: Sequence[str] = PROACTIVE_DEFAULT_TOOLS,
-    ) -> list[dict[str, Any]]:
-        return _pet_brain.build_host_proactive_history(
-            self,
-            robot_id,
-            change,
-            context,
-            offered_at=offered_at,
-            structured_initiative=structured_initiative,
-            available_tools=available_tools,
-        )
 
     def sync_behavior_constraints(
         self, robot_id: str, profile: BehaviorProfile | None = None,

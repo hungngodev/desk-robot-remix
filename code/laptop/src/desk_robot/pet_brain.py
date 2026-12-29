@@ -37,12 +37,10 @@ from .memory import (
 )
 from .memory_worker import MemoryWriteBackpressure
 from .pet_proactive import (
-    PROACTIVE_DEFAULT_TOOLS,
     NoFreshProactiveEvidence,
     UnreachableProactiveAux,
     unavailable_proactive_aux,
 )
-from .pet_proactive import build_proactive_history as _proactive_build_history
 from .proactive_brain import (
     READ_ONLY_ACTIVE_TOOLS,
     ActiveToolRegistry,
@@ -625,39 +623,6 @@ def _append_conversation_history(
     bucket.append({"role": role, "content": clean[:400]})
     if len(bucket) > _MAX_HISTORY_TURNS:
         del bucket[: len(bucket) - _MAX_HISTORY_TURNS]
-
-
-def build_host_proactive_history(
-    host: Any,
-    robot_id: str,
-    change: SceneChange,
-    context: Any,
-    *,
-    offered_at: float,
-    structured_initiative: bool = False,
-    available_tools: Sequence[str] = PROACTIVE_DEFAULT_TOOLS,
-) -> list[dict[str, Any]]:
-    endpoint_url = getattr(host.settings, "model_endpoint_url", "")
-    local_model = is_local_endpoint(endpoint_url)
-    character, prefs, habits, _rev, _constraints = host._load_effective_behavior(robot_id)
-    mac_attention = getattr(host, "mac_attention", {}).get(robot_id) if local_model else None
-    ideas = _load_local_active_ideas(host, robot_id) if local_model else ()
-    return _proactive_build_history(
-        host.settings.robot(robot_id),
-        robot_id,
-        change,
-        context,
-        deep_focus=host.states[robot_id].deep_focus,
-        offered_at=offered_at,
-        structured_initiative=structured_initiative,
-        available_tools=available_tools,
-        effective_character=character,
-        effective_preferences=prefs if local_model else (),
-        learned_habits=habits if local_model else (),
-        mac_attention=mac_attention.as_advisory_dict() if mac_attention is not None else None,
-        active_ideas=ideas,
-        local_model=local_model,
-    )
 
 
 def _cache_live_hardware_receipt(

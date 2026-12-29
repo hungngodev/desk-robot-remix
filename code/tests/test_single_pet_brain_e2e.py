@@ -391,10 +391,10 @@ async def _const(value: dict[str, object]) -> dict[str, object]:
 @pytest.mark.asyncio
 async def test_behavior_revision_and_habits_reach_live_prompts_and_persist_across_reopen(tmp_path):
     """Behavior revisions and learned habits take effect on the very next turn and persist."""
-    from desk_robot.brain_context import compose_brain_context
     from desk_robot.pet import PetController
     from desk_robot.simulator import SimulatedHead, SimulatedScene
     from desk_robot.vision import SceneChange
+    from proactive_prompt_fixture import capture_proactive_prompt
 
     cfg = _make_settings(tmp_path)
     mem_dir = tmp_path / "memory"
@@ -404,7 +404,7 @@ async def test_behavior_revision_and_habits_reach_live_prompts_and_persist_acros
     convo = Conversation(cfg, SimulatedChat(), speaker, memory=store)
     pet = PetController(cfg, {"robot-01": head}, convo, store, SimulatedScene())
     change = SceneChange("key", "Red keys beside the lamp", 0.95)
-    ctx = compose_brain_context((), (), ())
+    pet.states["robot-01"].enabled = True
 
     # Save revision + visible habit; takes effect immediately without restart.
     rev = store.save_behavior_revision(
@@ -416,10 +416,10 @@ async def test_behavior_revision_and_habits_reach_live_prompts_and_persist_acros
     )
     store.set_habit("robot-01", "favorite_desk_item", "brass fountain pen")
 
-    hist = pet._build_proactive_history("robot-01", change, ctx, offered_at=1.0)
-    assert "Playful desk owl" in hist[0]["content"]
-    assert "Prefer upbeat greetings." in hist[0]["content"]
-    assert "brass fountain pen" in hist[1]["content"]
+    system, context = await capture_proactive_prompt(pet, "robot-01", change)
+    assert "Playful desk owl" in system
+    assert "Prefer upbeat greetings." in system
+    assert "brass fountain pen" in json.dumps(context["habits"])
 
     persona_text, _ = convo._persona_with_memory(cfg.robots[0])
     assert "Playful desk owl" in persona_text
@@ -427,21 +427,24 @@ async def test_behavior_revision_and_habits_reach_live_prompts_and_persist_acros
     assert "brass fountain pen" in persona_text
 
     # Reopen MemoryStore to verify persistence across restart, then undo & reset habits.
+    await pet.close()
     reopened = MemoryStore(mem_dir, ["robot-01"])
     convo2 = Conversation(cfg, SimulatedChat(), speaker, memory=reopened)
     pet2 = PetController(cfg, {"robot-01": head}, convo2, reopened, SimulatedScene())
-    hist2 = pet2._build_proactive_history("robot-01", change, ctx, offered_at=2.0)
-    assert "Playful desk owl" in hist2[0]["content"]
-    assert "brass fountain pen" in hist2[1]["content"]
+    pet2.states["robot-01"].enabled = True
+    system2, context2 = await capture_proactive_prompt(pet2, "robot-01", change)
+    assert "Playful desk owl" in system2
+    assert "brass fountain pen" in json.dumps(context2["habits"])
 
     # Undo to revision 0 and reset habits -> reverts to config persona cleanly.
     reopened.undo_behavior_revision("robot-01", 0)
     assert rev.revision == 1
     assert reopened.reset_habits("robot-01") == 1
-    hist3 = pet2._build_proactive_history("robot-01", change, ctx, offered_at=3.0)
-    assert "Playful desk owl" not in hist3[0]["content"]
-    assert cfg.robots[0].persona in hist3[0]["content"]
-    assert "brass fountain pen" not in hist3[1]["content"]
+    system3, context3 = await capture_proactive_prompt(pet2, "robot-01", change)
+    assert "Playful desk owl" not in system3
+    assert cfg.robots[0].persona in system3
+    assert "brass fountain pen" not in json.dumps(context3.get("habits", []))
+    await pet2.close()
 
 
 @pytest.mark.asyncio

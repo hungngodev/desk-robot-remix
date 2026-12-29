@@ -22,6 +22,7 @@ from desk_robot.pet import PetController
 from desk_robot.proactive_brain import BrainDecision
 from desk_robot.simulator import SimulatedSpeaker
 from desk_robot.vision import SceneChange
+from proactive_prompt_fixture import capture_proactive_prompt
 
 
 class _StubChat:
@@ -225,13 +226,11 @@ async def test_proactive_context_scoping_and_evicted_recall_filtering(tmp_path):
         )
     try:
         # #1202: own memory retained before limit=12 even with 14 newer peer rows.
-        loaded = await pet._load_proactive_context(
-            "robot-01", SceneChange("touch_tap", "silver key notebook", 1.0),
+        _, context = await capture_proactive_prompt(
+            pet, "robot-01", SceneChange("touch_tap", "silver key notebook", 1.0),
         )
-        assert loaded is not None
-        _, ctx, *_ = loaded
-        assert "Indigo notebook under the bookshelf" in ctx.recent
-        assert "Peer silver key" not in ctx.recent
+        assert "Indigo notebook under the bookshelf" in context["historical_context"]
+        assert "Peer silver key" not in context["historical_context"]
 
         # #1230: evicted memory_recall tool receipt stays excluded from proactive prompt.
         hub.remember_tool(
@@ -244,16 +243,11 @@ async def test_proactive_context_scoping_and_evicted_recall_filtering(tmp_path):
                 observed_at=base + 20 + idx,
             )
         assert store.get_episode("robot-01", "own_key") is None
-        loaded2 = await pet._load_proactive_context(
-            "robot-01", SceneChange("touch_tap", "Someone tapped me", 1.0),
+        system, context = await capture_proactive_prompt(
+            pet, "robot-01", SceneChange("touch_tap", "Someone tapped me", 1.0),
         )
-        assert loaded2 is not None
-        _, ctx2, *_ = loaded2
-        history = pet._build_proactive_history(
-            "robot-01", SceneChange("touch_tap", "Someone tapped me", 1.0), ctx2,
-            offered_at=time.monotonic(),
-        )
-        assert "Indigo notebook under the bookshelf" not in json.dumps(history)
+        assert "Indigo notebook under the bookshelf" not in system + json.dumps(context)
+
     finally:
         await pet.close()
         hub.close()
