@@ -21,6 +21,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from .command_framing import drive_arguments, expected_ack, validate_command
+from .expression_policy import simulated_face_state
 from .object_detector import DetectorFrame
 from .spatial_capture import VerifiedStationaryCapture, capture_stationary_frame
 from .spatial_pose import PoseError, PoseFence, PoseReceipt
@@ -1075,7 +1076,7 @@ class VirtualDeskHead:
         if type(event) is not str or not event.strip():
             raise ValueError("face_event requires a non-empty event name")
         clean = event.strip()[:48]
-        self.current_face = clean.removeprefix("face_")
+        self.current_face = simulated_face_state(clean)
         self.face_events.append((clean, self.world.clock.now_s))
         del self.face_events[:-1000]
         return {"ok": True, "robot_id": self.id, "event": clean, "face": self.current_face}
