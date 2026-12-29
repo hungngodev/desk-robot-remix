@@ -46,9 +46,8 @@ _VALID_INTENT_STATES = frozenset({
 })
 
 
-_NON_LEARNING_OUTCOMES = frozenset({
-    "suppressed", "silence", "failed", "interrupted", "aborted", "canceled",
-})
+# A tool-only diagnostic doesn't say whether the selected tool succeeded.
+_LEARNING_OUTCOMES = frozenset({"spoken", "local_recall_spoken", "displayed"})
 _MAX_REVIEW_SELECTIONS = 64
 
 
@@ -589,7 +588,7 @@ def register_pet_routes(
         )
         _require_robot(active_settings, memory, robot_id)
         try:
-            updated = await _run_memory(
+            selection = await _run_memory(
                 memory.attach_outcome_feedback,
                 robot_id,
                 request.event_id,
@@ -598,17 +597,8 @@ def register_pet_routes(
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-        should_learn = bool(updated)
-        if should_learn and request.outcome_id is not None:
-            selected_outcome = await _run_memory(
-                memory.get_outcome, robot_id, request.outcome_id,
-            )
-            if (
-                selected_outcome is None
-                or selected_outcome.outcome in _NON_LEARNING_OUTCOMES
-            ):
-                should_learn = False
-        if should_learn:
+        selected_id, outcome = selection if selection is not None else (None, None)
+        if outcome in _LEARNING_OUTCOMES:
             record_feedback_learning(
                 active_runtime.pet if getattr(active_runtime, "pet", None) is not None
                 else active_runtime,
@@ -619,8 +609,8 @@ def register_pet_routes(
         return {
             "robot_id": robot_id,
             "event_id": request.event_id,
-            "outcome_id": request.outcome_id,
-            "updated": updated,
+            "outcome_id": selected_id,
+            "updated": int(selection is not None),
             "rules_mutated": False,
             "motor_authorized": False,
         }

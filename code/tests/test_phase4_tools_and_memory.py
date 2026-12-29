@@ -131,6 +131,33 @@ def test_active_tool_inventory_matches_registry_and_validates_examples():
         assert isinstance(cleaned, dict)
 
 
+async def test_episode_read_distinguishes_an_operator_edit_from_an_uncertain_transcript(tmp_path):
+    settings, memory, _, _, _, pet = _make_pet(tmp_path)
+    rid = "robot-01"
+    try:
+        for eid, text in (("edited", "Keys in the pouch"), ("uncorrected", "Keys by the lamp")):
+            memory.remember(rid, eid, text, kind="heard_human", source_robot=rid, witnessed=True)
+        assert memory.correct_episode(rid, "edited", "Keys by the lamp")
+        ts = pet.turn_states[rid]
+        gen = ts.advance(priority=PRIORITY_HUMAN_SPEECH).value
+        turn = InteractionTurn(rid, gen, "human", "Read both entries", is_directed=True)
+        ids = ["edited", "uncorrected", "missing"]
+        (result,) = await pet._build_active_tool_registry(rid).execute_batch(
+            [ToolCall("read", "recall", {"op": "read", "event_ids": ids}, gen)], turn, ts,
+            endpoint_url=settings.model_endpoint_url, motion_ready=False,
+        )
+        assert result.ok
+        rows = result.data["episodes"]
+        assert [row["event_id"] for row in rows] == ids[:2]
+        assert all(row["summary"] == "Keys by the lamp" for row in rows)
+        assert [row["provenance"] for row in rows] == [
+            "Operator-edited human speech summary (not verbatim)",
+            "I may have heard (uncertain transcription)",
+        ]
+    finally:
+        await pet.close()
+
+
 # --- Step 4.2: Strict per-op schema validation & zero side effects ---
 
 

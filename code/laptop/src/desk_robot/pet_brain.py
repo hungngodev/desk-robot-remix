@@ -23,11 +23,11 @@ from .brain_arbiter import (
     proactive_battery_claim_violates_receipt,
     proactive_unverified_action_claim,
 )
+from .brain_context import memory_provenance_label
 from .config import is_local_endpoint, mac_local_hhmm
 from .conversation import KokoroHeadSpeaker, SpeechPermissionRevoked
 from .expression_policy import ExpressionStyle, model_mood_event
 from .memory import (
-    ProjectRevisionConflict,
     voice_recall_local_window,
     voice_recall_scope,
 )
@@ -769,6 +769,7 @@ async def _execute_local_recall(
                 "event_id": getattr(ep, "event_id", eid),
                 "kind": getattr(ep, "kind", "unknown"),
                 "summary": getattr(ep, "summary", ""),
+                "provenance": memory_provenance_label(ep),
                 "created_at": getattr(ep, "observed_at", None),
                 "witnessed": bool(getattr(ep, "witnessed", False)),
                 "source_robot": getattr(ep, "source_robot", robot_id),
@@ -1439,7 +1440,7 @@ def build_active_tool_registry(
             if type(deadline_raw) in (int, float)
             else None
         )
-        created = host.memory.create_standing_intent(
+        intent = host.memory.create_standing_intent(
             robot_id,
             trigger_kind,
             trigger_query,
@@ -1448,13 +1449,14 @@ def build_active_tool_registry(
             scope=scope,
             source_event_id=_valid_event_id(turn.source_event_id),
         )
+        saved = intent.state not in ("canceled", "delivered", "expired")
         return {
-            "created": True,
-            "intent_id": created.id,
-            "trigger_query": created.trigger_query,
-            "state": created.state,
-            "scope": created.scope,
-            "bystander_cue": "A reminder is saved." if bystander_present else None,
+            "created": saved,
+            "intent_id": intent.id,
+            "trigger_query": intent.trigger_query,
+            "state": intent.state,
+            "scope": intent.scope,
+            "bystander_cue": "A reminder is saved." if saved and bystander_present else None,
         }
 
     async def handle_idea(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
@@ -1539,51 +1541,39 @@ def build_active_tool_registry(
             project_id = str(call.arguments.get("project_id") or "").strip()
             existing = host.memory.get_project(robot_id, project_id)
             if existing is None:
-                return {
-                    "updated": False,
-                    "project_id": project_id,
-                    "error": "project_not_found_for_robot",
-                }
+                raise RuntimeError("project_not_found_for_robot")
             exp_rev_raw = call.arguments.get("expected_revision")
             exp_rev = (
                 exp_rev_raw if type(exp_rev_raw) is int else existing.revision
             )
-            try:
-                updated = host.memory.update_project(
-                    robot_id,
-                    project_id,
-                    exp_rev,
-                    title=(
-                        str(call.arguments["title"]).strip()[:120]
-                        if isinstance(call.arguments.get("title"), str)
-                        and call.arguments["title"].strip()
-                        else None
-                    ),
-                    summary=(
-                        str(call.arguments["summary"]).strip()[:240]
-                        if isinstance(call.arguments.get("summary"), str)
-                        else None
-                    ),
-                    last_verified_step=(
-                        str(call.arguments["last_verified_step"]).strip()[:240]
-                        if isinstance(call.arguments.get("last_verified_step"), str)
-                        else None
-                    ),
-                    next_experiment=(
-                        str(call.arguments["next_experiment"]).strip()[:240]
-                        if isinstance(call.arguments.get("next_experiment"), str)
-                        else None
-                    ),
-                    state="paused" if op == "pause_project" else None,
-                    reconsider_at=reconsider_val,
-                )
-            except ProjectRevisionConflict as exc:
-                return {
-                    "updated": False,
-                    "conflict": True,
-                    "project_id": project_id,
-                    "error": str(exc),
-                }
+            updated = host.memory.update_project(
+                robot_id,
+                project_id,
+                exp_rev,
+                title=(
+                    str(call.arguments["title"]).strip()[:120]
+                    if isinstance(call.arguments.get("title"), str)
+                    and call.arguments["title"].strip()
+                    else None
+                ),
+                summary=(
+                    str(call.arguments["summary"]).strip()[:240]
+                    if isinstance(call.arguments.get("summary"), str)
+                    else None
+                ),
+                last_verified_step=(
+                    str(call.arguments["last_verified_step"]).strip()[:240]
+                    if isinstance(call.arguments.get("last_verified_step"), str)
+                    else None
+                ),
+                next_experiment=(
+                    str(call.arguments["next_experiment"]).strip()[:240]
+                    if isinstance(call.arguments.get("next_experiment"), str)
+                    else None
+                ),
+                state="paused" if op == "pause_project" else None,
+                reconsider_at=reconsider_val,
+            )
             return {
                 "updated": True,
                 "project_id": updated.id,
@@ -2831,6 +2821,24 @@ def maybe_schedule_standing_intent_match(
     )
 
 
+def _standing_intent_blocked(
+    host: Any, robot_id: str, state: Any, deadline_at: float | None, current_ts: float,
+) -> bool:
+    return (
+        host._closed
+        or not host.voice_monitor_ready
+        or host.is_quiet(robot_id)
+        or host._quiet_hours_active()
+        or host._timed_quiet_active(robot_id)
+        or (
+            state.last_safety_fault is not None
+            and (state.last_safety_fault != "none" or state.last_safety_ready is not True)
+        )
+        or host_stopped(host, robot_id)
+        or (deadline_at is not None and deadline_at <= current_ts)
+    )
+
+
 async def match_and_deliver_standing_intents(
     host: Any,
     robot_id: str,
@@ -2861,17 +2869,7 @@ async def match_and_deliver_standing_intents(
     delivered_ids: list[str] = []
 
     def _blocked(deadline_at: float | None) -> bool:
-        current_ts = _current_ts()
-        return (
-            host._closed
-            or not host.voice_monitor_ready
-            or host.is_quiet(robot_id)
-            or host._quiet_hours_active()
-            or host._timed_quiet_active(robot_id)
-            or state.last_safety_fault is not None
-            or host_stopped(host, robot_id)
-            or (deadline_at is not None and deadline_at <= current_ts)
-        )
+        return _standing_intent_blocked(host, robot_id, state, deadline_at, _current_ts())
 
     for intent in armed:
         if not _cue_allows_standing_intent(
@@ -2959,17 +2957,7 @@ async def check_ambiguous_standing_intents(
     state = host.states[robot_id]
 
     def _blocked(deadline_at: float | None) -> bool:
-        current_ts = _current_ts()
-        return (
-            host._closed
-            or not host.voice_monitor_ready
-            or host.is_quiet(robot_id)
-            or host._quiet_hours_active()
-            or host._timed_quiet_active(robot_id)
-            or state.last_safety_fault is not None
-            or host_stopped(host, robot_id)
-            or (deadline_at is not None and deadline_at <= current_ts)
-        )
+        return _standing_intent_blocked(host, robot_id, state, deadline_at, _current_ts())
 
     checked_in: list[str] = []
     for intent in list_fn(robot_id, states=("ambiguous",)):

@@ -2108,17 +2108,27 @@ class MemoryStore:
             if results:
                 returned_ids = [entry.event_id for entry in results]
                 marks = ",".join("?" for _ in returned_ids)
-                db.execute(
-                    f"""UPDATE memories
-                        SET last_access_at = ?,
-                            access_count = COALESCE(access_count, 1) + 1
-                        WHERE event_id IN ({marks})
-                          AND NOT EXISTS (
-                            SELECT 1 FROM deleted_episode_ids d
-                            WHERE d.event_id = memories.event_id
-                          )""",
-                    (now, *returned_ids),
-                )
+                # Access history informs later ranking but must not delay this recall.
+                # This connection is dedicated to this call; leave normal read waits intact.
+                db.execute("PRAGMA busy_timeout=0")
+                try:
+                    with db:
+                        db.execute(
+                            f"""UPDATE memories
+                                SET last_access_at = ?,
+                                    access_count = COALESCE(access_count, 1) + 1
+                                WHERE event_id IN ({marks})
+                                  AND NOT EXISTS (
+                                    SELECT 1 FROM deleted_episode_ids d
+                                    WHERE d.event_id = memories.event_id
+                                  )""",
+                            (now, *returned_ids),
+                        )
+                except sqlite3.OperationalError as error:
+                    # The transaction context also rolls back a contended commit.
+                    code = getattr(error, "sqlite_errorcode", 0) & 0xFF
+                    if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                        raise
         return results
 
     def reserve_core_fact_mutation(
@@ -2869,7 +2879,21 @@ class MemoryStore:
                     (robot_id, source_event_id),
                 ).fetchone()
                 if existing is not None:
-                    return self._intent_from_row(existing)
+                    intent = self._intent_from_row(existing)
+                    if (
+                        intent.trigger_kind != trigger_kind
+                        or intent.trigger_query != clean_query
+                        or intent.message != clean_message
+                        or intent.deadline_at != deadline_val
+                        or intent.max_deliveries != max_deliveries
+                        or intent.scope != scope
+                        or (intent_id is not None and intent.id != resolved_id)
+                    ):
+                        raise ValueError(
+                            "This request already has a different reminder. "
+                            "Ask separately to create another."
+                        )
+                    return intent
             db.execute(
                 """INSERT INTO standing_intents (
                        id, robot_id, trigger_kind, trigger_query, message, state,
@@ -3806,7 +3830,8 @@ class MemoryStore:
         *,
         outcome_id: str | None = None,
         now: float | None = None,
-    ) -> int:
+    ) -> tuple[str, str] | None:
+        """Annotate one retained outcome and return its ID and outcome label."""
         self._require_robot(robot_id)
         if type(event_id) is not str or not _EVENT_ID.fullmatch(event_id):
             raise ValueError("Invalid outcome event_id")
@@ -3815,22 +3840,27 @@ class MemoryStore:
         clean_feedback = self._validate_brief_text(
             feedback, _MAX_FEEDBACK_LEN, "outcome feedback",
         )
-        _ = self._coerce_now(now)
+        cutoff = self._coerce_now(now) - _OUTCOME_RETENTION_S
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
-            if outcome_id is not None:
-                return db.execute(
-                    """UPDATE interaction_outcomes
-                          SET feedback=?
-                        WHERE robot_id=? AND id=? AND event_id=?""",
-                    (clean_feedback, robot_id, outcome_id, event_id),
-                ).rowcount
-            return db.execute(
-                """UPDATE interaction_outcomes
-                      SET feedback=?
-                    WHERE robot_id=? AND event_id=?""",
-                (clean_feedback, robot_id, event_id),
-            ).rowcount
+            rows = db.execute(
+                """SELECT id, outcome FROM interaction_outcomes
+                    WHERE robot_id=? AND event_id=? AND created_at >= ?
+                      AND (? IS NULL OR id=?)
+                      AND NOT EXISTS (SELECT 1 FROM deleted_episode_ids WHERE event_id=?)
+                    LIMIT 2""",
+                (robot_id, event_id, cutoff, outcome_id, outcome_id, event_id),
+            ).fetchall()
+            if len(rows) > 1:
+                raise ValueError("Multiple outcomes match this event; specify outcome_id")
+            if not rows:
+                return None
+            selected_id, outcome = rows[0]
+            db.execute(
+                "UPDATE interaction_outcomes SET feedback=? WHERE robot_id=? AND id=?",
+                (clean_feedback, robot_id, selected_id),
+            )
+        return str(selected_id), str(outcome)
 
     # --- Visible, Resettable Learned Habits ---
 

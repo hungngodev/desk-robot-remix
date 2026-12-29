@@ -572,6 +572,70 @@ async def test_s06_delivery_evidence_gating_ambiguous_and_retired_receipt(tmp_pa
         await pet.close()
 
 
+@pytest.mark.parametrize("operation", ["deliver", "checkin"])
+@pytest.mark.parametrize("safety", ["ready", "lifted", "watchdog"])
+async def test_s06_reminder_eligibility_uses_virtual_autostart_safety_status(
+    tmp_path, monkeypatch, operation, safety,
+):
+    from desk_robot.config import load_settings
+    from desk_robot.runtime import Runtime
+    from desk_robot.virtual_desk import BODY_IDLE_WATCHDOG_MS
+
+    _set_env_tokens(monkeypatch)
+    settings = load_settings(
+        ROOT / "code/config/virtual-pet.toml",
+        overrides={"memory_dir": tmp_path / "memory"},
+    )
+    speaker = SimulatedSpeaker(confirm_playback=True)
+    owner = Runtime(settings, chat=SimulatedChat(), speaker=speaker)
+    async with _open_app(create_app(settings, runtime=owner)) as (rt, _):
+        rid = settings.robots[0].id
+        head = rt.coordinator.heads[rid]
+        assert isinstance(head, VirtualDeskHead)
+        state = rt.pet.states[rid]
+        assert state.enabled
+
+        async def wait_for_safety(fault, ready):
+            async with asyncio.timeout(3):
+                while (state.last_safety_fault, state.last_safety_ready) != (fault, ready):
+                    await asyncio.sleep(0.01)
+            report = (await head.status())["safety"]
+            assert (report["fault"], report["ready"]) == (fault, ready)
+
+        await wait_for_safety("none", True)
+        if safety == "lifted":
+            head.world.set_lifted(True)
+            await wait_for_safety("none", False)
+        elif safety == "watchdog":
+            await head.command("armdrive")
+            head.world.step(BODY_IDLE_WATCHDOG_MS + 1)
+            await wait_for_safety("command_timeout", False)
+
+        intent = rt.memory.create_standing_intent(rid, "virtual", "blue keys", "Pack the keys.")
+        if operation == "checkin":
+            assert rt.memory.claim_standing_intent(intent.id, "first_attempt")
+            assert rt.memory.mark_standing_intent_ambiguous(intent.id, "first_attempt")
+            reported = await rt.pet.check_ambiguous_standing_intents(rid)
+        else:
+            reported = await match_and_deliver_standing_intents(
+                rt.pet, rid, "blue keys on the mat", cue_source="virtual",
+            )
+
+        saved = rt.memory.get_standing_intent(intent.id)
+        assert saved is not None
+        eligible = safety == "ready"
+        assert reported == ([intent.id] if eligible else [])
+        assert len(speaker.spoken) == int(eligible)
+        if operation == "checkin":
+            assert saved.state == "ambiguous"
+            assert saved.delivery_count == 0
+            assert saved.checkin_count == int(eligible)
+        else:
+            assert saved.state == ("delivered" if eligible else "armed")
+            assert saved.delivery_count == int(eligible)
+            assert saved.checkin_count == 0
+
+
 # --- S07: Forget cascade, mid-read revocation, tombstones, unrelated survivor ---
 
 

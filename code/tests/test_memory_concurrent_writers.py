@@ -156,3 +156,40 @@ def test_writer_lease_precedes_private_read_modify_write(tmp_path, monkeypatch, 
     else:
         assert _remember(store, _ROBOT, _EVENT, "fictional_dream")
     assert competing_writer_locked == [True]
+
+
+@pytest.mark.parametrize("lock", ["reader", "writer"])
+def test_search_returns_ranked_matches_when_access_updates_are_locked(tmp_path, lock):
+    store = MemoryStore(tmp_path, [_ROBOT])
+    for name, confidence in (("bow", 1.0), ("case", 0.5)):
+        assert store.remember(
+            _ROBOT, f"violin_{name}", f"Found the violin {name}", kind="object",
+            source_robot=_ROBOT, witnessed=True, confidence=confidence, observed_at=1000,
+        )
+    expected = store.search(_ROBOT, "violin")
+    assert [entry.event_id for entry in expected] == ["violin_bow", "violin_case"]
+
+    with closing(sqlite3.connect(tmp_path / f"{_ROBOT}.sqlite3")) as other:
+        counters = "SELECT last_access_at, access_count FROM memories ORDER BY event_id"
+        before = other.execute(counters).fetchall()
+        assert [count for _, count in before] == [2, 2]
+        # A writer blocks UPDATE outright. A reader holds a shared lock that
+        # permits UPDATE but prevents its commit in the default journal mode.
+        other.execute("BEGIN" if lock == "reader" else "BEGIN IMMEDIATE")
+        other.execute(counters).fetchall()
+        try:
+            assert store.search(_ROBOT, "violin") == expected
+        finally:
+            other.rollback()
+        assert other.execute(counters).fetchall() == before
+
+        assert store.search(_ROBOT, "violin") == expected
+        assert [count for _, count in other.execute(counters)] == [3, 3]
+
+
+def test_search_does_not_swallow_a_read_failure(tmp_path):
+    store = MemoryStore(tmp_path, [_ROBOT])
+    with closing(sqlite3.connect(tmp_path / f"{_ROBOT}.sqlite3")) as other, other:
+        other.execute("DROP TABLE memories_fts")
+    with pytest.raises(sqlite3.OperationalError, match="no such table: memories_fts"):
+        store.search(_ROBOT, "violin")
