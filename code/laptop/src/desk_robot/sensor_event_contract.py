@@ -13,6 +13,7 @@ from .json_strict import is_finite_number as is_finite_number
 
 SOUND_EVENT_KINDS = frozenset({"sound_clap", "whistle"})
 EXTERNAL_SOUND_REPORT = "external_sound_report"
+SENSOR_CURRENT_MAX_AGE_S = 8.0
 
 
 class ExternalSoundReport(NamedTuple):
