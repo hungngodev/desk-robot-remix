@@ -31,6 +31,8 @@ const turnPosts = [];
 const tick = () => new Promise(setImmediate);
 let enabled = true, epoch = 1, poll, finishListen, holdNextState = false;
 const delayedStates = [];
+let cameraEnabled = true, failNextCamera = true, holdCameraFailure;
+const cameraPosts = [];
 const hardware = scenario === 'hardware';
 const media = () => hardware ? {mic_enabled: enabled, mic_available: false}
   : {mic_enabled: enabled, mic_available: enabled, mic_epoch: epoch};
@@ -49,6 +51,8 @@ function element(id) {
   }
   return elements.get(id);
 }
+element('camBtn').textContent = 'Camera';
+element('micBtn').textContent = hardware ? 'Host audio cues' : 'Browser mic';
 class SpeechRecognition {
   constructor() { this.aborts = 0; }
   start() {
@@ -72,7 +76,8 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
   crypto: {randomUUID: () => 'fixture'},
   async fetch(url, options) {
     if (url.endsWith('/state')) {
-      const snapshot = response({media: media()});
+      const snapshot = response({media: {...media(), camera_enabled: cameraEnabled,
+        camera_available: cameraEnabled}});
       if (!holdNextState) return snapshot;
       holdNextState = false;
       return new Promise(resolve => delayedStates.push(() => resolve(snapshot)));
@@ -86,7 +91,22 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
       return response({text: 'synthetic reply'});
     }
     assert.ok(url.endsWith('/permissions'), url);
-    const next = JSON.parse(options.body).mic_enabled;
+    const request = JSON.parse(options.body);
+    if ('camera_enabled' in request) {
+      const next = request.camera_enabled;
+      cameraPosts.push(next);
+      if (!next) cameraEnabled = false;  // Immediate live revocation, even if save failed.
+      if (failNextCamera) {
+        failNextCamera = false;
+        return {ok: false, status: 503};
+      }
+      if (holdCameraFailure) return new Promise(resolve => {
+        holdCameraFailure = () => resolve({ok: false, status: 503});
+      });
+      cameraEnabled = next;
+      return response({media: {...media(), camera_enabled: cameraEnabled}});
+    }
+    const next = request.mic_enabled;
     if (hardware) {
       permissionPosts.push(next);
       enabled = next;
@@ -120,6 +140,32 @@ const click = id => element(id).onclick();
     console.log('recognizer checks completed');
     return;
   }
+  if (scenario === 'failed_before_commit') {
+    await click('camBtn');
+    await poll();
+    assert.equal(cameraEnabled, false);
+    assert.equal(element('camBtn').textContent, 'Retry saving Camera OFF');
+    await click('camBtn');
+    assert.deepEqual(cameraPosts, [false, false]);
+    assert.equal(cameraEnabled, false);
+    assert.equal(element('camBtn').textContent, 'Camera');
+    await click('camBtn');
+    assert.deepEqual(cameraPosts, [false, false, true]);
+
+    // A late unsuccessful older request must not overwrite the next acknowledged choice.
+    holdCameraFailure = true;
+    const oldCamera = click('camBtn');
+    await tick();
+    await poll();
+    const release = holdCameraFailure;
+    holdCameraFailure = null;
+    await click('camBtn');
+    release();
+    await oldCamera;
+    assert.equal(element('camBtn').textContent, 'Camera');
+    await click('camBtn');
+    assert.deepEqual(cameraPosts, [false, false, true, false, true, false]);
+  }
   click('browserMicBtn');
   assert.equal(recognizers.length, 1);
   const result = [{transcript: 'utterance captured before mute'}];
@@ -152,11 +198,23 @@ const click = id => element(id).onclick();
   click('browserMicBtn');
   assert.equal(recognizers.length, 1, 'failed or acknowledged mute reopened capture');
 
+  if (scenario !== 'acknowledged') {
+    assert.equal(element('micBtn').textContent, 'Retry saving Browser mic OFF');
+    const retry = click('micBtn');
+    assert.equal(permissionPosts.at(-1).next, false, 'retry reversed the unsaved mute');
+    permissionPosts.at(-1).complete();
+    await retry;
+    assert.equal(element('micBtn').textContent, 'Browser mic');
+    assert.equal(enabled, false);
+    click('browserMicBtn');
+    assert.equal(recognizers.length, 1, 'retrying mute reopened capture');
+  }
+
   if (scenario === 'superseded_enable') {
     const obsolete = click('micBtn');
     assert.equal(permissionPosts.at(-1).next, true);
     holdNextState = true;
-    permissionPosts.at(-1).complete();  // The first mute failed before commit.
+    permissionPosts.at(-1).complete();
     await tick();  // Hold the refresh of the still-enabled epoch after that reply.
     setMic(false);
     holdNextState = true;
