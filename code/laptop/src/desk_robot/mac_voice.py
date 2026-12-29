@@ -70,21 +70,67 @@ class MacVoice:
         self.connected = False
         self.device = 0
         self.last_phrase = 0
+        self._mic_status = "unavailable"
+        self._mic_retry: bool | None = None
+        self._mic_changed_callback = self.sync_mic
+        self._mic_choice_callback = self._mic_choice
 
     def attach(self):
         self.connected = True
         self.speaker.output = self
-        self.media.mic_changed = self.sync_mic
+        self.media.mic_changed = self._mic_changed_callback
+        self.rt.mic_permission_choice = self._mic_choice_callback
         self.sync_mic(self.rid)
 
+    def _publish_mic_status(self):
+        status = self._mic_status
+        if self._mic_retry is not None:
+            choice = "ON" if self._mic_retry else "OFF"
+            status += f" · {choice} not saved; retry"
+        self.rt.mac_mic = status
+
+    def _send_mic_retry(self):
+        try:
+            self.send({
+                "op": "mic_save", "epoch": self.media.status(self.rid)["mic_epoch"],
+                "retry": self._mic_retry,
+            })
+        except (OSError, RuntimeError):
+            # A menu status transport failure cannot undo a committed choice.
+            log.warning("Mac microphone menu status unavailable.")
+
+    def _set_mic_retry(self, choice: bool | None):
+        if not self.connected or self.speaker.output is not self:
+            return
+        changed = self._mic_retry is not choice
+        self._mic_retry = choice
+        self._publish_mic_status()
+        if changed or choice is not None:
+            self._send_mic_retry()
+
+    def _mic_choice(self, rid, enabled, phase):
+        if rid == self.rid and (
+            phase == "committed"
+            or (phase == "requested" and self._mic_retry is not None
+                and self._mic_retry is not enabled)
+        ):
+            # A newer opposite choice supersedes Retry even before its save.
+            self._set_mic_retry(None)
+
     def sync_mic(self, rid):
-        if rid != self.rid:
+        if rid != self.rid or not self.connected or self.speaker.output is not self:
             return
         self._retire()
         state = self.media.status(rid)
         enabled = bool(state["mic_available"])
-        self.rt.mac_mic = "starting" if enabled else "muted"
-        self.send({"op": "listen", "epoch": state["mic_epoch"], "enabled": enabled})
+        self._mic_status = "starting" if enabled else "muted"
+        self._publish_mic_status()
+        try:
+            self.send({"op": "listen", "epoch": state["mic_epoch"], "enabled": enabled})
+        except (OSError, RuntimeError):
+            self._mic_status = "unavailable"
+            self._publish_mic_status()
+            log.warning("Mac microphone control unavailable.")
 
     def _retire(self):
         if self.pending:
@@ -115,12 +161,13 @@ class MacVoice:
     def _current(self, epoch, device):
         status = self.media.status(self.rid)
         return (
-            self.connected and self.device == device and status["mic_available"]
+            self.connected and self.speaker.output is self
+            and self.device == device and status["mic_available"]
             and status["mic_epoch"] == epoch
         )
 
     async def event(self, message):
-        if not self.connected:
+        if not self.connected or self.speaker.output is not self:
             return
         kind = message.get("event")
         rid = self.rid
@@ -133,23 +180,37 @@ class MacVoice:
         if epoch != self.media.status(rid)["mic_epoch"]:
             return
         if kind == "toggle":
-            enabled = not self.media.status(rid)["mic_enabled"]
+            # A click on a retired Retry label must not become the opposite toggle.
+            if message.get("retry") is not self._mic_retry:
+                self._send_mic_retry()
+                return
+            enabled = (
+                self._mic_retry if self._mic_retry is not None
+                else not self.media.status(rid)["mic_enabled"]
+            )
             from .controller import OperationError
             from .runtime import InputPermissionSaveError
 
             try:
                 await self.rt.apply_owner_permissions(rid, mic_enabled=enabled)
-            except (InputPermissionSaveError, OperationError):
-                log.warning("Mic change was not saved. Check Pip's microphone setting.")
-                self.rt.mac_mic = "save failed"
+            except InputPermissionSaveError:
+                log.warning("Mic change was not saved. Retry Pip's microphone setting.")
+                self._set_mic_retry(enabled)
+            except OperationError:
+                # A newer admission already retired a contrary retry. The same
+                # unsaved choice remains valid until a current commit.
+                pass
+            else:
+                self._set_mic_retry(None)
             return
         if kind == "mic":
-            self.rt.mac_mic = message["status"]
-            if self.rt.mac_mic != "listening":
+            self._mic_status = message["status"]
+            self._publish_mic_status()
+            if self._mic_status != "listening":
                 self._retire()
             return
         device = self.device
-        if not self._current(epoch, device) or self.rt.mac_mic != "listening":
+        if not self._current(epoch, device) or self._mic_status != "listening":
             return
         phrase = message["phrase"]
         if kind == "onset" and phrase > self.last_phrase:
@@ -203,11 +264,17 @@ class MacVoice:
 
     async def close(self):
         self.connected = False
-        self.media.mic_changed = None
-        self._retire()
-        self.speaker.cancel_local_playback(self.rid)
-        self.speaker.output = None
-        self.rt.mac_mic = "unavailable"
+        if self.media.mic_changed is self._mic_changed_callback:
+            self.media.mic_changed = None
+        if self.rt.mic_permission_choice is self._mic_choice_callback:
+            self.rt.mic_permission_choice = None
+        if self.speaker.output is self:
+            self._retire()
+            self.speaker.cancel_local_playback(self.rid)
+            self.speaker.output = None
+            self.rt.mac_mic = "unavailable"
+        elif self.turn and not self.turn.done() and not self.turn.cancelling():
+            self.turn.cancel()
         if self.turn:
             await asyncio.gather(self.turn, return_exceptions=True)
 
