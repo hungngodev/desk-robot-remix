@@ -1,10 +1,12 @@
 """The launch diagnostic reports HTTP responses, not installed model or voice readiness."""
 
+import json
+import sys
 from pathlib import Path
 
 import httpx
 import pytest
-from desk_robot import cli
+from desk_robot import api, cli
 
 _VIRTUAL_CONFIG = Path(__file__).resolve().parents[1] / "config/virtual-pet.toml"
 
@@ -73,3 +75,84 @@ def test_launch_reports_probe_results_not_model_or_voice_readiness(
         "unavailable" if speech_http is None else f"http_{speech_http}"
     )
     assert report["cloud_fallback"] is False
+
+
+@pytest.mark.parametrize(
+    ("profile", "action", "check_only", "rejected"),
+    [
+        ("hardware", "launch", False, True),
+        ("hardware", "launch", True, True),
+        ("simulation", "launch", False, True),
+        ("simulation", "launch", True, True),
+        ("default", "launch", False, False),
+        ("default", "launch", True, False),
+        ("interactive", "launch", False, False),
+        ("hardware", "serve", False, False),
+        ("simulation", "serve", False, False),
+    ],
+)
+def test_cli_launch_profile_ownership(
+    tmp_path, monkeypatch, capsys, profile, action, check_only, rejected,
+):
+    """The virtual launcher never selects a hardware or noninteractive runtime."""
+    config_args = []
+    config = _VIRTUAL_CONFIG
+    mode = "hardware" if profile == "hardware" else "simulation"
+    interactive = profile in {"default", "interactive"}
+    if profile != "default":
+        config = tmp_path / "fixture.toml"
+        config.write_text(
+            f'mode = "{mode}"\nvirtual_interactive = {str(interactive).lower()}\n'
+            '[[robots]]\nid = "robot-01"\nname = "Pip"\n'
+            'token_env = "DESK_ROBOT_HEAD_01_TOKEN"\nvoice = "af_heart"\n',
+            encoding="utf-8",
+        )
+        config_args = ["--config", str(config)]
+
+    secrets_path = tmp_path / "local.env"
+    if action == "serve":
+        cli.write_secrets(secrets_path, cli.load_settings(config))
+
+    argv = ["desk-robot", *config_args, "--secrets", str(secrets_path), action]
+    if action == "launch":
+        argv.append("--no-browser")
+        if check_only:
+            argv.append("--check-only")
+    monkeypatch.setattr(sys, "argv", argv)
+
+    effects = []
+    monkeypatch.setattr(cli, "load_env", lambda *_args, **_kwargs: effects.append("credentials"))
+    monkeypatch.setattr(cli, "_check_port_available", lambda *_args: effects.append("port"))
+    monkeypatch.setattr(cli, "_probe_local_http", lambda _url: effects.append("probe"))
+    monkeypatch.setattr(
+        api, "create_app",
+        lambda settings: effects.append(("app", settings.mode, settings.virtual_interactive)),
+    )
+    monkeypatch.setattr(
+        cli, "_run_uvicorn_server", lambda *_args, **_kwargs: effects.append("serve"),
+    )
+
+    if rejected:
+        with pytest.raises(SystemExit) as error:
+            cli.main()
+        assert error.value.code == 1
+        err = capsys.readouterr().err
+        assert "virtual interactive simulation profile" in err
+        assert "serve" in err
+        assert not secrets_path.exists()
+        assert effects == []
+        return
+
+    cli.main()
+    expected = ["credentials"]
+    if action == "launch":
+        expected += ["port", "probe", "probe"]
+    if check_only:
+        report = json.loads(capsys.readouterr().out)
+        assert report["mode"] == "simulation"
+        assert report["virtual_interactive"] is True
+        assert report["motion_enabled"] is False
+    else:
+        expected += [("app", mode, interactive), "serve"]
+    assert effects == expected
+    assert secrets_path.is_file()
