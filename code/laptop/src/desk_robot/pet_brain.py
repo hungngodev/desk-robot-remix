@@ -1455,7 +1455,9 @@ def build_active_tool_registry(
                     "requires_mac_confirmation": True,
                     "reason": "identity_uncertain",
                 }
-            canceled = host.memory.cancel_standing_intent(robot_id, intent_id)
+            canceled = host.memory.cancel_standing_intent(
+                robot_id, intent_id, source_event_id=_valid_event_id(turn.source_event_id),
+            )
             return {
                 "canceled": canceled is not None,
                 "intent_id": intent_id,
@@ -1508,6 +1510,7 @@ def build_active_tool_registry(
                 ),
                 deadline_at=deadline_val,
                 scope=update_scope,
+                source_event_id=_valid_event_id(turn.source_event_id),
             )
             return {
                 "updated": updated is not None,
@@ -1565,7 +1568,9 @@ def build_active_tool_registry(
         )
         if op in ("retire", "dismiss"):
             idea_id = str(call.arguments.get("idea_id") or "").strip()
-            dismissed = host.memory.dismiss_idea(idea_id, robot_id=robot_id)
+            dismissed = host.memory.dismiss_idea(
+                idea_id, robot_id=robot_id, source_event_id=_valid_event_id(turn.source_event_id),
+            )
             return {
                 "retired": dismissed is not None,
                 "idea_id": idea_id,
@@ -1593,6 +1598,7 @@ def build_active_tool_registry(
                 context_tags=tags,
                 extend_ttl_s=extend_ttl_s,
                 reconsider_at=reconsider_val,
+                source_event_id=_valid_event_id(turn.source_event_id),
             )
             return {
                 "revisited": revisited is not None,
@@ -1663,6 +1669,7 @@ def build_active_tool_registry(
                 ),
                 state="paused" if op == "pause_project" else None,
                 reconsider_at=reconsider_val,
+                source_event_id=_valid_event_id(turn.source_event_id),
             )
             return {
                 "updated": True,
@@ -1672,7 +1679,9 @@ def build_active_tool_registry(
             }
         if op == "retire_project":
             project_id = str(call.arguments.get("project_id") or "").strip()
-            retired = host.memory.retire_project(robot_id, project_id)
+            retired = host.memory.retire_project(
+                robot_id, project_id, source_event_id=_valid_event_id(turn.source_event_id),
+            )
             return {
                 "retired": retired is not None,
                 "project_id": project_id,
