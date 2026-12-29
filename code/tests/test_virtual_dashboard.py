@@ -216,6 +216,130 @@ async def test_authorized_dashboard_labels_mic_permission_not_capture(fleet, tok
         assert result.stdout.strip() == "dashboard checks completed"
 
 
+_EXPRESSION_RENDER_TEST = r'''
+const fs=require('node:fs'),vm=require('node:vm');
+const {html,state}=JSON.parse(fs.readFileSync(0,'utf8'));
+const elements=new Map();
+function element(id){
+  if(!elements.has(id)) elements.set(id,{style:{},attrs:{},textContent:'',value:'',disabled:false,
+    setAttribute(k,v){this.attrs[k]=v},prepend(){},addEventListener(name,handler){this['on'+name]=handler}});
+  return elements.get(id);
+}
+vm.runInNewContext(html.split('<script>')[1].split('</script>')[0],{
+  document:{getElementById:element,querySelector:s=>({content:s.includes('csrf')?'csrf':'robot-01'}),
+    createElement:()=>({append(){}})}, navigator:{language:'en-US'},
+  window:{setTimeout(){},addEventListener(){}},crypto:{randomUUID:()=> 'fixture'},
+  async fetch(url){if(url.endsWith('/state'))return {ok:true,json:async()=>state};
+    if(url.endsWith('/desk'))return {ok:true,json:async()=>({desk:{objects:{},robot:{}}})};
+    throw Error('unexpected route '+url)}
+});
+setImmediate(()=>console.log(JSON.stringify({face:element('faceLabel').textContent,
+  height:element('eyeL').attrs.height,otherHeight:element('eyeR').attrs.height,
+  fill:element('eyeL').style.fill,otherFill:element('eyeR').style.fill})));
+'''
+
+
+def _render_expression_state(node, page, state):
+    rendered = subprocess.run(
+        [node, "-e", _EXPRESSION_RENDER_TEST],
+        input=json.dumps({"html": page, "state": state}),
+        text=True, capture_output=True, timeout=10, check=False,
+    )
+    assert rendered.returncode == 0, rendered.stderr
+    return json.loads(rendered.stdout)
+
+
+@pytest.mark.parametrize(("mood", "height", "fill"), [
+    ("happy", "30", "#6ef7c8"), ("surprised", "56", "#6ef7c8"),
+    ("thinking", "32", "#d29922"), ("neutral", "44", "#6ef7c8"),
+])
+async def test_model_express_displays_the_selected_virtual_mood(
+    tmp_path, tokens, monkeypatch, mood, height, fill,
+):
+    import asyncio
+
+    from desk_robot.virtual_desk import VirtualDeskHead
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is unavailable for the virtual browser script test")
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = load_settings(
+        Path(__file__).resolve().parents[1] / "config/virtual-pet.toml",
+        overrides={"memory_dir": tmp_path / "memory", "trials_file": tmp_path / "trials.csv"},
+    )
+    settings.pet_autostart_enabled = False
+    settings.camera_enabled = False
+    entered, release = asyncio.Event(), asyncio.Event()
+    rounds = []
+    prompt = f"Show a {mood} expression."
+
+    async def provider(request):
+        assert request.url.host == "127.0.0.1" and request.url.path == "/api/chat"
+        context = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        assert context["text"] == prompt
+        rounds.append(context)
+        if len(rounds) == 1:
+            entered.set()
+            await asyncio.wait_for(release.wait(), 3)
+            decision = {"action": "tool", "mood": "none", "tool_calls": [{
+                "name": "express", "arguments": {"mood": mood},
+            }]}
+        else:
+            decision = {"action": "silence", "mood": "none"}
+        return httpx.Response(200, json={"message": {"content": json.dumps(decision)}})
+
+    app = create_app(settings)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1",
+                          trust_env=False) as client,
+        httpx.AsyncClient(transport=httpx.MockTransport(provider), trust_env=False) as local,
+    ):
+        runtime = app.state.runtime
+        head = runtime.pet.heads["robot-01"]
+        assert isinstance(head, VirtualDeskHead)
+        runtime.conversation.chat.client = local
+        auth = {"Authorization": "Bearer " + tokens[settings.coordinator_token_env]}
+        launch = await client.post("/v1/ui/session", headers=auth)
+        assert launch.status_code == 200
+        page = await client.get(launch.json()["launch_path"])
+        assert page.status_code == 200
+        csrf = page.text.split('name="desk-robot-csrf" content="')[1].split('"')[0]
+        headers = {"X-Desk-Robot-UI-CSRF": csrf}
+        url = "/ui/api/pet/robot-01"
+
+        async def render_state():
+            response = await client.get(url + "/state")
+            assert response.status_code == 200
+            return _render_expression_state(node, page.text, response.json())
+
+        initial = await render_state()
+        assert initial["height"] == initial["otherHeight"] == "44"
+        assert initial["fill"] == initial["otherFill"] == "#6ef7c8"
+        pending = asyncio.create_task(client.post(url + "/turn", headers=headers, json={
+            "event_id": f"expression-{mood}", "text": prompt,
+        }))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            listening = await render_state()
+            assert listening["face"] == "face: listening"
+            assert listening["fill"] == listening["otherFill"] == "#58a6ff"
+        finally:
+            release.set()
+            reply = await asyncio.wait_for(pending, 3)
+        assert reply.status_code == 200, reply.text
+        assert len(rounds) == 2
+        result, = reply.json()["tool_results"]
+        assert result["name"] == "express" and result["ok"]
+        assert result["data"]["displayed"] is True and result["data"]["mood"] == mood
+        assert head.face_events[-1][0] == f"mood:{mood}"
+        rendered = await render_state()
+        assert rendered["height"] == rendered["otherHeight"] == height
+        assert rendered["fill"] == rendered["otherFill"] == fill
+        assert rendered["face"] == f"face: {mood}"
+
+
 _VISION_READINESS_TEST = r"""
 const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
 const {html, fresh, failed, recovered, failedState, recoveredState, check} =
