@@ -4,12 +4,13 @@ import asyncio
 import base64
 import json
 import sqlite3
+import sys
 import time
 import wave
 from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
-from threading import Event
+from threading import Event, get_ident
 
 import httpx
 import pytest
@@ -123,6 +124,13 @@ async def open_mac(tmp_path, tokens, monkeypatch, *, scene=None, expired=False):
         "after_take",
         "pending_source",
         "pending_unrelated",
+        "pending_target_cancel",
+        "pending_other_target_cancel",
+        "pending_target_forget",
+        "pending_target_episode",
+        "target_wrong_token",
+        "target_failed",
+        "target_after_take",
     ],
 )
 async def test_mac_first_transfer_source_and_existing_target_authority(
@@ -174,6 +182,16 @@ async def test_mac_first_transfer_source_and_existing_target_authority(
         await report("whistle", CUE)
         prior = await source_for(CUE)
         await until(lambda: rt.pet._speech_task is None or rt.pet._speech_task.done())
+        if change == "target_wrong_token":
+            assert rt.memory.remember(
+                rid,
+                REQUEST_ID,
+                "Operator requested watering.",
+                kind="heard_human",
+                source_robot=rid,
+                witnessed=True,
+                insert_token="2" * 32,
+            )
         intent = (
             (
                 await user.post(
@@ -189,6 +207,23 @@ async def test_mac_first_transfer_source_and_existing_target_authority(
             .raise_for_status()
             .json()
         )
+        other_intent = None
+        if change == "pending_other_target_cancel":
+            other_intent = (
+                (
+                    await user.post(
+                        api + "/reminders",
+                        json={
+                            "trigger_kind": "observation",
+                            "trigger_query": "red notebook",
+                            "message": "Other reminder.",
+                            "source_event_id": "other-request",
+                        },
+                    )
+                )
+                .raise_for_status()
+                .json()
+            )
         await report("whistle", CUE)
         await asyncio.wait_for(entered.wait(), 2)
         source = await source_for(CUE, exclude=prior)
@@ -206,6 +241,9 @@ async def test_mac_first_transfer_source_and_existing_target_authority(
             "target_forget",
             "pending_source",
             "committed_failure",
+            "pending_target_cancel",
+            "pending_target_forget",
+            "pending_target_episode",
         }
         db = mutation = None
         reserve_started = Event()
@@ -250,25 +288,89 @@ async def test_mac_first_transfer_source_and_existing_target_authority(
                 assert source in {row["event_id"] for row in await records()}
             elif change == "target_cancel":
                 (await user.delete(api + "/reminders/" + intent["id"])).raise_for_status()
+            elif change == "target_wrong_token":
+                # A real stale conditional cleanup must preserve the
+                # operator's existing request and its linked target.
+                before = rt.memory.get_episode(rid, REQUEST_ID)
+                assert before is not None
+                assert not await asyncio.to_thread(
+                    rt.memory.forget_episode,
+                    rid,
+                    REQUEST_ID,
+                    if_insert_token="1" * 32,
+                )
+                assert rt.memory.get_episode(rid, REQUEST_ID) == before
+            elif change == "target_failed":
+                # Actual SQLite abort, not a fake API completion.
+                with sqlite3.connect(rt.settings.memory_dir / (rid + ".sqlite3")) as fault:
+                    fault.execute(
+                        "CREATE TRIGGER fail_target_cancel BEFORE UPDATE OF state "
+                        "ON standing_intents WHEN NEW.state='canceled' "
+                        "BEGIN SELECT RAISE(ABORT, 'fixture failure'); END"
+                    )
+                response = await user.delete(api + "/reminders/" + intent["id"])
+                assert response.status_code >= 500
+                assert rt.memory.get_standing_intent(intent["id"]) == claim
             elif change == "expired":
                 await asyncio.sleep(1.6)
-            elif change in {"pending_source", "pending_unrelated"}:
+            elif change.startswith("pending_"):
                 db = sqlite3.connect(rt.settings.memory_dir / (rid + ".sqlite3"))
                 db.execute("BEGIN IMMEDIATE")
-                monkeypatch.setattr(rt.memory, "reserve_episode_mutation", observe_reservation)
-                target = source if change == "pending_source" else other
-                mutation = asyncio.create_task(user.delete(api + "/memories/" + target))
+                if change in {"pending_source", "pending_unrelated", "pending_target_episode"}:
+                    monkeypatch.setattr(rt.memory, "reserve_episode_mutation", observe_reservation)
+                    target = (
+                        source
+                        if change == "pending_source"
+                        else other
+                        if change == "pending_unrelated"
+                        else REQUEST_ID
+                    )
+                    mutation = asyncio.create_task(user.delete(api + "/memories/" + target))
+                else:
+                    name = (
+                        "cancel_standing_intent"
+                        if change in {"pending_target_cancel", "pending_other_target_cancel"}
+                        else "forget_linked_context"
+                    )
+                    original = getattr(rt.memory, name)
+
+                    def entered_target(*args, **kwargs):
+                        reserve_started.set()
+                        return original(*args, **kwargs)
+
+                    monkeypatch.setattr(rt.memory, name, entered_target)
+                    request = (
+                        user.delete(api + "/reminders/" + intent["id"])
+                        if change == "pending_target_cancel"
+                        else user.delete(api + "/reminders/" + other_intent["id"])
+                        if change == "pending_other_target_cancel"
+                        else user.post(api + "/forget", json={"event_ids": [REQUEST_ID]})
+                    )
+                    mutation = asyncio.create_task(request)
                 await until(lambda: reserve_started.is_set() or mutation.done())
                 assert not mutation.done(), mutation.result().text if mutation.done() else ""
                 assert reserve_started.is_set()
+                if change == "pending_other_target_cancel":
+                    # The required mutation is owned/drained, not a blanket
+                    # private-read fence on another still-current reminder.
+                    pending = rt.conversation._has_pending_memory_mutations
+                    assert callable(pending) and pending(), "Target write is not owned/drained"
+                    assert rt._has_pending_memory_mutations is pending
+                    assert not pending(rid)
             release.set()
-            if change == "pending_source":
-                # Source retirement fence precedes the worker's actual commit.
+            if change == "pending_source" or change.startswith("pending_target_"):
+                # Exact source/target retirement fence precedes the worker's actual commit.
                 await asyncio.sleep(0.08)
                 assert not played()
                 assert not mutation.done()
                 db.rollback()
-                (await asyncio.wait_for(mutation, 3)).raise_for_status()
+                result = (await asyncio.wait_for(mutation, 3)).raise_for_status().json()
+                if change == "pending_target_episode":
+                    # No original request episode is retained, but its linked
+                    # target really was deleted; do not infer this from removed.
+                    assert not result["removed"]
+                if change == "pending_target_forget":
+                    assert result["intents_removed"] == 1
             if not rejected:
                 await until(lambda: bool(played()))
                 (cmd,) = played()
@@ -276,11 +378,21 @@ async def test_mac_first_transfer_source_and_existing_target_authority(
                 if change == "after_take":
                     removed = await user.delete(api + "/memories/" + source)
                     assert removed.raise_for_status().json()["removed"] == 1
+                if change == "target_after_take":
+                    canceled = await user.delete(api + "/reminders/" + intent["id"])
+                    assert canceled.raise_for_status().json()["state"] == "canceled"
+                    await until(
+                        lambda: any(
+                            item["op"] == "stop" and item["id"] == cmd["id"] for item in out
+                        )
+                    )
                 await voice.event({"event": "ended", "id": cmd["id"], "played": True})
-                if change == "pending_unrelated":
+                if change in {"pending_unrelated", "pending_other_target_cancel"}:
                     assert not mutation.done()
                     db.rollback()
-                    (await asyncio.wait_for(mutation, 3)).raise_for_status()
+                    result = (await asyncio.wait_for(mutation, 3)).raise_for_status().json()
+                    if change == "pending_other_target_cancel":
+                        assert result["state"] == "canceled" and result["id"] == other_intent["id"]
             if rejected:
                 await until(
                     lambda: (
@@ -300,15 +412,17 @@ async def test_mac_first_transfer_source_and_existing_target_authority(
             )
             row = rt.memory.get_standing_intent(intent["id"])
             assert bool(played()) is (not rejected)
-            if change == "target_forget":
+            if change in {"target_forget", "pending_target_forget", "pending_target_episode"}:
                 assert row is None
-            elif change == "target_cancel":
+            elif change in {"target_cancel", "pending_target_cancel", "target_after_take"}:
                 assert row.state == "canceled" and row.delivery_count == 0
             elif rejected:
                 assert row.state == "armed" and row.delivery_count == 0 and row.attempt_id is None
             else:
                 assert row.state == "delivered" and row.delivery_count == 1
-            assert speaker.last_playback_confirmed_for(rid) is (not rejected)
+            assert speaker.last_playback_confirmed_for(rid) is (
+                not rejected and change != "target_after_take"
+            )
             assert not rt.settings.robot(rid).motion_enabled
         finally:
             if db:
@@ -541,6 +655,7 @@ async def test_mac_known_unsent_settlement_owned_through_close_and_repeated_canc
         "locked_stop",
         "cancel_claim",
         "quiet_cycle_claim",
+        "target_cancel_claim",
     ],
 )
 async def test_mac_actual_source_insert_and_claim_owner(tmp_path, tokens, monkeypatch, boundary):
@@ -594,7 +709,7 @@ async def test_mac_actual_source_insert_and_claim_owner(tmp_path, tokens, monkey
             return value
 
         monkeypatch.setattr(rt.pet, "_store_observation", held_store)
-        if boundary in {"cancel_claim", "quiet_cycle_claim"}:
+        if boundary in {"cancel_claim", "quiet_cycle_claim", "target_cancel_claim"}:
             monkeypatch.setattr(rt.memory, "claim_standing_intent", held_claim)
         db = report_task = None
         try:
@@ -645,6 +760,20 @@ async def test_mac_actual_source_insert_and_claim_owner(tmp_path, tokens, monkey
                 release_claim.set()
                 with pytest.raises(asyncio.CancelledError):
                     await asyncio.wait_for(owner, 2)
+            elif boundary == "target_cancel_claim":
+                # Real cancellation transaction after claim commit but before
+                # its receipt binds in the matcher. The direct store owner is
+                # the same owner used by the authorized Remind cancel tool.
+                await until(claim_committed.is_set)
+                old_claim = rt.memory.get_standing_intent(saved["id"])
+                assert old_claim.state == "claimed"
+                canceled = await asyncio.to_thread(
+                    rt.memory.cancel_standing_intent,
+                    rid,
+                    saved["id"],
+                )
+                assert canceled.state == "canceled" and canceled.revision == old_claim.revision + 1
+                release_claim.set()
             elif boundary == "quiet_cycle_claim":
                 # The exact claim committed, but its owner has not resumed.
                 # Explicit Quiet on/off must retire that original acquisition.
@@ -660,10 +789,12 @@ async def test_mac_actual_source_insert_and_claim_owner(tmp_path, tokens, monkey
                 assert state.quiet_revision == original_quiet_revision + 2
                 release_claim.set()
                 await until(
-                    lambda: entered.is_set()
-                    or all(
-                        task.done() or meta[1] != "standing_intent"
-                        for task, meta in rt.pet._owned_task_meta.items()
+                    lambda: (
+                        entered.is_set()
+                        or all(
+                            task.done() or meta[1] != "standing_intent"
+                            for task, meta in rt.pet._owned_task_meta.items()
+                        )
                     )
                 )
                 assert not entered.is_set(), "Quiet cycle retired the old source before synthesis"
@@ -674,10 +805,11 @@ async def test_mac_actual_source_insert_and_claim_owner(tmp_path, tokens, monkey
                 )
             )
             row = rt.memory.get_standing_intent(saved["id"])
-            assert row.state == "armed" and row.delivery_count == 0 and row.attempt_id is None
+            assert row.state == ("canceled" if boundary == "target_cancel_claim" else "armed")
+            assert row.delivery_count == 0 and row.attempt_id is None
             assert not entered.is_set()
             assert not any(cmd["op"] == "play" for cmd in out)
-            if boundary != "locked_stop":
+            if boundary not in {"locked_stop", "target_cancel_claim"}:
                 if boundary == "no_store":
                     with sqlite3.connect(rt.settings.memory_dir / (rid + ".sqlite3")) as fault:
                         fault.execute("DROP TRIGGER ignore_source_fixture")
@@ -696,3 +828,210 @@ async def test_mac_actual_source_insert_and_claim_owner(tmp_path, tokens, monkey
                 db.close()
             if report_task:
                 await asyncio.gather(report_task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("locked", [False, True])
+async def test_mac_target_permission_never_reads_sqlite_on_stop_loop(
+    tmp_path, tokens, monkeypatch, locked
+):
+    async with open_mac(tmp_path, tokens, monkeypatch) as (rt, user, voice, out, entered, release):
+        rid = voice.rid
+        api = f"/v1/pet/{rid}"
+        (await user.post(api + "/start")).raise_for_status()
+        await until(lambda: rt.pet.states[rid].last_safety_ready is True)
+
+        async def report():
+            return (
+                await user.post(
+                    api + "/sound-event",
+                    json={
+                        "kind": "whistle",
+                        "description": CUE,
+                    },
+                )
+            ).raise_for_status()
+
+        await report()
+        await until(lambda: rt.pet._speech_task is None or rt.pet._speech_task.done())
+        saved = (
+            (
+                await user.post(
+                    api + "/reminders",
+                    json={
+                        "trigger_kind": "observation",
+                        "trigger_query": "nearby whistle",
+                        "message": MESSAGE,
+                    },
+                )
+            )
+            .raise_for_status()
+            .json()
+        )
+        await report()
+        await asyncio.wait_for(entered.wait(), 2)
+        assert rt.memory.get_standing_intent(saved["id"]).state == "claimed"
+        original = rt.memory.get_standing_intent
+        loop_id = get_ident()
+        synchronous_reads = []
+
+        def observed(*args, **kwargs):
+            if get_ident() == loop_id:
+                synchronous_reads.append(args)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(rt.memory, "get_standing_intent", observed)
+        child = None
+        try:
+            if locked:
+                # Separate genuine SQLite writer; no fake permission callback.
+                child = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    "-c",
+                    "import sqlite3,sys,time; "
+                    "db=sqlite3.connect(sys.argv[1]); db.execute('BEGIN EXCLUSIVE'); "
+                    "print('ready',flush=True); time.sleep(.65); db.rollback()",
+                    str(rt.settings.memory_dir / (rid + ".sqlite3")),
+                    stdout=asyncio.subprocess.PIPE,
+                )
+                assert (await asyncio.wait_for(child.stdout.readline(), 2)).strip() == b"ready"
+            started = time.monotonic()
+            heartbeat = asyncio.get_running_loop().create_future()
+            stop_started = []
+
+            async def stop():
+                stop_started.append(time.monotonic())
+                return await user.post(f"/v1/robots/{rid}/stop")
+
+            release.set()
+            stopped = asyncio.create_task(stop())
+            asyncio.get_running_loop().call_soon(lambda: heartbeat.set_result(time.monotonic()))
+            tick = await asyncio.wait_for(heartbeat, 2)
+            assert (await asyncio.wait_for(stopped, 3)).raise_for_status().json()["ok"]
+            assert not synchronous_reads, "Target playback permission must be metadata-only"
+            assert tick - started < 0.25 and stop_started[0] - started < 0.25
+            assert not rt.conversation.speaker.last_playback_confirmed_for(rid)
+        finally:
+            if child is not None:
+                await child.wait()
+
+
+async def test_detached_reminder_cancel_stays_owned_until_native_commit(
+    tmp_path, tokens, monkeypatch
+):
+    async with open_mac(tmp_path, tokens, monkeypatch) as (rt, user, voice, _, _, _):
+        rid = voice.rid
+        api = f"/v1/pet/{rid}"
+        saved = (
+            (
+                await user.post(
+                    api + "/reminders",
+                    json={
+                        "trigger_kind": "observation",
+                        "trigger_query": "nearby whistle",
+                        "message": MESSAGE,
+                    },
+                )
+            )
+            .raise_for_status()
+            .json()
+        )
+        worker_started, worker_finished = Event(), Event()
+        original = rt.memory.cancel_standing_intent
+
+        def observe(*args, **kwargs):
+            worker_started.set()
+            try:
+                return original(*args, **kwargs)
+            finally:
+                worker_finished.set()
+
+        monkeypatch.setattr(rt.memory, "cancel_standing_intent", observe)
+        db = sqlite3.connect(rt.settings.memory_dir / (rid + ".sqlite3"))
+        request = shutdown = None
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            request = asyncio.create_task(user.delete(api + "/reminders/" + saved["id"]))
+            await until(worker_started.is_set)
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+            shutdown = asyncio.create_task(rt.close())
+            await asyncio.sleep(0.15)
+            assert not worker_finished.is_set()
+            assert not shutdown.done() and not getattr(rt, "process_shutdown_confirmed", False)
+            db.rollback()
+            await asyncio.wait_for(shutdown, 3)
+            assert worker_finished.is_set() and rt.process_shutdown_confirmed
+            actual = rt.memory.get_standing_intent(saved["id"])
+            assert actual.state == "canceled" and actual.revision == saved["revision"] + 1
+            assert actual.delivery_count == 0
+        finally:
+            db.rollback()
+            db.close()
+            if request is not None:
+                await asyncio.gather(request, return_exceptions=True)
+            if shutdown is not None:
+                await asyncio.gather(shutdown, return_exceptions=True)
+
+
+async def test_actual_locked_target_delete_returns_redacted_503_and_leaves_fresh_cue(
+    tmp_path, tokens, monkeypatch
+):
+    async with open_mac(tmp_path, tokens, monkeypatch) as (rt, user, voice, out, entered, release):
+        rid = voice.rid
+        api = f"/v1/pet/{rid}"
+        (await user.post(api + "/start")).raise_for_status()
+        await until(lambda: rt.pet.states[rid].last_safety_ready is True)
+        await user.post(api + "/sound-event", json={"kind": "whistle", "description": CUE})
+        await until(lambda: rt.pet._speech_task is None or rt.pet._speech_task.done())
+        saved = (
+            (
+                await user.post(
+                    api + "/reminders",
+                    json={
+                        "trigger_kind": "observation",
+                        "trigger_query": "nearby whistle",
+                        "message": MESSAGE,
+                    },
+                )
+            )
+            .raise_for_status()
+            .json()
+        )
+        db = sqlite3.connect(rt.settings.memory_dir / (rid + ".sqlite3"))
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            started = time.monotonic()
+            error = await asyncio.wait_for(user.delete(api + "/reminders/" + saved["id"]), 5)
+            duration = time.monotonic() - started
+            assert duration >= 2.8
+            assert db.in_transaction
+        finally:
+            db.rollback()
+            db.close()
+        # Existing worker owner may have been either rejected or actually
+        # failed; neither may permanently retire the surviving target.
+        before = rt.memory.get_standing_intent(saved["id"])
+        assert before.state == "armed" and before.revision == saved["revision"]
+        pending = rt.conversation._has_pending_memory_mutations
+        assert callable(pending) and not pending()
+        fresh = CUE + " Again."
+        (
+            await user.post(api + "/sound-event", json={"kind": "whistle", "description": fresh})
+        ).raise_for_status()
+        await asyncio.wait_for(entered.wait(), 2)
+        release.set()
+        await until(lambda: any(cmd["op"] == "play" for cmd in out))
+        (cmd,) = (c for c in out if c["op"] == "play")
+        await voice.event({"event": "ended", "id": cmd["id"], "played": True})
+        await until(lambda: rt.memory.get_standing_intent(saved["id"]).state == "delivered")
+        assert rt.memory.get_standing_intent(saved["id"]).delivery_count == 1
+        print(
+            "ACTUAL_LOCKED_DELETE",
+            error.status_code,
+            repr(error.text),
+            round(duration, 3),
+            "fresh_count1",
+        )
+        assert error.status_code == 503
+        assert error.json() == {"detail": "Local memory unavailable"}

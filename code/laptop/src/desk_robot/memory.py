@@ -430,6 +430,18 @@ class StandingIntent:
     scope: StandingIntentScope = "private"
 
 
+@dataclass(eq=False, slots=True)
+class StandingSourceLease:
+    """Transient authority for one existing source-matcher owner, never a row cache."""
+
+    robot_id: str
+    source_event_id: str
+    source_retired: bool = False
+    target: StandingIntent | None = None
+    attempt_id: str | None = None
+    target_retired: bool = False
+
+
 @dataclass(frozen=True, slots=True)
 class PetIdea:
     """Short-lived, expiring thought/idea with zero hardware permissions."""
@@ -987,6 +999,11 @@ class MemoryStore:
         if not valid_unique_robot_ids(ids):
             raise ValueError("Duplicate robot memory identities are not allowed")
         self.robot_ids = frozenset(ids)
+        # Only transient active leases and admitted mutation selectors. Never
+        # hold this lock while touching SQLite, awaiting, or calling a speaker.
+        self._standing_lock = Lock()
+        self._standing_leases: set[StandingSourceLease] = set()
+        self._standing_mutations: dict[object, tuple[str, frozenset[str], frozenset[str]]] = {}
         self._protect_memory_root()
         self.initial_manual_quiet: set[str] = set()
         self.initial_input_permissions: dict[str, tuple[bool | None, bool | None]] = {}
@@ -2514,21 +2531,23 @@ class MemoryStore:
         """Forget locally, conditionally for a stale speech worker's own insert."""
         if type(event_id) is not str or not _EVENT_ID.fullmatch(event_id):
             raise ValueError("Invalid memory event ID")
-        with self._connect(robot_id) as db:
-            db.execute("BEGIN IMMEDIATE")
-            # Check ownership before advancing the mutation ledger or replay fence.
-            if if_insert_token is not None and db.execute(
-                "SELECT 1 FROM memories WHERE event_id=? AND relay_token=?",
-                (event_id, self._insert_receipt(if_insert_token)),
-            ).fetchone() is None:
-                return False
-            self._require_episode_mutation(db, event_id, mutation_generation)
-            # A forget arriving before a slow writer still fences that ID.
-            self._fence_episode_replay(db, event_id)
-            deleted = db.execute(
-                "DELETE FROM memories WHERE event_id=?", (event_id,)
-            ).rowcount == 1
-            self._forget_linked_context_tx(db, robot_id, [event_id])
+        with self._standing_target_mutation(robot_id, request_ids=(event_id,)):
+            with self._connect(robot_id) as db:
+                db.execute("BEGIN IMMEDIATE")
+                # Check ownership before advancing the mutation ledger or replay fence.
+                if if_insert_token is not None and db.execute(
+                    "SELECT 1 FROM memories WHERE event_id=? AND relay_token=?",
+                    (event_id, self._insert_receipt(if_insert_token)),
+                ).fetchone() is None:
+                    return False
+                self._require_episode_mutation(db, event_id, mutation_generation)
+                # A forget arriving before a slow writer still fences that ID.
+                self._fence_episode_replay(db, event_id)
+                deleted = db.execute(
+                    "DELETE FROM memories WHERE event_id=?", (event_id,)
+                ).rowcount == 1
+                _, prior_intents = self._forget_linked_context_tx(db, robot_id, [event_id])
+            self._retire_standing_targets(prior_intents)
             return deleted
 
     def count(self, robot_id: str) -> int:
@@ -3037,6 +3056,110 @@ class MemoryStore:
         assert row is not None
         return self._intent_from_row(row)
 
+    def open_standing_lease(self, robot_id: str, source_event_id: str) -> StandingSourceLease:
+        lease = StandingSourceLease(robot_id, source_event_id)
+        with self._standing_lock:
+            self._standing_leases.add(lease)
+        return lease
+
+    def close_standing_lease(self, lease: StandingSourceLease) -> None:
+        with self._standing_lock:
+            self._standing_leases.discard(lease)
+
+    def retire_standing_source(self, robot_id: str, event_id: str) -> None:
+        with self._standing_lock:
+            for lease in self._standing_leases:
+                if lease.robot_id == robot_id and lease.source_event_id == event_id:
+                    lease.source_retired = True
+
+    def standing_source_current(self, lease: StandingSourceLease) -> bool:
+        with self._standing_lock:
+            return lease in self._standing_leases and not lease.source_retired
+
+    def bind_standing_target(
+        self, lease: StandingSourceLease, matched: StandingIntent, attempt_id: str,
+    ) -> None:
+        with self._standing_lock:
+            lease.target = matched
+            lease.attempt_id = attempt_id
+            lease.target_retired = False
+
+    def bind_standing_claim(self, lease: StandingSourceLease, claimed: StandingIntent) -> bool:
+        # The claim may have committed and been canceled before its caller
+        # resumes. Do not replace an already retired binding with that receipt.
+        with self._standing_lock:
+            if lease.target_retired or not self._standing_target_matches(lease, claimed):
+                return False
+            lease.target = claimed
+            return True
+
+    @staticmethod
+    def _standing_target_matches(lease: StandingSourceLease, prior: StandingIntent) -> bool:
+        target = lease.target
+        if target is None or target.robot_id != prior.robot_id or target.id != prior.id:
+            return False
+        return target == prior or (
+            target.state == "armed" and prior.state == "claimed"
+            and prior.revision == target.revision + 1
+            and prior.attempt_id == lease.attempt_id
+        )
+
+    def standing_target_current(
+        self, lease: StandingSourceLease, claimed: StandingIntent, *, first_transfer: bool = False,
+    ) -> bool:
+        with self._standing_lock:
+            if (lease not in self._standing_leases or lease.target_retired
+                    or lease.target != claimed):
+                return False
+            return not first_transfer or not any(
+                robot_id == claimed.robot_id and (
+                    claimed.id in intent_ids or claimed.source_event_id in request_ids
+                )
+                for robot_id, intent_ids, request_ids in self._standing_mutations.values()
+            )
+
+    def begin_standing_target_mutation(
+        self, robot_id: str, *, intent_ids: Iterable[str] = (), request_ids: Iterable[str] = (),
+    ) -> Callable[[], None]:
+        robot_id = self._require_robot(robot_id)
+        targets = frozenset(
+            self._validate_entity_id(value, "standing intent ID") for value in intent_ids
+        )
+        requests = frozenset(request_ids)
+        if any(type(value) is not str or not _EVENT_ID.fullmatch(value) for value in requests):
+            raise ValueError("Invalid memory event ID")
+        token = object()
+        with self._standing_lock:
+            self._standing_mutations[token] = robot_id, targets, requests
+
+        def finish() -> None:
+            with self._standing_lock:
+                self._standing_mutations.pop(token, None)
+
+        return finish
+
+    @contextmanager
+    def _standing_target_mutation(self, robot_id, *, intent_ids=(), request_ids=()):
+        finish = self.begin_standing_target_mutation(
+            robot_id, intent_ids=intent_ids, request_ids=request_ids,
+        )
+        try:
+            yield
+        finally:
+            finish()
+
+    def _retire_standing_targets(self, prior_rows: Iterable[StandingIntent]) -> None:
+        # A linked deletion may remove many historical rows. Index them away
+        # from the audio permission lock; only active leases matter within it.
+        prior_by_id = {(row.robot_id, row.id): row for row in prior_rows}
+        with self._standing_lock:
+            for lease in self._standing_leases:
+                if lease.target is None:
+                    continue
+                prior = prior_by_id.get((lease.robot_id, lease.target.id))
+                if prior is not None and self._standing_target_matches(lease, prior):
+                    lease.target_retired = True
+
     def get_standing_intent(self, intent_id: str) -> StandingIntent | None:
         self._validate_entity_id(intent_id, "standing intent ID")
         for candidate in sorted(self.robot_ids):
@@ -3086,11 +3209,19 @@ class MemoryStore:
         params: tuple[object, ...],
         *,
         source: tuple[str, str] | None = None,
+        retire_target: bool = False,
     ) -> StandingIntent | None:
         self._require_robot(robot_id)
         self._validate_entity_id(intent_id, "standing intent ID")
+        prior = None
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
+            if retire_target:
+                prior = db.execute(
+                    f"SELECT {self._INTENT_COLUMNS} FROM standing_intents "
+                    "WHERE robot_id=? AND id=?",
+                    (robot_id, intent_id),
+                ).fetchone()
             if source is not None:
                 event_id, summary = source
                 # The automatic producer admitted one newly inserted event.
@@ -3105,6 +3236,8 @@ class MemoryStore:
                 f"SELECT {self._INTENT_COLUMNS} FROM standing_intents WHERE robot_id=? AND id=?",
                 (robot_id, intent_id),
             ).fetchone()
+        if prior is not None:
+            self._retire_standing_targets((self._intent_from_row(prior),))
         return self._intent_from_row(row) if row is not None else None
 
     def claim_standing_intent(
@@ -3282,25 +3415,29 @@ class MemoryStore:
         ts = self._coerce_now(now)
         updates.extend(("updated_at=?", "revision=revision+1"))
         params.extend((ts, robot_id, intent_id))
-        return self._cas_standing_intent(
-            robot_id, intent_id,
-            f"""UPDATE standing_intents
-                   SET {", ".join(updates)}
-                 WHERE robot_id=? AND id=? AND state IN ('armed', 'ambiguous')""",
-            tuple(params),
-        )
+        with self._standing_target_mutation(robot_id, intent_ids=(intent_id,)):
+            return self._cas_standing_intent(
+                robot_id, intent_id,
+                f"""UPDATE standing_intents
+                       SET {", ".join(updates)}
+                     WHERE robot_id=? AND id=? AND state IN ('armed', 'ambiguous')""",
+                tuple(params),
+                retire_target=True,
+            )
 
     def cancel_standing_intent(
         self, robot_id: str, intent_id: str, *, now: float | None = None,
     ) -> StandingIntent | None:
         ts = self._coerce_now(now)
-        return self._cas_standing_intent(
-            robot_id, intent_id,
-            """UPDATE standing_intents
-                  SET state='canceled', attempt_id=NULL, updated_at=?, revision=revision+1
-                WHERE robot_id=? AND id=? AND state IN ('armed', 'claimed', 'ambiguous')""",
-            (ts, robot_id, intent_id),
-        )
+        with self._standing_target_mutation(robot_id, intent_ids=(intent_id,)):
+            return self._cas_standing_intent(
+                robot_id, intent_id,
+                """UPDATE standing_intents
+                      SET state='canceled', attempt_id=NULL, updated_at=?, revision=revision+1
+                    WHERE robot_id=? AND id=? AND state IN ('armed', 'claimed', 'ambiguous')""",
+                (ts, robot_id, intent_id),
+                retire_target=True,
+            )
 
     def expire_due_intents(
         self, robot_id: str | None = None, *, now: float | None = None,
@@ -4364,7 +4501,7 @@ class MemoryStore:
     @classmethod
     def _forget_linked_context_tx(
         cls, db: sqlite3.Connection, robot_id: str, clean_ids: list[str],
-    ) -> dict[str, int]:
+    ) -> tuple[dict[str, int], tuple[StandingIntent, ...]]:
         marks = ",".join("?" for _ in clean_ids)
         for event_id in clean_ids:
             cls._fence_episode_replay(db, event_id)
@@ -4372,6 +4509,11 @@ class MemoryStore:
             f"DELETE FROM short_lived_ideas WHERE robot_id=? AND source_event_id IN ({marks})",
             (robot_id, *clean_ids),
         ).rowcount
+        prior_intents = tuple(cls._intent_from_row(row) for row in db.execute(
+            f"SELECT {cls._INTENT_COLUMNS} FROM standing_intents "
+            f"WHERE robot_id=? AND source_event_id IN ({marks})",
+            (robot_id, *clean_ids),
+        ).fetchall())
         intents_removed = db.execute(
             f"DELETE FROM standing_intents WHERE robot_id=? AND source_event_id IN ({marks})",
             (robot_id, *clean_ids),
@@ -4421,7 +4563,7 @@ class MemoryStore:
             "intents_removed": intents_removed,
             "projects_deleted": projects_deleted,
             "outcomes_cleared": outcomes_cleared,
-        }
+        }, prior_intents
 
     def forget_linked_context(
         self, robot_id: str, *, event_ids: tuple[str, ...] = (),
@@ -4440,6 +4582,9 @@ class MemoryStore:
             if type(event_id) is not str or not _EVENT_ID.fullmatch(event_id):
                 raise ValueError("Invalid memory event ID")
             clean_ids.append(event_id)
-        with self._connect(robot_id) as db:
-            db.execute("BEGIN IMMEDIATE")
-            return self._forget_linked_context_tx(db, robot_id, clean_ids)
+        with self._standing_target_mutation(robot_id, request_ids=clean_ids):
+            with self._connect(robot_id) as db:
+                db.execute("BEGIN IMMEDIATE")
+                counts, prior_intents = self._forget_linked_context_tx(db, robot_id, clean_ids)
+            self._retire_standing_targets(prior_intents)
+            return counts

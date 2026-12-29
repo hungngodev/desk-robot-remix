@@ -9,7 +9,7 @@ from threading import Event
 from types import SimpleNamespace
 
 import pytest
-from desk_robot.api_memory_routes import _create_memory_mutation_runner, _logger
+from desk_robot.api_memory_mutations import _create_memory_mutation_runner, _logger
 from desk_robot.attention import AttentionLedger
 from desk_robot.brain_context import (
     _budget_interaction,

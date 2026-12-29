@@ -9,7 +9,6 @@ import asyncio
 import base64
 import binascii
 import secrets
-import sqlite3
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict
@@ -21,6 +20,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field
 
 from .api_ingress import require_configured_robot, token_matches
+from .api_memory_mutations import _memory_storage_errors
 from .brain_arbiter import PRIORITY_HUMAN_SPEECH, MacAttentionSignal
 from .config import RobotConfig, Settings
 from .expression_policy import derive_expression_style
@@ -245,15 +245,8 @@ def _default_operator_dependency(app: FastAPI, ingress: object | None):
 
 
 async def _run_memory(fn, *args, **kwargs):
-    try:
+    with _memory_storage_errors():
         return await asyncio.to_thread(fn, *args, **kwargs)
-    except (sqlite3.DatabaseError, OSError) as exc:
-        if (
-            not isinstance(exc, (sqlite3.OperationalError, OSError))
-            and getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_NOTADB
-        ):
-            raise
-        raise HTTPException(503, "Local memory unavailable") from exc
 
 
 def retire_review_selections(app: FastAPI, robot_id: str, forgotten_ids: set[str]) -> None:
@@ -300,6 +293,7 @@ def register_pet_routes(
     runtime: object | None,
     ingress: object | None,
     *,
+    apply_mutation,
     settings: Settings | None = None,
     operator: Callable[..., object] | None = None,
     authorize: Callable[..., object] | None = None,
@@ -729,15 +723,27 @@ def register_pet_routes(
     async def delete_pet_reminder(robot_id: str, intent_id: str):
         _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
         _require_robot(active_settings, memory, robot_id)
+        def cancel_owned(target_robot: str):
+            existing = memory.get_standing_intent(intent_id)
+            if existing is None or existing.robot_id != target_robot:
+                raise HTTPException(404, "Reminder not found")
+            canceled = memory.cancel_standing_intent(target_robot, intent_id)
+            if canceled is None:
+                raise HTTPException(409, "Reminder is already terminal and cannot be canceled")
+            return canceled
+
         try:
-            existing = await _run_memory(memory.get_standing_intent, intent_id)
+            with _memory_storage_errors():
+                canceled = await apply_mutation(
+                    None, cancel_owned, robot_id,
+                    invalidate=lambda: None,
+                    target_scope=lambda: memory.begin_standing_target_mutation(
+                        robot_id, intent_ids=(intent_id,),
+                    ),
+                    privacy_reads=False,
+                )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-        if existing is None or existing.robot_id != robot_id:
-            raise HTTPException(404, "Reminder not found")
-        canceled = await _run_memory(memory.cancel_standing_intent, robot_id, intent_id)
-        if canceled is None:
-            raise HTTPException(409, "Reminder is already terminal and cannot be canceled")
         return _serialize_intent(canceled)
 
     @app.post("/v1/pet/{robot_id}/turn", dependencies=[Depends(op_dep)])

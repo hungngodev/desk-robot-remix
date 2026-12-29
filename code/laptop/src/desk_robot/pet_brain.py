@@ -3073,9 +3073,7 @@ async def match_and_deliver_standing_intents(
         return []
     memory, conversation = host.memory, host.conversation
     state = host.states[robot_id]
-    owner = asyncio.current_task()
-    assert owner is not None
-    state.standing_source_leases[owner] = cue.event_id
+    lease = memory.open_standing_lease(robot_id, cue.event_id)
 
     def _current_ts() -> float:
         return time.time() if now is None else float(now)
@@ -3084,7 +3082,7 @@ async def match_and_deliver_standing_intents(
         age = host._observation_age_s(cue.received_at, cue.received_continuous_at)
         pending = conversation._has_pending_memory_mutations
         return (
-            state.standing_source_leases.get(owner) == cue.event_id
+            memory.standing_source_current(lease)
             and not host._closed and state.enabled and state.generation == cue.generation
             and age is not None and age <= host.max_observation_age
             and cue.source_current()
@@ -3159,13 +3157,18 @@ async def match_and_deliver_standing_intents(
             if not _current_cue():
                 break
             attempt_id = f"att_{uuid.uuid4().hex[:12]}"
+            memory.bind_standing_target(lease, intent, attempt_id)
             try:
                 claimed = await claim(intent, attempt_id)
             except (MemoryWriteBackpressure, sqlite3.Error, OSError, ValueError):
                 continue
             if claimed is None:
                 continue
-            if _blocked(claimed.deadline_at) or not _current_cue():
+            if (
+                not memory.bind_standing_claim(lease, claimed)
+                or _blocked(claimed.deadline_at)
+                or not _current_cue()
+            ):
                 await settle(memory.release_standing_intent_claim, claimed)
                 continue
             try:
@@ -3174,11 +3177,15 @@ async def match_and_deliver_standing_intents(
                     claimed.message,
                     permission_check=lambda item=claimed: (
                         not _blocked(item.deadline_at)
-                        and host.memory.get_standing_intent(item.id) == item
+                        and memory.standing_target_current(lease, item)
                     ),
                     # Source expiry and exact revision retirement veto only
                     # the first possible transfer, never retract submitted audio.
-                    admission_check=_current_cue,
+                    admission_check=lambda item=claimed: (
+                        _current_cue() and memory.standing_target_current(
+                            lease, item, first_transfer=True,
+                        )
+                    ),
                     deliberate=False,
                     utterance_id=attempt_id,
                 )
@@ -3214,7 +3221,7 @@ async def match_and_deliver_standing_intents(
                 await settle(memory.release_standing_intent_claim, claimed)
         return delivered_ids
     finally:
-        state.standing_source_leases.pop(owner, None)
+        memory.close_standing_lease(lease)
 
 
 async def check_ambiguous_standing_intents(
