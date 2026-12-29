@@ -911,7 +911,7 @@ async def test_s06_reminder_eligibility_uses_virtual_autostart_safety_status(
 
         intent = rt.memory.create_standing_intent(rid, "virtual", "blue keys", "Pack the keys.")
         if operation == "checkin":
-            source = seed_witness(rt.memory, rid, "blue keys on the mat")
+            source = seed_witness(rt.memory, rid, "blue keys on the mat", cue_source="virtual")
             claimed = rt.memory.claim_standing_intent(intent, "first_attempt", source=source)
             assert claimed is not None
             assert rt.memory.mark_standing_intent_ambiguous(claimed)

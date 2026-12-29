@@ -107,6 +107,45 @@ async def open_mac(tmp_path, tokens, monkeypatch, *, scene=None, expired=False):
                 await voice.close()
 
 
+@pytest.mark.parametrize("trigger", ["visual", "virtual", "sound"])
+async def test_sound_report_cannot_substitute_for_sight(tmp_path, tokens, monkeypatch, trigger):
+    async with open_mac(tmp_path, tokens, monkeypatch) as (rt, user, voice, out, entered, release):
+        api = f"/v1/pet/{voice.rid}"
+        (await user.post(api + "/start")).raise_for_status()
+        await until(lambda: rt.pet.states[voice.rid].last_safety_ready is True)
+        created = await user.post(api + "/reminders", json={
+            "scope": "private", "trigger_kind": trigger,
+            "trigger_query": "whistle" if trigger == "sound" else "red keys",
+            "message": MESSAGE,
+        })
+        intent_id = created.raise_for_status().json()["id"]
+        report = await user.post(api + "/sound-event", json={
+            "kind": "whistle", "description": "A whistle beside a photo of red keys.",
+        })
+        report.raise_for_status()
+
+        def settled():
+            return all(
+                task.done() or meta[1] not in ("standing_intent", "standing_floor")
+                for task, meta in rt.pet._owned_task_meta.items()
+            )
+
+        release.set()
+        await until(lambda: any(cmd["op"] == "play" for cmd in out) or settled())
+        plays = [cmd for cmd in out if cmd["op"] == "play"]
+        for cmd in plays:
+            await voice.event({"event": "ended", "id": cmd["id"], "played": True})
+        await until(settled)
+        records = (await user.get(api + "/reminders")).raise_for_status().json()["reminders"]
+        row = next(row for row in records if row["id"] == intent_id)
+        if trigger == "sound":
+            assert entered.is_set() and len(plays) == 1
+            assert (row["state"], row["delivery_count"]) == ("delivered", 1)
+        else:
+            assert not entered.is_set() and not plays
+            assert (row["state"], row["delivery_count"]) == ("armed", 0)
+
+
 @pytest.mark.parametrize(
     "change",
     [

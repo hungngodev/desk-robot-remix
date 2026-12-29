@@ -37,6 +37,11 @@ from .private_files import (
     validate_private_directory_ancestry,
     validate_private_sqlite_files,
 )
+from .sensor_event_contract import (
+    EXTERNAL_SOUND_REPORT,
+    PHYSICAL_INITIATIVE_KINDS,
+    SOUND_EVENT_KINDS,
+)
 
 _EVENT_ID = re.compile(r"[A-Za-z0-9_-]{1,96}\Z")
 _EVENT_KIND = re.compile(r"[a-z_]{1,40}\Z")
@@ -62,6 +67,34 @@ def intent_tokens(text: str) -> frozenset[str]:
     normalized = unicodedata.normalize("NFC", text).casefold()
     return frozenset(_INTENT_TOKEN_RE.findall(normalized))
 
+
+def _reminder_source(cue_source: str | None | EllipsisType) -> str | None:
+    # An admitted physical head has no virtual marker. Omitted (ordinary
+    # memory writes) and unknown markers confer no automatic authority.
+    if cue_source is None:
+        return "head"
+    if type(cue_source) is str:
+        source = cue_source.strip().casefold()
+        if source in ("virtual", EXTERNAL_SOUND_REPORT):
+            return source
+    return None
+
+
+def _reminder_trigger_kinds(source: str | None, kind: str, camera: bool) -> set[str]:
+    """Use the producer and receipt, never the description, to establish modality."""
+    generic = {"observation", "reminder", "spoken_reminder", "timer"}
+    if source == EXTERNAL_SOUND_REPORT:
+        return generic | {"sound", kind} if kind in SOUND_EVENT_KINDS and not camera else set()
+    if source not in ("head", "virtual") or kind in SOUND_EVENT_KINDS:
+        return set()
+    body = kind in PHYSICAL_INITIATIVE_KINDS
+    if (body and camera) or (not body and not camera):
+        return set()  # A body event and a camera receipt are distinct producers.
+    if source == "virtual":
+        return {"virtual"}
+    if camera:
+        return generic | {"visual", "camera", "object_seen"}
+    return generic | {kind}
 
 
 # Submitted speech remains an outcome diagnostic, not proof of playback.
@@ -1150,6 +1183,13 @@ class MemoryStore:
                          access_count INTEGER NOT NULL DEFAULT 1
                        )"""
         )
+        # Old camera receipts alone cannot distinguish a virtual scene from
+        # a physical one. Keep those episodes readable with no inferred origin.
+        if "reminder_source" not in {row[1] for row in db.execute("PRAGMA table_info(memories)")}:
+            db.execute(
+                """ALTER TABLE memories ADD COLUMN reminder_source TEXT
+                   CHECK(reminder_source IN ('head','virtual','external_sound_report'))"""
+            )
 
     @staticmethod
     def _initialize_provenance_tables(db: sqlite3.Connection) -> None:
@@ -1954,15 +1994,17 @@ class MemoryStore:
             self._require_unsealed_event_write(db)
             if self._source_event_replay_fenced(db, event_id):
                 return None
+            reminder_source = _reminder_source(cue_source)
             cursor = db.execute(
                 """INSERT OR IGNORE INTO memories
                    (event_id,source_robot,witnessed,kind,summary,observed_at,confidence,
-                    relay_token,operator_edited,native_heard_turn,last_access_at,access_count)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,1)""",
+                    relay_token,operator_edited,native_heard_turn,last_access_at,access_count,
+                    reminder_source)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,1,?)""",
                 (
                     event_id, source_robot, int(witnessed), kind, summary.strip(),
                     float(when), float(confidence), relay_token, int(relay_operator_edited),
-                    native_heard_turn, float(when),
+                    native_heard_turn, float(when), reminder_source,
                 ),
             )
             # Keep a bounded episodic store; rich long term semantic memory can
@@ -2001,11 +2043,12 @@ class MemoryStore:
             if not retained:
                 return None
             matched: tuple[StandingIntent, ...] = ()
-            if cue_source is not ... and self._witnessed_episode_revision_tx(
+            if reminder_source is not None and self._witnessed_episode_revision_tx(
                 db, robot_id, event_id,
             ) == (summary.strip(), 0):
                 matched = self._eligible_standing_intents(
-                    db, robot_id, summary, cue_source,
+                    db, robot_id, summary,
+                    _reminder_trigger_kinds(reminder_source, kind, camera_provenance is not None),
                 )
             return StoredObservation(event_id, matched)
 
@@ -3249,13 +3292,14 @@ class MemoryStore:
         return None
 
     def _eligible_standing_intents(
-        self, db: sqlite3.Connection, robot_id: str, summary: str, cue_source: str | None,
+        self, db: sqlite3.Connection, robot_id: str, summary: str, trigger_kinds: set[str],
     ) -> tuple[StandingIntent, ...]:
+        if not trigger_kinds:
+            return ()
         tokens = intent_tokens(summary)
         normalized = unicodedata.normalize("NFC", summary).casefold().replace("\u2019", "'")
         if not tokens or _NEGATED_CUE_RE.search(normalized):
             return ()
-        virtual = cue_source is not None and cue_source.strip().casefold() == "virtual"
         rows = db.execute(
             f"""SELECT {self._INTENT_COLUMNS} FROM standing_intents
                 WHERE robot_id=? AND state='armed' AND attempt_id IS NULL
@@ -3268,7 +3312,7 @@ class MemoryStore:
         for row in rows:
             intent = self._intent_from_row(row)
             if (
-                (not virtual or intent.trigger_kind == "virtual")
+                intent.trigger_kind.casefold() in trigger_kinds
                 and (query := intent_tokens(intent.trigger_query))
                 and query.issubset(tokens)
             ):
@@ -3334,6 +3378,18 @@ class MemoryStore:
                 # generation. Never adopt a later revision as that observation.
                 if self._witnessed_episode_revision_tx(db, robot_id, event_id) != (summary, 0):
                     return None
+                evidence = db.execute(
+                    """SELECT m.reminder_source, m.kind, c.event_id IS NOT NULL, i.trigger_kind
+                       FROM memories AS m
+                       LEFT JOIN camera_provenance AS c ON c.event_id=m.event_id
+                       JOIN standing_intents AS i ON i.robot_id=? AND i.id=?
+                       WHERE m.event_id=?""",
+                    (robot_id, intent_id, event_id),
+                ).fetchone()
+                if evidence is None or evidence[3].casefold() not in _reminder_trigger_kinds(
+                    evidence[0], evidence[1], bool(evidence[2]),
+                ):
+                    return None
             cursor = db.execute(sql, params)
             if cursor.rowcount != 1:
                 return None
@@ -3350,6 +3406,8 @@ class MemoryStore:
         source: tuple[str, str], now: float | None = None,
     ) -> StandingIntent | None:
         """Claim an exact armed revision using its newly retained eyewitness source."""
+        if source is None:  # None is reserved for non-claim CAS transitions.
+            return None
         self._validate_entity_id(attempt_id, "attempt ID")
         ts = self._coerce_now(now)
         return self._cas_standing_intent(

@@ -5,8 +5,76 @@ from __future__ import annotations
 from dataclasses import replace
 
 import pytest
-from desk_robot.memory import MemoryStore, petrov_base_level_activation
+from desk_robot.memory import CameraProvenance, MemoryStore, petrov_base_level_activation
+from desk_robot.sensor_event_contract import EXTERNAL_SOUND_REPORT
 from standing_cue_fixture import seed_witness
+
+
+@pytest.mark.parametrize(
+    "kind,source,camera,allowed",
+    [
+        ("scene", "virtual", True, {"virtual"}),
+        ("touch_tap", "virtual", False, {"virtual"}),
+        ("scene", None, True, {"observation", "visual", "camera", "object_seen"}),
+        ("touch_tap", None, False, {"observation", "touch_tap"}),
+        ("whistle", EXTERNAL_SOUND_REPORT, False, {"observation", "sound", "whistle"}),
+        ("whistle", None, False, set()),
+        ("whistle", EXTERNAL_SOUND_REPORT, True, set()),
+        ("scene", EXTERNAL_SOUND_REPORT, False, set()),
+        ("scene", "unknown", True, set()),
+        ("virtual", None, True, {"observation", "visual", "camera", "object_seen"}),
+        ("scene", ..., True, set()),
+        ("scene", None, False, set()),
+    ],
+)
+def test_automatic_source_at_insert_and_claim(tmp_path, kind, source, camera, allowed):
+    rid, summary = "robot-01", "Red keys"
+    store = MemoryStore(tmp_path, [rid])
+    intents = [
+        store.create_standing_intent(rid, trigger, "keys", "Pack them.")
+        for trigger in (
+            "observation", "virtual", "visual", "camera", "object_seen",
+            "touch_tap", "sound", "whistle", "sound_clap",
+        )
+    ]
+    receipt = store.remember_observation(
+        rid, "cue", summary, kind=kind, cue_source=source, observed_at=123,
+        camera_provenance=CameraProvenance(123, 124) if camera else None,
+    )
+    assert receipt is not None
+    # Try every claim, even those the automatic matcher should never schedule.
+    # The database owns the actual trigger, not a caller's copy.
+    reopened = MemoryStore(tmp_path, [rid])
+    for intent in intents:
+        candidate = intent if intent.trigger_kind in allowed else replace(
+            intent, trigger_kind="observation",
+        )
+        claim = reopened.claim_standing_intent(candidate, "attempt", source=("cue", summary))
+        assert (claim is not None) == (intent.trigger_kind in allowed), intent.trigger_kind
+    assert {intent.trigger_kind for intent in receipt.matched_intents} == allowed
+
+
+def test_preexisting_camera_memory_has_no_automatic_reminder_authority(tmp_path):
+    rid, summary = "robot-01", "Red keys"
+    store = MemoryStore(tmp_path, [rid])
+    intent = store.create_standing_intent(rid, "visual", "keys", "Pack them.")
+    assert store.remember_observation(
+        rid, "old", summary, kind="scene", observed_at=123,
+        camera_provenance=CameraProvenance(123, 124), cue_source="virtual",
+    )
+    with store._connect(rid) as db:
+        db.execute("ALTER TABLE memories DROP COLUMN reminder_source")
+    reopened = MemoryStore(tmp_path, [rid])
+    assert reopened.get_episode(rid, "old").summary == summary
+    assert reopened.get_camera_provenance(rid, "old") == CameraProvenance(123, 124)
+    assert reopened.claim_standing_intent(intent, "missing", source=None) is None
+    assert reopened.claim_standing_intent(intent, "old-claim", source=("old", summary)) is None
+    receipt = reopened.remember_observation(
+        rid, "new", summary, kind="scene", observed_at=125,
+        camera_provenance=CameraProvenance(125, 126), cue_source=None,
+    )
+    assert receipt.matched_intents == (intent,)
+    assert reopened.claim_standing_intent(intent, "fresh-claim", source=("new", summary))
 
 
 def test_standing_intent_cas_lifecycle_and_ambiguous_reopen(tmp_path):
