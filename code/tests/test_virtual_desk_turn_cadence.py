@@ -207,3 +207,57 @@ async def test_servo_commands_require_attached_channels_and_rejection_is_atomic(
     await head.command("disarm")
     await head.command("armdrive")
     assert world.armed and not head.servos_attached
+
+
+@pytest.mark.parametrize(("x", "y", "clear"), [
+    (370, 319, False),  # obstacle overlaps the left jaw, clear of the target ray
+    (390, 299, False),  # wrapper extends beyond the target centre
+    (370, 326, True),   # one millimetre outside both jaws and wrapper
+])
+async def test_closure_requires_clear_jaws_and_payload(world, x, y, clear):
+    head = VirtualDeskHead("robot-01", world)
+    world.move_object("wrapped candy", 380, 300)
+    world.add_obstacle(DeskObstacle("flank", x, y, 4, 6))
+    await head.command("arm")
+    await head.command("grip 110")
+    assert world.held_object == ("wrapped candy" if clear else None)
+    assert (world.jaw_force_raw > 2000) is clear
+
+
+@pytest.mark.parametrize("interval", [180, 1])
+async def test_raised_payload_stops_before_a_thin_wall(world, interval):
+    head = VirtualDeskHead("robot-01", world)
+    world.move_object("wrapped candy", 380, 300)
+    world.add_obstacle(DeskObstacle("wall", 395, 280, 2, 40))
+    await head.command("arm")
+    await head.command("grip 110")
+    assert world.held_object == "wrapped candy"
+    await head.command("lift 110")
+    await head.command("drive 40 40 200")
+    for _ in range(180 // interval):
+        world.step(interval)
+    # The wrapper starts 1 mm short of the wall and moves 0.1 mm per tick.
+    assert world.objects["wrapped candy"].x_mm == pytest.approx(380.9)
+    assert world.x_mm == pytest.approx(300.9)
+    assert not any(world.motor)
+    assert world.held_object == "wrapped candy" and world.jaw_force_raw > 2000
+    assert (await head.status())["safety"]["ready"]
+
+
+@pytest.mark.parametrize("interval", [100, 1])
+async def test_turn_checks_the_outer_jaw_but_keeps_the_gap_clear(world, interval):
+    head = VirtualDeskHead("robot-01", world)
+    # Left jaw tip passes through y=330 during this turn. A second obstacle
+    # sits between the jaws, beyond the chassis and outside both swept tips.
+    world.add_obstacle(DeskObstacle("in_gap", 372, 299, 1, 2))
+    world.add_obstacle(DeskObstacle("corner", 378, 330, 4, 1))
+    await head.command("armdrive")
+    await head.command("drive 40 -40 100")
+    for _ in range(100 // interval):
+        world.step(interval)
+    assert 60 <= world.yaw_mrad <= 62
+    assert not any(world.motor)
+    world.remove_obstacle("corner")
+    await head.command("drive 40 -40 30")
+    world.step(30)
+    assert 90 <= world.yaw_mrad <= 92

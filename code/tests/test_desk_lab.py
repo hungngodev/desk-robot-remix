@@ -165,6 +165,75 @@ async def test_grasp_geometry_moves_with_jaws_without_changing_camera_pose(label
     assert await head.snapshot() == image
 
 
+@pytest.mark.parametrize("yaw_mrad", [785, 1571, -1571, 3140])
+async def test_key_ring_pose_survives_grip_turn_release_and_body_swap(yaw_mrad):
+    pytest.importorskip("mujoco")
+    from desk_robot.desk_lab import LabDesk
+    from desk_robot.virtual_desk import VirtualDeskHead
+
+    def ring_mm(world):
+        data = world._scene()
+        ring, = (
+            i for i in range(world._model.ngeom)
+            if world._model.geom_type[i] == world._mj.mjtGeom.mjGEOM_CYLINDER
+            and world._model.geom_size[i, 0] < .02
+        )
+        return tuple(float(coord) * 1000 for coord in data.geom_xpos[ring])
+
+    world = LabDesk(yaw_mrad=yaw_mrad)
+    world.objects = {"red keys": world.objects["red keys"]}
+    yaw = yaw_mrad / 1000
+    x = world.x_mm + 80 * math.cos(yaw)
+    y = world.y_mm + 80 * math.sin(yaw)
+    world.move_object("red keys", x, y)
+    head = VirtualDeskHead("pip", world)
+    await head.command("arm")
+    resting = ring_mm(world)
+    assert resting == pytest.approx((x, y + 17, 2))
+    await head.command("grip 110")
+    assert world.held_object == "red keys"
+    assert ring_mm(world) == pytest.approx(resting)
+
+    await head.command("lift 110")
+    await head.command("drive 40 -40 100")
+    world.step(100)
+    assert world.yaw_mrad != yaw_mrad
+    # Rotate the original off-centre feature about the chassis, including
+    # a turn through the signed angle boundary.
+    turn = world.yaw_mrad / 1000 - yaw
+    dx, dy = resting[0] - world.x_mm, resting[1] - world.y_mm
+    expected = (
+        world.x_mm + dx * math.cos(turn) - dy * math.sin(turn),
+        world.y_mm + dx * math.sin(turn) + dy * math.cos(turn),
+    )
+    assert ring_mm(world) == pytest.approx((*expected, 22))
+    await head.command("lift 60")
+    await head.command("grip 60")
+    assert world.held_object is None
+    assert ring_mm(world) == pytest.approx((*expected, 2))
+    assert ring_mm(world.copy_scene_for_body()) == pytest.approx((*expected, 2))
+    await head.command("grip 110")
+    assert world.held_object == "red keys"
+    assert ring_mm(world) == pytest.approx((*expected, 2))
+
+
+def test_desk_object_yaw_roundtrip_and_default_for_older_scenes(tmp_path):
+    import json
+
+    from desk_robot.virtual_desk import VirtualDeskWorld
+
+    desk = VirtualDeskWorld()
+    desk.objects["red keys"].yaw_mrad = 731.25
+    desk.save(tmp_path, "pip")
+    restored = VirtualDeskWorld.resume(tmp_path, "pip")
+    assert restored.objects["red keys"].yaw_mrad == 731.25
+    path = tmp_path / "pip.desk.json"
+    saved = json.loads(path.read_text())
+    del saved["objects"]["red keys"]["yaw_mrad"]
+    path.write_text(json.dumps(saved))
+    assert VirtualDeskWorld.resume(tmp_path, "pip").objects["red keys"].yaw_mrad == 0
+
+
 def test_virtual_floor_beams_distinguish_jaw_interference_from_support():
     pytest.importorskip("mujoco")
     from desk_robot.desk_lab import LabDesk

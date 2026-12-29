@@ -636,6 +636,63 @@ async def test_held_target_stays_in_the_jaws_until_release(label):
     assert world.objects[label].x_mm == pytest.approx(371)
 
 
+@pytest.mark.parametrize("label", ["red keys", "wrapped candy"])
+async def test_disarm_releases_load_before_wheel_only_rearm(label):
+    world = VirtualDeskWorld()
+    world.objects = {label: world.objects[label]}
+    world.move_object(label, 380, 300)
+    head = VirtualDeskHead("robot-01", world)
+    vision = HonestDeskVision()
+
+    async def jaw_force():
+        return validate_aux(await head.aux_status(), head.id)["force"]["adc"][1]
+
+    empty = await jaw_force()
+    ground, = await vision.detect(await head.snapshot(), label)
+    await head.command("arm")
+    await head.command("grip 110")
+    await head.command("lift 110")
+    raised, = await vision.detect(await head.snapshot(), label)
+    assert raised.center[1] < ground.center[1] and await jaw_force() > empty
+
+    await head.command("disarm")
+    assert not world.armed and not head.servos_attached
+    assert world.held_object is None and await jaw_force() == empty
+    dropped, = await vision.detect(await head.snapshot(), label)
+    assert dropped.center == ground.center
+    await head.command("armdrive")
+    await head.command("drive 40 40 100")
+    world.step(100)
+    assert world.x_mm > 300
+    assert (world.objects[label].x_mm, world.objects[label].y_mm) == (380, 300)
+
+
+@pytest.mark.parametrize("interruption", ["stop", "halt", "watchdog", "dock", "lifted"])
+async def test_wheel_inhibition_retains_virtual_grip_until_servos_detach(interruption):
+    world = VirtualDeskWorld()
+    head = VirtualDeskHead("robot-01", world)
+    world.move_object("red keys", 380, 300)
+    await head.command("arm")
+    await head.command("grip 110")
+    await head.command("lift 110")
+    held_force = world.jaw_force_raw
+    await head.command("drive 20 20 250")
+    if interruption == "watchdog":
+        world.step(200)
+    elif interruption == "dock":
+        world.set_dock_state(contact=True)
+    elif interruption == "lifted":
+        world.set_lifted(True)
+    else:
+        await head.command(interruption)
+    assert not any(world.motor) and world.armed == (interruption == "stop")
+    assert world.grip_attached and world.lift_attached
+    assert world.held_object == "red keys" and world.jaw_force_raw == held_force
+    await head.command("disarm")
+    assert not head.servos_attached and world.held_object is None
+    assert world.jaw_force_raw < 500
+
+
 @pytest.mark.parametrize("fault", ["two", "blocked", "raised", "off_axis", "behind_jaws"])
 async def test_virtual_grasp_requires_one_target_inside_clear_lowered_jaws(fault):
     world = VirtualDeskWorld()

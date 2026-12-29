@@ -113,6 +113,7 @@ class DeskObject:
     occluded: bool = False
     weight_g: float = 15.0
     liftable: bool = True
+    yaw_mrad: float = 0.0  # World orientation, including while carried.
 
 
 @dataclass(frozen=True)
@@ -185,12 +186,14 @@ def _wrap_mrad(yaw_mrad: float) -> float:
 
 def _segment_intersects_aabb(
     x0: float, y0: float, x1: float, y1: float, obs: DeskObstacle, *, pad: float = 0.0,
+    pad_y: float | None = None,
 ) -> bool:
+    pad_y = pad if pad_y is None else pad_y
     dx, dy = x1 - x0, y1 - y0
     tmin, tmax = 0.0, 1.0
     for p, q_min, q_max in (
         (dx, obs.x_mm - pad - x0, obs.x_mm + obs.width_mm + pad - x0),
-        (dy, obs.y_mm - pad - y0, obs.y_mm + obs.height_mm + pad - y0),
+        (dy, obs.y_mm - pad_y - y0, obs.y_mm + obs.height_mm + pad_y - y0),
     ):
         if abs(p) < 1e-9:
             if q_min > 0 or q_max < 0:
@@ -292,6 +295,7 @@ class VirtualDeskWorld:
     lift_angle: int = 60
     held_object: str | None = None
     _held_xy: tuple[float, float] = field(default=(0.0, 0.0), init=False, repr=False)
+    _held_yaw_mrad: float = field(default=0.0, init=False, repr=False)
     jaw_force_raw: int = 120
     force_excess: bool = False
     wheel_stalled: bool = False
@@ -407,6 +411,14 @@ class VirtualDeskWorld:
         self.motor = (0, 0)
         self.drive_deadline_ms = 0
 
+    def force_disarm(self) -> None:
+        """Detach both servos and leave the payload at its last desk position."""
+        self.stop_motion()
+        self.armed = False
+        self.lift_attached = False
+        self.grip_attached = False
+        self.release_object()
+
     def _enforce_interlocks(self) -> tuple[bool, str]:
         """Check the body independently of Mac polling. Preserve holding servo PWM."""
         if self.cliff_fault_sensor is None and not self.lifted_off_desk:
@@ -450,12 +462,51 @@ class VirtualDeskWorld:
         limit = BODY_ACTIVE_WHEEL_WATCHDOG_MS if any(self.motor) else BODY_IDLE_WATCHDOG_MS
         return max(0, limit - (now_ms - self.last_control_ms))
 
+    def _jaw_path_blocked(
+        self, nx: float, ny: float, next_yaw_mrad: float,
+        payload: tuple[DeskObject, tuple[float, float]] | None,
+    ) -> bool:
+        """Sweep both jaws separately and any load. Lab obstacles exceed full lift."""
+        if not self.obstacles:
+            return False
+        half_turn = math.remainder((next_yaw_mrad - self.yaw_mrad) / 1000, math.tau) / 2
+        mid = self.yaw_mrad / 1000 + half_turn
+        c, s = math.cos(mid), math.sin(mid)
+        hx = abs(c) * JAW_HALF_LENGTH_MM + abs(s) * JAW_HALF_WIDTH_MM
+        hy = abs(s) * JAW_HALF_LENGTH_MM + abs(c) * JAW_HALF_WIDTH_MM
+        boxes = [(JAW_CENTER_MM, side, hx, hy) for side in (-JAW_SIDE_MM, JAW_SIDE_MM)]
+        if payload is not None:
+            obj, offset = payload
+            # Rotation-independent bounds from LabDesk: wrapper vertices, key
+            # ring and shaft, full block diagonal, or the outer tape radius.
+            radius = obj.radius_mm
+            if obj.shape == "candy":
+                radius = 14.0
+            elif obj.shape == "key":
+                radius = max(17 + 11, math.hypot(4, radius))
+            elif obj.shape == "block":
+                radius *= math.sqrt(2)
+            boxes.append((*offset, radius, radius))
+        for forward, left, half_x, half_y in boxes:
+            dx, dy = c * forward - s * left, s * forward + c * left
+            # Bound rotation away from the midpoint by the longest corner arc.
+            extra = abs(half_turn) * (math.hypot(forward, left) + math.hypot(half_x, half_y))
+            if any(_segment_intersects_aabb(
+                self.x_mm + dx, self.y_mm + dy, nx + dx, ny + dy, obs,
+                pad=half_x + extra, pad_y=half_y + extra,
+            ) for obs in self.obstacles.values()):
+                return True
+        return False
+
     def _advance_wheels(self, elapsed_ms: int) -> None:
         # One command-clock tick per integration step, bounded by the active
         # watchdog. Sweep each segment so even a grazing corner stops the body.
         left, right = self.motor
         dist = (left + right) * 0.5 * _WHEEL_MM_PER_PWM_MS
         dyaw = (left - right) * 0.5 * _TURN_MRAD_PER_PWM_MS
+        payload = None
+        if self.held_object is not None and self.held_object in self.objects:
+            payload = self.objects[self.held_object], self._held_xy
         for _ in range(elapsed_ms):
             x, y, yaw = self.x_mm, self.y_mm, self.yaw_mrad
             direction = (yaw + dyaw / 2) / 1000.0
@@ -463,24 +514,25 @@ class VirtualDeskWorld:
             # threshold crossing when the sensor lands exactly on the margin.
             nx = round(x + dist * math.cos(direction), 9)
             ny = round(y + dist * math.sin(direction), 9)
+            nyaw = _wrap_mrad(yaw + dyaw)
             if any(
                 _segment_intersects_aabb(x, y, nx, ny, obs, pad=self.radius_mm)
                 for obs in self.obstacles.values()
-            ):
+            ) or self._jaw_path_blocked(nx, ny, nyaw, payload):
                 self.stop_motion()
                 break
-            self.x_mm, self.y_mm, self.yaw_mrad = nx, ny, _wrap_mrad(yaw + dyaw)
+            self.x_mm, self.y_mm, self.yaw_mrad = nx, ny, nyaw
             ready, _ = self._enforce_interlocks()
             if not ready:
                 # Retain the first failing lane and the last supported pose.
                 self.x_mm, self.y_mm, self.yaw_mrad = x, y, yaw
                 break
-        if self.held_object is not None and self.held_object in self.objects:
-            obj = self.objects[self.held_object]
+        if payload is not None:
+            obj, (forward, left) = payload
             yaw_rad = self.yaw_mrad / 1000.0
-            forward, left = self._held_xy
             obj.x_mm = self.x_mm + forward * math.cos(yaw_rad) - left * math.sin(yaw_rad)
             obj.y_mm = self.y_mm + forward * math.sin(yaw_rad) + left * math.cos(yaw_rad)
+            obj.yaw_mrad = math.remainder(self.yaw_mrad + self._held_yaw_mrad, 1000 * math.tau)
 
     def step(self, dt_ms: int) -> None:
         """Advance the clock and integrate the current bounded motion command."""
@@ -611,8 +663,11 @@ class VirtualDeskWorld:
             if candidate is not None or not obj.liftable or self._ray_blocked(obj.x_mm, obj.y_mm):
                 return
             candidate = obj, (forward, left)
-        if candidate is not None:
+        if candidate is not None and not self._jaw_path_blocked(
+            self.x_mm, self.y_mm, self.yaw_mrad, candidate,
+        ):
             obj, self._held_xy = candidate
+            self._held_yaw_mrad = obj.yaw_mrad - self.yaw_mrad
             self.held_object = obj.name
             self.jaw_force_raw = 2400 + round(obj.weight_g * 50)
 
@@ -658,19 +713,14 @@ class VirtualDeskWorld:
         self._sample_instruments()
 
     def reset(self, scene: str = "default") -> None:
+        self.force_disarm()
         self.world_epoch += 1
         self.origin += 1
         self.x_mm = 300.0
         self.y_mm = 300.0
         self.yaw_mrad = 0.0
-        self.armed = False
-        self.lift_attached = False
-        self.grip_attached = False
         self.grip_angle = self.lift_angle = 60
-        self.stop_motion()
         self.command_timeout_latched = False
-        self.held_object = None
-        self.jaw_force_raw = 120
         self.force_excess = False
         self.wheel_stalled = False
         self.lifted_off_desk = False
@@ -723,6 +773,7 @@ class VirtualDeskWorld:
                 name: {
                     "x_mm": o.x_mm,
                     "y_mm": o.y_mm,
+                    "yaw_mrad": o.yaw_mrad,
                     "shape": o.shape,
                     "color_rgb": list(o.color_rgb),
                     "occluded": o.occluded,
@@ -1205,12 +1256,12 @@ class VirtualDeskHead:
                 w.grip_attached = True
             elif op == "armlift":
                 w.lift_attached = True
-        elif op in {"disarm", "halt"}:
+        elif op == "disarm":
+            w.force_disarm()
+        elif op == "halt":
+            # Terminal wheel stop retains the holding servo PWM.
             w.stop_motion()
             w.armed = False
-            if op == "disarm":
-                w.lift_attached = False
-                w.grip_attached = False
         elif op == "stop":
             w.stop_motion()
         elif op in {"drive", "lift", "grip", "keepalive"} and not w.armed:

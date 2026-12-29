@@ -42,7 +42,8 @@ class LabDesk(VirtualDeskWorld):
             if not obj.occluded:
                 held = obj.name == self.held_object
                 xy = self._held_xy if held else (obj.x_mm, obj.y_mm)
-                objects.append((obj.shape, xy, obj.color_rgb, obj.radius_mm, held))
+                yaw = self._held_yaw_mrad if held else obj.yaw_mrad
+                objects.append((obj.shape, xy, yaw, obj.color_rgb, obj.radius_mm, held))
         layout = (
             self.width_mm,
             self.height_mm,
@@ -116,18 +117,24 @@ class LabDesk(VirtualDeskWorld):
             )
         rig = SubElement(body, "body", name="pip", mocap="true")
         jaws = SubElement(body, "body", name="jaws", mocap="true")
-        for shape, (x, y), rgb, radius, held in objects:
-            parent = jaws if held else body
+        for shape, (x, y), yaw, rgb, radius, held in objects:
+            # Keep every part in object coordinates. A grasp changes only
+            # the parent and the object's transform relative to that parent.
+            half = yaw / 2000
+            parent = SubElement(
+                jaws if held else body, "frame", pos=_metres(x, y, 0),
+                quat=f"{math.cos(half)} 0 0 {math.sin(half)}",
+            )
             color = " ".join(str(c / 255) for c in rgb) + " 1"
             if shape == "candy":
                 SubElement(
-                    parent, "geom", type="mesh", mesh="wrapper", pos=_metres(x, y, 14), rgba=color
+                    parent, "geom", type="mesh", mesh="wrapper", pos=_metres(0, 0, 14), rgba=color
                 )
                 continue
             if shape == "tape":
                 for i in range(16):
                     points = [
-                        (x, y + 0.8 * radius * math.sin(t), radius * (1 + 0.8 * math.cos(t)))
+                        (0, 0.8 * radius * math.sin(t), radius * (1 + 0.8 * math.cos(t)))
                         for t in (i * math.pi / 8, (i + 1) * math.pi / 8)
                     ]
                     SubElement(
@@ -145,7 +152,7 @@ class LabDesk(VirtualDeskWorld):
                     "geom",
                     type="cylinder",
                     size=".011 .002",
-                    pos=_metres(x, y + 17, 2),
+                    pos=_metres(0, 17, 2),
                     rgba=color,
                 )
                 for offset in (-18, -11):
@@ -154,14 +161,14 @@ class LabDesk(VirtualDeskWorld):
                         "geom",
                         type="box",
                         size=".005 .002 .002",
-                        pos=_metres(x + 6, y + offset, 2),
+                        pos=_metres(6, offset, 2),
                         rgba=color,
                     )
             kind, size, z = {
                 "key": ("box", _metres(4, radius, 2), 2),
                 "block": ("box", _metres(radius, radius, radius), radius),
             }[shape]
-            SubElement(parent, "geom", type=kind, pos=_metres(x, y, z), size=size, rgba=color)
+            SubElement(parent, "geom", type=kind, pos=_metres(0, 0, z), size=size, rgba=color)
         SubElement(
             rig,
             "geom",
