@@ -17,7 +17,7 @@ from desk_robot.brain_arbiter import (
 )
 from desk_robot.config import load_settings
 from desk_robot.mac_voice import MacVoice
-from desk_robot.proactive_brain import TurnState
+from desk_robot.proactive_brain import TargetReference, TurnState
 
 RID = "robot-01"
 API = f"/v1/pet/{RID}"
@@ -310,7 +310,7 @@ def test_optional_finish_is_idempotent_and_old_finish_cannot_retire_human_pendin
     # Repeated completions of that generation cannot spend a human correction.
     state = TurnState()
     human = state.on_human_speech_onset()
-    state.pending_target = "red keys"
+    state.set_pending_target(human.value, TargetReference("red keys", "fixture-target"))
     state.interrupt_for_human()
     optional = state.try_advance(priority=PRIORITY_INITIATIVE)
     assert optional is not None

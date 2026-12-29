@@ -21,6 +21,7 @@ from typing import Any
 from .brain_arbiter import (
     HEAD_READ_ONLY_RECEIPT_SOURCES,
     PRIORITY_HUMAN_SPEECH,
+    PRIORITY_INITIATIVE,
     PRIORITY_STOP,
     power_claim_receipts,
     proactive_unverified_action_claim,
@@ -49,6 +50,7 @@ from .proactive_brain import (
     ActiveToolRegistry,
     BrainDecision,
     InteractionTurn,
+    TargetReference,
     ToolCall,
     ToolResult,
     proactive_memory_recall_receipt,
@@ -1963,7 +1965,10 @@ def _store_completed_turn(
 
 
 def retire_forgotten_turns(host: Any, robot_id: str, event_ids: Sequence[str]) -> None:
-    """Retire only known exact source replies on the owning event loop."""
+    """Retire only known exact source replies and targets on the owning event loop."""
+    turn_state = host.turn_states.get(robot_id)
+    if turn_state is not None:
+        turn_state.retire_forgotten_targets(event_ids)
     completed = host._completed_turns
     inflight = host._inflight_turns
     for event_id in event_ids:
@@ -2137,12 +2142,17 @@ async def run_brain_turn(
     transmitted = False
     local_reply_grant: Callable[[], bool] | None = None
     completed_effect = False
+    admitted_target: TargetReference | None = None
+    planning_target_ref: TargetReference | None = None
 
     def _retired_reply() -> BrainDecision | None:
         return owned_settlement.retired if owned_settlement is not None else None
 
     def _source_current() -> bool:
-        return _retired_reply() is None
+        return _retired_reply() is None and all(
+            target is None or target.text is not None
+            for target in (admitted_target, planning_target_ref)
+        )
 
     def _unadmitted(resolved: BrainDecision) -> BrainDecision:
         if owned_future is not None and not owned_future.done():
@@ -2180,12 +2190,30 @@ async def run_brain_turn(
                 _store_completed_turn(completed_map, robot_id, explicit_event_id, blank)
                 return _unadmitted(blank)
 
-        prior_target = turn_state.active_target
-        if turn.role == "human" and turn.is_directed and not evaluate_only and proactive is None:
-            prior_target = turn_state.pending_target or prior_target
-        inherit_target = (
-            turn.active_target is not None or _should_inherit_active_target(turn.text, prior_target)
+        turn_event_id = (
+            explicit_event_id
+            or (_valid_event_id(proactive.exclude_event_id) if proactive is not None else None)
+            or f"turn_{uuid.uuid4().hex[:12]}"
         )
+        prior_target = turn_state.active_target_reference
+        if turn.role == "human" and turn.is_directed and not evaluate_only and proactive is None:
+            pending = turn_state.pending_target_reference
+            if pending is not None and pending.text:
+                prior_target = pending
+        supplied_target = (
+            TargetReference(turn.active_target, turn_event_id)
+            if turn.active_target is not None else None
+        )
+        # Optional sensor prose is not a human follow-up, even if it says "one".
+        conversational_followup = (
+            turn.priority != PRIORITY_INITIATIVE or (turn.role == "human" and turn.is_directed)
+        )
+        inherit_target = supplied_target is not None or (
+            conversational_followup and _should_inherit_active_target(
+                turn.text, prior_target.text if prior_target is not None else None,
+            )
+        )
+        inherited = prior_target if inherit_target else None
         if (
             turn.turn_generation == 0 and turn.device_session_id is not None
             and session_valid is not None and turn.role == "human" and turn.is_directed
@@ -2194,23 +2222,23 @@ async def run_brain_turn(
         ):
             # The signed bridge request reserves its reply only after the same
             # durable source admission as typed turns. Live VAD already owns
-            # positive generations. Preserve the existing signed target rules.
+            # positive generations. Preserve existing signed target priority,
+            # but an inherited reference keeps its original source event.
             snap = turn_state.on_human_speech_onset()
             start_gen = snap.value
-            active_target = turn.active_target or snap.active_target or (
-                prior_target if inherit_target else None
+            committed = turn_state.active_target_reference
+            admitted_target = (
+                supplied_target if supplied_target is not None and supplied_target.text
+                else committed if committed is not None and committed.text
+                else inherited
             )
         elif turn.turn_generation > 0 and turn.turn_generation == turn_state.generation:
             start_gen = turn_state.generation
-            active_target = (
-                turn.active_target
-                if turn.active_target is not None
-                else (prior_target if inherit_target else None)
-            )
+            admitted_target = supplied_target if supplied_target is not None else inherited
         else:
             snap = turn_state.try_advance(
                 priority=turn.priority,
-                active_target=turn.active_target,
+                active_target=supplied_target,
                 preserve_target=inherit_target,
             )
             if snap is None:
@@ -2220,13 +2248,17 @@ async def run_brain_turn(
                     turn_generation=turn_state.generation,
                 ))
             start_gen = snap.value
-            active_target = turn.active_target or (prior_target if inherit_target else None)
+            admitted_target = (
+                supplied_target
+                if supplied_target is not None and supplied_target.text else inherited
+            )
         if owned_settlement is not None:
             owned_settlement.generation = start_gen
-        turn_event_id = (
-            explicit_event_id
-            or (_valid_event_id(proactive.exclude_event_id) if proactive is not None else None)
-            or f"turn_{uuid.uuid4().hex[:12]}"
+        planning_target_ref = admitted_target
+        turn_state.bind_admitted_target(start_gen, admitted_target)
+        active_target = admitted_target.text if admitted_target is not None else None
+        inherited_private_target = (
+            admitted_target is not None and admitted_target.source_event_id != turn_event_id
         )
         active_turn = InteractionTurn(
             robot_id=robot_id,
@@ -2238,6 +2270,11 @@ async def run_brain_turn(
             is_directed=turn.is_directed,
             source_event_id=turn_event_id,
             device_session_id=turn.device_session_id,
+        )
+        # These diagnostics belong to this event, not the earlier target's event.
+        # Do not create another retained copy of inherited private context.
+        outcome_turn = (
+            replace(active_turn, active_target=None) if inherited_private_target else active_turn
         )
         endpoint_url = host.settings.model_endpoint_url
         local_model = is_local_endpoint(endpoint_url)
@@ -2252,18 +2289,24 @@ async def run_brain_turn(
                 _store_completed_turn(
                     completed_map, robot_id, explicit_event_id,
                     BrainDecision(action="silence", turn_generation=resolved.turn_generation)
-                    if resolved is not None and executed_tools & READ_ONLY_ACTIVE_TOOLS
+                    if resolved is not None and (
+                        inherited_private_target or executed_tools & READ_ONLY_ACTIVE_TOOLS
+                    )
                     else resolved,
                 )
 
         def _settle(resolved: BrainDecision) -> BrainDecision:
-            resolved = _retired_reply() or resolved
+            resolved = _retired_reply() or (
+                resolved if _source_current()
+                else BrainDecision(action="silence", turn_generation=start_gen)
+            )
             _cache(resolved)
             if owned_future is not None and not owned_future.done():
                 # Concurrent retries cannot reuse the original caller's private evidence.
                 owned_future.set_result(
                     BrainDecision(action="silence", turn_generation=resolved.turn_generation)
-                    if local_model and local_recall_permissions else resolved
+                    if inherited_private_target or (local_model and local_recall_permissions)
+                    else resolved
                 )
             return resolved
 
@@ -2410,7 +2453,7 @@ async def run_brain_turn(
             if not _source_current():
                 return _settle(BrainDecision(action="silence", turn_generation=start_gen))
             record_brief_outcome(
-                host, robot_id, turn=active_turn, action="speak" if current else "silence",
+                host, robot_id, turn=outcome_turn, action="speak" if current else "silence",
                 outcome="local_recall_spoken" if sent else "local_recall_suppressed",
                 revision=behavior_rev,
                 playback_confirmed=playback_confirmed,
@@ -2564,7 +2607,7 @@ async def run_brain_turn(
             )
             if not evaluate_only and not idle_noop:
                 record_brief_outcome(
-                    host, robot_id, turn=active_turn, action=action,
+                    host, robot_id, turn=outcome_turn, action=action,
                     outcome=outcome, revision=behavior_rev,
                     playback_confirmed=playback_confirmed,
                     confirmed_style_order=style_order,
@@ -2669,7 +2712,7 @@ async def run_brain_turn(
                         else "event_expired_during_reasoning"
                     )
                 return None
-            return choice
+            return choice if _source_current() else None
 
         decision = await _invoke_decide(allow_tools=max_tool_rounds > 0)
         if decision is None:
@@ -2694,9 +2737,11 @@ async def run_brain_turn(
                 and active_turn.is_directed
                 and decision.active_target is not None
             ):
+                if (planning_target_ref is None
+                        or planning_target_ref.text != decision.active_target):
+                    planning_target_ref = TargetReference(decision.active_target, turn_event_id)
                 planning_target = decision.active_target
-                if turn_state.generation == start_gen:
-                    turn_state.pending_target = planning_target
+                turn_state.set_pending_target(start_gen, planning_target_ref)
             round_calls = decision.tool_calls
             if planning_target != active_turn.active_target:
                 # Apply the corrected target only as a default for the relevant reads.
@@ -3028,7 +3073,8 @@ async def run_brain_turn(
 
             def current_context() -> bool:
                 return (
-                    host.conversation.stop_generation == stop_generation
+                    _source_current()
+                    and host.conversation.stop_generation == stop_generation
                     and turn_state.generation == start_gen
                     and proactive.permitted()
                     and evidence.sources_current()
@@ -3122,7 +3168,7 @@ async def run_brain_turn(
             record_brief_outcome(
                 host,
                 robot_id,
-                turn=active_turn,
+                turn=outcome_turn,
                 action=resolved.action,
                 outcome="spoken" if transmitted else "suppressed",
                 revision=behavior_rev,
@@ -3227,12 +3273,12 @@ async def run_brain_turn(
                 _append_conversation_history(host, robot_id, role="assistant", text=speak_text)
         if not _vision_current():
             return _visual_silence(submitted=outcome_label == "spoken")
-        final_target = (
-            decision.active_target
-            if decision.active_target is not None
-            else planning_target
-        )
-        turn_state.set_active_target(start_gen, final_target)
+        if decision.active_target is not None and (
+            planning_target_ref is None or planning_target_ref.text != decision.active_target
+        ):
+            planning_target_ref = TargetReference(decision.active_target, turn_event_id)
+        final_target = planning_target_ref.text if planning_target_ref is not None else None
+        turn_state.set_active_target(start_gen, planning_target_ref)
         resolved = BrainDecision(
             action=decision.action,
             text=speak_text,
@@ -3243,7 +3289,7 @@ async def run_brain_turn(
             tool_results=tuple(dict(item) for item in tool_summaries),
         )
         record_brief_outcome(
-            host, robot_id, turn=active_turn, action=resolved.action,
+            host, robot_id, turn=outcome_turn, action=resolved.action,
             outcome=outcome_label, revision=behavior_rev,
             playback_confirmed=playback_confirmed,
             confirmed_style_order=style_order,

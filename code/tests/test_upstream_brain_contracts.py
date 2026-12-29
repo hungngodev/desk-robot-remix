@@ -36,6 +36,7 @@ from desk_robot.proactive_brain import (
     TOOL_SCHEMAS,
     BrainDecision,
     InteractionTurn,
+    TargetReference,
     ToolCall,
 )
 from desk_robot.simulator import SimulatedChat, SimulatedHead, SimulatedScene, SimulatedSpeaker
@@ -388,7 +389,9 @@ async def test_all_six_active_tools_real_contracts(tmp_path):
     )
     registry = pet._build_active_tool_registry("robot-01")
     ts = pet.turn_states["robot-01"]
-    snap = ts.advance(priority=PRIORITY_HUMAN_SPEECH, active_target="mug")
+    snap = ts.advance(
+        priority=PRIORITY_HUMAN_SPEECH, active_target=TargetReference("mug", "fixture-target"),
+    )
     turn = InteractionTurn(
         robot_id="robot-01", turn_generation=snap.value, role="human",
         text="Check everything", active_target="mug", is_directed=True,

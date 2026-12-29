@@ -19,7 +19,6 @@ from .brain_arbiter import (
     PRIORITY_HUMAN_SPEECH,
     PRIORITY_INITIATIVE,
     PRIORITY_STOP,
-    PRIORITY_TOOL_REPLY,
 )
 from .brain_context import latest_pickup_job, memory_provenance_label
 from .config import is_local_endpoint
@@ -309,6 +308,14 @@ class TurnGeneration:
     priority: int = PRIORITY_INITIATIVE
 
 
+@dataclass(slots=True, eq=False)
+class TargetReference:
+    """One conversational target and the exact event that introduced it."""
+
+    text: str | None
+    source_event_id: str
+
+
 @dataclass(frozen=True, slots=True)
 class InteractionTurn:
     """One normalized human, pet, tool, or sensory turn."""
@@ -532,8 +539,9 @@ class TurnState:
 
     def __init__(self) -> None:
         self._generation = 0
-        self._active_target: str | None = None
-        self.pending_target: str | None = None
+        self._active_target: TargetReference | None = None
+        self._pending_target: tuple[int, TargetReference] | None = None
+        self._admitted_target: TargetReference | None = None
         self._priority: int = PRIORITY_INITIATIVE
         self._active_turn_priority: int | None = None
         self._active_turn_gen: int = 0
@@ -546,7 +554,20 @@ class TurnState:
 
     @property
     def active_target(self) -> str | None:
+        return self._active_target.text if self._active_target is not None else None
+
+    @property
+    def active_target_reference(self) -> TargetReference | None:
         return self._active_target
+
+    @property
+    def pending_target(self) -> str | None:
+        target = self.pending_target_reference
+        return target.text if target is not None else None
+
+    @property
+    def pending_target_reference(self) -> TargetReference | None:
+        return self._pending_target[1] if self._pending_target is not None else None
 
     @property
     def priority(self) -> int:
@@ -555,7 +576,7 @@ class TurnState:
     def snapshot(self) -> TurnGeneration:
         return TurnGeneration(
             value=self._generation,
-            active_target=self._active_target,
+            active_target=self.active_target,
             priority=self._priority,
         )
 
@@ -570,23 +591,26 @@ class TurnState:
         self,
         *,
         priority: int,
-        active_target: str | None = None,
+        active_target: TargetReference | None = None,
         preserve_target: bool = True,
     ) -> TurnGeneration:
         """Increment generation, cancel obsolete in-flight calls, optionally keep target."""
         # Initiative cannot spend a human correction left by a signal-only interruption.
         if priority != PRIORITY_INITIATIVE:
-            self.pending_target = None
+            self._pending_target = None
+        self._admitted_target = None
         self._generation += 1
         if PRIORITY_STOP <= priority <= PRIORITY_INITIATIVE:
             self._last_accepted_generation[priority] = self._generation
         self._priority = priority
         self._active_turn_priority = priority
         self._active_turn_gen = self._generation
-        if active_target is not None:
-            self._active_target = active_target
-        elif not preserve_target:
-            self._active_target = None
+        # A lower-priority optional turn must not consume the human context.
+        if priority != PRIORITY_INITIATIVE:
+            if active_target is not None:
+                self._active_target = active_target
+            elif not preserve_target:
+                self._active_target = None
         self.cancel_inflight()
         return self.snapshot()
 
@@ -594,7 +618,7 @@ class TurnState:
         self,
         *,
         priority: int,
-        active_target: str | None = None,
+        active_target: TargetReference | None = None,
         preserve_target: bool = True,
     ) -> TurnGeneration | None:
         """Advance only if no higher-priority turn is currently active."""
@@ -610,13 +634,44 @@ class TurnState:
         """Release the active-turn priority lock once `generation` exits."""
         if self._active_turn_gen == generation:
             if self._priority != PRIORITY_INITIATIVE:
-                self.pending_target = None
+                self._pending_target = None
+            self._admitted_target = None
             self._active_turn_priority = None
 
-    def set_active_target(self, generation: int, target: str | None) -> None:
-        """Update active target only if `generation` is still current."""
-        if self._generation == generation:
+    def set_active_target(self, generation: int, target: TargetReference | None) -> None:
+        """Only the current nonoptional turn can commit conversational context."""
+        if self._generation == generation and self._priority != PRIORITY_INITIATIVE:
             self._active_target = target
+
+    def set_pending_target(self, generation: int, target: TargetReference) -> None:
+        if self._generation == generation and self._priority != PRIORITY_INITIATIVE:
+            self._pending_target = (generation, target)
+
+    def bind_admitted_target(self, generation: int, target: TargetReference | None) -> None:
+        if self._generation == generation:
+            self._admitted_target = target
+
+    def retire_forgotten_targets(self, event_ids: Sequence[str]) -> None:
+        """Retire the exact target, including a reference held by current planning."""
+        pending = self.pending_target_reference
+        if (
+            self._admitted_target is not None
+            and self._admitted_target.source_event_id in event_ids
+            and self._pending_target is not None
+            and self._pending_target[0] == self._generation
+        ):
+            # Only the retiring planner's unfinished selection depends on its
+            # admitted target. A parked earlier correction retains its owner.
+            self._pending_target[1].text = None
+        for target in (self._active_target, pending, self._admitted_target):
+            if target is not None and target.source_event_id in event_ids:
+                target.text = None
+        if self._active_target is not None and self._active_target.text is None:
+            self._active_target = None
+        if pending is not None and pending.text is None:
+            self._pending_target = None
+        if self._admitted_target is not None and self._admitted_target.text is None:
+            self._admitted_target = None
 
     def on_stop(self) -> TurnGeneration:
         """PRIORITY_STOP (0): cancel all in-flight work immediately."""
@@ -624,22 +679,15 @@ class TurnState:
 
     def on_human_speech_onset(self) -> TurnGeneration:
         """PRIORITY_HUMAN_SPEECH (1): cut obsolete audio/tools, preserve active target."""
-        pending = self.pending_target
+        pending = self._pending_target
         onset = self.advance(priority=PRIORITY_HUMAN_SPEECH, preserve_target=True)
-        self.pending_target = pending
+        self._pending_target = pending
         return onset
 
     def interrupt_for_human(self) -> None:
         """Cancel obsolete work without reserving a reply for a signal-only interruption."""
         self.on_human_speech_onset()
         self._active_turn_priority = None
-
-    def on_tool_reply(self, *, active_target: str | None = None) -> TurnGeneration:
-        return self.advance(
-            priority=PRIORITY_TOOL_REPLY,
-            active_target=active_target,
-            preserve_target=True,
-        )
 
     def register_task(self, call_id: str, task: asyncio.Task[ToolResult]) -> None:
         self._inflight[call_id] = task

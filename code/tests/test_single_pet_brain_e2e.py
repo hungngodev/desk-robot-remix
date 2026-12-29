@@ -28,6 +28,7 @@ from desk_robot.proactive_brain import (
     ActiveToolRegistry,
     BrainDecision,
     InteractionTurn,
+    TargetReference,
     ToolCall,
     ToolResult,
     TurnState,
@@ -67,7 +68,9 @@ async def test_red_keys_live_correction_barge_in_cancels_stale_tool_and_preserve
     )
 
     turn_state = TurnState()
-    gen_q = turn_state.advance(priority=PRIORITY_HUMAN_SPEECH, active_target="keys")
+    gen_q = turn_state.advance(
+        priority=PRIORITY_HUMAN_SPEECH, active_target=TargetReference("keys", "fixture-target"),
+    )
     assert gen_q.value == 1
     assert gen_q.active_target == "keys"
 
@@ -348,7 +351,9 @@ async def test_priority_ordering_and_per_device_speaker_locks(tmp_path):
 async def test_simulated_chat_matches_ollama_brain_decision_registry_loop():
     """SimulatedChat.decide() and OllamaChat.decide() share the BrainDecision/Registry contract."""
     turn_state = TurnState()
-    gen = turn_state.advance(priority=PRIORITY_HUMAN_SPEECH, active_target="mug")
+    gen = turn_state.advance(
+        priority=PRIORITY_HUMAN_SPEECH, active_target=TargetReference("mug", "fixture-target"),
+    )
     registry = ActiveToolRegistry({
         "look": lambda call, turn: _const({"target": turn.active_target, "seen": True}),
     })

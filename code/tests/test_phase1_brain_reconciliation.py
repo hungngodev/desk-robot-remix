@@ -25,6 +25,7 @@ from desk_robot.pet_brain import (
 from desk_robot.proactive_brain import (
     BrainDecision,
     InteractionTurn,
+    TargetReference,
     ToolCall,
     TurnState,
 )
@@ -178,7 +179,9 @@ async def test_turn_state_finishes_on_q21_local_recall_early_return(tmp_path):
 
 async def test_turn_state_finishes_on_model_exception():
     ts = TurnState()
-    snap = ts.try_advance(priority=PRIORITY_HUMAN_SPEECH, active_target="mug")
+    snap = ts.try_advance(
+        priority=PRIORITY_HUMAN_SPEECH, active_target=TargetReference("mug", "fixture-target"),
+    )
     assert snap is not None
     assert ts.try_advance(priority=PRIORITY_INITIATIVE) is None
     ts.finish(snap.value)
