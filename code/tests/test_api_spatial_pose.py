@@ -1,21 +1,28 @@
-"""Mac API to authenticated Sense to WROOM pose read-only contract replay."""
+"""Read-only body pose diagnostics across authenticated transport and virtual adapter."""
 
 import asyncio
+import re
 import sqlite3
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
+import desk_robot.api_spatial_pose as spatial_pose_routes
 import httpx
 import pytest
 from desk_robot.api import create_app
 from desk_robot.api_spatial_pose import NavigateRequest, register_spatial_pose_route
+from desk_robot.config import load_settings
 from desk_robot.controller import Coordinator
 from desk_robot.conversation import Conversation
 from desk_robot.memory import CameraProvenance, MemoryStore
+from desk_robot.runtime import Runtime
+from desk_robot.simulator import SimulatedChat, SimulatedSpeaker
 from desk_robot.spatial_memory import SpatialEvidence
 from desk_robot.spatial_runtime import SpatialRuntime
-from desk_robot.transport import HttpHead
+from desk_robot.transport import HeadError, HttpHead
+from desk_robot.virtual_desk import VirtualDeskHead, VirtualDeskWorld
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
@@ -748,3 +755,169 @@ async def test_spatial_recall_withholds_coordinates_during_operator_correction(
         fresh = await fetch(robot, tool)
         assert fresh.status_code == 200 and fresh.json()["status"] == "unknown"
         assert "x_mm" not in fresh.json() and "y_mm" not in fresh.json()
+
+
+@pytest.fixture
+async def virtual_pose_session(tmp_path, tokens):
+    settings = load_settings(
+        Path(__file__).resolve().parents[1] / "config" / "virtual-pet.toml",
+        overrides={"memory_dir": tmp_path / "memory", "trials_file": tmp_path / "trials.csv"},
+    )
+    runtime = await Runtime.create(settings, chat=SimulatedChat(), speaker=SimulatedSpeaker())
+    app = create_app(settings, runtime=runtime)
+    auth = {"Authorization": "Bearer " + tokens[settings.coordinator_token_env]}
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 49000)),
+        base_url="http://127.0.0.1", trust_env=False,
+    ) as client:
+        launched = await client.post("/v1/ui/session", headers=auth)
+        assert launched.status_code == 200
+        page = await client.get(launched.json()["launch_path"])
+        csrf = re.search(r'name="desk-robot-csrf" content="([^"]+)"', page.text)
+        assert csrf is not None
+        yield settings, runtime, client, auth, {"X-Desk-Robot-UI-CSRF": csrf.group(1)}
+
+
+@pytest.mark.parametrize("observe_lift", [True, False])
+async def test_virtual_pose_operator_route_retires_relocated_origin(
+    virtual_pose_session, tokens, observe_lift,
+):
+    """The normal virtual adapter supplies real typed read-only pose evidence."""
+    settings, runtime, client, auth, headers = virtual_pose_session
+    tool_auth = {"Authorization": "Bearer " + tokens[settings.tools_token_env]}
+    route = "/v1/robots/robot-01/pose"
+    desk = "/ui/api/pet/robot-01/desk"
+    assert (await client.get(route)).status_code == 401
+    assert (await client.get(route, headers=tool_auth)).status_code == 403
+    head = runtime.coordinator.heads["robot-01"]
+    assert isinstance(head, VirtualDeskHead)
+
+    async def read(**kwargs):
+        response = await client.get(route, headers=auth)
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["needs_reanchor"] and not result["map_anchored"]
+        assert result["source_age_ms"] is None
+        for field in ("navigation_authorized", "motor_authorized",
+                      "charging_authorized", "physical_acceptance_pass"):
+            assert result[field] is False
+        for key, value in kwargs.items():
+            assert result[key] == value
+        return result
+
+    first = await read(local_odometry_continuous=False)
+    second = await read(local_odometry_continuous=True)
+    pose = second["pose"]
+    assert pose["seq"] > first["pose"]["seq"]
+    assert pose["sample_us"] > first["pose"]["sample_us"]
+    truth = (await client.get(desk)).json()["desk"]
+    assert pose["origin"] == truth["origin"]
+    assert pose["body_boot"] == truth["body_boot"]
+    assert pose["x_mm"] == truth["robot"]["x_mm"]
+    assert pose["y_mm"] == truth["robot"]["y_mm"]
+    assert pose["quality"] == pose["xy_quality"] == pose["heading_quality"] == "valid"
+    previous = head.pose_fence.last
+
+    async def lift(lifted):
+        response = await client.post(
+            desk + "/action", headers=headers,
+            json={"action": "set_lifted", "lifted": lifted},
+        )
+        assert response.status_code == 200, response.text
+        return response.json()["desk"]
+
+    lifted = await lift(True)
+    again = await lift(True)
+    assert lifted["origin"] == again["origin"] != pose["origin"]
+    if observe_lift:
+        changed = await client.get(route, headers=auth)
+        assert changed.status_code == 503
+        unavailable = await read(local_odometry_continuous=False)
+        assert unavailable["pose"]["origin"] == 0
+        assert unavailable["pose"]["quality"] == "unavailable"
+        assert head.pose_fence.current(time.monotonic()) is None
+
+    relocated = await lift(False)
+    assert relocated["origin"] == lifted["origin"]
+    changed = await client.get(route, headers=auth)
+    assert changed.status_code == 503
+    assert head.pose_fence.current(time.monotonic()) is None
+    assert not head.pose_fence.owns_continuous_receipt(previous)
+    baseline = await read(local_odometry_continuous=False)
+    current = await read(local_odometry_continuous=True)
+    assert current["pose"]["origin"] == baseline["pose"]["origin"] == relocated["origin"]
+    assert current["pose"]["sample_us"] > baseline["pose"]["sample_us"]
+    assert not settings.robots[0].motion_enabled
+    assert not runtime.coordinator.jobs
+    assert not relocated["robot"]["armed"]
+    assert not any(cmd.startswith(("arm", "drive", "grip", "lift")) for cmd in head.commands)
+
+
+@pytest.mark.parametrize("action", ["swap_body", "reset", "set_lifted"])
+async def test_virtual_pose_pending_reply_retires_changed_source(
+    virtual_pose_session, monkeypatch, action,
+):
+    """A genuine sampled pose may not outlive the operator's body or source change."""
+    _, runtime, client, auth, headers = virtual_pose_session
+    route = "/v1/robots/robot-01/pose"
+    desk = "/ui/api/pet/robot-01/desk/action"
+    reset = await client.post(desk, headers=headers, json={"action": "reset", "scene": "default"})
+    assert reset.status_code == 200
+    old_head = runtime.coordinator.heads["robot-01"]
+    old_origin = reset.json()["desk"]["origin"]
+    assert (await client.get(route, headers=auth)).status_code == 200
+    current = await client.get(route, headers=auth)
+    assert current.json()["local_odometry_continuous"] is True
+    assert current.json()["pose"]["origin"] == old_origin
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = spatial_pose_routes.bounded_head_reply
+
+    async def hold(*args, **kwargs):
+        receipt = await original(*args, **kwargs)
+        assert receipt.origin == old_origin
+        entered.set()
+        await release.wait()
+        return receipt
+
+    monkeypatch.setattr(spatial_pose_routes, "bounded_head_reply", hold)
+    pending = asyncio.create_task(client.get(route, headers=auth))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        payload = {"action": action}
+        if action == "set_lifted":
+            payload["lifted"] = True
+        changed = await client.post(desk, headers=headers, json=payload)
+        assert changed.status_code == 200
+        assert changed.json()["desk"]["origin"] != old_origin
+        assert (runtime.coordinator.heads["robot-01"] is old_head) == (action != "swap_body")
+        release.set()
+        stale = await asyncio.wait_for(pending, 2)
+        assert stale.status_code == 409, stale.text
+        assert "pose" not in stale.json()
+        assert not runtime.coordinator.jobs
+    finally:
+        release.set()
+        await asyncio.gather(pending, return_exceptions=True)
+        monkeypatch.setattr(spatial_pose_routes, "bounded_head_reply", original)
+
+
+async def test_virtual_pose_frozen_source_does_not_mint_fresh_sample():
+    clock = [10.0]
+    world = VirtualDeskWorld()
+    head = VirtualDeskHead("robot-01", world, clock=lambda: clock[0])
+    first = await head.pose_status()
+    baseline = world.clock.now_us
+    with pytest.raises(HeadError, match="sample has not advanced"):
+        await head.pose_status()
+    assert world.clock.now_us == baseline == first.sample_us
+    assert head.pose_fence.current(time.monotonic()) is None
+    assert head.pose_fence.last is first
+    clock[0] += 0.01
+    reread = await head.pose_status()
+    assert reread.sample_us > first.sample_us
+    assert not head.pose_fence.owns_continuous_receipt(first)
+    clock[0] += 0.01
+    fresh = await head.pose_status()
+    assert head.pose_fence.current(time.monotonic()) is fresh
+    assert not world.armed
