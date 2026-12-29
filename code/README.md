@@ -30,6 +30,85 @@ Useful options:
 - `--no-browser` — start the server without opening the `/ui` view automatically.
 - `--start-ollama` — optionally start local `ollama serve` if unreachable (only session-started processes stop on exit).
 
+## Pair and start one physical Pip
+
+Run these commands from `code/`. Use the actual Sense Wi-Fi **station** MAC and
+its reserved private LAN IPv4 address. Set `SENSE_MAC` and `SENSE_IP` to those
+values. Set `MAC_LAN_IP` to the Mac’s LAN IPv4 address. The two addresses have
+different jobs. The Mac contacts the Sense on port 8081. The Sense gets
+Xiaozhi connection settings from the Mac on port 8003.
+
+### Prepare the local profile offline
+
+```sh
+uv run --no-sync desk-robot pair --check-only \
+  --head-ip "${SENSE_IP:?Set SENSE_IP}" --device-id "${SENSE_MAC:?Set SENSE_MAC}"
+uv run --no-sync desk-robot pair --head-ip "$SENSE_IP" --device-id "$SENSE_MAC"
+uv run --no-sync desk-robot serve --check-only
+```
+
+The first check writes nothing. Pairing creates an owner-only `config/local.toml`
+for `robot-01` and adds missing generated credentials to `config/local.env`.
+It preserves existing tokens and refuses to replace an existing profile.
+If already paired, skip both pair commands. Review the existing profile and
+run `serve --check-only`. This validates local configuration and credentials
+without opening a socket, starting the server, probing the head or verifying
+physical connectivity. Keep both files private. Always boot with `motion_enabled = false`.
+Leave the motor backend unset until the physical checks in the
+[hardware guide](../docs/HARDWARE.md) are complete.
+
+### Prepare the Sense and speech server
+
+Restore the pinned upstreams once. The firmware wrapper uses a clean ESP-IDF
+checkout at the [locked revision](toolchain-lock.json) and the project-local
+`.tools/esp-idf`, `.tools/idf-tools` and `.tools/sdk-bootstrap/bin/python`
+under the repository root. For fresh build directories, run
+
+```sh
+uv run --no-sync python scripts/restore_upstreams.py
+uv run --no-sync python firmware/head/install_overlay.py \
+  --upstream upstream/xiaozhi-esp32 --output firmware/head/build/xiaozhi-sense
+uv run --no-sync python laptop/server/install_overlay.py \
+  --upstream upstream/xiaozhi-esp32-server --output laptop/server/build/xiaozhi
+uv run --no-sync python laptop/server/configure.py --server-ip "${MAC_LAN_IP:?Set MAC_LAN_IP}"
+uv run --no-sync python firmware/head/private_config.py \
+  --robot robot-01 --server-ip "${MAC_LAN_IP:?Set MAC_LAN_IP}"
+bash scripts/build_head.sh --private
+```
+
+Sense is the default for all three head commands. Other boards need an
+explicit `--board` at each step and their own build copies. For an existing
+Sense copy, [check the overlay](firmware/head/sense/README.md#build-only)
+and preserve any private settings before refreshing it. Skip `configure.py`
+if the server’s private `data/.config.yaml` already exists. Keep device
+authentication enabled with an empty bypass list and verify the Mac’s LAN IPv4
+in its WebSocket URL. The server’s private auth key is separate from the
+head bearer in `local.env`. The private image embeds that bearer. Keep the
+image and build tree private. This command compiles only. Continuous microphone
+and raw PCM capture remain off. A public build without `--private` lacks
+Pip’s bearer.
+
+### Start and check the coordinator
+
+After separate hardware commissioning, start the local model and voice
+services described in the [handbook](../docs/README.md#local-ai-stack-100-local-zero-paid-apis).
+Use the Xiaozhi environment containing its server dependencies, Silero VAD and
+SenseVoiceSmall models. Set `XIAOZHI_PYTHON` to that environment’s Python
+executable. Run the first two commands in separate terminals and keep both
+running. The last command requests live status.
+
+```sh
+"${XIAOZHI_PYTHON:?Set XIAOZHI_PYTHON}" laptop/server/run_server.py
+uv run --no-sync desk-robot serve
+uv run --no-sync desk-robot status robot-01
+```
+
+Bare `serve` requires a single paired hardware profile. Use `--config PATH`
+before `serve` to select an explicit fleet or simulation. Remove unbuilt
+heads from hardware profiles. Never use an example file as a live fleet.
+Stop the coordinator first so it can request motor halt and speaker flush
+while the speech bridge is still available.
+
 ## Host test coverage
 
 The baseline collects the same test directories as the **Python and head host

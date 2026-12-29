@@ -2,7 +2,7 @@
 set -euo pipefail
 project_root="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$project_root"
-board=cores3
+board=sense
 private=false
 show_help=false
 passthrough=()
@@ -27,8 +27,8 @@ esac
 if $show_help; then
   printf '%s\n' \
     'Usage: bash scripts/build_head.sh [--board BOARD] [--private] [--] [BUILD_ARGS...]' \
-    '  --board BOARD  cores3, modular, sense or waveshare (default: cores3).' \
-    '                 Use --board sense for the selected XIAO head.' \
+    '  --board BOARD  cores3, modular, sense or waveshare (default: sense).' \
+    '                 Use a separate build copy for each board.' \
     '  --private      Use config.private.json for the selected board.' \
     '  -h, --help     Show this help without build setup.' \
     'Other arguments go to build.py. Use -- to end wrapper options.' \

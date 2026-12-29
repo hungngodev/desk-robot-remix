@@ -2408,7 +2408,7 @@ def main() -> None:
     parser.add_argument("--output", type=Path, help="New disposable build clone to create")
     parser.add_argument("--target", type=Path, help="Existing clean pinned build clone")
     parser.add_argument("--remove", action="store_true")
-    parser.add_argument("--board", choices=BOARDS, default="cores3", help="Board adapter to install; use separate build copies")
+    parser.add_argument("--board", choices=BOARDS, default="sense", help="Board adapter to install (default: sense), use separate build copies")
     args = parser.parse_args()
     if args.output:
         if args.target or not args.upstream or args.remove:

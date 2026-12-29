@@ -127,7 +127,8 @@ def test_cli_launch_profile_ownership(
         config.write_text(
             f'mode = "{mode}"\nvirtual_interactive = {str(interactive).lower()}\n'
             '[[robots]]\nid = "robot-01"\nname = "Pip"\n'
-            'token_env = "DESK_ROBOT_HEAD_01_TOKEN"\nvoice = "af_heart"\n',
+            'token_env = "DESK_ROBOT_HEAD_01_TOKEN"\nvoice = "af_heart"\n'
+            'head_url = "http://10.0.0.7:8081"\ndevice_id = "84:fc:e6:12:34:56"\n',
             encoding="utf-8",
         )
         config_args = ["--config", str(config)]
@@ -144,7 +145,13 @@ def test_cli_launch_profile_ownership(
     monkeypatch.setattr(sys, "argv", argv)
 
     effects = []
-    monkeypatch.setattr(cli, "load_env", lambda *_args, **_kwargs: effects.append("credentials"))
+    load_env = cli.load_env
+
+    def record_credentials(*args, **kwargs):
+        effects.append("credentials")
+        load_env(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "load_env", record_credentials)
     monkeypatch.setattr(cli, "_check_port_available", lambda *_args: effects.append("port"))
     monkeypatch.setattr(cli, "_probe_local_http", lambda _url: effects.append("probe"))
     monkeypatch.setattr(

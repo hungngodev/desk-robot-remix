@@ -23,6 +23,7 @@ from .body_setup import USBReplyError
 from .calibration import Calibration
 from .command_framing import command_ack_matches, expected_ack
 from .config import (
+    ConfigurationError,
     RobotConfig,
     Settings,
     api_credentials,
@@ -36,6 +37,13 @@ from .operations import OperationError
 from .private_files import parse_private_env
 from .runtime import Runtime
 from .serial_device import require_local_serial_device
+from .startup import (
+    pip_profile,
+    publish_profile,
+    validate_pair_files,
+    validate_serve_credentials,
+    validate_serve_profile,
+)
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -720,6 +728,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="Emit compact JSON output")
     sub = p.add_subparsers(dest="action", required=True)
     _add_pet_subparser(sub)
+    pair = sub.add_parser("pair", help="Prepare one Sense profile offline")
+    pair.add_argument("--head-ip", required=True, help="Sense private LAN IPv4 address")
+    pair.add_argument("--device-id", required=True, help="Wi-Fi station MAC (colon-separated)")
+    pair.add_argument("--check-only", action="store_true", help="Validate without writing files")
     setup = sub.add_parser("setup", help="Guide local USB installation setup without arming")
     setup.add_argument("--port", required=True, help="Exact WROOM USB serial device")
     setup.add_argument(
@@ -754,7 +766,9 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Append missing fleet tokens; preserve existing ones",
     )
-    serve = sub.add_parser("serve")
+    serve = sub.add_parser("serve", help="Start the coordinator for the paired Sense or --config")
+    serve.add_argument("--check-only", action="store_true",
+                       help="Check the local profile and credentials without contacting hardware")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8765)
     launch = sub.add_parser(
@@ -1161,11 +1175,12 @@ def main() -> None:
         ))
     ):
         p.error("Constraint write options require --expected-revision")
-    if args.config is None:
+    implicit_config = args.config is None
+    if implicit_config:
         args.config = (
             ROOT / "config/virtual-pet.toml"
             if args.action == "launch"
-            else ROOT / "config/robots.example.toml"
+            else ROOT / "config/local.toml"
         )
     if args.action == "doctor" and args.robot is not None and not (args.live or args.look):
         p.error("--robot requires --live or --look")
@@ -1224,7 +1239,32 @@ def main() -> None:
                 indent=2,
             ))
             return
-        settings = load_settings(args.config)
+        if args.action == "pair":
+            profile, settings = pip_profile(args.head_ip, args.device_id)
+            path = args.config
+            credentials = args.secrets or path.with_name("local.env")
+            validate_pair_files(path, credentials, settings)
+            added = 0
+            if not args.check_only:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                added = write_secrets(credentials, settings, add_missing=True)
+                publish_profile(path, profile)
+            print(json.dumps({
+                "check_only": args.check_only, "robot_id": settings.robots[0].id,
+                "motion_enabled": False, "secrets_added": added,
+                "physical_test_status": "not run",
+            }))
+            return
+        try:
+            settings = load_settings(args.config)
+        except ConfigurationError:
+            if implicit_config and args.action != "launch" and not args.config.exists():
+                raise ValueError(
+                    "No config/local.toml. Run desk-robot pair --help or pass --config."
+                ) from None
+            raise
+        if args.action == "serve":
+            validate_serve_profile(settings, implicit_config=implicit_config)
         if args.action == "launch":
             explicit_secrets = args.secrets is not None
             secrets_path = (
@@ -1259,6 +1299,16 @@ def main() -> None:
             if exit_diagnostic is not None:
                 p.exit(1, exit_diagnostic + "\n")
         if args.action == "serve":
+            if args.check_only or settings.mode == "hardware":
+                validate_serve_credentials(settings)
+            if args.check_only:
+                print(json.dumps({
+                    "mode": settings.mode,
+                    "robot_ids": [robot.id for robot in settings.robots],
+                    "motion_enabled": any(robot.motion_enabled for robot in settings.robots),
+                    "physical_test_status": "not run",
+                }))
+                return
             from .api import create_app
 
             # Bound request draining so a stuck API call cannot indefinitely

@@ -43,7 +43,7 @@ def test_private_settings_write_only_selected_fifth_identity(tmp_path, monkeypat
     monkeypatch.setattr(HEAD_CONFIG, "ROOT", tmp_path)
     config = tmp_path / "config"
     config.mkdir()
-    (config / "fleet.example.toml").write_text(
+    (config / "local.toml").write_text(
         '[[robots]]\nid="robot-01"\ntoken_env="DESK_ROBOT_HEAD_01_TOKEN"\n'
         '[[robots]]\nid="robot-05"\ntoken_env="DESK_ROBOT_HEAD_05_TOKEN"\n'
     )
