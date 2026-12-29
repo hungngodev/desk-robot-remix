@@ -429,7 +429,11 @@ def _render_ui_html(
     const id = ++refreshId;
     let res;
     try {{ res = await fetch(apiBase + '/state', {{ credentials: 'same-origin' }}); }}
-    catch {{ throw new TemporaryStateError('Pet status temporarily unavailable.'); }}
+    catch {{
+      if (id !== refreshId) return;
+      throw new TemporaryStateError('Pet status temporarily unavailable.');
+    }}
+    if (id !== refreshId) return;
     if (!res.ok) {{
       stopMedia();
       if (res.status >= 500 && res.status < 600) {{
@@ -437,7 +441,12 @@ def _render_ui_html(
       }}
       throw new Error('Reopen the pet to reconnect.');
     }}
-    const state = await res.json();
+    let state;
+    try {{ state = await res.json(); }}
+    catch (err) {{
+      if (id !== refreshId) return;
+      throw err;
+    }}
     if (id !== refreshId) return;
     if (!state.media.camera_available || state.media.source !== 'webcam') stopCamera();
     if (!previewTimer) renderState(state);
@@ -514,9 +523,14 @@ def _render_ui_html(
     }}
   }};
 
-  async function poll() {{
+  // undefined means available/in flight; null retires the one polling owner.
+  let pollTimer;
+  async function refreshStatus() {{
+    if (pollTimer === null) return;  // A terminal status failure requires reopening.
+    const id = refreshId + 1;
     try {{ await refresh(); }}
     catch (err) {{
+      if (id !== refreshId) return;
       stopMedia();
       const retry = err instanceof TemporaryStateError;
       const indicators = document.getElementById('indicators');
@@ -527,9 +541,17 @@ def _render_ui_html(
         indicators.innerHTML = unavailable;
         addLog('System', retry ? err.message + ' Retrying.' : 'Reopen the pet to reconnect.', '');
       }}
-      if (!retry) return;
+      if (!retry) {{
+        if (pollTimer !== undefined && pollTimer !== null) window.clearTimeout(pollTimer);
+        pollTimer = null;
+      }}
     }}
-    window.setTimeout(poll, 300);
+  }}
+  async function poll() {{
+    if (pollTimer === null) return;
+    pollTimer = undefined;
+    await refreshStatus();
+    if (pollTimer !== null) pollTimer = window.setTimeout(poll, 300);
   }}
   window.addEventListener('pagehide', stopMedia);
   poll();
@@ -544,17 +566,21 @@ def _render_ui_html(
       if (field === 'camera_enabled') stopCamera();
       try {{
         const {{ media }} = await postJson('/permissions', {{ [field]: next }});
-        if (media?.[field] !== next) throw new Error('Choice not confirmed');
-        await refresh();
         if (request !== sequence) return;
-        retry = null;
-        button.textContent = label;
+        if (media?.[field] !== next) throw new Error('Choice not confirmed');
       }} catch (err) {{
         if (request !== sequence) return;
         retry = next;
         button.textContent = `Retry saving ${{label}} ${{next ? 'ON' : 'OFF'}}`;
         addLog('System', String(err.message), 'Permission not confirmed');
+        return;
       }}
+      // Only this field is confirmed. An older response may contain stale
+      // sibling settings; a failed status read cannot undo a durable save.
+      retry = null;
+      button.textContent = label;
+      curState.media[field] = next;
+      await refreshStatus();
     }});
   }}
   inputControl('camBtn', 'camera_enabled');
