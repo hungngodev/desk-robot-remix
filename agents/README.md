@@ -1,7 +1,7 @@
 # Current work
 
 Current assignments and evidence live in [GitHub Issues](https://github.com/hungngodev/desk-robot-remix/issues).
-Read [AGENTS.md](../AGENTS.md) and the [project plan](../docs/PLAN.md). The [requirements coverage](../docs/records/requirements-coverage.md) preserves the original IDs.
+Read [AGENTS.md](../AGENTS.md) and the [project handbook](../docs/README.md). The [archived requirements coverage](https://github.com/hungngodev/desk-robot-remix/blob/7323a2e477a59699e3b51a78c74e65644c2b40bc/docs/records/requirements-coverage.md) preserves the original IDs.
 
 The 192 worker cards and batch launchers are retained in [the source snapshot](https://github.com/hungngodev/desk-robot-remix/tree/c2f33df35d8e65c9e36780b10ea4aeda97039e81/agents). Their launch order and status tables describe that snapshot.
 
@@ -58,7 +58,7 @@ Recorded on December 3, 2026 against `c2f33df3`. Check the issue for its latest 
 
 ## Historical cards without a matching issue title
 
-These nine IDs remain in the [coverage record](../docs/records/requirements-coverage.md).
+These nine IDs remain in the [archived coverage record](https://github.com/hungngodev/desk-robot-remix/blob/7323a2e477a59699e3b51a78c74e65644c2b40bc/docs/records/requirements-coverage.md).
 They do not represent nine additional implementation assignments.
 
 | IDs | Current destination and evidence boundary |
