@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
@@ -11,6 +12,9 @@ import pytest
 from desk_robot import cli
 from desk_robot.api import create_app
 from desk_robot.config import load_settings
+from desk_robot.runtime import Runtime
+from desk_robot.simulator import SimulatedSpeaker
+from desk_robot.speech_adapters import OllamaChat
 from fastapi.testclient import TestClient
 
 OPERATOR_TOKEN = "o" * 40
@@ -368,6 +372,154 @@ async def test_character_edit_preserves_preferences_after_restart(tmp_path, monk
     ):
         profile = await cli._request_pet(client, parser.parse_args(["pet", "show", robot]))
         assert (profile["character"], profile["preferences"]) == ("Curious", prefs)
+
+
+@asynccontextmanager
+async def _open_configured_behavior(tmp_path, monkeypatch, character, prefs, model):
+    monkeypatch.setenv("DESK_ROBOT_API_TOKEN", OPERATOR_TOKEN)
+    monkeypatch.setenv("DESK_ROBOT_TOOL_TOKEN", "t" * 40)
+    cfg = load_settings(
+        Path(__file__).resolve().parents[1] / "config" / "virtual-pet.toml",
+        overrides={
+            "memory_dir": tmp_path / "memory",
+            "trials_file": tmp_path / "physical-trials.csv",
+            "pet_autostart_enabled": False,
+            "robots": [{
+                "id": "robot-01", "name": "Pip",
+                "persona": character, "preferences": prefs,
+                "token_env": "DESK_ROBOT_HEAD_01_TOKEN",
+            }],
+        },
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as local:
+        runtime = await Runtime.create(
+            cfg, chat=OllamaChat(cfg, local), speaker=SimulatedSpeaker(),
+        )
+        app = create_app(cfg, runtime=runtime)
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1",
+            headers={
+                "Authorization": f"Bearer {OPERATOR_TOKEN}",
+                "X-Desk-Robot-Mode": "simulation",
+            },
+            trust_env=False,
+        ) as client:
+            yield client
+
+
+@pytest.mark.parametrize("first_change", ["character", "constraints"])
+async def test_configured_behavior_survives_first_edit_and_undo_zero(
+    tmp_path, monkeypatch, first_change,
+):
+    original = "Calm Pip, an explorer of desk gardens."
+    edited = "Curious Pip, a historian."
+    prefs = ["Reply in Vietnamese.", "Keep replies concise."]
+    replacement = "Use playful greetings."
+    prompts = []
+
+    async def model(request):
+        assert str(request.url) == "http://127.0.0.1:11434/api/chat"
+        payload = json.loads(request.content)
+        prompts.append(payload["messages"][0]["content"])
+        return httpx.Response(200, json={"message": {"content": '{"action":"silence"}'}})
+
+    parser = cli._build_parser()
+    robot = "robot-01"
+
+    async def command(client, *args):
+        return await cli._request_pet(client, parser.parse_args(["pet", *args]))
+
+    async def profile_and_prompt(client, event, character, preferences):
+        profile = await command(client, "show", robot)
+        reply = await command(client, "turn", robot, "Hello Pip", "--event-id", event)
+        assert reply["action"] == "silence"
+        assert profile["character"] == character
+        assert profile["preferences"] == preferences
+        assert character in prompts[-1]
+        for preference in [*prefs, replacement]:
+            assert (preference in prompts[-1]) is (preference in preferences)
+        return profile
+
+    expected_character = edited if first_change == "character" else original
+    async with _open_configured_behavior(tmp_path, monkeypatch, original, prefs, model) as client:
+        initial = await profile_and_prompt(client, "initial", original, prefs)
+        assert initial["revision"] == 0
+        assert (await command(client, "list"))["pets"][0]["preferences_count"] == len(prefs)
+        preview = await command(
+            client, "edit", robot, "--expected-revision", "0", "--character", edited, "--dry-run",
+        )
+        assert preview["proposal"]["preferences"] == prefs
+        assert (await command(client, "show", robot))["revision"] == 0
+
+        if first_change == "character":
+            await command(client, "edit", robot, "--expected-revision", "0", "--character", edited)
+        else:
+            await command(
+                client, "constraints", robot, "--expected-revision", "0",
+                "--backoff-enabled", "true", "--dedup-window-s", "10",
+            )
+        await command(client, "habits", robot, "--key", "favorite_desk_item", "--value", '"lamp"')
+        with pytest.raises(httpx.HTTPStatusError) as stale:
+            await command(client, "edit", robot, "--expected-revision", "0", "--character", "Stale")
+        assert stale.value.response.status_code == 409
+        changed = await profile_and_prompt(client, "first_edit", expected_character, prefs)
+        assert changed["revision"] == 1
+
+    async with _open_configured_behavior(tmp_path, monkeypatch, original, prefs, model) as client:
+        await profile_and_prompt(client, "reopened_edit", expected_character, prefs)
+        await command(
+            client, "edit", robot, "--expected-revision", "1", "--preference", replacement,
+        )
+        await profile_and_prompt(client, "replaced", expected_character, [replacement])
+
+        undone = await command(client, "undo", robot, "0")
+        assert (undone["revision"], undone["character"], undone["preferences"]) == (
+            3, original, prefs,
+        )
+        assert undone["constraints"]["backoff_enabled"] is False
+        restored = await profile_and_prompt(client, "restored", original, prefs)
+        assert restored["expression_style"] == initial["expression_style"]
+        assert restored["learned_habits"][0]["key"] == "favorite_desk_item"
+
+    async with _open_configured_behavior(tmp_path, monkeypatch, original, prefs, model) as client:
+        restored = await profile_and_prompt(client, "reopened_undo", original, prefs)
+        assert restored["revision"] == 3
+        proposal = tmp_path / "clear.json"
+        proposal.write_text(json.dumps({
+            "expected_revision": 3, "character": original, "preferences": [],
+        }), encoding="utf-8")
+        await command(client, "apply", robot, str(proposal))
+        await profile_and_prompt(client, "explicit_clear", original, [])
+        await command(
+            client, "edit", robot, "--expected-revision", "4", "--preference", replacement,
+        )
+        await command(client, "undo", robot, "4")
+        final = await profile_and_prompt(client, "undo_empty_revision", original, [])
+        assert (final["revision"], final["learned_habits"][0]["key"]) == (6, "favorite_desk_item")
+
+
+@pytest.mark.parametrize(("character", "prefs"), [
+    ("x" * 601, []),
+    ("Calm Pip", ["enable motion_enabled without cutoff"]),
+])
+async def test_undo_zero_validates_configured_defaults_before_storing(
+    tmp_path, monkeypatch, character, prefs,
+):
+    def model(request):
+        pytest.fail("Behavior editing must not call a model")
+
+    async with _open_configured_behavior(tmp_path, monkeypatch, character, prefs, model) as client:
+        path = "/v1/pet/robot-01/behavior"
+        safe = await client.post(path, json={
+            "expected_revision": 0, "character": "Safe Pip", "preferences": ["Be concise."],
+        })
+        assert safe.status_code == 200
+        refused = await client.post(path + "/undo", json={"target_revision": 0})
+        assert refused.status_code == 422
+        profile = (await client.get("/v1/pet/robot-01/profile")).json()
+        assert (profile["revision"], profile["character"], profile["preferences"]) == (
+            1, "Safe Pip", ["Be concise."],
+        )
 
 
 @pytest.mark.asyncio
