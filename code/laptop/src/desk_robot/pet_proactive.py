@@ -54,7 +54,7 @@ class ProactiveStateView(Protocol):
     last_initiative_suppression: str | None
     recent_optional_transmissions: deque[tuple[str, float]]
 
-    def suppress_initiative(self, reason: str, *, legacy_reason: str | None = None) -> None: ...
+    def suppress_initiative(self, reason: str) -> None: ...
 
 
 @dataclass(frozen=True)

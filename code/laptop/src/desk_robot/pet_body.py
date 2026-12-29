@@ -82,7 +82,7 @@ class BodySensorState(Protocol):
     retired_touch_boot_ids: set[int]
     touch_burst_generation: int | None
 
-    def suppress_initiative(self, reason: str, *, legacy_reason: str | None = None) -> None: ...
+    def suppress_initiative(self, reason: str) -> None: ...
 
 
 class BodySensorHost(Protocol):

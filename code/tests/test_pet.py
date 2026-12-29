@@ -5799,7 +5799,9 @@ async def test_suppressed_touch_does_not_consume_later_touch_admission(
         # human VAD or quiet. It must not consume a future speech admission.
         pet._consider_speech("robot-01", touch, 9)
         assert pet._speech_task is None
-        assert state.last_initiative_suppression == "quiet_voice_or_group_budget"
+        assert state.last_initiative_suppression == (
+            "human_floor_busy" if suppression == "human_vad" else "manual_quiet"
+        )
         assert pet.status("robot-01")["last_initiative_gate_reason"] == (
             "human_floor_busy" if suppression == "human_vad" else "manual_quiet"
         )
@@ -5817,7 +5819,7 @@ async def test_suppressed_touch_does_not_consume_later_touch_admission(
         # A genuinely admitted same-description event DOES consume the 3s
         # group window, so repeated taps cannot trigger a speech storm.
         pet._consider_speech("robot-01", touch, 9)
-        assert state.last_initiative_suppression == "quiet_voice_or_group_budget"
+        assert state.last_initiative_suppression == "duplicate_event_cooldown"
         assert state.last_initiative_gate_reason == "duplicate_event_cooldown"
         assert len(speaker.spoken) == 1
     finally:
@@ -6312,7 +6314,7 @@ async def test_deliberate_touch_can_reply_after_passive_speech_cooldown(fleet, t
             ), 9
         )
         assert pet._speech_task is None
-        assert state.last_initiative_suppression == "quiet_voice_or_group_budget"
+        assert state.last_initiative_suppression == "fleet_speech_cooldown"
         # A visual adapter's sensor-like label cannot grant deliberate priority.
         for kind in ("key", "touch_tap", "paw_contact"):
             pet._consider_speech(
@@ -6320,7 +6322,7 @@ async def test_deliberate_touch_can_reply_after_passive_speech_cooldown(fleet, t
                 9, camera_derived=True,
             )
             assert pet._speech_task is None
-            assert state.last_initiative_suppression == "quiet_voice_or_group_budget"
+            assert state.last_initiative_suppression == "fleet_speech_cooldown"
         # An intentional touch is a different, more responsive interaction.
         pet._consider_speech(
             "robot-01", SceneChange(
@@ -6378,7 +6380,7 @@ async def test_native_bridge_budget_allows_genuine_touch_but_not_passive_chatter
             SceneChange("ambient_shift", "A relative humidity fluctuation", 1.0),
             11,
         )
-        assert state.last_initiative_suppression == "quiet_voice_or_group_budget"
+        assert state.last_initiative_suppression == "fleet_speech_cooldown"
         assert speaker.session_modes == []
 
         pet._consider_speech(
@@ -6431,7 +6433,7 @@ async def test_touch_can_never_override_authenticated_human_vad(fleet, tmp_path)
             ), 10
         )
         assert pet._speech_task is None
-        assert state.last_initiative_suppression == "quiet_voice_or_group_budget"
+        assert state.last_initiative_suppression == "human_floor_busy"
     finally:
         state.enabled = False
         await pet.close()
@@ -8478,7 +8480,7 @@ async def test_partial_social_speech_consumes_budget_before_peer_reply(
             13,
         )
         assert pet.states["robot-03"].last_initiative_suppression == (
-            "quiet_voice_or_group_budget"
+            "fleet_speech_cooldown"
         )
         assert len(speaker.spoken) == 1
     finally:
@@ -8555,7 +8557,7 @@ async def test_social_stream_segment_refreshes_cooldown(
             "robot-03", SceneChange("nfc_tag", "Another tag arrived", 1.0), 13,
         )
         assert pet.states["robot-03"].last_initiative_suppression == (
-            "quiet_voice_or_group_budget"
+            "fleet_speech_cooldown"
         )
         assert len(speaker.spoken) == interrupt_after
     finally:
@@ -13603,7 +13605,7 @@ async def test_privacy_mode_optional_transmission_dedup_across_cooldown_with_ide
             31, camera_derived=True, received_at=fake_now[0],
         )
         if elapsed < 120.0:
-            assert state.last_initiative_suppression == "quiet_voice_or_group_budget"
+            assert state.last_initiative_suppression == "fleet_speech_cooldown"
             assert state.deferred_speech_candidate is None
         else:
             await wait_for(

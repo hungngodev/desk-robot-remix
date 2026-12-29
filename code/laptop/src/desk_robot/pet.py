@@ -606,11 +606,11 @@ class PetState:
             return self.last_event.description
         return self.last_event
 
-    def suppress_initiative(self, reason: str, *, legacy_reason: str | None = None) -> None:
-        """Record one rejected candidate; preserve the established status contract."""
+    def suppress_initiative(self, reason: str) -> None:
+        """Record the actual reason for one rejected candidate."""
         self.suppressed += 1
         self.last_initiative_gate_reason = reason
-        self.last_initiative_suppression = legacy_reason or reason
+        self.last_initiative_suppression = reason
 
 
 @dataclass(frozen=True)
@@ -3321,7 +3321,7 @@ class PetController:
         if budget_reason is not None:
             if quiet_reason is not None:
                 self._clear_deferred_speech(state)
-            state.suppress_initiative(budget_reason, legacy_reason="quiet_voice_or_group_budget")
+            state.suppress_initiative(budget_reason)
             return False
         if not admission_capacity:
             state.suppress_initiative("initiative_window_capacity")
