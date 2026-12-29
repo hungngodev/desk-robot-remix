@@ -418,12 +418,10 @@ class LocalVirtualSpeaker:
         client: httpx.AsyncClient | None = None,
         *,
         max_history: int | None = DEFAULT_MAX_SIMULATOR_HISTORY,
-        synth_timeout_s: float = 2.5,
     ):
         self.settings = settings
         self.client = client
         self._max_history = _validate_max_history(max_history)
-        self._synth_timeout_s = max(0.1, float(synth_timeout_s))
         self._receipts: dict[str, PlaybackReceipt] = {}
         self._pending: dict[str, _LocalPlayback] = {}
         self.output = None
@@ -506,7 +504,7 @@ class LocalVirtualSpeaker:
                     "model": "kokoro", "voice": getattr(robot, "voice", "af_heart"),
                     "input": text, "response_format": "wav", "stream": False,
                 },
-                timeout=self._synth_timeout_s,
+                timeout=15.0,
             )
             if resp.status_code != 200 or not 44 < len(resp.content) <= 8_000_000:
                 return b""

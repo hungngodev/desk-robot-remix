@@ -62,6 +62,10 @@ async def test_single_audio_owner_survives_tab_and_turn_changes(tmp_path, monkey
         assert request.url.path == "/v1/audio/speech"
         assert payload["input"] == "Hello there."
         assert payload["stream"] is False
+        # A full sentence took 3.5 s on a cold Mac CPU even though "Hello" passed.
+        read_budget = request.extensions["timeout"]["read"]
+        if read_budget is not None and read_budget < 3.5:
+            raise httpx.ReadTimeout("CPU voice still rendering", request=request)
         generating.set()
         await gate.wait()
         return httpx.Response(200, content=data.getvalue())

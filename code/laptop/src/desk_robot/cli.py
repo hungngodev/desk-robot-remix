@@ -1011,7 +1011,7 @@ async def _check_virtual_services(
             except (httpx.HTTPError, TimeoutError, RuntimeError, ValueError):
                 result["model_decision"] = "failed"
         if speech_http == 200 and is_local_endpoint(settings.kokoro_url):
-            speaker = LocalVirtualSpeaker(settings, client, synth_timeout_s=15)
+            speaker = LocalVirtualSpeaker(settings, client)
             audio = await speaker.synthesize(settings.robots[0], "Hello.")
             result["voice_synthesis"] = "wav" if audio else "failed"
     return result
