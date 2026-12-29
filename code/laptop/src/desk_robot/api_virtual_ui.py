@@ -917,8 +917,15 @@ def register_virtual_ui_routes(
         world = rt.world_for(robot_id)
         if world is None:
             raise HTTPException(503, "Virtual desk unavailable")
+        act = payload.action
+        media = getattr(rt, "virtual_media", None)
+        prior_view = (
+            world.render_pet_camera()
+            if act not in ("reset", "swap_body", "set_wheel_stall", "set_dock_state")
+            and media is not None and media.desk_epoch(robot_id) is not None
+            else None
+        )
         try:
-            act = payload.action
             if act == "move_object":
                 if not payload.name or payload.x_mm is None or payload.y_mm is None:
                     raise HTTPException(422, "move_object requires name, x_mm, y_mm")
@@ -978,7 +985,6 @@ def register_virtual_ui_routes(
                 world.reset(payload.scene or "default")
         except KeyError as exc:
             raise HTTPException(404, str(exc)) from exc
-        media = getattr(rt, "virtual_media", None)
         if media is not None:
             st = media.status(robot_id)
             if act == "reset" and st.get("source") == "virtual_desk":
@@ -986,6 +992,8 @@ def register_virtual_ui_routes(
                 st = media.set_source(robot_id, "virtual_desk")
             if st.get("source") == "virtual_desk" and st.get("camera_enabled"):
                 jpeg = world.render_pet_camera()
+                if prior_view is not None and prior_view != jpeg:
+                    media.retire_desk_view(robot_id)
                 with contextlib.suppress(PermissionError, ValueError):
                     media.ingest_frame(robot_id, jpeg, source="virtual_desk")
         return {"ok": True, "robot_id": robot_id, "desk": world.truth_snapshot()}
