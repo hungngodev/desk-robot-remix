@@ -987,6 +987,104 @@ async def test_selected_review_does_not_resume_old_snapshot_after_episode_delete
             await asyncio.gather(read, return_exceptions=True)
 
 
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_linked_forget_retires_review_after_http_waiter_leaves(
+    settings, tokens, monkeypatch, disconnect
+):
+    monkeypatch.setattr(memory_module, "_MAX_DELETED_EPISODE_IDS", 2)
+    settings.pet_autostart_enabled = False
+    app = create_app(settings)
+    committed, release = Event(), Event()
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app),
+            base_url="http://test",
+            headers={"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"},
+            trust_env=False,
+        ) as client,
+    ):
+        rt = app.state.runtime
+        _, peer, manual = await _seed_s07_review(rt, client)
+        mem = rt.memory
+        blank = mem.record_outcome(
+            _S07_RID, event_id=_S07_EVENT, cue="", chosen_action="silence", outcome="suppressed"
+        )
+        linked = mem.create_standing_intent(
+            _S07_RID, "virtual", "keys", "Pack keys", source_event_id=_S07_EVENT
+        )
+        await _seal_s07_review(rt, client, settings)
+
+        async def select(robot, outcome, remote=False):
+            response = await client.post(
+                f"/v1/pet/{robot}/review-selection",
+                json={"outcome_id": outcome.id, "remote_inference": remote},
+            )
+            assert response.status_code == 200, response.text
+            return f"/v1/review/{response.json()['selection_id']}"
+
+        local = await select(_S07_RID, blank)
+        remote = await select(_S07_RID, blank, True)
+        other = await select(_S07_PEER, peer)
+        diagnostic = await select(_S07_RID, manual)
+        generation = dict(rt.conversation._private_memory_generation)
+        before_count = rt.memory_admission.committed_required_count
+        original = mem.forget_linked_context
+
+        def held(robot_id, **kwargs):
+            counts = original(robot_id, **kwargs)
+            committed.set()
+            assert release.wait(5)
+            return counts
+
+        monkeypatch.setattr(mem, "forget_linked_context", held)
+        body = {"event_ids": [_S07_EVENT]}
+        path = f"/v1/pet/{_S07_RID}/forget"
+        mutation = asyncio.create_task(client.post(path, json=body))
+        pending = app.state._has_pending_memory_mutations
+        try:
+            assert await asyncio.to_thread(committed.wait, 3)
+            assert mem.get_standing_intent(linked.id) is None
+            owned = pending(_S07_RID) and not pending(_S07_PEER)
+            if disconnect:
+                mutation.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await mutation
+            release.set()
+            if not disconnect:
+                response = await asyncio.wait_for(mutation, 3)
+                assert response.status_code == 200, response.text
+                assert response.json() == {
+                    "robot_id": _S07_RID, "ideas_deleted": 0, "intents_removed": 1,
+                    "projects_deleted": 0, "outcomes_cleared": 1, "local_only": True,
+                    "motor_authorized": False,
+                }
+        finally:
+            release.set()
+            await asyncio.gather(mutation, return_exceptions=True)
+            await asyncio.wait_for(app.state._drain_operator_memory_mutations(), 5)
+
+        assert (await client.get(local)).status_code == 410
+        assert (await client.get(remote)).status_code == 410
+        assert owned and not pending()
+        assert rt.memory_admission.committed_required_count == before_count + 1
+        assert rt.conversation._private_memory_generation == {
+            **generation, _S07_RID: generation[_S07_RID] + 1,
+        }
+        assert mem.get_episode(_S07_RID, _S07_EVENT) is not None
+        assert (await client.get(other)).json()["outcome"]["cue"] == "Peer cue"
+        assert (await client.get(diagnostic)).json()["outcome"]["cue"] == "Manual diagnostic"
+
+        fresh = await select(_S07_RID, blank)
+        assert (await client.get(fresh)).status_code == 200
+        # Even no remaining linked rows does not preserve the now-retired access.
+        response = await client.post(path, json=body)
+        assert response.status_code == 200, response.text
+        assert response.json()["intents_removed"] == response.json()["outcomes_cleared"] == 0
+        assert (await client.get(fresh)).status_code == 410
+        assert rt.conversation._private_memory_generation[_S07_RID] == generation[_S07_RID] + 2
+
+
 # --- S08: Protocol idempotency, malformed MCP JSON-RPC, recovery ---
 
 
