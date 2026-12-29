@@ -41,6 +41,7 @@ from .speech_adapters import (
 from .speech_adapters import (
     OllamaChat as OllamaChat,
 )
+from .speech_adapters import SpeechPermissionRevoked
 from .speech_adapters import (
     validate_head_drain_receipt as _validate_head_drain_receipt,
 )
@@ -50,10 +51,6 @@ _SPEAKER_ABORT_TIMEOUT_S = 2.0
 _CONVERSATION_STOP_TIMEOUT_S = 2.5
 _STREAM_CLOSE_TIMEOUT_S = 0.4
 _GROUP_ACTIVITY_TIMEOUT_S = 300.0
-
-
-class SpeechPermissionRevoked(RuntimeError):
-    """The owning callback refused speech after the adapter returned."""
 
 
 async def _bounded_speaker_abort(
@@ -717,7 +714,7 @@ class Conversation:
         without an explicit permission-aware capability before any PCM send.
         """
         if permission_check is not None and not permission_check():
-            raise RuntimeError("Speech permission revoked before transmission")
+            raise SpeechPermissionRevoked("Speech permission revoked before transmission")
         aware = getattr(self.speaker, "supports_permission_checks", False) is True
         if self.settings.mode == "hardware" and not aware:
             raise RuntimeError("Hardware speaker lacks permission-aware speech contract")

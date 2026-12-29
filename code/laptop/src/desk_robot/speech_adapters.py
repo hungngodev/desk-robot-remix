@@ -40,6 +40,10 @@ _PROACTIVE_MOODS = ("none", *MODEL_MOODS)
 PlaybackStatus = Literal["admitted", "transmitted", "completed", "aborted", "uncertain"]
 
 
+class SpeechPermissionRevoked(RuntimeError):
+    """The current speech owner revoked permission during an interaction."""
+
+
 @dataclass(frozen=True, slots=True)
 class PlaybackReceipt:
     """Utterance-correlated playback outcome; never asserts user acknowledgment."""
@@ -971,7 +975,7 @@ class KokoroHeadSpeaker:
         # while Kokoro performs potentially long synthesis. Recheck again
         # after synthesis and after the bridge transport below.
         if permission_check is not None and not permission_check():
-            raise RuntimeError("Speech permission revoked before synthesis")
+            raise SpeechPermissionRevoked("Speech permission revoked before synthesis")
         response = await self.client.post(
             self.settings.kokoro_url.rstrip("/") + "/v1/audio/speech",
             json={
@@ -990,7 +994,7 @@ class KokoroHeadSpeaker:
         # Kokoro synthesis can take 60 seconds. An opt-out during synthesis
         # must not become a private utterance when the WAV is finally ready.
         if permission_check is not None and not permission_check():
-            raise RuntimeError("Speech permission revoked during synthesis")
+            raise SpeechPermissionRevoked("Speech permission revoked during synthesis")
         speak_body: dict[str, object] = {
             "device_id": robot.device_id,
             "lease_id": lease_id,
@@ -1024,7 +1028,7 @@ class KokoroHeadSpeaker:
             else None
         )
         if permission_check is not None and not permission_check():
-            raise RuntimeError("Speech permission revoked before transmission")
+            raise SpeechPermissionRevoked("Speech permission revoked before transmission")
         # A superseded plan can yield before submission, not after it.
         if admission_check is not None and not admission_check():
             return False
@@ -1033,7 +1037,7 @@ class KokoroHeadSpeaker:
         # The conversation owner catches this failure and requests physical
         # decoder STOP before releasing the shared speaker floor.
         if permission_check is not None and not permission_check():
-            raise RuntimeError("Speech permission revoked during transmission")
+            raise SpeechPermissionRevoked("Speech permission revoked during transmission")
         if (
             not isinstance(result, dict)
             or result.get("device_id") != robot.device_id
