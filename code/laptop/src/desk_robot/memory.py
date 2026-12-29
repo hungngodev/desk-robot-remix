@@ -4087,6 +4087,7 @@ class MemoryStore:
 
     def get_effective_behavior(
         self, robot_id: str, default_character: str = "",
+        default_preferences: Iterable[str] = (),
     ) -> BehaviorProfile:
         self._require_robot(robot_id)
         with self._connect(robot_id) as db:
@@ -4104,12 +4105,20 @@ class MemoryStore:
                 robot_id=robot_id,
                 revision=0,
                 character=default_character,
-                preferences=(),
+                preferences=tuple(default_preferences),
                 note="",
                 created_at=0.0,
                 constraints=BehaviorConstraints(),
             )
         return self._behavior_from_row(row)
+
+    @staticmethod
+    def _clean_behavior_character(character: str) -> str:
+        if type(character) is not str or len(character) > _MAX_CHARACTER_LEN:
+            raise ValueError("Invalid character description")
+        if _INVALID_MEMORY_CHARACTER.search(character) or _RAW_MEDIA_MARKER.search(character):
+            raise ValueError("Invalid character description")
+        return character.strip()
 
     def save_behavior_revision(
         self,
@@ -4125,11 +4134,7 @@ class MemoryStore:
         self._require_robot(robot_id)
         if type(expected_revision) is not int or expected_revision < 0:
             raise ValueError("expected_revision must be a non-negative integer")
-        if type(character) is not str or len(character) > _MAX_CHARACTER_LEN:
-            raise ValueError("Invalid character description")
-        if _INVALID_MEMORY_CHARACTER.search(character) or _RAW_MEDIA_MARKER.search(character):
-            raise ValueError("Invalid character description")
-        clean_character = character.strip()
+        clean_character = self._clean_behavior_character(character)
         clean_prefs = self._reject_permission_escalation(preferences)
         if constraints is not None and not isinstance(constraints, BehaviorConstraints):
             raise ValueError("constraints must be a BehaviorConstraints instance")
@@ -4212,6 +4217,8 @@ class MemoryStore:
         self,
         robot_id: str,
         target_revision: int,
+        default_character: str = "",
+        default_preferences: Iterable[str] = (),
         *,
         now: float | None = None,
     ) -> BehaviorProfile:
@@ -4222,8 +4229,8 @@ class MemoryStore:
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
             if target_revision == 0:
-                character = ""
-                prefs: tuple[str, ...] = ()
+                character = self._clean_behavior_character(default_character)
+                prefs = self._reject_permission_escalation(default_preferences)
                 constraints = BehaviorConstraints()
             else:
                 target = db.execute(
