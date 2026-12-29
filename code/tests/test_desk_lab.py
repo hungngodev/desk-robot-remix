@@ -401,6 +401,27 @@ async def test_interactive_profile_observes_lift_and_replacement(
         await app.close()
 
 
+@pytest.mark.parametrize(("x_mm", "yaw_mrad"), [(381, -3012), (380, -408)])
+async def test_pickup_keeps_rotated_key_in_view_through_lift(tmp_path, monkeypatch, x_mm, yaw_mrad):
+    pet, head, app = _interactive_pickup(tmp_path, monkeypatch, "mujoco")
+    try:
+        world = head.world
+        key = world.objects["red keys"]
+        world.objects = {"red keys": key}
+        world.move_object(key.name, x_mm, 300)
+        key.yaw_mrad = yaw_mrad
+        pet.motion_enabled = True
+        await app.operator_arm(pet.id)
+        job = app.pickup(pet.id, "key")
+        await app.tasks[job.id]
+        assert "lift 110" in head.commands
+        assert job.state == "succeeded", job.error
+        assert job.result["placed_visually_verified"]
+        assert world.held_object is None and head.commands[-1] == "halt"
+    finally:
+        await app.close()
+
+
 @pytest.mark.parametrize("backend,target,label,x,offset,travel", [
     ("desk", "key", "red keys", 380, 6, 0),
     ("mujoco", "key", "red keys", 380, 6, 0),

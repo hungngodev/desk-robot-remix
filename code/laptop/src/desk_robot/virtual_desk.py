@@ -1130,22 +1130,26 @@ def _connected_blobs(mask: np.ndarray) -> list[tuple[int, int, int, int, int]]:
 
 def _has_key_profile(blob: np.ndarray, left: float, top: float, focal: float) -> bool:
     """Look for a bow, narrow shaft and teeth along the silhouette's own axis."""
-    # Intersect pixel-center rays with the nominal top of a resting 4 mm key.
-    # The resulting dimensions test a hypothesis, never a pose for motion.
     y, x = np.nonzero(blob)
     dy = y + top + 0.5
     cp, sp = math.cos(PET_CAMERA_PITCH), math.sin(PET_CAMERA_PITCH)
     down = focal * sp + dy * cp
     if np.any(down <= 0):
         return False
-    scale = (PET_CAMERA_Z_MM - 4) / down
+    resting_depth = PET_CAMERA_Z_MM - 4
+    scale = resting_depth / down
     points = np.column_stack(((x + left + 0.5) * scale, (focal * cp - dy * sp) * scale))
     points -= points.mean(axis=0)
     _, axes = np.linalg.eigh(points.T @ points)
     across, along = (points @ axes).T
     width, length = np.ptp(across), np.ptp(along)
-    # Allow several mm of quantization around a 22 x 48 mm silhouette.
-    if not (18 <= width <= 28 and 40 <= length <= 58 and length >= 1.65 * width):
+    # Parallel desk and lifted planes differ only in scale. Test the same
+    # silhouette at both heights without using the simulator's grasp state.
+    raised = (resting_depth - _LIFT_STROKE_MM) / resting_depth
+    if length < 1.65 * width or not any(
+        18 <= width * ratio <= 28 and 40 <= length * ratio <= 58
+        for ratio in (1.0, raised)
+    ):
         return False
 
     # A foreshortened roll can fit the same envelope. Require one wide

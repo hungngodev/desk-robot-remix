@@ -368,6 +368,10 @@ These are engineering choices to evaluate, distinct from the owner's settled pro
 
 **What the tracking trial changed.** In 36 synthetic crossing frames, two keys were visible 72 times. The camera detector supplied 34 detections. [BoT-SORT](https://github.com/roboflow/trackers) assigned 27 identities with two confirmations, including 23 correct repeat associations and no observed swaps. ByteTrack assigned 26. Keep the experiment separate from runtime dependencies. Improve detection during overlap first. Repeat with camera motion, occlusion and same-color objects before a track can inform a grasp. A track alone cannot establish ownership of a key.
 
+**What the pickup trial changed.** The [virtual camera](../code/laptop/src/desk_robot/virtual_desk.py) originally checked a key’s shape at desk height even after lift. A visible key could then look too large and leave the job halted with the key held. [Two rotated pickup cases](../code/tests/test_desk_lab.py) now exercise both heights through placement. A plausible size alone cannot establish a successful lift. Keep the independent force, image displacement, hold and release checks. Test actual camera intrinsics across the jaw sweep before transferring the calibration. The lab lens clears the synthetic chassis rim by only about 1 mm on the sight line to the top of a 4 mm key centered 80 mm forward.
+
+**What the correction trial changed.** A spoken location hint reached the answer as if it had been seen. The [virtual look replay](../code/tests/test_phase2_virtual_pet.py) now checks the reply sent to synthesis. For a label-only result, distinguish seeing a key from establishing its position beside another object. Score a second layout with same-color distractors and a hidden key, then repeat with late tool results. Check the audible answer and the command log independently.
+
 ### Decide what to reuse before building
 
 | Decision | First experiment | Evidence to adopt or decline |
