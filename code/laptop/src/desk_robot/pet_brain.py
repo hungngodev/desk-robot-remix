@@ -3072,8 +3072,8 @@ async def run_brain_turn(
                 return True
             # Only a genuine directed question about a matched AUX battery
             # reading gets an honest limitation instead of a stale number.
-            # This is a replacement before the first speaker call, never a
-            # second attempt after synthesis or possible handoff.
+            # The local path may also replace a definitively unsent claim
+            # after its original measurement expires before handoff.
             limitation = "No current battery reading."
             if (
                 proactive is not None or evaluate_only
@@ -3327,44 +3327,80 @@ async def run_brain_turn(
                     and (active_turn.is_directed or not host.is_quiet(robot_id))
                 )
 
-            def admission_valid() -> bool:
-                return measurements_current() and (not visual_admission or _vision_current())
+            group_changed = conversation.active_changed
+            measurement_expired = False
+            speaker_attempted = False
+            local_handoff: bool | None = None
+
+            def mark_attempted() -> None:
+                nonlocal speaker_attempted
+                speaker_attempted = True
+
+            def mark_local_handoff(possible: bool) -> None:
+                nonlocal local_handoff
+                local_handoff = possible
+
+            async def say_current(*, limitation_reply: bool = False) -> bool:
+                def admission_valid() -> bool:
+                    nonlocal measurement_expired
+                    current = measurements_current()
+                    measurement_expired |= not current
+                    return (
+                        current and (not visual_admission or _vision_current())
+                        and (not limitation_reply or not group_changed.is_set())
+                    )
+
+                if not still_valid() or not admission_valid():
+                    return False
+                return await conversation.say_proactive(
+                    robot,
+                    speak_text,
+                    permission_check=still_valid,
+                    admission_check=(
+                        admission_valid
+                        if required_claims or limitation_reply
+                        or (visual_admission and (look_summaries or pending_looks))
+                        else None
+                    ),
+                    deliberate=active_turn.is_directed,
+                    on_transmitted=capture_response_style,
+                    on_transmission_attempted=(mark_attempted if local_speech else None),
+                    on_local_handoff=(mark_local_handoff if local_speech else None),
+                    utterance_id=utterance_id,
+                )
 
             if not prepare_measurement_reply():
                 return await _silence("unverified_or_contradictory_battery_claim")
-            if still_valid() and admission_valid():
-                try:
-                    sent = await conversation.say_proactive(
-                        robot,
-                        speak_text,
-                        permission_check=still_valid,
-                        admission_check=(
-                            admission_valid
-                            if required_claims
-                            or (visual_admission and (look_summaries or pending_looks))
-                            else None
-                        ),
-                        deliberate=active_turn.is_directed,
-                        on_transmitted=capture_response_style,
-                        utterance_id=utterance_id,
-                    )
-                except SpeechPermissionRevoked:
-                    if conversation.speaker_stop_unconfirmed:
-                        raise
-                    if not _recall_current():
-                        return await _recall_silence()
-                    if owner_revoked:
-                        return await _silence("interrupted", action=decision.action)
-                    if local_speech and not _vision_current(require_freshness=False):
-                        return await _visual_silence()
+            try:
+                sent = await say_current()
+                if local_speech and not sent and not measurements_current():
+                    # A generic synthesis failure can probe admission validity
+                    # without reaching a local handoff. Never retry that unknown
+                    # result, and never replace audio a device may have taken.
+                    if not (
+                        measurement_expired
+                        and (not speaker_attempted or local_handoff is False)
+                        and not group_changed.is_set()
+                        and still_valid()
+                        and prepare_measurement_reply()
+                        and not required_claims
+                    ):
+                        return await _silence("unverified_or_contradictory_battery_claim")
+                    # This is the only replacement. It has its own receipt but
+                    # the same current user turn and original instrument read.
+                    utterance_id = f"utt_{uuid.uuid4().hex}"
+                    sent = await say_current(limitation_reply=True)
+            except SpeechPermissionRevoked:
+                if conversation.speaker_stop_unconfirmed:
                     raise
-                outcome_label = "spoken" if sent else "suppressed"
-            else:
-                outcome_label = "suppressed"
-            if local_speech and outcome_label != "spoken" and not measurements_current():
-                # Typed may survive a normal TTS outage, but must not offer an
-                # expired current measurement that was never handed off.
-                return await _silence("unverified_or_contradictory_battery_claim")
+                if not _recall_current():
+                    return await _recall_silence()
+                if owner_revoked:
+                    return await _silence("interrupted", action=decision.action)
+                if local_speech and not _vision_current(require_freshness=False):
+                    return await _visual_silence()
+                raise
+            outcome_label = "spoken" if sent else "suppressed"
         elif executed_tools:
             outcome_label = "tool_only"
         if not _reply_owner_current():

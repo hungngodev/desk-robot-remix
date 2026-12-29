@@ -145,7 +145,7 @@ async def test_actual_round_projects_original_aux_fields(
     ("role", "stage", "quantity", "hold", "expect_take"),
     [
         ("human", "synthesis", "fuel", 0.02, True),
-        ("human", "synthesis", "fuel", 0.56, False),
+        ("human", "synthesis", "fuel", 0.56, True),
         ("human", "synthesis", "climate", 0.56, True),
         ("human", "synthesis", "climate", 1.04, False),
         ("human", "outage", "climate", 0.02, False),
@@ -187,6 +187,12 @@ async def test_actual_native_quantity_admission_and_receipt(
     app = create_app(cfg)
     text = "The battery is at 82 percent." if quantity == "fuel" else "Humidity is 44 percent."
     limit, index = (0.5, 0) if quantity == "fuel" else (1.0, 1)
+    limitation = (
+        "No current battery reading."
+        if role == "human" and quantity == "fuel" and stage == "synthesis" and hold >= limit
+        else None
+    )
+    synth_texts = []
     entered, release = asyncio.Event(), asyncio.Event()
     clips = asyncio.Queue()
     raws, receipts, admitted, handed, stops = [], [], [], [], []
@@ -203,6 +209,10 @@ async def test_actual_native_quantity_admission_and_receipt(
     async def provider(request):
         payload = json.loads(request.content)
         if request.url.path == "/v1/audio/speech":
+            synth_texts.append(payload["input"])
+            if limitation is not None and payload["input"] == limitation:
+                assert synth_texts == [text, limitation] and age() >= limit
+                return httpx.Response(200, content=wav.getvalue())
             assert payload["input"] == text
             admitted.append(age())
             entered.set()
@@ -315,7 +325,9 @@ async def test_actual_native_quantity_admission_and_receipt(
             speaker = rt.conversation.speaker
             if pending_clip in done:
                 command = pending_clip.result()
-                assert len(handed) == 1 and handed[0] < limit
+                assert len(handed) == 1
+                assert (handed[0] < limit) is (limitation is None)
+                assert synth_texts == ([text, limitation] if limitation else [text])
                 assert speaker.playback_key(RID) == command["id"]
                 own_id = speaker.last_playback_receipt_for(RID).utterance_id
                 if stage in {"taken", "stop"}:
@@ -337,8 +349,13 @@ async def test_actual_native_quantity_admission_and_receipt(
                 result = owner.result().raise_for_status().json()
                 typed_available = expect_take or (stage == "outage" and hold < limit - 0.05)
                 assert result["action"] == ("speak" if typed_available else "silence")
-                assert result["text"] == (text if typed_available else "")
+                assert result["text"] == ((limitation or text) if typed_available else "")
                 assert not result["motor_authorized"]
+                if limitation:
+                    (row,) = result["tool_results"]
+                    assert "fuel_gauge" not in row["data"]["data"]
+                    assert "fuel_age_s" not in row["data"]
+                    assert row["data"]["received_at"] == receipts[0]["received_at"]
             (rec,) = receipts
             (raw,) = raws
             assert rec["climate_age_s"] == pytest.approx(

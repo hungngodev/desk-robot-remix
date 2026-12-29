@@ -4,6 +4,7 @@ Actual virtual sensor and correlated inert Mac audio handoff, not hardware.
 """
 
 import asyncio
+import base64
 import json
 import sqlite3
 import threading
@@ -372,4 +373,214 @@ async def test_battery_limitation_reprojects_independent_original_aux_after_term
                 await asyncio.to_thread(writer.join, 2.0)
                 assert not writer.is_alive() and not errors
             await asyncio.gather(*acks, return_exceptions=True)
+            await voice.close()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "fast", "expires-before-take", "both-expired", "stop-before-take",
+        "quiet-before-take", "already-taken-negative", "generic-tts404-late",
+        "generic-tts404-fast", "fallback-negative", "fallback-tts404",
+        "stop-during-limitation",
+    ],
+)
+async def test_directed_battery_expiry_at_native_wav_boundary(tmp_path, monkeypatch, case):
+    """One truthful local replacement only after proof that no original PCM was taken."""
+    op, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    cfg = _make_settings(tmp_path)
+    cfg.pet_autostart_enabled = False
+    cfg.camera_enabled = False
+    number = "The battery is at 82 percent."
+    limitation = "No current battery reading."
+    entered, release = asyncio.Event(), asyncio.Event()
+    limitation_entered, limitation_release = asyncio.Event(), asyncio.Event()
+    clip_events = asyncio.Queue()
+    reads, receipts, model_calls, synths, transfers = [], [], [], [], []
+    # Distinct inert WAV markers prove which actual PCM was handed to MacVoice,
+    # independently of the requested synthesis text and the final HTTP reply.
+    pcm_by_text = {number: bytes([1, 0]) * 160, limitation: bytes([2, 0]) * 160}
+    wav_by_text = {}
+    for wording, pcm in pcm_by_text.items():
+        wav = BytesIO()
+        with wave.open(wav, "wb") as out:
+            out.setparams((1, 2, 16000, 0, "NONE", ""))
+            out.writeframes(pcm)
+        wav_by_text[wording] = wav.getvalue()
+
+    def ages():
+        return clock_ages(rt, receipts[0], reads[0])
+
+    async def provider(request):
+        body = json.loads(request.content)
+        if request.url.path == "/v1/audio/speech":
+            wording = body["input"]
+            assert wording in wav_by_text
+            utterance = rt.conversation.speaker.last_playback_receipt_for(RID).utterance_id
+            synths.append((wording, ages()[0], utterance))
+            if wording == number:
+                entered.set()
+                if case not in {"fast", "already-taken-negative", "generic-tts404-fast"}:
+                    await release.wait()
+                if case in {"generic-tts404-late", "generic-tts404-fast"}:
+                    return httpx.Response(404)
+            else:
+                limitation_entered.set()
+                if case == "stop-during-limitation":
+                    await limitation_release.wait()
+                if case == "fallback-tts404":
+                    return httpx.Response(404)
+            return httpx.Response(200, content=wav_by_text[wording])
+        assert request.url.path == "/api/chat"
+        context = json.loads(body["messages"][-1]["content"])
+        model_calls.append(context)
+        assert context["role"] == "human"
+        assert context["text"] == "What is the current battery percentage?"
+        if not context.get("tool_results"):
+            return tool_call("battery", "aux_status")
+        (row,) = context["tool_results"]
+        assert row["ok"] and row["call_id"] == "battery"
+        receipt = row["data"]
+        assert receipt["source"] == "virtual_read_only_aux_status"
+        assert receipt["data"]["fuel_gauge"]["soc_centi"] == 8200
+        assert receipt["data"]["sht41"]["rh_centi"] == 4400
+        receipts.append(receipt)
+        assert ages()[0] < 0.5
+        return answer("speak", number)
+
+    def send(command):
+        if command["op"] == "play":
+            pcm = base64.b64decode(command["pcm"])
+            (wording,) = [text for text, expected in pcm_by_text.items() if pcm == expected]
+            transfers.append((command["id"], ages()[0], wording))
+            clip_events.put_nowait(command)
+
+    app = create_app(cfg)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.MockTransport(provider), trust_env=False) as model,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://127.0.0.1",
+            headers={"Authorization": "Bearer " + op}, trust_env=False,
+        ) as user,
+    ):
+        rt = app.state.runtime
+        rt.conversation.chat.client = rt.conversation.speaker.client = model
+        head = rt.device_sessions.current(RID).head
+        actual = head.aux_status
+
+        async def read():
+            sample = await actual()
+            reads.append(sample)
+            return sample
+
+        monkeypatch.setattr(head, "aux_status", read)
+        voice = MacVoice(rt, send)
+        voice.attach()
+        await voice.event({
+            "event": "mic", "status": "listening",
+            "epoch": rt.virtual_media.status(RID)["mic_epoch"],
+        })
+        owner = asyncio.create_task(user.post(API + "/turn", json={
+            "event_id": "battery-wav-boundary", "text": "What is the current battery percentage?",
+        }))
+        pending_clip = None
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            assert len(synths) == 1 and synths[0][0] == number and synths[0][1] < 0.5
+            if case not in {"fast", "already-taken-negative", "generic-tts404-fast"}:
+                assert not transfers and not owner.done()
+                if case == "stop-before-take":
+                    (await user.post(f"/v1/robots/{RID}/stop")).raise_for_status()
+                elif case == "quiet-before-take":
+                    (await user.post(API + "/quiet", json={"quiet": True})).raise_for_status()
+                    (await user.post(API + "/quiet", json={"quiet": False})).raise_for_status()
+                await asyncio.sleep(1.04 if case == "both-expired" else 0.56)
+                assert ages()[0] >= 0.5 and not transfers
+                release.set()
+            if case == "stop-during-limitation":
+                await asyncio.wait_for(limitation_entered.wait(), 3)
+                assert not transfers
+                (await user.post(f"/v1/robots/{RID}/stop")).raise_for_status()
+                limitation_release.set()
+            pending_clip = asyncio.create_task(clip_events.get())
+            done, _ = await asyncio.wait(
+                {owner, pending_clip}, timeout=4, return_when=asyncio.FIRST_COMPLETED,
+            )
+            assert done
+            if pending_clip in done:
+                command = pending_clip.result()
+                assert rt.conversation.speaker.playback_key(RID) == command["id"]
+                if case == "already-taken-negative":
+                    await asyncio.sleep(0.56)
+                    assert ages()[0] >= 0.5
+                await voice.event({
+                    "event": "ended", "id": command["id"],
+                    "played": case not in {"already-taken-negative", "fallback-negative"},
+                })
+            result = (await asyncio.wait_for(owner, 4)).raise_for_status().json()
+            assert len(reads) == len(receipts) == 1 and len(model_calls) == 2
+            assert not result["motor_authorized"] and not rt.coordinator.has_motion_authority(RID)
+            assert receipts[0]["data"]["fuel_gauge"]["soc_centi"] == 8200
+            assert receipts[0]["data"]["sht41"]["rh_centi"] == 4400
+            (stored,) = [
+                row for row in rt.memory.list_outcomes(RID)
+                if row.event_id == "battery-wav-boundary"
+            ]
+            playback = rt.conversation.speaker.last_playback_receipt_for(RID)
+            if case in {"fast", "already-taken-negative", "generic-tts404-fast"}:
+                assert result["action"] == "speak" and result["text"] == number
+                assert len(synths) == 1
+                if case == "generic-tts404-fast":
+                    assert not transfers and not playback.confirmed
+                else:
+                    assert len(transfers) == 1 and transfers[0][1] < 0.5
+                    assert transfers[0][2] == number
+                    assert playback.confirmed is (case == "fast")
+                assert result["tool_results"][0]["data"] == receipts[0]
+            elif case in {
+                "expires-before-take", "both-expired", "fallback-negative", "fallback-tts404",
+            }:
+                assert result["action"] == "speak" and result["text"] == limitation
+                assert [row[0] for row in synths] == [number, limitation]
+                assert synths[1][1] >= 0.5 and synths[0][2] != synths[1][2]
+                assert playback.utterance_id == synths[1][2]
+                if case == "fallback-tts404":
+                    assert not transfers and not playback.confirmed
+                else:
+                    assert len(transfers) == 1 and transfers[0][2] == limitation
+                    assert transfers[0][1] >= 0.5
+                    assert playback.confirmed is (case != "fallback-negative")
+                (row,) = result["tool_results"]
+                assert "fuel_gauge" not in row["data"]["data"]
+                assert "fuel_age_s" not in row["data"]
+                assert row["data"]["received_at"] == receipts[0]["received_at"]
+                assert (
+                    row["data"]["received_continuous_at"] == receipts[0]["received_continuous_at"]
+                )
+                assert ("sht41" in row["data"]["data"]) is (case != "both-expired")
+                if case != "both-expired":
+                    assert row["data"]["data"]["sht41"] == receipts[0]["data"]["sht41"]
+                    assert row["data"]["climate_age_s"] == receipts[0]["climate_age_s"]
+                else:
+                    assert "climate_age_s" not in row["data"]
+            else:
+                assert result["action"] == "silence" and not result["text"] and not transfers
+                assert [row[0] for row in synths] == (
+                    [number, limitation] if case == "stop-during-limitation" else [number]
+                )
+                assert not playback.confirmed
+            assert (stored.outcome == "spoken_confirmed") is playback.confirmed
+            print("battery WAV actual", case, synths, transfers, result["text"], stored.outcome)
+        finally:
+            release.set()
+            limitation_release.set()
+            for task in (owner, pending_clip):
+                if task is not None and not task.done():
+                    task.cancel()
+            await asyncio.gather(
+                *(task for task in (owner, pending_clip) if task is not None),
+                return_exceptions=True,
+            )
             await voice.close()
