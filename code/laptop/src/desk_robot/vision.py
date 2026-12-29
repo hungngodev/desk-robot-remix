@@ -17,7 +17,7 @@ from typing import Callable, Protocol, TypeGuard
 from PIL import Image
 
 from .json_strict import loads_strict, make_finite_float_parser
-from .scene_motion import consistent_change_mask, registered_scene_change_mask, scene_change_mask
+from .scene_motion import DEFAULT_CHANGE_FRACTION, consistent_change_mask, propose_keyframe
 from .sensor_event_contract import VISUAL_EVENT_KINDS
 
 _MAX_RECURRING_REGIONS = 64
@@ -26,6 +26,8 @@ _MAX_RECURRING_REGIONS = 64
 def _mask_region_and_polarity(mask: bytes) -> tuple[str, int, int]:
     """Compute coarse 4x3 active tile key, dominant polarity (1/2/3), and changed mass."""
     active_cells: list[str] = []
+    # A tiny confirmed object still needs a location for nuisance tracking.
+    minimum_hits = 1 if len(mask) - mask.count(0) < 4 else 4
     bright = 0
     dark = 0
     for ty in range(3):
@@ -40,7 +42,7 @@ def _mask_region_and_polarity(mask: bytes) -> tuple[str, int, int]:
                     elif px == 2:
                         dark += 1
                         cell_hits += 1
-            if cell_hits >= 4:
+            if cell_hits >= minimum_hits:
                 active_cells.append(f"{tx}:{ty}")
     mass = bright + dark
     if not active_cells and mass > 0:
@@ -283,7 +285,9 @@ class VisualChangeGate:
     small-object change require measured calibration.
     """
 
-    def __init__(self, *, min_changed_fraction: float = 0.008, confirmations: int = 2):
+    def __init__(
+        self, *, min_changed_fraction: float = DEFAULT_CHANGE_FRACTION, confirmations: int = 2,
+    ):
         # The gate must never silently become one-frame or never-triggered
         # when config supplies bool, NaN, Infinity or a fractional count.
         if (type(min_changed_fraction) not in (int, float)
@@ -368,17 +372,11 @@ class VisualChangeGate:
         if self._pixel_baseline is None:
             self._pixel_baseline, self._baseline = current, jpeg
             return None
-        # Reuse the existing low-cost Frigate-style motion score. Global
-        # exposure/lighting drift does not justify another expensive VLM
-        # comparison for every camera in a five-pet fleet.
-        mask = scene_change_mask(self._pixel_baseline, current, threshold=18)
-        registered = None
-        if (len(mask) - mask.count(0)) / len(mask) >= self.min_changed_fraction:
-            registered = registered_scene_change_mask(self._pixel_baseline, current, threshold=18)
-            if registered is not None:
-                mask = registered
-        changed = len(mask) - mask.count(0)
-        if changed / len(mask) < self.min_changed_fraction:
+        proposal = propose_keyframe(
+            self._pixel_baseline, current, min_changed_fraction=self.min_changed_fraction,
+        )
+        mask = proposal.mask
+        if not mask:
             self._hits = 0
             self._candidate_mask = None
             # Uniform luminance ramps contain no spatial detail to preserve.
@@ -387,7 +385,7 @@ class VisualChangeGate:
             # fixed to retain sensitivity to accumulated small changes.
             # Rebase after a fully compensated translation, but preserve small
             # residuals so an accumulating foreground change can still trigger.
-            if (registered is not None and changed == 0) or (current != self._pixel_baseline
+            if proposal.rebase or (current != self._pixel_baseline
                     and self._pixel_baseline.count(self._pixel_baseline[0]) == len(current)
                     and current.count(current[0]) == len(current)):
                 self._pixel_baseline, self._baseline = current, jpeg

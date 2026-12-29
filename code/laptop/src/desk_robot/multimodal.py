@@ -45,7 +45,8 @@ from .room_station import (
     fresh_room_evidence,
     fresh_room_summary,
 )
-from .scene_motion import change_fraction
+from .scene_motion import change_fraction as change_fraction
+from .scene_motion import propose_keyframe
 from .scene_motion import scene_change_mask as scene_change_mask
 from .sensor_event_contract import (  # public names
     DIRECT_INTERACTION_KINDS,
@@ -197,12 +198,6 @@ class CameraEvidence:
     source_identity: tuple[int, int, int] | None = None
     received_continuous_at: float | None = None
     received_wall_at: float | None = None
-
-
-# Keep the stream's cheap motion admission consistent with the pet's
-# two-frame VisualChangeGate minimum. Higher thresholds hide small keys
-# before semantic relevance can be considered.
-_STREAM_VISUAL_CHANGE_MIN_FRACTION = 0.008
 
 
 class CameraFrameHub:
@@ -785,7 +780,7 @@ class CameraFrameHub:
         if wall_stamp is not None and not is_valid_clock_sample(wall_stamp):
             raise ValueError("Invalid wall camera receipt clock")
         prev = self.previous_gray.get(robot_id)
-        motion = change_fraction(prev, gray) if prev is not None else 0.0
+        motion = propose_keyframe(prev, gray).fraction if prev is not None else 0.0
         evidence = CameraEvidence(
             reduced, received_at, motion, source,
             trigger_kind, source_identity,
@@ -799,7 +794,7 @@ class CameraFrameHub:
         self.previous_gray[robot_id] = gray
         self.changed_streak[robot_id] = (
             min(3, self.changed_streak[robot_id] + 1)
-            if motion >= _STREAM_VISUAL_CHANGE_MIN_FRACTION
+            if motion > 0
             else 0
         )
         self.last_capture[robot_id] = received_at
@@ -839,7 +834,7 @@ class CameraFrameHub:
         # them even when the second change (e.g. a sleeve) is much larger.
         changes = [
             i for i in range(1, len(fresh))
-            if fresh[i].motion_fraction >= _STREAM_VISUAL_CHANGE_MIN_FRACTION
+            if fresh[i].motion_fraction > 0
         ]
         if len(changes) >= 2:
             # For competing events use speech onset, then a sensor-triggered
@@ -2265,8 +2260,7 @@ class MultimodalOrchestrator:
                                 and self.hub.changed_streak[robot_id] == 0):
                             earlier = self.hub.previous_gray.get(robot_id)
                             if (earlier is not None
-                                    and change_fraction(earlier, prepared[1])
-                                    < _STREAM_VISUAL_CHANGE_MIN_FRACTION):
+                                    and not propose_keyframe(earlier, prepared[1]).mask):
                                 publish = False
                         if not publish and not requested:
                             metrics["stream_frames_skipped"] += 1

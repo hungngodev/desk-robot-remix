@@ -488,3 +488,70 @@ def test_small_residual_is_not_erased_by_registration():
     moved.paste(250, (20, 20, 26, 26))
     assert gate.observe_reduced(_jpeg_4(moved), moved.tobytes()) is None
     assert gate.observe_reduced(_jpeg_4(moved), moved.tobytes()) == baseline_jpeg
+
+
+def test_small_signed_neighbors_require_persistence_and_reset_between_locations():
+    gate = VisualChangeGate()
+    desk = Image.new("L", (64, 48), 120)
+    left, right = desk.copy(), desk.copy()
+    left.paste(126, (12, 8, 14, 9))
+    right.paste(126, (40, 24, 42, 25))
+    before = _jpeg_4(desk)
+    assert gate.observe(before) is None
+    assert gate.observe(_jpeg_4(left)) is None
+    assert gate.observe(_jpeg_4(right)) is None
+    assert gate.observe(_jpeg_4(right)) == before
+    assert gate.last_region_key == "2:1"
+    assert gate.observe(before) is None
+    assert gate.observe(before) == _jpeg_4(right)
+    assert gate.observe(before) is None
+    assert gate.last_region_key == "2:1"
+
+
+def test_small_changes_reject_isolated_noise_and_honor_stricter_area():
+    desk = Image.new("L", (64, 48), 120)
+    specks = desk.copy()
+    for x, y in ((15, 6), (26, 11), (63, 17), (0, 18)):
+        specks.putpixel((x, y), 170)
+    patch = desk.copy()
+    patch.paste(155, (12, 8, 14, 9))
+    for minimum, frame in ((0.008, specks), (0.02, patch)):
+        gate = VisualChangeGate(min_changed_fraction=minimum)
+        assert gate.observe(_jpeg_4(desk)) is None
+        assert gate.observe(_jpeg_4(frame)) is None
+        assert gate.observe(_jpeg_4(frame)) is None
+
+
+def test_subcell_camera_shift_dimming_and_recompression_are_not_keyframes():
+    scene = Image.new("L", (640, 480), 220)
+    scene.paste(60, (303, 221, 339, 251))
+    before = _jpeg_4(scene)
+    dimmer = scene.point(lambda x: round(x * .8))
+    moved = Image.new("L", scene.size, 220)
+    moved.paste(scene, (5, -2))
+    encoded = BytesIO()
+    scene.save(encoded, "JPEG", quality=55)
+    for other in (_jpeg_4(moved), _jpeg_4(dimmer), encoded.getvalue()):
+        gate = VisualChangeGate()
+        assert gate.observe(before) is None
+        assert gate.observe(other) is None
+        assert gate.observe(other) is None
+        assert gate._hits == 0
+
+
+def test_subcell_jitter_with_a_new_object_keeps_the_independent_change():
+    desk = Image.new("L", (640, 480), 170)
+    desk.paste(55, (20, 60, 480, 100))
+    desk.paste(95, (90, 180, 130, 420))
+    desk.paste(25, (470, 300, 490, 450))
+    shifted = desk.copy()
+    shifted.paste(desk, (-5, 2))
+    before = _jpeg_4(desk)
+    gate = VisualChangeGate()
+    assert gate.observe(before) is None
+    assert gate.observe(_jpeg_4(shifted)) is None
+    assert gate.observe(_jpeg_4(shifted)) is None
+    shifted.paste(239, (230, 350, 250, 370))
+    assert gate.observe(_jpeg_4(shifted)) is None
+    assert gate.observe(_jpeg_4(shifted)) == before
+    assert gate.last_region_key == "1:2"

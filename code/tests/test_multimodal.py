@@ -22,7 +22,7 @@ from desk_robot.multimodal import (
 from desk_robot.pet import PetController
 from desk_robot.pet_brain import build_active_tool_registry
 from desk_robot.proactive_brain import InteractionTurn, ToolCall, TurnState
-from desk_robot.scene_motion import _scene_change_mask
+from desk_robot.scene_motion import scene_change_mask
 from desk_robot.sleep_clock import continuous_monotonic
 from desk_robot.transport import HttpHead
 from desk_robot.vision import VISION_ABSTENTION, OllamaScene, VisualChangeGate
@@ -5068,10 +5068,12 @@ def test_prepared_raster_rejects_invalid_payload(jpeg, gray):
 
 
 def test_scene_score_preserves_threshold_and_clipping():
-    assert _scene_change_mask(bytes([10, 20]), bytes([26, 35]), 1, 0, 16) == bytes([1, 0])
-    assert _scene_change_mask(bytes([30]), bytes([14]), 1, 0, 16) == bytes([2])
-    assert _scene_change_mask(bytes([250]), bytes([255]), 2, 0, 16) == bytes([2])
-    assert _scene_change_mask(bytes([250]), bytes([255]), 2, 0, 16, clamp=True) == bytes([0])
+    background = bytes([100]) * (64 * 48)
+    changed = bytes([116, 115, 84]) + background[3:]
+    assert scene_change_mask(background, changed)[:3] == bytes([1, 0, 2])
+    baseline = bytes([10, 20, 30, 250]) * 768
+    clipped = bytes(min(255, 2 * value) for value in baseline)
+    assert scene_change_mask(baseline, clipped) == bytes(len(baseline))
 
 
 @pytest.mark.parametrize("stage", ["queued", "followup"])
@@ -6177,3 +6179,49 @@ async def test_virtual_configured_remote_planner_does_not_report_vision_ready(
             assert media["typed_chat_available"] and not media["vision_available"], media
         finally:
             await owner.close()
+
+
+@pytest.mark.parametrize("persists", [False, True])
+async def test_stream_preserves_a_faint_object_and_only_confirms_it_if_persistent(
+    monkeypatch, persists,
+):
+    stamp, finished = 100.0, asyncio.Event()
+    monkeypatch.setattr("desk_robot.multimodal.time", SimpleNamespace(monotonic=lambda: stamp))
+    monkeypatch.setattr("desk_robot.multimodal.continuous_monotonic", lambda: stamp)
+    desk = Image.new("L", (640, 480), 120)
+    item = desk.copy()
+    item.paste(128, (300, 200, 320, 210))
+
+    class Stream(Head):
+        async def stream_frames(self):
+            nonlocal stamp
+            for index, frame in enumerate((desk, desk, desk, item, item if persists else desk)):
+                stamp = 100.0 + index * 0.5
+                out = BytesIO()
+                frame.save(out, "JPEG", quality=95)
+                yield out.getvalue(), stamp
+            finished.set()
+            await asyncio.Event().wait()
+
+    rid = "robot-01"
+    head, vision = Stream(), Vision()
+    visual = MultimodalOrchestrator(
+        config(), {rid: head, "robot-02": Head()}, vision, asyncio.Lock(),
+    )
+    visual.start_streams()
+    try:
+        async with asyncio.timeout(5):
+            await finished.wait()
+        before, event, latest = visual.hub.frames[rid]
+        assert [before.received_at, event.received_at, latest.received_at] == [100.5, 101.5, 102]
+        assert 0 < event.motion_fraction < 0.008
+        gate = VisualChangeGate()
+        assert gate.observe(before.jpeg) is None
+        assert gate.observe(event.jpeg) is None
+        assert gate.observe(latest.jpeg) == (before.jpeg if persists else None)
+        assert visual.hub.selected(rid, "What's here?", stamp) == [latest]
+        expected = [before, latest] if persists else [before, event, latest]
+        assert visual.hub.selected(rid, "What changed?", stamp) == expected
+        assert not head.captures and not vision.calls
+    finally:
+        await visual.close()
