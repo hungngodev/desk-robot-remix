@@ -720,7 +720,7 @@ def register_pet_routes(
             raise HTTPException(422, str(exc)) from exc
         if existing is None or existing.robot_id != robot_id:
             raise HTTPException(404, "Reminder not found")
-        canceled = await _run_memory(memory.cancel_standing_intent, intent_id)
+        canceled = await _run_memory(memory.cancel_standing_intent, robot_id, intent_id)
         if canceled is None:
             raise HTTPException(409, "Reminder is already terminal and cannot be canceled")
         return _serialize_intent(canceled)
