@@ -50,7 +50,6 @@ from desk_robot_omni_mac import (
     clean_asr_transcript,
     is_json_content_type,
     is_valid_audio_commit_item,
-    parse_camera_frame_headers,
     parse_camera_stream_event,
     parse_omni_context_policy,
     parse_ws_output_delta,
@@ -821,7 +820,6 @@ class NativeOmniSession:
         # One selected frame per real camera receipt, not one copy per
         # outgoing audio unit. A new VAD turn invalidates old JPEGs.
         self._video_turn = 0
-        self._camera_wakeup = asyncio.Event()
         self._camera_stream_connected = False
         self._latest_frame_receipt_us: int | None = None
         # A late frame captured before a new human turn is not that turn's sight.
@@ -964,8 +962,8 @@ class NativeOmniSession:
     def _advance_human_turn(self) -> None:
         """Retire prior turn's camera/tool/input state for a committed human turn."""
         self._direct_reply_available = True
-        # No image from the preceding spoken turn may be sent
-        # with this voice. Wake the camera without HTTP in VAD.
+        # No image from the preceding spoken turn may be sent with this
+        # voice. The active stream rejects receipts captured before this turn.
         self._video_turn += 1
         self._video_turn_started_us = max(
             self._video_turn_started_us, time.monotonic_ns() // 1000
@@ -983,7 +981,6 @@ class NativeOmniSession:
         self._latest_frame_receipt_us = None
         self._last_video_sent_receipt_us = None
         self._last_video_selected_at = float("-inf")
-        self._camera_wakeup.set()
         pending = self._readonly_inflight
         if pending is not None and not pending.done():
             pending.cancel()  # Superseded optional Mac tool.
@@ -2878,64 +2875,6 @@ class NativeOmniSession:
                 self._latest_frame_receipt_us = None
             await asyncio.sleep(1)  # bounded reconnect, no camera HTTP polling
 
-    async def _camera(self, http: aiohttp.ClientSession) -> None:
-        """Select real JPEG receipts independently from realtime microphone I/O.
-
-        Mac owns camera capture, grayscale motion and the shared VAD sampler.
-        This worker forwards an initial keyframe, meaningful scene changes,
-        or a periodic static refresh while this head's user is speaking.
-        Optional camera HTTP never blocks a microphone or cancellation packet.
-        """
-        address = _pet_coordinator_url(self.robot, "omni-frame")
-        while not self.closed:
-            if not self._user_was_talking:
-                await self._camera_wakeup.wait()
-                self._camera_wakeup.clear()
-                continue
-            # A first VAD wakeup may already be set before the worker
-            # reaches this loop. Consume it BEFORE the first HTTP request;
-            # otherwise it forces an unnecessary immediate second JPEG.
-            # A newer wake arriving during HTTP remains set and retries.
-            self._camera_wakeup.clear()
-            turn = self._video_turn
-            try:
-                async with http.get(
-                    address,
-                    headers={"Authorization": f"Bearer {self.token}"},
-                    timeout=aiohttp.ClientTimeout(total=1.8),
-                ) as response:
-                    if (response.status == 200
-                            and response.headers.get("X-Desk-Robot-Id") == self.robot
-                            and response.headers.get("Content-Type", "").startswith("image/jpeg")):
-                        raw = await response.read()
-                        parsed_frame = parse_camera_frame_headers(response.headers, raw)
-                        if (parsed_frame is not None
-                                and self._user_was_talking
-                                and self._video_turn == turn):
-                            age_ms, ident, motion_ppm = parsed_frame
-                            now = time.monotonic()
-                            if ident == self._latest_frame_receipt_us:
-                                self.video_frames_skipped_duplicate += 1
-                            elif (self._latest_frame_receipt_us is None
-                                  or motion_ppm >= 15_000
-                                  or now - self._last_video_selected_at >= 2.5):
-                                self.latest_jpeg = raw
-                                self.latest_frame_time = now - age_ms / 1000
-                                self._latest_frame_receipt_us = ident
-                                self._last_video_selected_at = now
-                                self.video_frames_selected += 1
-                            else:
-                                self.video_frames_skipped_static += 1
-            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
-                # A failed optional camera NEVER blocks actual human speech.
-                self.latest_jpeg = None
-                self._latest_frame_receipt_us = None
-            try:
-                await asyncio.wait_for(self._camera_wakeup.wait(), timeout=0.8)
-            except TimeoutError:
-                pass
-            self._camera_wakeup.clear()
-
     async def _send_mic(self) -> None:
         while not self.closed:
             packet = await self.incoming.get()
@@ -3861,8 +3800,6 @@ class NativeOmniSession:
         self._latest_frame_receipt_us = None
         self._last_video_sent_receipt_us = None
         self._last_video_selected_at = float("-inf")
-        if self._user_was_talking:
-            self._camera_wakeup.set()
 
     async def _invalidate_head_first(
         self,

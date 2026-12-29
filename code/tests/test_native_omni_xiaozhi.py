@@ -2495,8 +2495,11 @@ async def test_native_voice_sends_one_video_frame_per_camera_receipt(native):
     service._socket = ModelSocket()
     worker = asyncio.create_task(service._send_mic())
     try:
+        previous_turn_started = service._video_turn_started_us
         service.queue_mic(b"\0" * 3200, True)
-        await asyncio.wait_for(service._camera_wakeup.wait(), timeout=1)
+        async with asyncio.timeout(1):
+            while service._video_turn_started_us <= previous_turn_started:
+                await asyncio.sleep(.001)
         assert service._user_was_talking
         jpeg = b"\xff\xd8" + b"live camera" + b"\xff\xd9"
         service.latest_jpeg = jpeg
@@ -2982,204 +2985,146 @@ async def test_native_proactive_stream_rejects_delayed_and_future_receipts(nativ
 
 
 
-async def test_new_vad_turn_rejects_recent_but_pre_turn_video(native):
-    """A late NDJSON frame from prior silence cannot enter a new human turn."""
+def _native_camera_stream_event(module, jpeg, motion):
+    receipt = module.time.monotonic_ns() // 1000
+    packet = {
+        "robot_id": "robot-01", "source": "proactive", "camera_age_ms": 0,
+        "camera_receipt_us": receipt, "camera_receipt_continuous_us": round(module.continuous_monotonic() * 1_000_000),
+        "motion_ppm": motion, "jpeg_base64": base64.b64encode(jpeg).decode("ascii"),
+        "motor_authorized": False, "charging_authorized": False,
+    }
+    return receipt, (json.dumps(packet) + "\n").encode("ascii")
+
+
+def _native_camera_stream_session(native):
     module, bridge = native
     conn, _ = connection()
     bridge.connections["mac-01"] = conn
-    service = module.NativeOmniSession(
-        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
-        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
-    )
+    service = module.NativeOmniSession(conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+                                        model="openbmb/MiniCPM-o-4_5", token="p" * 32)
+    return module, service
 
-    class ModelSocket:
-        async def send_json(self, packet):
-            assert packet["type"] == "input_audio_buffer.append"
 
-    service._socket = ModelSocket()
-    captured_before_vad = module.time.monotonic_ns() // 1000
-    mic = asyncio.create_task(service._send_mic())
-    video = None
-    try:
-        service.queue_mic(b"\x00" * 3200, True)
-        async with asyncio.timeout(1):
-            while not service._user_was_talking:
-                await asyncio.sleep(.001)
-        assert service._video_turn_started_us > captured_before_vad
-        fresh_receipt = module.time.monotonic_ns() // 1000
-        jpeg = b"\xff\xd8" + b"fresh actual frame" + b"\xff\xd9"
+class _NativeCameraStreamReply:
+    status = 200
+    headers = {"X-Desk-Robot-Id": "robot-01", "Content-Type": "application/x-ndjson"}
+    def __init__(self, chunks):
+        self.content = chunks
+    async def __aenter__(self):
+        return self
+    async def __aexit__(self, *_):
+        return False
 
-        def event(receipt):
-            return (json.dumps({
-                "robot_id": "robot-01", "source": "proactive",
-                "camera_age_ms": 0, "camera_receipt_us": receipt,
-                "motion_ppm": 20000,
-                "jpeg_base64": base64.b64encode(jpeg).decode("ascii"),
-                "motor_authorized": False, "charging_authorized": False,
-            }) + "\n").encode("ascii")
 
-        class Chunks:
-            async def iter_chunked(self, _):
-                payload = event(captured_before_vad) + event(fresh_receipt)
-                yield payload[:17]
-                yield payload[17:]
-                await asyncio.Event().wait()
-
-        class Reply:
-            status = 200
-            headers = {
-                "X-Desk-Robot-Id": "robot-01",
-                "Content-Type": "application/x-ndjson",
-            }
-            content = Chunks()
-            async def __aenter__(self):
-                return self
-            async def __aexit__(self, *_):
-                return False
-
-        class Mac:
-            def get(self, *_args, **_kwargs):
-                return Reply()
-
-        video = asyncio.create_task(service._camera_stream(Mac()))
-        async with asyncio.timeout(1):
-            while service.video_frames_selected < 1:
-                await asyncio.sleep(.001)
-        assert service.video_frames_skipped_stale == 1
-        assert service.latest_jpeg == jpeg
-        assert service._latest_frame_receipt_us == fresh_receipt
-    finally:
-        service.closed = True
-        mic.cancel()
-        if video is not None:
-            video.cancel()
-        await asyncio.gather(
-            *(t for t in (mic, video) if t is not None),
-            return_exceptions=True,
-        )
+class _NativeCameraStreamHttp:
+    def __init__(self, chunks):
+        self.reply = _NativeCameraStreamReply(chunks)
+        self.calls = 0
+    def get(self, address, **kwargs):
+        assert address.endswith("/v1/pet/robot-01/omni-stream")
+        assert kwargs["headers"]["Authorization"] == "Bearer " + "p" * 32
+        self.calls += 1
+        return self.reply
 
 
 async def test_native_camera_selects_keyframe_motion_and_static_refresh(native):
-    """Use the Mac motion estimate; do not decode JPEG again on the server."""
-    module, bridge = native
-    conn, _ = connection()
-    bridge.connections["mac-01"] = conn
-    service = module.NativeOmniSession(
-        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
-        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
-    )
-    service._user_was_talking = True
-    service._video_turn = 1
-    calls = []
+    module, service = _native_camera_stream_session(native)
+    finished = asyncio.Event()
+    receipts = []
+    first = b"\xff\xd8" + b"initial keyframe" + b"\xff\xd9"
+    static = b"\xff\xd8" + b"stationary scene" + b"\xff\xd9"
+    moving = b"\xff\xd8" + b"new moving object" + b"\xff\xd9"
+    refresh = b"\xff\xd8" + b"fresh static scene" + b"\xff\xd9"
 
-    class FrameReply:
-        status = 200
+    class Chunks:
+        async def iter_chunked(self, _):
+            for jpeg, motion in ((first, 0), (static, 0), (moving, 25000)):
+                stamp, payload = _native_camera_stream_event(module, jpeg, motion)
+                receipts.append(stamp)
+                yield payload
+                await asyncio.sleep(.008)
+            yield payload  # Actual identical source receipt; no motion replay.
+            await asyncio.sleep(.97)  # Active stream static refresh threshold is .95s.
+            stamp, payload = _native_camera_stream_event(module, refresh, 0)
+            receipts.append(stamp)
+            yield payload
+            finished.set()
+            await asyncio.Event().wait()
 
-        def __init__(self, index):
-            self.index = index
-            self.headers = {
-                "X-Desk-Robot-Id": "robot-01",
-                "Content-Type": "image/jpeg",
-                "X-Desk-Camera-Age-Ms": "0",
-                "X-Desk-Camera-Receipt-Us": str([501, 502, 503, 503][index]),
-                "X-Desk-Frame-Motion-Ppm": str([0, 0, 25_000, 25_000][index]),
-            }
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_):
-            return False
-
-        async def read(self):
-            return b"\xff\xd8" + bytes([65 + self.index]) * 20 + b"\xff\xd9"
-
-    class MacHTTP:
-        def get(self, *_args, **_kwargs):
-            index = min(len(calls), 3)
-            calls.append(index)
-            return FrameReply(index)
-
-    worker = asyncio.create_task(service._camera(MacHTTP()))
+    mac = _NativeCameraStreamHttp(Chunks())
+    worker = asyncio.create_task(service._camera_stream(mac))
     try:
-        async with asyncio.timeout(2):
-            while service.video_frames_selected < 1:
-                await asyncio.sleep(.001)
-        assert service._latest_frame_receipt_us == 501
-        service._camera_wakeup.set()
-        async with asyncio.timeout(2):
-            while service.video_frames_skipped_static < 1:
-                await asyncio.sleep(.001)
-        assert service._latest_frame_receipt_us == 501
-        service._camera_wakeup.set()
-        async with asyncio.timeout(2):
-            while service.video_frames_selected < 2:
-                await asyncio.sleep(.001)
-        assert service._latest_frame_receipt_us == 503
-        service._camera_wakeup.set()
-        async with asyncio.timeout(2):
-            while service.video_frames_skipped_duplicate < 1:
-                await asyncio.sleep(.001)
-        assert service.video_frames_selected == 2
+        await asyncio.wait_for(finished.wait(), 3)
+        assert service._camera_stream_connected and not service._user_was_talking
+        assert service.video_frames_selected == 3  # initial, motion, static refresh
         assert service.video_frames_skipped_static == 1
         assert service.video_frames_skipped_duplicate == 1
+        assert service.video_frames_skipped_stale == 0
+        assert service.latest_jpeg == refresh
+        assert service._latest_frame_receipt_us == receipts[-1]
+        assert mac.calls == 1
     finally:
         service.closed = True
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
 
 
-async def test_native_camera_rejects_late_jpeg_from_previous_vad_turn(native):
-    module, bridge = native
-    conn, _ = connection()
-    bridge.connections["mac-01"] = conn
-    service = module.NativeOmniSession(
-        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
-        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
-    )
-    service._user_was_talking = True
-    service._video_turn = 10
-    entered, release = asyncio.Event(), asyncio.Event()
+async def test_new_vad_turn_rejects_recent_but_pre_turn_video(native):
+    module, service = _native_camera_stream_session(native)
+    entered, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    observed, captured = [], []
+    old = b"\xff\xd8" + b"old captured receipt" + b"\xff\xd9"
+    fresh = b"\xff\xd8" + b"new current receipt" + b"\xff\xd9"
 
-    class SlowReply:
-        status = 200
-        headers = {
-            "X-Desk-Robot-Id": "robot-01",
-            "Content-Type": "image/jpeg",
-            "X-Desk-Camera-Age-Ms": "0",
-            "X-Desk-Camera-Receipt-Us": "7654321",
-            "X-Desk-Frame-Motion-Ppm": "75000",
-        }
+    class Socket:
+        async def send_json(self, packet):
+            observed.append(packet)
 
-        async def __aenter__(self):
+    class Chunks:
+        async def iter_chunked(self, _):
+            stamp, payload = _native_camera_stream_event(module, old, 25000)
+            captured.append(stamp)
             entered.set()
             await release.wait()
-            return self
+            yield payload
+            stamp, payload = _native_camera_stream_event(module, fresh, 25000)
+            captured.append(stamp)
+            yield payload
+            finished.set()
+            await asyncio.Event().wait()
 
-        async def __aexit__(self, *_):
-            return False
-
-        async def read(self):
-            return b"\xff\xd8" + b"delayed JPEG" + b"\xff\xd9"
-
-    class SlowHTTP:
-        def get(self, *_args, **_kwargs):
-            return SlowReply()
-
-    worker = asyncio.create_task(service._camera(SlowHTTP()))
+    service._socket = Socket()
+    mac = _NativeCameraStreamHttp(Chunks())
+    video = asyncio.create_task(service._camera_stream(mac))
+    mic = asyncio.create_task(service._send_mic())
     try:
-        await asyncio.wait_for(entered.wait(), timeout=1)
-        service._user_was_talking = False
-        service._video_turn += 1
+        await asyncio.wait_for(entered.wait(), 1)
+        assert mac.calls == 1 and not service._user_was_talking
+        service.queue_mic(b"\0" * 3200, True)
+        async with asyncio.timeout(1):
+            while service._video_turn_started_us <= captured[0]:
+                await asyncio.sleep(.001)
+        assert service._user_was_talking and service.latest_jpeg is None
         release.set()
-        await asyncio.sleep(.03)
-        assert service.latest_jpeg is None
-        assert service.video_frames_selected == 0
+        await asyncio.wait_for(finished.wait(), 1)
+        assert service.video_frames_skipped_stale == 1
+        assert service.video_frames_selected == 1
+        assert service.latest_jpeg == fresh
+        assert service._latest_frame_receipt_us == captured[-1]
+        for _ in range(10):
+            service.queue_mic(b"\0" * 3200, True)
+        async with asyncio.timeout(1):
+            while len([e for e in observed if e.get("type") == "input_audio_buffer.append"]) < 11:
+                await asyncio.sleep(.001)
+        frames = [base64.b64decode(e["video_frames"][0]) for e in observed if e.get("video_frames")]
+        assert frames == [fresh]
+        assert service.wire.frames_sent == 1 and mac.calls == 1
     finally:
         release.set()
         service.closed = True
-        worker.cancel()
-        await asyncio.gather(worker, return_exceptions=True)
+        for worker in (video, mic):
+            worker.cancel()
+        await asyncio.gather(video, mic, return_exceptions=True)
 
 
 @pytest.mark.parametrize(("occupied", "parts"), [(10, 2), (11, 2), (12, 2), (0, 13)])
@@ -9263,53 +9208,6 @@ async def test_native_asr_live_only_context_does_not_count_as_saved_memory(nativ
         assert session.heard_memories_dropped == 0
     finally:
         session.closed = True
-        worker.cancel()
-        await asyncio.gather(worker, return_exceptions=True)
-
-
-async def test_first_human_camera_wake_does_not_double_fetch_on_esp32(native):
-    """The initial VAD event is consumed before the first Mac camera HTTP."""
-    module, bridge = native
-    conn, _ = connection()
-    bridge.connections["mac-01"] = conn
-    service = module.NativeOmniSession(
-        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
-        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
-    )
-    service._user_was_talking = True
-    service._video_turn = 1
-    service._camera_wakeup.set()
-    calls = []
-    seen = asyncio.Event()
-
-    class CameraReply:
-        status = 503
-        headers = {}
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_):
-            return False
-
-    class CameraHTTP:
-        def get(self, *_args, **_kwargs):
-            calls.append(1)
-            seen.set()
-            return CameraReply()
-
-    worker = asyncio.create_task(service._camera(CameraHTTP()))
-    try:
-        await asyncio.wait_for(seen.wait(), timeout=1)
-        await asyncio.sleep(.04)  # much shorter than the 800ms idle cadence
-        assert len(calls) == 1
-        service._camera_wakeup.set()  # new independent VAD/motion wake
-        async with asyncio.timeout(1):
-            while len(calls) < 2:
-                await asyncio.sleep(.001)
-        assert len(calls) == 2
-    finally:
-        service.closed = True
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
 
