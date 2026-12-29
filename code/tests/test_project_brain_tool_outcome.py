@@ -251,7 +251,9 @@ async def test_new_project_origin_must_exist_for_pet_but_existing_project_outliv
 
     def model(request):
         context = json.loads(json.loads(request.content)["messages"][-1]["content"])
-        if context.get("tool_results"):
+        if results := context.get("tool_results"):
+            if results[0]["data"].get("state") == "retired":
+                return httpx.Response(200, json={"message": {"content": "I restarted it."}})
             return httpx.Response(200, json={"message": {"content": ""}})
         request = {"op": "promote_project", "title": title, "summary": "Initial progress"}
         if root_id is not None:
@@ -303,12 +305,15 @@ async def test_new_project_origin_must_exist_for_pet_but_existing_project_outliv
             # A new event with the same durable root still resolves to the same project.
             reopened = await ask("wake-project", "Resume the original project.")
             assert reopened["tool_results"][0]["data"]["project_id"] == prior["id"]
+            assert reopened["tool_results"][0]["data"]["created"] is False
             assert await projects() == [prior]
             await post(api + "/projects/" + prior["id"], {
                 "expected_revision": prior["revision"], "state": "retired",
             })
             late = await ask("late-wake", "Resume the original project.")
             assert late["tool_results"][0]["data"]["project_id"] == prior["id"]
+            assert late["tool_results"][0]["data"]["created"] is False
+            assert late["text"] == "No new project was created."
             assert await projects() == []
             assert rt.memory.get_project("robot-01", prior["id"]).state == "retired"
 
@@ -493,3 +498,89 @@ async def test_temporary_idea_cannot_confirm_a_continuing_project(tmp_path, monk
         else:
             assert result["text"] == "I couldn't verify that the project was saved."
         assert rt.conversation.speaker.spoken == [("robot-01", result["text"])]
+
+
+@pytest.mark.parametrize("granted", [False, True])
+async def test_hardware_free_time_uses_private_projects_only_with_memory_consent(
+    tmp_path, granted,
+):
+    from test_pet import PassiveBudgetSimulatedSpeaker
+    from test_phase7_virtual_sessions import _make_pet
+
+    rid = "robot-01"
+    private = "Let's try the secret spiral pattern."
+    independent = "How about a game of shapes?"
+    prompts = []
+
+    def model(request):
+        context = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        prompts.append(context)
+        project = context.get("active_projects", [])
+        text = project[0]["next_experiment"] if project else independent
+        return httpx.Response(200, json={"message": {"content": text}})
+
+    settings, memory, _, speaker, conversation, pet = _make_pet(
+        tmp_path, speaker=PassiveBudgetSimulatedSpeaker(),
+    )
+    settings.virtual_interactive = False
+    settings.mode = "hardware"
+    settings.voice_memory_tools_enabled = granted
+    settings.camera_enabled = settings.voice_vision_tools_enabled = False
+    try:
+        memory.create_project(rid, "Spirals", next_experiment=private)
+        memory.save_idea(rid, "Another private idea.")
+        memory.create_standing_intent(rid, "visual", "my keys", "Pack the bag.")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(model)) as client:
+            conversation.chat = OllamaChat(settings, client)
+            pet.states[rid].enabled = True
+            await pet._reconsider_activity()
+            await pet._speech_tasks[rid]
+        context, = prompts
+        assert context["event"] is None
+        for field in ("active_projects", "ideas", "standing_intents"):
+            assert (field in context) is granted, field
+        assert speaker.spoken == [(rid, private if granted else independent)]
+    finally:
+        await pet.close()
+
+
+@pytest.mark.parametrize("case", ["replay", "rejected", "other_round", "distinct"])
+async def test_one_project_receipt_cannot_verify_a_different_save(tmp_path, monkeypatch, case):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    claim = "I saved both projects."
+    first = {"op": "promote_project", "title": "Blocks"}
+    second = {"op": "promote_project", "title": "Paper stars"}
+
+    def model(request):
+        context = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        results = context.get("tool_results", [])
+        if not results:
+            if case == "other_round":
+                return _native_project_calls([{**second, "op": "save", "summary": "Paper"}])
+            return _native_project_calls([first, second])
+        if case == "other_round" and len(results) == 1:
+            return httpx.Response(200, json={"message": {"content": "", "tool_calls": [{
+                "id": "unrelated", "function": {"name": "idea", "arguments": first},
+            }]}})
+        content = json.dumps({"action": "speak", "text": claim})
+        return httpx.Response(200, json={"message": {"content": content}})
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, ask, projects):
+        if case == "distinct":
+            for proposal in (first, second):
+                saved = await post("/v1/pet/robot-01/ideas", {"summary": proposal["title"]})
+                proposal["idea_id"] = saved["id"]
+        if case == "rejected":
+            second["idea_id"] = "missing"
+        reply = await ask("two-games", "Save Blocks and Paper stars as separate projects.")
+        receipts = reply["tool_results"]
+        assert len(receipts) == 2
+        saved = await projects()
+        assert len(saved) == (2 if case == "distinct" else 1)
+        if case == "replay":
+            assert [r["data"]["created"] for r in receipts] == [True, False]
+            assert {r["data"]["project_id"] for r in receipts} == {saved[0]["id"]}
+        expected = claim if case == "distinct" else "One project was created."
+        assert reply["text"] == expected
+        assert rt.conversation.speaker.spoken == [("robot-01", expected)]

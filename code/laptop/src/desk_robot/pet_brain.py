@@ -653,14 +653,17 @@ def build_working_context(
                 {"kind": k, "description": d}
                 for k, d, _ in list(recent_actions)[-5:]
             ]
-        query_text = f"{text} {active_target or ''}"
-        ideas = _load_local_active_ideas(host, robot_id, query_text=query_text)
-        if ideas:
-            raw["ideas"] = ideas
-        projects = _load_local_active_projects(host, robot_id, query_text=query_text)
-        if projects:
-            raw["active_projects"] = projects
-        if host.settings.mode != "hardware" or host.settings.voice_memory_tools_enabled:
+        if host.settings.mode != "hardware" or (
+            host.settings.voice_memory_tools_enabled
+            and (proactive is None or proactive.private_memory_allowed)
+        ):
+            query_text = f"{text} {active_target or ''}"
+            ideas = _load_local_active_ideas(host, robot_id, query_text=query_text)
+            if ideas:
+                raw["ideas"] = ideas
+            projects = _load_local_active_projects(host, robot_id, query_text=query_text)
+            if projects:
+                raw["active_projects"] = projects
             intents = _load_local_active_intents(host, robot_id)
             if proactive is not None and proactive.camera_derived:
                 # A visual candidate can inform a question. Only the standing
@@ -936,6 +939,27 @@ def _synthesize_local_recall_reply(data: Mapping[str, object]) -> str:
             if labels:
                 parts.append(f"{heading}: {', '.join(labels)}.")
     return " ".join(parts) if parts else "I checked local memory and found nothing matching."
+
+
+def _record_project_saves(
+    saves: dict[tuple[str, str], ToolResult | None],
+    calls: Sequence[ToolCall], results: Sequence[ToolResult],
+) -> None:
+    """Bind each promotion to its own receipt, including a corrected retry."""
+    receipts = {
+        r.call_id: r for r in results if r.name == "idea" and r.ok and r.data.get("project_id")
+        and "created" in r.data
+    }
+    for call in calls:
+        if call.name != "idea" or not requests_project_creation(call.arguments):
+            continue
+        # The requested title and origin associate retries within this turn
+        # only. The repository's project ID determines distinct saves.
+        args = call.arguments
+        request = (str(args.get("idea_id") or "").strip(), str(args.get("title") or "").strip())
+        receipt = receipts.pop(call.call_id, None)
+        if saves.get(request) is None or (receipt and receipt.data.get("created") is True):
+            saves[request] = receipt
 
 
 def _completed_tool_effect(result: ToolResult) -> bool:
@@ -1668,10 +1692,8 @@ def build_active_tool_registry(
                 if isinstance(origin_idea, str) and origin_idea.strip()
                 else None
             )
-            # A rootless source replay can return a different requested project.
-            proposed_id = (
-                f"proj_{uuid.uuid4().hex[:16]}" if origin_idea_id is None else None
-            )
+            source_event_id = _valid_event_id(turn.source_event_id)
+            proposed_id = f"proj_{uuid.uuid4().hex[:16]}"
             proj = host.memory.create_project(
                 robot_id,
                 title,
@@ -1679,14 +1701,21 @@ def build_active_tool_registry(
                 last_verified_step=str(call.arguments.get("last_verified_step") or "")[:240],
                 next_experiment=str(call.arguments.get("next_experiment") or "")[:240],
                 origin_idea_id=origin_idea_id,
-                source_event_id=_valid_event_id(turn.source_event_id),
+                source_event_id=source_event_id,
                 project_id=proposed_id,
                 reconsider_at=(
                     float(reconsider_raw) if type(reconsider_raw) in (int, float) else None
                 ),
             )
+            # The same source can replay its own unchanged idea promotion.
+            # A new request finding an old root has not created a project.
+            replay = (
+                origin_idea_id is not None and source_event_id is not None
+                and proj.source_event_id == source_event_id and proj.revision == 1
+                and proj.title == title and proj.summary == summary
+            )
             return {
-                "created": proposed_id is None or proj.id == proposed_id,
+                "created": proj.id == proposed_id or replay,
                 "project_id": proj.id,
                 "revision": proj.revision,
                 "state": proj.state,
@@ -2323,7 +2352,7 @@ async def run_brain_turn(
         endpoint_url = host.settings.model_endpoint_url
         local_model = is_local_endpoint(endpoint_url)
         executed_tools: set[str] = set()
-        unconfirmed_project_save = False
+        project_saves: dict[tuple[str, str], ToolResult | None] = {}
         seen_call_ids: set[str] = set()
         local_recall_permissions: dict[str, Callable[[], bool]] = {}
         scene_context: SceneCheckpoint | None = None
@@ -2943,15 +2972,7 @@ async def run_brain_turn(
                     return await _silence(state.last_initiative_suppression, action="tool")
                 raise
             completed_effect = completed_effect or any(map(_completed_tool_effect, results))
-            if any(
-                call.name == "idea" and requests_project_creation(call.arguments)
-                for call in round_calls
-            ):
-                # A corrected call in a later round can establish the missing receipt.
-                unconfirmed_project_save = not any(
-                    res.name == "idea" and res.ok and res.data.get("project_id")
-                    and "created" in res.data for res in results
-                )
+            _record_project_saves(project_saves, round_calls, results)
             if caller_task is not None and caller_task.cancelling() > prior_cancellations:
                 # The scheduler may have recovered a receipt at the canceled
                 # await boundary. Retire it before propagating caller cancellation.
@@ -3121,11 +3142,24 @@ async def run_brain_turn(
             return await _silence(state.last_initiative_suppression or "model_context_superseded")
 
         speak_text = decision.text.strip()
-        if unconfirmed_project_save and decision.action == "speak":
-            if proactive is not None:
-                state.suppress_initiative("unconfirmed_project_save")
-                return await _silence("unconfirmed_project_save", action="tool")
-            speak_text = "I couldn't verify that the project was saved."
+        if project_saves and decision.action == "speak":
+            created = {
+                r.data["project_id"] for r in project_saves.values()
+                if r is not None and r.data.get("created") is True
+            }
+            if len(created) < len(project_saves):
+                if proactive is not None:
+                    state.suppress_initiative("unconfirmed_project_save")
+                    return await _silence("unconfirmed_project_save", action="tool")
+                if created:
+                    speak_text = (
+                        "One project was created." if len(created) == 1
+                        else f"{len(created)} projects were created."
+                    )
+                elif all(project_saves.values()):
+                    speak_text = "No new project was created."
+                else:
+                    speak_text = "I couldn't verify that the project was saved."
         max_chars = getattr(constraints, "max_utterance_chars", None)
         if speak_text and type(max_chars) is int and max_chars > 0:
             speak_text = speak_text[:max_chars]
