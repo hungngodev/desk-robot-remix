@@ -1104,22 +1104,10 @@ def register_pet_routes(
             app, runtime, settings,
         )
         robot = _require_robot(active_settings, memory, robot_id)
-        media = getattr(active_runtime, "virtual_media", None)
-        if request.camera_enabled is not None:
-            active_settings.camera_enabled = request.camera_enabled
-            active_settings.voice_vision_tools_enabled = request.camera_enabled
-            if media is not None:
-                media.set_camera_enabled(robot_id, request.camera_enabled)
-        if request.mic_enabled is not None:
-            active_settings.mic_enabled = request.mic_enabled
-            if media is not None:
-                media.set_mic_enabled(robot_id, request.mic_enabled)
-        if request.motion_enabled is not None and robot is not None:
-            robot.motion_enabled = request.motion_enabled
-            if not request.motion_enabled:
-                coord = getattr(active_runtime, "coordinator", None)
-                if coord is not None and callable(getattr(coord, "stop", None)):
-                    await coord.stop(robot_id)
+        await active_runtime.apply_owner_permissions(
+            robot_id, camera_enabled=request.camera_enabled, mic_enabled=request.mic_enabled,
+            motion_enabled=request.motion_enabled,
+        )
         pet = getattr(active_runtime, "pet", None)
         return {
             "robot_id": robot_id,
