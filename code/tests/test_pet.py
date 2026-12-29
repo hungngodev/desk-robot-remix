@@ -7622,7 +7622,7 @@ async def test_spontaneous_model_response_expires_before_old_event_is_spoken(
             25,
         )
         await asyncio.wait_for(entered.wait(), timeout=2)
-        age = pet.max_observation_age
+        age = pet.max_observation_age + 0.001
         release.set()
         await wait_for(lambda: pet._speech_task is None)
         assert state.spoken == 0

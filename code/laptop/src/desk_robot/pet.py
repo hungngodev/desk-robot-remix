@@ -4440,7 +4440,7 @@ class PetController:
         """Bound a single local model inference to the remaining observation lifetime."""
         def remaining_time() -> float:
             elapsed = PetController._observation_age_s(offered_at, offered_continuous_at)
-            return 0.0 if elapsed is None else self.max_observation_age - elapsed
+            return float("-inf") if elapsed is None else self.max_observation_age - elapsed
 
         remaining = remaining_time()
         if remaining <= 0:
@@ -4470,7 +4470,7 @@ class PetController:
                 timeout_message="Proactive decision deadline expired",
             )
             # A queued completion can win the race with the timeout after Mac sleep.
-            return answer if remaining_time() > 0 else None
+            return answer if remaining_time() >= 0 else None
         except TimeoutError:
             return None
 
