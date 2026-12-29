@@ -243,7 +243,7 @@ def test_forgetting_feedback_retires_habit(feedback_app, monkeypatch, route, exp
                 assert pending.result(timeout=4) == 1
 
         assert all(h.key != "feedback_signal" for h in store.list_habits(_RID))
-        _, _, habits, _ = load_effective_behavior(runtime.pet, _RID)
+        _, _, habits, _, _ = load_effective_behavior(runtime.pet, _RID)
         assert all(h["key"] != "feedback_signal" for h in habits)
 
 

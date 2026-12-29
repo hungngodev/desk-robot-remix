@@ -642,11 +642,27 @@ def register_pet_routes(
             raise HTTPException(422, str(exc)) from exc
         return _serialize_behavior(profile)
 
-    def _sync_pet_constraints(active_runtime: object, robot_id: str) -> None:
-        pet = getattr(active_runtime, "pet", None)
-        sync_fn = getattr(pet, "sync_behavior_constraints", None) if pet is not None else None
-        if callable(sync_fn):
-            sync_fn(robot_id)
+    async def _mutate_behavior_constraints(
+        active_runtime: object, robot_id: str, mutate: Callable[..., BehaviorProfile],
+        *args, **kwargs,
+    ) -> BehaviorProfile:
+        committed: list[BehaviorProfile] = []
+
+        def commit(target_robot: str) -> BehaviorProfile:
+            profile = mutate(target_robot, *args, **kwargs)
+            committed.append(profile)
+            return profile
+
+        def sync() -> None:
+            pet = getattr(active_runtime, "pet", None)
+            sync_fn = getattr(pet, "sync_behavior_constraints", None) if pet is not None else None
+            if callable(sync_fn):
+                sync_fn(robot_id, committed[0])
+
+        with _memory_storage_errors():
+            return await apply_mutation(
+                None, commit, robot_id, invalidate=sync, privacy_reads=False,
+            )
 
     @app.post("/v1/pet/{robot_id}/behavior/undo", dependencies=[Depends(op_dep)])
     async def undo_pet_behavior(robot_id: str, request: BehaviorUndoRequest):
@@ -655,15 +671,15 @@ def register_pet_routes(
         )
         robot = _require_robot(active_settings, memory, robot_id)
         try:
-            profile = await _run_memory(
-                memory.undo_behavior_revision,
+            profile = await _mutate_behavior_constraints(
+                active_runtime,
                 robot_id,
+                memory.undo_behavior_revision,
                 request.target_revision,
                 *_default_behavior(robot),
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-        _sync_pet_constraints(active_runtime, robot_id)
         return _serialize_behavior(profile)
 
     @app.post("/v1/pet/{robot_id}/habits/reset", dependencies=[Depends(op_dep)])
@@ -1045,9 +1061,10 @@ def register_pet_routes(
             activity_interval_s=request.activity_interval_s,
         )
         try:
-            saved = await _run_memory(
-                memory.save_behavior_revision,
+            saved = await _mutate_behavior_constraints(
+                active_runtime,
                 robot_id,
+                memory.save_behavior_revision,
                 request.expected_revision,
                 character=current.character,
                 preferences=current.preferences,
@@ -1058,7 +1075,6 @@ def register_pet_routes(
             raise HTTPException(409, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-        _sync_pet_constraints(active_runtime, robot_id)
         return {
             "robot_id": robot_id,
             "revision": saved.revision,
