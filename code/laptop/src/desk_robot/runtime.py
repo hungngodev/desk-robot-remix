@@ -6,7 +6,9 @@ import os
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import contextmanager
+from typing import Literal
 
 import httpx
 
@@ -234,6 +236,9 @@ class Runtime:
             else None
         )
         self._input_permission_requests: dict[str, str] = {}
+        self.mic_permission_choice: Callable[
+            [str, bool, Literal["requested", "committed"]], None
+        ] | None = None
         if self._input_permission_owner is not None:
             camera, mic = self.memory.initial_input_permissions.get(
                 self._input_permission_owner, (None, None),
@@ -575,6 +580,8 @@ class Runtime:
                 robot_id, False if camera_enabled is False else None,
                 False if mic_enabled is False else None,
             )
+            if mic_enabled is not None and self.mic_permission_choice is not None:
+                self.mic_permission_choice(robot_id, mic_enabled, "requested")
         else:
             self._apply_input_permissions(robot_id, camera_enabled, mic_enabled)
 
@@ -594,11 +601,17 @@ class Runtime:
 
         def grant_committed(camera: bool | None, mic: bool | None) -> None:
             if not self._closed:
-                self._apply_input_permissions(
-                    robot_id,
-                    True if camera is True and current("camera_enabled") else None,
-                    True if mic is True and current("mic_enabled") else None,
-                )
+                try:
+                    self._apply_input_permissions(
+                        robot_id,
+                        True if camera is True and current("camera_enabled") else None,
+                        True if mic is True and current("mic_enabled") else None,
+                    )
+                finally:
+                    # This acknowledges SQLite's commit, not native capture.
+                    if (mic is not None and current("mic_enabled")
+                            and self.mic_permission_choice is not None):
+                        self.mic_permission_choice(robot_id, mic, "committed")
 
         def save() -> None:
             camera, mic = self.memory.save_input_permissions(
