@@ -2181,6 +2181,7 @@ async def run_brain_turn(
         endpoint_url = host.settings.model_endpoint_url
         local_model = is_local_endpoint(endpoint_url)
         executed_tools: set[str] = set()
+        seen_call_ids: set[str] = set()
         local_recall_permissions: dict[str, Callable[[], bool]] = {}
 
         def _cache(resolved: BrainDecision | None) -> None:
@@ -2674,6 +2675,7 @@ async def run_brain_turn(
                     round_calls,
                     active_turn,
                     turn_state,
+                    seen_call_ids=seen_call_ids,
                     endpoint_url=endpoint_url,
                     motion_ready=motion_ready,
                     owner_current=_source_current,
