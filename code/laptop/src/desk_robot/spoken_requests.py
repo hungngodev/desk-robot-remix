@@ -172,7 +172,20 @@ class SpokenTimer(NamedTuple):
 
 
 class UnclearReminderTime(ValueError):
-    """Ask for a single delay before storing this reminder."""
+    """Carry only an unambiguous task into a possible timing question."""
+
+    def __init__(self, detail: str | None) -> None:
+        super().__init__("How long from now should I remind you? Try 'in five minutes'.")
+        self.detail = detail
+
+
+def parse_timer_answer(body: str | None) -> str | None:
+    """Accept only a whole duration after removing the direct address."""
+    if not body:
+        return None
+    duration = re.sub(r"^in ", "", body.rstrip(" .,!"), flags=re.I)
+    duration = re.sub(r"[, ]+please$", "", duration, flags=re.I)
+    return duration if parse_spoken_duration_s(duration) is not None else None
 
 
 def parse_spoken_reminder(
@@ -221,16 +234,27 @@ def parse_spoken_reminder(
     request = task.group("task")
     prefix = re.fullmatch(r"in (.+?) to (.+)", request, re.I)
     suffix = re.fullmatch(r"to (.+) in (.+)", request, re.I)
+    detail = None
     if prefix or suffix:
         duration, detail = prefix.groups() if prefix else (suffix[2], suffix[1])
         delay = parse_spoken_duration_s(duration)
         if delay is not None and not _UNRESOLVED_TIME_RE.search(detail):
             return SpokenTimer(delay, duration, f"Remind you to {detail}"[:240])
+        if not _UNRESOLVED_TIME_RE.fullmatch("in " + duration):
+            detail = None  # "in the mug" may be part of the task itself.
     lower = request.casefold()
     if lower.startswith(("when ", "if ", "once ")):
         return None
     if lower.startswith(("in ", "at ")) or _UNRESOLVED_TIME_RE.search(request):
-        raise UnclearReminderTime("How long from now should I remind you? Try 'in five minutes'.")
+        if detail is None:
+            # Keep only a clearly separated task, never infer a delay from a calendar word.
+            later = re.fullmatch(r"(?:later|tomorrow|tonight|soon) to (.+)", request, re.I)
+            ending = re.fullmatch(r"to (.+) (?:later|tomorrow|tonight|soon)", request, re.I)
+            if later or ending:
+                detail = (later or ending)[1]
+        if detail and (_UNRESOLVED_TIME_RE.search(detail) or is_privacy_revocation_utterance(raw)):
+            detail = None
+        raise UnclearReminderTime(detail)
     if lower.startswith("to "):
         detail = request[3:]
         return ("spoken_reminder", detail, f"Remind you to {detail}"[:240])

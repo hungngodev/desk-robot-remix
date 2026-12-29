@@ -14,6 +14,7 @@ import sqlite3
 import time
 import unicodedata
 import uuid
+import weakref
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
@@ -51,8 +52,10 @@ from .proactive_brain import (
     BrainDecision,
     InteractionTurn,
     TargetReference,
+    TimerQuestion,
     ToolCall,
     ToolResult,
+    TurnState,
     proactive_memory_recall_receipt,
     proactive_pickup_status_receipt,
     proactive_spatial_recall_receipt,
@@ -81,6 +84,8 @@ from .spoken_requests import (
     UnclearReminderTime,
     parse_spoken_reminder,
     parse_timed_quiet_duration_s,
+    parse_timer_answer,
+    strip_spoken_address,
 )
 from .transport import HeadError
 from .vision import VISION_ABSTENTION, Detection, OllamaScene, SceneChange
@@ -1476,6 +1481,8 @@ def build_active_tool_registry(
         if not turn.is_directed:
             raise RuntimeError("remind_requires_directed_user_request")
         op = str(call.arguments.get("op") or "create").strip().casefold()
+        if op != "create" and (state_bag or {}).get("timer_duration"):
+            return {"created": False}
         identity_uncertain = bool(call.arguments.get("identity_uncertain", False))
         bystander_present = bool(call.arguments.get("bystander_present", False))
         source_event_id = _valid_event_id(turn.source_event_id)
@@ -1610,7 +1617,21 @@ def build_active_tool_registry(
                 fleet_names=tuple(r.name for r in robots if r.id != robot_id),
             )
         except UnclearReminderTime as error:
+            if state_bag is not None and (identity_uncertain or bystander_present):
+                state_bag["timer_detail"] = None
             return {"created": False, "clarification": str(error)}
+        reply = (state_bag or {}).get("timer_reply")
+        if reply is not None:
+            question, requested = reply
+            if (
+                bystander_present or identity_uncertain
+                or not _timer_current(host, robot_id, question)
+            ):
+                return {"created": False}
+            spoken, source_event_id, scope = requested, question.task.source_event_id, "private"
+        elif spoken is None and (state_bag or {}).get("incomplete_timer"):
+            # A model proposal cannot turn an isolated or retired answer into a new request.
+            return {"created": False}
         delay, due_at = None, call.arguments.get("due_at")
         if isinstance(spoken, SpokenTimer):
             trigger_kind = "timer"
@@ -1623,7 +1644,7 @@ def build_active_tool_registry(
                 trigger_kind = "visual"
                 if not requested.issubset(_memory.visual_trigger_terms(trigger_query)):
                     trigger_query = spoken[1]
-        deadline_raw = call.arguments.get("deadline_at")
+        deadline_raw = None if reply is not None else call.arguments.get("deadline_at")
         deadline_at = (
             float(deadline_raw)
             if type(deadline_raw) in (int, float)
@@ -2004,6 +2025,38 @@ def _project_current_aux_summaries(
     return cleaned
 
 
+_TIMER_ANSWER_WINDOW_S = 60.0
+
+
+def _timer_owner(host: Any, robot_id: str):
+    if (
+        host._closed or host.is_quiet(robot_id) or host._timed_quiet_active(robot_id)
+        or host._quiet_hours_active() or host_stopped(host, robot_id)
+    ):
+        return None
+    state = host.states[robot_id]
+    return (
+        state.generation, state.quiet_revision,
+        host.conversation.stop_generation, host.settings.model_endpoint,
+    )
+
+
+def _timer_current(host: Any, robot_id: str, question: TimerQuestion) -> bool:
+    age = host._observation_age_s(question.asked_at, question.asked_continuous_at)
+    return (
+        question.task.text is not None and age is not None and age <= _TIMER_ANSWER_WINDOW_S
+        and question.owner == _timer_owner(host, robot_id)
+        and (question.session_valid is None or question.session_valid())
+    )
+
+
+def _expire_timer_question(ref: weakref.ReferenceType[TurnState], generation: int) -> None:
+    # The expiry must not keep a closed owner alive or retire a newer question.
+    turns = ref()
+    if turns and turns.timer_question and turns.timer_question.generation == generation:
+        turns.timer_question = None
+
+
 @dataclass(slots=True)
 class _TurnSettlement:
     generation: int
@@ -2373,6 +2426,41 @@ async def run_brain_turn(
         )
         endpoint_url = host.settings.model_endpoint_url
         local_model = is_local_endpoint(endpoint_url)
+        # Consume before any model await. A failed or unrelated answer cannot be retried
+        # with another event, and a signed bridge session cannot inherit a Mac request.
+        previous, turn_state.timer_question = turn_state.timer_question, None
+        mac_request = (
+            not evaluate_only and proactive is None and turn.device_session_id is None
+            and turn.role == "human" and turn.is_directed and turn.priority == PRIORITY_HUMAN_SPEECH
+        )
+        body = strip_spoken_address(
+            turn.text, robot_name=robot.name,
+            fleet_names=tuple(r.name for r in host.settings.robots if r.id != robot_id),
+        ) if mac_request else None
+        duration = parse_timer_answer(body)
+        clarification = detail = None
+        if local_model and body:
+            # The model may ask about timing directly, without proposing a write first.
+            try:
+                parse_spoken_reminder(body)
+            except UnclearReminderTime as error:
+                clarification, detail = str(error), error.detail
+        timer_reply = None
+        model_text = active_turn.text
+        if (
+            local_model and duration and previous and start_gen == previous.generation + 1
+            and (previous.session_valid is None) == (session_valid is None)
+            and _timer_current(host, robot_id, previous)
+        ):
+            full_request = f"Remind me in {duration} to {previous.task.text}"
+            requested = parse_spoken_reminder(full_request)
+            if isinstance(requested, SpokenTimer):
+                timer_reply = (previous, requested)
+                model_text = full_request
+                inherited_private_target = True
+                # Exact Forget retires this inherited task even during the model await.
+                turn_state.bind_admitted_target(start_gen, previous.task)
+        timer_owner = _timer_owner(host, robot_id) if detail else None
         executed_tools: set[str] = set()
         project_saves: dict[tuple[str, str], ToolResult | None] = {}
         seen_call_ids: set[str] = set()
@@ -2649,6 +2737,10 @@ async def run_brain_turn(
             "local_recall_permissions": local_recall_permissions,
             "visual_checks": pending_looks,
             "session_valid": session_valid,
+            "timer_reply": timer_reply,
+            "timer_detail": detail,
+            "timer_duration": duration,
+            "incomplete_timer": mac_request and bool(duration or previous or body is None),
             # Navigation owns live pose and obstacle checks after dispatch.
             # Keep the original source and authority bound to its reference.
             "source_current": lambda: _source_current() and _vision_current(
@@ -2689,6 +2781,7 @@ async def run_brain_turn(
                 _source_current()
                 and turn_state.generation == start_gen
                 and (session_valid is None or session_valid())
+                and (timer_reply is None or _timer_current(host, robot_id, timer_reply[0]))
             )
 
         def has_visual_evidence() -> bool:
@@ -2741,7 +2834,7 @@ async def run_brain_turn(
                 host,
                 robot_id,
                 role=active_turn.role,
-                text=active_turn.text,
+                text=model_text,
                 active_target=planning_target,
                 is_directed=active_turn.is_directed,
                 turn_generation=start_gen,
@@ -3164,6 +3257,8 @@ async def run_brain_turn(
             return await _silence(state.last_initiative_suppression or "model_context_superseded")
 
         speak_text = desk_sighting_reply(decision.text.strip(), tool_summaries)
+        if clarification and decision.action == "speak":
+            speak_text = clarification
         if project_saves and decision.action == "speak":
             created = {
                 r.data["project_id"] for r in project_saves.values()
@@ -3599,6 +3694,19 @@ async def run_brain_turn(
             return _settle(_visual_silence_result())
         if local_speech and outcome_label != "spoken" and not measurements_current():
             return _settle(BrainDecision(action="silence", turn_generation=start_gen))
+        if (
+            clarification and speak_text == clarification and state_bag.get("timer_detail")
+            and decision.action == "speak" and _reply_owner_current()
+            and timer_owner is not None and timer_owner == _timer_owner(host, robot_id)
+            and (session_valid is None or (outcome_label == "spoken" and playback_confirmed))
+        ):
+            turn_state.timer_question = TimerQuestion(
+                TargetReference(state_bag["timer_detail"], turn_event_id),
+                start_gen, timer_owner, session_valid, time.monotonic(), continuous_monotonic(),
+            )
+            asyncio.get_running_loop().call_later(
+                _TIMER_ANSWER_WINDOW_S, _expire_timer_question, weakref.ref(turn_state), start_gen,
+            )
         return _settle(resolved)
     except BaseException as exc:
         retired = _retired_reply()

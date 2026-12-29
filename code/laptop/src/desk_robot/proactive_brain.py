@@ -22,7 +22,7 @@ from .brain_arbiter import (
     PRIORITY_STOP,
 )
 from .brain_context import latest_pickup_job, memory_provenance_label
-from .config import is_local_endpoint
+from .config import ModelEndpointConfig, is_local_endpoint
 from .json_strict import is_nonnegative_finite_number
 from .memory import (
     FICTIONAL_MEMORY_KINDS,
@@ -315,6 +315,18 @@ class TargetReference:
 
 
 @dataclass(frozen=True, slots=True)
+class TimerQuestion:
+    """One local timing question. Only the next generation may answer through remind."""
+
+    task: TargetReference
+    generation: int
+    owner: tuple[int, int, int, ModelEndpointConfig]
+    session_valid: Callable[[], bool] | None
+    asked_at: float
+    asked_continuous_at: float | None
+
+
+@dataclass(frozen=True, slots=True)
 class InteractionTurn:
     """One normalized human, pet, tool, or sensory turn."""
 
@@ -554,6 +566,7 @@ class TurnState:
         self._active_target: TargetReference | None = None
         self._pending_target: tuple[int, TargetReference] | None = None
         self._admitted_target: TargetReference | None = None
+        self.timer_question: TimerQuestion | None = None
         self._initiative_projects: set[str] = set()
         self._priority: int = PRIORITY_INITIATIVE
         self._active_turn_priority: int | None = None
@@ -679,6 +692,8 @@ class TurnState:
     def retire_forgotten_targets(self, event_ids: Sequence[str]) -> None:
         """Retire the exact target, including a reference held by current planning."""
         pending = self.pending_target_reference
+        if self.timer_question and self.timer_question.task.source_event_id in event_ids:
+            self.timer_question = None
         if (
             self._admitted_target is not None
             and self._admitted_target.source_event_id in event_ids
@@ -700,6 +715,7 @@ class TurnState:
 
     def on_stop(self) -> TurnGeneration:
         """PRIORITY_STOP (0): cancel all in-flight work immediately."""
+        self.timer_question = None
         return self.advance(priority=PRIORITY_STOP, preserve_target=True)
 
     def on_human_speech_onset(self) -> TurnGeneration:

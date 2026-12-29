@@ -13,7 +13,7 @@ from desk_robot.conversation import Conversation
 from desk_robot.memory import CameraProvenance, MemoryStore, petrov_base_level_activation
 from desk_robot.pet import PetController
 from desk_robot.pet_brain import build_working_context
-from desk_robot.proactive_brain import InteractionTurn, ToolCall
+from desk_robot.proactive_brain import BrainDecision, InteractionTurn, ToolCall
 from desk_robot.sensor_event_contract import EXTERNAL_SOUND_REPORT
 from desk_robot.simulator import SimulatedChat, SimulatedHead, SimulatedSpeaker
 from desk_robot.speech_adapters import OllamaChat
@@ -296,6 +296,132 @@ async def test_timer_on_late_wake_rechecks_authority_before_speech(settings, mon
                 assert current.state == ("canceled" if change == "canceled" else "armed")
     finally:
         release.set()
+        await pet.close()
+
+
+@pytest.mark.parametrize("case", [
+    "spoken", "typed", "no-playback", "other-pet", "other-session", "other-address",
+    "stop", "quiet", "cancel", "unrelated", "forgotten", "outage", "late-quiet",
+    "expired", "remote", "two-delays", "uncertain", "not-directed", "not-asked",
+    "forgotten-during-answer", "spoken-without-initial-tool", "bystander", "question",
+    "cancelled-answer", "privacy", "conflicting", "no-task", "calendar", "no-voice-to-text",
+    "receipt-fault", "single-receipt",
+])
+async def test_only_the_next_direct_timer_answer_completes_the_request(settings, monkeypatch, case):
+    ids = [r.id for r in settings.robots]
+    rid, other = ids
+    store = MemoryStore(settings.memory_dir, ids)
+    class Speaker(SimulatedSpeaker):
+        checked = set()
+
+        def last_playback_confirmed_for(self, robot_id, *, utterance_id=None):
+            if case == "receipt-fault" or (
+                case == "single-receipt" and utterance_id in self.checked
+            ):
+                raise RuntimeError("receipt unavailable")
+            self.checked.add(utterance_id)
+            return super().last_playback_confirmed_for(robot_id, utterance_id=utterance_id)
+
+    speaker = Speaker(confirm_playback=case != "no-playback")
+    chat = SimulatedChat()
+    conversation = Conversation(settings, chat, speaker, memory=store)
+    pet = PetController(
+        settings, heads={r: SimulatedHead(r) for r in ids}, scene=None,
+        conversation=conversation, memory=store,
+    )
+    current = True
+
+    async def submit(text, event, *, robot=rid, model=chat, directed=True):
+        voice = case != "typed" and (event == "request" or case != "no-voice-to-text")
+        gen = pet.turn_states[robot].on_human_speech_onset().value if voice else 0
+        return await pet.run_brain_turn(
+            robot, InteractionTurn(
+                robot, gen, "human", text, is_directed=directed, source_event_id=event,
+            ), chat=model, session_valid=(lambda: current) if voice else None,
+        )
+
+    class Proposal:
+        async def decide(self, context, tools, *, turn_generation):
+            if case == "late-quiet":
+                pet.states[rid].quiet_revision += 2
+            if case == "forgotten-during-answer":
+                pet.retire_forgotten_turns(rid, ["request"])
+            if context.get("tool_results"):
+                return BrainDecision(action="speak", text="Done.")
+            return BrainDecision(action="tool", tool_calls=(ToolCall("r", "remind", {
+                "trigger_query": "model guess", "message": "Wrong.", "scope": "shared",
+                "due_at": 1, "identity_uncertain": case == "uncertain",
+                "bystander_present": case == "bystander",
+            }, turn_generation),))
+
+    try:
+        initial = chat
+        if case in ("spoken-without-initial-tool", "not-asked"):
+            initial = SimulatedChat(decisions=[BrainDecision(
+                action="silence" if case == "not-asked" else "speak", text="How long?",
+            )])
+        request = {
+            "privacy": "in a bit to stir the tea, don't remember this.",
+            "conflicting": "in five minutes to stir the tea in two minutes.",
+            "no-task": "in a bit.",
+            "calendar": "to stir the tea tomorrow.",
+        }.get(case, "in a bit to stir the tea.")
+        question = await submit(f"Hey Pip, remind me {request}", "request", model=initial)
+        if case != "not-asked":
+            assert "How long" in question.text
+        assert not store.list_standing_intents(rid)
+        answer = "Pip, in five minutes."
+        if case == "stop":
+            await conversation.stop()
+        elif case == "quiet":
+            await pet.set_quiet(rid, True)
+            await pet.set_quiet(rid, False)
+        elif case in ("cancel", "unrelated"):
+            await submit("Never mind." if case == "cancel" else "Hello.", "intervening")
+        elif case == "forgotten":
+            pet.retire_forgotten_turns(rid, ["request"])
+        elif case in ("outage", "cancelled-answer"):
+            failure = asyncio.CancelledError if case == "cancelled-answer" else RuntimeError
+
+            class Offline:
+                async def decide(self, *_args, **_kwargs):
+                    raise failure("provider unavailable")
+
+            with pytest.raises(failure, match="provider unavailable"):
+                await submit(answer, "failed", model=Offline())
+        elif case == "other-session":
+            current = False
+            await submit(answer, "invalid")
+            current = True
+        elif case == "expired":
+            monkeypatch.setattr(pet, "_observation_age_s", lambda *args, **kwargs: 3600)
+        elif case == "remote":
+            settings.model_endpoint_url = "https://example.invalid"
+        elif case == "other-address":
+            answer = "Dot, in five minutes."
+        elif case == "question":
+            answer = "In five minutes?"
+        elif case == "two-delays":
+            answer = "In five or ten minutes."
+        robot = other if case == "other-pet" else rid
+        result = await submit(
+            answer, "answer", robot=robot, directed=case != "not-directed",
+            model=chat if case == "spoken" else Proposal(),
+        )
+        if case in (
+            "spoken", "typed", "spoken-without-initial-tool", "calendar", "single-receipt",
+        ):
+            assert result.tool_results[0]["data"]["created"]
+            await submit(answer, "answer", model=Proposal())
+            await submit(answer, "duplicate", model=Proposal())
+            saved, = store.list_standing_intents(rid)
+            assert saved.source_event_id == "request" and saved.scope == "private"
+            assert saved.trigger_kind == "timer" and saved.due_at - saved.created_at == 300
+            assert saved.message == "Remind you to stir the tea"
+        else:
+            assert not store.list_standing_intents(rid)
+            assert not store.list_standing_intents(other)
+    finally:
         await pet.close()
 
 
