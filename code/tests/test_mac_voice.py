@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 import wave
+from contextlib import asynccontextmanager
 from io import BytesIO
 from unittest.mock import AsyncMock
 
@@ -13,7 +14,8 @@ import httpx
 import pytest
 from desk_robot.api import create_app
 from desk_robot.mac_voice import MacVoice, _device_session, build_helper
-from test_phase7_virtual_sessions import _make_settings, _set_env_tokens
+from test_phase2_virtual_pet import _hold_permission_writer, _wait_for_permission_writes
+from test_phase7_virtual_sessions import _make_settings, _open_app, _set_env_tokens
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="requires Apple audio frameworks")
@@ -250,3 +252,255 @@ async def test_mac_stop_and_timed_quiet_work_while_model_is_down(tmp_path, monke
             decide.assert_not_awaited()
         finally:
             await voice.close()
+
+
+@asynccontextmanager
+async def _mac_menu(tmp_path, monkeypatch, initial=None):
+    op, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    async with _open_app(create_app(settings)) as (rt, client):
+        client.headers.update({"Authorization": "Bearer " + op})
+        (await client.get("/ui")).raise_for_status()
+        if initial is not None:
+            (await client.post("/v1/pet/robot-01/permissions", json={
+                "mic_enabled": initial,
+            })).raise_for_status()
+        sent = []
+        voice = MacVoice(rt, sent.append)
+        voice.attach()
+        try:
+            yield rt, client, voice, sent
+        finally:
+            await voice.close()
+
+
+async def _saved_mic(rt):
+    def read():
+        with rt.memory._connect("robot-01") as db:
+            return db.execute(
+                "SELECT mic_enabled FROM pet_settings WHERE singleton=1",
+            ).fetchone()[0]
+    return await asyncio.to_thread(read)
+
+
+async def _fail_mic_save(rt, *, enabled):
+    def install():
+        with rt.memory._connect("robot-01") as db:
+            db.execute(
+                f"CREATE TRIGGER menu_save_failure BEFORE INSERT ON pet_settings "
+                f"WHEN NEW.mic_enabled = {int(enabled)} "
+                "BEGIN SELECT RAISE(ABORT,'synthetic menu write refused'); END",
+            )
+    await asyncio.to_thread(install)
+
+
+async def _restore_mic_save(rt):
+    def remove():
+        with rt.memory._connect("robot-01") as db:
+            db.execute("DROP TRIGGER menu_save_failure")
+    await asyncio.to_thread(remove)
+
+
+async def _menu_ack(voice, enabled):
+    status = voice.media.status(voice.rid)
+    assert status["mic_enabled"] is enabled
+    await voice.event({"event": "mic", "epoch": status["mic_epoch"],
+                       "status": "listening" if enabled else "muted"})
+
+
+async def _menu_toggle(voice, *, retry=None):
+    status = voice.media.status(voice.rid)
+    epoch = status["mic_epoch"]
+    if retry is None and status["mic_enabled"]:
+        # Swift retires acquisition before an ordinary mute toggle.
+        await voice.event({"event": "mic", "epoch": epoch, "status": "muted"})
+    event = {"event": "toggle", "epoch": epoch}
+    if retry is not None:
+        event["retry"] = retry
+    await voice.event(event)
+
+
+@pytest.mark.parametrize("initial", [True, False])
+async def test_mac_menu_retries_exact_failed_choice_without_erasing_notice(
+    tmp_path, monkeypatch, initial,
+):
+    desired = not initial
+    choice = "ON" if desired else "OFF"
+    state_path = "/ui/api/pet/robot-01/state"
+    async with _mac_menu(tmp_path, monkeypatch, initial) as (rt, client, voice, sent):
+        assert (await _saved_mic(rt)) == int(initial)
+        await _menu_ack(voice, initial)
+        old_epoch = voice.media.status(voice.rid)["mic_epoch"]
+        await _fail_mic_save(rt, enabled=desired)
+        start = len(sent)
+        await _menu_toggle(voice)
+        await _menu_ack(voice, False)
+        live = (await client.get(state_path)).raise_for_status().json()
+        epoch = live["media"]["mic_epoch"]
+        assert live["media"]["mic_enabled"] is False
+        assert f"{choice} not saved" in live["mac_mic"]
+        assert (await _saved_mic(rt)) == int(initial)
+        assert sent[-1] == {"op": "mic_save", "epoch": epoch, "retry": desired}
+        assert not any(m["op"] == "listen" and m["enabled"] for m in sent[start:])
+        await voice.event({"event": "mic", "epoch": min(old_epoch, epoch - 1),
+                           "status": "listening"})
+        assert f"{choice} not saved" in rt.mac_mic
+        await voice.event({"event": "onset", "epoch": epoch, "phrase": 42})
+        assert voice.pending is None and voice.turn is None
+
+        await _restore_mic_save(rt)
+        await _menu_toggle(voice, retry=desired)  # The displayed unsaved choice, not a toggle.
+        assert (await _saved_mic(rt)) == int(desired)
+        await _menu_ack(voice, desired)
+        current_epoch = voice.media.status(voice.rid)["mic_epoch"]
+        assert sent[-1] == {"op": "mic_save", "epoch": current_epoch, "retry": None}
+        assert rt.mac_mic == ("listening" if desired else "muted")
+        assert not rt.settings.robots[0].motion_enabled
+
+    # Actual later startup restores the successfully retried choice, not default.
+    async with _mac_menu(tmp_path, monkeypatch) as (rt, client, voice, sent):
+        assert sent[0]["op"] == "listen" and sent[0]["enabled"] is desired
+        await _menu_ack(voice, desired)
+        await _menu_toggle(voice)  # A deliberate subsequent opposite change.
+        assert (await _saved_mic(rt)) == int(initial)
+        await _menu_ack(voice, initial)
+
+
+@pytest.mark.parametrize("external_choice", [False, True])
+async def test_mac_menu_retry_is_retired_only_by_current_successful_external_save(
+    tmp_path, monkeypatch, external_choice,
+):
+    path = "/v1/pet/robot-01/permissions"
+    async with _mac_menu(tmp_path, monkeypatch, True) as (rt, client, voice, sent):
+        await _menu_ack(voice, True)
+        await _fail_mic_save(rt, enabled=False)
+        await _menu_toggle(voice)
+        await _menu_ack(voice, False)
+        pending = sent[-1]
+        assert pending["op"] == "mic_save" and pending["retry"] is False
+
+        # Neither a sibling permission nor another uncommitted Mic choice clears it.
+        assert (await client.post(path, json={"camera_enabled": False})).status_code == 200
+        assert "OFF not saved" in rt.mac_mic and sent[-1] == pending
+        rejected = await client.post(path, json={"mic_enabled": False})
+        assert rejected.status_code == 503
+        assert "OFF not saved" in rt.mac_mic and sent[-1] == pending
+        assert await _saved_mic(rt) == 1
+
+        await _restore_mic_save(rt)
+        saved = await client.post(path, json={"mic_enabled": external_choice})
+        assert saved.status_code == 200
+        await _menu_ack(voice, external_choice)
+        assert await _saved_mic(rt) == int(external_choice)
+        epoch = voice.media.status(voice.rid)["mic_epoch"]
+        cleared = {"op": "mic_save", "epoch": pending["epoch"], "retry": None}
+        assert cleared in sent
+        if external_choice:
+            # The contrary request clears the obsolete Retry at admission.
+            # Its committed grant later advances the actual capture epoch.
+            assert sent[-1] == {"op": "listen", "epoch": epoch, "enabled": True}
+            assert sent.index(cleared) < len(sent) - 1
+        else:
+            assert sent[-1] == cleared
+        assert rt.mac_mic == ("listening" if external_choice else "muted")
+        # The helper may still display the old Retry label before processing the
+        # clear marker, even when the external save didn't change its epoch.
+        await _menu_toggle(voice, retry=False)
+        assert await _saved_mic(rt) == int(external_choice)
+        assert voice.media.status(voice.rid)["mic_enabled"] is external_choice
+        assert sent[-1] == {"op": "mic_save", "epoch": epoch, "retry": None}
+        # Only a new normal menu action may choose the opposite value.
+        await _menu_toggle(voice)
+        assert await _saved_mic(rt) == int(not external_choice)
+
+
+async def test_mac_menu_superseded_write_does_not_recreate_obsolete_retry(tmp_path, monkeypatch):
+    path = "/v1/pet/robot-01/permissions"
+    async with _mac_menu(tmp_path, monkeypatch, True) as (rt, client, voice, sent):
+        await _menu_ack(voice, True)
+        tasks = []
+        try:
+            async with _hold_permission_writer(rt):
+                tasks.append(asyncio.create_task(_menu_toggle(voice)))
+                await _wait_for_permission_writes(rt, 1)
+                assert voice.media.status(voice.rid)["mic_enabled"] is False
+                tasks.append(asyncio.create_task(client.post(path, json={"mic_enabled": True})))
+                await _wait_for_permission_writes(rt, 2)
+                assert voice.media.status(voice.rid)["mic_enabled"] is False
+        finally:
+            results = await asyncio.gather(*tasks)
+        assert results[1].status_code == 200
+        assert await _saved_mic(rt) == 1
+        await _menu_ack(voice, True)
+        assert rt.mac_mic == "listening"
+        assert not any(m["op"] == "mic_save" and m["retry"] is not None for m in sent)
+
+
+@pytest.mark.parametrize("initial", [False, True])
+async def test_mac_menu_newer_opposite_choice_retires_retry_even_if_save_fails(
+    tmp_path, monkeypatch, initial,
+):
+    path = "/v1/pet/robot-01/permissions"
+    old_choice = not initial
+    async with _mac_menu(tmp_path, monkeypatch, initial) as (rt, client, voice, sent):
+        await _menu_ack(voice, initial)
+        await _fail_mic_save(rt, enabled=old_choice)
+        await _menu_toggle(voice)
+        await _menu_ack(voice, False)
+        epoch = voice.media.status(voice.rid)["mic_epoch"]
+        assert sent[-1] == {"op": "mic_save", "epoch": epoch, "retry": old_choice}
+        assert await _saved_mic(rt) == int(initial)
+
+        await _restore_mic_save(rt)
+        await _fail_mic_save(rt, enabled=initial)
+        newer = await client.post(path, json={"mic_enabled": initial})
+        assert newer.status_code == 503  # A real later contrary choice, not a commit.
+        assert voice.media.status(voice.rid)["mic_epoch"] == epoch
+        assert voice.media.status(voice.rid)["mic_enabled"] is False
+
+        # Native menu still displays the old Retry label until it consumes the
+        # status-only clear. Even with the same epoch, that intent is obsolete.
+        await _menu_toggle(voice, retry=old_choice)
+        assert await _saved_mic(rt) == int(initial)
+        assert voice.media.status(voice.rid)["mic_enabled"] is False
+        assert sent[-1] == {"op": "mic_save", "epoch": epoch, "retry": None}
+        assert rt.mac_mic == "muted"
+
+        await _restore_mic_save(rt)
+        await _menu_toggle(voice)  # A fresh deliberate ON may now grant after saving.
+        assert await _saved_mic(rt) == 1
+        await _menu_ack(voice, True)
+
+
+async def test_mac_menu_same_choice_supersession_keeps_truthful_unsaved_retry(
+    tmp_path, monkeypatch,
+):
+    path = "/v1/pet/robot-01/permissions"
+    async with _mac_menu(tmp_path, monkeypatch, True) as (rt, client, voice, sent):
+        await _menu_ack(voice, True)
+        await _fail_mic_save(rt, enabled=False)
+        await _menu_toggle(voice)
+        await _menu_ack(voice, False)
+        pending = sent[-1]
+        assert pending["op"] == "mic_save" and pending["retry"] is False
+        tasks = []
+        try:
+            async with _hold_permission_writer(rt):
+                tasks.append(asyncio.create_task(_menu_toggle(voice, retry=False)))
+                await _wait_for_permission_writes(rt, 1)
+                tasks.append(asyncio.create_task(client.post(path, json={"mic_enabled": False})))
+                await _wait_for_permission_writes(rt, 2)
+        finally:
+            results = await asyncio.gather(*tasks)
+        assert results[1].status_code == 503
+        assert await _saved_mic(rt) == 1
+        assert not voice.media.status(voice.rid)["mic_enabled"]
+        assert "OFF not saved" in rt.mac_mic and sent[-1] == pending
+
+        await _restore_mic_save(rt)
+        await _menu_toggle(voice, retry=False)
+        assert await _saved_mic(rt) == 0
+        assert sent[-1]["op"] == "mic_save" and sent[-1]["retry"] is None
+        assert rt.mac_mic == "muted"
