@@ -1026,10 +1026,10 @@ def build_active_tool_registry(
                 return False
             return True
 
-        def _look_permitted() -> bool:
+        def _look_permitted(*, require_current_view: bool = True) -> bool:
             if not _look_scope_current():
                 return False
-            if desk_view_revision is not None and (
+            if require_current_view and desk_view_revision is not None and (
                 virtual_media.desk_view_revision(robot_id) != desk_view_revision
             ):
                 return False
@@ -1071,7 +1071,7 @@ def build_active_tool_registry(
                     "can_locate_on_virtual_desk": False,
                     "verified_motion": False,
                 }
-            if turn.is_directed and vstatus["source"] == "virtual_desk":
+            if vstatus["source"] == "virtual_desk":
                 desk_view_revision = virtual_media.desk_view_revision(robot_id)
             vframe = virtual_media.latest_frame(robot_id)
             head = host.heads.get(robot_id)
@@ -2259,8 +2259,8 @@ async def run_brain_turn(
                 proactive.grants.camera_grant,
                 host.conversation.stop_generation,
             )
-        pending_looks: dict[str, tuple[Callable[[], bool], Callable[[], bool]]] = {}
-        look_summaries: dict[int, tuple[Callable[[], bool], Callable[[], bool]]] = {}
+        pending_looks: dict[str, tuple[Callable[[], bool], Callable[..., bool]]] = {}
+        look_summaries: dict[int, tuple[Callable[[], bool], Callable[..., bool]]] = {}
         state_bag: dict[str, Any] = {
             "local_recall_permissions": local_recall_permissions,
             "visual_checks": pending_looks,
@@ -2299,9 +2299,11 @@ async def run_brain_turn(
                 and (session_valid is None or session_valid())
             )
 
-        def _vision_current(*, require_freshness: bool = True) -> bool:
+        def _vision_current(
+            *, require_freshness: bool = True, require_current_view: bool = True,
+        ) -> bool:
             return all(
-                (fresh if require_freshness else scope)()
+                fresh(require_current_view=require_current_view) if require_freshness else scope()
                 for scope, fresh in (*look_summaries.values(), *pending_looks.values())
             )
 
@@ -2778,11 +2780,16 @@ async def run_brain_turn(
                     and turn_state.generation == start_gen
                     and proactive.permitted()
                     and evidence.sources_current()
-                    and _vision_current()
+                    # A desk edit retires unsent visual claims, not a clip
+                    # already owned by the native player. Age/consent still apply.
+                    and _vision_current(require_current_view=not local_speech)
                 )
 
             def still_current() -> bool:
                 return current_context() and evidence.permitted()
+
+            def admission_current() -> bool:
+                return _plan_current() and (not local_speech or _vision_current())
 
             def mark_bid_transmitted() -> None:
                 bid = host.proactive_bids._bids.get(bid_id) if bid_id is not None else None
@@ -2806,11 +2813,12 @@ async def run_brain_turn(
                 clean,
                 permission_check=still_current,
                 admission_check=(
-                    _plan_current
+                    admission_current
                     if (
                         proactive.camera_derived
                         or proactive.scheduled_activity
                         or proactive.change.kind == "battery_low"
+                        or (local_speech and (look_summaries or pending_looks))
                     )
                     else None
                 ),
