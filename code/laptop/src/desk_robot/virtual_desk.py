@@ -1128,6 +1128,43 @@ def _connected_blobs(mask: np.ndarray) -> list[tuple[int, int, int, int, int]]:
     return blobs
 
 
+def _has_key_profile(blob: np.ndarray, left: float, top: float, focal: float) -> bool:
+    """Look for a bow, narrow shaft and teeth along the silhouette's own axis."""
+    # Intersect pixel-center rays with the nominal top of a resting 4 mm key.
+    # The resulting dimensions test a hypothesis, never a pose for motion.
+    y, x = np.nonzero(blob)
+    dy = y + top + 0.5
+    cp, sp = math.cos(PET_CAMERA_PITCH), math.sin(PET_CAMERA_PITCH)
+    down = focal * sp + dy * cp
+    if np.any(down <= 0):
+        return False
+    scale = (PET_CAMERA_Z_MM - 4) / down
+    points = np.column_stack(((x + left + 0.5) * scale, (focal * cp - dy * sp) * scale))
+    points -= points.mean(axis=0)
+    _, axes = np.linalg.eigh(points.T @ points)
+    across, along = (points @ axes).T
+    width, length = np.ptp(across), np.ptp(along)
+    # Allow several mm of quantization around a 22 x 48 mm silhouette.
+    if not (18 <= width <= 28 and 40 <= length <= 58 and length >= 1.65 * width):
+        return False
+
+    # A foreshortened roll can fit the same envelope. Require one wide
+    # end and a distinct waist just beyond the bow, before the teeth.
+    u = (along - along.min()) / length
+    bow, teeth = across[u < 1 / 3].std(), across[u > 2 / 3].std()
+    if bow < teeth:
+        u = 1 - u
+        bow, teeth = teeth, bow
+    shaft = across[(u >= 0.5) & (u <= 2 / 3)]
+    return bool(shaft.size and 0.45 * bow <= teeth <= 0.9 * bow and shaft.std() < 0.7 * bow)
+
+
+def _taper(profile: np.ndarray) -> float:
+    quarter = len(profile) // 4
+    ends = max(profile[:quarter].mean(), profile[-quarter:].mean())
+    return float(profile[quarter:-quarter].mean() - ends)
+
+
 def _classify_blob(
     mask: np.ndarray, x0: int, y0: int, x1: int, y1: int, area: int,
 ) -> ObjectShape | None:
@@ -1150,6 +1187,9 @@ def _classify_blob(
     inner_mm = 14.0 / math.sqrt(3)
     outer_mm = 15.0
     min_wrapper_px = 2 * inner_mm * down / PET_CAMERA_Z_MM
+    # At any yaw the wrapper's equatorial square spans at least its
+    # inscribed diameter. The flat diamond spans a full 30 mm.
+    min_width_px = 14 * math.sqrt(2) * down / (PET_CAMERA_Z_MM - 14)
     max_wrapper_px = 2 * outer_mm * down / (PET_CAMERA_Z_MM - _LIFT_STROKE_MM - outer_mm)
     # Count actual support on each axis rather than accepting the
     # bounding box of a thin, tilted key or a hollow roll of tape.
@@ -1170,19 +1210,21 @@ def _classify_blob(
 
     # A diamond widens in the middle. A shaft between a ring and teeth
     # does not, even when the two silhouettes have the same aspect ratio.
-    quarter = bw // 4
-    middle = columns[quarter:-quarter].mean()
-    ends = max(columns[:quarter].mean(), columns[-quarter:].mean())
-    if aspect >= 1.65 and middle <= ends + 0.25 * bh:
+    # A partly hidden wrapper can look elongated. A tapering silhouette
+    # needs the span of the shorter flat key or a distinct bow and shaft.
+    taper = _taper(columns)
+    elongated = aspect >= 1.65 and taper <= 0.25 * bh
+    if elongated and bw + 2 >= 39 * down / PET_CAMERA_Z_MM:
         return "key"
     # A tilted key can taper like a wrapper but has its widest section
     # off center. A tape roll can lose its visible hole when seen edge-on.
     spans_body = row_support >= bw - 2 or column_support >= bh - 2
-    if (spans_body and interior.all() and middle > ends + 1
+    if (not elongated and spans_body and interior.all() and taper > 1
             and min(bw, bh) + 2 >= min_wrapper_px and max(bw, bh) <= max_wrapper_px):
         # A convex wrapper has no narrow neck between two wider ends.
         neck = np.minimum(np.maximum.accumulate(rows), np.maximum.accumulate(rows[::-1])[::-1])
-        if (max(bw, bh) > math.sqrt(3) * min(bw, bh)
+        if (bw + 2 < min_width_px or _taper(rows) <= 1
+                or max(bw, bh) > math.sqrt(3) * min(bw, bh)
                 or (neck - rows).max() > max(2, row_support / 4)
                 or center_row.sum() < 0.8 * row_support
                 or columns[bw // 2] < 0.8 * column_support):
@@ -1190,7 +1232,25 @@ def _classify_blob(
         return "candy"
     if area / (bw * bh) >= 0.78 and 0.75 <= aspect <= 1.33:
         return "block"
+    if _has_key_profile(blob, x0 - mask.shape[1] / 2, y0 - height / 2, focal):
+        return "key"
     return None
+
+
+def _touches_vertical_edge(pixels: np.ndarray, x0: int, y0: int, x1: int, y1: int) -> bool:
+    """A contrast edge continuing above and below the crop may hide its other half."""
+    margin = max(3, (y1 - y0) // 2)
+    if y0 < margin or y1 + margin > pixels.shape[0]:
+        return False
+    for edge in (x0, x1):
+        if edge < 2 or edge + 2 > pixels.shape[1]:
+            continue
+        strip = pixels[y0 - margin:y1 + margin, edge - 2:edge + 2].mean(axis=2)
+        contrast = strip[:, 0] - strip[:, -1]
+        above, below = np.median(contrast[:margin]), np.median(contrast[-margin:])
+        if min(above, below) > 32 or max(above, below) < -32:
+            return True
+    return False
 
 
 class HonestDeskVision:
@@ -1256,7 +1316,7 @@ class HonestDeskVision:
                 if x0 == 0 or y0 == 0 or x1 == mask.shape[1] or y1 == mask.shape[0]:
                     continue  # A clipped block can look like a key.
                 detected_shape = _classify_blob(mask, x0, y0, x1, y1, area)
-                if detected_shape is None:
+                if detected_shape is None or _touches_vertical_edge(pixels, x0, y0, x1, y1):
                     continue
                 # A jaw or post can split a key. Its bow alone resembles
                 # a wrapper, even when the visible shaft is much smaller.

@@ -10,7 +10,7 @@ from desk_robot import cli
 from desk_robot.api import create_app
 from desk_robot.config import Settings
 from desk_robot.runtime import Runtime
-from desk_robot.virtual_desk import DeskObstacle, HonestDeskVision
+from desk_robot.virtual_desk import DeskObject, DeskObstacle, HonestDeskVision
 from fastapi.testclient import TestClient
 from PIL import Image
 
@@ -649,22 +649,49 @@ async def test_mujoco_blue_block_is_not_candy_even_with_a_partly_hidden_edge(for
         assert not await vision.detect(jpeg, "candy")
 
 
-@pytest.mark.parametrize("target", ["key", "candy"])
-async def test_mujoco_blue_block_cannot_start_pickup(tmp_path, monkeypatch, target):
+@pytest.mark.parametrize("target,shape,color,rgb,forward,left,yaw", [
+    ("key", "block", "blue", (25, 55, 235), 80, 0, 0),
+    ("candy", "block", "blue", (25, 55, 235), 80, 0, 0),
+    ("candy", "key", "blue", (25, 55, 235), 77, 8, 1191),
+    ("candy", "key", "green", (25, 185, 30), 78, -14, -736),
+    ("key", "candy", "yellow", (240, 210, 25), 77, 6, 2940),
+])
+async def test_mujoco_occluded_distractor_cannot_start_pickup(
+    tmp_path, monkeypatch, target, shape, color, rgb, forward, left, yaw,
+):
     pet, head, app = _interactive_pickup(tmp_path, monkeypatch, "mujoco")
     world = head.world
-    world.objects = {"blue block": world.objects["blue block"]}
-    world.move_object("blue block", 380, 300)
+    world.objects = {"object": DeskObject(
+        "object", world.x_mm + forward, world.y_mm + left, rgb, shape, yaw_mrad=yaw,
+    )}
     try:
         pet.motion_enabled = True
         await app.operator_arm(pet.id)
-        job = app.pickup(pet.id, target, color="blue")
+        job = app.pickup(pet.id, target, color=color)
         await app.tasks[job.id]
         assert job.state == "failed" and "ambiguous" in job.error
         assert not any(cmd.startswith(("drive ", "grip ", "lift ")) for cmd in head.commands)
         assert head.commands[-1] == "halt"
     finally:
         await app.close()
+
+
+@pytest.mark.parametrize("yaw,forward,left", [
+    (785, 150, 35), (1450, 145, 0), (-1571, 165, -28), (1720, 175, 42),
+])
+async def test_mujoco_off_axis_key_has_one_unambiguous_label(yaw, forward, left):
+    pytest.importorskip("mujoco")
+    from desk_robot.desk_lab import LabDesk
+
+    world = LabDesk()
+    world.objects = {"red keys": world.objects["red keys"]}
+    world.objects["red keys"].yaw_mrad = yaw
+    world.move_object("red keys", world.x_mm + forward, world.y_mm + left)
+    jpeg = world.render_pet_camera()
+    vision = HonestDeskVision()
+    assert [d.observed_label for d in await vision.detect(jpeg, "key")] == ["red key"]
+    for other in ("tape", "block", "candy"):
+        assert not await vision.detect(jpeg, other)
 
 
 @pytest.mark.parametrize("yaw", [430, 785])
@@ -680,6 +707,20 @@ async def test_partial_rotated_key_can_be_unknown_but_not_a_wrapper_or_roll(yaw)
     assert {d.observed_label for d in detections} <= {"red key"}
 
 
+@pytest.mark.parametrize("name,yaw", [("red keys", 117), ("blue keys", 640)])
+async def test_post_cutting_key_in_half_leaves_its_bow_unidentified(name, yaw):
+    pytest.importorskip("mujoco")
+    from desk_robot.desk_lab import LabDesk
+
+    world = LabDesk()
+    world.objects = {name: world.objects[name]}
+    world.objects[name].yaw_mrad = yaw
+    world.move_object(name, 475, 300)
+    world.obstacles = {"post": DeskObstacle("post", 412, 292, 9, 8)}
+    vision = HonestDeskVision()
+    assert not await vision.detect(world.render_pet_camera(), name.split()[0])
+
+
 @pytest.mark.parametrize("name,yaw,forward,left", [
     ("red keys", 910, 230, -42), ("red keys", 1450, 230, -42),
     ("red keys", 1720, 230, 42), ("red tape", 1180, 230, -42),
@@ -689,6 +730,7 @@ async def test_partial_rotated_key_can_be_unknown_but_not_a_wrapper_or_roll(yaw)
     ("red keys", 0, 82, -28), ("red keys", 250, 82, -28),
     ("red keys", 1500, 165, -28), ("red keys", 3000, 82, -28),
     ("red tape", 500, 82, 12), ("red tape", 3000, 82, 12),
+    ("red tape", 785, 80, 0), ("red tape", 1450, 85, 42),
 ])
 async def test_one_obscured_object_cannot_become_two_or_change_kind(name, yaw, forward, left):
     pytest.importorskip("mujoco")
