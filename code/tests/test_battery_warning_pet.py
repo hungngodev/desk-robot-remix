@@ -290,24 +290,27 @@ async def test_battery_warning_cooldown_survives_description_and_generation_chan
         await pet.close()
 
 
-async def test_deferred_low_battery_dock_rechecks_voltage_after_voice(monkeypatch, tmp_path):
+async def test_deferred_low_battery_dock_rechecks_voltage_after_voice(
+    settings, monkeypatch, tmp_path,
+):
     """A valid low-charge request cannot spend a permit after voltage falls during speech."""
-    from types import MethodType, SimpleNamespace
+    from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock, sentinel
 
     from desk_robot import controller
 
     robot_id = "robot-01"
-    robot = SimpleNamespace(
-        autonomous_low_battery_dock_enabled=True,
-        motion_enabled=True,
-        dock_turn_sign=1,
-        dock_forward_sign=1,
-        dock_beacon_id=1,
-        dock_calibration=tmp_path / "calibration.json",
-        motor_backend="dc_pwm_guarded",
-        battery_low_percent=20,
-    )
+    settings.mode = "hardware"
+    settings.voice_vision_tools_enabled = True
+    robot = settings.robot(robot_id)
+    robot.autonomous_low_battery_dock_enabled = True
+    robot.motion_enabled = True
+    robot.dock_turn_sign = 1
+    robot.dock_forward_sign = 1
+    robot.dock_beacon_id = 1
+    robot.dock_calibration = tmp_path / "calibration.json"
+    robot.motor_backend = "dc_pwm_guarded"
+    robot.battery_low_percent = 20
     monkeypatch.setattr(controller, "load_real_dock_calibration", Mock())
     for cell_mv in (3349, 3350):
         power = {
@@ -324,25 +327,9 @@ async def test_deferred_low_battery_dock_rechecks_voltage_after_voice(monkeypatc
                        "mm": [50, 50, 50, 50, 600], "age_ms": [5] * 5},
             "power": power,
         }), command=AsyncMock())
-        coord = SimpleNamespace(
-            robot=Mock(return_value=robot),
-            settings=SimpleNamespace(
-                camera_consent_generation=1, mode="hardware", voice_vision_tools_enabled=True,
-            ),
-            heads={robot_id: head},
-            dock_inhibited=Mock(return_value=False),
-            tasks={},
-            voice_blocks_motion=Mock(return_value="human voice active"),
-            permits={},
-            closed=False,
-            _permit_epoch={robot_id: 0},
-            _robot_busy=Mock(return_value=False),
-            _stop_confirmations=SimpleNamespace(blocked=Mock(return_value=False)),
-            dock=Mock(return_value=sentinel.dock_job),
-        )
-        for name in ("_record_local_fault", "_hardware_preflight", "_retire_permit",
-                     "operator_arm", "request_autonomous_low_battery_dock"):
-            setattr(coord, name, MethodType(getattr(controller.Coordinator, name), coord))
+        coord = controller.Coordinator(settings, {robot_id: head}, None)
+        coord.dock = Mock(return_value=sentinel.dock_job)
+        coord.set_voice_state(active_robots={robot_id})
         assert await coord.request_autonomous_low_battery_dock(robot_id) is None
         head.status.assert_not_awaited()
         coord.dock.assert_not_called()
@@ -352,7 +339,7 @@ async def test_deferred_low_battery_dock_rechecks_voltage_after_voice(monkeypatc
         # Re-enter the same request with the original expiry and consent, as the
         # deferred dispatcher does. Only the new head receipt may grant motion.
         power.update(cell_mv=cell_mv, fuel_seq=2)
-        coord.voice_blocks_motion.return_value = None
+        coord.set_voice_state(active_robots=set())
         result = await coord.request_autonomous_low_battery_dock(
             robot_id, initial_low=initial, _expires_at=expires_at, _camera_grant=grant,
         )
@@ -370,25 +357,26 @@ async def test_deferred_low_battery_dock_rechecks_voltage_after_voice(monkeypatc
 
 @pytest.mark.parametrize("cell_mv, expect_dispatch", [(3349, False), (3350, True)])
 async def test_schedule_deferred_dispatch_wakes_autonomous_dock_without_manual_queue(
-    monkeypatch, tmp_path, cell_mv, expect_dispatch,
+    settings, monkeypatch, tmp_path, cell_mv, expect_dispatch,
 ):
     """#367: autonomous-only deferred dock runs through the real scheduler after voice release."""
-    from types import MethodType, SimpleNamespace
+    from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock, sentinel
 
     from desk_robot import controller
 
     robot_id = "robot-01"
-    robot = SimpleNamespace(
-        autonomous_low_battery_dock_enabled=True,
-        motion_enabled=True,
-        dock_turn_sign=1,
-        dock_forward_sign=1,
-        dock_beacon_id=1,
-        dock_calibration=tmp_path / "calibration.json",
-        motor_backend="dc_pwm_guarded",
-        battery_low_percent=20,
-    )
+    settings.mode = "hardware"
+    settings.voice_vision_tools_enabled = True
+    robot = settings.robot(robot_id)
+    robot.autonomous_low_battery_dock_enabled = True
+    robot.motion_enabled = True
+    robot.dock_turn_sign = 1
+    robot.dock_forward_sign = 1
+    robot.dock_beacon_id = 1
+    robot.dock_calibration = tmp_path / "calibration.json"
+    robot.motor_backend = "dc_pwm_guarded"
+    robot.battery_low_percent = 20
     monkeypatch.setattr(controller, "load_real_dock_calibration", Mock())
     power = {
         "fuel_valid": True, "cell_mv": 3650, "soc_centi": 1800,
@@ -404,37 +392,16 @@ async def test_schedule_deferred_dispatch_wakes_autonomous_dock_without_manual_q
                    "mm": [50, 50, 50, 50, 600], "age_ms": [5] * 5},
         "power": power,
     }), command=AsyncMock())
-    coord = SimpleNamespace(
-        robot=Mock(return_value=robot),
-        settings=SimpleNamespace(
-            camera_consent_generation=1, mode="hardware", voice_vision_tools_enabled=True,
-        ),
-        heads={robot_id: head},
-        dock_inhibited=Mock(return_value=False),
-        tasks={},
-        voice_blocks_motion=Mock(return_value="human voice active"),
-        permits={},
-        closed=False,
-        _fleet_motion_owner=None,
-        _permit_epoch={robot_id: 0},
-        _robot_busy=Mock(return_value=False),
-        _stop_confirmations=SimpleNamespace(blocked=Mock(return_value=False)),
-        dock=Mock(return_value=sentinel.dock_job),
-    )
-    for name in (
-        "_ensure_voice_gate", "schedule_deferred_dispatch", "dispatch_next_deferred",
-        "_record_local_fault", "_hardware_preflight", "_retire_permit",
-        "operator_arm", "request_autonomous_low_battery_dock",
-    ):
-        setattr(coord, name, MethodType(getattr(controller.Coordinator, name), coord))
-    coord._ensure_voice_gate()
+    coord = controller.Coordinator(settings, {robot_id: head}, None)
+    coord.dock = Mock(return_value=sentinel.dock_job)
+    coord.set_voice_state(active_robots={robot_id})
     assert await coord.request_autonomous_low_battery_dock(robot_id) is None
     assert not coord._deferred_voice_queue
     assert robot_id in coord._deferred_autonomous_dock
     assert coord.schedule_deferred_dispatch() is None
 
     power.update(cell_mv=cell_mv, fuel_seq=2)
-    coord.voice_blocks_motion.return_value = None
+    coord.set_voice_state(active_robots=set())
     task = coord.schedule_deferred_dispatch()
     assert task is not None
     result = await asyncio.wait_for(task, timeout=2.0)

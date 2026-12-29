@@ -3002,7 +3002,6 @@ async def test_wroom_fault_halt_bypasses_cognition_and_motion_locks(
     state = pet.states[robot_id]
     state.enabled, state.generation = True, 7
     coordinator.permits[robot_id] = time.monotonic() + 30
-    coordinator._deferred_dispatch_lock = asyncio.Lock()
     try:
         await head.command("arm")
         if not baseline:
