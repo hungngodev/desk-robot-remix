@@ -504,9 +504,9 @@ class VirtualDeskWorld:
             self.last_motion_ms = self.clock.now_ms
 
     def floor_sites_mm(self) -> tuple[tuple[float, float], ...]:
-        # Keep the two forward beams outside the swept jaw boxes at y = ±19–25 mm.
+        # Default payloads can sweep out to ±47.3 mm in this synthetic rig.
         r = self.radius_mm
-        return ((r, 38.0), (r, -38.0), (-r, r * 0.4), (-r, -r * 0.4))
+        return ((r, 50.0), (r, -50.0), (-r, r * 0.4), (-r, -r * 0.4))
 
     def measure_floor_safe(self) -> list[bool]:
         if self.lifted_off_desk:

@@ -183,3 +183,26 @@ def test_virtual_floor_beams_distinguish_jaw_interference_from_support():
         assert all(desk.measure_floor_safe())
     desk.x_mm = 816
     assert desk.measure_floor_safe() == [False, False, True, True]
+
+
+@pytest.mark.parametrize("label,forward,left,yaw", [
+    ("red keys", 62, 15, 0), ("blue block", 55, -18, 785),
+    ("red tape", 55, 18, 0), ("wrapped candy", 62, -15, -1571),
+])
+def test_floor_rays_clear_offset_payloads_during_lift(label, forward, left, yaw):
+    pytest.importorskip("mujoco")
+    from desk_robot.desk_lab import LabDesk
+
+    desk = LabDesk(yaw_mrad=yaw)
+    desk.objects = {label: desk.objects[label]}
+    c, s = math.cos(yaw / 1000), math.sin(yaw / 1000)
+    desk.move_object(label, desk.x_mm + forward * c - left * s, desk.y_mm + forward * s + left * c)
+    assert all(desk.measure_floor_safe())
+    desk.close_jaws()
+    assert desk.held_object == label
+    for angle in (60, 65, 75, 85, 100, 110):
+        desk.lift_angle = angle
+        assert desk._scene().sensordata[4:] == pytest.approx([.022] * 4)
+        assert all(desk.measure_floor_safe())
+    desk.x_mm = 890
+    assert not all(desk.measure_floor_safe())
