@@ -3,11 +3,12 @@
 import time
 from unittest.mock import patch
 
+import pytest
 from desk_robot.brain_arbiter import PRIORITY_HUMAN_SPEECH
 from desk_robot.conversation import Conversation
 from desk_robot.memory import MemoryStore
 from desk_robot.pet import PetController
-from desk_robot.proactive_brain import BrainDecision, InteractionTurn
+from desk_robot.proactive_brain import BrainDecision, InteractionTurn, ToolCall
 from desk_robot.simulator import SimulatedHead, SimulatedScene, SimulatedSpeaker
 from desk_robot.vision import SceneChange
 
@@ -117,5 +118,71 @@ async def test_camera_checkpoint_preserves_scope_and_receipt_order(settings, tmp
             assert "latest_change" not in facts()
             offer("very late", 2 * pet.max_observation_age)
             assert "latest_change" not in facts()
+    finally:
+        await pet.close()
+
+
+@pytest.mark.parametrize("stage", ["current", "planner", "after_face"])
+async def test_camera_checkpoint_cannot_authorize_writes_after_regrant(settings, tmp_path, stage):
+    rid = settings.robots[0].id
+    settings.voice_vision_tools_enabled = True
+    memory = MemoryStore(tmp_path, [rid])
+    speaker = SimulatedSpeaker()
+    calls = []
+
+    def regrant():
+        settings.voice_vision_tools_enabled = False
+        settings.voice_vision_tools_enabled = True
+
+    class Head(SimulatedHead):
+        async def face_event(self, event):
+            result = await super().face_event(event)
+            if stage == "after_face" and event == "mood:happy":
+                regrant()
+            return result
+
+    class Chat:
+        async def decide(self, context, tools, *, turn_generation):
+            calls.append(context)
+            if len(calls) > 1:
+                return BrainDecision(action="speak", text="I saved the red keys.")
+            assert context["observations"]["latest_change"]["description"] == "red keys"
+            if stage == "planner":
+                regrant()
+            return BrainDecision(action="tool", active_target="red keys", tool_calls=(
+                ToolCall("face", "express", {"mood": "happy", "style_update": {
+                    "resting_mood": "happy",
+                }}),
+                ToolCall("write", "idea", {"summary": "red keys"}),
+            ))
+
+    head = Head(rid)
+    chat = Conversation(settings, Chat(), speaker, memory=memory)
+    pet = PetController(settings, {rid: head}, chat, memory, SimulatedScene())
+    state = pet.states[rid]
+    state.enabled = True
+    pet.voice_monitor_ready = False
+    turn = InteractionTurn(
+        rid, 0, "human", "Save what you saw.", is_directed=True, source_event_id="snapshot",
+    )
+    try:
+        pet._consider_speech(
+            rid, SceneChange("object", "red keys", 0.97), state.generation, camera_derived=True,
+        )
+        old_style = head.expression_style
+        result = await pet.run_brain_turn(rid, turn)
+        saved = [idea.summary for idea in memory.list_active_ideas(rid)]
+        assert saved == (["red keys"] if stage == "current" else [])
+        assert (("mood:happy" in [e for e, _ in head.face_events]) == (stage != "planner"))
+        assert (head.expression_style != old_style) == (stage == "current")
+        if stage == "current":
+            assert result.text == "I saved the red keys."
+            regrant()
+        else:
+            assert len(calls) == 1 and not speaker.spoken
+            assert result.action == "silence" and not result.tool_results
+            assert pet.turn_states[rid].active_target is None
+        replay = await pet.run_brain_turn(rid, turn)
+        assert replay.action == "silence" and not replay.text and not replay.tool_results
     finally:
         await pet.close()

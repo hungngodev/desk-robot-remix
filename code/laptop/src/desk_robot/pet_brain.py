@@ -123,6 +123,22 @@ def _should_inherit_active_target(text: str, prior_target: str | None) -> bool:
     return bool((_memory.intent_tokens(scrubbed) - _TARGET_STOPWORDS) & prior_tokens)
 
 
+def _corrected_look_focus(
+    question: object, previous: str | None, corrected: str,
+) -> str | None:
+    """Bind only the object named by a question. Leave comparisons to the VLM."""
+    if not isinstance(question, str) or not question.strip():
+        return corrected
+    words = _memory.intent_tokens(question)
+    old = _memory.intent_tokens(previous or "") - _TARGET_STOPWORDS
+    new = _memory.intent_tokens(corrected) - _TARGET_STOPWORDS
+    if old and old <= words and not (words & (new - old)):
+        return previous
+    if new and new <= words and not (words & (old - new)):
+        return corrected
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class SceneCheckpoint:
     change: SceneChange
@@ -135,7 +151,10 @@ class SceneCheckpoint:
 
     def permitted(self, host: Any, robot_id: str) -> bool:
         state = host.states[robot_id]
-        if not state.enabled or state.generation != self.generation:
+        if (
+            not state.enabled or state.generation != self.generation
+            or host.settings.camera_consent_generation != self.consent
+        ):
             return False
         if not host._camera_generation_current(robot_id, self.camera_generation):
             return False
@@ -146,7 +165,6 @@ class SceneCheckpoint:
             )
         return (
             host.settings.camera_enabled
-            and host.settings.camera_consent_generation == self.consent
             and (host.settings.mode != "hardware" or host.settings.voice_vision_tools_enabled)
         )
 
@@ -957,11 +975,12 @@ def build_active_tool_registry(
         received, continuous = time.monotonic(), continuous_monotonic()
         age_limit = host.max_observation_age
 
-        def _look_scope_current() -> bool:
+        def _look_scope_current(*, require_current_view: bool) -> bool:
             if (
-                host.settings.mode == "hardware"
-                and (not host.settings.voice_vision_tools_enabled
-                     or host.settings.camera_consent_generation != grant)
+                host.settings.camera_consent_generation != grant
+                or (host.settings.mode == "hardware"
+                    and not host.settings.voice_vision_tools_enabled)
+                or (virtual_media is None and not host.settings.camera_enabled)
             ):
                 return False
             if session_current is not None and not session_current():
@@ -971,6 +990,8 @@ def build_active_tool_registry(
             if camera_scope is not None and not camera_scope():
                 return False
             vm = getattr(host, "virtual_media", None)
+            if vm is not virtual_media:
+                return False
             if vm is not None:
                 vst = vm.status(
                     robot_id, vision_model=getattr(host.settings, "vision_model", ""),
@@ -983,17 +1004,17 @@ def build_active_tool_registry(
                     source_epoch is not None and vst["source_epoch"] != source_epoch
                 ):
                     return False
-            ts = getattr(host, "turn_states", {}).get(robot_id)
-            if ts is not None and ts.generation != turn_gen:
-                return False
+                if require_current_view and desk_view_revision is not None and (
+                    vm.desk_view_revision(robot_id) != desk_view_revision
+                ):
+                    return False
             return True
 
         def _look_permitted(*, require_current_view: bool = True) -> bool:
-            if not _look_scope_current():
+            if not _look_scope_current(require_current_view=require_current_view):
                 return False
-            if require_current_view and desk_view_revision is not None and (
-                virtual_media.desk_view_revision(robot_id) != desk_view_revision
-            ):
+            ts = getattr(host, "turn_states", {}).get(robot_id)
+            if ts is not None and ts.generation != turn_gen:
                 return False
             if camera_age is not None:
                 return camera_age()
@@ -1007,13 +1028,14 @@ def build_active_tool_registry(
                 )
 
         if (
-            host.settings.mode == "hardware"
-            and not host.settings.voice_vision_tools_enabled
+            (host.settings.mode == "hardware" and not host.settings.voice_vision_tools_enabled)
+            or (virtual_media is None and not host.settings.camera_enabled)
         ):
             raise RuntimeError("camera_consent_disabled")
-        focus = str(call.arguments.get("focus") or turn.active_target or "").strip()[:80]
         question = str(call.arguments.get("question") or "").strip()[:280]
+        focus = str(call.arguments.get("focus", turn.active_target) or "").strip()[:80]
         if not question:
+            focus = focus or (turn.active_target or "").strip()[:80]
             question = (
                 f"Briefly describe what you see near {focus}."
                 if focus
@@ -1044,6 +1066,10 @@ def build_active_tool_registry(
             if selected == "virtual_desk":
                 desk_view_revision = virtual_media.desk_view_revision(robot_id)
             vframe = virtual_media.latest_frame(robot_id)
+            # A reset during capture or detection must also retire the writes
+            # queued behind this read, even when no usable result comes back.
+            if onboard or vframe is not None:
+                _remember_visual_check()
             if onboard:
                 pixels = await head.snapshot()
                 if not _look_permitted():
@@ -1123,9 +1149,9 @@ def build_active_tool_registry(
                         result["description"] = description.strip()[:400]
                 if not _look_permitted() or not virtual_media.current_frame(robot_id, vframe):
                     raise RuntimeError("camera_consent_revoked_or_superseded")
-                _remember_visual_check()
                 return result
 
+        _remember_visual_check()
         if mm is not None:
             def keep_receipt(scope: Callable[[], bool], age: Callable[[], bool]) -> None:
                 nonlocal camera_scope, camera_age
@@ -1167,7 +1193,6 @@ def build_active_tool_registry(
                                   vlm_source="scene_answer", vlm_available=True)
         if not _look_permitted():
             raise RuntimeError("camera_consent_revoked_or_superseded")
-        _remember_visual_check()
         return result
 
     async def handle_inspect(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
@@ -1355,7 +1380,8 @@ def build_active_tool_registry(
         style_sent = False
         style_payload: dict[str, object] | None = None
         raw_style = call.arguments.get("style_update")
-        if isinstance(raw_style, Mapping):
+        current = (state_bag or {}).get("turn_permitted")
+        if isinstance(raw_style, Mapping) and (current is None or current()):
             try:
                 style = ExpressionStyle(
                     blink_cadence_s=float(raw_style.get("blink_cadence_s", 4.0)),
@@ -2261,6 +2287,7 @@ async def run_brain_turn(
         executed_tools: set[str] = set()
         seen_call_ids: set[str] = set()
         local_recall_permissions: dict[str, Callable[[], bool]] = {}
+        scene_context: SceneCheckpoint | None = None
 
         def _cache(resolved: BrainDecision | None) -> None:
             if explicit_event_id is not None and proactive is None and not evaluate_only:
@@ -2270,7 +2297,8 @@ async def run_brain_turn(
                     completed_map, robot_id, explicit_event_id,
                     BrainDecision(action="silence", turn_generation=resolved.turn_generation)
                     if resolved is not None and (
-                        inherited_private_target or executed_tools & READ_ONLY_ACTIVE_TOOLS
+                        scene_context is not None or inherited_private_target
+                        or executed_tools & READ_ONLY_ACTIVE_TOOLS
                     )
                     else resolved,
                 )
@@ -2285,7 +2313,8 @@ async def run_brain_turn(
                 # Concurrent retries cannot reuse the original caller's private evidence.
                 owned_future.set_result(
                     BrainDecision(action="silence", turn_generation=resolved.turn_generation)
-                    if inherited_private_target or (local_model and local_recall_permissions)
+                    if scene_context is not None or "look" in executed_tools
+                    or inherited_private_target or (local_model and local_recall_permissions)
                     else resolved
                 )
             return resolved
@@ -2520,13 +2549,18 @@ async def run_brain_turn(
                 proactive.grants.camera_grant,
                 host.conversation.stop_generation,
             )
-        pending_looks: dict[str, tuple[Callable[[], bool], Callable[..., bool]]] = {}
-        look_summaries: dict[int, tuple[Callable[[], bool], Callable[..., bool]]] = {}
+        pending_looks: dict[str, tuple[Callable[..., bool], Callable[..., bool]]] = {}
+        look_summaries: dict[int, tuple[Callable[..., bool], Callable[..., bool]]] = {}
         state_bag: dict[str, Any] = {
             "local_recall_permissions": local_recall_permissions,
             "visual_checks": pending_looks,
             "session_valid": session_valid,
-            "source_current": _source_current,
+            # Navigation owns live pose and obstacle checks after dispatch.
+            # Keep the original source and authority bound to its reference.
+            "source_current": lambda: _source_current() and _vision_current(
+                require_freshness=False,
+            ),
+            "turn_permitted": lambda: _turn_permitted(),
             "motion_toggle_generation": motion_generation,
             "last_inspect_receipt": None,
             "head_unreachable_seen": False,
@@ -2563,15 +2597,13 @@ async def run_brain_turn(
                 and (session_valid is None or session_valid())
             )
 
-        scene_context: SceneCheckpoint | None = None
-
         def _vision_current(
             *, require_freshness: bool = True, require_current_view: bool = True,
         ) -> bool:
             if scene_context is not None and not scene_context.permitted(host, robot_id):
                 return False
             return all(
-                fresh(require_current_view=require_current_view) if require_freshness else scope()
+                (fresh if require_freshness else scope)(require_current_view=require_current_view)
                 for scope, fresh in (*look_summaries.values(), *pending_looks.values())
             )
 
@@ -2764,6 +2796,8 @@ async def run_brain_turn(
             return await _silence(state.last_initiative_suppression or "expired")
         if turn_state.generation != start_gen:
             return await _silence("cancelled_barge_in")
+        if not _vision_current():
+            return await _visual_silence()
 
         for round_idx in range(max_tool_rounds):
             if decision.action != "tool" or not decision.tool_calls:
@@ -2793,11 +2827,14 @@ async def run_brain_turn(
                 bound_calls = []
                 for call in round_calls:
                     args = call.arguments
-                    if call.name == "look" and all(
-                        value is None or (isinstance(value, str) and not value.strip())
-                        for value in (args.get("focus"), args.get("question"))
+                    focus = args.get("focus")
+                    if call.name == "look" and (
+                        focus is None or (isinstance(focus, str) and not focus.strip())
                     ):
-                        call = replace(call, arguments={**args, "focus": planning_target})
+                        focus = _corrected_look_focus(
+                            args.get("question"), active_turn.active_target, planning_target,
+                        )
+                        call = replace(call, arguments={**args, "focus": focus})
                     elif (
                         call.name == "recall"
                         and args.get("op", "search") == "search"
@@ -2823,7 +2860,7 @@ async def run_brain_turn(
                     seen_call_ids=seen_call_ids,
                     endpoint_url=endpoint_url,
                     motion_ready=motion_ready,
-                    owner_current=_source_current,
+                    owner_current=_turn_permitted,
                 )
             except (
                 RuntimeError, ValueError, asyncio.TimeoutError, HeadError, sqlite3.Error,
@@ -2947,6 +2984,9 @@ async def run_brain_turn(
                 if res.ok and res.name == "look" and res.call_id in pending_looks:
                     look_summaries[len(tool_summaries)] = pending_looks.pop(res.call_id)
                 tool_summaries.append(entry)
+            # Failed reads supplied no visual evidence. Their cancellation
+            # receipts may still inform an honest answer in the next round.
+            pending_looks.clear()
             if local_reply_grant is not None:
                 break
             decision = await _invoke_decide(
@@ -3273,7 +3313,10 @@ async def run_brain_turn(
                     return False
                 return (
                     not host._closed
-                    and _vision_current(require_freshness=not visual_admission)
+                    and _vision_current(
+                        require_freshness=not visual_admission,
+                        require_current_view=not visual_admission,
+                    )
                     and host.conversation.stop_generation == stop_gen
                     and not host_stopped(host, robot_id)
                     and not host._quiet_hours_active()

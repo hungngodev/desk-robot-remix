@@ -3265,7 +3265,8 @@ async def test_late_cancel_resistant_camera_comparison_cannot_replace_newer_rece
         assert provenance.source_identity == newer.source_identity
         assert provenance.received_at == records[0].observed_at
         assert provenance.interpreted_at >= provenance.received_at
-        assert state.last_event == "Newer key removed"
+        assert isinstance(state.last_event, SceneChange)
+        assert pet.state_snapshot("robot-01").last_event == "Newer key removed"
         assert state.events == 1
         assert all(memory.count(peer) == 0 for peer in ids if peer != "robot-01")
         assert not speaker.spoken
