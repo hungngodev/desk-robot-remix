@@ -1431,7 +1431,7 @@ def build_active_tool_registry(
                     "requires_mac_confirmation": True,
                     "reason": "identity_uncertain",
                 }
-            canceled = host.memory.cancel_standing_intent(intent_id)
+            canceled = host.memory.cancel_standing_intent(robot_id, intent_id)
             return {
                 "canceled": canceled is not None,
                 "intent_id": intent_id,
@@ -1466,7 +1466,7 @@ def build_active_tool_registry(
             )
             update_scope = scope if "scope" in call.arguments and raw_scope is not None else None
             updated = update_fn(
-                intent_id,
+                robot_id, intent_id,
                 trigger_kind=(
                     str(call.arguments["trigger_kind"]).strip()
                     if call.arguments.get("trigger_kind")
@@ -3020,13 +3020,11 @@ async def match_and_deliver_standing_intents(
         if not query_tokens or not query_tokens.issubset(cue_tokens):
             continue
         attempt_id = f"att_{uuid.uuid4().hex[:12]}"
-        claimed = host.memory.claim_standing_intent(intent.id, attempt_id, now=_current_ts())
+        claimed = host.memory.claim_standing_intent(intent, attempt_id, now=_current_ts())
         if claimed is None:
             continue
         if _blocked(claimed.deadline_at):
-            host.memory.release_standing_intent_claim(
-                intent.id, attempt_id, now=_current_ts(),
-            )
+            host.memory.release_standing_intent_claim(claimed, now=_current_ts())
             continue
         try:
             sent = await host.conversation.say_proactive(
@@ -3037,14 +3035,10 @@ async def match_and_deliver_standing_intents(
                 utterance_id=attempt_id,
             )
         except asyncio.CancelledError:
-            host.memory.mark_standing_intent_ambiguous(
-                intent.id, attempt_id, now=_current_ts(),
-            )
+            host.memory.mark_standing_intent_ambiguous(claimed, now=_current_ts())
             raise
         except Exception:
-            host.memory.mark_standing_intent_ambiguous(
-                intent.id, attempt_id, now=_current_ts(),
-            )
+            host.memory.mark_standing_intent_ambiguous(claimed, now=_current_ts())
             continue
         if sent:
             speaker = host.conversation.speaker
@@ -3063,19 +3057,15 @@ async def match_and_deliver_standing_intents(
                     else bool(getattr(speaker, "last_playback_confirmed", False))
                 )
             if speaker_confirmed:
-                host.memory.mark_standing_intent_delivered(
-                    intent.id, attempt_id, now=_current_ts(),
-                )
-                delivered_ids.append(intent.id)
+                if host.memory.mark_standing_intent_delivered(
+                    claimed, now=_current_ts(),
+                ) is not None:
+                    delivered_ids.append(claimed.id)
             else:
                 # Bytes transmitted without head playback confirmation -> Q8 check-in path.
-                host.memory.mark_standing_intent_ambiguous(
-                    intent.id, attempt_id, now=_current_ts(),
-                )
+                host.memory.mark_standing_intent_ambiguous(claimed, now=_current_ts())
         else:
-            host.memory.release_standing_intent_claim(
-                intent.id, attempt_id, now=_current_ts(),
-            )
+            host.memory.release_standing_intent_claim(claimed, now=_current_ts())
     return delivered_ids
 
 
