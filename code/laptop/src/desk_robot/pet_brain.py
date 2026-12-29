@@ -29,6 +29,7 @@ from .config import is_local_endpoint, mac_local_hhmm
 from .conversation import parse_timed_quiet_duration_s
 from .expression_policy import ExpressionStyle, model_mood_event
 from .memory import (
+    CONFIRMED_SPEECH_OUTCOMES,
     StandingIntent,
     voice_recall_local_window,
     voice_recall_scope,
@@ -1806,6 +1807,10 @@ def record_brief_outcome(
     label = turn.active_target or ("directed" if turn.is_directed else "event")
     cue = f"{turn.role}:{label}".strip()[:64]
     event_id = _valid_event_id(turn.source_event_id)
+    persisted_outcome = (
+        CONFIRMED_SPEECH_OUTCOMES.get(outcome, outcome)
+        if playback_confirmed else outcome
+    )
     try:
         recorder(
             robot_id,
@@ -1813,7 +1818,7 @@ def record_brief_outcome(
             event_id=event_id,
             cue=cue,
             chosen_action=action[:40],
-            outcome=outcome[:40],
+            outcome=persisted_outcome[:40],
             confirmed_style_role=(
                 turn.role if playback_confirmed and event_id is not None
                 and action == "speak" and outcome == "spoken" else None
@@ -2159,6 +2164,24 @@ async def run_brain_turn(
         ):
             await host.refresh_mac_attention()
 
+        utterance_id = f"utt_{uuid.uuid4().hex}"
+        playback_confirmed = False
+
+        def capture_playback_confirmation() -> None:
+            nonlocal playback_confirmed
+            # Capture the exact affirmative receipt under the existing exclusive
+            # speaker lease. A transmitted clip, or another clip's last ACK,
+            # cannot teach a response habit.
+            speaker = conversation.speaker
+            if getattr(speaker, "supports_utterance_correlation", False) is True:
+                confirmed = getattr(speaker, "last_playback_confirmed_for", None)
+                if callable(confirmed):
+                    try:
+                        playback_confirmed = confirmed(robot_id, utterance_id=utterance_id) is True
+                    except Exception:
+                        # Optional learning must not turn a sent clip into a speech failure.
+                        pass
+
         # Q21: When endpoint is remote and the user clearly asks about saved local
         # memory, answer strictly from local SQLite without touching the remote API.
         if (
@@ -2208,6 +2231,8 @@ async def run_brain_turn(
                         reply_text,
                         permission_check=still_valid_local,
                         deliberate=True,
+                        on_transmitted=capture_playback_confirmation,
+                        utterance_id=utterance_id,
                     )
                 except SpeechPermissionRevoked:
                     if conversation.speaker_stop_unconfirmed or still_valid_local():
@@ -2217,6 +2242,7 @@ async def run_brain_turn(
                 host, robot_id, turn=active_turn, action="speak" if current else "silence",
                 outcome="local_recall_spoken" if sent else "local_recall_suppressed",
                 revision=behavior_rev,
+                playback_confirmed=playback_confirmed,
             )
             # Retries may cross device sessions or memory revisions. Only the
             # current origin receives the private text, not the shared cache.
@@ -2349,24 +2375,6 @@ async def run_brain_turn(
                 effective_behavior=(_character, _prefs, _habits, behavior_rev),
                 skip_expire_ideas=bool(proactive is not None and proactive.scheduled_activity),
             )
-
-        utterance_id = f"utt_{uuid.uuid4().hex}"
-        playback_confirmed = False
-
-        def capture_playback_confirmation() -> None:
-            nonlocal playback_confirmed
-            # Capture the exact affirmative receipt under the existing exclusive
-            # speaker lease. A transmitted clip, or another clip's last ACK,
-            # cannot teach a response habit.
-            speaker = conversation.speaker
-            if getattr(speaker, "supports_utterance_correlation", False) is True:
-                confirmed = getattr(speaker, "last_playback_confirmed_for", None)
-                if callable(confirmed):
-                    try:
-                        playback_confirmed = confirmed(robot_id, utterance_id=utterance_id) is True
-                    except Exception:
-                        # Optional learning must not turn a sent clip into a speech failure.
-                        pass
 
         def _silence(
             outcome: str, *, action: str = "silence",

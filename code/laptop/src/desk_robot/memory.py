@@ -47,6 +47,12 @@ _RELAY_TOKEN = re.compile(r"[0-9a-f]{32}\Z")
 FICTIONAL_MEMORY_KINDS = ("fictional_dream",)
 PEER_MEMORY_KINDS = ("peer_claim", "peer_report", "peer_utterance")
 
+# Submitted speech remains an outcome diagnostic, not proof of playback.
+CONFIRMED_SPEECH_OUTCOMES = {
+    "spoken": "spoken_confirmed",
+    "local_recall_spoken": "local_recall_spoken_confirmed",
+}
+
 _FEEDBACK_STOP_RE = re.compile(
     r"\b(?:stop|quit|shut up|leave me alone|don'?t do (?:that|this)|never do (?:that|this))\b",
     re.I,
@@ -4077,7 +4083,8 @@ class MemoryStore:
         if not clean_action or not clean_outcome:
             raise ValueError("chosen_action and outcome must be nonempty")
         if confirmed_style_role is not None and (
-            event_id is None or clean_action != "speak" or clean_outcome != "spoken"
+            event_id is None or clean_action != "speak"
+            or clean_outcome != CONFIRMED_SPEECH_OUTCOMES["spoken"]
             or type(confirmed_style_role) is not str
             or confirmed_style_role not in {
                 "human", "observation", "initiative", "pet", "tool", "event",
@@ -4130,7 +4137,7 @@ class MemoryStore:
                 self._write_habit(
                     db, robot_id, "last_response_style",
                     json.dumps(
-                        {"role": confirmed_style_role, "outcome": clean_outcome},
+                        {"role": confirmed_style_role, "outcome": "spoken"},
                         separators=(",", ":"),
                     ),
                     "confirmed_outcome", ts, event_id,
@@ -4239,9 +4246,14 @@ class MemoryStore:
                 "UPDATE interaction_outcomes SET feedback=? WHERE robot_id=? AND id=?",
                 (clean_feedback, robot_id, selected_id),
             )
-            # Tool-only feedback can annotate the outcome, but not teach a habit.
-            can_teach = outcome in {"spoken", "local_recall_spoken", "displayed"}
-            if can_teach and (signal := _classify_feedback_signal(clean_feedback)) != "uncertain":
+            # Explicit annotation is independent of automatic generalization.
+            # Submitted/unknown playback and ambiguous wording cannot teach
+            # either a habit or a derived semantic fact.
+            signal = _classify_feedback_signal(clean_feedback)
+            can_teach = signal != "uncertain" and (
+                outcome == "displayed" or outcome in CONFIRMED_SPEECH_OUTCOMES.values()
+            )
+            if can_teach:
                 self._write_habit(
                     db, robot_id, "feedback_signal",
                     json.dumps({"signal": signal, "event_id": event_id[:64]}),
