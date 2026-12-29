@@ -97,7 +97,7 @@ Each pet owns one SQLite file (`FTS5` + `BM25` + ACT-R Petrov O(1) decay, single
 
 ### Standing-intent atomic CAS state machine
 
-Transitions in `memory.py` use `BEGIN IMMEDIATE` compare-and-swap SQL updates keyed by `(id, state, attempt_id)`:
+Claims and attempt settlements in `memory.py` use `BEGIN IMMEDIATE` compare-and-swap SQL updates keyed by `(robot_id, id, revision)`, with state and attempt guards and an unexpired deadline required at claim. Each successful row mutation advances the revision, so a cue can claim only the reminder snapshot it matched:
 
 ```text
 armed ──claim_standing_intent──▶ claimed
