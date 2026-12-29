@@ -19,6 +19,7 @@ from desk_robot.config import load_settings
 from desk_robot.mac_voice import MacVoice
 from desk_robot.runtime import Runtime
 from desk_robot.speech_adapters import OllamaChat
+from desk_robot.vision import SceneChange
 
 CUE = "Operator reports a nearby whistle at the lamp."
 OTHER = "Operator reports a distant clap by the window."
@@ -156,6 +157,8 @@ async def test_sound_report_cannot_substitute_for_sight(tmp_path, tokens, monkey
     "change",
     [
         "fresh",
+        "person_private",
+        "person_shared",
         "unrelated",
         "delete",
         "same_text",
@@ -244,6 +247,7 @@ async def test_mac_first_transfer_source_and_existing_target_authority(
                     json={
                         "trigger_kind": "observation",
                         "trigger_query": "nearby whistle",
+                        **({"scope": "shared"} if change == "person_shared" else {}),
                         "message": MESSAGE,
                         "source_event_id": REQUEST_ID,
                     },
@@ -278,6 +282,7 @@ async def test_mac_first_transfer_source_and_existing_target_authority(
         assert speaker.last_playback_receipt_for(rid).utterance_id == claim.attempt_id
         assert not played()
         rejected = change in {
+            "person_private",
             "delete",
             "same_text",
             "aba",
@@ -299,7 +304,15 @@ async def test_mac_first_transfer_source_and_existing_target_authority(
             return original_reserve(*args, **kwargs)
 
         try:
-            if change in {"delete", "unrelated"}:
+            if change in {"person_private", "person_shared"}:
+                state = rt.pet.states[rid]
+                rt.pet._consider_speech(
+                    rid, SceneChange("person", "Someone came into view.", 0.99),
+                    state.generation, camera_derived=True,
+                )
+                assert state.scene_checkpoint.change.kind == "person"
+                assert state.scene_checkpoint.summary(rt.pet, rid) is not None
+            elif change in {"delete", "unrelated"}:
                 target = source if change == "delete" else other
                 result = await user.delete(api + "/memories/" + target)
                 assert result.raise_for_status().json()["removed"] == 1

@@ -3599,8 +3599,17 @@ async def match_and_deliver_standing_intents(
             and (pending is None or not pending(robot_id, cue.observation.event_id))
         )
 
-    def _blocked(deadline_at: float | None) -> bool:
-        return _standing_intent_blocked(host, robot_id, state, deadline_at, _current_ts())
+    def _blocked(intent: StandingIntent) -> bool:
+        if _standing_intent_blocked(host, robot_id, state, intent.deadline_at, _current_ts()):
+            return True
+        # A new person in view may be a bystander. Recheck through handoff,
+        # including when the reminder came from a non-camera event.
+        checkpoint = state.scene_checkpoint
+        return (
+            intent.scope == "private" and checkpoint is not None
+            and checkpoint.change.kind == "person"
+            and checkpoint.summary(host, robot_id) is not None
+        )
 
     def set_owned_phase(kind: str) -> None:
         task = asyncio.current_task()
@@ -3617,7 +3626,7 @@ async def match_and_deliver_standing_intents(
             active = conversation.active
             if active is None or active.done():
                 return True
-            if _blocked(intent.deadline_at):
+            if _blocked(intent):
                 return False
             age = host._observation_age_s(cue.received_at, cue.received_continuous_at)
             if age is None:
@@ -3691,7 +3700,7 @@ async def match_and_deliver_standing_intents(
                     break
                 if (
                     not memory.bind_standing_receipt(lease, claimed)
-                    or _blocked(claimed.deadline_at)
+                    or _blocked(claimed)
                     or not _current_cue()
                 ):
                     await settle(memory.release_standing_intent_claim, claimed)
@@ -3708,7 +3717,7 @@ async def match_and_deliver_standing_intents(
                         robot,
                         claimed.message,
                         permission_check=lambda item=claimed: (
-                            not _blocked(item.deadline_at)
+                            not _blocked(item)
                             and memory.standing_target_current(lease, item)
                         ),
                         # Source expiry and exact revision retirement veto only
@@ -3753,7 +3762,7 @@ async def match_and_deliver_standing_intents(
                 released = await settle(memory.release_standing_intent_claim, claimed)
                 if (
                     released is None or not (group_busy or group_changed.is_set())
-                    or not _current_cue() or _blocked(released.deadline_at)
+                    or not _current_cue() or _blocked(released)
                 ):
                     break
                 # Retrying never re-reads or rematches an edited target. Only
