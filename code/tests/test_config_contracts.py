@@ -69,6 +69,26 @@ def test_memory_directory_default_follows_mode(tmp_path, header, overrides, expe
     assert settings.memory_dir == tmp_path / "../data/private" / expected
 
 
+@pytest.mark.parametrize("obsolete_value", ["true", "false"])
+def test_obsolete_memory_enabled_knob_is_not_a_configuration_option(tmp_path, obsolete_value):
+    path = tmp_path / "robots.toml"
+    current = (
+        'mode = "simulation"\nvoice_memory_tools_enabled = true\n'
+        '[[robots]]\nid = "robot-01"\nname = "Pip"\ntoken_env = "HEAD_TOKEN"\n'
+    )
+    path.write_text(f"memory_enabled = {obsolete_value}\n" + current)
+    with pytest.raises(ConfigurationError, match="unknown field"):
+        load_settings(path)
+
+    path.write_text(current)
+    settings = load_settings(path)
+    assert settings.voice_memory_tools_enabled is True
+    assert "memory_enabled" not in settings.model_dump()
+    generation = settings.voice_memory_consent_generation
+    settings.voice_memory_tools_enabled = False
+    assert settings.voice_memory_consent_generation == generation + 1
+
+
 # --- Merged from test_config_startup_redaction.py ---
 
 @pytest.mark.parametrize(

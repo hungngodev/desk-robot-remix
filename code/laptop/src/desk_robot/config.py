@@ -327,7 +327,6 @@ class Settings(BaseModel):
     # motion_enabled ALWAYS boots False independently of these flags.
     camera_enabled: StrictBool = True
     mic_enabled: StrictBool = True
-    memory_enabled: StrictBool = True
     pet_activity_min_interval_seconds: float = Field(default=30.0, strict=True, ge=5.0, le=600.0)
     pet_activity_max_interval_seconds: float = Field(default=90.0, strict=True, ge=5.0, le=600.0)
     # Optional daily local-time window; fixed for the lifetime of this config.
