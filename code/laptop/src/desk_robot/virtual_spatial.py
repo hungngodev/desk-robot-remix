@@ -103,9 +103,10 @@ def _healthy(body: dict, robot_id: str) -> bool:
         and safety.get("fault") == "none" and isinstance(body.get("imu"), dict)
         and isinstance(ranges, dict) and ranges.get("present_mask") == 31
         and ranges.get("valid_mask") == 31
-        and isinstance(ranges.get("mm"), list)
-        and ranges["mm"][:4] == [FLOOR_TOF_HEIGHT_MM] * 4
-        and ranges.get("age_ms") == [0] * 5
+        and all(
+            _valid_lane_reading(ranges, lane, 5, max_age_ms=0) == FLOOR_TOF_HEIGHT_MM
+            for lane in range(4)
+        )
         and _valid_lane_reading(ranges, 4, 5, max_age_ms=0) is not None
     )
 

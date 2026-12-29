@@ -69,7 +69,12 @@ async def test_virtual_profile_starts_unmapped_then_measures_a_step(
         if target == "wrapped candy":
             head.world.objects = {target: head.world.objects[target]}
             head.world.move_object(target, 520, 300)
-        assert (await head.status())["ranges"]["valid_mask"] == 31
+        status = await head.status()
+        assert status["ranges"]["valid_mask"] == 31
+        assert status["ranges"]["mm"][:4] == [35] * 4
+        assert virtual_spatial._healthy(status, ROBOT)
+        status["ranges"]["mm"][2] = 22
+        assert not virtual_spatial._healthy(status, ROBOT)
         await rt.apply_owner_permissions(ROBOT, camera_enabled=True, motion_enabled=True)
         assert state.grid is not None and state.grid.anchored, state.invalidated_reason
         assert state.map_to_odom and state.viewpoints and state.floor_projection

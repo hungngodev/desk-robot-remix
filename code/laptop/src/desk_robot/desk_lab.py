@@ -235,10 +235,10 @@ class LabDesk(VirtualDeskWorld):
         return mm[0], mm[1:]
 
     def measure_floor_safe(self) -> list[bool]:
-        lanes = self._scene().sensordata[4:]
+        lanes_mm = (float(d) * 1000 for d in self._scene().sensordata[4:])
         return [
-            safe and abs(float(distance) * 1000 - FLOOR_TOF_HEIGHT_MM) < 5
-            for safe, distance in zip(super().measure_floor_safe(), lanes, strict=True)
+            safe and _MIN_TOF_MM <= mm <= _MAX_TOF_MM and abs(mm - FLOOR_TOF_HEIGHT_MM) < 5
+            for safe, mm in zip(super().measure_floor_safe(), lanes_mm, strict=True)
         ]
 
     def render_pet_camera(

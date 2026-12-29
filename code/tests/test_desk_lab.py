@@ -247,12 +247,12 @@ def test_virtual_floor_beams_distinguish_jaw_interference_from_support():
             return ((55, 22), (55, -22), (-55, 22), (-55, -22))
 
     obstructed = ObstructedDesk()
-    assert obstructed._scene().sensordata[4:] == pytest.approx([.006, .006, .022, .022])
+    assert obstructed._scene().sensordata[4:] == pytest.approx([.019, .019, .035, .035])
     assert obstructed.measure_floor_safe() == [False, False, True, True]
     desk = LabDesk()
     for angle in range(60, 111, 5):
         desk.lift_angle = angle
-        assert desk._scene().sensordata[4:] == pytest.approx([.022] * 4)
+        assert desk._scene().sensordata[4:] == pytest.approx([.035] * 4)
         assert all(desk.measure_floor_safe())
     desk.x_mm = 816
     assert desk.measure_floor_safe() == [False, False, True, True]
@@ -275,7 +275,7 @@ def test_floor_rays_clear_offset_payloads_during_lift(label, forward, left, yaw)
     assert desk.held_object == label
     for angle in (60, 65, 75, 85, 100, 110):
         desk.lift_angle = angle
-        assert desk._scene().sensordata[4:] == pytest.approx([.022] * 4)
+        assert desk._scene().sensordata[4:] == pytest.approx([.035] * 4)
         assert all(desk.measure_floor_safe())
     desk.x_mm = 890
     assert not all(desk.measure_floor_safe())
@@ -474,3 +474,20 @@ async def test_pickup_stops_current_pulse_when_permission_is_withdrawn(tmp_path,
         assert not any(world.motor)
     finally:
         await app.close()
+
+
+@pytest.mark.parametrize("height", [22, 29, 30, 35, 1300, 1301])
+async def test_virtual_floor_mount_respects_body_wire_interval(monkeypatch, height):
+    from desk_robot import virtual_desk
+
+    monkeypatch.setattr(virtual_desk, "FLOOR_TOF_HEIGHT_MM", height)
+    world = virtual_desk.VirtualDeskWorld()
+    head = virtual_desk.VirtualDeskHead("pip", world)
+    status = await head.status()
+    supported = 30 <= height <= 1300
+    assert status["ranges"]["mm"][:4] == [height if supported else 0] * 4
+    assert status["ranges"]["valid_mask"] & 15 == (15 if supported else 0)
+    assert status["safety"]["ready"] is supported
+    if not supported:
+        assert status["safety"]["fault"] == "floor_out_of_range"
+        assert not any(world.measure_local_depth())

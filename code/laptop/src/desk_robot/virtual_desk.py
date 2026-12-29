@@ -45,7 +45,8 @@ PET_CAMERA_WIDTH = 320
 PET_CAMERA_HEIGHT = 240
 PET_CAMERA_X_MM = 38
 PET_CAMERA_Z_MM = 93
-FLOOR_TOF_HEIGHT_MM = 22
+# Synthetic optical center, 5 mm above the wire minimum. Not a PCB rim height.
+FLOOR_TOF_HEIGHT_MM = 35
 # Synthetic underbody range raster. The 20 mm pixels cover the resting
 # footprint and one step ahead. These are not physical VL53L0X capabilities.
 DEPTH_PITCH_MM = 20
@@ -607,8 +608,11 @@ class VirtualDeskWorld:
         r = self.radius_mm
         return ((r, 50.0), (r, -50.0), (-r, r * 0.4), (-r, -r * 0.4))
 
+    def _floor_in_range(self) -> bool:
+        return not self.lifted_off_desk and _MIN_TOF_MM <= FLOOR_TOF_HEIGHT_MM <= _MAX_TOF_MM
+
     def measure_floor_safe(self) -> list[bool]:
-        if self.lifted_off_desk:
+        if not self._floor_in_range():
             return [False, False, False, False]
         m = _DESK_EDGE_MARGIN_MM
         yaw = self.yaw_mrad / 1000.0
@@ -626,7 +630,7 @@ class VirtualDeskWorld:
         object (even one hidden from RGB), or a missing return cannot see floor.
         Both rigs share this additional simulated instrument and its geometry.
         """
-        if self.lifted_off_desk or self.held_object is not None:
+        if not self._floor_in_range() or self.held_object is not None:
             return (None,) * len(DEPTH_PIXELS)
         yaw = self.yaw_mrad / 1000
         c, s = math.cos(yaw), math.sin(yaw)
