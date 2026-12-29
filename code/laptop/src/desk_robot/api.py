@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .api_dock_routes import register_dock_routes
 from .api_ingress import APIIngress, authorized_token, require_configured_robot, token_matches
 from .api_lifecycle import require_runtime_ready, runtime_lifespan, runtime_ready
+from .api_memory_mutations import create_memory_mutation_owner
 from .api_memory_routes import (
     CoreMemoryRequest as CoreMemoryRequest,
 )
@@ -166,6 +167,10 @@ def create_app(
             owner = runtime if runtime is not None else await Runtime.create(settings)
             if local_voice:
                 owner.local_voice = True
+            # The actual lifespan owner may be constructed after route
+            # registration. Bind the same required mutation/drain owner here.
+            owner._has_pending_memory_mutations = app.state._has_pending_memory_mutations
+            owner._drain_operator_memory_mutations = app.state._drain_operator_memory_mutations
             conversation = inspect.getattr_static(owner, "conversation", None)
             if isinstance(conversation, Conversation):
                 conversation._has_pending_memory_mutations = (
@@ -819,11 +824,13 @@ def create_app(
             "safety_latch_cleared": False,
         }
 
-    register_memory_routes(app, settings, operator=operator)
+    apply_memory_mutation = create_memory_mutation_owner(app, settings)
+    register_memory_routes(app, settings, operator=operator, apply_mutation=apply_memory_mutation)
 
     register_native_omni_routes(
         app, settings, authorize=authorize, coordinator=coordinator,
         native_pet_speech_policy=native_pet_speech_policy,
+        apply_mutation=apply_memory_mutation,
     )
 
     @app.get("/v1/pet/{robot_id}/vision-status", dependencies=[Depends(authorize)])
@@ -1087,6 +1094,7 @@ def create_app(
         authorize=authorize,
         requested_tool_context=requested_tool_context,
         current_tool_context=current_tool_context,
+        apply_mutation=apply_memory_mutation,
     )
 
     async def apply_permissions(
