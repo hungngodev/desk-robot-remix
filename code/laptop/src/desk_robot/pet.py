@@ -48,6 +48,7 @@ from . import pet_brain as _pet_brain
 from .aux import NoseDialGate, aux_boot_epoch, fresh_aux_acquisition, validate_aux
 from .brain_arbiter import (
     HEAD_READ_ONLY_RECEIPT_SOURCES,
+    PRIORITY_INITIATIVE,
     BrainRegionSnapshot,
     EvidenceClaimGrant,
     MacAttentionSignal,
@@ -4957,6 +4958,7 @@ class PetController:
             robot_id=robot_id,
             turn_generation=0,
             role="initiative" if scheduled_activity else "observation",
+            priority=PRIORITY_INITIATIVE,
             text=(
                 "Scheduled activity check."
                 if scheduled_activity
@@ -5151,6 +5153,7 @@ class PetController:
                 robot_id=robot_id,
                 turn_generation=0,
                 role="initiative" if scheduled_activity else "observation",
+                priority=PRIORITY_INITIATIVE,
                 text=(
                     "Scheduled activity check."
                     if scheduled_activity
