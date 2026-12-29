@@ -221,6 +221,10 @@ async def main() -> None:
               file=sys.stderr, end="", flush=True)
         fd = sys.stdin.fileno()
         loop = asyncio.get_running_loop()
+        def readable(waiter: asyncio.Future[None]) -> None:
+            loop.remove_reader(fd)
+            waiter.set_result(None)
+
         blocking = os.get_blocking(fd)
         os.set_blocking(fd, False)
         try:
@@ -228,10 +232,11 @@ async def main() -> None:
                 try:
                     char = os.read(fd, 1)
                 except BlockingIOError:
-                    ready = asyncio.Event()
-                    loop.add_reader(fd, ready.set)
+                    ready = loop.create_future()
+                    loop.add_reader(fd, readable, ready)
                     try:
-                        await ready.wait()
+                        # SIGINT can cancel the waiter inside the readiness callback.
+                        await asyncio.shield(ready)
                     finally:
                         loop.remove_reader(fd)
                     continue
