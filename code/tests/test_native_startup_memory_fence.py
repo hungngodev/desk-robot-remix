@@ -6,6 +6,7 @@ import threading
 from types import SimpleNamespace
 
 import pytest
+from desk_robot.api_memory_mutations import create_memory_mutation_owner
 from desk_robot.api_native_omni_routes import register_native_omni_routes
 from fastapi import FastAPI, HTTPException
 from fastapi.routing import APIRoute
@@ -43,6 +44,7 @@ async def test_paused_native_startup_read_is_revision_fenced(settings, changed_p
     )
     register_native_omni_routes(
         app, settings, authorize=lambda: None,
+        apply_mutation=create_memory_mutation_owner(app, settings),
         coordinator=lambda: SimpleNamespace(robot=settings.robot),
         native_pet_speech_policy=lambda _: {},
     )
@@ -95,6 +97,7 @@ async def test_missing_native_memory_generation_owner_fails_closed(settings):
     app.state.runtime = SimpleNamespace(memory=Memory())
     register_native_omni_routes(
         app, settings, authorize=lambda: None,
+        apply_mutation=create_memory_mutation_owner(app, settings),
         coordinator=lambda: SimpleNamespace(robot=settings.robot),
         native_pet_speech_policy=lambda _: {},
     )
@@ -135,6 +138,7 @@ async def test_native_startup_requires_exact_pet_integer_revision_owner(
     )
     register_native_omni_routes(
         app, settings, authorize=lambda: None,
+        apply_mutation=create_memory_mutation_owner(app, settings),
         coordinator=lambda: SimpleNamespace(robot=settings.robot),
         native_pet_speech_policy=lambda _: {},
     )
