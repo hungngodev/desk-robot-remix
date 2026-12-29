@@ -156,9 +156,9 @@ Deleting an older shared memory that backs a reminder excludes disputed evidence
 
 Every await preserves `robot_id`, `turn_generation`, `consent_revision`, and `call_id`. Read-only tools (`look`, `inspect`, `recall`) run concurrently; write tools execute serially and stop immediately if `turn_generation` advances.
 
-### What Pip can tell from a tap, a sound and two images
+### What Pip can tell from a tap, a sound and a sequence of images
 
-Suppose you tap Pip, clap and ask “What changed?” The [decision loop](../code/laptop/src/desk_robot/pet_brain.py) can request `look` and `inspect` together. Each result has its own call ID. The model can distinguish a comparison of two frames from a single observation and check the body before it answers.
+Suppose you tap Pip, clap and ask “What changed?” The [decision loop](../code/laptop/src/desk_robot/pet_brain.py) can request `look` and `inspect` together. Each result has its own call ID. For a current view, Pip uses the latest eligible image. A comparison can include two endpoints or preserve a brief intervening event as a third image. The wording heuristic still needs testing with real speech.
 
 ```mermaid
 flowchart LR
@@ -175,6 +175,8 @@ flowchart LR
 ```
 
 - The [camera and event service](../code/laptop/src/desk_robot/multimodal.py) supplies up to six recent events from the last eight seconds. A tap, a voice onset and an externally reported clap have different sources. Muting removes voice and sound cues from this context. A clap report says nothing about who made the sound. The model gets event summaries and visual descriptions. The JPEGs go to the vision provider.
+- A movement request can ask the same camera owner for a fresh image even in a still scene. A stale or replaced subscription invalidates the result through command dispatch. Optical paw changes can inform curiosity without claiming a person touched Pip.
+- [Reminder matching](../code/laptop/src/desk_robot/memory.py) checks where evidence came from at observation and again when claiming the reminder. A sound report mentioning red keys cannot act as a camera sighting. Existing records without a known origin remain readable. They cannot trigger a new automatic delivery. A real sighting still needs separate checks for context, identity and private disclosure.
 - Camera checks continue after the vision call. On reboot, connection loss, grant change, interruption or expiry of the oldest selected frame, Pip discards the stale answer. A retry of a completed turn that used `look`, `inspect` or `recall` gets a silent acknowledgment without repeating the tool or disclosing its previous answer. Frame times measure receipt on the Mac. They do not establish exact exposure time or prove a sound caused a movement.
 - The body read has its own source and lifetime. For example, a fuel sample includes sensor and transport delay, with a 500 ms freshness limit. A slow second decision can invalidate the percentage. Neither a picture nor a successful status read proves travel, pickup or charging.
 - The [virtual desk](../code/laptop/src/desk_robot/virtual_desk.py) supplies rendered pixels. Move or hide the keys to change what the detector can see. Camera Off stops real capture while simulated vision remains available. A webcam view cannot localize objects on that synthetic desk. The [3D desk](../code/README.md#inspect-the-3d-desk) uses one scene for Pip’s onboard image and eight range rays. Its overhead image is for the operator alone. Changing bodies retires previous observations, speech and movement while keeping the pet's saved projects.

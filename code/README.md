@@ -55,6 +55,22 @@ motion, sensor evidence and docking state expire. MuJoCo supplies the images
 and eight range rays. Motion uses the bounded virtual controller. Grip forces,
 slip, electrical loads and stopping distances still require independent checks.
 
+### Check visibility and pickup without devices
+
+After installing the lab, run these commands from `code/`. They require no model, camera, microphone or robot.
+
+```sh
+uv run --no-sync python scripts/evaluate_desk_view.py --hz 30
+uv run --no-sync python scripts/evaluate_desk_view.py --hz 30 --eye-distance-mm 800
+uv run --no-sync pytest -q tests/test_desk_lab.py tests/test_spatial_projection.py
+```
+
+The seven-second synthetic trace credits 1.75 and 1.25 seconds to two 100 mm cells. A gap, clipped point, occlusion and off-desk target account for the other four seconds. At 800 mm the hypothetical eye leaves the view and all seven seconds remain unknown. This measures geometric visibility only.
+
+The interactive [pickup fixture](config/calibration.virtual.json) uses both renderers’ 320 × 240 lens geometry. The four pixel correspondences project a 10 mm reference plane at ±20 mm lateral and 70 and 110 mm forward. The small acceptance region covers stationary pickup and replacement. The 200 × 200 [scripted fixture](config/calibration.simulation.json) stays separate. Both are simulation-only.
+
+Run the [controller replay](tests/test_desk_lab.py) with one centered red key or wrapped candy 80 mm ahead. Each scenario checks fresh simulated jaw readings, consistent appearance, upward movement in the image and a stable position after release. Multiple keys and targets outside the calibrated area fail before closing. The [experiment notes](../docs/brain-renovation-plan.md#what-changed-in-the-replay) explain why a simulated hold cannot establish actual contact, grip strength or travel with a load.
+
 ## Pair and start one physical Pip
 
 Run these commands from `code/`. Use the actual Sense Wi-Fi **station** MAC and
