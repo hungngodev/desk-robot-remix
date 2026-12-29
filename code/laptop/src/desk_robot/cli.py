@@ -501,10 +501,12 @@ async def _request_pet(client: httpx.AsyncClient, args: argparse.Namespace) -> o
                     json={
                         "expected_revision": args.expected_revision,
                         "backoff_enabled": bool(args.backoff_enabled),
-                        "dedup_window_s": args.dedup_window_s,
+                        "dedup_window_s": (
+                            0.0 if args.dedup_window_s is None else args.dedup_window_s
+                        ),
                         "max_utterance_chars": args.max_utterance_chars,
                         "activity_interval_s": args.activity_interval_s,
-                        "note": args.note,
+                        "note": "constraints_update" if args.note is None else args.note,
                     },
                     timeout=8,
                 )
@@ -698,15 +700,15 @@ def _add_pet_subparser(sub: argparse._SubParsersAction) -> None:
     attn_cmd.add_argument("--focus-active", action="store_true")
     constraints_cmd = pet_sub.add_parser(
         "constraints", parents=[json_parent],
-        help="Inspect or update optional BehaviorConstraints for a pet",
+        help="Inspect or replace optional BehaviorConstraints (writes require --expected-revision)",
     )
     constraints_cmd.add_argument("robot")
     constraints_cmd.add_argument("--expected-revision", type=int, default=None)
-    constraints_cmd.add_argument("--backoff-enabled", type=_parse_bool_arg, default=False)
-    constraints_cmd.add_argument("--dedup-window-s", type=float, default=0.0)
+    constraints_cmd.add_argument("--backoff-enabled", type=_parse_bool_arg, default=None)
+    constraints_cmd.add_argument("--dedup-window-s", type=float, default=None)
     constraints_cmd.add_argument("--max-utterance-chars", type=int, default=None)
     constraints_cmd.add_argument("--activity-interval-s", type=float, default=None)
-    constraints_cmd.add_argument("--note", default="constraints_update")
+    constraints_cmd.add_argument("--note", default=None)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1150,6 +1152,15 @@ def _launch_virtual_pet(
 def main() -> None:
     p = _build_parser()
     args = p.parse_args()
+    if (
+        args.action == "pet" and args.pet_action == "constraints"
+        and args.expected_revision is None
+        and any(value is not None for value in (
+            args.backoff_enabled, args.dedup_window_s, args.max_utterance_chars,
+            args.activity_interval_s, args.note,
+        ))
+    ):
+        p.error("Constraint write options require --expected-revision")
     if args.config is None:
         args.config = (
             ROOT / "config/virtual-pet.toml"

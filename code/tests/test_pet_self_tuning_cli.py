@@ -407,6 +407,76 @@ async def _open_configured_behavior(tmp_path, monkeypatch, character, prefs, mod
             yield client
 
 
+@pytest.mark.parametrize("options", [
+    ["--backoff-enabled", "false"],
+    ["--dedup-window-s", "0"],
+    ["--max-utterance-chars", "22"],
+    ["--activity-interval-s", "30"],
+    ["--note", ""],
+    ["--note", "change constraints"],
+])
+def test_pet_constraints_write_flags_without_revision_fail_before_request(
+    options, monkeypatch, capsys,
+):
+    monkeypatch.setattr("sys.argv", ["desk-robot", "pet", "constraints", "robot-01", *options])
+
+    def unexpected_settings(*_args, **_kwargs):
+        pytest.fail("Constraint write must be rejected before loading settings or making a request")
+
+    monkeypatch.setattr(cli, "load_settings", unexpected_settings)
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+    assert error.value.code == 2
+    output = capsys.readouterr()
+    assert "--expected-revision" in output.err
+    assert not output.out
+
+
+async def test_pet_constraints_read_and_revisioned_full_replacement(tmp_path, monkeypatch):
+    app, robot, headers = _build_pet_app(tmp_path, monkeypatch)
+    parser = cli._build_parser()
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test", headers=headers,
+        ) as client,
+    ):
+        async def command(*options):
+            return await cli._request_pet(
+                client, parser.parse_args(["pet", "constraints", robot, *options]),
+            )
+
+        assert (await command())["revision"] == 0
+        seeded = await command(
+            "--expected-revision", "0", "--backoff-enabled", "true",
+            "--dedup-window-s", "12", "--max-utterance-chars", "80",
+            "--activity-interval-s", "30",
+        )
+        assert seeded["revision"] == 1
+        assert seeded["constraints"] == {
+            "backoff_enabled": True, "dedup_window_s": 12.0,
+            "max_utterance_chars": 80, "activity_interval_s": 30.0,
+        }
+        assert await command() == seeded
+        updated = await command("--expected-revision", "1", "--max-utterance-chars", "22")
+        assert updated["revision"] == 2
+        assert updated["constraints"] == {
+            "backoff_enabled": False, "dedup_window_s": 0.0,
+            "max_utterance_chars": 22, "activity_interval_s": None,
+        }
+        with pytest.raises(httpx.HTTPStatusError) as stale:
+            await command("--expected-revision", "1")
+        assert stale.value.response.status_code == 409
+        assert await command() == updated
+        cleared = await command("--expected-revision", "2", "--note", "")
+        assert cleared["revision"] == 3
+        assert cleared["constraints"] == {
+            "backoff_enabled": False, "dedup_window_s": 0.0,
+            "max_utterance_chars": None, "activity_interval_s": None,
+        }
+        assert await command() == cleared
+
+
 @pytest.mark.parametrize("first_change", ["character", "constraints"])
 async def test_configured_behavior_survives_first_edit_and_undo_zero(
     tmp_path, monkeypatch, first_change,
