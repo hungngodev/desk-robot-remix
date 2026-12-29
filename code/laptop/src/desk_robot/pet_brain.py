@@ -441,7 +441,6 @@ def build_working_context(
     tool_summaries: Sequence[Mapping[str, object]] = (),
     include_private: bool | None = None,
     proactive: ProactiveTurnContext | None = None,
-    interaction_override: Any = None,
     local_time_override: Any = _UNSET,
     effective_behavior: tuple[str, tuple[str, ...], tuple[dict[str, object], ...], int]
     | None = None,
@@ -576,27 +575,11 @@ def build_working_context(
                 raw["historical_context"] = pctx.recent
             if getattr(pctx, "core", None):
                 raw["operator_curated_preferences"] = pctx.core
-            interaction = (
-                interaction_override
-                if interaction_override is not None
-                else getattr(pctx, "interaction", None)
-            )
-            if interaction:
-                raw["interaction_cues"] = interaction
     if continuity:
         raw["attention_continuity"] = continuity
     if local_model:
         if recent_history and proactive is None:
             raw["conversation_history"] = recent_history
-        hub = getattr(host.multimodal, "hub", None)
-        if hub is not None and callable(getattr(hub, "recent_events", None)):
-            events = [
-                cue for cue in hub.recent_events(robot_id, time.monotonic())
-                if host.settings.mic_enabled
-                or (cue["kind"] != "human_voice" and cue["kind"] not in SOUND_EVENT_KINDS)
-            ]
-            if events:
-                raw["recent_sensor_events"] = events
         raw["preferences"] = list(prefs)
         mac_attention = getattr(host, "mac_attention", {}).get(robot_id)
         if mac_attention is not None:
@@ -623,6 +606,23 @@ def build_working_context(
         intents = _load_local_active_intents(host, robot_id)
         if intents:
             raw["standing_intents"] = intents
+        hub = getattr(host.multimodal, "hub", None)
+        if hub is not None and callable(getattr(hub, "recent_events", None)):
+            events = [
+                cue for cue in hub.recent_events(robot_id, time.monotonic())
+                if host.settings.mic_enabled
+                or (cue["kind"] != "human_voice" and cue["kind"] not in SOUND_EVENT_KINDS)
+            ]
+            if events:
+                raw["recent_sensor_events"] = events
+        if proactive is not None:
+            refresh_interaction = getattr(proactive.evidence, "refresh_interaction", None)
+            interaction = (
+                refresh_interaction() if refresh_interaction is not None
+                else getattr(proactive.context, "interaction", None)
+            )
+            if interaction:
+                raw["interaction_cues"] = interaction
     if tool_summaries:
         raw["tool_results"] = _strip_expired_fuel_from_summaries(host, robot_id, tool_summaries)
     if include_private is None:
@@ -2252,7 +2252,6 @@ async def run_brain_turn(
             registry = registry.read_only_view()
         planning_target = active_turn.active_target
         tool_summaries: list[dict[str, object]] = []
-        interaction_override: Any = None
         evidence = proactive.evidence if proactive is not None else None
 
         speaker = host.conversation.speaker
@@ -2299,12 +2298,6 @@ async def run_brain_turn(
             )
 
         def _build_context() -> dict[str, object]:
-            nonlocal interaction_override
-            if evidence is not None and getattr(evidence, "refresh_fuel", None) is not None:
-                refreshed = evidence.refresh_fuel()
-                if refreshed is not None:
-                    interaction_override = refreshed
-                    evidence.refresh_fuel = None
             return build_working_context(
                 host,
                 robot_id,
@@ -2315,7 +2308,6 @@ async def run_brain_turn(
                 turn_generation=start_gen,
                 tool_summaries=tool_summaries,
                 proactive=proactive,
-                interaction_override=interaction_override,
                 local_time_override=turn_local_time,
                 effective_behavior=(_character, _prefs, _habits, behavior_rev),
                 skip_expire_ideas=bool(proactive is not None and proactive.scheduled_activity),
@@ -2390,10 +2382,13 @@ async def run_brain_turn(
                 if evidence is not None and not evidence.permitted():
                     declined_evidence = True
                     return None
+                available = _round_available_tools(allow_tools)
+                model_context = _build_context()
+                if evidence is not None and not evidence.permitted():
+                    declined_evidence = True
+                    return None
                 return await decide_fn(
-                    _build_context(),
-                    _round_available_tools(allow_tools),
-                    turn_generation=start_gen,
+                    model_context, available, turn_generation=start_gen,
                 )
 
             choice = await host._timely_proactive_model(
