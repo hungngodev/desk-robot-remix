@@ -2887,9 +2887,48 @@ async def test_motion_disabled_before_manual_dispatch(settings, stage):
         resume.set()
         await c.close()
 
+
+@pytest.fixture
+async def tactile_pickup_clock(monkeypatch):
+    """Keep the controller, tactile ADC and simulated WROOM on one replay clock."""
+    from desk_robot import controller, grasp_feedback, operations, simulator
+    from desk_robot.virtual_desk import VirtualDeskClock
+
+    loop = asyncio.get_running_loop()
+    clock = VirtualDeskClock()
+    replay = SimpleNamespace(monotonic=lambda: clock.now_s)
+    for module in (controller, grasp_feedback, simulator):
+        monkeypatch.setattr(module, "time", replay)
+    for module in (controller, grasp_feedback, operations):
+        monkeypatch.setattr(module, "continuous_monotonic", replay.monotonic)
+    monkeypatch.setattr(operations, "monotonic", replay.monotonic)
+    monkeypatch.setattr(loop, "time", replay.monotonic)
+
+    # Decode the synthetic JPEGs fully without racing an OS thread against virtual time.
+    def run_inline(_executor, func, *args):
+        async def run():
+            return func(*args)
+
+        return loop.create_task(run())
+
+    monkeypatch.setattr(loop, "run_in_executor", run_inline)
+
+    # Advance once per loop turn so the real keeper, watchdog and deadlines all run.
+    def tick():
+        nonlocal timer
+        clock.advance_ms(1)
+        timer = loop.call_soon(tick)
+
+    timer = loop.call_soon(tick)
+    try:
+        yield clock
+    finally:
+        timer.cancel()
+
+
 @pytest.mark.parametrize("release_frozen,dropped", [(False, False), (True, False), (False, True)])
 async def test_tactile_pickup_fleet_owner_covers_contact_release_and_halt(
-    settings, tmp_path, release_frozen, dropped,
+    settings, tmp_path, release_frozen, dropped, tactile_pickup_clock,
 ):
     """Replay real Mac grasp code with synthetic WROOM and live-frame receipts."""
     import json
@@ -2912,9 +2951,11 @@ async def test_tactile_pickup_fleet_owner_covers_contact_release_and_halt(
     head.position = [100.0, 120.0]
     peer = HardwareStatusHead("robot-02")
     c.heads.update({"robot-01": head, "robot-02": peer})
-    contact_pending = asyncio.Event()
+    clock = tactile_pickup_clock
+    loop = asyncio.get_running_loop()
+    contact_pending = loop.create_future()
     allow_contact = asyncio.Event()
-    halt_pending = asyncio.Event()
+    halt_pending = loop.create_future()
     allow_halt = asyncio.Event()
     seq = 0
     release_polls = 0
@@ -2930,7 +2971,7 @@ async def test_tactile_pickup_fleet_owner_covers_contact_release_and_halt(
     async def status():
         nonlocal release_polls
         body = await original_status()
-        head._watchdog(round(time.monotonic() * 1000))
+        head._watchdog(clock.now_ms)
         result = {**body, "armed": head.armed, "imu": {**body["imu"], "boot_id": 1},
                   "servo": {"attached": True, "position_source": "commanded",
                             "lift": commanded_lift, "lift_target": commanded_lift,
@@ -2953,8 +2994,8 @@ async def test_tactile_pickup_fleet_owner_covers_contact_release_and_halt(
     async def aux_status():
         nonlocal seq
         seq += 1
-        if head.gripped and not contact_pending.is_set():
-            contact_pending.set()
+        if head.gripped and not contact_pending.done():
+            contact_pending.set_result(None)
             await allow_contact.wait()
         return {
             "robot_id": head.id,
@@ -2977,8 +3018,8 @@ async def test_tactile_pickup_fleet_owner_covers_contact_release_and_halt(
             commanded_grip = int(value.split()[1])
         elif value.startswith("lift "):
             commanded_lift = int(value.split()[1])
-        if value == "halt" and not halt_pending.is_set():
-            halt_pending.set()
+        if value == "halt" and not halt_pending.done():
+            halt_pending.set_result(None)
             await allow_halt.wait()
         return receipt
 
@@ -2986,12 +3027,16 @@ async def test_tactile_pickup_fleet_owner_covers_contact_release_and_halt(
     head.aux_status = aux_status
     head.command = command
     frames = []
+    lifted_frames_ms = []
 
     async def wait_for_frame(robot_id, after, *, sources, timeout_s):
         assert robot_id == head.id
+        await asyncio.sleep(0)  # The next frame must follow the motion fence.
         jpeg = await head.snapshot()
+        if head.lifted:
+            lifted_frames_ms.append(clock.now_ms)
         frames[:] = [SimpleNamespace(
-            source="proactive", jpeg=jpeg, received_at=time.monotonic(),
+            source="proactive", jpeg=jpeg, received_at=clock.now_s,
         )]
         return frames[0]
 
@@ -3007,11 +3052,23 @@ async def test_tactile_pickup_fleet_owner_covers_contact_release_and_halt(
         await c.operator_arm(head.id)
         await c.operator_arm(peer.id)
         job = c.pickup(head.id, "key")
+
+        async def expect_phase(expected, timeout):
+            # A failed pickup can already be blocked on our HALT receipt.
+            done, _ = await asyncio.wait(
+                {expected, halt_pending, c.tasks[job.id]}, timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            assert done == {expected}, (
+                f"{job.state=} {job.error=} {job.events=} {head.commands=} "
+                f"contact={contact_pending.done()} halt={halt_pending.done()}"
+            )
+
         # Admission is synchronous, even before the pickup task runs.
         assert c._fleet_motion_owner == job.id
         with pytest.raises(OperationError, match="one moving pet"):
             c.manual(peer.id, "drive 10 10 100")
-        await asyncio.wait_for(contact_pending.wait(), timeout=12)
+        await expect_phase(contact_pending, timeout=12)
         assert head.gripped and c._fleet_motion_owner == job.id
         assert job.state == "running" and job.result is None
         with pytest.raises(OperationError, match="one moving pet"):
@@ -3022,14 +3079,16 @@ async def test_tactile_pickup_fleet_owner_covers_contact_release_and_halt(
         contact_command_count = len(head.commands)
         allow_contact.set()
 
-        await asyncio.wait_for(halt_pending.wait(), timeout=10)
+        await expect_phase(halt_pending, timeout=10)
         # Verified placement and jaw opening alone cannot release ownership:
         # the terminal HALT receipt is still in flight.
         if dropped:
             assert head.commands.count(open_command) == 1
             assert any(event.startswith("object_lost:") for event in job.events)
         else:
-            assert not head.gripped
+            assert not head.gripped, (job.error, job.events, head.commands)
+            assert len(lifted_frames_ms) == 2
+            assert lifted_frames_ms[1] - lifted_frames_ms[0] >= 3000
         assert c._fleet_motion_owner == job.id and job.result is None
         assert not any(cmd.startswith("drive ") for cmd in head.commands[contact_command_count:])
         with pytest.raises(OperationError, match="one moving pet"):
