@@ -2450,16 +2450,25 @@ async def run_brain_turn(
                 planning_target = decision.active_target
             round_calls = decision.tool_calls
             if planning_target != active_turn.active_target:
-                # Only an untargeted Look inherits the corrected conversation target.
-                round_calls = tuple(
-                    replace(call, arguments={**call.arguments, "focus": planning_target})
+                # Apply the corrected target only as a default for the relevant reads.
+                bound_calls = []
+                for call in round_calls:
+                    args = call.arguments
                     if call.name == "look" and all(
                         value is None or (isinstance(value, str) and not value.strip())
-                        for value in (call.arguments.get("focus"), call.arguments.get("question"))
-                    )
-                    else call
-                    for call in round_calls
-                )
+                        for value in (args.get("focus"), args.get("question"))
+                    ):
+                        call = replace(call, arguments={**args, "focus": planning_target})
+                    elif (
+                        call.name == "recall"
+                        and args.get("op", "search") == "search"
+                        and args.get("scope", "all") in ("all", "memory")
+                        and "event_ids" not in args
+                        and args.get("query") in (None, "")
+                    ):
+                        call = replace(call, arguments={**args, "query": planning_target})
+                    bound_calls.append(call)
+                round_calls = tuple(bound_calls)
             executed_tools.update(call.name for call in round_calls)
             motion_ready = approach_motion_ready(host, robot_id)
             state_bag["head_unreachable_seen"] = False
