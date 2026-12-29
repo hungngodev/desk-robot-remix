@@ -12,6 +12,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
@@ -51,6 +52,10 @@ class EpisodeMemoryCorrectionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     summary: str = Field(min_length=1, max_length=300)
 
+
+class ForgetContextRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    event_ids: list[str] = Field(min_length=1, max_length=64)
 
 
 def _episode_provenance_metadata(entry: Memory) -> dict[str, object]:
@@ -110,11 +115,13 @@ def _create_memory_mutation_runner(settings: Settings, *, admission_getter=None)
                     try:
                         # A rejected edit must not supersede an admitted write.
                         # Release ordering on the loop as soon as SQLite reserves it.
-                        generation = storage_call(reserve)
-                        loop.call_soon_threadsafe(release_reservation)
-                        outcome.append(
-                            storage_call(mutate, mutation_generation=generation)
+                        # Linked-context forgetting is already one atomic transaction.
+                        mutation_args = (
+                            {"mutation_generation": storage_call(reserve)}
+                            if reserve is not None else {}
                         )
+                        loop.call_soon_threadsafe(release_reservation)
+                        outcome.append(storage_call(mutate, **mutation_args))
                     except BaseException as exc:
                         failure.append(exc)
                         raise
@@ -140,10 +147,11 @@ def _create_memory_mutation_runner(settings: Settings, *, admission_getter=None)
                 changed = outcome[0]
             else:
                 async with lock:
-                    generation = await asyncio.to_thread(storage_call, reserve)
-                changed = await asyncio.to_thread(
-                    storage_call, mutate, mutation_generation=generation,
-                )
+                    mutation_args = (
+                        {"mutation_generation": await asyncio.to_thread(storage_call, reserve)}
+                        if reserve is not None else {}
+                    )
+                changed = await asyncio.to_thread(storage_call, mutate, **mutation_args)
             if changed or always_invalidate:
                 invalidate()
             return changed
@@ -259,15 +267,21 @@ def _mutation_errors(superseded):
         raise HTTPException(422, detail) from exc
 
 
+@contextmanager
+def _memory_storage_errors():
+    try:
+        yield
+    except (sqlite3.DatabaseError, OSError) as exc:
+        if (not isinstance(exc, (sqlite3.OperationalError, OSError))
+                and getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_NOTADB):
+            raise
+        raise HTTPException(503, "Local memory unavailable") from exc
+
+
 def _register_memory_read_routes(app: FastAPI, settings: Settings, operator):
     async def read(reader, robot_id: str, *, limit: int):
-        try:
+        with _memory_storage_errors():
             return await asyncio.to_thread(reader, robot_id, limit=limit)
-        except (sqlite3.DatabaseError, OSError) as exc:
-            if (not isinstance(exc, (sqlite3.OperationalError, OSError))
-                    and getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_NOTADB):
-                raise
-            raise HTTPException(503, "Local memory unavailable") from exc
 
     @app.get("/v1/pet/{robot_id}/memories", dependencies=[Depends(operator)])
     async def pet_memories(robot_id: str, limit: int = Query(default=12, ge=1, le=50)):
@@ -379,6 +393,34 @@ def _register_episode_memory_routes(app: FastAPI, settings: Settings, operator, 
             )
         return {"robot_id": robot_id, "event_id": event_id,
                 "removed": removed, "local_only": True}
+
+    @app.post("/v1/pet/{robot_id}/forget", dependencies=[Depends(operator)])
+    async def pet_forget_context(robot_id: str, request: ForgetContextRequest):
+        require_configured_robot(settings, robot_id)
+        runtime = getattr(app.state, "runtime", None)
+        if runtime is None:
+            raise HTTPException(503, "Runtime unavailable")
+        memory = getattr(runtime, "memory", None)
+        if memory is None:
+            raise HTTPException(503, "Local memory unavailable")
+
+        def invalidate() -> None:
+            retire_review_selections(app, robot_id, set(request.event_ids))
+            # Linked-only forgetting retains the episode itself.
+            _invalidate_private_prompt(app, robot_id)
+
+        with _memory_storage_errors():
+            try:
+                counts = await apply_mutation(
+                    None,
+                    partial(memory.forget_linked_context, event_ids=tuple(request.event_ids)),
+                    robot_id,
+                    invalidate=invalidate,
+                    always_invalidate=True,
+                )
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+        return {"robot_id": robot_id, **counts, "local_only": True, "motor_authorized": False}
 
 
 def register_memory_routes(
