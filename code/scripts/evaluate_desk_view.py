@@ -1,7 +1,9 @@
 """Offline MuJoCo visibility and desk dwell from a synthetic point trace.
 
 From code/ run: uv run --extra lab python scripts/evaluate_desk_view.py --hz 30
-Compare with --eye-distance-mm 800. The eye point is centered horizontally.
+Compare with --eye-distance-mm 800 or --sigma-mm 90 for an uncertain estimate.
+The eye point is centered horizontally. The spread is an assumed Gaussian
+standard deviation in each desk axis, not a measured gaze-model error.
 All positions are in mm from the body origin except eye distance, measured
 forward from the lens. This tests geometry only, without estimating human gaze.
 """
@@ -9,11 +11,11 @@ forward from the lens. This tests geometry only, without estimating human gaze.
 import argparse
 import json
 import math
-from collections import Counter
 
 import numpy as np
 from desk_robot.desk_lab import LabDesk
 from desk_robot.dock_vision import DockCameraCalibration
+from desk_robot.gaze import GazeDwell, GazeFrame, GazeView
 from desk_robot.spatial_projection import FloorProjectionCalibration, ProjectionError
 from desk_robot.virtual_desk import PET_CAMERA_HEIGHT, PET_CAMERA_WIDTH
 
@@ -33,10 +35,23 @@ def _durations_us(duration_ms: int, hz: int):
         yield min(end, (i + 1) * 1_000_000 // hz) - i * 1_000_000 // hz
 
 
-def evaluate(*, hz: int = 10, eye_height_mm: int = 450, eye_distance_mm: int = 1000) -> dict:
+def _axis_mass(center: float, size: float, sigma: int) -> list[float]:
+    """Integrate each cell. Leave probability beyond either edge unassigned."""
+    edges = [
+        math.erf((min(i * _CELL_MM, size) - center) / (math.sqrt(2) * sigma))
+        for i in range(math.ceil(size / _CELL_MM) + 1)
+    ]
+    return [(b - a) / 2 for a, b in zip(edges[:-1], edges[1:], strict=True)]
+
+
+def evaluate(
+    *, hz: int = 10, eye_height_mm: int = 450, eye_distance_mm: int = 1000, sigma_mm: int = 1,
+) -> dict:
     """Replay the same seven seconds at a chosen sample rate in a stationary lab."""
     if not 1 <= hz <= 240 or not 1 <= eye_height_mm <= 2000 or not 1 <= eye_distance_mm <= 5000:
         raise ValueError("Use 1–240 Hz, eye height 1–2000 mm and distance 1–5000 mm")
+    if type(sigma_mm) is not int or not 1 <= sigma_mm <= 500:
+        raise ValueError("Use an assumed desk spread of 1–500 mm")
     world = LabDesk()
     data = world._scene()
     model = world._model
@@ -81,12 +96,12 @@ def evaluate(*, hz: int = 10, eye_height_mm: int = 450, eye_distance_mm: int = 1
         return "visible", (u, v)
 
     eye, pixel = visible(lens[0] + eye_distance_mm, 0, eye_height_mm)
-    grid = np.zeros((math.ceil(world.height_mm / _CELL_MM),
-                     math.ceil(world.width_mm / _CELL_MM)), dtype=np.int64)
-    unknown = Counter()
+    view = GazeView("virtual", "game", world.world_epoch, consent_epoch=1)
+    dwell = GazeDwell(math.ceil(world.height_mm / _CELL_MM), math.ceil(world.width_mm / _CELL_MM))
+    dwell.bind(view)
+    seq = now_us = 0
     max_error = None
     trace = []
-    elapsed = sum(ms for ms, _ in _TRACE) / 1000
     for duration_ms, target in _TRACE:
         if target is None:
             reason, uv = "gap", None
@@ -95,22 +110,33 @@ def evaluate(*, hz: int = 10, eye_height_mm: int = 450, eye_distance_mm: int = 1
             on_desk = (0 <= world.x_mm + x < world.width_mm
                        and 0 <= world.y_mm + y < world.height_mm)
             reason, uv = visible(x, y, 0) if on_desk else ("off_desk", None)
-        trace.append({"duration_ms": duration_ms, "target_mm": target,
-                      "visibility": reason, "pixel": uv})
-        if reason != "visible" or eye != "visible":
-            unknown[reason if reason != "visible" else "eye_" + eye] += duration_ms * 1000
-            continue
-        for dt in _durations_us(duration_ms, hz):
+        mass = ()
+        evidence = reason
+        if reason == "visible" and eye != "visible":
+            evidence = "eye_" + eye
+        elif reason == "visible":
             try:
                 point = floor.project(*uv, image_width=width, image_height=height,
                                       camera_sensor_pid=intrinsics.camera_sensor_pid)
             except ProjectionError:
-                unknown["unprojectable"] += dt
-                continue
-            max_error = max(max_error or 0.0, math.hypot(point.x_mm - x, point.y_mm - y))
-            row = math.floor((world.y_mm + point.y_mm) / _CELL_MM)
-            col = math.floor((world.x_mm + point.x_mm) / _CELL_MM)
-            grid[row, col] += dt
+                evidence = "unprojectable"
+            else:
+                max_error = max(max_error or 0.0, math.hypot(point.x_mm - x, point.y_mm - y))
+                rows = _axis_mass(world.y_mm + point.y_mm, world.height_mm, sigma_mm)
+                cols = _axis_mass(world.x_mm + point.x_mm, world.width_mm, sigma_mm)
+                mass = tuple(tuple(r * c for c in cols) for r in rows)
+                evidence = "tracked"
+        for dt in _durations_us(duration_ms, hz):
+            seq += 1
+            frame = GazeFrame(view, seq, now_us, now_us + dt, mass, evidence, 1 if mass else None)
+            now_us += dt
+            if not dwell.observe(frame, now_us=now_us):
+                raise ValueError("Synthetic gaze sample rejected")
+        report = dwell.report(view, now_us=now_us)
+        trace.append({"duration_ms": duration_ms, "target_mm": target,
+                      "visibility": reason, "pixel": uv,
+                      "instantaneous": report.pop("instantaneous"),
+                      "summary": dwell.summary(view, now_us=now_us)})
 
     return {
         "source": "synthetic MuJoCo targets and eye point, no measured gaze",
@@ -122,13 +148,11 @@ def evaluate(*, hz: int = 10, eye_height_mm: int = 450, eye_distance_mm: int = 1
         },
         "eye": {"height_mm": eye_height_mm, "distance_mm": eye_distance_mm,
                 "visibility": eye, "row_px": pixel[1] if pixel else None},
-        "trace": trace, "hz": hz, "elapsed_s": elapsed, "coverage": int(grid.sum()) / 1e6 / elapsed,
-        "unknown_s": sum(unknown.values()) / 1e6,
-        "unknown_by_reason_s": {k: v / 1e6 for k, v in unknown.items()},
+        "trace": trace, "hz": hz, "sigma_mm": sigma_mm,
         "max_projection_error_mm": max_error,
         "desk_grid": {"cell_mm": _CELL_MM, "rows": "+Y from 0", "columns": "+X from 0",
                       "body_origin_mm": [world.x_mm, world.y_mm]},
-        "dwell_s": (grid / 1e6).tolist(),
+        **report,
     }
 
 
@@ -137,6 +161,7 @@ if __name__ == "__main__":
     parser.add_argument("--hz", type=int, default=10)
     parser.add_argument("--eye-height-mm", type=int, default=450)
     parser.add_argument("--eye-distance-mm", type=int, default=1000)
+    parser.add_argument("--sigma-mm", type=int, default=1)
     try:
         print(json.dumps(evaluate(**vars(parser.parse_args())), allow_nan=False))
     except ValueError as error:
