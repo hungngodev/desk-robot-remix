@@ -833,3 +833,357 @@ async def test_mac_menu_same_choice_supersession_keeps_truthful_unsaved_retry(
         assert await _saved_mic(rt) == 0
         assert sent[-1]["op"] == "mic_save" and sent[-1]["retry"] is None
         assert rt.mac_mic == "muted"
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        "none",
+        "already_off",
+        "on_to_off",
+        "stop",
+        "stop_during_motion_off_cap",
+        "approach_after_off",
+    ],
+)
+async def test_motion_off_does_not_retire_nonmotion_native_look(tmp_path, monkeypatch, action):
+    from desk_robot.motion_authority import MAX_PENDING_GENERATIONS_PER_ROBOT
+    from desk_robot.virtual_desk import VirtualDeskHead
+
+    op, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    rid = settings.robots[0].id
+    text = "Please just look at the red keys."
+    new_text = "Tell me a fact about tea."
+    old_reply = "The red key shape is currently visible."
+    new_reply = "Tea leaves come from a plant."
+    entered, release, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    commands, body_commands, synth, acks, cancels = [], [], [], [], []
+    halt_release, halt_entered = asyncio.Event(), asyncio.Event()
+    halt_hold = False
+    pending_controls = []
+    motion_results = []
+    off_reply = "Motion is off; I can still look."
+    wavbytes = BytesIO()
+    pcm = bytes(320)
+    with wave.open(wavbytes, "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", ""))
+        wav.writeframes(pcm)
+
+    async def model(request):
+        payload = json.loads(request.content)
+        if request.url.path == "/v1/audio/speech":
+            synth.append(payload["input"])
+            return httpx.Response(200, content=wavbytes.getvalue())
+        assert request.url.path == "/api/chat"
+        messages = payload["messages"]
+        context = json.loads(next(m["content"] for m in reversed(messages) if m["role"] == "user"))
+        words = context["text"]
+        if words == text:
+            rows = context.get("tool_results") or []
+            if any(row["name"] == "approach" for row in rows):
+                motion_results.extend(row for row in rows if row["name"] == "approach")
+                return httpx.Response(
+                    200,
+                    json={
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "action": "speak",
+                                    "text": off_reply,
+                                }
+                            )
+                        }
+                    },
+                )
+            exchange = messages[-1] if messages[-1]["role"] == "tool" else None
+            if exchange is None and not context.get("tool_results"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "read-red-keys",
+                                    "function": {
+                                        "name": "look",
+                                        "arguments": {"focus": "red keys"},
+                                    },
+                                }
+                            ],
+                        }
+                    },
+                )
+            if exchange is not None:
+                assert exchange["tool_name"] == "look" and "red key" in exchange["content"]
+            else:
+                (look,) = [r for r in context["tool_results"] if r["name"] == "look"]
+                assert (
+                    look["data"]["detected"]
+                    and not look["pickup_authorized"]
+                    and not look["verified_motion"]
+                )
+            entered.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancels.append(words)
+                cancelled.set()
+                raise
+            if action == "approach_after_off":
+                return httpx.Response(
+                    200,
+                    json={
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "old-approach",
+                                    "function": {
+                                        "name": "approach",
+                                        "arguments": {"target": "red keys", "max_steps": 1},
+                                    },
+                                }
+                            ],
+                        }
+                    },
+                )
+            result = {"action": "speak", "text": old_reply, "active_target": "red keys"}
+        elif words == new_text:
+            result = {"action": "speak", "text": new_reply}
+        else:
+            result = {"action": "silence", "text": ""}
+        return httpx.Response(200, json={"message": {"content": json.dumps(result)}})
+
+    app = create_app(settings)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.MockTransport(model),
+            trust_env=False,
+        ) as provider,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app),
+            base_url="http://127.0.0.1",
+            trust_env=False,
+            headers={"Authorization": f"Bearer {op}"},
+        ) as user,
+    ):
+        rt = app.state.runtime
+        speaker = rt.conversation.speaker
+        assert isinstance(rt.coordinator.heads[rid], VirtualDeskHead)
+        rt.conversation.chat.client = speaker.client = provider
+        head = rt.coordinator.heads[rid]
+        original_command = head.command
+
+        async def trace(command):
+            if halt_hold and command == "halt":
+                halt_entered.set()
+                await halt_release.wait()
+            result = await original_command(command)
+            body_commands.append((command, result["ok"]))
+            return result
+
+        monkeypatch.setattr(head, "command", trace)
+
+        async def ack(cmd):
+            assert base64.b64decode(cmd["pcm"]) == pcm
+            await voice.event({"event": "ended", "id": cmd["id"], "played": True})
+
+        def send(cmd):
+            commands.append(cmd)
+            if cmd["op"] == "play":
+                acks.append(asyncio.create_task(ack(cmd)))
+
+        voice = MacVoice(rt, send)
+        voice.attach()
+        epoch = commands[0]["epoch"]
+        await voice.event({"event": "mic", "status": "listening", "epoch": epoch})
+
+        async def event(kind, phrase, **data):
+            await voice.event(dict(event=kind, epoch=epoch, phrase=phrase, **data))
+
+        try:
+            csrf = (
+                (await user.get("/ui"))
+                .raise_for_status()
+                .text.split('name="desk-robot-csrf" content="')[1]
+                .split('"')[0]
+            )
+            path = f"/ui/api/pet/{rid}"
+            headers = {"X-Desk-Robot-UI-CSRF": csrf}
+
+            async def post(suffix, data):
+                response = await user.post(path + suffix, headers=headers, json=data)
+                assert response.is_success, (response.status_code, response.text)
+                return response.json()
+
+            await post("/desk/action", {"action": "reset", "scene": "default"})
+            if action in ("on_to_off", "approach_after_off"):
+                assert (await post("/permissions", {"motion_enabled": True}))["motion_enabled"]
+            assert not rt.coordinator.has_motion_authority(rid) and not rt.coordinator.jobs
+            await event("onset", 1)
+            await event("words", 1, text=text)
+            await asyncio.wait_for(entered.wait(), 2)
+            owned = voice.turn
+            assert owned is not None and not owned.done()
+            assert any(
+                t is owned and meta == (rid, "mac_voice_turn")
+                for t, meta in rt.pet._owned_task_meta.items()
+            )
+            state = rt.virtual_media.status(rid)
+            generation = rt.pet.turn_states[rid].generation
+            before_body = len(body_commands)
+            if action in ("already_off", "on_to_off", "approach_after_off"):
+                response = await post("/permissions", {"motion_enabled": False})
+                assert not response["motion_enabled"]
+            elif action == "stop":
+                (await user.post(f"/v1/robots/{rid}/stop")).raise_for_status()
+            elif action == "stop_during_motion_off_cap":
+                halt_hold = True
+                pending_controls.extend(
+                    asyncio.create_task(post("/permissions", {"motion_enabled": False}))
+                    for _ in range(MAX_PENDING_GENERATIONS_PER_ROBOT)
+                )
+                async with asyncio.timeout(2):
+                    await halt_entered.wait()
+                    while not rt.coordinator._stop_confirmations.pending_limit_reached(rid):
+                        await asyncio.sleep(0.005)
+                # Every motion-only request is a real tracked HALT. A true
+                # STOP at the cap must retire the turn even before any ACK.
+                assert not cancelled.is_set()
+                emergency = asyncio.create_task(user.post(f"/v1/robots/{rid}/stop"))
+                pending_controls.append(emergency)
+                await asyncio.wait_for(cancelled.wait(), 1)
+                assert not emergency.done()
+                after_emergency = rt.pet.turn_states[rid].generation
+                repeat = asyncio.create_task(user.post(f"/v1/robots/{rid}/stop"))
+                pending_controls.append(repeat)
+                async with asyncio.timeout(1):
+                    while rt.coordinator._stop_waiters.get(rid, 0) == 0:
+                        await asyncio.sleep(0.005)
+                assert not repeat.done() and rt.pet.turn_states[rid].generation == after_emergency
+                halt_release.set()
+                all_results = await asyncio.gather(*pending_controls)
+                assert all(not item["motion_enabled"] for item in all_results[:-2])
+                for stopped in all_results[-2:]:
+                    stopped.raise_for_status()
+                assert rt.coordinator._active_stop_by_robot == {}
+            if action != "none":
+                await asyncio.sleep(0.03)
+            after_generation = rt.pet.turn_states[rid].generation
+            after = rt.virtual_media.status(rid)
+            assert (
+                after["mic_epoch"] == state["mic_epoch"]
+                and after["source_epoch"] == state["source_epoch"]
+            )
+            assert after["mic_available"] and after["camera_available"]
+            body_during = body_commands[before_body:]
+            if action != "none":
+                assert any(cmd in ("stop", "halt", "disarm") and ok for cmd, ok in body_during), (
+                    body_during
+                )
+            release.set()
+            try:
+                await asyncio.wait_for(asyncio.shield(owned), 2)
+            except asyncio.CancelledError:
+                pass
+            await asyncio.gather(*acks)
+            old_synth = synth.copy()
+            old_sent = [cmd for cmd in commands if cmd["op"] == "play"]
+            assert not rt.coordinator.jobs and not rt.coordinator.has_motion_authority(rid)
+            assert not rt.world_for(rid).armed
+            # A genuinely fresh native phrase still works Motion OFF; it must
+            # not depend on stale canceled read-only authorization.
+            await event("onset", 2)
+            await event("words", 2, text=new_text)
+            assert voice.turn is not None
+            await asyncio.wait_for(asyncio.shield(voice.turn), 2)
+            await asyncio.gather(*acks)
+            assert synth[-1] == new_reply and speaker.last_playback_receipt_for(rid).confirmed
+            if action in ("stop", "stop_during_motion_off_cap"):
+                assert cancels == [text] and old_synth == [] and old_sent == []
+                assert after_generation > generation
+            else:
+                expected = off_reply if action == "approach_after_off" else old_reply
+                assert not cancels and old_synth == [expected] and len(old_sent) == 1
+                assert after_generation == generation
+            if action == "approach_after_off":
+                (refusal,) = motion_results
+                assert not refusal["ok"] and not refusal["verified_motion"]
+                assert refusal["error"] == "approach_requires_active_motion_and_pose"
+        finally:
+            release.set()
+            halt_release.set()
+            if pending_controls:
+                await asyncio.gather(*pending_controls, return_exceptions=True)
+            await asyncio.gather(*acks, return_exceptions=True)
+            await voice.close()
+
+
+async def test_motion_off_stops_existing_virtual_job_and_expires_permit(tmp_path, monkeypatch):
+    """The separate speech scope never changes actual virtual HALT authority."""
+    from desk_robot.virtual_desk import VirtualDeskHead
+
+    op, _ = _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    app = create_app(settings)
+    drive_entered, release = asyncio.Event(), asyncio.Event()
+    body_commands = []
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app), base_url="http://127.0.0.1", trust_env=False,
+        headers={"Authorization": f"Bearer {op}"},
+    ) as user:
+        rt = app.state.runtime
+        rid = settings.robots[0].id
+        head = rt.coordinator.heads[rid]
+        assert isinstance(head, VirtualDeskHead)
+        actual = head.command
+
+        async def traced(command):
+            result = await actual(command)
+            body_commands.append((command, result["ok"]))
+            if command.startswith("drive "):
+                drive_entered.set()
+                await release.wait()
+            return result
+
+        monkeypatch.setattr(head, "command", traced)
+        page = (await user.get("/ui")).raise_for_status().text
+        csrf = page.split('name="desk-robot-csrf" content="')[1].split('"')[0]
+        path = f"/ui/api/pet/{rid}/permissions"
+        ui_headers = {"X-Desk-Robot-UI-CSRF": csrf}
+        body = f"/v1/robots/{rid}"
+        try:
+            assert (await user.post(
+                path, headers=ui_headers, json={"motion_enabled": True},
+            )).raise_for_status().json()["motion_enabled"]
+            permit = (await user.post(body + "/enable")).raise_for_status().json()
+            assert permit["operator_permit"] and not permit["physical_armed"]
+            result = (await user.post(
+                body + "/move", json={"command": "drive 15 15 100"},
+            )).raise_for_status().json()
+            await asyncio.wait_for(drive_entered.wait(), 2)
+            world = rt.world_for(rid)
+            assert world.motor != (0, 0) and world.armed
+            assert (await user.get(f"/v1/jobs/{result['id']}")).raise_for_status().json()[
+                "state"
+            ] == "running"
+            stopped = (await user.post(
+                path, headers=ui_headers, json={"motion_enabled": False},
+            )).raise_for_status().json()
+            assert not stopped["motion_enabled"]
+            job = (await user.get(f"/v1/jobs/{result['id']}")).raise_for_status().json()
+            assert job["state"] == "cancelled" and job["result"] is None
+            assert world.motor == (0, 0) and not world.armed
+            assert any(cmd == "halt" and acknowledged for cmd, acknowledged in body_commands)
+            assert not rt.coordinator.has_motion_authority(rid)
+            denied = await user.post(body + "/move", json={"command": "drive 15 15 100"})
+            assert denied.status_code == 409
+            assert len(rt.coordinator.jobs) == 1
+        finally:
+            release.set()
