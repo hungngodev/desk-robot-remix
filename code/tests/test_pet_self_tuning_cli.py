@@ -191,6 +191,14 @@ def _exercise_pet_routes(client, store, robot_id, headers):
     assert repeat_del.status_code == 409
 
 
+def test_pet_ideas_rejects_adding_and_dismissing_together():
+    with pytest.raises(SystemExit) as error:
+        cli._build_parser().parse_args([
+            "pet", "ideas", "robot-01", "--add", "Try painting", "--dismiss", "idea-1",
+        ])
+    assert error.value.code == 2
+
+
 @pytest.mark.asyncio
 async def test_pet_cli_edit_preserves_character_path_traversal_and_json():
     seen: list[tuple[str, str, dict | None]] = []
