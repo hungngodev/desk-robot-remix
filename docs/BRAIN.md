@@ -228,8 +228,11 @@ desk-robot pet ideas <robot>
 desk-robot pet habits <robot>
 desk-robot pet forget <robot> <event_id> [<event_id> ...]
 desk-robot pet attention <robot> [--idle-seconds <s>] [--app-switch-count <n>] [--focus-active]
-desk-robot pet constraints <robot> [--backoff-enabled true|false] [--dedup-window-s <s>] [--max-utterance-chars <n>] [--activity-interval-s <s>]
+desk-robot pet constraints <robot>
+desk-robot pet constraints <robot> --expected-revision <revision> [--backoff-enabled true|false] [--dedup-window-s <s>] [--max-utterance-chars <n>] [--activity-interval-s <s>] [--note <text>]
 ```
+
+Read the current revision before editing constraints. The update replaces the full constraint set; omitted options reset to their defaults.
 
 ### Mac Operator, Review, Virtual UI & Tool API routes (`api_pet_routes.py`, `api_virtual_ui.py`)
 
