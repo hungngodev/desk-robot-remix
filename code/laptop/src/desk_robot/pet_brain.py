@@ -20,6 +20,7 @@ from typing import Any
 
 from .brain_arbiter import (
     HEAD_READ_ONLY_RECEIPT_SOURCES,
+    PRIORITY_HUMAN_SPEECH,
     PRIORITY_STOP,
     power_claim_receipts,
     proactive_unverified_action_claim,
@@ -2115,36 +2116,11 @@ async def run_brain_turn(
                 existing.waiter_count -= 1
                 _release_turn_settlement(inflight_map, inflight_key, existing)
 
-    prior_target = turn_state.active_target
-    if turn.role == "human" and turn.is_directed and not evaluate_only and proactive is None:
-        prior_target = turn_state.pending_target or prior_target
-    inherit_target = (
-        turn.active_target is not None or _should_inherit_active_target(turn.text, prior_target)
-    )
-    if turn.turn_generation > 0 and turn.turn_generation == turn_state.generation:
-        start_gen = turn_state.generation
-        active_target = (
-            turn.active_target
-            if turn.active_target is not None
-            else (prior_target if inherit_target else None)
-        )
-    else:
-        snap = turn_state.try_advance(
-            priority=turn.priority,
-            active_target=turn.active_target,
-            preserve_target=inherit_target,
-        )
-        if snap is None:
-            return BrainDecision(
-                action="silence",
-                active_target=turn_state.active_target,
-                turn_generation=turn_state.generation,
-            )
-        start_gen = snap.value
-        active_target = turn.active_target or (prior_target if inherit_target else None)
-    # An older planner may still finish reading after Motion Off, but it
-    # must not acquire a grant from a later OFF/ON toggle.
+    # Capture the original request's motion permission generation before
+    # durable admission yields. A later OFF/ON cannot authorize this request.
     motion_generation = getattr(robot, "motion_toggle_generation", 0)
+    admission_generation = turn_state.generation
+    start_gen: int | None = None
     owned_future: asyncio.Future[BrainDecision] | None = None
     owned_settlement: _TurnSettlement | None = None
     if inflight_key is not None and proactive is None and not evaluate_only:
@@ -2153,7 +2129,7 @@ async def run_brain_turn(
             owned_future.add_done_callback(
                 lambda f: None if f.cancelled() else f.exception()
             )
-            owned_settlement = _TurnSettlement(start_gen, owned_future)
+            owned_settlement = _TurnSettlement(admission_generation, owned_future)
             inflight_map[inflight_key] = owned_settlement
         except RuntimeError:
             owned_future = None
@@ -2168,7 +2144,85 @@ async def run_brain_turn(
     def _source_current() -> bool:
         return _retired_reply() is None
 
+    def _unadmitted(resolved: BrainDecision) -> BrainDecision:
+        if owned_future is not None and not owned_future.done():
+            owned_future.set_result(resolved)
+        return resolved
+
     try:
+        memory = getattr(host, "memory", None)
+        if owned_settlement is not None and memory is not None:
+            stop_generation = host.conversation.stop_generation
+            try:
+                forgotten = await host.conversation._run_tracked_memory_read(
+                    memory.event_replay_fenced, robot_id, explicit_event_id,
+                )
+            except (sqlite3.Error, OSError) as exc:
+                if _source_current():
+                    raise RuntimeError("Local memory unavailable") from exc
+                # A successful exact Forget already settled this provisional
+                # source, independently of the now-failed read result.
+                forgotten = False
+            retired = _retired_reply()
+            if forgotten or retired is not None:
+                blank = retired or BrainDecision(
+                    action="silence", turn_generation=admission_generation,
+                )
+                _store_completed_turn(completed_map, robot_id, explicit_event_id, blank)
+                return _unadmitted(blank)
+            if (
+                host._closed or host_stopped(host, robot_id)
+                or host.conversation.stop_generation != stop_generation
+                or (session_valid is not None and not session_valid())
+                or turn_state.superseded_since(admission_generation, priority=turn.priority)
+            ):
+                blank = BrainDecision(action="silence", turn_generation=turn_state.generation)
+                _store_completed_turn(completed_map, robot_id, explicit_event_id, blank)
+                return _unadmitted(blank)
+
+        prior_target = turn_state.active_target
+        if turn.role == "human" and turn.is_directed and not evaluate_only and proactive is None:
+            prior_target = turn_state.pending_target or prior_target
+        inherit_target = (
+            turn.active_target is not None or _should_inherit_active_target(turn.text, prior_target)
+        )
+        if (
+            turn.turn_generation == 0 and turn.device_session_id is not None
+            and session_valid is not None and turn.role == "human" and turn.is_directed
+            and turn.priority == PRIORITY_HUMAN_SPEECH
+            and proactive is None and not evaluate_only
+        ):
+            # The signed bridge request reserves its reply only after the same
+            # durable source admission as typed turns. Live VAD already owns
+            # positive generations. Preserve the existing signed target rules.
+            snap = turn_state.on_human_speech_onset()
+            start_gen = snap.value
+            active_target = turn.active_target or snap.active_target or (
+                prior_target if inherit_target else None
+            )
+        elif turn.turn_generation > 0 and turn.turn_generation == turn_state.generation:
+            start_gen = turn_state.generation
+            active_target = (
+                turn.active_target
+                if turn.active_target is not None
+                else (prior_target if inherit_target else None)
+            )
+        else:
+            snap = turn_state.try_advance(
+                priority=turn.priority,
+                active_target=turn.active_target,
+                preserve_target=inherit_target,
+            )
+            if snap is None:
+                return _unadmitted(BrainDecision(
+                    action="silence",
+                    active_target=turn_state.active_target,
+                    turn_generation=turn_state.generation,
+                ))
+            start_gen = snap.value
+            active_target = turn.active_target or (prior_target if inherit_target else None)
+        if owned_settlement is not None:
+            owned_settlement.generation = start_gen
         turn_event_id = (
             explicit_event_id
             or (_valid_event_id(proactive.exclude_event_id) if proactive is not None else None)
@@ -3198,7 +3252,8 @@ async def run_brain_turn(
     except BaseException as exc:
         retired = _retired_reply()
         if retired is not None:
-            _cache(retired)
+            # The owner may have retired before any turn was accepted.
+            _store_completed_turn(completed_map, robot_id, explicit_event_id, retired)
         elif completed_effect:
             # The model or delivery may fail after a real tool effect completed.
             # Keep the event settled; a retry must not repeat that effect.
@@ -3215,7 +3270,8 @@ async def run_brain_turn(
                 owned_settlement.future.cancel()
             owned_settlement.owner_finished = True
             _release_turn_settlement(inflight_map, inflight_key, owned_settlement)
-        turn_state.finish(start_gen)
+        if start_gen is not None:
+            turn_state.finish(start_gen)
         if bid_id is not None and not transmitted:
             host.proactive_bids.cancel_neutral(bid_id, reason="not_transmitted")
             host._bid_fences.pop(bid_id, None)

@@ -537,6 +537,7 @@ class TurnState:
         self._priority: int = PRIORITY_INITIATIVE
         self._active_turn_priority: int | None = None
         self._active_turn_gen: int = 0
+        self._last_accepted_generation = [0] * (PRIORITY_INITIATIVE + 1)
         self._inflight: dict[str, asyncio.Task[ToolResult]] = {}
 
     @property
@@ -558,6 +559,13 @@ class TurnState:
             priority=self._priority,
         )
 
+    def superseded_since(self, generation: int, *, priority: int) -> bool:
+        """A later accepted equal/higher-priority edge retires a waiting admission."""
+        return any(
+            accepted > generation
+            for accepted in self._last_accepted_generation[:priority + 1]
+        )
+
     def advance(
         self,
         *,
@@ -570,6 +578,8 @@ class TurnState:
         if priority != PRIORITY_INITIATIVE:
             self.pending_target = None
         self._generation += 1
+        if PRIORITY_STOP <= priority <= PRIORITY_INITIATIVE:
+            self._last_accepted_generation[priority] = self._generation
         self._priority = priority
         self._active_turn_priority = priority
         self._active_turn_gen = self._generation

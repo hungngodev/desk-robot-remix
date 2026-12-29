@@ -105,6 +105,7 @@ async def test_forgotten_source_cannot_recreate_derived_row_after_restart(
     endpoint = "projects" if rooted else kind
     roots = {}
     model_receipts = []
+    model_requests = []
 
     def args(text):
         if endpoint == "projects":
@@ -122,6 +123,7 @@ async def test_forgotten_source_cannot_recreate_derived_row_after_restart(
     def model(request):
         assert request.url.path == "/api/chat" and request.url.host == "127.0.0.1"
         ctx = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        model_requests.append(ctx["text"])
         if ctx.get("tool_results"):
             model_receipts.extend(ctx["tool_results"])
             return _silence()
@@ -157,13 +159,21 @@ async def test_forgotten_source_cannot_recreate_derived_row_after_restart(
         # rooted idea is not authority to create a new event-linked project.
         assert result_id(await turn(keep, keep_text), keep_text) == other
         assert await rows(endpoint) == {other: original[other]}
-        late = _one(await turn(source, old_text))
+        before = len(model_requests), len(model_receipts), rt.pet.turn_states[_ROBOT].generation
+        late = await turn(source, old_text)
+        if sealed:
+            _refused(_one(late), sealed=True)
+            assert _one(late) == model_receipts[-1]
+        else:
+            assert late["action"] == "silence" and not late["text"] and not late["tool_results"]
+            assert before == (
+                len(model_requests), len(model_receipts), rt.pet.turn_states[_ROBOT].generation,
+            )
         current = _one(await turn(fresh, fresh_text))
-        assert current == model_receipts[-1] and late == model_receipts[-2]
+        assert current == model_receipts[-1]
         final = await rows(endpoint)
         _assert_fence(rt, source, fresh, sealed=sealed)
         assert await rows(endpoint, _PEER) == peer_before
-        _refused(late, sealed=sealed)
         if sealed:
             _refused(current, sealed=True)
             assert final == {other: original[other]}
@@ -227,10 +237,12 @@ async def test_forgotten_initiating_event_cannot_mutate_unrelated_existing_row(
     terminal = op in ("retire", "retire_project", "cancel")
     target = None
     model_receipts = []
+    model_requests = []
 
     def model(request):
         assert request.url.path == "/api/chat" and request.url.host == "127.0.0.1"
         ctx = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        model_requests.append(ctx["text"])
         if ctx.get("tool_results"):
             model_receipts.extend(ctx["tool_results"])
             return _silence()
@@ -295,9 +307,17 @@ async def test_forgotten_initiating_event_cannot_mutate_unrelated_existing_row(
 
     async with _session(tmp_path, token, model) as (rt, client, post, turn, rows):
         assert await rows(kind) == before
-        late = await mutate(turn, old, old_text)
+        counts = len(model_requests), len(model_receipts), rt.pet.turn_states[_ROBOT].generation
+        late = await turn(old, old_text)
+        if sealed:
+            _refused(_one(late), sealed=True)
+            assert _one(late) == model_receipts[-1]
+        else:
+            assert late["action"] == "silence" and not late["text"] and not late["tool_results"]
+            assert counts == (
+                len(model_requests), len(model_receipts), rt.pet.turn_states[_ROBOT].generation,
+            )
         after_old = await rows(kind)
-        _refused(late, sealed=sealed)
         assert after_old == before
         current = await mutate(turn, fresh, fresh_text)
         after_fresh = await rows(kind)

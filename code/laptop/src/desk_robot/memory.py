@@ -1943,10 +1943,7 @@ class MemoryStore:
             # DELETE and a delayed remembered event must have ONE order.
             db.execute("BEGIN IMMEDIATE")
             self._require_unsealed_event_write(db)
-            if db.execute(
-                "SELECT 1 FROM deleted_episode_ids WHERE event_id=?",
-                (event_id,),
-            ).fetchone() is not None:
+            if self._source_event_replay_fenced(db, event_id):
                 return False
             cursor = db.execute(
                 """INSERT OR IGNORE INTO memories
@@ -2036,6 +2033,13 @@ class MemoryStore:
         event, source, witnessed, kind, summary, at, score, op_edited = row
         return Memory(robot_id, event, source, bool(witnessed) and kind not in PEER_MEMORY_KINDS,
                       kind, summary, at, score, bool(op_edited))
+
+    def event_replay_fenced(self, robot_id: str, event_id: str) -> bool:
+        """Read an exact retained replay fence, not a proof of freshness after sealing."""
+        if type(event_id) is not str or not _EVENT_ID.fullmatch(event_id):
+            raise ValueError("Invalid memory event ID")
+        with self._connect(robot_id) as db:
+            return self._source_event_replay_fenced(db, event_id)
 
     def witnessed_episode_revision(
         self, robot_id: str, event_id: str,
@@ -2530,13 +2534,16 @@ class MemoryStore:
             )
 
     @staticmethod
+    def _source_event_replay_fenced(db: sqlite3.Connection, event_id: str) -> bool:
+        return db.execute(
+            "SELECT 1 FROM deleted_episode_ids WHERE event_id=?", (event_id,),
+        ).fetchone() is not None
+
+    @classmethod
     def _require_source_event_not_forgotten(
-        db: sqlite3.Connection, source_event_id: str,
+        cls, db: sqlite3.Connection, source_event_id: str,
     ) -> None:
-        if db.execute(
-            "SELECT 1 FROM deleted_episode_ids WHERE event_id=?",
-            (source_event_id,),
-        ).fetchone() is not None:
+        if cls._source_event_replay_fenced(db, source_event_id):
             raise ValueError("Source event was forgotten")
 
     @classmethod

@@ -1252,3 +1252,133 @@ async def test_direct_inspect_rechecks_battery_after_reasoning(tmp_path, delay, 
         assert reply.action == ("silence" if delay else "speak")
     finally:
         await pet.close()
+
+
+@pytest.mark.parametrize('boundary', ['read', 'peer_read'])
+async def test_preseal_motion_generation_survives_only_original_grant(
+    tmp_path, monkeypatch, boundary,
+):
+    from desk_robot.speech_adapters import OllamaChat
+    RID, PEER, QUERY = 'robot-01', 'robot-02', 'blue mug'
+    settings, memory, heads, speaker, conv, pet = _make_pet(tmp_path)
+    entered, release = asyncio.Event(), asyncio.Event()
+    nav, plan, received = [], [], []
+    old_event, new_event = 'held-approach-batch', 'fresh-approach-batch'
+    old_text = 'Recall the blue mug and approach if permitted.'
+    new_text = 'Check the blue mug and approach in this new turn.'
+    robot, peer = settings.robot(RID), settings.robot(PEER)
+    robot.motion_enabled = peer.motion_enabled = True
+    old_motion_generation = robot.motion_toggle_generation
+    peer_motion_generation = peer.motion_toggle_generation
+    assert memory.remember(RID, 'mug-source', 'Blue mug on my desk near the lamp.',
+                           kind='heard_human', source_robot=RID, witnessed=True)
+
+    def planned(rid, **kw):
+        plan.append((rid, kw))
+        return SimpleNamespace(status='planned', reason=None), None, None
+
+    def navigate(rid, **kw):
+        nav.append((rid, kw))
+        return SimpleNamespace(id=f'fixture-job-{len(nav)}', state='queued')
+
+    pet.spatial = SimpleNamespace(
+        states={RID: SimpleNamespace(grid=object(), envelope=object())},
+        plan_navigation=planned,
+    )
+    pet.coordinator = SimpleNamespace(navigate=navigate)
+    actual_read = conv._run_tracked_memory_read
+
+    async def tracked_read(fn, *args, **kwargs):
+        result = await actual_read(fn, *args, **kwargs)
+        if not entered.is_set() and fn == memory.event_replay_fenced and args == (RID, old_event):
+            assert result is False
+            entered.set()
+            await release.wait()
+        return result
+
+    monkeypatch.setattr(conv, '_run_tracked_memory_read', tracked_read)
+
+    async def backend(request):
+        assert request.url.path == '/api/chat'
+        messages = json.loads(request.content)['messages']
+        context = json.loads(next(m['content'] for m in reversed(messages) if m['role'] == 'user'))
+        rows = context.get('tool_results') or []
+        assert context['text'] in (old_text, new_text)
+        if rows:
+            received.append((context['text'], rows))
+            return httpx.Response(
+                200, json={'message': {'content': json.dumps({'action': 'silence'})}},
+            )
+        return httpx.Response(200, json={'message': {'content': '', 'tool_calls': [
+            {'id': 'owned-recall', 'function': {'name': 'recall', 'arguments': {
+                'op': 'search', 'scope': 'memory', 'query': QUERY,
+            }}},
+            {'id': 'motion-request', 'function': {'name': 'approach', 'arguments': {
+                'target': QUERY, 'max_steps': 1,
+            }}},
+        ]}})
+
+    task = None
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(backend), trust_env=False,
+        ) as provider:
+            chat = OllamaChat(settings, provider)
+            conv.chat = chat
+            task = asyncio.create_task(pet.run_brain_turn(RID, InteractionTurn(
+                RID, 0, 'human', old_text, priority=PRIORITY_HUMAN_SPEECH,
+                is_directed=True, source_event_id=old_event,
+            )))
+            await asyncio.wait_for(entered.wait(), 2)
+            assert not nav and not plan
+            generation = pet.turn_states[RID].generation
+            assert generation == 0
+            # Use real per-pet RobotConfig property generation as existing Phase4
+            # fixture does. This is NOT a physical HALT or map calibration test.
+            selected = peer if boundary == 'peer_read' else robot
+            selected.motion_enabled = False
+            selected.motion_enabled = True
+            assert (robot.motion_toggle_generation, peer.motion_toggle_generation) == (
+                (old_motion_generation, peer_motion_generation + 2)
+                if boundary == 'peer_read' else (old_motion_generation + 2, peer_motion_generation)
+            )
+            assert pet.turn_states[RID].generation == generation
+            release.set()
+            result = await asyncio.wait_for(task, 3)
+            first = tuple(result.tool_results)
+            assert list(first) == received[0][1]
+            assert [r['name'] for r in first] == ['recall', 'approach']
+            assert first[0]['ok'] and any(
+                m['event_id'] == 'mug-source' for m in first[0]['data']['memories']
+            )
+            old_receipt = first[1]
+            old_nav = tuple(nav)
+            old_plans = tuple(plan)
+            # Distinct genuine new accepted turn captures current grant and can
+            # queue only the inert route fixture, preserving source-read receipt.
+            fresh = await pet.run_brain_turn(RID, InteractionTurn(
+                RID, 0, 'human', new_text, priority=PRIORITY_HUMAN_SPEECH,
+                is_directed=True, source_event_id=new_event,
+            ))
+            assert list(fresh.tool_results) == received[1][1]
+            assert fresh.tool_results[0]['ok'] and fresh.tool_results[1]['status'] == 'queued'
+            assert fresh.tool_results[1]['data']['job_id'] == f'fixture-job-{len(nav)}'
+            assert not fresh.tool_results[1]['verified_motion']
+            assert not fresh.tool_results[1]['pickup_authorized']
+            assert all(rid == RID and kw['max_steps'] == 1 for rid, kw in nav)
+            if boundary == 'peer_read':
+                assert old_receipt['ok'] and old_receipt['status'] == 'queued'
+                assert len(old_nav) == len(old_plans) == 1 and len(nav) == 2
+            else:
+                assert not old_receipt['ok']
+                assert (
+                    old_receipt['error'] == 'approach_requires_active_motion_and_pose'
+                ), old_receipt
+                assert not old_receipt['verified_motion'] and not old_receipt['pickup_authorized']
+                assert old_nav == old_plans == () and len(nav) == 1
+    finally:
+        release.set()
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await pet.close()
