@@ -102,7 +102,7 @@ async def test_completed_simulated_reply_preserves_feedback_learning(
         assert result.status_code == 200 and result.json()["action"] == "speak"
         assert speaker.spoken == [(_RID, "I can help with that.")]
         [row] = [r for r in rt.memory.list_outcomes(_RID) if r.event_id == event_id]
-        assert row.outcome == "spoken"
+        assert row.outcome == "spoken_confirmed"
         payload = {"event_id": event_id, "feedback": feedback}
         if select_outcome:
             payload["outcome_id"] = row.id
@@ -122,8 +122,12 @@ async def test_feedback_requires_selected_effect_but_keeps_operator_annotation(f
         displayed = mem.record_outcome(
             _RID, event_id=ev, cue="Expression", chosen_action="express", outcome="displayed",
         )
+        submitted = mem.record_outcome(
+            _RID, event_id=ev, cue="Sent speech", chosen_action="speak", outcome="spoken",
+        )
         other = mem.record_outcome(
-            "robot-02", event_id=ev, cue="Speech", chosen_action="speak", outcome="spoken",
+            "robot-02", event_id=ev, cue="Speech", chosen_action="speak",
+            outcome="spoken_confirmed",
         )
 
         async def submit(outcome_id=None, feedback="Helpful"):
@@ -144,6 +148,9 @@ async def test_feedback_requires_selected_effect_but_keeps_operator_annotation(f
         assert mem.get_outcome(_RID, muted.id).feedback == "Helpful"
         assert mem.get_outcome(_RID, displayed.id).feedback is None
         assert _signal(mem) is None
+        assert (await submit(submitted.id)).json()["updated"] == 1
+        assert mem.get_outcome(_RID, submitted.id).feedback == "Helpful"
+        assert _signal(mem) is None
         assert (await submit(displayed.id, "Not helpful")).json()["updated"] == 1
         assert mem.get_outcome(_RID, muted.id).feedback == "Helpful"
         assert mem.get_outcome(_RID, displayed.id).feedback == "Not helpful"
@@ -161,7 +168,7 @@ async def test_retired_outcome_is_neither_annotated_nor_learned(
         mem = rt.memory
         now = time.time()
         row = mem.record_outcome(
-            _RID, event_id=ev, cue="Speech", chosen_action="speak", outcome="spoken",
+            _RID, event_id=ev, cue="Speech", chosen_action="speak", outcome="spoken_confirmed",
             now=now - 8 * 86400 if retired == "expired" else now,
         )
         if retired == "forgotten":
@@ -189,7 +196,7 @@ def test_forgetting_feedback_retires_habit(feedback_app, monkeypatch, route, exp
             source_robot=_RID, witnessed=True,
         )
         outcome = store.record_outcome(
-            _RID, event_id=event_id, chosen_action="speak", outcome="spoken", cue="hello",
+            _RID, event_id=event_id, chosen_action="speak", outcome="spoken_confirmed", cue="hello",
         )
         payload = {"event_id": event_id, "feedback": "thanks!"}
         if explicit:
@@ -248,7 +255,8 @@ def test_forget_preserves_replacement_feedback_habit(feedback_app, manual):
         store = app.state.runtime.memory
         for event_id in [event_a, event_b]:
             store.record_outcome(
-                _RID, event_id=event_id, chosen_action="speak", outcome="spoken", cue="hello",
+                _RID, event_id=event_id, chosen_action="speak",
+                outcome="spoken_confirmed", cue="hello",
             )
             response = client.post(
                 f"{_PET}/feedback", headers=headers,
@@ -301,7 +309,7 @@ async def test_sealed_episode_store_rejects_feedback_after_forget(
             )
             rows[robot_id, event_id] = mem.record_outcome(
                 robot_id, event_id=event_id, cue="helpful response",
-                chosen_action="speak", outcome="spoken",
+                chosen_action="speak", outcome="spoken_confirmed",
             )
 
         async def feedback(robot_id, event_id, text="Helpful"):
@@ -365,7 +373,7 @@ def test_confirmed_style_and_record_share_the_same_event_transaction(tmp_path):
     store = MemoryStore(tmp_path / "memory", [_RID])
     recorded = store.record_outcome(
         _RID, event_id="confirmed-a", cue="human:directed", chosen_action="speak",
-        outcome="spoken", confirmed_style_role="human",
+        outcome="spoken_confirmed", confirmed_style_role="human",
     )
     prior = store.list_habits(_RID)
     assert len(prior) == 1 and prior[0].updated_at == recorded.created_at
@@ -373,7 +381,7 @@ def test_confirmed_style_and_record_share_the_same_event_transaction(tmp_path):
     with pytest.raises(sqlite3.IntegrityError):
         store.record_outcome(
             _RID, event_id="refused-b", cue="observation:event", chosen_action="speak",
-            outcome="spoken", confirmed_style_role="observation", outcome_id=recorded.id,
+            outcome="spoken_confirmed", confirmed_style_role="observation", outcome_id=recorded.id,
         )
     assert store.list_habits(_RID) == prior
     assert store.list_outcomes(_RID) == [recorded]
@@ -382,13 +390,13 @@ def test_confirmed_style_and_record_share_the_same_event_transaction(tmp_path):
     with pytest.raises(ValueError, match="Event was forgotten"):
         store.record_outcome(
             _RID, event_id="forgotten-c", cue="human:directed", chosen_action="speak",
-            outcome="spoken", confirmed_style_role="human",
+            outcome="spoken_confirmed", confirmed_style_role="human",
         )
     assert store.list_habits(_RID) == prior
     # Eventless check-in diagnostics are valid, but cannot authorize learning.
     with pytest.raises(ValueError, match="Confirmed response style"):
         store.record_outcome(
-            _RID, cue="checkin", chosen_action="speak", outcome="spoken",
+            _RID, cue="checkin", chosen_action="speak", outcome="spoken_confirmed",
             confirmed_style_role="human",
         )
     assert store.list_habits(_RID) == prior
@@ -411,7 +419,7 @@ def test_old_habit_database_can_learn_and_forget_after_upgrade(tmp_path):
         )
     upgraded = MemoryStore(root, [_RID])
     upgraded.record_outcome(
-        _RID, event_id="note", chosen_action="speak", outcome="spoken", cue="hi",
+        _RID, event_id="note", chosen_action="speak", outcome="spoken_confirmed", cue="hi",
     )
     upgraded.attach_outcome_feedback(_RID, event_id="note", feedback="helpful")
     assert _signal(upgraded) == {"signal": "positive", "event_id": "note"}

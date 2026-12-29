@@ -241,7 +241,7 @@ async def test_current_mac_voice_synthesis_failure_vs_voluntary_silence(
             assert speaker.last_playback_confirmed_for(rid)
             assert len(speaker.spoken) == 1 and relevant_warnings() == []
             outcomes = {r.event_id:r for r in rt.memory.list_outcomes(rid)}
-            assert outcomes[f"mac_{voice.owner}_4"].outcome == "spoken"
+            assert outcomes[f"mac_{voice.owner}_4"].outcome == "spoken_confirmed"
             assert len([c for c in commands if c["op"] == "play"]) == 1
             assert len(requests) == 6 and requests[-1] == (
                 "synthesis", settings.robots[0].voice,
@@ -459,7 +459,8 @@ async def test_native_outcome_style_requires_exact_confirmed_event(tmp_path, mon
                 await finish(clip_a)
                 before = style()
                 assert before is not None and before.source == "confirmed_outcome"
-                assert len(outcomes(first)) == 1 and outcomes(first)[0].outcome == "spoken"
+                assert len(outcomes(first)) == 1
+                assert outcomes(first)[0].outcome == "spoken_confirmed"
                 clip_b = await begin(second)
                 assert clip_a["id"] != clip_b["id"]
                 if case == "reset":
@@ -473,7 +474,10 @@ async def test_native_outcome_style_requires_exact_confirmed_event(tmp_path, mon
                     ))
                     await manual()
                 await finish(clip_b, confirmed=case != "positive_then_negative")
-                assert len(outcomes(second)) == 1 and outcomes(second)[0].outcome == "spoken"
+                assert len(outcomes(second)) == 1
+                assert outcomes(second)[0].outcome == (
+                    "spoken" if case == "positive_then_negative" else "spoken_confirmed"
+                )
                 if case == "positive_then_negative":
                     assert style() == before
                     await post(path + "/forget", {"event_ids": [second]})

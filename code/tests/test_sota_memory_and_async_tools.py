@@ -252,7 +252,8 @@ async def test_forgetting_feedback_retires_only_its_semantic_support(
                 observed_at=time.time(), confidence=.9,
             )
             memory.record_outcome(
-                robot, event_id=event_id, cue="directed", chosen_action="speak", outcome="spoken",
+                robot, event_id=event_id, cue="directed", chosen_action="speak",
+                outcome="spoken_confirmed",
             )
             assert await feedback(event_id) == 1
         initial = {first_key: ("Helpful", 2 if collision == "same_value" else 1)}
@@ -314,7 +315,8 @@ async def test_deferred_feedback_consolidation_rechecks_source_admission(
                 observed_at=time.time(), confidence=.9,
             )
         selected = memory.record_outcome(
-            robot, event_id=target, cue="directed", chosen_action="speak", outcome="spoken",
+            robot, event_id=target, cue="directed", chosen_action="speak",
+            outcome="spoken_confirmed",
         )
         entered, release = threading.Event(), threading.Event()
         original = api_pet_routes.record_feedback_fact

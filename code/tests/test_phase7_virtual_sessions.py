@@ -771,7 +771,7 @@ async def test_s05_memory_lifetimes_feedback_habit_reset_and_scoped_review(tmp_p
         )
         out1 = mem.record_outcome(
             "robot-01", revision=rev1.revision, event_id="ev_s05_o",
-            cue="outcome_one_cue", chosen_action="speak", outcome="spoken", now=now,
+            cue="outcome_one_cue", chosen_action="speak", outcome="spoken_confirmed", now=now,
         )
         out2 = mem.record_outcome(
             "robot-01", revision=rev1.revision, event_id="ev_s05_o",
