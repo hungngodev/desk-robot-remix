@@ -27,6 +27,7 @@ from datetime import datetime, timedelta, tzinfo
 from difflib import SequenceMatcher
 from functools import wraps
 from pathlib import Path
+from threading import Lock
 from typing import Literal
 
 from .fleet_identity import valid_unique_robot_ids
@@ -3087,23 +3088,56 @@ class MemoryStore:
             (ts, intent_id, attempt_id),
         )
 
-    def record_standing_intent_checkin(
-        self, intent_id: str, *, now: float | None = None,
-    ) -> bool:
-        self._validate_entity_id(intent_id, "standing intent ID")
+    def reserve_standing_intent_checkin(
+        self, intent: StandingIntent, *, now: float | None = None,
+    ) -> Callable[[float], Callable[[], bool] | None] | None:
+        """Spend one check-in; return a one-shot off-loop refund for definitely-unsent speech."""
+        robot_id = self._require_robot(intent.robot_id)
+        intent_id = self._validate_entity_id(intent.id, "standing intent ID")
+        if intent.attempt_id is None:
+            return None
+        attempt_id = self._validate_entity_id(intent.attempt_id, "attempt ID")
         ts = self._coerce_now(now)
-        robot_id = self._find_robot_for_row("standing_intents", intent_id)
-        if robot_id is None:
-            return False
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
-            cursor = db.execute(
+            reserved = db.execute(
                 """UPDATE standing_intents
-                      SET checkin_count = checkin_count + 1, updated_at = ?
-                    WHERE id=? AND state='ambiguous' AND checkin_count = 0""",
-                (ts, intent_id),
-            )
-            return cursor.rowcount == 1
+                      SET checkin_count=1, updated_at=?
+                    WHERE robot_id=? AND id=? AND state='ambiguous' AND attempt_id=?
+                      AND updated_at=? AND deadline_at IS ? AND checkin_count=0""",
+                (ts, robot_id, intent_id, attempt_id, intent.updated_at, intent.deadline_at),
+            ).rowcount == 1
+        if not reserved:
+            return None
+
+        # No other real owner resets this ambiguous attempt's count. Consume
+        # the capability before doing I/O, even on a miss or uncertain commit.
+        # A later reservation may have the same wall timestamp; it cannot reuse
+        # this receipt, nor can a failed/refused refund retry against it.
+        refund_once = Lock()
+
+        def take_refund(refunded_at: float) -> Callable[[], bool] | None:
+            if not refund_once.acquire(blocking=False):
+                return None
+            refund_ts = self._coerce_now(refunded_at)
+            write_once = Lock()
+
+            def refund() -> bool:
+                if not write_once.acquire(blocking=False):
+                    return False
+                with self._connect(robot_id) as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    return db.execute(
+                        """UPDATE standing_intents
+                              SET checkin_count=0, updated_at=?
+                            WHERE robot_id=? AND id=? AND state='ambiguous' AND attempt_id=?
+                              AND updated_at=? AND deadline_at IS ? AND checkin_count=1""",
+                        (refund_ts, robot_id, intent_id, attempt_id, ts, intent.deadline_at),
+                    ).rowcount == 1
+
+            return refund
+
+        return take_refund
 
     def update_standing_intent(
         self,
