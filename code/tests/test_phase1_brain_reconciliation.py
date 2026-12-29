@@ -21,7 +21,6 @@ from desk_robot.memory import Memory, MemoryStore
 from desk_robot.pet import PetController
 from desk_robot.pet_brain import (
     build_active_tool_registry,
-    match_and_deliver_standing_intents,
 )
 from desk_robot.proactive_brain import (
     BrainDecision,
@@ -35,6 +34,7 @@ from desk_robot.speech_adapters import KokoroHeadSpeaker, ModelDecisionError
 from desk_robot.vision import SceneChange
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from standing_cue_fixture import match_stored_standing_cue
 from test_spatial_runtime_integration import SpatialHead, _seed_safe_grid
 
 
@@ -490,17 +490,17 @@ async def test_standing_intent_rejects_negated_and_virtual_cues(tmp_path):
             "The red keys are missing",
             "I can\u2019t see the red keys",
         ):
-            assert await match_and_deliver_standing_intents(pet, "robot-01", negated) == []
+            assert await match_stored_standing_cue(pet, "robot-01", negated) == []
         assert memory.get_standing_intent(intent.id).state == "armed"
 
         # Virtual sighting must not trigger a real observation reminder.
-        assert await match_and_deliver_standing_intents(
+        assert await match_stored_standing_cue(
             pet, "robot-01", "red keys on desk", cue_source="virtual",
         ) == []
         assert memory.get_standing_intent(intent.id).state == "armed"
 
         # Real positive sighting delivers normally.
-        assert await match_and_deliver_standing_intents(
+        assert await match_stored_standing_cue(
             pet, "robot-01", "red keys on desk",
         ) == [intent.id]
         assert memory.get_standing_intent(intent.id).state == "delivered"

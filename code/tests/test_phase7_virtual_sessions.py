@@ -36,7 +36,6 @@ from desk_robot.memory import MemoryStore
 from desk_robot.pet import PetController
 from desk_robot.pet_brain import (
     build_working_context,
-    match_and_deliver_standing_intents,
 )
 from desk_robot.proactive_brain import (
     BrainDecision,
@@ -63,6 +62,7 @@ from desk_robot.virtual_desk import (
     VirtualDeskWorld,
 )
 from desk_robot.virtual_mcp_head import VirtualMcpHead
+from standing_cue_fixture import match_stored_standing_cue, seed_witness
 from test_memory_tombstone_budget import read_fence
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -836,17 +836,17 @@ async def test_s06_delivery_evidence_gating_ambiguous_and_retired_receipt(tmp_pa
         )
 
         # Virtual sighting and negated sighting never advance a real reminder.
-        assert await match_and_deliver_standing_intents(
+        assert await match_stored_standing_cue(
             pet, "robot-01", "red keys", cue_source="virtual",
         ) == []
-        assert await match_and_deliver_standing_intents(
+        assert await match_stored_standing_cue(
             pet, "robot-01", "no red keys on the desk",
         ) == []
         assert memory.get_standing_intent(rem.id).state == "armed"
 
         # Unconfirmed playback -> NOT delivered, marked ambiguous with at most 1 check-in allowed.
         spk._confirm_playback = False
-        first_try = await match_and_deliver_standing_intents(
+        first_try = await match_stored_standing_cue(
             pet, "robot-01", "I see the red keys by the monitor",
         )
         assert first_try == []
@@ -861,7 +861,7 @@ async def test_s06_delivery_evidence_gating_ambiguous_and_retired_receipt(tmp_pa
             source_event_id="ev_s06_rem2", scope="private",
         )
         spk._confirm_playback = True
-        done = await match_and_deliver_standing_intents(
+        done = await match_stored_standing_cue(
             pet, "robot-01", "I see the blue mug on the shelf",
         )
         assert done == [rem2.id]
@@ -911,12 +911,13 @@ async def test_s06_reminder_eligibility_uses_virtual_autostart_safety_status(
 
         intent = rt.memory.create_standing_intent(rid, "virtual", "blue keys", "Pack the keys.")
         if operation == "checkin":
-            claimed = rt.memory.claim_standing_intent(intent, "first_attempt")
+            source = seed_witness(rt.memory, rid, "blue keys on the mat")
+            claimed = rt.memory.claim_standing_intent(intent, "first_attempt", source=source)
             assert claimed is not None
             assert rt.memory.mark_standing_intent_ambiguous(claimed)
             reported = await rt.pet.check_ambiguous_standing_intents(rid)
         else:
-            reported = await match_and_deliver_standing_intents(
+            reported = await match_stored_standing_cue(
                 rt.pet, rid, "blue keys on the mat", cue_source="virtual",
             )
 
@@ -1736,7 +1737,7 @@ async def test_s15_recovery_repeatability_and_verify_system_contract(tmp_path):
 
         pet.conversation.chat = SimulatedChat()
         spk._confirm_playback = True
-        assert await match_and_deliver_standing_intents(
+        assert await match_stored_standing_cue(
             pet, "robot-01", "I see the notebook on the desk",
         ) == [rem.id]
         assert memory.get_standing_intent(rem.id).state == "delivered"
@@ -1845,7 +1846,7 @@ async def test_failed_virtual_synthesis_preserves_pending_reminder(tmp_path):
                 "robot-01", "observation", "notebook", "Grab notebook",
                 source_event_id="ev_unavailable",
             )
-            assert await match_and_deliver_standing_intents(
+            assert await match_stored_standing_cue(
                 pet, "robot-01", "I see the notebook",
             ) == []
             assert memory.get_standing_intent(reminder.id).state == "armed"

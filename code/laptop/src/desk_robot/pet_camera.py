@@ -135,6 +135,8 @@ class CameraObserverHost(Protocol):
         camera_episode_id: str | None = None,
         camera_region_key: str = "",
         person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None = None,
+        observation_event_id: str | None = None,
+        source_head: object | None = None,
     ) -> bool: ...
     def _schedule_face_cue(
         self, robot_id: str, make_coro: Callable[[], Coroutine[Any, Any, None]],
@@ -169,6 +171,7 @@ async def observe_camera_loop(
 
     while state.enabled and state.generation == generation and not host._closed:
         try:
+            source_head = host.heads.get(robot_id)
             hub_generation = host._sync_visual_generation(robot_id)
             camera_consent_generation = host.settings.camera_consent_generation
             scheduled_quiet = host._quiet_hours_active()
@@ -555,6 +558,7 @@ async def observe_camera_loop(
                             camera_episode_id=episode_id,
                             camera_region_key=camera_region_key,
                             person_cue_fallback=person_cue,
+                            observation_event_id=episode_id, source_head=source_head,
                         )
                         if person_cue is not None and not started_proactive:
                             host._schedule_face_cue(robot_id, person_cue)

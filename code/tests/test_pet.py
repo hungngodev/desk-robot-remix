@@ -5854,7 +5854,7 @@ async def test_touch_persistence_cannot_renew_initiative_receipt(
     async def delayed_store(*args, **kwargs):
         entered.set()
         await release.wait()
-        await store(*args, **kwargs)
+        return await store(*args, **kwargs)
 
     monkeypatch.setattr(pet, "_store_observation", delayed_store)
     description = "Someone deliberately tapped my head"
@@ -6064,7 +6064,7 @@ async def test_body_batch_revokes_motion_before_optional_storage(
             await release.wait()
             if store_error is not None:
                 raise store_error("fixture storage unavailable")
-        await store(robot_id, change, **kwargs)
+        return await store(robot_id, change, **kwargs)
 
     monkeypatch.setattr(pet, "_store_observation", blocked_store)
     await pet._touch_from_body("robot-01", 9)
@@ -6261,7 +6261,7 @@ async def test_body_batch_preserves_receipt_across_memory_and_human_turn(
         if change.kind == "petting_zone":
             entered.set()
             await release.wait()
-        await store(robot_id, change, **kwargs)
+        return await store(robot_id, change, **kwargs)
 
     monkeypatch.setattr(pet, "_store_observation", delayed_store)
     await pet._touch_from_body("robot-01", 9)
@@ -12532,6 +12532,7 @@ async def test_aux_habituation_uses_original_receipt_pair(
             await pet._dispatch_aux_changes(
                 robot, state.generation, [change], clock[0] - delay, None,
                 received_continuous_at=clock[1] - delay if paired else None,
+                source_head=None, source_boot=state.last_aux_boot_id,
             )
         assert state.events == 2
         pet.voice_monitor_ready = True
@@ -12590,7 +12591,7 @@ async def test_aux_dispatch_allows_speech_and_motion_preflight_to_progress(
     monkeypatch.setattr(pet, "_store_observation", blocked_store)
     task = asyncio.create_task(pet._dispatch_aux_changes(
         "robot-01", 94, [SceneChange("battery_low", "My fuel gauge reports low charge", 1.0)],
-        time.monotonic(), True,
+        time.monotonic(), True, source_head=None, source_boot=state.last_aux_boot_id,
     ))
     try:
         await wait_for(motion_started.is_set)

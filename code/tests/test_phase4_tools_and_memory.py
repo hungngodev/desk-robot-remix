@@ -22,7 +22,6 @@ from desk_robot.pet import PetController
 from desk_robot.pet_brain import (
     _load_local_active_ideas,
     build_working_context,
-    match_and_deliver_standing_intents,
 )
 from desk_robot.proactive_brain import (
     ACTIVE_TOOLS,
@@ -41,6 +40,7 @@ from desk_robot.simulator import (
     SimulatedSpeaker,
 )
 from desk_robot.virtual_mcp_head import VirtualMcpHead
+from standing_cue_fixture import match_stored_standing_cue
 
 
 def _make_settings(
@@ -593,7 +593,7 @@ async def test_reminder_idempotent_across_restart_and_cancel_never_resurrects(tm
     _, _, _, _, _, pet = _make_pet(tmp_path)
     try:
         pet.memory = store2
-        assert await match_and_deliver_standing_intents(pet, "robot-01", "No red keys here") == []
+        assert await match_stored_standing_cue(pet, "robot-01", "No red keys here") == []
         assert store2.get_standing_intent(r2.id).state == "armed"
     finally:
         await pet.close()

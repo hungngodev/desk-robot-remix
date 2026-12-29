@@ -350,8 +350,9 @@ async def test_current_tap_excluded_from_own_proactive_recall(tmp_path):
     pet = PetController(settings, {}, conv, mem, SimulatedScene())
     try:
         tap = SceneChange("touch_tap", "Someone has tapped me", 1.0)
-        assert await pet._persist_body_observation(robot, tap) is True
-        exclude_id = pet._stored_change_event_ids[(robot, id(tap))]
+        exclude_id = await pet._persist_body_observation(robot, tap)
+        assert exclude_id is not None
+        assert exclude_id == pet._stored_change_event_ids[(robot, id(tap))]
 
         receipt = await proactive_memory_recall_receipt(
             pet, robot, tap.description, exclude_event_id=exclude_id,

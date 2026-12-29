@@ -84,10 +84,11 @@ def _create_memory_mutation_runner(settings: Settings, *, admission_getter=None)
     # One owned task spans reservation, mutation and prompt invalidation.
     # A disconnected request must not leave a committed reservation without
     # its corresponding privacy edit. Keep a strong reference until completion.
-    pending_mutations: set[asyncio.Task] = set()
+    pending_mutations: dict[asyncio.Task, tuple[str, str | None]] = {}
 
     async def apply_mutation(reserve, mutate, robot_id, *args, invalidate,
-                             always_invalidate=False):
+                             always_invalidate=False, episode_id=None,
+                             retire_source=None):
         def storage_call(operation, **kwargs):
             try:
                 return operation(robot_id, *args, **kwargs)
@@ -120,6 +121,10 @@ def _create_memory_mutation_runner(settings: Settings, *, admission_getter=None)
                             {"mutation_generation": storage_call(reserve)}
                             if reserve is not None else {}
                         )
+                        if retire_source is not None:
+                            # Reservation advances the source revision even
+                            # when the following edit is a textual no-op.
+                            loop.call_soon_threadsafe(retire_source)
                         loop.call_soon_threadsafe(release_reservation)
                         outcome.append(storage_call(mutate, **mutation_args))
                     except BaseException as exc:
@@ -151,6 +156,8 @@ def _create_memory_mutation_runner(settings: Settings, *, admission_getter=None)
                         {"mutation_generation": await asyncio.to_thread(storage_call, reserve)}
                         if reserve is not None else {}
                     )
+                    if retire_source is not None:
+                        retire_source()
                 changed = await asyncio.to_thread(storage_call, mutate, **mutation_args)
             if changed or always_invalidate:
                 invalidate()
@@ -165,10 +172,10 @@ def _create_memory_mutation_runner(settings: Settings, *, admission_getter=None)
             in_flight_robots[robot_id] -= 1
             operation.close()
             raise
-        pending_mutations.add(worker)
+        pending_mutations[worker] = (robot_id, episode_id)
 
         def finished(done):
-            pending_mutations.discard(done)
+            pending_mutations.pop(done, None)
             in_flight_robots[robot_id] -= 1
             if not done.cancelled():
                 done.exception()
@@ -184,7 +191,9 @@ def _create_memory_mutation_runner(settings: Settings, *, admission_getter=None)
             worker.add_done_callback(report_detached_failure)
             raise
 
-    def has_pending(robot_id: str | None = None) -> bool:
+    def has_pending(robot_id: str | None = None, episode_id: str | None = None) -> bool:
+        if episode_id is not None:
+            return (robot_id, episode_id) in pending_mutations.values()
         if robot_id is not None:
             return in_flight_robots.get(robot_id, 0) > 0
         return bool(pending_mutations) or any(v > 0 for v in in_flight_robots.values())
@@ -210,6 +219,13 @@ def _invalidate_private_prompt(app: FastAPI, robot_id: str) -> None:
     discard = getattr(hub, "discard_memory_tools", None)
     if callable(discard):
         discard(robot_id)
+
+
+def _retire_standing_source(app: FastAPI, robot_id: str, event_id: str) -> None:
+    pet = getattr(app.state.runtime, "pet", None)
+    retire = getattr(pet, "discard_standing_episode", None)
+    if callable(retire):
+        retire(robot_id, event_id)
 
 
 def _retract_live_episode(app: FastAPI, robot_id: str, event_id: str) -> None:
@@ -363,6 +379,8 @@ def _register_episode_memory_routes(app: FastAPI, settings: Settings, operator, 
                 app.state.runtime.memory.correct_episode,
                 robot_id, event_id, request.summary,
                 invalidate=lambda: _retract_live_episode(app, robot_id, event_id),
+                episode_id=event_id,
+                retire_source=lambda: _retire_standing_source(app, robot_id, event_id),
             )
         return {
             "robot_id": robot_id,
@@ -389,7 +407,8 @@ def _register_episode_memory_routes(app: FastAPI, settings: Settings, operator, 
                 app.state.runtime.memory.reserve_episode_mutation,
                 app.state.runtime.memory.forget_episode, robot_id, event_id,
                 invalidate=invalidate,
-                always_invalidate=True,
+                always_invalidate=True, episode_id=event_id,
+                retire_source=lambda: _retire_standing_source(app, robot_id, event_id),
             )
         return {"robot_id": robot_id, "event_id": event_id,
                 "removed": removed, "local_only": True}

@@ -29,6 +29,7 @@ from .config import is_local_endpoint, mac_local_hhmm
 from .conversation import parse_timed_quiet_duration_s
 from .expression_policy import ExpressionStyle, model_mood_event
 from .memory import (
+    StandingIntent,
     voice_recall_local_window,
     voice_recall_scope,
 )
@@ -2974,50 +2975,57 @@ async def run_brain_turn(
             host._bid_fences.pop(bid_id, None)
 
 
+@dataclass(frozen=True, slots=True)
+class StandingCue:
+    """One newly persisted observation and its original in-process source owner."""
+
+    event_id: str
+    summary: str
+    source: str | None
+    received_at: float
+    received_continuous_at: float | None
+    generation: int
+    source_current: Callable[[], bool]
+
+
+def matching_standing_intents(
+    cue: StandingCue, armed: Sequence[StandingIntent],
+) -> tuple[StandingIntent, ...]:
+    tokens = intent_tokens(cue.summary)
+    return tuple(
+        intent for intent in armed
+        if _cue_allows_standing_intent(
+            cue.summary, cue_source=cue.source, intent_trigger_kind=intent.trigger_kind,
+        )
+        and (query := intent_tokens(intent.trigger_query))
+        and query.issubset(tokens)
+    )
+
+
 def maybe_schedule_standing_intent_match(
-    host: Any,
-    robot_id: str,
-    cue_text: str,
-    *,
-    event_id: str | None = None,
-    cue_source: str | None = None,
+    host: Any, robot_id: str, cue: StandingCue,
 ) -> None:
     if host._closed or host.memory is None:
         return
     list_fn = getattr(host.memory, "list_standing_intents", None)
     if not callable(list_fn):
         return
-    cue_tokens = intent_tokens(cue_text)
-    if not cue_tokens:
-        return
     try:
-        armed = list_fn(robot_id, states=("armed",))
+        matched = matching_standing_intents(cue, list_fn(robot_id, states=("armed",)))
     except Exception:
         return
-    matched = any(
-        _cue_allows_standing_intent(
-            cue_text, cue_source=cue_source, intent_trigger_kind=it.trigger_kind,
-        )
-        and (q := intent_tokens(it.trigger_query))
-        and q.issubset(cue_tokens)
-        for it in armed
-    )
     if not matched:
         return
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return
-    task = loop.create_task(
-        host._match_and_deliver_standing_intents(
-            robot_id, cue_text, event_id=event_id, cue_source=cue_source,
-        )
-    )
+    task = loop.create_task(host._match_and_deliver_standing_intents(robot_id, cue, matched))
     host._register_owned_task(
         task,
         robot_id=robot_id,
         kind="standing_intent",
-        generation=host.states[robot_id].generation,
+        generation=cue.generation,
         record_errors=False,
     )
 
@@ -3042,96 +3050,156 @@ def _standing_intent_blocked(
 
 
 async def match_and_deliver_standing_intents(
-    host: Any,
-    robot_id: str,
-    cue_text: str,
-    *,
-    event_id: str | None = None,
-    cue_source: str | None = None,
-    now: float | None = None,
+    host: Any, robot_id: str, cue: StandingCue, matched: tuple[StandingIntent, ...],
+    *, now: float | None = None,
 ) -> list[str]:
-    """Match armed standing intents against a fresh cue and deliver via atomic CAS."""
+    """Claim the matched reminder and exact retained source before possible handoff."""
     if host._closed or robot_id not in host.states or host.memory is None:
         return []
-    expire_fn = getattr(host.memory, "expire_due_intents", None)
-    list_fn = getattr(host.memory, "list_standing_intents", None)
-    if not (callable(expire_fn) and callable(list_fn)):
-        return []
+    memory, conversation = host.memory, host.conversation
+    state = host.states[robot_id]
+    owner = asyncio.current_task()
+    assert owner is not None
+    state.standing_source_leases[owner] = cue.event_id
 
     def _current_ts() -> float:
         return time.time() if now is None else float(now)
 
-    expire_fn(robot_id, now=_current_ts())
-    cue_tokens = intent_tokens(cue_text)
-    if not cue_tokens:
-        return []
-    armed = list_fn(robot_id, states=("armed",))
-    robot = host.settings.robot(robot_id)
-    state = host.states[robot_id]
-    delivered_ids: list[str] = []
+    def _current_cue() -> bool:
+        age = host._observation_age_s(cue.received_at, cue.received_continuous_at)
+        pending = conversation._has_pending_memory_mutations
+        return (
+            state.standing_source_leases.get(owner) == cue.event_id
+            and not host._closed and state.enabled and state.generation == cue.generation
+            and age is not None and age <= host.max_observation_age
+            and cue.source_current()
+            and (pending is None or not pending(robot_id, cue.event_id))
+        )
 
     def _blocked(deadline_at: float | None) -> bool:
         return _standing_intent_blocked(host, robot_id, state, deadline_at, _current_ts())
 
-    for intent in armed:
-        if not _cue_allows_standing_intent(
-            cue_text, cue_source=cue_source, intent_trigger_kind=intent.trigger_kind,
-        ):
-            continue
-        query_tokens = intent_tokens(intent.trigger_query)
-        if not query_tokens or not query_tokens.issubset(cue_tokens):
-            continue
-        attempt_id = f"att_{uuid.uuid4().hex[:12]}"
-        claimed = host.memory.claim_standing_intent(intent, attempt_id, now=_current_ts())
-        if claimed is None:
-            continue
-        if _blocked(claimed.deadline_at):
-            host.memory.release_standing_intent_claim(claimed, now=_current_ts())
-            continue
+    scan_at = _current_ts()
+    expired_checked = False
+
+    async def finish_owned(pending: asyncio.Task):
+        while not pending.done():
+            try:
+                await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        return pending.result()
+
+    async def settle(operation, claimed: StandingIntent):
+        pending = asyncio.create_task(asyncio.to_thread(operation, claimed, now=_current_ts()))
         try:
-            sent = await host.conversation.say_proactive(
-                robot,
-                claimed.message,
-                permission_check=lambda item=claimed: (
-                    not _blocked(item.deadline_at)
-                    and host.memory.get_standing_intent(item.id) == item
-                ),
-                deliberate=False,
-                utterance_id=attempt_id,
-            )
+            return await asyncio.shield(pending)
         except asyncio.CancelledError:
-            host.memory.mark_standing_intent_ambiguous(claimed, now=_current_ts())
+            # Pet.close can report an outstanding owner, not a false clean
+            # shutdown while a native SQLite transaction is still executing.
+            await finish_owned(pending)
             raise
-        except Exception:
-            host.memory.mark_standing_intent_ambiguous(claimed, now=_current_ts())
-            continue
-        if sent:
-            speaker = host.conversation.speaker
-            if getattr(speaker, "supports_utterance_correlation", False) is True:
-                speaker_confirmed = (
-                    speaker.last_playback_confirmed_for(
-                        robot_id, utterance_id=attempt_id,
+
+    async def claim(intent: StandingIntent, attempt_id: str):
+        claimed = None
+
+        def write() -> None:
+            nonlocal claimed, expired_checked
+            if not expired_checked:
+                memory.expire_due_intents(robot_id, now=scan_at)
+                expired_checked = True
+            claimed = memory.claim_standing_intent(
+                intent, attempt_id, source=(cue.event_id, cue.summary), now=_current_ts(),
+            )
+
+        # The bounded worker owns the actual native transaction. If its
+        # caller is cancelled before admission resolves, no speaker was
+        # invoked: settle the exact returned claim, not an inferred row.
+        pending = asyncio.create_task(conversation.memory_admission.submit_optional(
+            request_id=attempt_id, robot_id=robot_id, source="standing_intent",
+            kind="claim", consent_epoch=0, observed_at=cue.received_at,
+            write=write, coalescable=False,
+        ))
+        try:
+            receipt = await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            try:
+                await finish_owned(pending)
+            except (MemoryWriteBackpressure, sqlite3.Error, OSError, ValueError):
+                pass
+            if claimed is not None:
+                await settle(memory.release_standing_intent_claim, claimed)
+            raise
+        return claimed if receipt.committed else None
+
+    delivered_ids: list[str] = []
+    try:
+        if not _current_cue():
+            return []
+        robot = host.settings.robot(robot_id)
+
+        for intent in matched:
+            if not _current_cue():
+                break
+            attempt_id = f"att_{uuid.uuid4().hex[:12]}"
+            try:
+                claimed = await claim(intent, attempt_id)
+            except (MemoryWriteBackpressure, sqlite3.Error, OSError, ValueError):
+                continue
+            if claimed is None:
+                continue
+            if _blocked(claimed.deadline_at) or not _current_cue():
+                await settle(memory.release_standing_intent_claim, claimed)
+                continue
+            try:
+                sent = await conversation.say_proactive(
+                    robot,
+                    claimed.message,
+                    permission_check=lambda item=claimed: (
+                        not _blocked(item.deadline_at)
+                        and host.memory.get_standing_intent(item.id) == item
+                    ),
+                    # Source expiry and exact revision retirement veto only
+                    # the first possible transfer, never retract submitted audio.
+                    admission_check=_current_cue,
+                    deliberate=False,
+                    utterance_id=attempt_id,
+                )
+            except asyncio.CancelledError:
+                await settle(memory.mark_standing_intent_ambiguous, claimed)
+                raise
+            except Exception:
+                await settle(memory.mark_standing_intent_ambiguous, claimed)
+                continue
+            if sent:
+                speaker = conversation.speaker
+                if getattr(speaker, "supports_utterance_correlation", False) is True:
+                    speaker_confirmed = (
+                        speaker.last_playback_confirmed_for(
+                            robot_id, utterance_id=attempt_id,
+                        )
+                        is True
                     )
-                    is True
-                )
+                else:
+                    per_robot = getattr(speaker, "last_playback_confirmed_for", None)
+                    speaker_confirmed = (
+                        per_robot(robot_id) is True
+                        if callable(per_robot)
+                        else bool(getattr(speaker, "last_playback_confirmed", False))
+                    )
+                if speaker_confirmed:
+                    if await settle(memory.mark_standing_intent_delivered, claimed) is not None:
+                        delivered_ids.append(claimed.id)
+                else:
+                    # Bytes transmitted without head playback confirmation -> Q8 check-in path.
+                    await settle(memory.mark_standing_intent_ambiguous, claimed)
             else:
-                per_robot = getattr(speaker, "last_playback_confirmed_for", None)
-                speaker_confirmed = (
-                    per_robot(robot_id) is True
-                    if callable(per_robot)
-                    else bool(getattr(speaker, "last_playback_confirmed", False))
-                )
-            if speaker_confirmed:
-                if host.memory.mark_standing_intent_delivered(
-                    claimed, now=_current_ts(),
-                ) is not None:
-                    delivered_ids.append(claimed.id)
-            else:
-                # Bytes transmitted without head playback confirmation -> Q8 check-in path.
-                host.memory.mark_standing_intent_ambiguous(claimed, now=_current_ts())
-        else:
-            host.memory.release_standing_intent_claim(claimed, now=_current_ts())
-    return delivered_ids
+                await settle(memory.release_standing_intent_claim, claimed)
+        return delivered_ids
+    finally:
+        state.standing_source_leases.pop(owner, None)
 
 
 async def check_ambiguous_standing_intents(
