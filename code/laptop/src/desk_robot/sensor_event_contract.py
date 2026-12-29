@@ -59,6 +59,11 @@ def is_external_sound_report(item: dict) -> bool:
             and type(kind) is str and kind in SOUND_EVENT_KINDS)
 
 
+def sensor_provenance_matches(frame: object, *, virtual: bool) -> bool:
+    """Check a supplied sensor frame's explicit virtual-source marker."""
+    return not isinstance(frame, dict) or (frame.get("provenance_source") == "virtual") == virtual
+
+
 def is_independent_nonvisual_observation(item: dict) -> bool:
     """Classify timeline observations independent of live media consent."""
     return (

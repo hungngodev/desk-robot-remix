@@ -18,7 +18,11 @@ from .calibration import calibration_digest
 from .config import RobotConfig, Settings
 from .handling import HandlingGate
 from .pet_aux import admit_boot_epoch, sensor_counter_advance
-from .sensor_event_contract import has_fresh_floor_loss, has_fresh_floor_support
+from .sensor_event_contract import (
+    has_fresh_floor_loss,
+    has_fresh_floor_support,
+    sensor_provenance_matches,
+)
 from .side_ranging import SideRangeCalibration, SideRangeEvents
 from .virtual_desk import VirtualDeskHead
 from .vision import SceneChange
@@ -160,7 +164,7 @@ def sensor_source_allowed(
 ) -> bool:
     """Only the configured virtual desk may provide simulated sensor observations."""
     virtual = host.settings.mode == "simulation"
-    if isinstance(frame, dict) and (frame.get("provenance_source") == "virtual") != virtual:
+    if not sensor_provenance_matches(frame, virtual=virtual):
         return False
     if not virtual:
         return not isinstance(source, VirtualDeskHead)
