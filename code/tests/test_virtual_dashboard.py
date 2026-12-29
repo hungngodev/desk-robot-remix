@@ -1,12 +1,15 @@
 """Exercise the virtual dashboard with synthetic browser events."""
 
+import json
 import shutil
 import subprocess
+from pathlib import Path
 
 import httpx
 import pytest
 from desk_robot.api import create_app
 from desk_robot.api_virtual_ui import _render_ui_html
+from desk_robot.config import load_settings
 from desk_robot.runtime import Runtime
 from desk_robot.simulator import (
     SimulatedChat,
@@ -211,3 +214,189 @@ async def test_authorized_dashboard_labels_mic_permission_not_capture(fleet, tok
         )
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip() == "dashboard checks completed"
+
+
+_VISION_READINESS_TEST = r"""
+const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
+const {html, fresh, failed, recovered, failedState, recoveredState, check} =
+  JSON.parse(fs.readFileSync(0,'utf8'));
+const source = html.split('<script>')[1].split('</script>')[0];
+function section(startMarker, endMarker) {
+  const start=source.indexOf(startMarker), end=source.indexOf(endMarker,start);
+  assert.ok(start >= 0 && end > start);
+  return source.slice(start,end);
+}
+const elements = new Map(), logs = [], pending = [];
+function element(id) {
+  if (!elements.has(id)) elements.set(id,{});
+  return elements.get(id);
+}
+const ctx = vm.createContext({
+  document:{getElementById:element}, setEyes(){},
+  fresh, failed, recovered, failedState, recoveredState, logs, pending,
+  crypto:{randomUUID(){return 'local-fixture'}},
+  async refresh(){}, addLog(who,text,meta){logs.push([who,text,meta])},
+  postJson(path) {
+    if (path === '/stop') return Promise.resolve({});
+    assert.equal(path, '/turn');
+    return new Promise(resolve=>pending.push(resolve));
+  },
+});
+vm.runInContext('let curState,turnId=0;'+
+  section('function renderState(st)','const video')+
+  section('async function submitTurn(text','document.getElementById(\'turnForm\')')+
+  section("document.getElementById('stopBtn').onclick","document.getElementById('sourceSel').onchange"),
+  ctx);
+const run = s => vm.runInContext(s,ctx);
+const warning = 'Look could not complete. Check the camera view and '+
+  'the configured local vision model.';
+async function resolve(turn,payload) {
+  pending.shift()(payload);
+  await turn;
+}
+(async()=>{
+  run('renderState(fresh)');
+  if (check === 'badge') {
+    for (const state of ['fresh','failedState','recoveredState']) {
+      run('renderState('+state+')');
+      assert.match(element('indicators').innerHTML,
+        /<span class="pill">vision model: configured \(not checked\)<\/span>/);
+      assert.doesNotMatch(element('indicators').innerHTML,/vision(?: model)?: ready/);
+    }
+    console.log('readiness checks completed');
+    return;
+  }
+  const a=run('submitTurn("What is visible?")');
+  await resolve(a,failed);
+  assert.equal(logs.filter(row=>row[1]===warning).length,1);
+  assert.ok(logs.some(row=>row[1]===failed.text));
+  // Provider body/error detail is not copied into the browser's warning.
+  assert.ok(!JSON.stringify(logs).includes(failed.tool_results.find(r=>r.name==='look').error));
+  assert.doesNotMatch(JSON.stringify(logs),/http:\/\/127\.0\.0\.1|404 Not Found/);
+
+
+  const b=run('submitTurn("Try the current view again.")');
+  await resolve(b,recovered);
+  assert.equal(logs.filter(row=>row[1]===warning).length,1);
+  assert.ok(logs.some(row=>row[1]===recovered.text));
+
+  // A newer submit or actual STOP handler supersedes the older response.
+  const old=run('submitTurn("Older request")');
+  const latest=run('submitTurn("Newer request")');
+  await resolve(old,failed);
+  await resolve(latest,recovered);
+  const stopped=run('submitTurn("Before STOP")');
+  element('stopBtn').onclick();
+  await resolve(stopped,failed);
+  assert.equal(logs.filter(row=>row[1]===warning).length,1);
+  // Other failed tools are not relabeled as a vision failure.
+  const other={...recovered,tool_results:[
+    {name:'inspect',status:'failed',ok:false,error:'private detail'}
+  ]};
+  const e=run('submitTurn("Check battery")');
+  await resolve(e,other);
+  assert.equal(logs.filter(row=>row[1]===warning).length,1);
+  console.log('readiness checks completed');
+})().catch(err=>{console.error(err);process.exitCode=1});
+"""
+
+
+@pytest.mark.parametrize("check", ["badge", "feedback"])
+async def test_virtual_dashboard_does_not_claim_vision_readiness_from_configuration(
+    tmp_path, tokens, check,
+):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is unavailable for the virtual browser script test")
+    settings = load_settings(
+        Path(__file__).resolve().parents[1] / "config/virtual-pet.toml",
+        overrides={"memory_dir": tmp_path / "memory", "trials_file": tmp_path / "trials.csv"},
+    )
+    settings.pet_autostart_enabled = False
+    settings.camera_enabled = True
+    settings.vision_model = "fixture-uninstalled-vlm"
+    vision_online = False
+    model_calls = []
+
+    async def provider(request):
+        if request.url.path == "/v1/audio/speech":
+            # Text remains available when the configured voice cannot synthesize.
+            return httpx.Response(404, json={"error": "voice not installed"})
+        assert request.url.path == "/api/chat"
+        body = json.loads(request.content)
+        model_calls.append(body["model"])
+        if body["model"] == settings.vision_model:
+            assert body["messages"][0]["images"]
+            if not vision_online:
+                return httpx.Response(404, json={"error": "vision model not installed"})
+            return httpx.Response(200, json={"message": {"content": json.dumps({
+                "answer": "A blue object is visible in the virtual camera view.",
+                "visually_supported": True, "confidence": 0.95,
+            })}})
+        context = json.loads(body["messages"][-1]["content"])
+        receipts = context.get("tool_results")
+        if not receipts:
+            decision = {"action": "tool", "text": "", "tool_calls": [{
+                "name": "look", "arguments": {"question": "What is visible?"}
+            }]}
+        else:
+            decision = {
+                "action": "speak",
+                "text": (
+                    receipts[-1]["data"]["description"]
+                    if receipts[-1]["ok"] else "I could not confirm the view."
+                ),
+            }
+        return httpx.Response(200, json={"message": {"content": json.dumps(decision)}})
+
+    runtime = await Runtime.create(settings)
+    app = create_app(settings, runtime)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(provider), trust_env=False) as local:
+        runtime.conversation.chat.client = local
+        runtime.conversation.speaker.client = local
+        runtime.pet.scene.client = local
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 49000)),
+            base_url="http://127.0.0.1", trust_env=False,
+        ) as client:
+            page = await client.get("/ui")
+            assert page.status_code == 200
+            csrf = page.text.split('name="desk-robot-csrf" content="')[1].split('"')[0]
+            headers = {"X-Desk-Robot-UI-CSRF": csrf}
+            url = "/ui/api/pet/robot-01"
+            fresh = (await client.get(url + "/state")).json()
+            assert fresh["media"]["vision_available"] is True and not model_calls
+
+            async def ask(event):
+                response = await client.post(url + "/turn", headers=headers, json={
+                    "event_id": event, "text": "What can you see right now?",
+                })
+                assert response.status_code == 200, response.text
+                return response.json()
+
+            failed = await ask("missing-vision")
+            failures = [r for r in failed["tool_results"] if r["name"] == "look"]
+            assert len(failures) == 1 and failures[0]["ok"] is False
+            assert failures[0]["status"] == "failed" and "404" in failures[0]["error"]
+            assert failed["text"] == "I could not confirm the view."
+            failed_state = (await client.get(url + "/state")).json()
+            assert failed_state["media"]["vision_available"] is True
+            vision_online = True
+            recovered = await ask("restored-vision")
+            successes = [r for r in recovered["tool_results"] if r["name"] == "look"]
+            assert len(successes) == 1 and successes[0]["ok"] is True
+            assert recovered["text"] == "A blue object is visible in the virtual camera view."
+            assert model_calls.count(settings.vision_model) == 2
+            recovered_state = (await client.get(url + "/state")).json()
+            assert recovered_state["media"]["vision_available"] is True
+
+    result = subprocess.run(
+        [node, "-e", _VISION_READINESS_TEST],
+        input=json.dumps({
+            "html": page.text, "fresh": fresh, "failed": failed, "recovered": recovered,
+            "failedState": failed_state, "recoveredState": recovered_state, "check": check,
+        }),
+        text=True, capture_output=True, timeout=10, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "readiness checks completed"
