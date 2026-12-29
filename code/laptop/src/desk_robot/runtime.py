@@ -843,37 +843,21 @@ class Runtime:
         if self._closed:
             return
         visual = self.multimodal
-        if visual is None:
-            if self._voice_stop_unconfirmed:
-                raise RuntimeError("Unconfirmed speaker STOP without voice owner")
-            return
         # The authenticated snapshot describes the server state before
         # asynchronous decoder STOP. Later live VAD edges supersede it.
         voice_edges_at_snapshot = self._voice_edge_generation
         # A start may be missing from the replay ring after reconnect.
         # Active VAD from the authenticated server is enough to stop any
         # currently playing unsolicited or group speech before reconciliation.
+        # A finite visual barge hold is not an explicit VAD start. Without
+        # hardware vision, the runtime's existing speech-floor set owns VAD.
+        previously_active = (
+            {rid for rid in visual.hub.robots if visual.hub.voice_until[rid] == float("inf")}
+            if visual is not None else set(self._voice_speech_active or ())
+        )
         recovered_starts = self._recovered_voice_starts(active)
-        missing_starts = [
-            robot_id for robot_id in active
-            # A finite seven-second AEC barge hold is NOT an explicit VAD
-            # start. An authenticated active snapshot must upgrade it to
-            # a real turn, preempt old camera work and start speech frames.
-            if visual.hub.voice_until[robot_id] != float("inf")
-            or robot_id in recovered_starts
-        ]
-        # Reconnect must also reconcile the volatile conversation turn
-        # clock, so a delayed transmitted sentence cannot revive after barge.
-        # This is read-only state, independent of the urgent physical STOP.
-        # A reconnect snapshot can contain speech edges missed by the
-        # ordered event stream. Merely setting hub.voice_until did not cancel
-        # other pets' optional JPEGs or prime the speaking head's camera.
-        # Reuse the exact live VAD owner after the urgent audio abort.
-        missing_ends = [
-            robot_id for robot_id in visual.hub.robots
-            if robot_id not in active
-            and visual.hub.voice_until[robot_id] == float("inf")
-        ]
+        missing_starts = (active - previously_active) | recovered_starts
+        missing_ends = previously_active - active
         preempt_error = None
         prepared_epochs: dict[str, int] = {}
         # Camera preparation already set voice_until=inf on a failed STOP.
@@ -945,25 +929,26 @@ class Runtime:
                 if preempt_error is not None:
                     raise preempt_error
                 return
-            for robot_id in sorted(set(missing_starts) | prepared_epochs.keys()):
-                if callable(prepare):
-                    token = prepared_epochs.get(robot_id)
-                    if type(token) is int:
-                        visual.start_speech_frames(
-                            robot_id, prepared_epoch=token,
-                        )
+            if visual is not None:
+                for robot_id in sorted(missing_starts | prepared_epochs.keys()):
+                    if callable(prepare):
+                        token = prepared_epochs.get(robot_id)
+                        if type(token) is int:
+                            visual.start_speech_frames(
+                                robot_id, prepared_epoch=token,
+                            )
+                        else:
+                            visual.start_speech_frames(robot_id)
                     else:
-                        visual.start_speech_frames(robot_id)
-                else:
-                    visual.voice_started(robot_id)
-        # A lost speech_end must stop that head's optional 1 FPS sampler,
-        # not just clear the speaker lease in the hub.
+                        visual.voice_started(robot_id)
+        # A lost speech_end also stops an optional camera sampler, if present.
         for robot_id in sorted(missing_ends):
-            attention = self.attention
             if attention is not None:
                 attention.human_ended(robot_id, time.monotonic())
-            visual.voice_ended(robot_id)
-        visual.hub.reconcile_speech_snapshot(active, time.monotonic())
+            if visual is not None:
+                visual.voice_ended(robot_id)
+        if visual is not None:
+            visual.hub.reconcile_speech_snapshot(active, time.monotonic())
         # A transport outage cancels optional camera workers without
         # pretending a still-active human stopped speaking. Resume their
         # sampler ONLY after the authenticated monitor is healthy again.
