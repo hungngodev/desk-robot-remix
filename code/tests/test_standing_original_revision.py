@@ -28,7 +28,7 @@ async def test_revised_target_not_eligible_from_old_camera_source(tmp_path, monk
     monkeypatch.setenv("DESK_ROBOT_TOOL_TOKEN", "t" * 40)
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
     cfg = load_settings(
-        Path.cwd() / "code/config/virtual-pet.toml",
+        Path(__file__).resolve().parents[1] / "config/virtual-pet.toml",
         overrides={
             "memory_dir": tmp_path / "memory",
             "trials_file": tmp_path / "trials.csv",
