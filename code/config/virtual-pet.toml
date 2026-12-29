@@ -18,4 +18,4 @@ preferences = []
 token_env = "DESK_ROBOT_HEAD_01_TOKEN"
 motion_enabled = false
 voice = "af_heart"
-calibration = "calibration.simulation.json"
+calibration = "calibration.virtual.json"

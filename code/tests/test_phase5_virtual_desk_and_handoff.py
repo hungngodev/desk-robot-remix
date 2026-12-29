@@ -221,9 +221,8 @@ async def test_actual_virtual_desk_sighting_qualifies_only_virtual_reminder(
         assert desk["session"]["provenance_source"] == "virtual"
         if not external_report:
             await action({"action": "set_occluded", "name": "red keys", "occluded": True})
-            # The 3D camera cannot see the strip directly beneath the gripper.
-            x = 410 if backend == "mujoco" else 355
-            await action({"action": "move_object", "name": "red keys", "x_mm": x, "y_mm": 300})
+            # Put the stimulus above the near blind strip on both cameras.
+            await action({"action": "move_object", "name": "red keys", "x_mm": 410, "y_mm": 300})
         if typed_request:
             turn = (await client.post(
                 ui + "/turn", headers=csrf, json={"text": request, "event_id": "source-request"},
@@ -610,7 +609,7 @@ async def test_body_swap_twice_preserves_identity_and_virtual_ui_desk_routes(
 async def test_held_target_stays_in_the_jaws_until_release(label):
     world = VirtualDeskWorld()
     world.objects = {label: world.objects[label]}
-    world.move_object(label, 366, 300)
+    world.move_object(label, 380, 300)
     head = VirtualDeskHead("robot-01", world)
     vision = HonestDeskVision()
 
@@ -633,7 +632,7 @@ async def test_held_target_stays_in_the_jaws_until_release(label):
     await head.command("lift 110")
     assert await center() == ground
     assert world.held_object is None
-    assert world.objects[label].x_mm == pytest.approx(371)
+    assert world.objects[label].x_mm == pytest.approx(385)
 
 
 @pytest.mark.parametrize("label", ["red keys", "wrapped candy"])

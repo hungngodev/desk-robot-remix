@@ -41,6 +41,10 @@ _TURN_MRAD_PER_PWM_MS = 0.025
 _DESK_EDGE_MARGIN_MM = 30.0
 PET_CAMERA_WIDTH = 320
 PET_CAMERA_HEIGHT = 240
+PET_CAMERA_X_MM = 38
+PET_CAMERA_Z_MM = 93
+PET_CAMERA_FOV_Y = 94
+PET_CAMERA_PITCH = math.atan2(.423, .906)
 _MAX_TOF_MM = 1300
 _MIN_TOF_MM = 30
 _FUEL_CONVERSION_MS = 250  # AccessorySensors::power, MAX17048
@@ -802,31 +806,27 @@ class VirtualDeskWorld:
             img.save(out, "JPEG", quality=95)
             return out.getvalue()
         yaw = self.yaw_mrad / 1000.0
-        half_fov = math.radians(38.0)
-        visible: list[tuple[float, DeskObject, float]] = []
+        focal = height / (2 * math.tan(math.radians(PET_CAMERA_FOV_Y / 2)))
+        c, s = math.cos(yaw), math.sin(yaw)
+        cp, sp = math.cos(PET_CAMERA_PITCH), math.sin(PET_CAMERA_PITCH)
+        visible = []
         for obj in self.objects.values():
             if obj.occluded:
                 continue
             dx, dy = obj.x_mm - self.x_mm, obj.y_mm - self.y_mm
             dist = math.hypot(dx, dy)
-            if not 35.0 <= dist <= 750.0:
+            forward = dx * c + dy * s - PET_CAMERA_X_MM
+            if forward <= 0 or dist > 750 or self._ray_blocked(obj.x_mm, obj.y_mm):
                 continue
-            rel = math.atan2(dy, dx) - yaw
-            while rel > math.pi:
-                rel -= 2.0 * math.pi
-            while rel < -math.pi:
-                rel += 2.0 * math.pi
-            if abs(rel) > half_fov:
-                continue
-            if self._ray_blocked(obj.x_mm, obj.y_mm):
-                continue
-            visible.append((dist, obj, rel))
+            # Project silhouette centres on the interactive calibration's 10 mm plane.
+            drop = PET_CAMERA_Z_MM - 10 - (self.jaw_lift_mm if obj.name == self.held_object else 0)
+            depth = forward * cp + drop * sp
+            cx = round(width / 2 + focal * (dx * s - dy * c) / depth)
+            cy = round(height / 2 + focal * (drop * cp - forward * sp) / depth)
+            visible.append((depth, obj, cx, cy))
         visible.sort(key=lambda item: item[0], reverse=True)
-        for dist, obj, rel in visible:
-            cx = int(round((width / 2.0) - (rel / half_fov) * (width * 0.42)))
-            lift = self.jaw_lift_mm if obj.name == self.held_object else 0.0
-            cy = int(round(height * (0.52 - lift / dist * 0.5)))
-            scale = max(0.55, min(1.35, 240.0 / dist))
+        for depth, obj, cx, cy in visible:
+            scale = 0.75 * focal / depth
             col = obj.color_rgb
             if obj.shape == "key":
                 hw, hh = int(round(26 * scale)), int(round(9 * scale))

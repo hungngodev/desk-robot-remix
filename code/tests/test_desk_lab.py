@@ -279,3 +279,64 @@ def test_floor_rays_clear_offset_payloads_during_lift(label, forward, left, yaw)
         assert all(desk.measure_floor_safe())
     desk.x_mm = 890
     assert not all(desk.measure_floor_safe())
+
+
+@pytest.mark.parametrize("backend", ["desk", "mujoco"])
+@pytest.mark.parametrize("target,label", [("key", "red keys"), ("candy", "wrapped candy")])
+async def test_interactive_profile_observes_lift_and_replacement(
+    tmp_path, monkeypatch, backend, target, label,
+):
+    import asyncio
+    from types import SimpleNamespace
+
+    from desk_robot import controller, grasp_feedback
+    from desk_robot.virtual_desk import VirtualDeskClock, VirtualDeskHead
+
+    if backend == "mujoco":
+        pytest.importorskip("mujoco")
+    settings = cli.load_settings(cli.ROOT / "config/virtual-pet.toml", overrides={
+        "memory_dir": tmp_path / "memory", "trials_file": tmp_path / "empty.csv",
+    })
+    settings.virtual_world = backend
+    pet, = settings.robots
+    assert not pet.motion_enabled
+    world = Runtime.virtual_desk_type(settings)()
+    head = VirtualDeskHead(pet.id, world)
+    app = controller.Coordinator(settings, {pet.id: head}, Runtime._build_vision(settings))
+    clock = VirtualDeskClock()
+
+    async def advance(seconds):
+        clock.advance_us(max(1, round(seconds * 1_000_000)))
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(grasp_feedback, "time", SimpleNamespace(monotonic=lambda: clock.now_s))
+    monkeypatch.setattr(grasp_feedback, "asyncio", SimpleNamespace(sleep=advance))
+
+    async def attempt():
+        await app.operator_arm(pet.id)
+        job = app.pickup(pet.id, target)
+        await app.tasks[job.id]
+        return job
+
+    try:
+        pet.motion_enabled = True
+        if target == "key":
+            ambiguous = await attempt()
+            assert ambiguous.state == "failed" and "ambiguous" in ambiguous.error, ambiguous.error
+            assert "grip 110" not in head.commands
+        world.objects = {label: world.objects[label]}
+        world.move_object(label, 355, 300)
+        assert not await app.vision.detect(await head.snapshot(), label)
+        world.move_object(label, 450, 300)
+        distant = await attempt()
+        assert distant.state == "failed" and "outside calibrated" in distant.error, distant.error
+        assert "grip 110" not in head.commands
+        world.move_object(label, 380, 300)
+        job = await attempt()
+        assert job.state == "succeeded", job.error
+        assert job.result["placed_visually_verified"]
+        assert job.result["physical_acceptance_pass"] is False
+        assert world.held_object is None and world.objects[label].x_mm == pytest.approx(380)
+        assert not any(cmd.startswith("drive ") for cmd in head.commands)
+    finally:
+        await app.close()

@@ -15,8 +15,12 @@ from .virtual_desk import (
     JAW_HALF_LENGTH_MM,
     JAW_HALF_WIDTH_MM,
     JAW_SIDE_MM,
+    PET_CAMERA_FOV_Y,
     PET_CAMERA_HEIGHT,
+    PET_CAMERA_PITCH,
     PET_CAMERA_WIDTH,
+    PET_CAMERA_X_MM,
+    PET_CAMERA_Z_MM,
     VirtualDeskWorld,
 )
 
@@ -178,14 +182,15 @@ class LabDesk(VirtualDeskWorld):
             rgba=".18 .23 .26 1",
         )
         # The whole lab head sits back so the lens can see the lift at x = 80 mm.
-        head_x = 10
+        head_x = PET_CAMERA_X_MM - 28
         SubElement(
             rig, "geom", type="box", size=".027 .028 .027",
             pos=_metres(head_x, 0, 84), rgba=".94 .96 1 1",
         )
         SubElement(
-            rig, "camera", name="eyes", pos=_metres(head_x + 28, 0, 93),
-            xyaxes="0 -1 0 .423 0 .906", fovy="94",
+            rig, "camera", name="eyes", pos=_metres(PET_CAMERA_X_MM, 0, PET_CAMERA_Z_MM),
+            xyaxes=f"0 -1 0 {math.sin(PET_CAMERA_PITCH)} 0 {math.cos(PET_CAMERA_PITCH)}",
+            fovy=str(PET_CAMERA_FOV_Y),
         )
         for side in (-1, 1):
             SubElement(
