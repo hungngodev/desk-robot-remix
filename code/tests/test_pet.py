@@ -311,7 +311,7 @@ async def test_scheduled_quiet_hours_gate_all_five_but_allow_requested_speech(
         pet.states[robot_id].enabled = True
     await pet.set_quiet(ids[0], True)
     try:
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is None
         assert all(pet.status(i)["quiet_hours_active"] for i in ids)
         assert all(pet.status(i)["quiet"] for i in ids)
@@ -354,7 +354,7 @@ async def test_scheduled_quiet_cancels_pending_optional_model_at_boundary(
     )
     pet.start(ids[0])
     try:
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         await asyncio.wait_for(entered.wait(), timeout=2)
         clock[0] = time.strptime("22:00", "%H:%M")
         await wait_for(lambda: pet._speech_task is None or pet._speech_task.done())
@@ -480,7 +480,7 @@ async def test_idle_plan_yields_to_waiting_tap_only_before_send(fleet, tmp_path,
     state = pet.states[robot_id]
     state.enabled, state.generation = True, 1
     try:
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         await asyncio.wait_for(entered.wait(), timeout=2)
         if phase != "no_tap":
             await pet._remember_touch(robot_id, 1, "touch_tap", "Someone tapped me")
@@ -540,14 +540,14 @@ async def test_activity_reconsideration_round_robins_enabled_pets_with_one_speak
     pet.start("robot-01")
     pet.start("robot-02")
 
-    pet._reconsider_activity()
+    await pet._reconsider_activity()
     await wait_for(lambda: len(speaker.spoken) == 1)
     # Audio transmission is observed BEFORE the prior activity releases
     # the one shared speech lease. Await its owner, not only the output.
     await wait_for(
         lambda: pet._speech_task is None or pet._speech_task.done(),
     )
-    pet._reconsider_activity()
+    await pet._reconsider_activity()
     await wait_for(lambda: len(speaker.spoken) == 2)
 
     assert [robot_id for robot_id, _ in speaker.spoken] == [
@@ -605,7 +605,7 @@ async def test_scheduled_offer_keeps_original_time_and_turn(
     state = pet.states["robot-01"]
     state.enabled = True
     try:
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         if case == "peer_turn_before_start":
             pet.multimodal.prepare_human_turn("robot-02", end_expected=True)
             pet.multimodal.hub.speech_ended("robot-02", now)
@@ -649,12 +649,12 @@ async def test_activity_cooldown_does_not_consume_fleet_rotation(
     try:
         for _ in robot_ids:
             now += 121
-            pet._reconsider_activity()
+            await pet._reconsider_activity()
             previous = pet._speech_task
             assert previous is not None
             await previous
             for _ in range(blocked_ticks):
-                pet._reconsider_activity()
+                await pet._reconsider_activity()
                 current = pet._speech_task
                 assert current is not None
                 await current
@@ -697,13 +697,13 @@ async def test_activity_skips_local_bid_backoff_without_lifting_the_shared_floor
             pet.proactive_bids.set_backoff_enabled(True, robot_id=robot_id)
         for robot_id in ids[:-1]:
             bids.record_decline(robot_id, kind, now)
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is None and pet._activity_round == 0
         assert pet.states[ids[-1]].last_initiative_gate_reason == "proactive_fleet_backoff"
 
         delay = bids.record_decline(ids[-1], kind, now)
         bids.record_engagement(ids[-1], "person")  # Fleet clear, all local declines still apply.
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is None and pet._activity_round == 0
         assert all(
             pet.states[r].last_initiative_gate_reason == "proactive_bid_backoff" for r in ids
@@ -711,17 +711,17 @@ async def test_activity_skips_local_bid_backoff_without_lifting_the_shared_floor
 
         bids.record_engagement(ids[-1], kind)
         pet._human_active_in_fleet = lambda now: True
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is None and pet._activity_round == 0
         pet._human_active_in_fleet = lambda now: False
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         assert offers == [ids[-1]]
         assert bids.blocked_reason(ids[0], kind, now) == "proactive_bid_backoff"
 
         now += delay
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         assert offers == [ids[-1], ids[0]]
@@ -752,17 +752,17 @@ async def test_activity_skips_quiet_docked_peers_without_consuming_human_priorit
     try:
         await pet.set_quiet(robot_ids[0], True)
         pet.states[robot_ids[1]].dock_seated = True
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is None
         human = False
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         assert offers == [robot_ids[2]]
         await pet.set_quiet(robot_ids[0], False)
         pet.states[robot_ids[1]].dock_seated = False
         for _ in range(4):
-            pet._reconsider_activity()
+            await pet._reconsider_activity()
             await pet._speech_task
         assert offers == robot_ids[2:] + robot_ids[:2]
     finally:
@@ -791,12 +791,12 @@ async def test_activity_skips_extra_personality_wait_without_blocking_peers(
 
     pet._speak = record_offer
     try:
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         assert offers == ["robot-01"]
         now = 190.0
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         assert offers == ["robot-01", "robot-02"]
@@ -829,23 +829,23 @@ async def test_sustained_peer_speech_cannot_starve_calm_profile(fleet, tmp_path,
         pet._group_last_spoken = 1000.0
         # Round-robin admits robot-01 then robot-02 without personality wait cages.
         clock[0] = 1125.0
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         assert offers == [(1125.0, "robot-01")]
 
         clock[0] = 1250.0
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         assert offers == [(1125.0, "robot-01"), (1250.0, "robot-02")]
 
         clock[0] = 1375.0
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         clock[0] = 1500.0
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         assert offers == [
@@ -5933,7 +5933,7 @@ async def test_touch_backlog_retires_only_preexisting_speech(
     state.enabled, state.generation = True, 9
     try:
         await pet._touch_from_body(robot, 9)
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         pending = pet._speech_task
         await asyncio.wait_for(entered.wait(), timeout=2)
         touch.update(count=(start + raw) & 0xffffffff, tap_count=(start + taps) & 0xffffffff,
@@ -12560,7 +12560,7 @@ async def test_aux_habituation_uses_original_receipt_pair(
         pet.voice_monitor_ready = True
         clock[0] += 180
         clock[1] += elapsed - 1
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert state.last_activity_decision == "consider"
         if pet._speech_task is not None:
             await pet._speech_task
@@ -13041,7 +13041,7 @@ async def test_activity_silence_requires_current_context(fleet, tmp_path, monkey
 
     monkeypatch.setattr(pet, "_cue_decided_face", face_cue)
     try:
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         task = pet._speech_task
         assert task is not None
         await asyncio.wait_for(entered.wait(), timeout=2)
@@ -13053,7 +13053,7 @@ async def test_activity_silence_requires_current_context(fleet, tmp_path, monkey
         assert state.last_initiative_suppression == "model_context_superseded"
         assert speaker.spoken == []
 
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         task = pet._speech_task
         assert task is not None
         await asyncio.wait_for(task, timeout=3)
@@ -13823,7 +13823,7 @@ async def test_activity_repeated_background_chooses_silence_without_spending_bud
 
     pet._speak = record_offer
     try:
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         assert state.last_activity_decision == "consider"
@@ -13831,12 +13831,12 @@ async def test_activity_repeated_background_chooses_silence_without_spending_bud
         assert not speaker.spoken
         assert len(offers) == 1
         clock[0] = now + 899.999
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         assert pet._group_last_spoken == previous_cooldown
         clock[0] = now + 900.0
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         await pet._speech_task
         assert len(offers) == 3
     finally:
@@ -15222,7 +15222,7 @@ async def test_habituation_includes_sleep_for_scheduled_and_new_events(
         await pet._speech_task
         clock[0] += 180
         clock[1] += elapsed
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert state.last_activity_decision == "consider"
         if pet._speech_task is not None:
             await pet._speech_task

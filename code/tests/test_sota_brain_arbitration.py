@@ -871,7 +871,7 @@ async def test_b02_pet_controller_live_proactive_bid_lifecycle_and_restart(
         state.last_scene_frame_at = clock[0]
         reply_text[0] = "Would you like a desk update?"
         speaker._confirm_playback = True
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         task = pet._speech_tasks.get("robot-01")
         assert task is not None
         await task

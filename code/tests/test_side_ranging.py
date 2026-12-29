@@ -332,7 +332,7 @@ async def test_side_arrivals_only_habituate_the_same_direction(
         prompts.clear()
         turn = asyncio.create_task(conversation.run(ids[:2], "Finish the violin duet"))
         await asyncio.wait_for(started.wait(), timeout=2)
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert state.last_initiative_gate_reason == "conversation_active"
         await conversation.stop()
         assert turn.cancelled()
@@ -346,7 +346,7 @@ async def test_side_arrivals_only_habituate_the_same_direction(
         start = now
         for _ in range(20):
             now += 45
-            pet._reconsider_activity()
+            await pet._reconsider_activity()
             if pet._speech_task:
                 await pet._speech_task
         expected = list(range(45, 901, 45))

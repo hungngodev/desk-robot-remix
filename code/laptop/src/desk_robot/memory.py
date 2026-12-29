@@ -3509,6 +3509,14 @@ class MemoryStore:
         expired = 0
         for target in targets:
             with self._connect(target) as db:
+                if db.execute(
+                    """SELECT 1 FROM standing_intents
+                        WHERE robot_id=? AND state='armed'
+                          AND deadline_at IS NOT NULL AND deadline_at <= ?
+                        LIMIT 1""",
+                    (target, ts),
+                ).fetchone() is None:
+                    continue
                 db.execute("BEGIN IMMEDIATE")
                 expired += db.execute(
                     """UPDATE standing_intents
@@ -3689,7 +3697,7 @@ class MemoryStore:
         now: float | None = None,
     ) -> PetIdea | None:
         self._validate_entity_id(idea_id, "idea ID")
-        ts = self._coerce_now(now)
+        ts = self._coerce_now(now) if now is not None else None
         owner_robot = self._find_robot_for_row("short_lived_ideas", idea_id)
         if owner_robot is None:
             return None
@@ -3697,8 +3705,8 @@ class MemoryStore:
             self._require_robot(robot_id)
             if owner_robot != robot_id:
                 return None
-        updates = ["updated_at=?"]
-        params: list[object] = [ts]
+        updates: list[str] = []
+        params: list[object] = []
         if summary is not None:
             updates.append("summary=?")
             params.append(
@@ -3723,15 +3731,21 @@ class MemoryStore:
                 or extend_ttl_s <= 0
             ):
                 raise ValueError("Invalid extend_ttl_s")
-            updates.append("expires_at=MAX(expires_at, ?)")
-            params.append(ts + float(extend_ttl_s))
         if reconsider_at is not ...:
             updates.append("reconsider_at=?")
             params.append(self._validate_optional_ts(reconsider_at, "idea reconsider_at"))
-        params.extend((idea_id, owner_robot, ts))
         with self._connect(owner_robot) as db:
             db.execute("BEGIN IMMEDIATE")
+            # An ordinary revisit must still be live when its actual writer
+            # acquires authority; supplied explicit cutoffs remain unchanged.
+            ts = self._coerce_now(None) if ts is None else ts
             self._require_event_write(db, source_event_id)
+            updates.append("updated_at=?")
+            params.append(ts)
+            if extend_ttl_s is not None:
+                updates.append("expires_at=MAX(expires_at, ?)")
+                params.append(ts + float(extend_ttl_s))
+            params.extend((idea_id, owner_robot, ts))
             cursor = db.execute(
                 f"UPDATE short_lived_ideas SET {', '.join(updates)} "
                 "WHERE id=? AND robot_id=? AND state='active' AND expires_at > ?",
@@ -3750,7 +3764,9 @@ class MemoryStore:
         source_event_id: str | None = None, now: float | None = None,
     ) -> PetIdea | None:
         self._validate_entity_id(idea_id, "idea ID")
-        ts = self._coerce_now(now)
+        # Explicit caller cutoffs remain exact. For ordinary requests the
+        # lifetime check belongs to the actual acquired writer, not its wait.
+        ts = self._coerce_now(now) if now is not None else None
         owner_robot = self._find_robot_for_row("short_lived_ideas", idea_id)
         if owner_robot is None:
             return None
@@ -3760,14 +3776,22 @@ class MemoryStore:
                 return None
         with self._connect(owner_robot) as db:
             db.execute("BEGIN IMMEDIATE")
+            ts = self._coerce_now(None) if ts is None else ts
             self._require_event_write(db, source_event_id)
             cursor = db.execute(
                 """UPDATE short_lived_ideas
                       SET state='dismissed', updated_at=?
-                    WHERE id=? AND robot_id=? AND state='active'""",
-                (ts, idea_id, owner_robot),
+                    WHERE id=? AND robot_id=? AND state='active' AND expires_at > ?""",
+                (ts, idea_id, owner_robot, ts),
             )
             if cursor.rowcount != 1:
+                # A stale explicit ID cannot dismiss a logically expired idea.
+                # Materialize only that exact active row under the same lease.
+                db.execute(
+                    """UPDATE short_lived_ideas SET state='expired', updated_at=?
+                        WHERE id=? AND robot_id=? AND state='active' AND expires_at <= ?""",
+                    (ts, idea_id, owner_robot, ts),
+                )
                 return None
             row = db.execute(
                 f"SELECT {self._IDEA_COLUMNS} FROM short_lived_ideas WHERE id=?",
@@ -4025,6 +4049,13 @@ class MemoryStore:
         expired = 0
         for target in targets:
             with self._connect(target) as db:
+                if db.execute(
+                    """SELECT 1 FROM short_lived_ideas
+                        WHERE robot_id=? AND state='active' AND expires_at <= ?
+                        LIMIT 1""",
+                    (target, ts),
+                ).fetchone() is None:
+                    continue
                 db.execute("BEGIN IMMEDIATE")
                 expired += db.execute(
                     """UPDATE short_lived_ideas

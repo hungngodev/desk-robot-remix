@@ -501,15 +501,25 @@ async def test_actual_optional_history_quota_and_directed_visible_result(
                 assert b_outcomes[0].outcome in {"spoken", "spoken_confirmed"}
             after = admission.metrics().copy()
             assert after["pending_count"] == total_pending
+            # An accepted local turn attempts ordinary expiry once before its
+            # model, then separately attempts its existing directed terminal.
+            expiry_admitted = held_history < admission._per_robot_optional_limit
+            terminal_admitted = not hold_peer
             assert after["admitted_optional_count"] - before["admitted_optional_count"] == (
-                0 if hold_peer else 1
+                int(expiry_admitted) + int(terminal_admitted)
             )
             assert sum(after["dropped_optional_counts"].values()) - sum(
                 before["dropped_optional_counts"].values()
-            ) == (1 if hold_peer else 0)
+            ) == int(not expiry_admitted) + int(not terminal_admitted)
+            assert admission._optional_in_flight[(RID, False)] == held_history
+            assert admission._optional_in_flight.get((PEER, False), 0) == (
+                held_history if hold_peer else 0
+            )
+            assert not admission._optional_in_flight.get((RID, True), 0)
             assert len(rt.conversation.speaker.spoken) == previous_spoken + held_history + 1
             replay = await post(API + "/turn", event)
             assert replay == answer
+            assert admission.metrics() == after  # No second expiry or terminal admission.
             assert len(rt.conversation.speaker.spoken) == previous_spoken + held_history + 1
 
             # Existing required lane is genuinely independent of held history.

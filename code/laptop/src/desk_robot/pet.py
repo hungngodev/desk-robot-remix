@@ -48,6 +48,7 @@ from . import pet_brain as _pet_brain
 from .aux import NoseDialGate, aux_boot_epoch, fresh_aux_acquisition, validate_aux
 from .brain_arbiter import (
     HEAD_READ_ONLY_RECEIPT_SOURCES,
+    PRIORITY_HUMAN_SPEECH,
     PRIORITY_INITIATIVE,
     BrainRegionSnapshot,
     EvidenceClaimGrant,
@@ -2977,7 +2978,7 @@ class PetController:
             if self._closed:
                 return
             await self.refresh_mac_attention()
-            self._reconsider_activity()
+            await self._reconsider_activity()
 
     def _activity_local_veto(self, robot_id: str, now: float) -> str | None:
         state = self.states[robot_id]
@@ -2991,17 +2992,26 @@ class PetController:
             return "timed_quiet_active"
         return reason
 
-    def _reconsider_activity(self) -> None:
+    async def _reconsider_activity(self) -> None:
         """Offer one enabled pet a bounded context decision without fake evidence."""
         if self._closed:
             return
         robots = self.settings.robots
         try:
-            now = time.monotonic()
+            offered_at = time.monotonic()
             offered_continuous_at = continuous_monotonic()
         except OSError:
             return
+        now = offered_at
         offered_turn_gen = self._fleet_human_turn_generation()
+        newer_human_turn = self._newer_human_turn_checker(
+            offered_at, baseline_turn_gen=offered_turn_gen,
+        )
+        # Typed and virtual turns also own the shared fleet floor, even when
+        # there is no hardware VAD generation to represent their admission.
+        offered_brain_turns = tuple(
+            (turn_state, turn_state.generation) for turn_state in self.turn_states.values()
+        )
         self.sweep_proactive_bids(now)
         # Use a stable fleet index and skip locally unavailable pets. A quiet
         # or docked peer must not consume the only fleet reconsideration tick.
@@ -3011,22 +3021,36 @@ class PetController:
             state = self.states[robot_id]
             if not state.enabled:
                 continue
+            offered_generation = state.generation
+            offered_brain_generation = self.turn_states[robot_id].generation
+            offered_quiet_revision = state.quiet_revision
+            offered_deep_focus_revision = state.deep_focus_revision
+            offered_job_revision = self._coordinator_jobs_snapshot(robot_id)
+            offered_receptivity_epoch = state.receptivity_epoch
             due_housekeeping = (
                 now - self._last_housekeeping_at.get(robot_id, -math.inf) >= 1.0
             )
             if due_housekeeping:
-                expire_fn = getattr(self.memory, "expire_due_intents", None)
-                if callable(expire_fn):
-                    try:
-                        expire_fn(robot_id, now=time.time())
-                    except Exception:
-                        pass
-                expire_ideas_fn = getattr(self.memory, "expire_ideas", None)
-                if callable(expire_ideas_fn):
-                    try:
-                        expire_ideas_fn(robot_id, now=time.time())
-                    except Exception:
-                        pass
+                self._last_housekeeping_at[robot_id] = now
+                await _pet_brain.expire_local_context(self, robot_id, include_intents=True)
+                # Housekeeping has no authority to revive a superseded offer.
+                # Fresh policy gates use current time, but the original offer's
+                # clocks, generations, and source revisions remain unchanged.
+                if self._closed or newer_human_turn() or any(
+                    turn_state.superseded_since(generation, priority=PRIORITY_HUMAN_SPEECH)
+                    for turn_state, generation in offered_brain_turns
+                ):
+                    return
+                if (
+                    not state.enabled or state.generation != offered_generation
+                    or self.turn_states[robot_id].generation != offered_brain_generation
+                    or state.quiet_revision != offered_quiet_revision
+                    or state.deep_focus_revision != offered_deep_focus_revision
+                    or self._coordinator_jobs_snapshot(robot_id) != offered_job_revision
+                    or state.receptivity_epoch != offered_receptivity_epoch
+                ):
+                    continue
+                now = time.monotonic()
             state.activity_reevaluations += 1
             if due_housekeeping or robot_id not in self._synced_constraints:
                 self.sync_behavior_constraints(robot_id)
@@ -3057,33 +3081,24 @@ class PetController:
             return
         state.personality_wait_anchor = now
         if due_housekeeping:
-            self._last_housekeeping_at[robot_id] = now
             if self.memory is not None:
                 try:
                     ambiguous = self.memory.list_standing_intents(robot_id, states=("ambiguous",))
                 except Exception:
                     ambiguous = ()
                 if any(it.checkin_count == 0 for it in ambiguous):
-                    try:
-                        loop = asyncio.get_running_loop()
-                    except RuntimeError:
-                        loop = None
-                    if loop is not None:
-                        checkin_task = loop.create_task(
-                            self.check_ambiguous_standing_intents(robot_id)
-                        )
-                        self._register_owned_task(
-                            checkin_task,
-                            robot_id=robot_id,
-                            kind="standing_intent_checkin",
-                            generation=state.generation,
-                            record_errors=False,
-                        )
+                    checkin_task = asyncio.create_task(
+                        self.check_ambiguous_standing_intents(robot_id)
+                    )
+                    self._register_owned_task(
+                        checkin_task,
+                        robot_id=robot_id,
+                        kind="standing_intent_checkin",
+                        generation=state.generation,
+                        record_errors=False,
+                    )
         self._activity_round = (index + 1) % len(robots)
         state.last_activity_decision = "consider"
-        offered_quiet_revision = state.quiet_revision
-        offered_deep_focus_revision = state.deep_focus_revision
-        offered_job_revision = self._coordinator_jobs_snapshot(robot_id)
         change = SceneChange(
             _ACTIVITY_RECONSIDERATION_KIND,
             "Scheduled activity reconsideration with no new perception",
@@ -3094,14 +3109,14 @@ class PetController:
         self._speech_non_focus_exempt = True
         self._speech_tasks[robot_id] = asyncio.create_task(
             self._speak(
-                robot_id, change, state.generation,
-                offered_at=now, offered_continuous_at=offered_continuous_at,
+                robot_id, change, offered_generation,
+                offered_at=offered_at, offered_continuous_at=offered_continuous_at,
                 offered_turn_gen=offered_turn_gen,
                 offered_quiet_revision=offered_quiet_revision,
                 offered_deep_focus_revision=offered_deep_focus_revision,
                 offered_job_revision=offered_job_revision,
                 camera_derived=False,
-                receptivity_epoch=state.receptivity_epoch,
+                receptivity_epoch=offered_receptivity_epoch,
             )
         )
 

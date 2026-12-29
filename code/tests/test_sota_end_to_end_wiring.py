@@ -537,7 +537,7 @@ async def test_supplied_receptivity_at_passive_delivery(
         if event == "whistle":
             assert await pet.observe_sound_event(robot_id, event)
         elif event == "scheduled":
-            pet._reconsider_activity()
+            await pet._reconsider_activity()
         else:
             change = SceneChange("touch" if event == "camera_touch" else event, "Hello", 1.0)
             assert pet._consider_speech(robot_id, change, 3, camera_derived=event == "camera_touch")

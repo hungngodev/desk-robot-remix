@@ -945,7 +945,6 @@ def register_pet_routes(
     async def list_pet_ideas(robot_id: str):
         _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
         _require_robot(active_settings, memory, robot_id)
-        await _run_memory(memory.expire_ideas, robot_id)
         ideas = await _run_memory(memory.list_active_ideas, robot_id)
         return {
             "robot_id": robot_id,
@@ -975,8 +974,15 @@ def register_pet_routes(
     async def delete_pet_idea(robot_id: str, idea_id: str):
         _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
         _require_robot(active_settings, memory, robot_id)
+
+        def dismiss_owned(target_robot: str):
+            return memory.dismiss_idea(idea_id, robot_id=target_robot)
+
         try:
-            dismissed = await _run_memory(memory.dismiss_idea, idea_id, robot_id=robot_id)
+            dismissed = await apply_mutation(
+                None, dismiss_owned, robot_id,
+                invalidate=lambda: None, privacy_reads=False,
+            )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         if dismissed is None or dismissed.robot_id != robot_id:

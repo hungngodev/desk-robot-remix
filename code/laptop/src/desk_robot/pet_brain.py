@@ -302,25 +302,51 @@ def load_behavior_constraints(
     return None
 
 
+async def expire_local_context(
+    host: Any, robot_id: str, *, include_intents: bool = False,
+) -> None:
+    """Materialize due rows once on the existing bounded optional memory owner."""
+    memory = host.memory
+    if memory is None:
+        return
+    operations = (
+        (memory.expire_due_intents, memory.expire_ideas)
+        if include_intents else (memory.expire_ideas,)
+    )
+    cutoff = time.time()
+
+    def write() -> None:
+        for expire in operations:
+            try:
+                expire(robot_id, now=cutoff)
+            except Exception:
+                # Independent maintenance must still be attempted if one fails.
+                pass
+
+    try:
+        await host.conversation.memory_admission.submit_optional(
+            request_id=f"expiry_{uuid.uuid4().hex}", robot_id=robot_id,
+            source="expiry_maintenance", kind="due_expiry", consent_epoch=0,
+            observed_at=time.monotonic(), write=write, coalescable=False,
+        )
+    except Exception:
+        # Active-list queries still filter by current TTL; a rejected optional
+        # write is not authority to expose or mutate an expired idea.
+        pass
+
+
 def _load_local_active_ideas(
     host: Any,
     robot_id: str,
     *,
     query_text: str = "",
-    skip_expire: bool = False,
     now: float | None = None,
 ) -> list[dict[str, object]]:
     memory = getattr(host, "memory", None)
     if memory is None:
         return []
     ts = time.time() if now is None else float(now)
-    expire_ideas = getattr(memory, "expire_ideas", None)
     list_ideas = getattr(memory, "list_active_ideas", None)
-    if not skip_expire and callable(expire_ideas):
-        try:
-            expire_ideas(robot_id, now=ts)
-        except Exception:
-            pass
     if not callable(list_ideas):
         return []
     try:
@@ -428,7 +454,6 @@ def build_working_context(
     local_time_override: Any = _UNSET,
     effective_behavior: tuple[str, tuple[str, ...], tuple[dict[str, object], ...], int]
     | None = None,
-    skip_expire_ideas: bool = False,
 ) -> dict[str, object]:
     """Assemble live working context for brain turns and GET /v1/pet/{id}/context."""
     state = host.states[robot_id]
@@ -580,7 +605,6 @@ def build_working_context(
             host,
             robot_id,
             query_text=f"{text} {active_target or ''}",
-            skip_expire=skip_expire_ideas,
         )
         if ideas:
             raw["ideas"] = ideas
@@ -2666,7 +2690,6 @@ async def run_brain_turn(
                 proactive=proactive,
                 local_time_override=turn_local_time,
                 effective_behavior=(_character, _prefs, _habits, behavior_rev),
-                skip_expire_ideas=bool(proactive is not None and proactive.scheduled_activity),
             )
 
         def _silence_result(
@@ -2803,6 +2826,14 @@ async def run_brain_turn(
                 return None
             return choice if _source_current() else None
 
+        if (
+            local_model and not evaluate_only
+            and (proactive is None or not proactive.scheduled_activity)
+            and _model_context_permitted()
+        ):
+            # The accepted turn owns one maintenance attempt, not each model
+            # round. _invoke_decide rechecks this same owner after the await.
+            await expire_local_context(host, robot_id)
         decision = await _invoke_decide(allow_tools=max_tool_rounds > 0)
         if decision is None:
             return await _silence(state.last_initiative_suppression or "expired")
