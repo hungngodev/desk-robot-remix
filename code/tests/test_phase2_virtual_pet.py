@@ -1492,7 +1492,7 @@ async def test_virtual_desk_reset_preserves_disabled_camera(tmp_path, monkeypatc
     [
         ("planner", "steady"), ("planner", "nonvisual"), ("planner", "no_op"),
         ("planner", "hide"), ("planner", "move"), ("planner", "hide_reveal"),
-        ("planner", "historical"), ("planner", "webcam"),
+        ("planner", "historical"), ("planner", "webcam"), ("planner", "unverified"),
         ("synthesis", "hide"), ("after_take", "hide"),
     ],
 )
@@ -1510,6 +1510,8 @@ async def test_virtual_desk_edit_retires_only_current_view_before_handoff(
     ready, release = asyncio.Event(), asyncio.Event()
     visible = "The red keys are visible."
     sentence = visible if webcam else visible + " I cannot locate them relative to the laptop."
+    if change == "unverified":
+        sentence = "I can see a red key. I can't verify its location relative to the landmark."
     absent = "I cannot see the red keys now."
     historical = "You reported seeing the keys earlier."
     first = (
@@ -1547,6 +1549,8 @@ async def test_virtual_desk_edit_retires_only_current_view_before_handoff(
             assert "tool_results" not in context
             admitted_results.append(hit)
             reply = sentence if hit else absent
+            if change == "unverified":
+                reply = "I see a red key by the laptop. Let me check if there's another one."
         else:
             context = json.loads(msg["content"])
             if context["text"] == first and change == "historical":
@@ -1648,7 +1652,7 @@ async def test_virtual_desk_edit_retires_only_current_view_before_handoff(
             changed = change in {"hide", "move", "historical"}
             if webcam:
                 assert after is before
-            elif change != "steady":
+            elif change not in {"steady", "unverified"}:
                 assert after is not before
                 assert (after.jpeg_bytes != before.jpeg_bytes) is changed
                 hits = await rt.coordinator.vision.detect(after.jpeg_bytes, "red keys")
@@ -1681,6 +1685,8 @@ async def test_virtual_desk_edit_retires_only_current_view_before_handoff(
             current = await post("/turn", {"text": fresh, "event_id": "fresh-view"})
             assert current["text"] == (absent if changed else sentence)
             assert admitted_results[-1] is not changed
+            if change == "unverified":
+                assert synthesized == [sentence, sentence]
             if not webcam:
                 row, = current["tool_results"]
                 assert row["data"]["target"] == "red keys"

@@ -2521,3 +2521,26 @@ async def test_proactive_recall_fences_a_real_pending_operator_patch(
         assert editing.result().json()["corrected"] is True
         fresh = (await recall(robot))["data"]["memory_recall"]
         assert [ep["summary"] for ep in fresh["episodes"]] == [new]
+
+
+@pytest.mark.parametrize(("text", "unsupported"), [
+    ("I see a red key by the laptop.", True),
+    ("The red keys are right next to the cup.", True),
+    ("I spotted a red key behind the bottle.", True),
+    ("I see a red key. Should I check near the laptop?", False),
+    ("The red key is next to the mug?", False),
+    ("I can't tell whether the red key is by the laptop.", False),
+    ("You said the red key is by the laptop.", False),
+])
+def test_location_requires_more_than_pixel_labels(text, unsupported):
+    from desk_robot.brain_arbiter import desk_sighting_reply
+
+    data = {"source": "virtual_desk", "visible_matches": ["red key"]}
+    result = {"name": "look", "ok": True, "data": data}
+    reply = desk_sighting_reply(text, [result])
+    if unsupported:
+        assert "red key" in reply and "can't verify" in reply
+    else:
+        assert reply == text
+    data["source"] = "webcam"
+    assert desk_sighting_reply(text, [result]) == text

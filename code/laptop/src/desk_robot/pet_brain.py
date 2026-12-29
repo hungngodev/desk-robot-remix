@@ -25,8 +25,10 @@ from .brain_arbiter import (
     PRIORITY_HUMAN_SPEECH,
     PRIORITY_INITIATIVE,
     PRIORITY_STOP,
+    desk_sighting_reply,
     power_claim_receipts,
     proactive_unverified_action_claim,
+    visual_search_label,
 )
 from .brain_context import memory_provenance_label
 from .config import is_local_endpoint, mac_local_hhmm
@@ -1163,11 +1165,7 @@ def build_active_tool_registry(
                     "verified_motion": False,
                 }
                 if vframe.source == "virtual_desk" and focus and host.settings.virtual_interactive:
-                    # A color/shape match cannot establish a relation to a landmark.
-                    label = re.split(
-                        r"\s+(?:by|near|beside|next to|on|behind|under)\s+",
-                        focus, maxsplit=1, flags=re.I,
-                    )[0]
+                    label = visual_search_label(focus)
                     detections = await host.coordinator.vision.detect(vframe.jpeg_bytes, label)
                     result["target"] = label
                     result["detected"] = bool(detections)
@@ -3162,7 +3160,7 @@ async def run_brain_turn(
                 state.last_activity_decision = "defer"
             return await _silence(state.last_initiative_suppression or "model_context_superseded")
 
-        speak_text = decision.text.strip()
+        speak_text = desk_sighting_reply(decision.text.strip(), tool_summaries)
         if project_saves and decision.action == "speak":
             created = {
                 r.data["project_id"] for r in project_saves.values()

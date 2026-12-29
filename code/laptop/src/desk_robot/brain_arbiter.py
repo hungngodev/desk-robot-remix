@@ -1115,6 +1115,37 @@ def _speech_claim_fields(
     return fields
 
 
+_LANDMARK = re.compile(r"\s+(?:by|near|beside|next to|on|behind|under)\s+", re.I)
+
+
+def visual_search_label(focus: str) -> str:
+    return _LANDMARK.split(focus, maxsplit=1)[0]
+
+
+def desk_sighting_reply(text: str, results: Sequence[Mapping[str, object]]) -> str:
+    """Pixel labels alone cannot substantiate a spoken location."""
+    if len(results) != 1 or results[0].get("name") != "look" or not results[0].get("ok"):
+        return text
+    data = results[0].get("data")
+    if (not isinstance(data, Mapping) or data.get("source") != "virtual_desk"
+            or data.get("description") or data.get("vision_model_configured")):
+        return text
+    matches = data.get("visible_matches")
+    if not isinstance(matches, list) or not matches:
+        return text
+    for label in matches:
+        # Match a direct assertion, leaving questions and reports in the pet's own words.
+        subject = rf"(?:a |an |the )?{re.escape(label)}s?"
+        assertion = (
+            rf"(?:I (?:can see|see|found|spotted) {subject}|{subject} (?:is|are))"
+            rf"(?: right)?{_LANDMARK.pattern}.+"
+        )
+        for sentence in re.split(r"(?<=[.!?])\s+", text):
+            if not sentence.endswith("?") and re.fullmatch(assertion, sentence, re.I):
+                return f"I can see a {label}. I can't verify its location relative to the landmark."
+    return text
+
+
 def proactive_unverified_action_claim(
     text: str, *, has_verified_motion_receipt: bool = False,
 ) -> bool:

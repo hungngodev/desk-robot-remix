@@ -165,6 +165,11 @@ def _desk_look_exchange(results: object) -> tuple[dict, dict] | None:
         summary = "Camera unavailable. No visual evidence"
     else:
         return None
+    if data.get("source") == "virtual_desk" and matches:
+        summary += (
+            ". Only these labels were observed. No landmark was verified. "
+            "Report the sighting and say if the requested location is unknown"
+        )
     call = {"name": "look", "arguments": {"focus": data.get("target")}}
     return (
         {"role": "assistant", "content": "", "tool_calls": [{"function": call}]},
