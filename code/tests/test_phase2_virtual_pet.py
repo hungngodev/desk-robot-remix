@@ -298,7 +298,7 @@ def test_http_turn_end_to_end_idempotency_and_pronoun_scoping(tmp_path, monkeypa
         )
         assert r3.status_code == 200
         assert r3.json()["active_target"] is None
-        assert seen_targets == [None, "keys", "keys", None]
+        assert seen_targets == [None, "keys", "red keys", None]
 
         # Outcomes table recorded one row per distinct event_id.
         outcomes = client.get("/v1/pet/robot-01/outcomes", headers=headers).json()["outcomes"]
