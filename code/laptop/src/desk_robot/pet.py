@@ -176,6 +176,7 @@ from .sensor_event_contract import (
     DIRECT_INTERACTION_KINDS,
     EXTERNAL_SOUND_REPORT,
     PHYSICAL_INITIATIVE_KINDS,
+    SENSOR_CURRENT_MAX_AGE_S,
     SOUND_EVENT_KINDS,
     TOUCH_BURST_WINDOW_S,
     TOUCH_EVENT_KINDS,
@@ -424,7 +425,7 @@ class ProactiveEvidence:
     tool_permissions: list[Callable[[], bool]] = field(default_factory=list)
     source_age_s: float = 0.0
     claim_max_age_s: float | None = None
-    refresh_fuel: Callable[[], str | None] | None = None
+    refresh_interaction: Callable[[], str] | None = None
     room_current: Callable[[], bool] | None = None
 
     def sources_current(self) -> bool:
@@ -3810,12 +3811,20 @@ class PetController:
         timeline = []
         room_current = None
         camera_context_generation = None
+        timeline_clock = None
         # A physical touch can still trigger curiosity after visual opt
         # out; it must not reuse the old opt-in ASR/camera/tool timeline.
         if self.multimodal is not None:
             hub = self.multimodal.hub
             hub_generation = getattr(hub, "_generation", {}).get(robot_id)
             now = time.monotonic()
+            if evidence is not None:
+                try:
+                    sampled = continuous_monotonic()
+                except OSError:
+                    sampled = None
+                if is_valid_clock_sample(sampled):
+                    timeline_clock = now, sampled
             ordered = getattr(hub, "interaction_timeline", None)
             live_media_allowed = (
                 self.settings.mode != "hardware"
@@ -3881,7 +3890,8 @@ class PetController:
                 for item in hub.recent_events(robot_id, now):
                     if is_external_sound_report(item):
                         timeline.append({"channel": "sensor", "kind": item["kind"],
-                                         "source": EXTERNAL_SOUND_REPORT})
+                                         "source": EXTERNAL_SOUND_REPORT,
+                                         "age_ms": item.get("age_ms")})
                     elif live_media_allowed or item.get("source") == "wroom_sensed_event":
                         timeline.append({"channel": "sensor", "kind": item["kind"]})
             # Fence visual evidence even when the initiating event is tactile.
@@ -3920,23 +3930,45 @@ class PetController:
             bind_room(timeline, context.interaction)
             row = next((item for item in timeline if item.get("channel") == "tool"
                         and item.get("kind") == "sensor_telemetry"), None)
-            if row is not None:
-                cue = hub.fuel_cue(robot_id, row["source_at"], row["content"])
-                if cue is not None:
-                    # Recompose only from the original consent-filtered rows.
-                    def refresh_fuel() -> str | None:
-                        current = cue()
-                        if current == row["content"]:
-                            return None
-                        updated = [
-                            item if item is not row else {**item, "content": current}
-                            for item in timeline if item is not row or current is not None
-                        ]
+            fuel_cue = (
+                hub.fuel_cue(robot_id, row["source_at"], row["content"])
+                if row is not None else None
+            )
+            has_sound = any(is_external_sound_report(item) for item in timeline)
+            if has_sound or fuel_cue is not None:
+                current_rows, interaction = timeline, context.interaction
+
+                def refresh_interaction() -> str:
+                    nonlocal current_rows, interaction, fuel_cue
+                    elapsed, _ = (
+                        validate_elapsed_with_sleep(*timeline_clock)
+                        if timeline_clock is not None else (None, None)
+                    )
+                    updated = []
+                    for item in current_rows:
+                        if is_external_sound_report(item):
+                            age_ms = item.get("age_ms")
+                            # The clocks predate the timeline read. Rounding age up
+                            # by 1 ms bounds the nearest-ms report without renewing it.
+                            if (elapsed is None or type(age_ms) is not int or age_ms < 0
+                                    or elapsed + (age_ms + 1) / 1000
+                                    > SENSOR_CURRENT_MAX_AGE_S):
+                                continue
+                        if item is row and fuel_cue is not None:
+                            content = fuel_cue()
+                            if content != item["content"]:
+                                fuel_cue = None
+                                if content is None:
+                                    continue
+                                item = {**item, "content": content}
+                        updated.append(item)
+                    if updated != current_rows:
+                        current_rows = updated
                         interaction = compose_brain_context((), (), updated).interaction
                         bind_room(updated, interaction)
-                        return interaction
+                    return interaction
 
-                    evidence.refresh_fuel = refresh_fuel
+                evidence.refresh_interaction = refresh_interaction
         return (
             sent_history, context, private_memory_allowed,
             live_context_used, room_context_used, camera_context_generation,
