@@ -332,3 +332,58 @@ def test_pet_routes_turn_forget_attention_and_expression_style(tmp_path, monkeyp
         assert forget_resp.status_code == 200
         assert forget_resp.json()["ideas_deleted"] == 1
         assert forget_resp.json()["intents_removed"] == 1
+
+
+@pytest.mark.asyncio
+async def test_character_edit_preserves_preferences_after_restart(tmp_path, monkeypatch):
+    app, robot, headers = _build_pet_app(tmp_path, monkeypatch)
+    parser = cli._build_parser()
+    prefs = ["Reply in Vietnamese.", "Keep replies concise."]
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test", headers=headers,
+        ) as client,
+    ):
+        async def edit(revision, *args):
+            argv = ["pet", "edit", robot, "--expected-revision", revision, *args]
+            parsed = parser.parse_args(argv)
+            return await cli._request_pet(client, parsed)
+
+        await edit("0", "--character", "Warm", "--preference", prefs[0], "--preference", prefs[1])
+        preview = await edit("1", "--character", "Curious", "--dry-run")
+        assert preview["proposal"]["preferences"] == prefs
+        with pytest.raises(httpx.HTTPStatusError) as stale:
+            await edit("0", "--character", "Stale")
+        assert stale.value.response.status_code == 409
+        changed = await edit("1", "--character", "Curious")
+        assert changed["revision"] == 2
+
+    reopened, _, headers = _build_pet_app(tmp_path, monkeypatch)
+    async with (
+        reopened.router.lifespan_context(reopened),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=reopened), base_url="http://test", headers=headers,
+        ) as client,
+    ):
+        profile = await cli._request_pet(client, parser.parse_args(["pet", "show", robot]))
+        assert (profile["character"], profile["preferences"]) == ("Curious", prefs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile", [
+    {"robot_id": "robot-01"}, {"robot_id": "robot-01", "preferences": "brief"},
+    {"robot_id": "robot-01", "preferences": [1]}, {"robot_id": "other", "preferences": []},
+])
+async def test_character_edit_does_not_post_an_unusable_profile(profile):
+    def handle(request):
+        assert request.method == "GET"
+        return httpx.Response(200, json=profile)
+
+    args = cli._build_parser().parse_args([
+        "pet", "edit", "robot-01", "--expected-revision", "1", "--character", "Curious",
+    ])
+    transport = httpx.MockTransport(handle)
+    async with httpx.AsyncClient(base_url="http://test", transport=transport) as c:
+        with pytest.raises(ValueError, match="pet profile"):
+            await cli._request_pet(c, args)
