@@ -1,12 +1,17 @@
-"""A source-event retry cannot silently replace or re-arm a standing reminder."""
+"""A source-event retry cannot replace a commitment or repeat a completed tool effect."""
 
+import asyncio
+import json
 from types import SimpleNamespace
 
+import httpx
 import pytest
+from desk_robot import pet_brain
 from desk_robot.api import create_app
 from desk_robot.memory import MemoryStore
 from desk_robot.pet_brain import build_active_tool_registry
 from desk_robot.proactive_brain import InteractionTurn, ToolCall, TurnState
+from desk_robot.speech_adapters import OllamaChat
 from fastapi.testclient import TestClient
 
 _ROBOT = "robot-01"
@@ -113,3 +118,233 @@ def test_authenticated_reminders_validate_replay_content_and_keep_forget_fence(s
         assert response.status_code == 422
         assert response.json() == {"detail": "Source event was forgotten"}
         assert client.get(path, headers=headers).json()["reminders"] == []
+
+
+@pytest.mark.parametrize("stage", ["after_effect", "before_effect", "read_only"])
+async def test_reminder_turn_provider_failure_retires_only_completed_effect(
+    settings, tokens, monkeypatch, stage
+):
+    settings.pet_autostart_enabled = False
+    app = create_app(settings)
+    headers = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
+    base = f"/v1/pet/{_ROBOT}"
+    old_text = ("What reminder is currently saved?" if stage == "read_only"
+                else "Change the saved reminder to Pack notebook.")
+    new_text = "Actually change the reminder to Pack laptop."
+    old_request = {"text": old_text, "event_id": "failed-old-turn"}
+    new_request = {"text": new_text, "event_id": "fresh-correction-turn"}
+    trace = []
+    outage = True
+    model_entered, waiter_entered, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    monkeypatch.setattr(pet_brain, "_MAX_COMPLETED_TURNS_PER_ROBOT", 2)
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://test",
+            headers=headers, trust_env=False,
+        ) as client,
+    ):
+        rt = app.state.runtime
+        initial = await client.post(
+            f"{base}/reminders", json={**_CHARGER, "source_event_id": _SOURCE},
+        )
+        assert initial.status_code == 200, initial.text
+        intent_id = initial.json()["id"]
+        original_turn = rt.pet.run_brain_turn
+        attempts = 0
+
+        async def observe_turn(robot, turn, **kwargs):
+            nonlocal attempts
+            if outage and turn.source_event_id == old_request["event_id"]:
+                attempts += 1
+                if attempts == 2:
+                    waiter_entered.set()
+            return await original_turn(robot, turn, **kwargs)
+
+        monkeypatch.setattr(rt.pet, "run_brain_turn", observe_turn)
+
+        async def model(request):
+            assert request.url.host == "127.0.0.1" and request.url.path == "/api/chat"
+            context = json.loads(json.loads(request.content)["messages"][-1]["content"])
+            text = context["text"]
+            results = context.get("tool_results", [])
+            trace.append((text, bool(results)))
+            if text == old_text and outage and (stage == "before_effect" or results):
+                if stage == "after_effect":
+                    model_entered.set()
+                    await release.wait()
+                return httpx.Response(503, json={"error": "Synthetic local model offline"})
+            if not results:
+                args = ({"op": "list"} if text == old_text and stage == "read_only" else {
+                    "op": "update", "intent_id": intent_id,
+                    "message": "Pack notebook." if text == old_text else "Pack laptop.",
+                })
+                decision = {"action": "tool", "text": "", "tool_calls": [
+                    {"name": "remind", "arguments": args},
+                ]}
+            else:
+                assert results[-1]["ok"], results
+                decision = {"action": "silence", "text": "", "tool_calls": []}
+            return httpx.Response(200, json={"message": {"content": json.dumps(decision)}})
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(model), trust_env=False,
+        ) as provider:
+            rt.conversation.chat = OllamaChat(settings, provider)
+            if stage == "after_effect":
+                origin = asyncio.create_task(client.post(f"{base}/turn", json=old_request))
+                waiting = None
+                try:
+                    await asyncio.wait_for(model_entered.wait(), 3)
+                    waiting = asyncio.create_task(client.post(f"{base}/turn", json=old_request))
+                    await asyncio.wait_for(waiter_entered.wait(), 3)
+                    release.set()
+                    failed, duplicate = await asyncio.wait_for(asyncio.gather(origin, waiting), 3)
+                    assert duplicate.status_code == failed.status_code == 503
+                    assert duplicate.json() == failed.json()
+                    assert trace == [(old_text, False), (old_text, True)]
+                finally:
+                    release.set()
+                    await asyncio.gather(
+                        *[task for task in (origin, waiting) if task is not None],
+                        return_exceptions=True,
+                    )
+            else:
+                failed = await client.post(f"{base}/turn", json=old_request)
+            assert failed.status_code == 503, failed.text
+            assert failed.json()["detail"] == "Model backend unavailable"
+            stored = rt.memory.get_standing_intent(intent_id)
+            expected = "Pack notebook." if stage == "after_effect" else _CHARGER["message"]
+            assert stored.message == expected
+            assert stored.state == "armed"
+
+            outage = False
+            if stage != "before_effect":
+                newer = await client.post(f"{base}/turn", json=new_request)
+                assert newer.status_code == 200, newer.text
+                assert newer.json()["tool_results"][0]["data"]["updated"] is True
+                assert rt.memory.get_standing_intent(intent_id).message == "Pack laptop."
+            prior_calls = len(trace)
+            retry = await client.post(f"{base}/turn", json=old_request)
+            trace_after = trace[prior_calls:]
+            final = await client.get(f"{base}/reminders")
+            only, = final.json()["reminders"]
+            assert only["id"] == intent_id and only["state"] == "armed"
+            assert only["delivery_count"] == 0
+            if stage == "after_effect":
+                assert only["message"] == "Pack laptop."
+                assert retry.status_code == 503 and not trace_after
+                assert retry.json()["detail"] == "Pet brain turn unavailable"
+                again = await client.post(f"{base}/turn", json=old_request)
+                assert again.status_code == 503 and again.json() == retry.json()
+                assert len(trace) == prior_calls
+                # A genuinely new event still works, and the original bounded
+                # completion cache retires the oldest entry at its existing cap.
+                fresh = await client.post(f"{base}/turn", json={
+                    **new_request, "event_id": "another-fresh-turn",
+                })
+                assert fresh.status_code == 200 and len(trace) == prior_calls + 2
+                assert set(rt.pet._completed_turns[_ROBOT]) == {
+                    new_request["event_id"], "another-fresh-turn",
+                }
+            elif stage == "before_effect":
+                assert retry.status_code == 200, retry.text
+                assert only["message"] == "Pack notebook."
+                assert trace_after == [(old_text, False), (old_text, True)]
+            else:
+                assert retry.status_code == 200, retry.text
+                assert only["message"] == "Pack laptop."
+                listed, = retry.json()["tool_results"][0]["data"]["reminders"]
+                assert listed["message"] == "Pack laptop."
+                assert trace_after == [(old_text, False), (old_text, True)]
+
+
+@pytest.mark.parametrize("effect", ["cancel", "idea"])
+async def test_failed_turn_never_replays_completed_cancel_or_idea(settings, tokens, effect):
+    settings.pet_autostart_enabled = False
+    app = create_app(settings)
+    headers = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
+    base = f"/v1/pet/{_ROBOT}"
+    event = {"event_id": "committed-before-reply",
+             "text": "Cancel the reminder." if effect == "cancel" else "Save the sorting idea."}
+    calls = []
+    entered, release = asyncio.Event(), asyncio.Event()
+    outage = True
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://test",
+            headers=headers, trust_env=False,
+        ) as client,
+    ):
+        rt = app.state.runtime
+        initial = await client.post(f"{base}/reminders", json=_CHARGER)
+        assert initial.status_code == 200, initial.text
+        intent_id = initial.json()["id"]
+
+        async def model(request):
+            assert request.url.host == "127.0.0.1" and request.url.path == "/api/chat"
+            context = json.loads(json.loads(request.content)["messages"][-1]["content"])
+            results = context.get("tool_results", [])
+            calls.append(bool(results))
+            if not results:
+                call = ({"name": "remind", "arguments": {"op": "cancel", "intent_id": intent_id}}
+                        if effect == "cancel" else {"name": "idea", "arguments": {
+                            "op": "save", "summary": (
+                                "Sort the buttons." if outage else "Organize the buttons."
+                            ),
+                        }})
+                decision = {"action": "tool", "text": "", "tool_calls": [call]}
+            elif outage:
+                if effect == "idea":
+                    entered.set()
+                    await release.wait()
+                return httpx.Response(503, json={"error": "Synthetic offline"})
+            else:
+                decision = {"action": "silence", "text": "", "tool_calls": []}
+            return httpx.Response(200, json={"message": {"content": json.dumps(decision)}})
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(model), trust_env=False,
+        ) as provider:
+            rt.conversation.chat = OllamaChat(settings, provider)
+            if effect == "idea":
+                pending = asyncio.create_task(client.post(f"{base}/turn", json=event))
+                try:
+                    await asyncio.wait_for(entered.wait(), 3)
+                    assert [idea.summary for idea in rt.memory.list_active_ideas(_ROBOT)] == [
+                        "Sort the buttons.",
+                    ]
+                    pending.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await pending
+                finally:
+                    release.set()
+                    await asyncio.gather(pending, return_exceptions=True)
+            else:
+                failed = await client.post(f"{base}/turn", json=event)
+                assert failed.status_code == 503
+                assert failed.json()["detail"] == "Model backend unavailable"
+                assert rt.memory.get_standing_intent(intent_id).state == "canceled"
+            outage = False
+            retry = await client.post(f"{base}/turn", json=event)
+            assert retry.status_code == 503
+            assert retry.json()["detail"] == "Pet brain turn unavailable"
+            assert calls == [False, True]
+            stopped = await client.post(f"/v1/robots/{_ROBOT}/stop")
+            assert stopped.status_code == 200, stopped.text
+            after_stop = await client.post(f"{base}/turn", json=event)
+            if after_stop.status_code == 200:
+                reply = after_stop.json()
+                assert reply["action"] == "silence" and not reply["text"]
+                assert not reply["tool_results"]
+            else:
+                assert after_stop.status_code == 503
+            assert calls == [False, True]
+            assert rt.memory.get_standing_intent(intent_id).state == (
+                "canceled" if effect == "cancel" else "armed"
+            )
+            assert [idea.summary for idea in rt.memory.list_active_ideas(_ROBOT)] == (
+                ["Sort the buttons."] if effect == "idea" else []
+            )
