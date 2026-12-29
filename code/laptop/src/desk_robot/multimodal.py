@@ -3233,7 +3233,7 @@ class MultimodalOrchestrator:
         self, robot_id: str, question: str, current_turn: Callable[[], bool],
         camera_consent_generation: int | None, metrics: dict,
         *, voice_turn_generation: int | None = None,
-        on_validated: Callable[[Callable[[], bool]], None] | None = None,
+        on_validated: Callable[[Callable[[], bool], Callable[[], bool]], None] | None = None,
     ) -> dict:
         chosen = await self._select_look_frames(robot_id, question, current_turn)
         # Camera-only loss preserves the human turn but invalidates its frames.
@@ -3261,13 +3261,22 @@ class MultimodalOrchestrator:
                 include_connection=True, include_turn=True,
             )
 
-            def still_current() -> bool:
+            def scope_current() -> bool:
                 self._sync_camera_boot(robot_id)
-                return self._camera_scope_current(robot_id, scope) and self._look_frames_fresh(
-                    frames, time.monotonic(),
-                )
+                return self._camera_scope_current(robot_id, scope)
 
-            on_validated(still_current)
+            expired = False
+
+            def frames_current() -> bool:
+                nonlocal expired
+                if not expired:
+                    try:
+                        expired = not self._look_frames_fresh(frames, time.monotonic())
+                    except OSError:
+                        expired = True
+                return not expired
+
+            on_validated(scope_current, frames_current)
         return self._publish_look(
             robot_id, answer, chosen, completed_at, metrics,
             completed_continuous_at=completed_cont,
@@ -3280,7 +3289,7 @@ class MultimodalOrchestrator:
         self, robot_id: str, question: str, *,
         turn_is_current: Callable[[], bool] | None = None,
         voice_turn_generation: int | None = None,
-        on_validated: Callable[[Callable[[], bool]], None] | None = None,
+        on_validated: Callable[[Callable[[], bool], Callable[[], bool]], None] | None = None,
     ) -> dict:
         # A delayed signed request must not claim the current question slot
         # or cancel a newer look, even before the Mac processes its next VAD.

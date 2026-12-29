@@ -776,6 +776,217 @@ async def test_physical_look_bridges_trigger_and_camera_owner_across_tool_rounds
         await pet.close()
 
 
+
+@pytest.mark.parametrize(
+    "expiry", [
+        "fresh", "context_assembly", "planner", "synthesis", "bridge_ack",
+        "clock_error", "source_loss",
+    ],
+)
+async def test_live_look_ages_out_without_aborting_the_speaker(
+    settings, tokens, monkeypatch, expiry,
+):
+    from io import BytesIO
+    from wave import open as open_wave
+
+    from desk_robot import multimodal, runtime
+    from desk_robot import pet as pet_module
+    from PIL import Image, ImageDraw
+
+    settings.mode = "hardware"
+    settings.robots = settings.robots[:1]
+    settings.camera_enabled = settings.voice_vision_tools_enabled = True
+    settings.voice_memory_tools_enabled = True
+    settings.model_name = "fixture-planner"
+    settings.vision_model = "fixture-scene"
+    rid = settings.robots[0].id
+    settings.robots[0].device_id = "fixture-head"
+    monkeypatch.setenv(settings.speech_bridge_token_env, "s" * 40)
+
+    jpeg, wav = BytesIO(), BytesIO()
+    fixture = Image.new("RGB", (160, 120), "white")
+    ImageDraw.Draw(fixture).rectangle((34, 24, 70, 61), fill="black")
+    fixture.save(jpeg, "JPEG")
+    with open_wave(wav, "wb") as wave:
+        wave.setparams((1, 2, 32000, 0, "NONE", "not compressed"))
+        wave.writeframes(bytes(640))
+
+    head = SimulatedHead(rid)
+
+    async def snapshot():
+        return jpeg.getvalue()
+
+    async def aux_status():
+        return {
+            "robot_id": rid, "force": {"boot_id": 7},
+            "proximity": {"boot_id": 7, "valid": False},
+            "power": {"fuel_valid": True, "fuel_seq": 3, "fuel_age_ms": 15,
+                      "soc_centi": 6400, "cell_mv": 3880},
+        }
+
+    monkeypatch.setattr(head, "snapshot", snapshot)
+    monkeypatch.setattr(head, "aux_status", aux_status, raising=False)
+    offset, clock_error = 0.0, False
+    original_continuous_clock = multimodal.continuous_monotonic
+
+    def scene_clock():
+        nonlocal clock_error
+        if clock_error:
+            clock_error = False
+            raise OSError("fixture's scene clock sample failed")
+        return original_continuous_clock() + offset
+
+    monkeypatch.setattr(multimodal, "continuous_monotonic", scene_clock)
+    monkeypatch.setattr(pet_module, "continuous_monotonic", lambda: (
+        original_continuous_clock() + offset
+    ))
+    model_contexts, audio_paths = [], []
+    sentence = "A dark square is visible."
+    private_note = "The brass compass is in the crescent drawer."
+    grant = settings.camera_consent_generation
+
+    def model(request):
+        nonlocal offset, clock_error
+        payload = json.loads(request.content)
+        path = request.url.path
+        if path == "/api/chat":
+            if payload["model"] == settings.vision_model:
+                assert len(payload["messages"][0]["images"]) == 1
+                response = {"answer": sentence, "confidence": .91, "visually_supported": True}
+            else:
+                assert payload["model"] == settings.model_name
+                assert not any(message.get("images") for message in payload["messages"])
+                context = next(m["content"] for m in reversed(payload["messages"])
+                               if m["role"] == "user")
+                model_contexts.append(json.loads(context))
+                if len(model_contexts) == 1:
+                    return httpx.Response(200, json={"message": {"content": "", "tool_calls": [
+                        {"id": "camera", "function": {"name": "look",
+                         "arguments": {"question": "What square do you see?"}}},
+                        {"id": "body", "function": {"name": "inspect",
+                         "arguments": {"target": "pickup_status"}}},
+                        {"id": "fuel", "function": {"name": "inspect",
+                         "arguments": {"target": "aux_status"}}},
+                        {"id": "memory", "function": {"name": "recall",
+                         "arguments": {"op": "search", "scope": "memory",
+                                       "query": "brass compass"}}},
+                    ]}})
+                assert private_note in context
+                received = {row["call_id"]: row for row in model_contexts[-1]["tool_results"]}
+                assert received.get("fuel", {}).get("data", {}).get("data", {}).get(
+                    "fuel_gauge", {}
+                ), received
+                if expiry == "planner":
+                    offset = 6.25
+                response = {"action": "speak", "text": sentence, "active_target": "square"}
+            return httpx.Response(200, json={"message": {"content": json.dumps(response)}})
+
+        audio_paths.append(path)
+        if path == "/session":
+            return httpx.Response(200, json={
+                **payload, "expires_in_seconds": 60 if payload["enabled"] else 0,
+            })
+        if path == "/v1/audio/speech":
+            if expiry == "synthesis":
+                offset = 6.25
+            if expiry == "clock_error":
+                clock_error = True
+            if expiry == "source_loss":
+                owner.multimodal.hub.discard_video(rid)
+            return httpx.Response(200, content=wav.getvalue())
+        if path == "/speak":
+            if expiry == "bridge_ack":
+                offset = 6.25
+            return httpx.Response(200, json={
+                "device_id": payload["device_id"], "transmitted": True,
+                "physical_playback_verified": False, "playback_confirmed": True,
+            })
+        if path == "/interrupt":
+            return httpx.Response(200, json={
+                "device_id": payload["device_id"], "interrupted": True,
+                "head_flush_requested": True, "head_flush_acknowledged": True,
+                "head_queue_drained": True, "queued_pcm_samples": 0, "flush_generation": 1,
+            })
+        pytest.fail(f"Unexpected mocked request: {path}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model)) as provider:
+        monkeypatch.setattr(runtime, "httpx", SimpleNamespace(AsyncClient=lambda **_: provider))
+        owner = runtime.Runtime(settings, heads={rid: head}, vision=object())
+        assert owner.memory.remember(
+            rid, "fixture-note", private_note, kind="user_fact", source_robot=rid, witnessed=True,
+        )
+        context_expired = False
+        if expiry == "context_assembly":
+            list_projects = owner.memory.list_projects
+
+            def expire_after_projects(*args, **kwargs):
+                nonlocal context_expired, offset
+                projects = list_projects(*args, **kwargs)
+                if len(model_contexts) == 1:
+                    offset = 6.25
+                    context_expired = True
+                return projects
+
+            monkeypatch.setattr(owner.memory, "list_projects", expire_after_projects)
+        app = create_app(settings, runtime=owner)
+        app.state.runtime = owner
+        app.state.operator_token = tokens["DESK_ROBOT_API_TOKEN"]
+        app.state.tool_token = tokens["DESK_ROBOT_TOOL_TOKEN"]
+        headers = {"Authorization": "Bearer " + app.state.operator_token}
+        request = {"event_id": "look-age", "text": "What square do you see?"}
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://mac.invalid",
+                headers=headers,
+            ) as mac:
+                path = f"/v1/pet/{rid}/turn"
+                result = await mac.post(path, json=request)
+                assert settings.camera_consent_generation == grant
+                assert context_expired is (expiry == "context_assembly")
+                if expiry == "source_loss":
+                    assert result.status_code == 503, result.text
+                    assert audio_paths == ["/session", "/v1/audio/speech", "/interrupt", "/session"]
+                    return
+
+                assert result.status_code == 200, result.text
+                body = result.json()
+                tool_results = {row["call_id"]: row for row in body["tool_results"]}
+                assert tool_results["body"]["ok"] and tool_results["body"]["status"] == "observed"
+                if expiry == "fresh":
+                    assert not tool_results["body"]["data"]["verified_charging"]
+                    assert body["action"] == "speak" and body["text"] == sentence
+                    assert body["active_target"] == "square"
+                    assert tool_results["camera"]["data"]["description"] == sentence
+                else:
+                    assert body["action"] == "silence" and body["text"] == ""
+                    assert body["active_target"] != "square"
+                    assert "camera" not in tool_results
+                    assert all(tool_results[key]["ok"] and "data" not in tool_results[key]
+                               for key in ("body", "fuel", "memory"))
+                    assert private_note not in json.dumps(body)
+                submitted = expiry in {"fresh", "bridge_ack"}
+                expected_audio = {
+                    "fresh": ["/session", "/v1/audio/speech", "/speak", "/session"],
+                    "context_assembly": [],
+                    "planner": [],
+                    "synthesis": ["/session", "/v1/audio/speech", "/session"],
+                    "clock_error": ["/session", "/v1/audio/speech", "/session"],
+                    "bridge_ack": ["/session", "/v1/audio/speech", "/speak", "/session"],
+                }[expiry]
+                assert audio_paths == expected_audio
+                assert owner.conversation.speaker.last_playback_confirmed_for(rid) is submitted
+                history = owner.conversation.histories.get(rid, [])
+                assert any(m["role"] == "assistant" and m["content"] == sentence
+                           for m in history) is submitted
+                replay = await mac.post(path, json=request)
+                assert replay.status_code == 200
+                assert replay.json()["text"] == "" and replay.json()["tool_results"] == []
+                assert audio_paths == expected_audio
+                assert len(model_contexts) == (1 if expiry == "context_assembly" else 2)
+        finally:
+            await owner.close()
+
+
 @pytest.mark.parametrize("delay", [0.0, 0.5])
 async def test_direct_inspect_rechecks_battery_after_reasoning(tmp_path, delay, monkeypatch):
     _, _, heads, _, _, pet = _make_pet(tmp_path, mode="hardware")
