@@ -11,9 +11,9 @@ import httpx
 import pytest
 from desk_robot import cli
 from desk_robot.api import create_app
-from desk_robot.config import load_settings
+from desk_robot.config import RobotConfig, Settings, load_settings
 from desk_robot.runtime import Runtime
-from desk_robot.simulator import SimulatedSpeaker
+from desk_robot.simulator import SimulatedChat, SimulatedSpeaker
 from desk_robot.speech_adapters import OllamaChat
 from fastapi.testclient import TestClient
 
@@ -539,3 +539,71 @@ async def test_character_edit_does_not_post_an_unusable_profile(profile):
     async with httpx.AsyncClient(base_url="http://test", transport=transport) as c:
         with pytest.raises(ValueError, match="pet profile"):
             await cli._request_pet(c, args)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["foreign", "missing", "owned"])
+async def test_operator_delete_idea_respects_path_pet(tmp_path, tokens, monkeypatch, case):
+    monkeypatch.setenv("DESK_ROBOT_HEAD_02_TOKEN", "p" * 40)
+    settings = Settings(
+        mode="simulation",
+        virtual_interactive=False,
+        pet_autostart_enabled=False,
+        camera_enabled=False,
+        memory_dir=tmp_path / "memory",
+        robots=[
+            RobotConfig(id="robot-01", name="Pip", token_env="DESK_ROBOT_HEAD_01_TOKEN"),
+            RobotConfig(id="robot-02", name="Mochi", token_env="DESK_ROBOT_HEAD_02_TOKEN"),
+        ],
+    )
+    runtime = Runtime(settings, chat=SimulatedChat(), speaker=SimulatedSpeaker())
+    app = create_app(settings, runtime=runtime)
+    api = "/v1/pet/robot-01/ideas"
+    peer = "/v1/pet/robot-02/ideas"
+    headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app),
+            base_url="http://127.0.0.1",
+            trust_env=False,
+            headers=headers,
+        ) as operator,
+    ):
+        async def save(path, summary):
+            result = await operator.post(path, json={"summary": summary})
+            return result.raise_for_status().json()
+
+        async def rows(path):
+            result = await operator.get(path)
+            return {row["id"]: row for row in result.raise_for_status().json()["ideas"]}
+
+        owned = await save(api, "First pet thought")
+        foreign = await save(peer, "Second pet thought")
+        sibling = await save(peer, "Other retained second pet thought")
+        before_owned = await rows(api)
+        before_peer = await rows(peer)
+        assert before_owned == {owned["id"]: owned}
+        assert before_peer == {foreign["id"]: foreign, sibling["id"]: sibling}
+        requested_id = {
+            "owned": owned["id"],
+            "foreign": foreign["id"],
+            "missing": "idea_nonexistent",
+        }[case]
+        response = await operator.delete(f"{api}/{requested_id}")
+        after_owned = await rows(api)
+        after_peer = await rows(peer)
+        if case == "owned":
+            assert response.status_code == 200
+            assert response.json()["id"] == owned["id"]
+            assert response.json()["state"] == "dismissed"
+            assert not after_owned
+        else:
+            assert response.status_code == 404
+            assert response.json() == {"detail": "Active idea not found"}
+            assert after_owned == before_owned
+        assert after_peer == before_peer
+        # The peer remains controllable through its own path, not a global denial.
+        correct = await operator.delete(f"{peer}/{foreign['id']}")
+        assert correct.status_code == 200 and correct.json()["state"] == "dismissed"
+        assert await rows(peer) == {sibling["id"]: sibling}
