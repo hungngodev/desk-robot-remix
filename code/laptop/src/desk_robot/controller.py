@@ -3201,6 +3201,7 @@ class Coordinator:
             session_id=session_id,
             turn_id=turn_id,
             query=admitted_query,
+            horizon_us=self._navigation_horizon_us(),
         )
         if (
             self.settings.mode == "hardware"

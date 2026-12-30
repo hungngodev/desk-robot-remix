@@ -2588,7 +2588,9 @@ async def test_spatial_host_suspend_clears_clock_reference_and_rejects_stale_que
 async def test_virtual_waypoint_requires_measured_travel(
     settings, tmp_path, monkeypatch, backend, localized, stalled, elapsed_ms,
 ):
-    from desk_robot import controller
+    from types import SimpleNamespace
+
+    from desk_robot import controller, spatial_runtime, virtual_desk
     from desk_robot.runtime import Runtime
     from desk_robot.spatial_frames import PlanarTransform
 
@@ -2606,6 +2608,14 @@ async def test_virtual_waypoint_requires_measured_travel(
         head = rt.coordinator.heads[robot_id]
         head._clock = None
         world = head.world
+        # Age pose and map receipts with the stepped world, independent of renderer stalls.
+        epoch = time.monotonic() - world.clock.now_s
+        continuous_epoch = spatial_runtime.continuous_monotonic() - world.clock.now_s
+        replay = SimpleNamespace(monotonic=lambda: epoch + world.clock.now_s, time=time.time)
+        for module in (controller, spatial_runtime, virtual_desk):
+            monkeypatch.setattr(module, "time", replay)
+        for module in (controller, spatial_runtime):
+            monkeypatch.setattr(module, "continuous_monotonic", lambda: continuous_epoch + world.clock.now_s)
         world.set_wheel_stall(stalled)
         world.x_mm = world.y_mm = 310
         transform = PlanarTransform("map", "odom", -260, -260, 0) if localized else None
@@ -2634,7 +2644,7 @@ async def test_virtual_waypoint_requires_measured_travel(
         await rt.coordinator.tasks[job.id]
         drives = [c for c in head.commands if c.startswith("drive ")]
         assert not any(world.motor)
-        assert set(drives) == {"drive 40 40 200"}
+        assert set(drives) == {"drive 40 40 200"}, job.error
         if elapsed_ms == 165:
             assert job.state == "failed" and "missed virtual drive renewal" in job.error
             assert len(drives) == 1
