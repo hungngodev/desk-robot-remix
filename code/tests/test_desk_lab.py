@@ -6,6 +6,7 @@ import sys
 from io import BytesIO
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 from desk_robot import cli
 from desk_robot.api import create_app
@@ -74,6 +75,23 @@ async def test_onboard_sensor_fusion_and_body_handoff(tmp_path, monkeypatch):
     finally:
         await runtime.close()
     opened[-1].close.assert_called_once_with()
+
+
+def test_rangefinder_measures_gray_obstacle_without_painting_it_yellow():
+    pytest.importorskip("mujoco")
+    from desk_robot.desk_lab import LabDesk
+
+    world = LabDesk()
+    world.objects.clear()
+    world.obstacles = {"wall": DeskObstacle("wall", 460, 260, 10, 80)}
+    try:
+        assert world.measure_ranges_mm()[0] == 160
+        with Image.open(BytesIO(world.render_pet_camera())) as image:
+            red, green, blue = np.moveaxis(np.asarray(image, dtype=np.int16), 2, 0)
+            assert not np.any(np.minimum(red, green) > blue + 60)
+        assert world.measure_ranges_mm()[0] == 160
+    finally:
+        world.release_camera()
 
 
 def test_retiring_one_lab_camera_keeps_the_other_world_intact():

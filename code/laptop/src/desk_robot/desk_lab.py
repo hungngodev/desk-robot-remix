@@ -43,6 +43,9 @@ class LabDesk(VirtualDeskWorld):
         import mujoco
 
         self._mj = mujoco
+        self._view_options = mujoco.MjvOption()
+        # The yellow diagnostic ray can join a wrapper to the chassis in the JPEG.
+        self._view_options.flags[mujoco.mjtVisFlag.mjVIS_RANGEFINDER] = False
         super().__post_init__()
 
     def _scene(self):
@@ -270,7 +273,7 @@ class LabDesk(VirtualDeskWorld):
             self._camera.view = view = None
         if view is None:
             self._camera.view = view = self._mj.Renderer(self._model, height=height, width=width)
-        view.update_scene(data, camera=camera)
+        view.update_scene(data, camera=camera, scene_option=self._view_options)
         frame = view.render()
         out = BytesIO()
         Image.fromarray(frame).save(out, "JPEG", quality=95)
