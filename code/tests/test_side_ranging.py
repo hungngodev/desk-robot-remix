@@ -736,11 +736,13 @@ def test_side_ranges_still_reject_nonuint16_raw_data(malformed):
     assert observe(600, 85, 400) == []
 
 
-@pytest.mark.parametrize("hardware", [False, True])
-@pytest.mark.parametrize("reset", ["startup", "invalid_lane", "reboot", "gap", "threshold"])
+@pytest.mark.parametrize("hardware,reset", [
+    (hardware, reset)
+    for hardware in (False, True)
+    for reset in ("startup", "invalid_lane", "reboot", "gap", "threshold")
+    if hardware or reset != "reboot"  # Legacy packets have no boot identity.
+])
 def test_deadband_never_establishes_far_baseline(hardware, reset):
-    if reset == "reboot" and not hardware:
-        pytest.skip("legacy source has no boot identity")
     tracker = SideRangeEvents()
     threshold = 170
     boot = 901

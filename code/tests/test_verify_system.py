@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location(
@@ -53,25 +54,17 @@ def test_native_room_runner_and_empty_body_suite_guard(tmp_path):
     assert "--no-tests=error" in body["body-ctest"]
 
 
-def test_all_five_ci_jobs_check_the_reviewed_pr_head_not_synthetic_merge():
-    """GitHub checkout defaults to refs/pull/N/merge without an explicit ref.
-
-    Keep every executable lane on the exact SHA of the source under review;
-    manual and push verification continue to use the event commit SHA.
-    """
+def test_all_ci_jobs_check_the_reviewed_pr_head_not_synthetic_merge():
     workflow = (ROOT / ".github/workflows/host-verification.yml").read_text()
-    requested = "ref: ${{ github.event.pull_request.head.sha || github.sha }}"
-    expected = 'expected="${{ github.event.pull_request.head.sha || github.sha }}"'
-    # The fifth lane runs fast Mac brain tests independently of the long
-    # Sense firmware compile; it must bind to the reviewed PR head too.
-    lanes = 5
-    assert workflow.count(
-        "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4"
-    ) == lanes
-    assert workflow.count(requested) == lanes
-    assert workflow.count(expected) == lanes
-    assert workflow.count('actual="$(git -c safe.directory="$PWD" rev-parse HEAD)"') == lanes
-    assert workflow.count("Verify exact source commit under test") == lanes
+    ref = "${{ github.event.pull_request.head.sha || github.sha }}"
+    for job in yaml.safe_load(workflow)["jobs"].values():
+        checkout, verify_head = job["steps"][:2]
+        assert checkout["uses"] == "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
+        assert checkout["with"]["ref"] == ref
+        assert verify_head["name"] == "Verify exact source commit under test"
+        assert f'expected="{ref}"' in verify_head["run"]
+        assert 'actual="$(git -c safe.directory="$PWD" rev-parse HEAD)"' in verify_head["run"]
+        assert 'test "$actual" = "$expected"' in verify_head["run"]
     assert "pull_request_target:" not in workflow
 
 
@@ -860,3 +853,31 @@ def test_stage_timeout_surfaces_error_and_partial_output(
     assert "TimeoutExpired" in captured.err
     if stderr:
         assert stderr.decode().strip() in captured.err
+
+
+@pytest.mark.parametrize("result", ["passed", "skipped", "empty", "missing", "truncated"])
+def test_lab_verification_requires_executed_cases_even_on_exit_zero(tmp_path, monkeypatch, result):
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-k unrelated")
+    monkeypatch.setattr(verify, "LAB_FILES", ("tests/test_camera.py", "tests/test_power.py"))
+    name, argv, cwd, timeout = verify.steps("lab", tmp_path)[0]
+
+    def invoke(command, *, env, **kwargs):
+        assert "PYTEST_ADDOPTS" not in env
+        path = Path(command[command.index("--junitxml") + 1])
+        camera = '<testcase classname="tests.test_camera" name="frame"/>'
+        power = '<testcase classname="tests.test_power" name="sweep">{}</testcase>'
+        cases = camera + power.format("<skipped/>" if result == "skipped" else "")
+        if result == "empty":
+            cases = camera
+        if result != "missing":
+            xml = "<testsuite>" if result == "truncated" else f"<testsuite>{cases}</testsuite>"
+            path.write_text(xml)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(verify.subprocess, "run", invoke)
+    record = verify.run(name, argv, cwd, timeout)
+    assert record["pass"] == (result == "passed")
+    if result == "passed":
+        assert record["executed"] == {"tests/test_camera.py": 1, "tests/test_power.py": 1}
+    else:
+        assert record["error"].startswith("INCOMPLETE:")
