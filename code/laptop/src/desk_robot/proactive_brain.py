@@ -693,7 +693,7 @@ class BrainDecision:
     turn_generation: int = 0
     tool_results: tuple[dict[str, object], ...] = ()
     silence_reason: Literal[
-        "model_chose_silence", "private_draft", "empty_model_response",
+        "model_chose_silence", "private_draft", "empty_model_response", "invalid_speech_response",
     ] = "model_chose_silence"
     project_notice: str = ""
 

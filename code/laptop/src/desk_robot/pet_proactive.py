@@ -270,12 +270,12 @@ def record_non_speak_decision(
         else "proactive_tool_loop_rejected"
     )
     if scheduled_activity:
-        if action == "silence":
-            if decision.silence_reason == "model_chose_silence":
-                state.activity_silences += 1
-            state.last_activity_decision = "silence"
-        else:
+        if action != "silence" or decision.silence_reason == "invalid_speech_response":
             state.last_activity_decision = "defer"
+            return
+        if decision.silence_reason == "model_chose_silence":
+            state.activity_silences += 1
+        state.last_activity_decision = "silence"
 
 
 def proactive_precheck_reason(

@@ -154,7 +154,9 @@ _SPEAK_RESPONSE = {
                        "Use this alone, after any private work.",
         "parameters": {
             "type": "object",
-            "properties": {"text": {"type": "string", "maxLength": 400}},
+            "properties": {"text": {
+                "type": "string", "minLength": 1, "maxLength": 400, "pattern": r"\S",
+            }},
             "required": ["text"], "additionalProperties": False,
         },
     },
@@ -176,19 +178,20 @@ def _private_end(text: str, generation: int) -> BrainDecision:
     )
 
 
-def _spoken_invitation(calls: list) -> str | None:
-    if len(calls) != 1 or not isinstance(calls[0], Mapping):
-        return None
-    fn = calls[0].get("function")
-    if not isinstance(fn, Mapping) or fn.get("name") != "speak":
-        return None
-    args = fn.get("arguments")
-    if not isinstance(args, Mapping) or set(args) != {"text"}:
-        raise ModelDecisionError("Invalid speech response")
-    line = args["text"]
-    if not isinstance(line, str) or not line.strip() or len(line) > 400:
-        raise ModelDecisionError("Invalid speech response")
-    return line.strip()
+def _spoken_invitation(calls: list, generation: int) -> BrainDecision | None:
+    for call in calls:
+        fn = call.get("function") if isinstance(call, Mapping) else None
+        if not isinstance(fn, Mapping) or fn.get("name") != "speak":
+            continue
+        args = fn.get("arguments")
+        line = args.get("text") if isinstance(args, Mapping) and set(args) == {"text"} else None
+        if len(calls) != 1 or not isinstance(line, str) or not line.strip() or len(line) > 400:
+            return BrainDecision(
+                action="silence", turn_generation=generation,
+                silence_reason="invalid_speech_response",
+            )
+        return BrainDecision(action="speak", text=line.strip(), turn_generation=generation)
+    return None
 
 
 class ModelDecisionError(RuntimeError):
@@ -706,10 +709,8 @@ class OllamaChat:
             raise ModelDecisionError("Invalid model decision message content")
         raw_content = (raw_content_obj or "").strip()
         if private_activity:
-            if invitation := _spoken_invitation(raw_tool_calls or []):
-                return BrainDecision(
-                    action="speak", text=invitation, turn_generation=turn_generation,
-                )
+            if invitation := _spoken_invitation(raw_tool_calls or [], turn_generation):
+                return invitation
             if not raw_tool_calls and raw_content_obj is not None:
                 return _private_end(raw_content, turn_generation)
             raw_content = ""

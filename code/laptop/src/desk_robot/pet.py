@@ -3220,6 +3220,7 @@ class PetController:
                         record_errors=False,
                     )
         self._activity_round = (index + 1) % len(robots)
+        state.last_initiative_suppression = None
         state.last_activity_decision = "consider"
         change = SceneChange(
             _ACTIVITY_RECONSIDERATION_KIND,
