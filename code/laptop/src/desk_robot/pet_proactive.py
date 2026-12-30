@@ -276,7 +276,7 @@ def record_non_speak_decision(
             return
         if not used_tools and decision.silence_reason == "model_chose_silence":
             state.activity_silences += 1
-        state.last_activity_decision = "silence"
+        state.last_activity_decision = "tool_only" if used_tools else "silence"
 
 
 def proactive_precheck_reason(

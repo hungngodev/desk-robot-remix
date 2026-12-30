@@ -15601,7 +15601,8 @@ async def test_proactive_chat_decision_shares_retirement_tracked_admission(fleet
         now = time.monotonic()
         assert await pet._timely_proactive_model(hung_chat, offered_at=now) is None
         assert len(pet._vision_admission.active()) == 1
-        assert await pet._timely_proactive_model(hung_chat, offered_at=time.monotonic()) is None
+        result = await pet._timely_proactive_model(hung_chat, offered_at=time.monotonic())
+        assert result == "model_busy"
         assert calls == 1
         release.set()
         await wait_for(lambda: not pet._vision_admission.active())

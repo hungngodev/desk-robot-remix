@@ -3139,6 +3139,9 @@ async def run_brain_turn(
                 offered_at=proactive.offered_at,
                 offered_continuous_at=proactive.offered_continuous_at,
             )
+            if choice == "model_busy":
+                state.suppress_initiative(choice)
+                return None
             if choice is None:
                 room_expired = evidence.room_current is not None and not evidence.room_current()
                 if not room_expired and (

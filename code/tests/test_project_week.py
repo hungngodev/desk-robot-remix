@@ -128,6 +128,34 @@ async def test_local_openai_idle_silence_requires_a_choice(tmp_path, monkeypatch
         assert not rt.conversation.speaker.spoken and not await projects()
 
 
+async def test_busy_model_defers_without_expiring_a_fresh_activity(tmp_path, monkeypatch):
+    from desk_robot.vision_admission import VisionCallAdmission
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    calls = []
+
+    def model(request):
+        calls.append(request.url.path)
+        return _say('{"action":"silence"}')
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, _):
+        admission = rt.pet._vision_admission = VisionCallAdmission()
+        release = asyncio.Event()
+        pending = admission.start(release.wait)
+        try:
+            await _opportunity(rt)
+            status = rt.pet.status(_ROBOT)
+            assert status["last_activity_decision"] == "defer"
+            assert status["last_initiative_suppression"] == "model_busy"
+            assert status["activity_silences"] == 0 and not calls
+        finally:
+            release.set()
+            await pending
+        state = await _opportunity(rt)
+        assert state.activity_silences == 1 and len(calls) == 1
+
+
 @pytest.mark.parametrize("choice", ["invite", "silent", "refocus"])
 async def test_focus_allows_a_fresh_choice_and_retires_a_stale_one(tmp_path, monkeypatch, choice):
     token, _ = _set_env_tokens(monkeypatch)
@@ -189,7 +217,8 @@ async def test_private_finish_preserves_prior_work_and_only_counts_idle_silence(
         state = await _opportunity(rt)
         valid = response == "quiet"
         assert calls == 1 + int(work)
-        assert state.last_activity_decision == ("silence" if valid else "defer")
+        silent = "tool_only" if work else "silence"
+        assert state.last_activity_decision == (silent if valid else "defer")
         assert state.last_initiative_suppression == (
             "model_chose_silence" if valid else "invalid_speech_response"
         )
@@ -1252,7 +1281,7 @@ async def _week(
                         for field in ("summary", "next_experiment")
                     ):
                         progress.append(day)
-                if not text and writes and state.last_activity_decision == "silence":
+                if not text and writes and state.last_activity_decision == "tool_only":
                     private_work.append(day)
                 if state.last_activity_decision == "silence" and not receipts:
                     kind = responses[-1]
@@ -1283,7 +1312,7 @@ async def _week(
                 if state.last_activity_decision == "defer":
                     deferred.append((day, state.last_initiative_suppression))
                 else:
-                    assert state.last_activity_decision in ("silence", "speak")
+                    assert state.last_activity_decision in ("silence", "tool_only", "speak")
                 assert bool(spoken) == (state.last_activity_decision == "speak")
                 if text:
                     timing.append(day)
@@ -1635,7 +1664,7 @@ async def test_private_work_stays_private_after_two_tool_rounds(tmp_path, monkey
             assert state.last_initiative_suppression == {
                 "blank": "invalid_speech_response", "silent": "model_chose_silence",
             }.get(ending, "private_draft")
-            assert state.last_activity_decision == ("defer" if ending == "blank" else "silence")
+            assert state.last_activity_decision == ("defer" if ending == "blank" else "tool_only")
             assert state.activity_silences == 0
             assert "Private notes" not in str(rt.memory.list_outcomes(_ROBOT))
         expected = [(_ROBOT, "Try a puzzle?")] if ending == "speech" else []

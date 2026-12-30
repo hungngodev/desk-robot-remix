@@ -4554,7 +4554,7 @@ class PetController:
         self, call: Callable[[], Awaitable[_T]], *, offered_at: float,
         offered_continuous_at: float | None = None,
         sources_current: Callable[[], bool] | None = None,
-    ) -> _T | None:
+    ) -> _T | Literal["model_busy"] | None:
         """Bound a single local model inference to the remaining observation lifetime."""
         def remaining_time() -> float:
             elapsed = PetController._observation_age_s(offered_at, offered_continuous_at)
@@ -4581,7 +4581,7 @@ class PetController:
                     admission = VisionCallAdmission()
                     self._proactive_chat_admission = admission
             if admission.active():
-                return None
+                return "model_busy"
             task = admission.start(admitted)
             answer = await _bounded_head_reply(
                 task, seconds=remaining,
