@@ -33,6 +33,7 @@
       --surface-2: #eef3f9;
       --border: #cfdbe8;
       --text: #102033;
+      --small-label: var(--text);
       --muted: #516478;
       --accent: #0284c7;
       --accent-soft: rgba(2, 132, 199, 0.12);
@@ -53,6 +54,7 @@
     --surface-2: #eef3f9;
     --border: #cfdbe8;
     --text: #102033;
+    --small-label: var(--text);
     --muted: #516478;
     --accent: #0284c7;
     --accent-soft: rgba(2, 132, 199, 0.12);
@@ -114,8 +116,8 @@
     background: var(--surface);
     color: var(--muted);
   }
-  .badge.ok { border-color: var(--ok); color: var(--ok); background: var(--ok-soft); }
-  .badge.warn { border-color: var(--warn); color: var(--warn); background: var(--warn-soft); }
+  .badge.ok { border-color: var(--ok); color: var(--small-label, var(--ok)); background: var(--ok-soft); }
+  .badge.warn { border-color: var(--warn); color: var(--small-label, var(--warn)); background: var(--warn-soft); }
   button.theme-btn {
     cursor: pointer;
     font-family: var(--mono);
@@ -209,7 +211,7 @@
     font-size: 11px;
     text-transform: uppercase;
     letter-spacing: 0.06em;
-    color: var(--accent);
+    color: var(--small-label, var(--accent));
     margin-bottom: 4px;
   }
   .inspector h2 {
@@ -337,7 +339,7 @@
     display: block;
     font-family: var(--mono);
     font-size: 11px;
-    color: var(--accent);
+    color: var(--small-label, var(--accent));
     margin-bottom: 3px;
   }
   .mini-card span { color: var(--muted); }
