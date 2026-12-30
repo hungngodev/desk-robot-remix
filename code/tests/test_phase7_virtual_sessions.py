@@ -978,7 +978,7 @@ async def test_s06_reminder_eligibility_uses_virtual_autostart_safety_status(
         elif safety == "watchdog":
             await head.command("armdrive")
             head.world.step(BODY_IDLE_WATCHDOG_MS + 1)
-            await wait_for_safety("command_timeout", False)
+            await wait_for_safety("command_timeout_latched", False)
 
         intent = rt.memory.create_standing_intent(rid, "virtual", "blue keys", "Pack the keys.")
         if operation == "checkin":

@@ -127,7 +127,7 @@ async def test_timeout_latches_until_explicit_local_recovery(clock, drive, elaps
     if drive:
         await head.command(drive)
     clock[0] += elapsed
-    assert (await head.status())["safety"]["fault"] == "command_timeout"
+    assert (await head.status())["safety"]["fault"] == "command_timeout_latched"
     for command in ("arm", "halt", "disarm", "stop", "arm"):
         if command == "arm":
             with pytest.raises(HeadError, match="local rearm"):

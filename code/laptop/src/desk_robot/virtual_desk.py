@@ -572,7 +572,7 @@ class VirtualDeskWorld:
         elif self.dock.left_seated or self.dock.right_seated or self.dock.contact:
             fault = "dock_power_connected"
         elif self.command_timeout_latched:
-            fault = "command_timeout"
+            fault = "command_timeout_latched"
         elif self.lifted_off_desk:
             # The owner lifted the body. Mark it unavailable without inventing
             # a failed floor sensor or latching a fault after replacement.

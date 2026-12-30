@@ -200,8 +200,10 @@ class SimulatedHead:
             "safety": {
                 "required": True,
                 "ready": self._cliff_fault_sensor is None and not self._command_timeout_latched,
-                "fault": ("floor_out_of_range" if self._cliff_fault_sensor is not None
-                          else "command_timeout" if self._command_timeout_latched else "none"),
+                "fault": (
+                    "floor_out_of_range" if self._cliff_fault_sensor is not None
+                    else "command_timeout_latched" if self._command_timeout_latched else "none"
+                ),
                 "sensor": 255 if self._cliff_fault_sensor is None else self._cliff_fault_sensor,
             },
         }

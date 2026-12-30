@@ -1,13 +1,22 @@
 """Bounded virtual motion must not depend on UI/status polling cadence."""
 
+import json
 import math
+import shutil
+import subprocess
+from pathlib import Path
 
 import pytest
 from desk_robot.desk_lab import LabDesk
 from desk_robot.operations import dispatch_job_command
 from desk_robot.spatial_pose import decode_pose
 from desk_robot.transport import HeadError
-from desk_robot.virtual_desk import DeskObstacle, VirtualDeskHead, VirtualDeskWorld
+from desk_robot.virtual_desk import (
+    DeskObstacle,
+    VirtualDeskClock,
+    VirtualDeskHead,
+    VirtualDeskWorld,
+)
 
 # Host StepperDrive trace, 1 ms output service, nominal wheel dimensions.
 PHASE_MM = math.pi * 32.5 / 4075.7728
@@ -339,3 +348,58 @@ async def test_turn_checks_the_outer_jaw_but_keeps_the_gap_clear(world, interval
     await head.command("drive 40 -40 100")
     world.step(100)
     assert world.yaw_mrad == pytest.approx(3 * 20 * PHASE_MM)
+
+
+@pytest.fixture(scope="module")
+def body_trace(tmp_path_factory):
+    compiler = shutil.which("g++")
+    if not compiler:
+        pytest.skip("g++ required to compare the WROOM control loop")
+    lib = Path(__file__).resolve().parents[1] / "firmware/body/lib"
+    sources = ("BodyControl", "CliffGuard", "StepperDrive", "BerryImu")
+    includes = (*sources, "PulsePad", "AccessorySensors", "TerminalIr")
+    exe = tmp_path_factory.mktemp("wroom") / "trace"
+    subprocess.run([
+        compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror",
+        *(f"-I{lib / name}" for name in includes),
+        str(Path(__file__).with_name("body_motion_trace.cpp")),
+        *(str(lib / name / f"{name}.cpp") for name in sources), "-o", str(exe),
+    ], check=True, timeout=30)
+    return exe
+
+
+@pytest.mark.parametrize("ticks", [
+    pytest.param(["1 0 drive 20 20 100", "56 0", "57 0", "91 0", "92 0",
+                  "100 0", "101 0", "102 0"], id="ramp-and-pulse"),
+    pytest.param(["1 0 drive 40 40 200", "141 31 drive 40 40 200",
+                  "281 31 drive 40 40 200", "421 31 drive 40 40 200",
+                  "504 0", "505 0 stop", "550 0"], id="renew-and-stop"),
+    pytest.param(["150 29 drive 20 20 180", "199 0", "200 0", "201 0", "210 31"],
+                 id="stale-floor-1"),
+    pytest.param(["1 0 drive 20 20 250", "151 31", "200 0", "201 0", "202 0"],
+                 id="moving-watchdog"),
+    pytest.param(["150 31", "300 31", "450 31", "499 0", "500 0", "501 0"],
+                 id="idle-watchdog"),
+])
+async def test_virtual_motion_matches_compiled_wroom(body_trace, world, ticks):
+    ticks = ["0 31 armdrive", *ticks]
+    trace = subprocess.run([body_trace], input="\n".join(ticks) + "\n",
+                           text=True, capture_output=True, check=True, timeout=10)
+    world.clock = VirtualDeskClock(start_us=1_000_000)
+    head = VirtualDeskHead("robot-01", world)
+    for tick, row in zip(ticks, trace.stdout.splitlines(), strict=True):
+        timestamp, mask, *command = tick.split(maxsplit=2)
+        now = 1000 + int(timestamp)
+        world.step(now - world.clock.now_ms)
+        for lane in range(5):
+            if int(mask) & (1 << lane):
+                world.replay_tof(lane, mm=35 if lane < 4 else 200)
+        if command:
+            await head.command(command[0])
+        observed = await head.status()
+        steps, status = row.split(" ", 1)
+        expected = json.loads(status)
+        assert world.clock.now_ms == now
+        for field in ("armed", "motor", "drive_ms", "watchdog_ms", "safety", "ranges"):
+            assert observed[field] == expected[field], (tick, field)
+        assert world.x_mm - 300 == pytest.approx(int(steps) * PHASE_MM), tick
