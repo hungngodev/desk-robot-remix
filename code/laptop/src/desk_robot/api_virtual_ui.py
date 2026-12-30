@@ -29,7 +29,7 @@ from .brain_arbiter import PRIORITY_HUMAN_SPEECH
 from .config import Settings
 from .controller import OperationError
 from .expression_policy import derive_expression_style
-from .proactive_brain import InteractionTurn
+from .proactive_brain import TURN_TEXT_LIMIT, InteractionTurn
 from .runtime import audio_permission_fields
 from .speech_adapters import ModelDecisionError
 from .streamed_ollama import OllamaStreamProviderError
@@ -136,7 +136,7 @@ def _require_valid_session(
 
 class _UITurnPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    text: str = Field(min_length=1, max_length=800)
+    text: str = Field(min_length=1, max_length=TURN_TEXT_LIMIT)
     event_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,96}$")
 
 
@@ -345,7 +345,7 @@ def _render_ui_html(
   <form id="turnForm" class="row">
     <input id="turnInput" type="text"
            placeholder="Say something to {safe_name}..."
-           maxlength="800" autocomplete="off">
+           maxlength="{TURN_TEXT_LIMIT}" autocomplete="off">
     <button type="submit">Send</button>
   </form>
   <div id="log"></div>

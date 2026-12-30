@@ -36,7 +36,7 @@ from .memory import (
     clean_behavior_character,
 )
 from .pet_brain import record_feedback_fact
-from .proactive_brain import InteractionTurn, VoiceSequence
+from .proactive_brain import TURN_TEXT_LIMIT, InteractionTurn, VoiceSequence
 from .realtime_omni_protocol import pet_name_key
 from .runtime import audio_permission_fields
 from .speech_adapters import ModelDecisionError
@@ -106,7 +106,7 @@ class ReminderCreateRequest(BaseModel):
 
 class BrainTurnRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    text: str = Field(min_length=1, max_length=800)
+    text: str = Field(min_length=1, max_length=TURN_TEXT_LIMIT)
     role: Literal["human", "observation", "initiative"] = "human"
     active_target: str | None = Field(default=None, max_length=80)
     is_directed: bool = True
@@ -118,7 +118,7 @@ class VoiceBrainTurnRequest(BaseModel):
     """Tool-authenticated voice turn request; role, priority, and permissions are server-locked."""
 
     model_config = ConfigDict(extra="forbid")
-    text: str = Field(min_length=1, max_length=800)
+    text: str = Field(min_length=1, max_length=TURN_TEXT_LIMIT)
     active_target: str | None = Field(default=None, max_length=80)
     event_id: str | None = Field(default=None, pattern=_EVENT_ID_PATTERN)
 

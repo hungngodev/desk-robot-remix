@@ -93,6 +93,28 @@ PRIVATE_HISTORY_MARKERS: tuple[str, ...] = (
     *sorted(PRIVATE_CONTEXT_KEYS),
 )
 
+TURN_TEXT_LIMIT = 800
+_DIALOGUE_CHAR_BUDGET = 12 * 240
+
+
+def recent_dialogue(history: Sequence[object]) -> list[dict[str, str]]:
+    """Keep complete recent messages, evicting the oldest first."""
+    remaining = _DIALOGUE_CHAR_BUDGET
+    entries = []
+    for entry in reversed(history[-12:]):
+        if not isinstance(entry, Mapping) or entry.get("role") not in ("user", "assistant"):
+            continue
+        content = entry.get("content")
+        if not isinstance(content, str) or not content.strip():
+            continue
+        text = content.strip()
+        if len(text) > remaining:
+            break
+        entries.append({"role": entry["role"], "content": text})
+        remaining -= len(text)
+    return entries[::-1]
+
+
 TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
     "look": {
         "description": (

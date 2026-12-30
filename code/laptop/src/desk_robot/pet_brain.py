@@ -51,6 +51,7 @@ from .pet_proactive import (
 )
 from .proactive_brain import (
     READ_ONLY_ACTIVE_TOOLS,
+    TURN_TEXT_LIMIT,
     ActiveToolRegistry,
     BrainDecision,
     InteractionTurn,
@@ -65,6 +66,7 @@ from .proactive_brain import (
     proactive_pickup_status_receipt,
     proactive_spatial_recall_receipt,
     recall_memory_read,
+    recent_dialogue,
     redact_context_for_endpoint,
 )
 from .sensor_event_contract import (
@@ -546,11 +548,7 @@ def build_working_context(
     conv = getattr(host, "conversation", None)
     histories = getattr(conv, "histories", None)
     raw_history = histories.get(robot_id, ()) if isinstance(histories, Mapping) else ()
-    recent_history = [
-        {"role": str(item.get("role", "user")), "content": str(item.get("content", ""))[:240]}
-        for item in tuple(raw_history)[-12:]
-        if isinstance(item, Mapping) and item.get("content")
-    ]
+    recent_history = recent_dialogue(tuple(raw_history))
     observations: dict[str, object] = {}
     checkpoint = getattr(state, "scene_checkpoint", None)
     if local_model and proactive is None and checkpoint is not None:
@@ -739,7 +737,7 @@ def _append_conversation_history(
     bucket = histories.setdefault(robot_id, [])
     if not isinstance(bucket, list):
         return
-    bucket.append({"role": role, "content": clean[:400]})
+    bucket.append({"role": role, "content": clean[:TURN_TEXT_LIMIT]})
     if len(bucket) > _MAX_HISTORY_TURNS:
         del bucket[: len(bucket) - _MAX_HISTORY_TURNS]
 

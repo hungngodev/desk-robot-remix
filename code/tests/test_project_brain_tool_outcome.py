@@ -174,6 +174,41 @@ async def _project_app(settings, token, provider):
         yield rt, post, ask, projects
 
 
+@pytest.mark.parametrize(("length", "offset"), [
+    (35, 0), (593, 0), (600, 200), (600, 220), (600, 390), (593, 558), (800, 765),
+])
+async def test_followup_keeps_the_whole_last_request_within_the_dialogue_budget(
+    tmp_path, monkeypatch, length, offset,
+):
+    token, _ = _set_env_tokens(monkeypatch)
+    marker = "For the poem, use the word apricot."
+    request = ("A" * offset + marker).ljust(length, "B")
+    assert len(request) == length
+    packets = []
+
+    def model(call):
+        messages = json.loads(call.content)["messages"]
+        assert [m["role"] for m in messages] == ["system", "user"]
+        packets.append(json.loads(messages[-1]["content"]))
+        return httpx.Response(200, json={"message": {"content": "Noted."}})
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, ask, _):
+        rt.conversation.histories["robot-01"] = [
+            {"role": role, "content": "older " + ("x" * 392)}
+            for _ in range(8) for role in ("user", "assistant")
+        ]
+        await ask("poem", request)
+        await ask("followup", "What word did I ask you to use?")
+        first, second = packets
+        assert first["text"] == request
+        assert second["text"] == "What word did I ask you to use?"
+        prior = second["prior_dialogue"]
+        assert prior[-2:] == [
+            {"role": "user", "content": request}, {"role": "assistant", "content": "Noted."},
+        ]
+        assert len(prior) <= 12 and sum(len(m["content"]) for m in prior) <= 12 * 240
+
+
 def _native_project_calls(arguments):
     return httpx.Response(200, json={"message": {"content": "", "tool_calls": [
         {"id": f"project_{index}", "function": {"name": "idea", "arguments": data}}

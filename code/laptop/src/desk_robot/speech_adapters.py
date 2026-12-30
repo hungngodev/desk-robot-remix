@@ -26,6 +26,7 @@ from .proactive_brain import (
     TOOL_SCHEMAS,
     BrainDecision,
     ToolCall,
+    recent_dialogue,
     redact_context_for_endpoint,
 )
 from .sensor_event_contract import uint32_is_newer
@@ -612,12 +613,7 @@ class OllamaChat:
         user_payload: dict[str, object] = {}
         if local and isinstance(conv_history, list):
             # A remembered request must never compete as another live user or system turn.
-            user_payload["prior_dialogue"] = [
-                {"role": entry["role"], "content": entry["content"].strip()[:400]}
-                for entry in conv_history[-12:]
-                if isinstance(entry, Mapping) and entry.get("role") in ("user", "assistant")
-                and isinstance(entry.get("content"), str) and entry["content"].strip()
-            ]
+            user_payload["prior_dialogue"] = recent_dialogue(conv_history)
         user_payload.update(payload)
         if observations is not None:
             user_payload["observations"] = observations
