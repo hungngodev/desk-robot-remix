@@ -4322,7 +4322,7 @@ class MemoryStore:
         updates = ["revision=revision+1", "updated_at=?"]
         ts = self._coerce_now(now)
         params: list[object] = [ts]
-        proposal = {}
+        proposal: dict[str, str | None] = {}
         if title is not None:
             proposal["title"] = self._validate_brief_text(
                 title, _MAX_PROJECT_TITLE_LEN, "project title",
@@ -4369,13 +4369,14 @@ class MemoryStore:
             if desk_observation is not None:
                 if (not source_event_id or exists[1] != "active" or reconsider_at is not ...
                         or any(value is not None for value in (
-                            title, summary, last_verified_step, next_experiment,
-                            evidence_source, state,
+                            last_verified_step, evidence_source, state,
                         ))):
                     raise RuntimeError("project_observation_unavailable")
                 # Waiting for the writer lock may have retired the camera view or turn.
                 label, at = desk_observation()
-                updates.append(self._CLEAR_PROPOSAL)
+                # A new sighting replaces every proposal derived from the previous one.
+                for key in ("title", "summary", "next_experiment"):
+                    proposal.setdefault(key, None)
                 updates.extend(("observed_label=?", "observed_at=?", "observation_event_id=?",
                                 "observation_source='virtual_desk'"))
                 params.extend((self._validate_brief_text(label, 96, "observed label"),
@@ -4383,7 +4384,9 @@ class MemoryStore:
             elif last_verified_step is not None:
                 updates.append(self._CLEAR_OBSERVATION)
             # Keep the owner's baseline underneath planner edits made with sighting context.
-            derived = exists[2] and source_event_id and last_verified_step is None
+            derived = desk_observation is not None or (
+                exists[2] and source_event_id and last_verified_step is None
+            )
             for key, value in proposal.items():
                 if not derived and last_verified_step is None:
                     updates.append(f"derived_{key}=NULL")

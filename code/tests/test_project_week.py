@@ -215,7 +215,10 @@ async def test_game_uses_only_a_unique_past_sighting_after_restart(
             receipts.append(result)
             if result["name"] == "look":
                 game, = context["active_projects"]
-                return _native_project_calls([_record_view(game, result["call_id"])])
+                update = _record_view(game, result["call_id"])
+                if result["data"].get("visible_matches") == ["blue key"]:
+                    update["next_experiment"] = "Compare blue with the earlier guess."
+                return _native_project_calls([update])
             return _say('{"action":"silence"}')
         if day == 1:
             return _native_project_calls([prediction])
@@ -224,6 +227,10 @@ async def test_game_uses_only_a_unique_past_sighting_after_restart(
             return httpx.Response(200, json={"message": {"tool_calls": [_look_call()]}})
         game, = context["active_projects"]
         past = game.get("observation")
+        assert game["next_experiment"] == (
+            "Compare blue with the earlier guess." if past and past["label"] == "blue key"
+            else prediction["next_experiment"]
+        )
         if not past:
             return _say('{"action":"silence"}')
         assert past["source"] == "virtual_desk" and past["historical_not_current"]
@@ -244,7 +251,6 @@ async def test_game_uses_only_a_unique_past_sighting_after_restart(
                     assert receipts[-1]["ok"] == bool(expected)
                     assert game["id"] == first["id"]
                     assert game["source_event_id"] == first["source_event_id"]
-                    assert game["next_experiment"] == prediction["next_experiment"]
                     assert game["last_verified_step"] == ""
                     assert game["revision"] == first["revision"] + bool(expected)
                     assert game["observed_label"] == expected
@@ -290,9 +296,10 @@ async def test_observation_never_crosses_a_changed_project_or_view(tmp_path, mon
             await post(f"{_API}/projects/{game['id']}", {
                 "expected_revision": game["revision"], **edit,
             })
-        return _native_project_calls([_record_view(
-            game, "unrelated" if change == "wrong_id" else results[-1]["call_id"],
-        )])
+        call_id = "unrelated" if change == "wrong_id" else results[-1]["call_id"]
+        return _native_project_calls([{
+            **_record_view(game, call_id), "next_experiment": "A rejected idea",
+        }])
 
     async with (
         httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as client,
@@ -316,6 +323,7 @@ async def test_observation_never_crosses_a_changed_project_or_view(tmp_path, mon
             return
         game, = await projects()
         assert game["observed_label"] is None
+        assert game["next_experiment"] == ""
         assert game["revision"] == (2 if change in ("pause", "correction") else 1)
         assert game["state"] == ("paused" if change == "pause" else "active")
         assert game["last_verified_step"] == ("Green" if change == "correction" else "")
@@ -359,7 +367,8 @@ def test_forget_observation_keeps_original_project_and_fences_delayed_write(tmp_
 
 
 @pytest.mark.parametrize("action", ["forget", "correct", "replace", "owner"])
-def test_reopened_planner_retracts_dependent_proposals_only(tmp_path, action):
+@pytest.mark.parametrize("combined", [False, True])
+def test_reopened_planner_retracts_dependent_proposals_only(tmp_path, action, combined):
     from types import SimpleNamespace
 
     from desk_robot.memory import MemoryStore
@@ -371,15 +380,19 @@ def test_reopened_planner_retracts_dependent_proposals_only(tmp_path, action):
         source_event_id="start",
     )
     store.remember(_ROBOT, "look", "Blue key", kind="object", source_robot=_ROBOT, witnessed=True)
-    seen = store.update_project(
-        _ROBOT, game.id, game.revision, source_event_id="look",
-        desk_observation=lambda: ("blue key", 100.0),
-    )
+    proposal = dict(title="Guess blue", summary="Key was blue", next_experiment="Why blue?")
     changed = store.update_project(
-        _ROBOT, game.id, seen.revision, title="Guess blue", summary="Key was blue",
-        next_experiment="Why blue?", source_event_id="reconsider",
+        _ROBOT, game.id, game.revision, source_event_id="look",
+        desk_observation=lambda: ("blue key", 100.0), **(proposal if combined else {}),
     )
-    assert changed.next_experiment == "Why blue?"
+    if not combined:
+        changed = store.update_project(
+            _ROBOT, game.id, changed.revision, source_event_id="reconsider", **proposal,
+        )
+    assert changed.revision == game.revision + (1 if combined else 2)
+    assert (changed.title, changed.summary, changed.next_experiment) == (
+        "Guess blue", "Key was blue", "Why blue?",
+    )
     if action == "forget":
         store.forget_linked_context(_ROBOT, event_ids=("look",))
     elif action == "correct":
@@ -388,14 +401,16 @@ def test_reopened_planner_retracts_dependent_proposals_only(tmp_path, action):
         store.update_project(
             _ROBOT, game.id, changed.revision, source_event_id="next",
             desk_observation=lambda: ("red key", 200.0),
+            next_experiment="Why red?" if combined else None,
         )
+        store.forget_linked_context(_ROBOT, event_ids=("look",))
     else:
         store.update_project(_ROBOT, game.id, changed.revision, last_verified_step="New rules")
     host = SimpleNamespace(memory=MemoryStore(tmp_path, [_ROBOT]))
     restored, = _load_local_active_projects(host, _ROBOT, query_text="")
     assert restored["revision"] == changed.revision + 1
     assert (restored["title"], restored["summary"], restored["next_experiment"]) == (
-        "Guess", "Keep score", "Round two",
+        "Guess", "Keep score", "Why red?" if combined and action == "replace" else "Round two",
     )
     assert restored["last_verified_step"] == ("New rules" if action == "owner" else "My rules")
     if action == "replace":

@@ -1790,18 +1790,11 @@ def build_active_tool_registry(
                     source_event_id=_valid_event_id(turn.source_event_id),
                 )
                 return {"retired": True, "project_id": project_id, "state": retired.state}
+            look = None
             if look_id := call.arguments.get("look_call_id"):
                 look = (state_bag or {}).get("completed_looks", {}).get(look_id)
                 if not look or (project_id, exp_rev) not in look.projects:
                     raise RuntimeError("project_observation_unavailable")
-                observed = host.memory.update_project(
-                    robot_id, project_id, exp_rev, desk_observation=look.read,
-                    source_event_id=_valid_event_id(turn.source_event_id),
-                )
-                return {
-                    "updated": True, "project_id": observed.id, "revision": observed.revision,
-                    "state": observed.state, "observation_recorded": True,
-                }
             updated = host.memory.update_project(
                 robot_id,
                 project_id,
@@ -1825,6 +1818,7 @@ def build_active_tool_registry(
                 ),
                 state="paused" if op == "pause_project" else None,
                 reconsider_at=reconsider_val,
+                desk_observation=look.read if look else None,
                 source_event_id=_valid_event_id(turn.source_event_id),
             )
             return {
@@ -1832,6 +1826,7 @@ def build_active_tool_registry(
                 "project_id": updated.id,
                 "revision": updated.revision,
                 "state": updated.state,
+                **({"observation_recorded": True} if look else {}),
             }
         summary = str(call.arguments.get("summary") or "").strip()[:240]
         if not summary:
