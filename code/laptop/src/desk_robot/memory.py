@@ -4191,7 +4191,6 @@ class MemoryStore:
         ):
             raise ValueError("Invalid source_event_id")
         reconsider_val = self._validate_optional_ts(reconsider_at, "project reconsider_at")
-        ts = self._coerce_now(now)
         resolved_id = (
             f"proj_{secrets.token_hex(8)}"
             if project_id is None
@@ -4199,6 +4198,7 @@ class MemoryStore:
         )
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
+            ts = self._coerce_now(now)
             if source_event_id is not None:
                 self._require_source_event_not_forgotten(db, source_event_id)
                 if origin_idea_id is None:
@@ -4222,8 +4222,9 @@ class MemoryStore:
                 # A saved idea identifies a promotion, even when one request
                 # promotes several independent ideas. Existing projects outlive ideas.
                 if db.execute(
-                    "SELECT 1 FROM short_lived_ideas WHERE robot_id=? AND id=?",
-                    (robot_id, origin_idea_id),
+                    "SELECT 1 FROM short_lived_ideas WHERE robot_id=? AND id=? "
+                    "AND state='active' AND expires_at > ?",
+                    (robot_id, origin_idea_id, ts),
                 ).fetchone() is None:
                     raise ValueError("Origin idea not found for robot")
             if clean_src == "initiative":

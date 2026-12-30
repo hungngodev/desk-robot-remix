@@ -293,6 +293,48 @@ def test_exact_expired_materialization_respects_source_and_pet_owner(tmp_path, m
     assert _idea_state(store, PEER, peer.id) == "active"
 
 
+@pytest.mark.parametrize("stop", ["expiry", "dismiss", "forget"])
+def test_new_promotion_requires_live_idea_but_retry_keeps_the_project(tmp_path, stop):
+    store = MemoryStore(tmp_path / "private", [RID])
+    original = store.save_idea(RID, "Original", now=1000, ttl_s=60)
+    saved = store.create_project(RID, "First", origin_idea_id=original.id, now=1059)
+    other = store.save_idea(RID, "Second", now=1000, ttl_s=60, source_event_id="second")
+    now = 1060 if stop == "expiry" else 1059
+    if stop == "dismiss":
+        store.dismiss_idea(other.id, robot_id=RID, now=now)
+    elif stop == "forget":
+        store.forget_linked_context(RID, event_ids=("second",))
+
+    with pytest.raises(ValueError, match="Origin idea"):
+        store.create_project(RID, "Too late", origin_idea_id=other.id, now=now)
+    assert store.create_project(RID, "Replay", origin_idea_id=original.id, now=1070) == saved
+    assert store.list_projects(RID) == [saved]
+
+
+def test_idea_must_still_be_live_when_the_project_writer_starts(tmp_path, monkeypatch):
+    store = MemoryStore(tmp_path / "private", [RID])
+    idea = store.save_idea(RID, "Expiring", now=1000, ttl_s=60)
+    connect = store._connect
+    now = 1059
+
+    @contextmanager
+    def delayed_writer(robot_id):
+        def advance(statement):
+            nonlocal now
+            if statement == "BEGIN IMMEDIATE":
+                now = idea.expires_at
+
+        with connect(robot_id) as db:
+            db.set_trace_callback(advance)
+            yield db
+
+    monkeypatch.setattr(store, "_connect", delayed_writer)
+    monkeypatch.setattr(time, "time", lambda: now)
+    with pytest.raises(ValueError, match="Origin idea"):
+        store.create_project(RID, "Late project", origin_idea_id=idea.id)
+    assert not store.list_projects(RID)
+
+
 def test_explicit_dismiss_cutoff_keeps_caller_time_semantics(tmp_path):
     store = MemoryStore(tmp_path / "private", [RID])
     then = time.time() - 30

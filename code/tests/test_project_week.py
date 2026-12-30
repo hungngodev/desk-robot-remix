@@ -548,6 +548,73 @@ async def test_pending_project_edit_cannot_restore_forgotten_view(
         assert not receipts
 
 
+@pytest.mark.parametrize("elapsed,ttl", [(900, None), (86460, 172800)])
+async def test_resume_saved_thought_and_advance_from_its_receipts(
+    tmp_path, monkeypatch, elapsed, ttl,
+):
+    token, _ = _set_env_tokens(monkeypatch)
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    thought = "Try a different clue for each desk puzzle. " * 4 + "Start with the violet key."
+    contexts = []
+
+    def model(request):
+        ctx = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        contexts.append(ctx)
+        if len(contexts) == 1:
+            offer = {"op": "save", "summary": thought}
+            if ttl:
+                offer["ttl_s"] = ttl
+            return _native_project_calls([offer])
+        if len(contexts) == 3:
+            idea, = ctx["ideas"]
+            return _native_project_calls([{
+                "op": "promote_project", "idea_id": idea["id"], "title": "Desk puzzle",
+                "summary": idea["summary"], "next_experiment": "Compare colors.",
+            }])
+        if len(contexts) == 4:
+            game, = ctx["active_projects"]
+            return _native_project_calls([{
+                "op": "update_project", "project_id": game["id"],
+                "expected_revision": game["revision"], "next_experiment": "Compare shapes.",
+            }], prefix="advance")
+        return _say('{"action":"silence"}')
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
+        await _opportunity(rt)
+        assert not await projects()
+        original, = rt.memory.list_active_ideas(_ROBOT)
+    now += elapsed
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
+        await _opportunity(rt)
+        assert contexts[2]["ideas"][0]["summary"] == thought
+        assert not rt.conversation.speaker.spoken
+    async with _authorized_project_session(tmp_path, token, model) as (_, _, _, projects):
+        game, = await projects()
+        assert game["origin_idea_id"] == original.id and game["revision"] == 2
+        assert game["next_experiment"] == "Compare shapes." and not game["last_verified_step"]
+
+
+@pytest.mark.parametrize("forget", ["thought", "unrelated"])
+async def test_forget_during_idea_turn_retires_only_the_relevant_reply(
+    tmp_path, monkeypatch, forget,
+):
+    token, _ = _set_env_tokens(monkeypatch)
+
+    async def model(request):
+        ctx = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        thought, = ctx["ideas"]
+        assert thought["summary"] == "Scarlet puzzle"
+        await post(f"{_API}/forget", {"event_ids": [forget]})
+        return _invite("Another round of the scarlet puzzle?")
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, _):
+        rt.memory.save_idea(_ROBOT, "Scarlet puzzle", source_event_id="thought")
+        await _opportunity(rt)
+        assert bool(rt.conversation.speaker.spoken) == (forget == "unrelated")
+        assert bool(rt.memory.list_active_ideas(_ROBOT)) == (forget == "unrelated")
+
+
 @pytest.mark.parametrize("directed", [False, True])
 @pytest.mark.parametrize("effect", ["speak", "promote"])
 async def test_forget_plain_project_while_considering_it(tmp_path, monkeypatch, directed, effect):

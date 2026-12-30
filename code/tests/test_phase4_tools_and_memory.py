@@ -708,7 +708,7 @@ async def test_reminder_idempotent_across_restart_and_cancel_never_resurrects(tm
 
 
 async def test_due_exam_idea_survives_competing_ideas_and_project_outlives_expiry(tmp_path):
-    now = 1_700_000_000.0
+    now = time.time()
     settings, memory, _, _, _, pet = _make_pet(tmp_path)
     try:
         exam = memory.save_idea(

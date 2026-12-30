@@ -209,9 +209,9 @@ async def test_followup_keeps_the_whole_last_request_within_the_dialogue_budget(
         assert len(prior) <= 12 and sum(len(m["content"]) for m in prior) <= 12 * 240
 
 
-def _native_project_calls(arguments):
+def _native_project_calls(arguments, *, prefix="project"):
     return httpx.Response(200, json={"message": {"content": "", "tool_calls": [
-        {"id": f"project_{index}", "function": {"name": "idea", "arguments": data}}
+        {"id": f"{prefix}_{index}", "function": {"name": "idea", "arguments": data}}
         for index, data in enumerate(arguments)
     ]}})
 

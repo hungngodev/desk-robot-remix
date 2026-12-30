@@ -397,6 +397,7 @@ def _load_local_active_ideas(
     *,
     query_text: str = "",
     now: float | None = None,
+    planning: _PlanningProjects | None = None,
 ) -> list[dict[str, object]]:
     memory = getattr(host, "memory", None)
     if memory is None:
@@ -422,16 +423,18 @@ def _load_local_active_ideas(
         newest = -float(getattr(idea, "created_at", 0.0))
         return (due_now, overlap, upcoming, newest)
 
-    items.sort(key=_sort_key)
+    items = sorted(items, key=_sort_key)[:5]
+    if planning is not None:
+        planning.sources.update(idea.source_event_id for idea in items if idea.source_event_id)
     return [
         {
             "id": idea.id,
-            "summary": idea.summary[:160],
+            "summary": idea.summary,
             "context_tags": list(getattr(idea, "context_tags", ())),
             "reconsider_at": getattr(idea, "reconsider_at", None),
             "expires_at": getattr(idea, "expires_at", None),
         }
-        for idea in items[:5]
+        for idea in items
     ]
 
 
@@ -701,7 +704,9 @@ def build_working_context(
             and (proactive is None or proactive.private_memory_allowed)
         ):
             query_text = f"{text} {active_target or ''}"
-            ideas = _load_local_active_ideas(host, robot_id, query_text=query_text)
+            ideas = _load_local_active_ideas(
+                host, robot_id, query_text=query_text, planning=planning,
+            )
             if ideas:
                 raw["ideas"] = ideas
             projects = _load_local_active_projects(
@@ -2925,7 +2930,7 @@ async def run_brain_turn(
             projects = context.get("active_projects", ())
             state_bag["project_revisions"] = planning.revisions
             state_bag["planning_projects"] = frozenset((p["id"], p["revision"]) for p in projects)
-            if projects:
+            if projects or context.get("ideas"):
                 turn_state.bind_project_sources(start_gen, planning.sources)
                 if project_current is None:
                     project_current = host._extended_tool_permission(robot_id, "project_context")
