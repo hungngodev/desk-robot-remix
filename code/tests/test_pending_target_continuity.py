@@ -504,7 +504,7 @@ async def test_actual_native_final_target_continues_while_old_diagnostic_owned(
     "variant",
     [
         "parked-then-signed", "none-then-signed", "parked-then-typed",
-        "parked-then-signed-forget", "signed-restore-after-tool",
+        "parked-then-signed-forget", "signed-restore-after-tool", "signed-followup",
     ],
 )
 async def test_pending_prior_correction_cannot_outrank_accepted_current_final_target(
@@ -521,6 +521,10 @@ async def test_pending_prior_correction_cannot_outrank_accepted_current_final_ta
         "New independent topic: the crimson mug.",
         "What about it?",
     )
+    followup = variant == "signed-followup"
+    if followup:
+        X = "cerulean notebook"
+        PA, PB = "Actually, the cerulean notebook instead.", "Where is it?"
     OP, TOOL, BRIDGE = "o" * 40, "t" * 40, "s" * 40
     monkeypatch.setenv("DESK_ROBOT_API_TOKEN", OP)
     monkeypatch.setenv("DESK_ROBOT_TOOL_TOKEN", TOOL)
@@ -574,6 +578,8 @@ async def test_pending_prior_correction_cannot_outrank_accepted_current_final_ta
         )
         prompt = ctx["text"]
         traces.append(ctx)
+        if prompt == "Remember the green notebook.":
+            return reply({"action": "silence", "active_target": "green notebook"})
         if prompt == PA:
             if not ctx.get("tool_results"):
                 return reply(
@@ -598,6 +604,9 @@ async def test_pending_prior_correction_cannot_outrank_accepted_current_final_ta
             await a_release.wait()
             return reply({"action": "silence", "active_target": X})
         if prompt == PB:
+            if followup:
+                assert ctx["active_target"] == X
+                return reply({"action": "silence"})
             if variant == "signed-restore-after-tool":
                 if not ctx.get("tool_results"):
                     assert ctx["active_target"] == Y and ctx["ideas"]
@@ -694,6 +703,10 @@ async def test_pending_prior_correction_cannot_outrank_accepted_current_final_ta
             monkeypatch.setattr(rt.memory, "record_outcome", hold_actual_terminal)
             a = b = None
             try:
+                if followup:
+                    (await user.post(URL + "/turn", headers=auth, json={
+                        "event_id": "older-topic", "text": "Remember the green notebook.",
+                    })).raise_for_status()
                 if variant != "none-then-signed":
                     a = asyncio.create_task(
                         user.post(URL + "/turn", headers=auth, json={"event_id": A, "text": PA})
@@ -712,9 +725,12 @@ async def test_pending_prior_correction_cannot_outrank_accepted_current_final_ta
                         and state.pending_target_reference.source_event_id == A
                     )
                     assert rt.memory.list_active_ideas(RID)[0].source_event_id == A
-                body = json.dumps(
-                    {"event_id": B, "text": PB, "active_target": Y}, separators=(",", ":")
-                ).encode()
+                payload = {"event_id": B, "text": PB}
+                if followup:
+                    assert state.active_target == "green notebook"
+                else:
+                    payload["active_target"] = Y
+                body = json.dumps(payload, separators=(",", ":")).encode()
                 if variant == "parked-then-typed":
                     b = asyncio.create_task(
                         user.post(URL + "/turn", headers=auth, json=json.loads(body))
@@ -741,9 +757,9 @@ async def test_pending_prior_correction_cannot_outrank_accepted_current_final_ta
                         f"traces={traces}"
                     )
                 assert not b.done() and not diag_returns.is_set()
-                assert (
-                    state.active_target == Y and state.active_target_reference.source_event_id == B
-                )
+                expected, source = (X, A) if followup else (Y, B)
+                assert state.active_target == expected
+                assert state.active_target_reference.source_event_id == source
                 if variant == "parked-then-signed-forget":
                     forgotten = (
                         (await user.post(URL + "/forget", headers=auth, json={"event_ids": [A]}))
@@ -771,7 +787,8 @@ async def test_pending_prior_correction_cannot_outrank_accepted_current_final_ta
                 if old.status_code == 200:
                     assert not old.json().get("text")
                 assert not rt.coordinator.has_motion_authority(RID)
-                assert cctx.get("active_target") == c["active_target"] == state.active_target == Y
+                assert cctx.get("active_target") == c["active_target"] == expected
+                assert state.active_target == expected
             finally:
                 a_release.set()
                 b_release.set()

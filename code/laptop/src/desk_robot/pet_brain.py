@@ -2506,17 +2506,12 @@ async def run_brain_turn(
             and turn.priority == PRIORITY_HUMAN_SPEECH
             and proactive is None and not evaluate_only
         ):
-            # The signed bridge request reserves its reply only after the same
-            # durable source admission as typed turns. Live VAD already owns
-            # positive generations. Preserve existing signed target priority,
-            # but an inherited reference keeps its original source event.
-            snap = turn_state.on_human_speech_onset()
-            start_gen = snap.value
-            committed = turn_state.active_target_reference
+            # A signed follow-up can refer to an interrupted correction. Keep its
+            # original source so Forget still retires the inherited subject.
+            start_gen = turn_state.on_human_speech_onset().value
             admitted_target = (
                 supplied_target if supplied_target is not None and supplied_target.text
-                else committed if committed is not None and committed.text
-                else inherited
+                else inherited or turn_state.active_target_reference
             )
         elif turn.turn_generation > 0 and turn.turn_generation == turn_state.generation:
             start_gen = turn_state.generation
