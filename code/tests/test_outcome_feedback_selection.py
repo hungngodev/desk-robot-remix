@@ -173,6 +173,70 @@ def test_timing_is_distinct_from_usefulness(tmp_path, text, topic):
     assert learned.get("topic") == topic
 
 
+@pytest.mark.parametrize("change", ["withdraw", "reverse", "sibling"])
+def test_upgrade_identifies_a_single_rated_sibling(tmp_path, change):
+    store = MemoryStore(tmp_path, [_RID])
+    event = "legacy-reply"
+    store.remember(_RID, event, "Game", source_robot=_RID, witnessed=True, kind="user_statement")
+
+    def record():
+        return store.record_outcome(
+            _RID, event_id=event, cue="face", chosen_action="express", outcome="displayed",
+        )
+
+    def rate(row, text):
+        _, teach = store.attach_outcome_feedback(_RID, event, text, outcome_id=row.id)
+        if teach:
+            store.save_feedback_fact(_RID, event, row.id, text, 0)
+
+    first, sibling = record(), record()
+    rate(first, "Helpful")
+    with store._connect(_RID) as db:
+        db.execute("ALTER TABLE learned_habits DROP COLUMN source_outcome_id")
+        db.execute("ALTER TABLE semantic_fact_sources DROP COLUMN source_outcome_id")
+    store = MemoryStore(tmp_path, [_RID])
+    if change == "sibling":
+        rate(sibling, "Helpful")
+        rate(sibling, "Withdraw my rating")
+    else:
+        rate(first, "Not helpful" if change == "reverse" else "Withdraw my rating")
+    reopened = MemoryStore(tmp_path, [_RID])
+    actual = [f.value for f in reopened.active_semantic_facts(_RID, predicate="operator_feedback")]
+    assert actual == {"withdraw": [], "reverse": ["Not helpful"], "sibling": ["Helpful"]}[change]
+    if change == "withdraw":
+        assert _signal(reopened) is None
+
+
+@pytest.mark.parametrize("other", ["Helpful", "Not helpful"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_legacy_advice_survives_only_with_a_supporting_rating(tmp_path, other, reverse):
+    store = MemoryStore(tmp_path, [_RID])
+    event = "legacy-two"
+    store.remember(_RID, event, "Game", source_robot=_RID, witnessed=True, kind="user_statement")
+    replies = [
+        store.record_outcome(
+            _RID, event_id=event, cue="face", chosen_action="express", outcome="displayed",
+        ).id for _ in range(2)
+    ]
+    # The previous schema kept the first fact but the last habit for an event.
+    store.attach_outcome_feedback(_RID, event, "Helpful", outcome_id=replies[0])
+    store.save_feedback_fact(_RID, event, replies[0], "Helpful", 0)
+    store.attach_outcome_feedback(_RID, event, other, outcome_id=replies[1])
+    with store._connect(_RID) as db:
+        db.execute("ALTER TABLE learned_habits DROP COLUMN source_outcome_id")
+        db.execute("ALTER TABLE semantic_fact_sources DROP COLUMN source_outcome_id")
+    if reverse:
+        replies.reverse()
+    for i, reply in enumerate(replies):
+        store = MemoryStore(tmp_path, [_RID])
+        store.attach_outcome_feedback(_RID, event, "Withdraw my rating", outcome_id=reply)
+        facts = store.active_semantic_facts(_RID, predicate="operator_feedback")
+        assert [f.value for f in facts] == (
+            ["Helpful"] if i == 0 and (reverse or other == "Helpful") else []
+        )
+        assert bool(_signal(store)) == (i == 0 and (not reverse or other == "Helpful"))
+
+
 @pytest.mark.parametrize("newer", ["none", "sibling", "other", "manual"])
 async def test_withdraw_rating_only_revokes_its_own_evidence(feedback_app, newer):
     app, auth = feedback_app

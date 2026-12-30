@@ -194,6 +194,10 @@ _WITHDRAW_RATING = re.compile(
 )
 
 
+def _confirmed_feedback(outcome: str) -> bool:
+    return outcome == "displayed" or outcome in CONFIRMED_SPEECH_OUTCOMES.values()
+
+
 def _classify_feedback_signal(feedback: str) -> dict[str, str]:
     lowered = unicodedata.normalize("NFC", feedback).casefold().replace("\u2019", "'")
     if _FEEDBACK_STOP_RE.search(lowered):
@@ -4524,26 +4528,45 @@ class MemoryStore:
 
     @staticmethod
     def _retire_feedback(db: sqlite3.Connection, robot_id: str, event: str, selected: str) -> None:
-        # Older rows only identify the event. Infer ownership only for an unambiguous event.
-        legacy = not db.execute(
-            "SELECT 1 FROM interaction_outcomes WHERE robot_id=? AND event_id=? AND id<>?",
+        habit = db.execute(
+            """SELECT source_outcome_id, value_json FROM learned_habits
+                WHERE robot_id=? AND key='feedback_signal' AND source_event_id=?
+                  AND (source_outcome_id=? OR source_outcome_id IS NULL)""",
             (robot_id, event, selected),
         ).fetchone()
-        db.execute(
-            """DELETE FROM learned_habits
-                WHERE robot_id=? AND key='feedback_signal' AND source_event_id=?
-                  AND (source_outcome_id=? OR (source_outcome_id IS NULL AND ?))""",
-            (robot_id, event, selected, legacy),
-        )
-        removed = db.execute(
-            """DELETE FROM semantic_fact_sources
-                WHERE event_id=? AND (source_outcome_id=? OR (source_outcome_id IS NULL AND ?))
-                  AND fact_key IN (SELECT fact_key FROM semantic_facts
-                                  WHERE predicate='operator_feedback' AND status='active')
-                RETURNING fact_key""",
-            (event, selected, legacy),
+        facts = db.execute(
+            """SELECT source_outcome_id, fact_key, value
+                 FROM semantic_fact_sources JOIN semantic_facts USING(fact_key)
+                WHERE event_id=? AND predicate='operator_feedback' AND status='active'
+                  AND (source_outcome_id=? OR source_outcome_id IS NULL)""",
+            (event, selected),
         ).fetchall()
-        for (key,) in removed:
+
+        # Event-only rows predate outcome attribution. Keep each only while another
+        # confirmed rating independently supports that particular habit or fact.
+        supported = set()
+        if (habit and habit[0] is None) or any(row[0] is None for row in facts):
+            for text, outcome in db.execute(
+                """SELECT feedback, outcome FROM interaction_outcomes
+                    WHERE robot_id=? AND event_id=? AND id<>? AND feedback IS NOT NULL""",
+                (robot_id, event, selected),
+            ):
+                if _confirmed_feedback(outcome) and not _WITHDRAW_RATING.match(text):
+                    supported.add(text)
+        if habit and (habit[0] is not None or not any(
+            {**_classify_feedback_signal(text), "event_id": event[:64]} == json.loads(habit[1])
+            for text in supported
+        )):
+            db.execute(
+                "DELETE FROM learned_habits WHERE robot_id=? AND key='feedback_signal'",
+                (robot_id,),
+            )
+        for owner, key, value in facts:
+            if owner is None and any(" ".join(text[:160].split()) == value for text in supported):
+                continue
+            db.execute(
+                "DELETE FROM semantic_fact_sources WHERE event_id=? AND fact_key=?", (event, key),
+            )
             remaining, = db.execute(
                 "SELECT COUNT(*) FROM semantic_fact_sources WHERE fact_key=?", (key,),
             ).fetchone()
@@ -4568,17 +4591,19 @@ class MemoryStore:
             ).fetchone()
             if not current or current[0] != feedback.strip():
                 return
-            if current[1] != "displayed" and current[1] not in CONFIRMED_SPEECH_OUTCOMES.values():
+            if not _confirmed_feedback(current[1]):
                 return
             key = f"feedback_{event_id[:24]}".lower().replace("-", "_")
+            value = current[0][:160]
             if db.execute(
-                """SELECT 1 FROM semantic_fact_sources
-                    WHERE fact_key=? AND event_id=? AND source_outcome_id<>?""",
-                (key, event_id, outcome_id),
+                """SELECT 1 FROM semantic_facts JOIN semantic_fact_sources USING (fact_key)
+                    WHERE fact_key=? AND predicate='operator_feedback' AND status='active'
+                      AND (value<>? OR (event_id=? AND source_outcome_id IS NOT ?))""",
+                (key, " ".join(value.split()), event_id, outcome_id),
             ).fetchone():
                 key = "feedback." + hashlib.sha256(outcome_id.encode()).hexdigest()[:40]
             fact = self._consolidate_semantic_fact_tx(
-                db, robot_id, fact_key=key, predicate="operator_feedback", value=current[0][:160],
+                db, robot_id, fact_key=key, predicate="operator_feedback", value=value,
                 source_event_ids=[event_id], confidence=0.9, consent_epoch=consent_epoch,
                 verified_at=time.time(),
             )
@@ -4634,7 +4659,7 @@ class MemoryStore:
             # Explicit annotation is independent of automatic generalization.
             # Submitted/unknown playback and ambiguous wording cannot teach
             # either a habit or a derived semantic fact.
-            confirmed = outcome == "displayed" or outcome in CONFIRMED_SPEECH_OUTCOMES.values()
+            confirmed = _confirmed_feedback(outcome)
             withdraw = bool(_WITHDRAW_RATING.match(clean_feedback))
             signal = _classify_feedback_signal(clean_feedback) if confirmed and not withdraw else {}
             can_teach = bool(signal)

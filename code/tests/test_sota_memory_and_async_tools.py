@@ -261,7 +261,10 @@ async def test_forgetting_feedback_retires_only_its_semantic_support(
             )
             assert await feedback(event_id) == 1
         initial = {first_key: ("Helpful", 2 if collision == "same_value" else 1)}
-        if collision == "none":
+        if collision == "different_value":
+            # A shared normalized prefix cannot erase a distinct opinion.
+            second_key, = feedback_facts().keys() - {first_key}
+        if collision != "same_value":
             initial[second_key] = ("Not helpful", 1)
         assert feedback_facts() == initial
         ordinary = memory.consolidate_semantic_fact(
