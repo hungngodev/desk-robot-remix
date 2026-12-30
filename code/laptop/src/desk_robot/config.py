@@ -229,12 +229,16 @@ class RobotConfig(BaseModel):
     voice: str = "af_heart"
     _configured_identity: tuple[str, str] | None = PrivateAttr(default=None)
 
+    @property
+    def configured_name(self) -> str:
+        return self._configured_identity[0] if self._configured_identity else self.name
+
     def apply_identity(self, name: str | None, voice: str | None) -> None:
         if self._configured_identity is None:
             if name is None and voice is None:
                 return
             self._configured_identity = self.name, self.voice
-        self.name = name or self._configured_identity[0]
+        self.name = name or self.configured_name
         self.voice = voice or self._configured_identity[1]
 
     @property

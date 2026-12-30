@@ -644,6 +644,15 @@ def register_pet_routes(
             "motor_authorized": False,
         }
 
+    name_writes = asyncio.Lock()
+
+    def check_name(active_settings: Settings | None, robot_id: str, name: str | None) -> None:
+        if active_settings is None:
+            return
+        key = pet_name_key(name or active_settings.robot(robot_id).configured_name)
+        if any(r.id != robot_id and pet_name_key(r.name) == key for r in active_settings.robots):
+            raise ValueError("Another pet already uses that name")
+
     @app.post("/v1/pet/{robot_id}/behavior", dependencies=[Depends(op_dep)])
     async def update_pet_behavior(robot_id: str, request: BehaviorUpdateRequest):
         active_runtime, active_settings, memory = _resolve_runtime_and_settings(
@@ -660,11 +669,6 @@ def register_pet_routes(
             )
             preferences = current.preferences
         if request.name is not None and robot is not None:
-            if any(
-                r.id != robot_id and pet_name_key(r.name) == pet_name_key(request.name)
-                for r in active_settings.robots
-            ):
-                raise HTTPException(422, "Another pet already uses that name")
             character = renamed_character(character, robot.name, request.name)
         try:
             profile = await _mutate_behavior_profile(
@@ -673,6 +677,9 @@ def register_pet_routes(
                 memory.save_behavior_revision,
                 request.expected_revision,
                 character=character,
+                validate_name=(
+                    partial(check_name, active_settings, robot_id) if request.name else None
+                ),
                 name=request.name,
                 voice=request.voice,
                 preferences=preferences,
@@ -703,6 +710,7 @@ def register_pet_routes(
 
         return await apply_mutation(
             None, commit, robot_id, invalidate=sync, privacy_reads=False,
+            serialize=name_writes if kwargs.get("validate_name") else None,
         )
 
     @app.post("/v1/pet/{robot_id}/behavior/undo", dependencies=[Depends(op_dep)])
@@ -718,6 +726,7 @@ def register_pet_routes(
                 memory.undo_behavior_revision,
                 request.target_revision,
                 *_default_behavior(robot),
+                validate_name=partial(check_name, active_settings, robot_id),
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc

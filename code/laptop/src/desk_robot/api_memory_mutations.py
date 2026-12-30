@@ -53,12 +53,20 @@ def _create_memory_mutation_runner(
 
     async def apply_mutation(reserve, mutate, robot_id, *args, invalidate,
                              always_invalidate=False, episode_id=None,
-                             retire_source=None, target_scope=None, privacy_reads=True):
+                             retire_source=None, target_scope=None, privacy_reads=True,
+                             serialize: asyncio.Lock | None = None):
         def storage_call(operation, **kwargs):
             with _memory_storage_errors():
                 return operation(robot_id, *args, **kwargs)
 
         async def owned_mutation():
+            if serialize is None:
+                return await write_and_publish()
+            # The worker owns the lock through publication even if the client disconnects.
+            async with serialize:
+                return await write_and_publish()
+
+        async def write_and_publish():
             lock = reservation_locks[robot_id]
             admission = admission_getter()
             if not isinstance(admission, MemoryAdmissionController):

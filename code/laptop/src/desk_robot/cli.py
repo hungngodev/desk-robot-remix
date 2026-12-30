@@ -372,7 +372,7 @@ async def _request_pet(client: httpx.AsyncClient, args: argparse.Namespace) -> o
             validate_pet_identity(args.name, args.voice)
             character = args.character
             preferences = args.preference
-            if character is None or preferences is None:
+            if character is None or preferences is None or args.name is not None:
                 profile_resp = await client.get(f"/v1/pet/{robot}/profile", timeout=8)
                 profile_resp.raise_for_status()
                 profile = profile_resp.json()
@@ -382,8 +382,8 @@ async def _request_pet(client: httpx.AsyncClient, args: argparse.Namespace) -> o
                     character = profile.get("character")
                     if not isinstance(character, str):
                         raise ValueError("Invalid character in pet profile response")
-                    if args.name is not None:
-                        character = renamed_character(character, profile["name"], args.name)
+                if args.name is not None:
+                    character = renamed_character(character, profile["name"], args.name)
                 if preferences is None:
                     preferences = profile.get("preferences")
                     if not isinstance(preferences, list) or not all(

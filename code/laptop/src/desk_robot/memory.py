@@ -4881,6 +4881,7 @@ class MemoryStore:
         constraints: BehaviorConstraints | None = None,
         name: str | None = None,
         voice: str | None = None,
+        validate_name: Callable[[str | None], None] | None = None,
         note: str = "",
         now: float | None = None,
     ) -> BehaviorProfile:
@@ -4888,6 +4889,8 @@ class MemoryStore:
         if type(expected_revision) is not int or expected_revision < 0:
             raise ValueError("expected_revision must be a non-negative integer")
         validate_pet_identity(name, voice)
+        if name is not None and validate_name is not None:
+            validate_name(name)
         clean_character = self._clean_behavior_character(character)
         clean_prefs = self._reject_permission_escalation(preferences)
         if constraints is not None and not isinstance(constraints, BehaviorConstraints):
@@ -4980,6 +4983,7 @@ class MemoryStore:
         default_character: str = "",
         default_preferences: Iterable[str] = (),
         *,
+        validate_name: Callable[[str | None], None] | None = None,
         now: float | None = None,
     ) -> BehaviorProfile:
         self._require_robot(robot_id)
@@ -5008,6 +5012,8 @@ class MemoryStore:
                 character = restored.character
                 prefs = self._reject_permission_escalation(restored.preferences)
                 constraints = restored.constraints
+            if validate_name is not None:
+                validate_name(name)
             prefs_json = json.dumps(list(prefs), ensure_ascii=True, separators=(",", ":"))
             constraints_json = json.dumps(
                 constraints.as_dict(), ensure_ascii=True, allow_nan=False, separators=(",", ":"),

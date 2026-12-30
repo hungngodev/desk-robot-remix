@@ -168,6 +168,53 @@ def _set_env_tokens(monkeypatch: pytest.MonkeyPatch) -> tuple[str, str]:
     return op, tool
 
 
+@pytest.mark.parametrize("target", [0, 1])
+async def test_profile_undo_cannot_reclaim_a_reused_name(tmp_path, monkeypatch, target):
+    token, _ = _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path, two_pets=True)
+    settings.pet_autostart_enabled = False
+    async with _open_app(create_app(settings)) as (_, client):
+        client.headers["Authorization"] = f"Bearer {token}"
+        first, second = "/v1/pet/robot-01", "/v1/pet/robot-02"
+
+        async def edit(pet, revision, name):
+            return await client.post(pet + "/behavior", json={
+                "expected_revision": revision, "name": name, "character": "Likes riddles.",
+            })
+
+        async def profiles():
+            return [(await client.get(pet + "/profile")).json() for pet in (first, second)]
+
+        if target:
+            (await edit(first, 0, "Mèo")).raise_for_status()
+        alias = "ME\u0300O" if target else "pIP"
+        assert (await edit(second, 0, alias)).status_code == 422
+        (await edit(first, target, "Bean")).raise_for_status()
+        (await edit(second, 0, alias)).raise_for_status()
+        before = await profiles()
+        undo = first + "/behavior/undo"
+        assert (await client.post(undo, json={"target_revision": target})).status_code == 422
+        assert await profiles() == before
+        (await edit(second, 1, "Dot")).raise_for_status()
+        (await client.post(undo, json={"target_revision": target})).raise_for_status()
+        assert [p["name"] for p in await profiles()] == ["Mèo" if target else "Pip", "Dot"]
+
+
+async def test_profile_names_are_unique_across_concurrent_edits(tmp_path, monkeypatch):
+    token, _ = _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path, two_pets=True)
+    settings.pet_autostart_enabled = False
+    async with _open_app(create_app(settings)) as (_, client):
+        client.headers["Authorization"] = f"Bearer {token}"
+        replies = await asyncio.gather(*(
+            client.post(f"/v1/pet/{robot.id}/behavior", json={
+                "expected_revision": 0, "name": "Bean", "character": "Likes riddles.",
+            }) for robot in settings.robots
+        ))
+        assert sorted(r.status_code for r in replies) == [200, 422]
+        assert sum(r.name == "Bean" for r in settings.robots) == 1
+
+
 # --- S01: Bootstrap, reopen, restart, single pet, Motion off ---
 
 

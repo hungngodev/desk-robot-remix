@@ -552,6 +552,24 @@ def test_existing_profile_migrates_without_replacing_user_settings(tmp_path):
     assert restored.preferences == saved.preferences
 
 
+@pytest.mark.parametrize(("text", "expected"), [
+    ("You are Pip, a thoughtful companion.", "You are Mochi, a thoughtful companion."),
+    ("You are Mochi, a thoughtful companion.", "You are Mochi, a thoughtful companion."),
+    ("A friend of Pip, fond of tea.", "A friend of Pip, fond of tea."),
+])
+async def test_explicit_character_preview_matches_save(tmp_path, monkeypatch, text, expected):
+    parser = cli._build_parser()
+    async with _open_configured_behavior(tmp_path, monkeypatch, "Pip", [], None) as (client, _):
+        args = ["pet", "edit", "robot-01", "--expected-revision", "0", "--name", "Mochi",
+                "--character", text, "--preference", "Be kind."]
+        preview = await cli._request_pet(client, parser.parse_args([*args, "--dry-run"]))
+        assert (await client.get("/v1/pet/robot-01/profile")).json()["revision"] == 0
+        saved = await cli._request_pet(client, parser.parse_args(args))
+        for key in ("name", "character", "preferences"):
+            assert preview["proposal"][key] == saved[key]
+        assert saved["character"] == expected
+
+
 async def test_first_run_identity_preview_save_restart_and_undo(tmp_path, monkeypatch):
     parser = cli._build_parser()
     robot = "robot-01"
