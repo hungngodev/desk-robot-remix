@@ -107,15 +107,77 @@ give 940 Ω and 3.085 mA at 0.4 V. Just two sets with 200 pF give 398 ns rise.
 Both cases fail. Inventory fitted resistors, measure each load and verify
 reset and bus waveforms before selecting the harness.
 
-**Stuck-bus service boundary:** The WROOM can clear a transient SDA hold
-only when SCL can release. It cannot assert either mux's RESET on this
-harness. If a line remains held or a fitted mux still cannot be verified
-closed, treat it as a service HOLD: keep motion stopped and actuator power
-isolated. A WROOM reboot is not evidence that the mux reset or the affected
-lane recovered. A fitted reset and lane verification remain physical
-checks. See [Bring-up and stopping](#bring-up-and-stopping) for the existing
-fresh-reading and local rearm requirements. Bus recovery does not clear the
-stop latch or resume motion.
+### Recovering a stuck bus
+
+[TofBus](../../code/firmware/body/lib/TofBus/TofBus.cpp) can clock a transient
+SDA hold clear if SCL releases. Even when both lines return high it requires
+closed-channel readback on both fitted switches. Recovery supplies no valid
+distance. A persistent LOW, failed isolation or repeat fault needs service.
+
+**Operator fixture only, actuator supply physically disconnected throughout.**
+
+1. Stop, disarm and isolate actuator power. Record the last selected address
+   and channel, both line levels and both control bytes if readable. Keep a
+   stuck SCL or unreadable mux quarantined. Never bypass the stop latch.
+2. Check the fitted IC against the [TI TCA9548A](https://www.ti.com/product/TCA9548A)
+   or [NXP PCA9548A](https://www.nxp.com/docs/en/data-sheet/PCA9548A.pdf)
+   reset specifications. RESET is pulled high and has no WROOM control.
+   Leave GPIO4 reserved. On the fixture, observe the actual reset pulse at
+   the pin or remove all feeds, including USB and pull-up backfeeds, and
+   scope VCC at each mux through its specified power-on reset cycle.
+   Resetting WROOM EN alone proves nothing about either mux.
+3. Before normal polling resumes, verify released lines and read back
+   `0x00` at both `0x70` and `0x71`. If either fails, isolate downstream
+   harnesses with power off and repeat the reset check. A fault with the
+   harnesses removed implicates the upstream bus, supply or mux.
+4. Leave the other mux closed. Select and verify one lane at a time, then
+   close it and require both masks zero. Cover channels 0–7 at both addresses.
+   Log the first address, lane and load that reproduce the hold. Stop there,
+   power down, remove that branch and repeat from reset. Repair the fault.
+5. Repeat the sixteen-lane sweep. Confirm transient SDA, persistent SCL
+   and failed close readback leave actuators off and stale ranges invalid.
+   Require new floor and forward samples, valid calibration, healthy bumper,
+   touch, fuel and dock inputs, and the existing watchdog checks. Only a
+   deliberate local USB `rearm` may clear the fault. It leaves motion disarmed.
+   Keep the independent cutoff and fitted checks in [bring-up](#bring-up-and-stopping).
+
+### Two accessory harnesses
+
+**Lane 3, local ambient change.** The [ES-13522](https://7semi.com/7semi-sht41-temperature-humidity-sensor-tiny-breakout-i2c-qwiic/)
+shares 3.3 V, SDA and SCL with the BMP280. Confirm connector pitch and
+pin order before choosing a mate. Require a CRC-valid reading at `0x44`.
+[The Mac](../../code/laptop/src/desk_robot/pet_aux.py) reports opt-in local
+changes. This signal establishes neither presence nor identity.
+
+Breath interaction remains an expansion on hold. Keep the vent open to
+ambient air away from warm electronics and direct droplets. With the shell
+installed, compare repeated humidity pulses against dry airflow, ordinary
+room changes and self-heating. Record response and return to baseline.
+Require separation from controls and reject wet or stuck readings until
+recovery. [Sensirion §4.9](https://sensirion.com/media/documents/33FD6951/6A7C10A0/HT_DS_Datasheet_SHT4x_V7.3.pdf#page=14)
+describes liquid water interrupting the response.
+
+**Lane 5, anonymous tag events.** The [113020006 kit](https://www.seeedstudio.com/Grove-NFC.html)
+ships in UART mode. Identify the PCB revision with power disconnected and
+follow its [Seeed conversion drawing](https://wiki.seeedstudio.com/Grove_NFC/#hardware-overview).
+For v1.0 verify TP1 selects I²C, TP2 goes to SCL and TP3 to SDA, with UART
+links open. For v1.1 use its own pad drawing. Stop on an unidentified
+revision. Verify continuity before connecting power.
+
+| Grove signal after conversion | Accessory mux `0x71`, channel 5 |
+| --- | --- |
+| VCC / GND | 3.3 V / common ground |
+| SCL / SDA | SC5 / SD5, shared with MCP23017 at `0x20` |
+
+[AccessorySensors](../../code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp)
+polls 7-bit `0x24`. No IRQ or reset lead is required or wired. Check for
+crossed wires, shorts and backfeed. The kit lists a 200 mm four-wire Grove
+lead, separate antenna and 120 mm IPX coax. Check the contents once.
+Include the mux termination in the harness. Reserve the antenna outline,
+connector height, coax bends and strain relief with the shell closed.
+The kit dimensions do not determine the installed antenna envelope.
+Verify cold startup, a tag presentation, expander seat changes during
+polling and lane isolation before accepting fit and coexistence.
 
 Qualify four downward optical footprints beyond the relevant track contact
 patch, including pivot sweep, at the final mounting height. One forward beam

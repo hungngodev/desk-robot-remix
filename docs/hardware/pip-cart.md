@@ -71,8 +71,8 @@ With all these changes the same partial basket including prior spend would be **
 | 100 nF X7R 0805 (one each for amp, timer and RGB buffer) | 3 | [Yageo CC0805KRX7R9BB104](https://www.digikey.com/en/products/detail/yageo/CC0805KRX7R9BB104/302874) · 3 × $0.18 · 2026-12-29 | $0.54 |
 | 10 uF X7R 16 V 1206 for amplifier | 1 | [Samsung CL31B106KOHNNNE](https://www.digikey.com/en/products/detail/samsung-electro-mechanics/CL31B106KOHNNNE/3886740) · 1 × $0.26 · 2026-12-29 | $0.26 |
 | Normally closed micro bumper switch | 2 | [Aratas (formerly Omron Components) D2F-01L3](https://www.digikey.com/en/products/detail/omron-electronics-inc-emc-div/D2F-01L3/368448) · 2 × $2.35 · 2026-12-29 | $4.70 |
-| SHT41 humidity and temperature module | 1 | [7Semi ES-13522](https://7semi.com/7semi-sht41-temperature-humidity-sensor-tiny-breakout-i2c-qwiic/) · 1 × $3.20 · 2026-12-29 | $3.20 |
-| PN532 I2C NFC reader module | 1 | [Seeed Studio 113020006](https://www.seeedstudio.com/Grove-NFC.html) · 1 × $16.50 · 2026-12-29 | $16.50 |
+| SHT41 opt-in local ambient change, breath interaction on hold | 1 | [7Semi ES-13522](https://7semi.com/7semi-sht41-temperature-humidity-sensor-tiny-breakout-i2c-qwiic/) · 1 × $3.20 · 2026-12-29 | $3.20 |
+| Grove PN532, convert UART to four-wire 3.3 V I2C polling on lane 5 at 0x24, no IRQ or reset lead | 1 | [Seeed Studio 113020006](https://www.seeedstudio.com/Grove-NFC.html) · 1 × $16.50 · 2026-12-29 | $16.50 |
 | MCP23017 16 channel I2C GPIO expander | 1 | [DFRobot DFR0626](https://www.dfrobot.com/product-2002.html) · 1 × $5.90 · 2026-12-29 | $5.90 |
 | Hardware one-shot, 16-pin DIP | 1 | [TI CD74HC123E](https://www.digikey.com/en/products/detail/texas-instruments/CD74HC123E/376825) · 1 × $0.99 · 2026-12-29 | $0.99 |
 | 180 kOhm 1% timing resistor | 1 | [Yageo MFR-25FBF52-180K](https://www.digikey.com/en/products/detail/yageo/MFR-25FBF52-180K/9138057) · 1 × $0.10 · 2026-12-29 | $0.10 |

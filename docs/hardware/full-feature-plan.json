@@ -1127,7 +1127,7 @@
     },
     {
       "id": "sht41",
-      "name": "SHT41 humidity and temperature module",
+      "name": "SHT41 opt-in local ambient change, breath interaction on hold",
       "per_robot": 1,
       "reported_owned_total": 0,
       "notes": "Opt-in local temperature and humidity changes; deliberate breath interaction remains an unqualified expansion.",
@@ -1163,7 +1163,7 @@
     },
     {
       "id": "pn532",
-      "name": "PN532 I2C NFC reader module",
+      "name": "Grove PN532, convert UART to four-wire 3.3 V I2C polling on lane 5 at 0x24, no IRQ or reset lead",
       "per_robot": 1,
       "reported_owned_total": 0,
       "notes": "Select genuine 3.3V I2C PN532 breakout at 0x24; WROOM already has bounded read-only Seeed-derived SAM and tag polling. Selected Seeed Grove NFC 113020006 exposes a 4-wire Grove I2C interface (no external IRQ/reset pins); current source polls without controlling reset/IRQ pins through MCP23017. Verify the exact carrier I2C solder-pad/mode straps, startup/reset requirements, I2C readiness and mechanical antenna fit before physical qualification.",
@@ -1181,7 +1181,7 @@
         ],
         "published_compatibility": "Seeed documents 3.3 V operation, selectable I2C and PN532 address 0x24. Its published Arduino example uses the same Seeed I2C protocol family as the WROOM driver. The carrier ships with UART as the documented default.",
         "sourcing_blockers": [
-          "Account for the exact Grove-to-body lead in the harness."
+          "Verify kit contents and terminate the included four-wire lead for SC5/SD5. Include antenna and IPX coax clearance. See wiring.md for the revision checks."
         ],
         "post_delivery_checks": [
           "Set I2C mode for the delivered revision and verify startup, tag polling, antenna fit and coexistence with MCP dock sampling."
