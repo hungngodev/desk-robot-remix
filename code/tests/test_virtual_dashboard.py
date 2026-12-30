@@ -29,7 +29,7 @@ const html = fs.readFileSync(0, 'utf8');
 const elements = new Map();
 const permissionPosts = [];
 const turnPosts = [];
-const logs = [];
+const logs = [], authors = [], details = [];
 let advancePreview;
 const tick = () => new Promise(setImmediate);
 let enabled = true;
@@ -46,7 +46,11 @@ function element(id) {
     elements.set(id, {
       textContent: id === 'camBtn' ? 'Camera' : 'Mac mic',
       style: {}, value: '', disabled: false, setAttribute() {},
-      prepend(div) { if (id === 'log') logs.push(div.children[1]); },
+      prepend(div) {
+        if (id !== 'log') return;
+        const [author, text, detail] = div.children;
+        logs.push(text); authors.push(author.textContent); details.push(detail.textContent);
+      },
       addEventListener(name, handler) { this['on' + name] = handler; },
     });
   }
@@ -56,7 +60,9 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
   document: {
     getElementById: element,
     createElement: () => ({children: [], append(...items) { this.children.push(...items); }}),
-    querySelector: s => ({content: s.includes('csrf') ? 'csrf' : 'robot-01'}),
+    querySelector: s => ({
+      content: html.match(new RegExp(s.slice(5, -1) + ' content="([^"]+)"'))[1],
+    }),
   },
   setInterval(callback) {
     assert.equal(advancePreview, undefined);
@@ -71,6 +77,14 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
   crypto: {randomUUID: () => 'fixture'},
   async fetch(url, options) {
     if (url.endsWith('/state')) {
+      if (scenario.startsWith('status_')) {
+        if (++stateReads === 1) return new Promise(() => {});
+        if (stateReads === 2) {
+          if (scenario === 'status_throw') throw new Error('offline');
+          if (scenario === 'status_503') return response({}, 503);
+          return {ok: true, async json() { throw new SyntaxError('invalid JSON'); }};
+        }
+      }
       if (bodyResume && ++stateReads === 2) return response({}, 503);
       return response({media: media(), pet_enabled: petEnabled, pet_generation: petGeneration,
         mac_mic: hardware ? 'unavailable' : null});
@@ -121,6 +135,21 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
 const click = id => element(id).onclick({currentTarget: element(id)});
 (async () => {
   await tick();  // First server state reached the page.
+  if (scenario.startsWith('status_')) {
+    for (const message of ['hello', 'again']) {
+      element('turnInput').value = message;
+      element('turnForm').onsubmit({preventDefault() {}});
+      await tick();
+      assert.equal(turnPosts.at(-1).text, message);
+    }
+    assert.deepEqual(authors, ['You: ', 'Mochi: ', 'System: ', 'You: ', 'Mochi: ']);
+    assert.equal(logs.filter(l => l === 'synthetic reply').length, 2);
+    assert.match(logs[2], /status temporarily unavailable|Reopen the pet/);
+    assert.ok(!details.includes('turn failed'));
+    assert.equal(turnPosts.length, 2);
+    console.log('dashboard checks completed');
+    return;
+  }
   if (scenario === 'cue_replay') {
     const scrub = element('scrubPreview');
     scrub.value = '90'; scrub.oninput({target: scrub});
@@ -214,7 +243,7 @@ def _run_browser_scenario(scenario: str):
     result = subprocess.run(
         [node, "-e", _DASHBOARD_TEST, scenario],
         input=_render_ui_html(
-            "robot-01", "Pip", "csrf", mode="simulation", virtual_interactive=True,
+            "robot-01", "Mochi", "csrf", mode="simulation", virtual_interactive=True,
         ),
         text=True,
         capture_output=True,
@@ -223,6 +252,11 @@ def _run_browser_scenario(scenario: str):
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "dashboard checks completed"
+
+
+@pytest.mark.parametrize("scenario", ["status_throw", "status_503", "status_invalid"])
+def test_first_reply_keeps_profile_name_and_receipt_during_status_outage(scenario):
+    _run_browser_scenario(scenario)
 
 
 def test_cue_preview_resumes_when_paused_and_replays_after_finishing():

@@ -237,6 +237,7 @@ def _render_ui_html(
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="desk-robot-csrf" content="{safe_csrf}">
 <meta name="desk-robot-id" content="{safe_id}">
+<meta name="desk-robot-name" content="{safe_name}">
 <title>{safe_name} — Local Virtual Pet</title>
 <style>
   :root {{ color-scheme: dark; --bg:#0d1117; --panel:#161b22; --line:#30363d;
@@ -387,6 +388,7 @@ def _render_ui_html(
 (() => {{
   const csrf = document.querySelector('meta[name="desk-robot-csrf"]').content;
   const robotId = document.querySelector('meta[name="desk-robot-id"]').content;
+  const robotName = document.querySelector('meta[name="desk-robot-name"]').content;
   const apiBase = `/ui/api/pet/${{encodeURIComponent(robotId)}}`;
   const eyeL = document.getElementById('eyeL');
   const eyeR = document.getElementById('eyeR');
@@ -557,7 +559,8 @@ def _render_ui_html(
     try {{
       const out = await postJson('/turn', {{ text, event_id: eventId }});
       if (current !== turnId) return;
-      addLog(curState.name || 'Pip', out.text || '(' + out.action + ')', out.active_target || '');
+      addLog(curState.name || robotName,
+        out.text || '(' + out.action + ')', out.active_target || '');
       if (Array.isArray(out.tool_results) && out.tool_results.some(r =>
         r?.name === 'look' && r.ok === false && r.status === 'failed'
       )) {{
@@ -565,10 +568,11 @@ def _render_ui_html(
           'Look could not complete. Check the camera view and '+
           'the configured local vision model.', '');
       }}
-      await refresh();
     }} catch (err) {{
       if (current === turnId) addLog('System', String(err.message), 'turn failed');
+      return;
     }}
+    await refreshStatus();
   }}
 
   document.getElementById('turnForm').addEventListener('submit', ev => {{

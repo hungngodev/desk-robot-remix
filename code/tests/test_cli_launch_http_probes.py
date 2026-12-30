@@ -1,14 +1,42 @@
 """The launch diagnostic reports HTTP responses, not installed model or voice readiness."""
 
+import errno
 import json
+import socket
 import sys
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
 from desk_robot import api, cli
 
 _VIRTUAL_CONFIG = Path(__file__).resolve().parents[1] / "config/virtual-pet.toml"
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (None, None),
+        (OSError(errno.EADDRINUSE, "busy"), "already in use"),
+        (OSError(errno.EADDRNOTAVAIL, "unavailable address"), "unavailable address"),
+        (PermissionError(errno.EACCES, "permission denied"), "permission denied"),
+        (socket.gaierror(socket.EAI_NONAME, "unknown host"), "unknown host"),
+    ],
+)
+def test_launch_bind_diagnostic(monkeypatch, error, reason):
+    sock = MagicMock()
+    bind = sock.return_value.__enter__.return_value.bind
+    bind.side_effect = error
+    monkeypatch.setattr(socket, "socket", sock)
+    if error is None:
+        cli._check_port_available("localhost", 8765)
+    else:
+        with pytest.raises(ValueError, match=reason) as raised:
+            cli._check_port_available("localhost", 8765)
+        message = str(raised.value)
+        assert ("stop the conflicting app" in message) == (error.errno == errno.EADDRINUSE)
+    bind.assert_called_once_with(("localhost", 8765))
 
 
 @pytest.mark.parametrize(

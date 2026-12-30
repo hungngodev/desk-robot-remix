@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
 import json
 import os
 import re
@@ -1000,6 +1001,8 @@ def _check_port_available(host: str, port: int) -> None:
         try:
             sock.bind((host, port))
         except OSError as exc:
+            if exc.errno != errno.EADDRINUSE:
+                raise ValueError(f"Cannot bind {host} port {port}: {exc}") from exc
             raise ValueError(
                 f"Port {port} on {host} is already in use; "
                 "stop the conflicting app or pass --port <other>"
