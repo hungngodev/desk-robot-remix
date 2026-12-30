@@ -12,6 +12,7 @@ import plistlib
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import uuid
 import wave
 from contextlib import asynccontextmanager
@@ -254,9 +255,11 @@ class MacVoice:
             return
         phrase = message["phrase"]
         text = message.get("text", "").strip()
-        name = self.rt.settings.robot(rid).name.casefold()
-        stop = text.casefold().strip(" .!,?") in (
+        name = unicodedata.normalize("NFC", self.rt.settings.robot(rid).name.casefold())
+        command = unicodedata.normalize("NFC", text.casefold()).strip(" .!,?")
+        stop = command in (
             "stop", "please stop", f"{name} stop", f"{name}, stop",
+            "dừng lại", f"{name} dừng lại", f"{name}, dừng lại",
         )
         state = self.pet.turn_states[rid]
 

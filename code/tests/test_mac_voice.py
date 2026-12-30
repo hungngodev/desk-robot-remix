@@ -741,7 +741,13 @@ sys.stdin.read()
             assert rt.pet.turn_states["robot-01"].try_advance(priority=3) is not None
 
 
-async def test_mac_stop_and_timed_quiet_work_while_model_is_down(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("command", "partial"), [
+    ("Pip, stop!", False), ("Please stop.", True), ("Dừng lại.", False),
+    ("Pip dừng lại!", True), ("Pip, DU\u031b\u0300NG LA\u0323I!", True),
+])
+async def test_mac_stop_and_timed_quiet_work_while_model_is_down(
+    tmp_path, monkeypatch, command, partial,
+):
     _set_env_tokens(monkeypatch)
     settings = _make_settings(tmp_path)
     settings.pet_autostart_enabled = False
@@ -757,9 +763,18 @@ async def test_mac_stop_and_timed_quiet_work_while_model_is_down(tmp_path, monke
         monkeypatch.setattr(rt.conversation.chat, "decide", decide)
         try:
             await voice.event(dict(event="mic", status="listening", epoch=epoch))
-            for phrase, words in enumerate(["Pip, stop!", "Be quiet for five minutes."], 1):
-                await voice.event(dict(event="onset", epoch=epoch, phrase=phrase))
-                await voice.event(dict(event="words", epoch=epoch, phrase=phrase, text=words))
+            await voice.event(dict(event="onset", epoch=epoch, phrase=1))
+            for other in ("dùng lại", "Pip, đừng lại", "can you say stop"):
+                await voice.event(dict(event="partial", epoch=epoch, phrase=1, text=other))
+            stop.assert_not_awaited()
+            if partial:
+                await voice.event(dict(event="partial", epoch=epoch, phrase=1, text=command))
+                stop.assert_awaited_once_with(rid, quiet=False, explicit_recovery=False)
+            await voice.event(dict(event="words", epoch=epoch, phrase=1, text=command))
+            await voice.event(dict(event="onset", epoch=epoch, phrase=2))
+            await voice.event(dict(
+                event="words", epoch=epoch, phrase=2, text="Be quiet for five minutes.",
+            ))
             await asyncio.wait_for(voice.turn, 2)
             stop.assert_awaited_once_with(rid, quiet=False, explicit_recovery=False)
             assert rt.conversation.timed_quiet_active(rid)
