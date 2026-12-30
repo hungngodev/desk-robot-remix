@@ -222,6 +222,33 @@ Only promote a library after confirming weight and code terms, compatibility, me
 | Second 16 per target | 3/16 | 11/16 | The first failure exposed a key tip that caused steering on a candy request. This case is now a regression test. |
 | New 16 per target | 3/16 | 7/16 | One key received an incorrect candy label. Its projected position was outside the work area. No wrong-category drive or closure. |
 
+[Per-case results](records/rotated-pickup.csv) cover seeds 1822701–1822716.
+Each seed sets the forward distance, lateral offset and yaw for both objects.
+Each pose is replayed with the matching request and the opposite request.
+None of the 32 wrong requests caused a drive or jaw closure. In one of them
+(seed 1822711), the detector mistook a key for candy. The work area check
+stopped that attempt. The other 31 lost or rejected the target.
+Thirteen keys went missing
+before alignment. Three candies were lost initially and six during alignment.
+
+At [87eb251eb](https://github.com/hungngodev/desk-robot-remix/commit/87eb251eb94cde53578ff50e404c4c29874ef92b)
+the original 128-job archive included extra clear and occluded trials.
+The original generator SHA-256 was
+`6938422d9e431278c66e93d0f3a739e58fba76b000828ad1f62f603fda0f536e`.
+The rotations had no seed, pose or initial JPEG hash in common with the
+80210–80229 and 918317–918332 sets. They share the scene and detector.
+Use these as regression cases. Reserve fresh scenes for qualification.
+
+Run the [replay](../code/tests/replay_rotated_pickup.py) from `code/` with
+the locked dev and lab extras. It reads no result file. Compare on the same
+renderer and platform. Different JPEG hashes warrant inspecting the inputs.
+
+```sh
+out=$(mktemp)
+PYTHONPATH=laptop/src:tests python -B tests/replay_rotated_pickup.py > "$out" &&
+    cmp ../docs/records/rotated-pickup.csv "$out"
+```
+
 Reproduce the [rotated and partially hidden cases](../code/tests/test_desk_lab.py) before changing the optics. Moving the lens forward to 55 mm with a refitted projection identified all 20 keys in an earlier comparison, yet only three were placed. Compute the grasp point from the visible shaft and the calibrated contact plane. Compare the projected point to both jaw sweeps. Count missed detections and stops with a held object separately. Include correctly recognized distractors and rejected wrong targets alongside successful placements.
 
 **What force means here.** The [kinematic rig](../code/laptop/src/desk_robot/virtual_desk.py) attaches one accessible object by its center. A carried load follows turns, stops before a modeled wall and leaves the jaws on explicit disarm. HALT retains powered grip. The kinematic model can assign 2,800 counts to a candy across a 5 mm gap on each side. Those counts cannot certify contact. Model two moving pads and test contact on opposing sides before interpreting a hold as a grasp. Check that the key cannot intersect the pads or chassis. Using the previous forward floor rays at ±38 mm, 59 of 479 accepted poses hit the payload. At ±50 mm, 480 poses across four object shapes, four headings, six depths and five offsets cleared the lift sweep and detected an edge in the control. These simulated positions require a mounting check. Ray clearance alone cannot establish a physical stopping margin.
