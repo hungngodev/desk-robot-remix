@@ -696,7 +696,7 @@ async def test_project_survey_then_focus_preserves_only_the_latest_offer(
             assert after == before
 
 
-@pytest.mark.parametrize("first", ["question", "unsupported", "repeat"])
+@pytest.mark.parametrize("first", ["question", "unsupported", "repeat", "miss"])
 async def test_idle_investigation_can_start_a_project_after_two_reads(
     tmp_path, monkeypatch, first,
 ):
@@ -708,6 +708,8 @@ async def test_idle_investigation_can_start_a_project_after_two_reads(
         rows = _activity_prompt(request).get("tool_results", [])
         if len(tools) == 1:
             args = {"question": "What is here?"} if first == "question" else {"focus": "desk"}
+            if first == "miss":
+                args = {"focus": "red key"}
         elif len(tools) == 2:
             messages = json.loads(request.content)["messages"]
             assert [m["role"] for m in messages] == ["system", "user", "assistant", "tool"]
@@ -717,7 +719,10 @@ async def test_idle_investigation_can_start_a_project_after_two_reads(
             if first == "question":
                 assert sorted(view["visible_matches"]) == ["blue key", "red tape"]
             else:
-                assert view["reason"] == "unsupported_label" and "detected" not in view
+                if first == "miss":
+                    assert view["detected"] is False and "reason" not in view
+                else:
+                    assert view["reason"] == "unsupported_label" and "detected" not in view
                 assert not view["visible_matches"]
                 assert sorted(view["scene_labels"]) == ["blue key", "red tape"]
             args = {"focus": "desk" if first == "repeat" else "blue key"}

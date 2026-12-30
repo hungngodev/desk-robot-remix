@@ -626,8 +626,8 @@ class OllamaChat:
         public_policy = (
             output
             + "A requested target or landmark is not evidence. On the virtual desk only "
-            "visible_matches are sightings. scene_labels describe other visible objects "
-            "when a query is unsupported. The requested object remains unknown. "
+            "visible_matches confirm the target. scene_labels describe other objects in view. "
+            "An unsupported label leaves presence unknown. "
             "Relative position is unknown. "
             "If captured is false, explain that you cannot check. "
             "Never alter or fabricate battery percentages, cell voltages, ToF ranges, "

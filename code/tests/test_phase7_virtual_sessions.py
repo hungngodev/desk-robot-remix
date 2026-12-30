@@ -2299,6 +2299,9 @@ async def test_visible_objects_come_from_the_interactive_desks_camera(tmp_path, 
         near = await look("blue keys near the laptop")
         assert near["target"] == "blue keys"
         assert near["visible_matches"] == ["blue key"]
+        miss = await look("red keys")
+        assert miss["detected"] is False and not miss["visible_matches"] and not miss["boxes"]
+        assert sorted(miss["scene_labels"]) == ["blue key", "red tape"]
         unsupported = await look("purple keys near blue keys")
         assert unsupported["reason"] == "unsupported_label"
         assert not unsupported["visible_matches"] and "detected" not in unsupported
@@ -2307,7 +2310,8 @@ async def test_visible_objects_come_from_the_interactive_desks_camera(tmp_path, 
             "action": "set_occluded", "name": "blue keys", "occluded": True,
         })
         assert response.status_code == 200
-        assert (await look())["detected"] is False
+        miss = await look()
+        assert miss["detected"] is False and miss["scene_labels"] == ["red tape"]
         hidden = await head.snapshot()
         assert await vision.detect(hidden, "blue keys") == []
         assert await rt.pet.scene.compare(pixels, pixels) is None
