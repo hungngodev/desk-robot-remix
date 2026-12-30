@@ -521,6 +521,32 @@ async def test_late_tool_does_not_replace_current_decision_evidence():
     assert new_evidence.receipt is new_receipt
 
 
+def test_virtual_label_is_bound_to_one_idle_turn_and_its_original_deadline():
+    owner = SimpleNamespace(
+        max_observation_age=15.0,
+        settings=SimpleNamespace(camera_consent_generation=1, mode="simulation"),
+    )
+
+    def receipt(kind="activity_reconsideration"):
+        return PetController._build_proactive_claim_grant(
+            owner, "robot-01", PetState(), change=SceneChange(kind, "", 1.0),
+            generation=4, offered_at=9.0, fresh_receipt=None, desk_label="blue key",
+        )
+
+    claim = "I see a blue key."
+    scope = dict(now=10.0, robot_id="robot-01", consent_epoch=1, logical_turn_id=4)
+    current = receipt()
+    assert qualitative_claim_rejection(claim, current, **scope) is None
+    for changed in ({"now": 24.1}, {"robot_id": "robot-02"}, {"consent_epoch": 2},
+                    {"logical_turn_id": 5}):
+        assert qualitative_claim_rejection(
+            claim, current, **(scope | changed),
+        ) == "unverified_visual_claim"
+    assert qualitative_claim_rejection(claim, receipt("key"), **scope) == "unverified_visual_claim"
+    owner.settings.mode = "hardware"
+    assert qualitative_claim_rejection(claim, receipt(), **scope) == "unverified_visual_claim"
+
+
 def test_visual_grant_requires_camera_candidate_and_keeps_capture_expiry():
     owner = SimpleNamespace(
         max_observation_age=15.0, settings=SimpleNamespace(camera_consent_generation=1),

@@ -189,6 +189,7 @@ def build_proactive_claim_grant(
     fresh_receipt: Mapping[str, object] | None,
     has_initiative_evidence: bool,
     camera_derived: bool = False,
+    desk_label: str | None = None,
 ) -> EvidenceClaimGrant | None:
     """Construct an evidence-scoped grant from fresh receipts or battery_low triggers."""
     fields: dict[str, object] = {}
@@ -197,6 +198,8 @@ def build_proactive_claim_grant(
     acquired_at = offered_at
     if camera_derived and has_initiative_evidence:
         fields["visual_observation"] = change.description
+    elif desk_label and settings.mode == "simulation" and kind == ACTIVITY_RECONSIDERATION_KIND:
+        fields["desk_label"] = desk_label
     if is_battery_trigger:
         fields["battery_low"] = True
         fields["charge_state"] = "low"

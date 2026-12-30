@@ -838,10 +838,14 @@ def qualitative_claim_rejection(
         if _distance_claim_violates_grant(distance, grant.measured_fields["tof_range_mm"]):
             return "unverified_distance_claim"
     if _PRESENT_SIGHT_RE.search(cleaned_for_idiom):
-        if not claim_grant_allows(grant, **scope, required_field="visual_observation"):
+        if not claim_grant_allows(grant, **scope):
             return "unverified_visual_claim"
-        observation = grant.measured_fields["visual_observation"]
-        if not isinstance(observation, str) or not observation.strip():
+        label = grant.measured_fields.get("desk_label")
+        observation = grant.measured_fields.get("visual_observation")
+        if isinstance(label, str) and label:
+            if not _reports_desk_label(normalized, label):
+                return "unverified_visual_claim"
+        elif not isinstance(observation, str) or not observation.strip():
             return "unverified_visual_claim"
     if _COMPLETED_GRASP_RE.search(normalized):
         if (not claim_grant_allows(grant, **scope, required_field="physical_grasp_verified")
@@ -1191,8 +1195,21 @@ def visual_search_label(focus: str) -> str:
     return _LANDMARK.split(focus, maxsplit=1)[0]
 
 
-def desk_sighting_reply(text: str, results: Sequence[Mapping[str, object]]) -> str:
+def _reports_desk_label(text: str, label: str) -> bool:
+    """One virtual detection can support a direct report of that object alone."""
+    sight = _PRESENT_SIGHT_RE.match(text)
+    return sight is not None and re.fullmatch(
+        rf" (?:a |an |the )?{re.escape(label)}(?: on the virtual desk)?[.!]?",
+        text[sight.end():], re.IGNORECASE,
+    ) is not None
+
+
+def desk_sighting_reply(
+    text: str, results: Sequence[Mapping[str, object]], *, desk_label: str | None = None,
+) -> str:
     """Pixel labels alone cannot substantiate a spoken location."""
+    if desk_label and _reports_desk_label(text, desk_label):
+        return text
     if len(results) != 1 or results[0].get("name") != "look" or not results[0].get("ok"):
         return text
     data = results[0].get("data")

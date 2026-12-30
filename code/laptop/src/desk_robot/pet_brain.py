@@ -1371,13 +1371,16 @@ def build_active_tool_registry(
                     result["boxes"] = [list(d.box) for d in detections[:8]]
                     if all(isinstance(d, Detection) and d.observed_label for d in detections[:8]):
                         result["visible_matches"] = [d.observed_label for d in detections[:8]]
-                    if state_bag and state_bag.get("planning_projects"):
+                    if state_bag and (
+                        state_bag.get("planning_projects")
+                        or (proactive is not None and proactive.scheduled_activity)
+                    ):
                         _, hit = select_unique_detection(
                             detections, label, vframe.width, vframe.height, 0.85,
                         )
                         if hit and hit.observed_label:
                             state_bag["candidate_looks"][call.call_id] = _ProjectLook(
-                                state_bag["planning_projects"], hit.observed_label,
+                                state_bag.get("planning_projects", frozenset()), hit.observed_label,
                                 time.time() - (time.monotonic() - vframe.received_at),
                                 state_bag["turn_permitted"],
                             )
@@ -2750,6 +2753,7 @@ async def run_brain_turn(
             )
         pending_looks: dict[str, tuple[Callable[..., bool], Callable[..., bool]]] = {}
         look_summaries: dict[int, tuple[Callable[..., bool], Callable[..., bool]]] = {}
+        idle_looks: list[_ProjectLook | None] = []
         state_bag: dict[str, Any] = {
             "local_recall_permissions": local_recall_permissions,
             "visual_checks": pending_looks,
@@ -3244,6 +3248,12 @@ async def run_brain_turn(
                 r.call_id: candidates[r.call_id] for r in results
                 if r.name == "look" and r.ok and r.call_id in candidates
             }
+            # Speech uses one look across the turn. Project writes still require
+            # the preceding batch. Count failed and ambiguous reads as attempts.
+            if proactive is not None and proactive.scheduled_activity:
+                idle_looks.extend(
+                    state_bag["completed_looks"].get(r.call_id) for r in results if r.name == "look"
+                )
             candidates.clear()
             pending_looks.clear()
             if local_reply_grant is not None:
@@ -3305,7 +3315,10 @@ async def run_brain_turn(
                 state.last_activity_decision = "defer"
             return await _silence(state.last_initiative_suppression or "model_context_superseded")
 
-        speak_text = desk_sighting_reply(decision.text.strip(), tool_summaries)
+        desk_label = idle_looks[0].label if len(idle_looks) == 1 and idle_looks[0] else None
+        speak_text = desk_sighting_reply(
+            decision.text.strip(), tool_summaries, desk_label=desk_label,
+        )
         if clarification and decision.action == "speak":
             speak_text = clarification
         if (
@@ -3462,6 +3475,7 @@ async def run_brain_turn(
                 evidence=evidence,
                 head_receipts=head_receipts,
                 local_speech=local_speech,
+                desk_label=desk_label,
             )
             conversation = host.conversation
             stop_generation = conversation.stop_generation

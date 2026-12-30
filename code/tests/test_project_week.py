@@ -186,6 +186,91 @@ def _record_view(game, call_id):
     }
 
 
+@pytest.mark.parametrize(("scene", "hide", "claim", "outcome"), [
+    ("red_tape_blue_keys", (), "I can see the blue key.", "speak"),
+    ("default", ("blue keys",), "I see a red key on the virtual desk!", "speak"),
+    ("red_tape_blue_keys", (), "I can see the red key.", "reject"),
+    ("red_tape_blue_keys", (), "I see the blue key and a mug.", "reject"),
+    ("red_tape_blue_keys", (), "I see the blue key on your desk.", "reject"),
+    ("red_tape_blue_keys", ("blue keys",), "I can see the blue key.", "reject"),
+    ("default", (), "I see a red key.", "reject"),
+    ("red_tape_blue_keys", (), "I can see the blue key.", "retired"),
+    ("red_tape_blue_keys", (), "I can see the blue key.", "consent_changed"),
+    ("red_tape_blue_keys", (), "I can see a blue key by the lamp.", "reject"),
+])
+async def test_idle_look_supports_only_its_observed_object(
+    tmp_path, monkeypatch, scene, hide, claim, outcome,
+):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = load_settings(Path(__file__).parents[1] / "config/virtual-pet.toml", overrides={
+        "voice_vision_tools_enabled": outcome == "consent_changed",
+        "memory_dir": tmp_path / "memory", "trials_file": tmp_path / "trials.csv",
+    })
+
+    def model(request):
+        context = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        if results := context.get("tool_results"):
+            assert results[-1]["ok"]
+            if outcome == "retired":
+                rt.virtual_media.retire_desk_view(_ROBOT)
+            if outcome == "consent_changed":
+                before = settings.camera_consent_generation
+                settings.voice_vision_tools_enabled = False
+                assert settings.camera_consent_generation > before
+            return _invite(claim)
+        return httpx.Response(200, json={"message": {"tool_calls": [_look_call()]}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as provider:
+        async with _project_app(settings, token, provider) as (rt, post, _, _):
+            await _set_scene(post, scene, hide)
+            state = await _opportunity(rt)
+            if outcome == "reject":
+                assert state.last_initiative_suppression == "unverified_visual_claim"
+            expected = [(_ROBOT, claim)] if outcome == "speak" else []
+            assert rt.conversation.speaker.spoken == expected
+
+
+@pytest.mark.parametrize(("batches", "spoken"), [
+    ([["look", "idea"]], True),
+    ([["idea", "look"]], True),
+    ([["look"], ["idea"]], True),
+    ([["idea"], ["look"]], True),
+    ([["look", "look"]], False),
+    ([["look"], ["look"]], False),
+])
+async def test_idle_look_is_independent_of_tool_batching(tmp_path, monkeypatch, batches, spoken):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    claim = "I see a blue key."
+    pending = iter(batches)
+    expected = [name for batch in batches for name in batch]
+    settings = load_settings(Path(__file__).parents[1] / "config/virtual-pet.toml", overrides={
+        "memory_dir": tmp_path / "memory", "trials_file": tmp_path / "trials.csv",
+    })
+
+    def model(request):
+        ctx = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        prior = ctx.get("tool_results", [])
+        if batch := next(pending, None):
+            calls = []
+            for name in batch:
+                fn = _look_call()["function"] if name == "look" else {
+                    "name": "idea", "arguments": {"op": "save", "summary": "Try a game."},
+                }
+                calls.append({"id": f"call_{len(prior) + len(calls)}", "function": fn})
+            return httpx.Response(200, json={"message": {"tool_calls": calls}})
+        # The executor groups reads before writes within a batch.
+        assert sorted(r["name"] for r in prior if r["ok"]) == sorted(expected)
+        return _invite(claim)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as provider:
+        async with _project_app(settings, token, provider) as (rt, post, _, _):
+            await _set_scene(post, "red_tape_blue_keys")
+            await _opportunity(rt)
+            assert rt.conversation.speaker.spoken == ([(_ROBOT, claim)] if spoken else [])
+
+
 @pytest.mark.parametrize("backend", ["desk", "mujoco"])
 @pytest.mark.parametrize(("scene", "hide", "expected"), [
     ("default", ("blue keys",), "red key"),

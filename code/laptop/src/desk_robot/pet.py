@@ -4729,6 +4729,7 @@ class PetController:
         offered_at: float,
         fresh_receipt: Mapping[str, object] | None,
         camera_derived: bool = False,
+        desk_label: str | None = None,
     ) -> EvidenceClaimGrant | None:
         return _proactive_build_claim_grant(
             self.settings, self.max_observation_age, robot_id,
@@ -4736,6 +4737,7 @@ class PetController:
             fresh_receipt=fresh_receipt,
             has_initiative_evidence=_initiative_evidence(change),
             camera_derived=camera_derived,
+            desk_label=desk_label,
         )
 
     def _validate_proactive_candidate_before_tts(
@@ -4764,6 +4766,7 @@ class PetController:
         evidence: ProactiveEvidence | None = None,
         head_receipts: Sequence[tuple[str, Mapping[str, object] | None]] = (),
         local_speech: bool = False,
+        desk_label: str | None = None,
     ) -> str | None:
         spoken_history = (
             getattr(self.multimodal.hub, "spoken_history", {}).get(robot_id, ())
@@ -4805,7 +4808,9 @@ class PetController:
             newer_human_turn=newer_human_turn,
             spoken_history_entries=spoken_history,
             observation_age_s=PetController._observation_age_s,
-            build_claim_grant=partial(PetController._build_proactive_claim_grant, self),
+            build_claim_grant=partial(
+                PetController._build_proactive_claim_grant, self, desk_label=desk_label,
+            ),
             now_mono=time.monotonic(),
             now_continuous=continuous_monotonic(),
             now_wall=time.time(),
