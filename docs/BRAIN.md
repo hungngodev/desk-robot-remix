@@ -246,13 +246,17 @@ Directed messages and sensor events keep their existing response format.
 A recurring self-started proposal with the same normalized title reuses the
 active project. Pausing it also prevents recreation under that title.
 Only an owner request can supply a verified step through the idea tool.
-An experiment proposed for next time is evidence of planning.
+During a scheduled check, a focused look that finds one virtual object can
+offer Pip a way to save the sighting. This requires one unchanged active
+project and another tool round. Pip decides whether to save it. Reopening the
+project shows the sighting as history. A new experiment is a proposal.
 
 From `code/`, run `python tests/test_project_week.py` with the local provider
-ready. The [week replay](../code/tests/test_project_week.py) first offers seven
-opportunities without a human save. A second, independent week exercises
-correction, pause and resume. Compare saved revisions after reopening, private
-writes, explicit silence, empty completions, deferred turns and playback.
+ready. The [week replay](../code/tests/test_project_week.py) tests seven
+opportunities without a human save, then correction, pause and resume in a
+separate week. Add `--mujoco` for a changing desk and a second independent
+character trial. Compare what Pip chose to look at, what it saved and what
+it recalled after restart. Check whether the next experiment actually changed.
 The replay uses a simulated speaker. For file-based speech input and output on
 a supported Mac, use `python scripts/bench_mac_voice.py`.
 

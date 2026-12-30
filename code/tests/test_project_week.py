@@ -282,6 +282,22 @@ def _look_call():
     }}
 
 
+def _activity_prompt(request):
+    messages = json.loads(request.content)["messages"]
+    context = json.loads(messages[1]["content"])
+    if messages[-1]["role"] == "tool":
+        call, = messages[-2]["tool_calls"]
+        assert messages[-2]["role"] == "assistant"
+        assert call["function"]["name"] == messages[-1]["tool_name"] == "look"
+        assert "tool_results" not in context
+        result = json.loads(messages[-1]["content"])
+        result["target"] = call["function"]["arguments"]["focus"]
+        context["tool_results"] = [{
+            "name": "look", "ok": True, "call_id": result["call_id"], "data": result,
+        }]
+    return context
+
+
 def _record_view(game, call_id):
     return {
         "op": "update_project", "project_id": game["id"],
@@ -417,13 +433,15 @@ async def test_game_uses_only_a_unique_past_sighting_after_restart(
                   "next_experiment": "I predict the next key I see will be red."}
 
     def model(request):
-        context = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        context = _activity_prompt(request)
         if results := context.get("tool_results"):
             result = results[-1]
             receipts.append(result)
             if result["name"] == "look":
                 game, = context["active_projects"]
                 update = _record_view(game, result["call_id"])
+                offered = result["data"].get("optional_idea_arguments_to_record_this_observation")
+                assert offered == (update if expected else None)
                 if result["data"].get("visible_matches") == ["blue key"]:
                     update["next_experiment"] = "Compare blue with the earlier guess."
                 return _native_project_calls([update])
@@ -469,6 +487,45 @@ async def test_game_uses_only_a_unique_past_sighting_after_restart(
                     )
 
 
+@pytest.mark.parametrize("project_count, rounds", [(2, 2), (1, 1)])
+async def test_project_offer_requires_one_project_and_an_available_write(
+    tmp_path, monkeypatch, project_count, rounds,
+):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = load_settings(Path(__file__).parents[1] / "config/virtual-pet.toml", overrides={
+        "memory_dir": tmp_path / "memory", "trials_file": tmp_path / "trials.csv",
+    })
+    seen = []
+
+    def model(request):
+        context = _activity_prompt(request)
+        if rows := context.get("tool_results"):
+            assert "record_for_project" not in rows[0]
+            assert "optional_idea_arguments_to_record_this_observation" not in rows[0]["data"]
+            seen.append(rows[0]["data"]["visible_matches"])
+            return _say('{"action":"silence"}')
+        assert len(context["active_projects"]) == project_count
+        return httpx.Response(200, json={"message": {"tool_calls": [_look_call()]}})
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as provider,
+        _project_app(settings, token, provider) as (rt, post, _, projects),
+    ):
+        for title in ("Guessing game", "Treasure hunt")[:project_count]:
+            rt.memory.create_project(_ROBOT, title)
+        before = await projects()
+        await _set_scene(post, hide=("blue keys",))
+        run = rt.pet.run_brain_turn
+
+        async def bounded(*args, **kwargs):
+            return await run(*args, **kwargs, max_tool_rounds=rounds)
+
+        monkeypatch.setattr(rt.pet, "run_brain_turn", bounded)
+        await _opportunity(rt)
+        assert seen == [["red key"]] and await projects() == before
+
+
 @pytest.mark.parametrize("change", [
     "wrong_id", "same_batch", "correction", "pause", "forget", "view", "before_commit",
 ])
@@ -481,7 +538,7 @@ async def test_observation_never_crosses_a_changed_project_or_view(tmp_path, mon
     attempts = []
 
     async def model(request):
-        ctx = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        ctx = _activity_prompt(request)
         if not (results := ctx.get("tool_results")):
             game, = ctx["active_projects"]
             batch = [_look_call()]
@@ -958,6 +1015,46 @@ async def _score_view(rt):
     }
 
 
+def _observation_trace(first, receipts, previous, current):
+    looks = [
+        r["data"] for r in receipts
+        if r["name"] == "look" and r["ok"] and r.get("data", {}).get("captured")
+    ]
+    history = []
+    for project in first.get("active_projects", []):
+        if prior := project.get("observation"):
+            stored = previous[project["id"]]
+            assert project["revision"] == stored["revision"]
+            assert prior["historical_not_current"] and stored["observation_event_id"]
+            assert prior["label"] == stored["observed_label"]
+            assert prior["observed_at"] == stored["observed_at"]
+            history.append([project["title"], prior["label"]])
+    confirmed = {
+        (r["data"]["project_id"], r["data"]["revision"]) for r in receipts
+        if r.get("project_result") == "project_updated" and r["ok"]
+        and r["data"].get("observation_recorded")
+    }
+    records = []
+    for project in current:
+        old = previous.get(project["id"], {})
+        event = project["observation_event_id"]
+        if not event or old.get("observation_event_id") == event:
+            continue
+        label = project["observed_label"]
+        assert project["source_event_id"] == old["source_event_id"]
+        assert project["revision"] > old["revision"]
+        assert project["last_verified_step"] == old["last_verified_step"]
+        acknowledged = (project["id"], project["revision"]) in confirmed
+        if acknowledged:
+            assert any(data.get("visible_matches") == [label] for data in looks)
+        records.append([project["title"], label, acknowledged])
+    return {
+        "look_results": [[v.get("target"), v.get("visible_matches")] for v in looks],
+        "stored_observations": records,
+        "historical_observations": history,
+    }
+
+
 async def _week(
     directory: Path, monkeypatch: pytest.MonkeyPatch, transport, *, owner=True, character=_PLAYFUL,
     mujoco=False,
@@ -985,7 +1082,7 @@ async def _week(
             return
         messages = json.loads(request.content)["messages"]
         assert character in messages[0]["content"]
-        prompts.append(json.loads(messages[1]["content"]))
+        prompts.append(_activity_prompt(request))
 
     async def observe_result(response):
         if response.request.method != "POST":
@@ -1058,14 +1155,12 @@ async def _week(
                 text = " ".join(line for _, line in spoken)
                 current = await projects()
                 receipts = prompts[-1].get("tool_results", []) if prompts else []
-                if any(r["name"] == "look" for r in receipts):
+                trace = _observation_trace(prompts[0], receipts, previous, current)
+                if trace["look_results"]:
                     looks.append(day)
-                if any(r.get("data", {}).get("observation_recorded") for r in receipts):
-                    assert any(p["observed_label"] for p in current)
+                if trace["stored_observations"]:
                     records.append(day)
-                if prompts and any(
-                    p.get("observation") for p in prompts[0].get("active_projects", [])
-                ):
+                if trace["historical_observations"]:
                     retrieved.append(day)
                 writes = {
                     r["data"]["project_id"] for r in receipts
@@ -1105,7 +1200,8 @@ async def _week(
                     "project_results": [r["project_result"] for r in receipts
                                         if "project_result" in r],
                     "proposals": [p["next_experiment"] for p in current if p["id"] in writes],
-                    **view, "day": day, "model": settings.model_name, "requests": len(prompts),
+                    **view, **trace, "day": day, "model": settings.model_name,
+                    "requests": len(prompts),
                     "seconds": round(elapsed, 2), "decision": state.last_activity_decision,
                     "suppression": state.last_initiative_suppression,
                 }), flush=True)
@@ -1377,9 +1473,13 @@ async def test_no_owner_week_separates_private_work_and_speech(tmp_path, monkeyp
     def model(request):
         nonlocal day
         body = json.loads(request.content)
-        context = json.loads(body["messages"][1]["content"])
+        context = _activity_prompt(request)
         assert context["role"] == "initiative" and "text" not in context
         if receipts := context.get("tool_results"):
+            if day == 3 and receipts[-1]["name"] == "look":
+                data = receipts[-1]["data"]
+                update = data["optional_idea_arguments_to_record_this_observation"]
+                return _native_project_calls([{**update, "next_experiment": "Alternate colors."}])
             if day == 5:
                 assert receipts[0]["ok"] and not receipts[0]["data"]["created"]
             return _say('{"action":"silence"}')
@@ -1391,6 +1491,8 @@ async def test_no_owner_week_separates_private_work_and_speech(tmp_path, monkeyp
                 "op": "promote_project", "title": "Patterns", "next_experiment": "Hide blue.",
             }])
         if day == 3:
+            if lab:
+                return httpx.Response(200, json={"message": {"tool_calls": [_look_call()]}})
             game, = context["active_projects"]
             return _native_project_calls([{
                 "op": "update_project", "project_id": game["id"],
@@ -1413,6 +1515,10 @@ async def test_no_owner_week_separates_private_work_and_speech(tmp_path, monkeyp
     if lab:
         views = [row for row in rows if "day" in row]
         assert [row["key_count"] for row in views] == [2, 1, 1, 0, 2, 1, 1]
+        assert views[2]["stored_observations"] == [["Patterns", "blue key", True]]
+        assert views[3]["historical_observations"] == [["Patterns", "blue key"]]
+        assert rows[-1]["recorded_days"] == [3]
+        assert rows[-1]["recalled_days"] == [4, 5, 6, 7]
         assert all(row["matches_truth"] and row["backend"] == "LabDesk" for row in views)
     report = rows[-1]
     assert report["reopened_projects"] == 1

@@ -212,7 +212,9 @@ class ModelDecisionError(RuntimeError):
     """Model endpoint returned an invalid or unavailable decision response."""
 
 
-def _desk_look_exchange(results: object) -> tuple[dict, dict] | None:
+def _desk_look_exchange(
+    results: object, *, private_activity: bool = False,
+) -> tuple[dict, dict] | None:
     """Represent a local pixel lookup as a tool reply, separate from the user's hint."""
     if not isinstance(results, list) or len(results) != 1:
         return None
@@ -223,6 +225,18 @@ def _desk_look_exchange(results: object) -> tuple[dict, dict] | None:
     if not isinstance(data, Mapping) or data.get("vision_model_configured"):
         return None
     matches = data.get("visible_matches")
+    if private_activity:
+        if not row.get("record_for_project") or data.get("source") != "virtual_desk":
+            return None
+        call = {"name": "look", "arguments": {"view": "virtual_desk", "focus": data["target"]}}
+        receipt = {
+            "visible_matches": matches, "call_id": row["call_id"], "captured": data["captured"],
+            "optional_idea_arguments_to_record_this_observation": row["record_for_project"],
+        }
+        return (
+            {"role": "assistant", "content": "", "tool_calls": [{"function": call}]},
+            {"role": "tool", "tool_name": "look", "content": json.dumps(receipt)},
+        )
     if data.get("source") == "virtual_desk" and isinstance(matches, list):
         summary = ", ".join(matches) or "No matching items in view"
     elif data.get("reason") == "camera_disabled_or_unavailable":
@@ -616,11 +630,11 @@ class OllamaChat:
             )
             if "idea" in allowed:
                 public_policy += (
-                    ' For a continuing project use idea(op="promote_project", title, summary, '
+                    ' Only to start a new project use idea(op="promote_project", title, summary, '
                     'next_experiment). For a temporary thought use idea(op="save", summary) '
-                    'without a title. To revise a project use update_project with its project_id '
-                    'and expected_revision. To remember a virtual sighting, first look, then '
-                    'update_project using its look_call_id. Previous observations are history.'
+                    'without a title. For an existing project use idea(op="update_project", '
+                    'project_id, expected_revision). To remember a virtual sighting, first look, '
+                    'then use its call_id as look_call_id. Previous observations are history.'
                 )
             if private_activity and payload.get("tool_results"):
                 public_policy += " Use the results already obtained."
@@ -636,8 +650,10 @@ class OllamaChat:
             user_payload["observations"] = observations
         # Keep the live request and observations together after background context.
         exchange = None
-        if local and ep.api_format == "ollama" and not private_activity:
-            exchange = _desk_look_exchange(user_payload.get("tool_results"))
+        if local and ep.api_format == "ollama" and (not private_activity or "idea" in allowed):
+            exchange = _desk_look_exchange(
+                user_payload.get("tool_results"), private_activity=private_activity,
+            )
             if exchange:
                 del user_payload["tool_results"]
         if free_time and "active_projects" in user_payload:

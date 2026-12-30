@@ -262,7 +262,7 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
     },
     "idea": {
         "description": (
-            "For a continuing project use op=promote_project with title, summary and "
+            "Only for a new project use op=promote_project with title, summary and "
             "next_experiment (idea_id optional). Use update_project, pause_project or "
             "retire_project with project_id for an existing one. "
             "To record a virtual sighting, update_project with project_id, expected_revision "

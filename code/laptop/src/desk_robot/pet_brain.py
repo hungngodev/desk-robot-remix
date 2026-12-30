@@ -1237,6 +1237,24 @@ class _ProjectLook:
         return self.label, self.at
 
 
+def _offer_project_observation(
+    context: dict[str, object], looks: Mapping[str, _ProjectLook],
+) -> None:
+    projects = context["active_projects"]
+    rows = context.get("tool_results")
+    if not isinstance(projects, list) or not isinstance(rows, list):
+        return
+    if len(projects) != 1 or len(rows) != 1:
+        return
+    row, project = rows[0], projects[0]
+    look = looks.get(row["call_id"])
+    if look and look.projects == {(project["id"], project["revision"])}:
+        row["record_for_project"] = {
+            "op": "update_project", "project_id": project["id"],
+            "expected_revision": project["revision"], "look_call_id": row["call_id"],
+        }
+
+
 def build_active_tool_registry(
     host: Any,
     robot_id: str,
@@ -3089,6 +3107,10 @@ async def run_brain_turn(
                 model_context = _build_context()
                 if projects := model_context.get("active_projects"):
                     turn_state.bind_initiative_projects(start_gen, [p["id"] for p in projects])
+                    if proactive.scheduled_activity and "idea" in available:
+                        _offer_project_observation(
+                            model_context, state_bag.get("completed_looks", {}),
+                        )
                 if (sighting_current or planning.permission) and not _turn_permitted():
                     declined_turn = True
                     return None
