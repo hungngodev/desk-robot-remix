@@ -6033,7 +6033,7 @@ async def test_malformed_ollama_look_returns_provider_unavailable_and_can_retry(
     ],
 )
 async def test_runtime_local_scene_keeps_camera_out_of_nonlocal_endpoint(
-    settings, tokens, monkeypatch, scene_backend, endpoint, local,
+    settings, tokens, mock_http_network, scene_backend, endpoint, local,
 ):
     import base64
     from unittest.mock import AsyncMock
@@ -6058,6 +6058,9 @@ async def test_runtime_local_scene_keeps_camera_out_of_nonlocal_endpoint(
     background_finished = asyncio.Event()
 
     def model(request):
+        if request.url.path == "/api/status":
+            assert local and request.method == "GET" and not request.content
+            return httpx.Response(200, json={"cloud": {"disabled": True}})
         assert str(request.url) == endpoint + "/api/chat"
         body = json.loads(request.content)
         images = [
@@ -6077,10 +6080,7 @@ async def test_runtime_local_scene_keeps_camera_out_of_nonlocal_endpoint(
         background_finished.set()
         await asyncio.Event().wait()
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(model)) as provider:
-        monkeypatch.setattr(
-            runtime, "httpx", SimpleNamespace(AsyncClient=lambda **_: provider),
-        )
+    async with mock_http_network(model):
         owner = runtime.Runtime(
             settings, heads={rid: head}, speaker=SimulatedSpeaker(), vision=object(),
         )
@@ -6145,7 +6145,7 @@ async def test_runtime_local_scene_keeps_camera_out_of_nonlocal_endpoint(
     "endpoint", ["http://desk-model.local:11434", "https://configured-planner.invalid"],
 )
 async def test_virtual_configured_remote_planner_does_not_report_vision_ready(
-    settings, tokens, monkeypatch, scene_backend, endpoint,
+    settings, tokens, mock_http_network, scene_backend, endpoint,
 ):
     from desk_robot import runtime
     from desk_robot.api import create_app
@@ -6161,10 +6161,7 @@ async def test_virtual_configured_remote_planner_does_not_report_vision_ready(
     def unexpected_request(request):
         pytest.fail(f"Availability check called a model: {request.url.path}")
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(unexpected_request)) as provider:
-        monkeypatch.setattr(
-            runtime, "httpx", SimpleNamespace(AsyncClient=lambda **_: provider),
-        )
+    async with mock_http_network(unexpected_request):
         owner = runtime.Runtime(settings, speaker=SimulatedSpeaker(), vision=object())
         app = create_app(settings, runtime=owner)
         app.state.runtime = owner

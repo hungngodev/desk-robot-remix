@@ -30,6 +30,7 @@ def mock_http_network(monkeypatch):
         monkeypatch.setattr(
             httpx.AsyncHTTPTransport, "handle_async_request", transport.handle_async_request,
         )
+        return transport
 
     return install
 

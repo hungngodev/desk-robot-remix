@@ -1151,7 +1151,7 @@ async def test_physical_look_bridges_trigger_and_camera_owner_across_tool_rounds
     ],
 )
 async def test_live_look_ages_out_without_aborting_the_speaker(
-    settings, tokens, monkeypatch, expiry,
+    settings, tokens, monkeypatch, expiry, mock_http_network,
 ):
     from io import BytesIO
     from wave import open as open_wave
@@ -1214,8 +1214,11 @@ async def test_live_look_ages_out_without_aborting_the_speaker(
 
     def model(request):
         nonlocal offset, clock_error
-        payload = json.loads(request.content)
         path = request.url.path
+        if path == "/api/status":
+            assert request.method == "GET" and not request.content
+            return httpx.Response(200, json={"cloud": {"disabled": True}})
+        payload = json.loads(request.content)
         if path == "/api/chat":
             if payload["model"] == settings.vision_model:
                 assert len(payload["messages"][0]["images"]) == 1
@@ -1276,8 +1279,7 @@ async def test_live_look_ages_out_without_aborting_the_speaker(
             })
         pytest.fail(f"Unexpected mocked request: {path}")
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(model)) as provider:
-        monkeypatch.setattr(runtime, "httpx", SimpleNamespace(AsyncClient=lambda **_: provider))
+    async with mock_http_network(model):
         owner = runtime.Runtime(settings, heads={rid: head}, vision=object())
         assert owner.memory.remember(
             rid, "fixture-note", private_note, kind="user_fact", source_robot=rid, witnessed=True,
