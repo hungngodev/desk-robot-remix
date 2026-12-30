@@ -24,7 +24,7 @@ from .brain_arbiter import (
 from .brain_context import repeated_spontaneous_line
 from .config import Settings
 from .json_strict import is_nonnegative_finite_number
-from .proactive_brain import BrainDecision
+from .proactive_brain import BrainDecision, ProjectWrites
 from .sensor_event_contract import (
     aux_claim_quantity,
     aux_quantity_timing,
@@ -256,27 +256,42 @@ def record_non_speak_decision(
     decision: BrainDecision,
     scheduled_activity: bool,
     context_permitted: bool,
-    used_tools: bool,
-) -> None:
+    receipts: Sequence[Mapping[str, object]],
+    projects: ProjectWrites,
+) -> str:
     """Record suppression/activity telemetry for a non-speaking decision."""
     state.suppressed += 1
     action = decision.action
+    outcome = "tool_only" if receipts else "silence"
     if action == "silence" and not context_permitted:
         state.last_initiative_suppression = "model_context_superseded"
         if scheduled_activity:
             state.last_activity_decision = "defer"
-        return
+        return "model_context_superseded"
     state.last_initiative_suppression = (
         decision.silence_reason if action == "silence"
         else "proactive_tool_loop_rejected"
     )
-    if scheduled_activity:
-        if action != "silence" or decision.silence_reason == "invalid_speech_response":
-            state.last_activity_decision = "defer"
-            return
-        if not used_tools and decision.silence_reason == "model_chose_silence":
+    if not scheduled_activity:
+        return outcome
+    # A corrected project retry supersedes its original refusal. A lookup may reuse a project.
+    failure = next(
+        (code for code in projects.failures.values() if code != "project_existing"), None,
+    )
+    if projects.uncertain:
+        outcome = "tool_unconfirmed"
+    elif failure or any(not r["ok"] and not r.get("project_result") for r in receipts):
+        outcome = "tool_partial" if any(r["ok"] for r in receipts) else "tool_failed"
+    if action != "silence" or decision.silence_reason == "invalid_speech_response":
+        state.last_activity_decision = "defer"
+        return outcome
+    if decision.silence_reason == "model_chose_silence":
+        if outcome == "silence":
             state.activity_silences += 1
-        state.last_activity_decision = "tool_only" if used_tools else "silence"
+        elif outcome != "tool_only":
+            state.last_initiative_suppression = failure or outcome
+    state.last_activity_decision = outcome
+    return outcome
 
 
 def proactive_precheck_reason(

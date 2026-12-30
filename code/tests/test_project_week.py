@@ -1281,7 +1281,9 @@ async def _week(
                         for field in ("summary", "next_experiment")
                     ):
                         progress.append(day)
-                if not text and writes and state.last_activity_decision == "tool_only":
+                if not text and writes and state.last_activity_decision in (
+                    "tool_only", "tool_partial",
+                ):
                     private_work.append(day)
                 if state.last_activity_decision == "silence" and not receipts:
                     kind = responses[-1]
@@ -1312,7 +1314,10 @@ async def _week(
                 if state.last_activity_decision == "defer":
                     deferred.append((day, state.last_initiative_suppression))
                 else:
-                    assert state.last_activity_decision in ("silence", "tool_only", "speak")
+                    assert state.last_activity_decision in (
+                        "silence", "tool_only", "tool_failed", "tool_partial",
+                        "tool_unconfirmed", "speak",
+                    )
                 assert bool(spoken) == (state.last_activity_decision == "speak")
                 if text:
                     timing.append(day)
@@ -1429,7 +1434,44 @@ async def test_autonomous_project_week(tmp_path, monkeypatch, origin):
     assert "too easy" in game["last_verified_step"]
 
 
-@pytest.mark.parametrize("case", ["paused", "invalid", "existing", "corrected"])
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("draft", [False, True])
+async def test_quiet_project_refusals_survive_restart(tmp_path, monkeypatch, mixed, draft):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    result = "tool_partial" if mixed else "tool_failed"
+    refusal = "project_not_found_for_robot"
+
+    def model(request):
+        if receipts := _activity_prompt(request).get("tool_results"):
+            assert [r["ok"] for r in receipts] == [False] + [True] * mixed
+            assert receipts[0]["project_result"] == refusal
+            return _say("Private draft." if draft else '{"action":"silence"}')
+        calls = [{
+            "op": "update_project", "project_id": "missing",
+            "expected_revision": 1, "next_experiment": "Try green.",
+        }]
+        if mixed:
+            calls.append({"op": "promote_project", "title": "Puzzle"})
+        return _native_project_calls(calls)
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
+        await _opportunity(rt)
+        status = rt.pet.status(_ROBOT)
+        assert status["last_activity_decision"] == result
+        assert status["last_initiative_suppression"] == ("private_draft" if draft else refusal)
+        assert status["activity_silences"] == 0 and not rt.conversation.speaker.spoken
+        saved = await projects()
+        assert [p["title"] for p in saved] == ["Puzzle"] * mixed
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
+        assert await projects() == saved
+        outcome, = rt.memory.list_outcomes(_ROBOT)
+        assert outcome.outcome == result
+        assert "Private draft" not in str(outcome)
+
+
+@pytest.mark.parametrize("case", ["paused", "invalid", "existing", "corrected", "quiet_retry"])
 async def test_private_save_needs_its_own_receipt(tmp_path, monkeypatch, case):
     token, _ = _set_env_tokens(monkeypatch)
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
@@ -1440,15 +1482,17 @@ async def test_private_save_needs_its_own_receipt(tmp_path, monkeypatch, case):
         context = json.loads(json.loads(request.content)["messages"][1]["content"])
         receipts = context.get("tool_results", [])
         if not receipts:
-            op = "save" if case in ("invalid", "corrected") else "promote_project"
+            op = "save" if case in ("invalid", "corrected", "quiet_retry") else "promote_project"
             return _native_project_calls([{"op": op, "title": title, "summary": "Try red."}])
         outcomes.append(receipts[-1]["project_result"])
-        if case == "corrected" and len(receipts) == 1:
+        if case in ("corrected", "quiet_retry") and len(receipts) == 1:
             return httpx.Response(200, json={"message": {"tool_calls": [{
                 "id": "retry", "function": {
                     "name": "idea", "arguments": {"op": "promote_project", "title": title},
                 },
             }]}})
+        if case == "quiet_retry":
+            return _say('{"action":"silence"}')
         return _invite("Saved. Let's play!")
 
     async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
@@ -1458,10 +1502,12 @@ async def test_private_save_needs_its_own_receipt(tmp_path, monkeypatch, case):
                 rt.memory.update_project(_ROBOT, game.id, game.revision, state="paused")
         before = await projects()
         state = await _opportunity(rt)
-        if case == "corrected":
+        if case in ("corrected", "quiet_retry"):
             assert outcomes == ["project_invalid_arguments", "project_created"]
             assert len(await projects()) == 1
-            assert state.last_activity_decision == "speak"
+            assert state.last_activity_decision == (
+                "tool_only" if case == "quiet_retry" else "speak"
+            )
         else:
             expected = {
                 "paused": "project_paused", "invalid": "project_invalid_arguments",
@@ -1474,7 +1520,7 @@ async def test_private_save_needs_its_own_receipt(tmp_path, monkeypatch, case):
 
 
 @pytest.mark.parametrize("case", [
-    "partial", "same_id", "next_round", "lost_receipt", "lost_reply",
+    "partial", "same_id", "next_round", "lost_receipt", "lost_reply", "quiet_lost_receipt",
 ])
 async def test_private_write_failure_cannot_confirm_another_request(tmp_path, monkeypatch, case):
     token, _ = _set_env_tokens(monkeypatch)
@@ -1502,6 +1548,8 @@ async def test_private_write_failure_cannot_confirm_another_request(tmp_path, mo
             assert [r["project_result"] for r in receipts] == [
                 "project_created", "project_revision_conflict",
             ]
+        if case == "quiet_lost_receipt":
+            return _say('{"action":"silence"}')
         if case == "lost_reply":
             raise httpx.ReadTimeout("provider reply lost")
         return _invite("All saved!")
@@ -1513,7 +1561,7 @@ async def test_private_write_failure_cannot_confirm_another_request(tmp_path, mo
         def write(*args, **kwargs):
             attempts.append(args[1])
             result = update(*args, **kwargs)
-            if case == "lost_receipt":
+            if case in ("lost_receipt", "quiet_lost_receipt"):
                 raise TimeoutError("receipt lost")
             return result
 
@@ -1525,6 +1573,8 @@ async def test_private_write_failure_cannot_confirm_another_request(tmp_path, mo
             await rt.pet._speech_tasks[_ROBOT]
         else:
             await _opportunity(rt)
+        if case == "quiet_lost_receipt":
+            assert rt.pet.status(_ROBOT)["last_activity_decision"] == "tool_unconfirmed"
         assert attempts == ([] if case == "partial" else [original.id])
         assert not rt.conversation.speaker.spoken
         snapshot = await projects()

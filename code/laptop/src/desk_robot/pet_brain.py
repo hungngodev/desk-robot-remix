@@ -3561,17 +3561,15 @@ async def run_brain_turn(
                     state.last_activity_decision = "defer"
                 return await _silence("proactive_tool_loop_rejected", action="tool")
             if decision.action != "speak":
-                record_non_speak_decision(
+                outcome = record_non_speak_decision(
                     state,
                     decision=decision,
                     scheduled_activity=proactive.scheduled_activity,
-                    used_tools=bool(executed_tools),
+                    receipts=tool_summaries,
+                    projects=project_writes,
                     context_permitted=_model_context_permitted(),
                 )
-                return await _silence(
-                    "tool_only" if executed_tools else "silence",
-                    action=decision.action,
-                )
+                return await _silence(outcome, action=decision.action)
             if not speak_text:
                 state.suppressed += 1
                 state.last_initiative_suppression = "model_reply_not_concise"
