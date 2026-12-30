@@ -265,8 +265,8 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
             "Only for a new project use op=promote_project with title, summary and "
             "next_experiment (idea_id optional). Use update_project, pause_project or "
             "retire_project with project_id for an existing one. "
-            "To record a virtual sighting, update_project with project_id, expected_revision "
-            "and look_call_id from an earlier look result. Only temporary ideas use save."
+            "To keep a unique virtual sighting, pass the preceding look_call_id on creation "
+            "or on update_project with project_id and expected_revision. Use save for ideas."
         ),
         "parameters": {
             "type": "object",
@@ -509,6 +509,10 @@ def _project_effect(call: ToolCall, data: Mapping[str, object]) -> str:
     if isinstance(project, str) and project.strip() and len(effects) == 1:
         if op == "promote_project" and type(revision) is int and revision > 0:
             if data.get("created") is True:
+                if args.get("look_call_id") and (
+                    revision != 1 or data.get("observation_recorded") is not True
+                ):
+                    return "unconfirmed_project_save"
                 return "project_created"
             if data.get("created") is False:
                 return "project_existing"
@@ -681,8 +685,11 @@ def validate_tool_arguments(
         op = str(cleaned.get("op") if cleaned.get("op") is not None else "save")
         if cleaned.get("look_call_id") is not None:
             _require_nonblank(cleaned, "look_call_id", "idea")
-            if op != "update_project" or type(cleaned.get("expected_revision")) is not int:
-                raise ValueError("A sighting requires update_project and expected_revision")
+            if op == "promote_project":
+                if any(cleaned.get(k) is not None for k in ("project_id", "expected_revision")):
+                    raise ValueError("A new sighting cannot identify an existing project")
+            elif op != "update_project" or type(cleaned.get("expected_revision")) is not int:
+                raise ValueError("A sighting requires creation or a revisioned update")
         if op == "save":
             if requests_project_creation(cleaned):
                 raise ValueError(

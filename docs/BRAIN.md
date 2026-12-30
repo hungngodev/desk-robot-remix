@@ -248,10 +248,15 @@ Directed messages and sensor events keep their existing response format.
 A recurring self-started proposal with the same normalized title reuses the
 active project. Pausing it also prevents recreation under that title.
 Only an owner request can supply a verified step through the idea tool.
-During a scheduled check, a focused look that finds one virtual object can
-offer Pip a way to save the sighting. This requires one unchanged active
-project and another tool round. Pip decides whether to save it. Reopening the
-project shows the sighting as history. A new experiment is a proposal.
+During a scheduled check, Pip can survey the desk, inspect a candidate and
+decide what to do within the same deadline. A repeated unsupported query
+with an unchanged scene ends further reads. The decision stays with Pip.
+
+To keep one unambiguous virtual sighting, Pip may supply the preceding
+`look_call_id` with `idea.promote_project` or a revisioned `idea.update_project`.
+The writer rechecks the view under the database lock. A new project and its
+first observation share a source for Forget. Reopening a project shows the
+sighting as history. A new experiment is a proposal.
 
 From `code/`, run `python tests/test_project_week.py` with the local provider
 ready. The [week replay](../code/tests/test_project_week.py) tests seven

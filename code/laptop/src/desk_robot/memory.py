@@ -4154,6 +4154,15 @@ class MemoryStore:
 
     # --- Long-Term Pet Projects ---
 
+    def _read_desk_observation(
+        self, read: Callable[[], tuple[str, float]], source_event_id: str | None,
+    ) -> tuple[str, float]:
+        # The view may have been retired while waiting for the SQLite writer lock.
+        if not source_event_id:
+            raise RuntimeError("project_observation_unavailable")
+        label, at = read()
+        return self._validate_brief_text(label, 96, "observed label"), self._coerce_now(at)
+
     def create_project(
         self,
         robot_id: str,
@@ -4167,6 +4176,7 @@ class MemoryStore:
         source_event_id: str | None = None,
         reconsider_at: float | None = None,
         project_id: str | None = None,
+        desk_observation: Callable[[], tuple[str, float]] | None = None,
         now: float | None = None,
     ) -> PetProject:
         self._require_robot(robot_id)
@@ -4243,16 +4253,21 @@ class MemoryStore:
                         return prior
             if source_event_id is not None:
                 self._require_unsealed_event_write(db)
+            observation = (None, None, None, None)
+            if desk_observation is not None:
+                label, at = self._read_desk_observation(desk_observation, source_event_id)
+                observation = (label, at, source_event_id, "virtual_desk")
             db.execute(
                 """INSERT INTO pet_projects (
                        id, robot_id, revision, title, summary, last_verified_step,
                        next_experiment, evidence_source, state, origin_idea_id,
-                       source_event_id, reconsider_at, created_at, updated_at
-                   ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)""",
+                       source_event_id, reconsider_at, created_at, updated_at,
+                       observed_label, observed_at, observation_event_id, observation_source
+                   ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     resolved_id, robot_id, clean_title, clean_summary, clean_step,
                     clean_next, clean_src, origin_idea_id, source_event_id,
-                    reconsider_val, ts, ts,
+                    reconsider_val, ts, ts, *observation,
                 ),
             )
             row = db.execute(
@@ -4365,20 +4380,18 @@ class MemoryStore:
                     f"Project revision conflict: expected {expected_revision}, got {exists[0]}"
                 )
             if desk_observation is not None:
-                if (not source_event_id or exists[1] != "active" or reconsider_at is not ...
+                if (exists[1] != "active" or reconsider_at is not ...
                         or any(value is not None for value in (
                             last_verified_step, evidence_source, state,
                         ))):
                     raise RuntimeError("project_observation_unavailable")
-                # Waiting for the writer lock may have retired the camera view or turn.
-                label, at = desk_observation()
+                label, at = self._read_desk_observation(desk_observation, source_event_id)
                 # A new sighting replaces every proposal derived from the previous one.
                 for key in ("title", "summary", "next_experiment"):
                     proposal.setdefault(key, None)
                 updates.extend(("observed_label=?", "observed_at=?", "observation_event_id=?",
                                 "observation_source='virtual_desk'"))
-                params.extend((self._validate_brief_text(label, 96, "observed label"),
-                               self._coerce_now(at), source_event_id))
+                params.extend((label, at, source_event_id))
             elif last_verified_step is not None:
                 updates.append(self._CLEAR_OBSERVATION)
             # Keep the owner's baseline underneath planner edits made with sighting context.

@@ -687,6 +687,71 @@ async def test_idle_investigation_can_start_a_project_after_two_reads(
         assert not rt.conversation.speaker.spoken
 
 
+@pytest.mark.parametrize("case", [
+    "fresh", "mismatch", "retired", "ambiguous", "existing", "same_batch",
+])
+async def test_new_project_can_keep_only_its_verified_origin(tmp_path, monkeypatch, case):
+    token, _ = _set_env_tokens(monkeypatch)
+    receipts = []
+    settings = load_settings(Path("config/virtual-pet.toml"), overrides={
+        "memory_dir": tmp_path / "memory", "trials_file": tmp_path / "trials.csv",
+    })
+
+    def create(ref):
+        return _native_project_calls([{
+            "op": "promote_project", "title": "Object study", "look_call_id": ref,
+            "next_experiment": "See what changes.",
+        }])
+
+    def model(request):
+        rows = _activity_prompt(request).get("tool_results", [])
+        if not rows:
+            calls = [_look_call()]
+            if case == "same_batch":
+                calls.extend(create("desk_view").json()["message"]["tool_calls"])
+            return httpx.Response(200, json={"message": {"tool_calls": calls}})
+        if rows[-1]["name"] == "look":
+            return create("another-view" if case == "mismatch" else rows[-1]["call_id"])
+        receipts.extend(rows)
+        return _say('{"action":"silence"}')
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as client:
+        async with _project_app(settings, token, client) as (rt, post, _, projects):
+            if case == "existing":
+                rt.memory.create_project(_ROBOT, "Object study", source_event_id="original")
+            if case == "retired":
+                save = rt.memory.create_project
+
+                def revoke(*args, **kwargs):
+                    rt.virtual_media.retire_desk_view(_ROBOT)
+                    return save(*args, **kwargs)
+
+                monkeypatch.setattr(rt.memory, "create_project", revoke)
+            await _set_scene(post, hide=() if case == "ambiguous" else ("blue keys",))
+            before = await projects()
+            await _opportunity(rt)
+            after = await projects()
+            if case != "fresh":
+                assert after == before
+                assert not any(r.get("data", {}).get("observation_recorded") for r in receipts)
+                return
+            project, = after
+            assert project["observed_label"] == "red key"
+            assert project["revision"] == 1 and project["evidence_source"] == "initiative"
+            assert project["observation_event_id"] == project["source_event_id"]
+            assert project["observation_source"] == "virtual_desk"
+            event = project["source_event_id"]
+            assert event and receipts[-1]["project_result"] == "project_created"
+            assert receipts[-1]["data"]["observation_recorded"] is True
+            trace = _observation_trace({}, receipts, {}, after)
+            assert trace["stored_observations"] == [["Object study", "red key", True]]
+            assert not trace["confirmed_rechecks"]
+        async with _project_app(settings, token, client) as (rt, post, _, projects):
+            assert await projects() == after
+            await post(f"{_API}/forget", {"event_ids": [event]})
+            assert await projects() == []
+
+
 @pytest.mark.parametrize("project_count, rounds", [(2, 2), (1, 1)])
 async def test_project_offer_requires_one_project_and_an_available_write(
     tmp_path, monkeypatch, project_count, rounds,
@@ -1233,7 +1298,7 @@ def _observation_trace(first, receipts, previous, current):
             history.append([project["title"], prior["label"]])
     confirmed = {
         (r["data"]["project_id"], r["data"]["revision"]) for r in receipts
-        if r.get("project_result") == "project_updated" and r["ok"]
+        if r.get("project_result") in ("project_created", "project_updated") and r["ok"]
         and r["data"].get("observation_recorded")
     }
     records, rechecks = [], []
@@ -1243,9 +1308,13 @@ def _observation_trace(first, receipts, previous, current):
         if not event or old.get("observation_event_id") == event:
             continue
         label = project["observed_label"]
-        assert project["source_event_id"] == old["source_event_id"]
-        assert project["revision"] > old["revision"]
-        assert project["last_verified_step"] == old["last_verified_step"]
+        if old:
+            assert project["source_event_id"] == old["source_event_id"]
+            assert project["revision"] > old["revision"]
+            assert project["last_verified_step"] == old["last_verified_step"]
+        else:
+            assert project["source_event_id"] == event and project["revision"] == 1
+            assert not project["last_verified_step"]
         acknowledged = (project["id"], project["revision"]) in confirmed
         if acknowledged:
             assert any(data.get("visible_matches") == [label] for data in looks)

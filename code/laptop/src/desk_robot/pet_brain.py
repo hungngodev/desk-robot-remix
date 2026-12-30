@@ -1844,6 +1844,11 @@ def build_active_tool_registry(
         directed = turn.role == "human" and turn.is_directed
         step = call.arguments.get("last_verified_step") if directed else None
         verified_step = step.strip()[:240] if isinstance(step, str) else None
+        look = None
+        if look_id := call.arguments.get("look_call_id"):
+            look = (state_bag or {}).get("completed_looks", {}).get(look_id)
+            if look is None:
+                raise RuntimeError("project_observation_unavailable")
         if op == "promote_project":
             title = str(call.arguments.get("title") or "").strip()[:120]
             summary = str(call.arguments.get("summary") or "").strip()[:240]
@@ -1865,6 +1870,7 @@ def build_active_tool_registry(
                 origin_idea_id=origin_idea_id,
                 source_event_id=source_event_id,
                 project_id=proposed_id,
+                desk_observation=look.read if look else None,
                 reconsider_at=(
                     float(reconsider_raw) if type(reconsider_raw) in (int, float) else None
                 ),
@@ -1872,7 +1878,7 @@ def build_active_tool_registry(
             # The same source can replay its own unchanged idea promotion.
             # A new request finding an old root has not created a project.
             replay = (
-                origin_idea_id is not None and source_event_id is not None
+                look is None and origin_idea_id is not None and source_event_id is not None
                 and proj.source_event_id == source_event_id and proj.revision == 1
                 and proj.title == title and proj.summary == summary
             )
@@ -1881,6 +1887,10 @@ def build_active_tool_registry(
                 "project_id": proj.id,
                 "revision": proj.revision,
                 "state": proj.state,
+                **({"observation_recorded": (
+                    proj.id == proposed_id and proj.observation_event_id == source_event_id
+                    and proj.observed_label == look.label and proj.observed_at == look.at
+                )} if look else {}),
             }
         if op in ("update_project", "pause_project", "retire_project"):
             project_id = str(call.arguments.get("project_id") or "").strip()
@@ -1902,11 +1912,8 @@ def build_active_tool_registry(
                     source_event_id=_valid_event_id(turn.source_event_id),
                 )
                 return {"retired": True, "project_id": project_id, "state": retired.state}
-            look = None
-            if look_id := call.arguments.get("look_call_id"):
-                look = (state_bag or {}).get("completed_looks", {}).get(look_id)
-                if not look or (project_id, exp_rev) not in look.projects:
-                    raise RuntimeError("project_observation_unavailable")
+            if look and (project_id, exp_rev) not in look.projects:
+                raise RuntimeError("project_observation_unavailable")
             updated = host.memory.update_project(
                 robot_id,
                 project_id,
