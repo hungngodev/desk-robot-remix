@@ -3471,6 +3471,7 @@ class MemoryStore:
         source: tuple[str, str] | None = None,
         retire_target: bool = False,
         source_event_id: str | None = None,
+        expected_revision: int | None = None,
     ) -> StandingIntent | None:
         self._require_robot(robot_id)
         self._validate_entity_id(intent_id, "standing intent ID")
@@ -3484,6 +3485,10 @@ class MemoryStore:
                     "WHERE robot_id=? AND id=?",
                     (robot_id, intent_id),
                 ).fetchone()
+                if expected_revision is not None and (
+                    prior is None or self._intent_from_row(prior).revision != expected_revision
+                ):
+                    return None
             if source is not None:
                 event_id, summary = source
                 # The automatic producer admitted one newly inserted event.
@@ -3652,6 +3657,7 @@ class MemoryStore:
         scope: StandingIntentScope | None = None,
         source_event_id: str | None = None,
         now: float | None = None,
+        expected_revision: int | None = None,
     ) -> StandingIntent | None:
         self._require_robot(robot_id)
         self._validate_entity_id(intent_id, "standing intent ID")
@@ -3700,7 +3706,10 @@ class MemoryStore:
                     "WHERE robot_id=? AND id=?",
                     (robot_id, intent_id),
                 ).fetchone()
-            return self._intent_from_row(row) if row is not None else None
+            if row is None:
+                return None
+            intent = self._intent_from_row(row)
+            return intent if expected_revision in (None, intent.revision) else None
         ts = self._coerce_now(now)
         updates.extend(("updated_at=?", "revision=revision+1"))
         params.extend((ts, robot_id, intent_id))
@@ -3711,13 +3720,14 @@ class MemoryStore:
                        SET {", ".join(updates)}
                      WHERE robot_id=? AND id=? AND state IN ('armed', 'ambiguous')""",
                 tuple(params),
-                retire_target=True,
+                retire_target=True, expected_revision=expected_revision,
                 source_event_id=source_event_id,
             )
 
     def cancel_standing_intent(
         self, robot_id: str, intent_id: str, *, source_event_id: str | None = None,
         now: float | None = None,
+        expected_revision: int | None = None,
     ) -> StandingIntent | None:
         ts = self._coerce_now(now)
         with self._standing_target_mutation(robot_id, intent_ids=(intent_id,)):
@@ -3727,7 +3737,7 @@ class MemoryStore:
                       SET state='canceled', attempt_id=NULL, updated_at=?, revision=revision+1
                     WHERE robot_id=? AND id=? AND state IN ('armed', 'claimed', 'ambiguous')""",
                 (ts, robot_id, intent_id),
-                retire_target=True,
+                retire_target=True, expected_revision=expected_revision,
                 source_event_id=source_event_id,
             )
 

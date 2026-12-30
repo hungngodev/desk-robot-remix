@@ -52,6 +52,7 @@ from .proactive_brain import (
     ActiveToolRegistry,
     BrainDecision,
     InteractionTurn,
+    ReminderCorrection,
     TargetReference,
     TimerQuestion,
     ToolCall,
@@ -1018,6 +1019,196 @@ def _recall_reply_permission(
     return current
 
 
+def _can_correct_creation(
+    host: Any, turn: InteractionTurn, intent: StandingIntent, state: dict[str, Any] | None,
+) -> bool:
+    previous = state.get("reminder_correction") if state else None
+    if (
+        previous is None or previous.next_voice != turn.voice
+        or previous.intent_id != intent.id or previous.source_event_id != intent.source_event_id
+        or intent.state != "armed" or intent.revision != 1
+    ):
+        return False
+    age = host._observation_age_s(previous.offered_at, previous.continuous_at)
+    return age is not None and age <= _FOLLOWUP_WINDOW_S and state["session_valid"]()
+
+
+async def _handle_remind(
+    host: Any, robot_id: str, state_bag: dict[str, Any] | None,
+    call: ToolCall, turn: InteractionTurn,
+) -> Mapping[str, object]:
+    if not turn.is_directed:
+        raise RuntimeError("remind_requires_directed_user_request")
+    op = str(call.arguments.get("op") or "create").strip().casefold()
+    if op != "create" and (state_bag or {}).get("timer_duration"):
+        return {"created": False}
+    identity_uncertain = bool(call.arguments.get("identity_uncertain", False))
+    bystander_present = bool(call.arguments.get("bystander_present", False))
+    source_event_id = _valid_event_id(turn.source_event_id)
+
+    raw_scope = call.arguments.get("scope")
+    if raw_scope is None:
+        scope = "private"
+    elif type(raw_scope) is str and raw_scope.strip().casefold() in ("private", "shared"):
+        scope = raw_scope.strip().casefold()
+    else:
+        raise ValueError("Invalid standing intent scope")
+    if op == "list":
+        items = _load_local_active_intents(host, robot_id, include_timers=True)
+        if bystander_present:
+            items = [
+                {
+                    "id": it["id"],
+                    "trigger_kind": it["trigger_kind"],
+                    "state": it["state"],
+                    "scope": it.get("scope", "private"),
+                    "message": "A reminder is active.",
+                }
+                for it in items
+            ]
+        return {"op": "list", "reminders": items, "scope": scope}
+    if op in ("cancel", "update"):
+        intent_id = str(call.arguments.get("intent_id") or "").strip()
+        existing = host.memory.get_standing_intent(intent_id)
+        effect = "canceled" if op == "cancel" else "updated"
+        if existing is None or existing.robot_id != robot_id:
+            return {
+                effect: False, "intent_id": intent_id, "state": None,
+                "error": "standing_intent_not_found_for_robot",
+            }
+        voice = state_bag is not None and state_bag.get("session_valid") is not None
+        same_event = source_event_id is not None and existing.source_event_id == source_event_id
+        if identity_uncertain or (voice and not same_event and (
+            bystander_present or (raw_scope is not None and scope != existing.scope)
+            or not _can_correct_creation(host, turn, existing, state_bag)
+        )):
+            return {
+                effect: False, "intent_id": intent_id, "state": existing.state,
+                "requires_mac_confirmation": True, "reason": "identity_uncertain",
+            }
+        if op == "cancel":
+            canceled = host.memory.cancel_standing_intent(
+                robot_id, intent_id, source_event_id=source_event_id,
+                expected_revision=existing.revision,
+            )
+            return {
+                "canceled": canceled is not None, "intent_id": intent_id,
+                "state": canceled.state if canceled is not None else None,
+            }
+        deadline_raw = call.arguments.get("deadline_at")
+        deadline_val: Any = (
+            float(deadline_raw)
+            if type(deadline_raw) in (int, float)
+            else (... if "deadline_at" not in call.arguments else None)
+        )
+        update_scope = scope if "scope" in call.arguments and raw_scope is not None else None
+        updated = host.memory.update_standing_intent(
+            robot_id, intent_id,
+            trigger_kind=(
+                str(call.arguments["trigger_kind"]).strip()
+                if call.arguments.get("trigger_kind")
+                else None
+            ),
+            trigger_query=(
+                str(call.arguments["trigger_query"]).strip()
+                if call.arguments.get("trigger_query")
+                else None
+            ),
+            message=(
+                str(call.arguments["message"]).strip()
+                if call.arguments.get("message")
+                else None
+            ),
+            due_at=call.arguments.get("due_at", ...),
+            deadline_at=deadline_val,
+            scope=update_scope, expected_revision=existing.revision,
+            source_event_id=source_event_id,
+        )
+        return {
+            "updated": updated is not None,
+            "intent_id": intent_id,
+            "state": updated.state if updated is not None else None,
+            "scope": updated.scope if updated is not None else existing.scope,
+        }
+    trigger_query = str(call.arguments.get("trigger_query") or "").strip()
+    message = str(call.arguments.get("message") or "").strip()
+    if not trigger_query or not message:
+        raise ValueError("remind op='create' requires non-empty trigger_query and message")
+    trigger_kind = str(call.arguments.get("trigger_kind") or "observation").strip()
+    # Preserve explicit timing and visual qualifiers across model paraphrases.
+    robots = getattr(host.settings, "robots", ())
+    try:
+        spoken = parse_spoken_reminder(
+            turn.text, robot_name=next((r.name for r in robots if r.id == robot_id), ""),
+            fleet_names=tuple(r.name for r in robots if r.id != robot_id),
+        )
+    except UnclearReminderTime as error:
+        if state_bag is not None and (identity_uncertain or bystander_present):
+            state_bag["timer_detail"] = None
+        return {"created": False, "clarification": str(error)}
+    reply = (state_bag or {}).get("timer_reply")
+    if reply is not None:
+        question, requested = reply
+        if (
+            bystander_present or identity_uncertain
+            or not _timer_current(host, robot_id, question)
+        ):
+            return {"created": False}
+        spoken, source_event_id, scope = requested, question.task.source_event_id, "private"
+    elif spoken is None and (state_bag or {}).get("incomplete_timer"):
+        # A model proposal cannot turn an isolated or retired answer into a new request.
+        return {"created": False}
+    delay, due_at = None, call.arguments.get("due_at")
+    if isinstance(spoken, SpokenTimer):
+        trigger_kind = "timer"
+        delay, trigger_query, message = spoken
+        due_at = None
+    elif spoken is not None and spoken[0] == "visual":
+        due_at = None
+        requested = _memory.visual_trigger_terms(spoken[1])
+        if trigger_kind != "virtual" or requested.isdisjoint({"virtual", "simulated"}):
+            trigger_kind = "visual"
+            if not requested.issubset(_memory.visual_trigger_terms(trigger_query)):
+                trigger_query = spoken[1]
+    deadline_raw = None if reply is not None else call.arguments.get("deadline_at")
+    deadline_at = (
+        float(deadline_raw)
+        if type(deadline_raw) in (int, float)
+        else None
+    )
+    intent = host.memory.create_standing_intent(
+        robot_id,
+        trigger_kind,
+        trigger_query,
+        message,
+        delay_s=delay,
+        due_at=due_at,
+        deadline_at=deadline_at,
+        scope=scope,
+        source_event_id=source_event_id,
+    )
+    saved = intent.state not in ("canceled", "delivered", "expired")
+    owner = state_bag.get("correction_owner") if state_bag else None
+    if (
+        owner is not None and turn.voice is not None and saved and intent.revision == 1
+        and not identity_uncertain and not bystander_present and source_event_id
+        and source_event_id == turn.source_event_id == intent.source_event_id
+        and state_bag["turn_permitted"]()
+    ):
+        # A correction can interrupt the acknowledgment as soon as the write commits.
+        owner.reminder_correction = ReminderCorrection(
+            intent.id, source_event_id, replace(turn.voice, sequence=turn.voice.sequence + 1),
+            time.monotonic(), continuous_monotonic(),
+        )
+    return {
+        "created": saved,
+        "intent_id": intent.id,
+        "trigger_query": intent.trigger_query,
+        "state": intent.state,
+        "scope": intent.scope,
+        "bystander_cue": "A reminder is saved." if saved and bystander_present else None,
+    }
+
 def build_active_tool_registry(
     host: Any,
     robot_id: str,
@@ -1478,200 +1669,6 @@ def build_active_tool_registry(
             out["style"] = style_payload
         return out
 
-    async def handle_remind(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
-        if not turn.is_directed:
-            raise RuntimeError("remind_requires_directed_user_request")
-        op = str(call.arguments.get("op") or "create").strip().casefold()
-        if op != "create" and (state_bag or {}).get("timer_duration"):
-            return {"created": False}
-        identity_uncertain = bool(call.arguments.get("identity_uncertain", False))
-        bystander_present = bool(call.arguments.get("bystander_present", False))
-        source_event_id = _valid_event_id(turn.source_event_id)
-
-        def needs_confirmation(intent: StandingIntent) -> bool:
-            # A current native or Mac voice session owns the utterance, not a
-            # verified person. Only a correction to its own exact saved request
-            # can bypass Mac confirmation of a later spoken mutation.
-            return identity_uncertain or (
-                (state_bag or {}).get("session_valid") is not None
-                and (source_event_id is None or intent.source_event_id != source_event_id)
-            )
-
-        raw_scope = call.arguments.get("scope")
-        if raw_scope is None:
-            scope = "private"
-        elif type(raw_scope) is str and raw_scope.strip().casefold() in ("private", "shared"):
-            scope = raw_scope.strip().casefold()
-        else:
-            raise ValueError("Invalid standing intent scope")
-        if op == "list":
-            items = _load_local_active_intents(host, robot_id, include_timers=True)
-            if bystander_present:
-                items = [
-                    {
-                        "id": it["id"],
-                        "trigger_kind": it["trigger_kind"],
-                        "state": it["state"],
-                        "scope": it.get("scope", "private"),
-                        "message": "A reminder is active.",
-                    }
-                    for it in items
-                ]
-            return {"op": "list", "reminders": items, "scope": scope}
-        if op == "cancel":
-            intent_id = str(call.arguments.get("intent_id") or "").strip()
-            existing = host.memory.get_standing_intent(intent_id)
-            if existing is None or existing.robot_id != robot_id:
-                return {
-                    "canceled": False,
-                    "intent_id": intent_id,
-                    "state": None,
-                    "error": "standing_intent_not_found_for_robot",
-                }
-            if needs_confirmation(existing):
-                # Q6 / Q10: keep reminder open and require Mac confirmation when uncertain.
-                return {
-                    "canceled": False,
-                    "intent_id": intent_id,
-                    "state": existing.state,
-                    "requires_mac_confirmation": True,
-                    "reason": "identity_uncertain",
-                }
-            canceled = host.memory.cancel_standing_intent(
-                robot_id, intent_id, source_event_id=source_event_id,
-            )
-            return {
-                "canceled": canceled is not None,
-                "intent_id": intent_id,
-                "state": canceled.state if canceled is not None else None,
-            }
-        if op == "update":
-            intent_id = str(call.arguments.get("intent_id") or "").strip()
-            existing = host.memory.get_standing_intent(intent_id)
-            if existing is None or existing.robot_id != robot_id:
-                return {
-                    "updated": False,
-                    "intent_id": intent_id,
-                    "state": None,
-                    "error": "standing_intent_not_found_for_robot",
-                }
-            if needs_confirmation(existing):
-                return {
-                    "updated": False,
-                    "intent_id": intent_id,
-                    "state": existing.state,
-                    "requires_mac_confirmation": True,
-                    "reason": "identity_uncertain",
-                }
-            update_fn = getattr(host.memory, "update_standing_intent", None)
-            if not callable(update_fn):
-                raise RuntimeError("standing_intent_update_unavailable")
-            deadline_raw = call.arguments.get("deadline_at")
-            deadline_val: Any = (
-                float(deadline_raw)
-                if type(deadline_raw) in (int, float)
-                else (... if "deadline_at" not in call.arguments else None)
-            )
-            update_scope = scope if "scope" in call.arguments and raw_scope is not None else None
-            updated = update_fn(
-                robot_id, intent_id,
-                trigger_kind=(
-                    str(call.arguments["trigger_kind"]).strip()
-                    if call.arguments.get("trigger_kind")
-                    else None
-                ),
-                trigger_query=(
-                    str(call.arguments["trigger_query"]).strip()
-                    if call.arguments.get("trigger_query")
-                    else None
-                ),
-                message=(
-                    str(call.arguments["message"]).strip()
-                    if call.arguments.get("message")
-                    else None
-                ),
-                due_at=call.arguments.get("due_at", ...),
-                deadline_at=deadline_val,
-                scope=update_scope,
-                source_event_id=source_event_id,
-            )
-            return {
-                "updated": updated is not None,
-                "intent_id": intent_id,
-                "state": updated.state if updated is not None else None,
-                "scope": (
-                    updated.scope
-                    if updated is not None
-                    else getattr(existing, "scope", "private")
-                ),
-            }
-        trigger_query = str(call.arguments.get("trigger_query") or "").strip()
-        message = str(call.arguments.get("message") or "").strip()
-        if not trigger_query or not message:
-            raise ValueError("remind op='create' requires non-empty trigger_query and message")
-        trigger_kind = str(call.arguments.get("trigger_kind") or "observation").strip()
-        # Preserve explicit timing and visual qualifiers across model paraphrases.
-        robots = getattr(host.settings, "robots", ())
-        try:
-            spoken = parse_spoken_reminder(
-                turn.text, robot_name=next((r.name for r in robots if r.id == robot_id), ""),
-                fleet_names=tuple(r.name for r in robots if r.id != robot_id),
-            )
-        except UnclearReminderTime as error:
-            if state_bag is not None and (identity_uncertain or bystander_present):
-                state_bag["timer_detail"] = None
-            return {"created": False, "clarification": str(error)}
-        reply = (state_bag or {}).get("timer_reply")
-        if reply is not None:
-            question, requested = reply
-            if (
-                bystander_present or identity_uncertain
-                or not _timer_current(host, robot_id, question)
-            ):
-                return {"created": False}
-            spoken, source_event_id, scope = requested, question.task.source_event_id, "private"
-        elif spoken is None and (state_bag or {}).get("incomplete_timer"):
-            # A model proposal cannot turn an isolated or retired answer into a new request.
-            return {"created": False}
-        delay, due_at = None, call.arguments.get("due_at")
-        if isinstance(spoken, SpokenTimer):
-            trigger_kind = "timer"
-            delay, trigger_query, message = spoken
-            due_at = None
-        elif spoken is not None and spoken[0] == "visual":
-            due_at = None
-            requested = _memory.visual_trigger_terms(spoken[1])
-            if trigger_kind != "virtual" or requested.isdisjoint({"virtual", "simulated"}):
-                trigger_kind = "visual"
-                if not requested.issubset(_memory.visual_trigger_terms(trigger_query)):
-                    trigger_query = spoken[1]
-        deadline_raw = None if reply is not None else call.arguments.get("deadline_at")
-        deadline_at = (
-            float(deadline_raw)
-            if type(deadline_raw) in (int, float)
-            else None
-        )
-        intent = host.memory.create_standing_intent(
-            robot_id,
-            trigger_kind,
-            trigger_query,
-            message,
-            delay_s=delay,
-            due_at=due_at,
-            deadline_at=deadline_at,
-            scope=scope,
-            source_event_id=source_event_id,
-        )
-        saved = intent.state not in ("canceled", "delivered", "expired")
-        return {
-            "created": saved,
-            "intent_id": intent.id,
-            "trigger_query": intent.trigger_query,
-            "state": intent.state,
-            "scope": intent.scope,
-            "bystander_cue": "A reminder is saved." if saved and bystander_present else None,
-        }
-
     async def handle_idea(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
         op = str(call.arguments.get("op") or "save").strip().casefold()
         raw_tags = call.arguments.get("context_tags")
@@ -1897,7 +1894,7 @@ def build_active_tool_registry(
         "inspect": handle_inspect,
         "recall": handle_recall,
         "express": handle_express,
-        "remind": handle_remind,
+        "remind": partial(_handle_remind, host, robot_id, state_bag),
         "idea": handle_idea,
         "approach": handle_approach,
     })
@@ -2026,7 +2023,7 @@ def _project_current_aux_summaries(
     return cleaned
 
 
-_TIMER_ANSWER_WINDOW_S = 60.0
+_FOLLOWUP_WINDOW_S = 60.0
 _TIMER_PROMISE = re.compile(
     r"\b(?:i(?:['’]ll| will|['’]m going to) "
     r"(?:(?:remind|notify|alert|ping) you|let you know (?:in|when|after))"
@@ -2068,7 +2065,7 @@ def _timer_owner(host: Any, robot_id: str):
 def _timer_current(host: Any, robot_id: str, question: TimerQuestion) -> bool:
     age = host._observation_age_s(question.asked_at, question.asked_continuous_at)
     return (
-        question.task.text is not None and age is not None and age <= _TIMER_ANSWER_WINDOW_S
+        question.task.text is not None and age is not None and age <= _FOLLOWUP_WINDOW_S
         and question.owner == _timer_owner(host, robot_id)
         and (question.session_valid is None or question.session_valid())
     )
@@ -2432,16 +2429,9 @@ async def run_brain_turn(
         inherited_private_target = (
             admitted_target is not None and admitted_target.source_event_id != turn_event_id
         )
-        active_turn = InteractionTurn(
-            robot_id=robot_id,
-            turn_generation=start_gen,
-            role=turn.role,
-            text=turn.text,
-            priority=turn.priority,
-            active_target=active_target,
-            is_directed=turn.is_directed,
+        active_turn = replace(
+            turn, robot_id=robot_id, turn_generation=start_gen, active_target=active_target,
             source_event_id=turn_event_id,
-            device_session_id=turn.device_session_id,
         )
         # These diagnostics belong to this event, not the earlier target's event.
         # Do not create another retained copy of inherited private context.
@@ -2452,6 +2442,9 @@ async def run_brain_turn(
         local_model = is_local_endpoint(endpoint_url)
         # Consume before any model await. A failed or unrelated answer cannot be retried
         # with another event, and a signed bridge session cannot inherit a Mac request.
+        correction = turn_state.reminder_correction
+        if not evaluate_only and turn.role == "human":
+            turn_state.reminder_correction = None
         previous, turn_state.timer_question = turn_state.timer_question, None
         mac_request = (
             not evaluate_only and proactive is None and turn.device_session_id is None
@@ -2761,6 +2754,8 @@ async def run_brain_turn(
             "local_recall_permissions": local_recall_permissions,
             "visual_checks": pending_looks,
             "session_valid": session_valid,
+            "reminder_correction": correction if local_model and not evaluate_only else None,
+            "correction_owner": turn_state if local_model and session_valid else None,
             "timer_reply": timer_reply,
             "timer_detail": detail,
             "timer_duration": duration,
@@ -3754,7 +3749,7 @@ async def run_brain_turn(
                 start_gen, timer_owner, session_valid, time.monotonic(), continuous_monotonic(),
             )
             asyncio.get_running_loop().call_later(
-                _TIMER_ANSWER_WINDOW_S, _expire_timer_question, weakref.ref(turn_state), start_gen,
+                _FOLLOWUP_WINDOW_S, _expire_timer_question, weakref.ref(turn_state), start_gen,
             )
         return _settle(resolved)
     except BaseException as exc:

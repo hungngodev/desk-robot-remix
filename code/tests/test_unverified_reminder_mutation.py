@@ -1,22 +1,25 @@
-"""Actual signed native reminder Q10: current device/turn is not speaker identification.
-
-Genuine bridge VAD events and HMAC producer, local ASGI/model parser/SQLite,
-with inert head/transport only. No hardware or actual speaker identity claim.
-"""
+"""Spoken reminder edits through signed bridge and Mac voice sessions."""
 
 import asyncio
 import json
+import time
+import wave
+from io import BytesIO
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from desk_robot import pet, pet_brain
 from desk_robot.api import create_app
 from desk_robot.config import RobotConfig, Settings
+from desk_robot.mac_voice import MacVoice
 from desk_robot.runtime import Runtime
 from desk_robot.simulator import SimulatedScene, SimulationVision
 from desk_robot.speech_adapters import KokoroHeadSpeaker, OllamaChat
 from desk_robot.transport import HttpHead
+from test_phase7_virtual_sessions import _make_settings, _set_env_tokens
 from test_server_bridge import bridge as bridge
 from test_server_bridge import conn as bridge_conn
 
@@ -62,7 +65,8 @@ def silence():
 
 @pytest.mark.parametrize(
     "case",
-    ["later-update-omitted", "later-cancel-false", "later-explicit-true", "operator-confirmed"],
+    ["later-update-omitted", "later-cancel-false", "later-explicit-true", "operator-confirmed",
+     "adjacent", "adjacent-cancel"],
 )
 async def test_actual_signed_reminder_unverified_later_mutation(
     tmp_path, monkeypatch, bridge, case
@@ -111,6 +115,10 @@ async def test_actual_signed_reminder_unverified_later_mutation(
         pet_quiet_hours=None,
     )
     created_id = None
+    adjacent = case in ("adjacent", "adjacent-cancel")
+    first_words = ORIGINAL_WORDS
+    if adjacent:
+        first_words = "Remind me when you see the blue cloth to pack it."
 
     async def planner(req):
         nonlocal created_id
@@ -120,7 +128,7 @@ async def test_actual_signed_reminder_unverified_later_mutation(
         words = ctx["text"]
         rows = ctx.get("tool_results", [])
         model_calls.append((words, len(rows)))
-        if words == ORIGINAL_WORDS:
+        if words == first_words:
             if not rows:
                 # Clear ordinary creation is permitted even without verified speaker.
                 return tool(
@@ -129,12 +137,14 @@ async def test_actual_signed_reminder_unverified_later_mutation(
                     trigger_kind="observation",
                     trigger_query=TRIGGER,
                     message=INITIAL,
-                    identity_uncertain=True,
+                    identity_uncertain=not adjacent,
                 )
             if len(rows) == 1:
                 (row,) = rows
                 assert row["call_id"] == "create-unknown" and row["ok"] and row["data"]["created"]
                 created_id = row["data"]["intent_id"]
+                if adjacent:
+                    return silence()
                 return tool(
                     "correct-same-event", op="update", intent_id=created_id, message=CORRECTED
                 )
@@ -143,6 +153,11 @@ async def test_actual_signed_reminder_unverified_later_mutation(
             return silence()
         if not rows:
             (item,) = [r for r in ctx["standing_intents"] if r["trigger_query"] == TRIGGER]
+            if adjacent:
+                assert item["id"] == created_id and item["message"] == INITIAL
+                if words == LATER_CANCEL:
+                    return tool("correction", op="cancel", intent_id=item["id"])
+                return tool("correction", op="update", intent_id=item["id"], message=CORRECTED)
             assert item["id"] == created_id and item["message"] == CORRECTED
             if words == MAC_UPDATE:
                 assert case == "operator-confirmed"
@@ -341,7 +356,22 @@ async def test_actual_signed_reminder_unverified_later_mutation(
                             assert result["event_id"] == signed[-1][0]["event_id"]
                             return result
 
-                        original = await voice(ORIGINAL_WORDS, 1)
+                        original = await voice(first_words, 1)
+                        if adjacent:
+                            assert (await rows())[created_id]["message"] == INITIAL
+                            cancel = case == "adjacent-cancel"
+                            words = LATER_CANCEL if cancel else "Actually include the blue bag."
+                            response = await voice(words, 2)
+                            result, = response["tool_results"]
+                            assert result["data"]["canceled" if cancel else "updated"]
+                            assert response["event_id"] != original["event_id"]
+                            item = (await rows())[created_id]
+                            assert item["revision"] == 2
+                            assert item["state"] == ("canceled" if cancel else "armed")
+                            assert item["message"] == (INITIAL if cancel else CORRECTED)
+                            assert (await rows())[independent["id"]] == independent
+                            assert not rt.coordinator.has_motion_authority(RID)
+                            return
                         first, correction = original["tool_results"]
                         assert first["data"]["created"] and correction["data"]["updated"]
                         assert (
@@ -425,3 +455,140 @@ async def test_actual_signed_reminder_unverified_later_mutation(
     finally:
         if bridge.connections.get(DEV) is hw:
             bridge.unregister(hw)
+
+
+FIRST = "Remind me to pack my keys when you see them."
+FOLLOW = "Actually, make that the red ones."
+
+
+@pytest.mark.parametrize("case", [
+    "immediate", "retry", "delayed", "competing", "late_result", "uncertain", "reconnected",
+    "scope", "bystander", "skipped", "interrupt",
+])
+async def test_mac_reminder_correction(tmp_path, monkeypatch, case):
+    _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    settings = settings.model_copy(update={"pet_quiet_hours": None})
+    rid = settings.robots[0].id
+    app = create_app(settings)
+    histories, results, spoken = [], [], []
+    lookup, resume, playing = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    pcm = BytesIO()
+    with wave.open(pcm, "wb") as stream:
+        stream.setparams((1, 2, 16000, 0, "NONE", ""))
+        stream.writeframes(bytes(320))
+
+    async def model(req):
+        data = json.loads(req.content)
+        if req.url.path == "/v1/audio/speech":
+            spoken.append(data["input"])
+            return httpx.Response(200, content=pcm.getvalue())
+        assert req.url.path == "/api/chat"
+        ctx = json.loads(data["messages"][-1]["content"])
+        rows = ctx.get("tool_results")
+        if not rows:
+            histories.append(ctx["text"])
+            if ctx["text"] == FIRST:
+                return tool("new", op="create", trigger_kind="visual",
+                            trigger_query="keys", message="Pack the keys.")
+            assert ctx["text"] == FOLLOW
+            item, = ctx["standing_intents"]
+            assert item["id"] == results[0]["intent_id"]
+            if case == "late_result":
+                lookup.set()
+                await resume.wait()
+            return tool("edit", op="update", intent_id=item["id"], trigger_query="red keys",
+                        message="Pack the red keys.", identity_uncertain=case == "uncertain",
+                        bystander_present=case == "bystander",
+                        scope="shared" if case == "scope" else "private")
+        row, = rows
+        assert row["ok"]
+        receipt = row["data"]
+        results.append(receipt)
+        words = ("Saved." if receipt.get("created") else
+                 "Updated." if receipt.get("updated") else "Please confirm on the Mac.")
+        return httpx.Response(200, json={"message": {"content": json.dumps({
+            "action": "speak", "text": words,
+        })}})
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.MockTransport(model)) as provider,
+    ):
+        rt = app.state.runtime
+        rt.conversation.chat.client = rt.conversation.speaker.client = provider
+
+        async def say(phrase, text):
+            epoch = rt.virtual_media.status(rid)["mic_epoch"]
+            await voice.event(dict(event="mic", epoch=epoch, status="listening"))
+            await voice.event(dict(event="onset", epoch=epoch, phrase=phrase, text=text[:8]))
+            await voice.event(dict(event="words", epoch=epoch, phrase=phrase, text=text))
+            await asyncio.wait_for(voice.turn, 6)
+
+        def send(command):
+            if command["op"] == "play":
+                if case == "interrupt" and not playing.is_set():
+                    playing.set()
+                    return
+                asyncio.create_task(voice.event(dict(event="ended", id=command["id"], played=True)))
+
+        voice = MacVoice(rt, send)
+        voice.attach()
+        try:
+            if case == "interrupt":
+                creation = asyncio.create_task(say(1, FIRST))
+                await asyncio.wait_for(playing.wait(), 6)
+            else:
+                await say(1, FIRST)
+            before, = rt.memory.list_standing_intents(rid)
+            assert results[0]["created"] and before.revision == 1
+            if case != "interrupt":
+                assert rt.conversation.speaker.last_playback_confirmed_for(rid)
+            if case == "retry":
+                await say(1, FIRST)
+                replay, = rt.memory.list_standing_intents(rid)
+                assert replay == before and histories == [FIRST]
+                assert spoken == ["Saved."]
+                return
+            if case == "delayed":
+                for mod in (pet, pet_brain):
+                    continuous = mod.continuous_monotonic
+                    monkeypatch.setattr(mod, "continuous_monotonic", lambda f=continuous: f() + 600)
+                    monkeypatch.setattr(mod, "time", SimpleNamespace(
+                        time=lambda: time.time() + 600, monotonic=lambda: time.monotonic() + 600,
+                    ))
+            pending = None
+            if case == "late_result":
+                pending = asyncio.create_task(say(2, FOLLOW))
+                await asyncio.wait_for(lookup.wait(), 6)
+            if case in ("competing", "late_result"):
+                before = rt.memory.update_standing_intent(
+                    rid, before.id, message="Pack the green keys.", source_event_id="other-edit",
+                )
+                assert before.revision == 2
+            if case == "reconnected":
+                await voice.close()
+                voice = MacVoice(rt, send)
+                voice.attach()
+            if pending is None:
+                await say(3 if case == "skipped" else 2, FOLLOW)
+            else:
+                resume.set()
+                await pending
+            after, = rt.memory.list_standing_intents(rid)
+            assert histories == [FIRST, FOLLOW] and len(results) == 2
+            assert after.id == before.id == results[1]["intent_id"]
+            assert after.scope == before.scope == "private"
+            if case == "interrupt":
+                await asyncio.gather(creation, return_exceptions=True)
+            if case in ("immediate", "interrupt"):
+                assert results[1]["updated"] and after.revision == 2
+                assert after.message == "Pack the red keys." and after.trigger_query == "red keys"
+                assert spoken == ["Saved.", "Updated."]
+            else:
+                assert not results[1]["updated"] and results[1]["requires_mac_confirmation"]
+                assert after == before and spoken == ["Saved.", "Please confirm on the Mac."]
+        finally:
+            resume.set()
+            await voice.close()

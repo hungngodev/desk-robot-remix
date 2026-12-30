@@ -119,6 +119,12 @@ Each pet owns one SQLite file (`FTS5` + `BM25` + ACT-R Petrov O(1) decay, single
 | **Outcome history** | **7 days** (`604800 s`) | Brief cue + chosen action + outcome + event ID + settings revision only (`attach_outcome_feedback` supports single-outcome `outcome_id`). Zero raw audio, images, or transcripts. |
 | **Scoped review selections** | Until revoked, expired, or forgotten | Local read-only `/v1/review/{selection_id}` exposing only the chosen outcome and revision; purged on `/forget` or episode deletion. Remote-capable review receives no selection ID. |
 
+### Correcting a spoken reminder
+
+After saving “Remind me when you see the keys,” Pip can take “Actually, the red ones” even during the acknowledgment. The next utterance must come from the same local voice session within 60 seconds and refer to that unchanged reminder. A transport retry keeps its original event ID. A new utterance has a different ID.
+
+A reconnect, skipped phrase, conflicting edit or changed privacy scope ends this shortcut. Later unverified edits need Mac confirmation. The store checks the selected revision again when writing, so a late edit or cancellation cannot replace a newer choice.
+
 ### When a reminder becomes due
 
 “Remind me in five minutes to check the tea” schedules one timer. “Remind me when you see the tea” waits for an observation. Seeing tea cannot trigger the timer. Explicit relative delays use the same duration parser as timed Quiet and support up to 24 hours.

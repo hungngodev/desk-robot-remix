@@ -22,7 +22,7 @@ import httpx
 
 from .brain_arbiter import PRIORITY_HUMAN_SPEECH, PRIORITY_STOP
 from .duplex_turn_arbiter import classify_overlap
-from .proactive_brain import InteractionTurn
+from .proactive_brain import InteractionTurn, VoiceSequence
 from .simulator import LocalVirtualSpeaker
 from .speech_adapters import ModelDecisionError
 from .streamed_ollama import OllamaStreamProviderError
@@ -308,6 +308,7 @@ class MacVoice:
             robot_id=rid, turn_generation=generation, role="human", text=text,
             priority=PRIORITY_HUMAN_SPEECH, is_directed=True,
             source_event_id=f"mac_{self.owner}_{phrase}",
+            voice=VoiceSequence(f"mac:{self.owner}:{epoch}:{device}", phrase),
         )
         self.turn = self.pet._register_owned_task(
             asyncio.create_task(self._respond(turn, epoch, device)),

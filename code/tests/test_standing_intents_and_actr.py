@@ -932,3 +932,20 @@ def test_actr_petrov_ranking_numbered_locations_tombstone_and_linked_forgetting(
     assert len(outcomes) == 1
     assert outcomes[0].cue == ""
     assert outcomes[0].feedback is None
+
+
+@pytest.mark.parametrize("op", ["cancel", "update"])
+def test_delayed_reminder_mutation_cannot_replace_a_newer_owner_edit(tmp_path, op):
+    rid = "robot-01"
+    reader = MemoryStore(tmp_path, [rid])
+    owner = MemoryStore(tmp_path, [rid])
+    saved = reader.create_standing_intent(rid, "visual", "keys", "Take keys.", now=100)
+    newer = owner.update_standing_intent(rid, saved.id, message="Take green keys.", now=101)
+    assert newer.revision == saved.revision + 1
+    action = reader.cancel_standing_intent if op == "cancel" else reader.update_standing_intent
+    fields = {} if op == "cancel" else {"message": "Take red keys."}
+    assert action(rid, saved.id, now=102, expected_revision=saved.revision, **fields) is None
+    assert owner.get_standing_intent(saved.id) == newer
+    result = action(rid, saved.id, now=103, expected_revision=newer.revision, **fields)
+    assert result.revision == newer.revision + 1
+    assert result.state == ("canceled" if op == "cancel" else "armed")

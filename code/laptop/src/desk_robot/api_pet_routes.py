@@ -35,7 +35,7 @@ from .memory import (
     StandingIntentState,
 )
 from .pet_brain import record_feedback_fact
-from .proactive_brain import InteractionTurn
+from .proactive_brain import InteractionTurn, VoiceSequence
 from .runtime import audio_permission_fields
 from .speech_adapters import ModelDecisionError
 from .streamed_ollama import OllamaStreamProviderError
@@ -851,9 +851,13 @@ def register_pet_routes(
         if pet is None or not callable(run_turn):
             raise HTTPException(503, "Pet brain controller unavailable")
         turn_event_id = request.event_id or f"turn_{uuid.uuid4().hex[:12]}"
+        voice = None
         if isinstance(owner, tuple) and len(owner) == 6:
             dev_id = getattr(robot, "device_id", "") or robot_id
             device_session_id = f"{dev_id}:{owner[4]}:{owner[2]}"
+            session = http_request.headers.get("x-desk-robot-bridge-session")
+            if session:
+                voice = VoiceSequence(f"bridge:{dev_id}:{session}:{owner[4]}", owner[2])
         else:
             owner_dev = getattr(owner, "device_id", "")
             owner_gen = getattr(owner, "generation", "")
@@ -880,6 +884,7 @@ def register_pet_routes(
             is_directed=True,
             source_event_id=turn_event_id,
             device_session_id=device_session_id,
+            voice=voice,
         )
         try:
             decision = await run_turn(robot_id, turn, session_valid=_session_still_valid)
