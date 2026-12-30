@@ -229,6 +229,9 @@ coverage, follow that job’s lint and environment checks:
   result for that revision rather than installing these wheels.
 - Verify both Xiaozhi checkouts (server and device) at the commits in the
   workflow. The host tests also need OpenSCAD, cJSON headers and pkg-config.
+- Check that Node.js is on your PATH with `node --version`. The generated
+  dashboard JavaScript tests skip when Node.js is unavailable. They run
+  without an npm install.
 
 From `code/`, run `uv run --no-sync pytest -q -ra tests firmware/head/tests`.
 Report missing fixtures and skipped checks. A skipped required test leaves
