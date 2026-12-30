@@ -696,7 +696,7 @@ def build_working_context(
                 event["subject"] = change.subject
                 event["ownership"] = "unknown"
             raw["event"] = event
-        raw["mac_monotonic_offered_at"] = proactive.offered_at
+            raw["mac_monotonic_offered_at"] = proactive.offered_at
         pctx = proactive.context
         if getattr(pctx, "room", None) is not None:
             raw["room_station"] = pctx.room

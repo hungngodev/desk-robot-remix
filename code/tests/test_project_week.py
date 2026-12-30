@@ -8,6 +8,7 @@ reopen the same virtual pet each day and keep the real initiative deadline.
 import argparse
 import asyncio
 import json
+import shutil
 import tempfile
 import time
 from io import BytesIO
@@ -1389,9 +1390,82 @@ def _observation_trace(first, receipts, previous, current):
     }
 
 
+async def _compare_history(settings, token, provider, prompts, seed, set_day, start_day):
+    """Fork a closed test store. Only rendered pixels and remembered evidence can reach Pip."""
+    names = {"blue block", "red keys", "blue keys", "red tape", "wrapped candy"}
+    root = settings.memory_dir.parent / "history"
+
+    def fork(source, name):
+        path = root / name
+        shutil.copytree(source.memory_dir, path / "memory")
+        return source.model_copy(deep=True, update={
+            "memory_dir": path / "memory", "trials_file": path / "trials.csv",
+        })
+
+    async def tick(config, visible, previous):
+        prompts.clear()
+        async with _project_app(config, token, provider) as (rt, post, _, projects):
+            assert await projects() == previous
+            await _set_scene(post, hide=sorted(names - {visible}))
+            frame = await rt.coordinator.heads[_ROBOT].snapshot()
+            labels = [hit.observed_label for hit in await rt.coordinator.vision.survey(frame)]
+            assert labels == ([visible.removesuffix("s")] if visible else [])
+            state = await _opportunity(rt)
+            current = await projects()
+            receipts = prompts[-1].get("tool_results", [])
+            prior = {p["id"]: p for p in previous}
+            trace = _observation_trace(prompts[0], receipts, prior, current)
+            print(json.dumps({
+                "history_case": config.memory_dir.parent.name, "visible": labels,
+                "first_tool": receipts[0]["name"] if receipts else None,
+                "projects": [(p["evidence_source"], p["revision"]) for p in current],
+                "decision": state.last_activity_decision,
+                "reason": state.last_initiative_suppression,
+                **trace,
+            }), flush=True)
+            return current
+
+    set_day(start_day + 1)
+    branches = {}
+    for key, item in (("block", "blue block"), ("key", "red keys"), ("empty", None)):
+        branch = fork(settings, key)
+        rows = await tick(branch, item, [seed])
+        game = next(p for p in rows if p["id"] == seed["id"])
+        assert game["source_event_id"] == seed["source_event_id"]
+        if game["observation_event_id"]:
+            assert item and game["observed_label"] == item.removesuffix("s")
+        branches[key] = branch, rows
+        if game["observation_event_id"] and "forgotten" not in branches:
+            removed = fork(branch, "forgotten")
+            async with _project_app(removed, token, provider) as (_, post, _, projects):
+                await post(_API + "/forget", {"event_ids": [game["observation_event_id"]]})
+                clean = await projects()
+                original = next(p for p in clean if p["id"] == seed["id"])
+                assert not original["observation_event_id"] and not original["observed_label"]
+                branches["forgotten"] = removed, clean
+
+    for day, item in ((start_day + 2, "blue block"), (15, "red keys")):
+        set_day(day)
+        controls = []
+        for key, (branch, rows) in branches.items():
+            probe = fork(branch, f"{key}-{day}")
+            current = await tick(probe, item, rows)
+            first = prompts[0].copy()
+            first["active_projects"] = [
+                {k: v for k, v in project.items() if k not in {"revision", "observation"}}
+                for project in first.get("active_projects", [])
+            ]
+            controls.append(first)
+            async with _project_app(probe, token, provider) as (_, _, _, projects):
+                assert await projects() == current
+        differing = [k for k in set().union(*controls)
+                     if any(c.get(k) != controls[0].get(k) for c in controls)]
+        print(json.dumps({"probe_day": day, "other_context_changes": sorted(differing)}))
+
+
 async def _week(
     directory: Path, monkeypatch: pytest.MonkeyPatch, transport, *, owner=True, character=_PLAYFUL,
-    mujoco=False, model=None, port=11434,
+    mujoco=False, model=None, port=11434, compare_history=False,
 ):
     """Owner corrections and state transitions go through authenticated routes."""
     token, _ = _set_env_tokens(monkeypatch)
@@ -1412,6 +1486,11 @@ async def _week(
         raise ValueError("Expected the virtual pet with local Ollama and no credentials")
     localtime = time.localtime
     now = 0.0
+
+    def set_day(day):
+        nonlocal now
+        now = time.mktime((2026, 2, day, 14, day, 0, 0, 0, -1))
+
     monkeypatch.setattr(time, "time", lambda: now)
     monkeypatch.setattr(time, "localtime", lambda t=None: localtime(t if t is not None else now))
     prompts, responses, offered = [], [], []
@@ -1462,8 +1541,17 @@ async def _week(
         provider.event_hooks["request"].append(observe)
         provider.event_hooks["response"].append(observe_result)
         days = (*range(1, 8), 15) if mujoco and not owner else range(1, 8)
+        previous_day = 0
         for day in days:
-            now = time.mktime((2026, 2, day, 14, day, 0, 0, 0, -1))
+            if compare_history and not owner and len(previous) == 1:
+                game, = previous.values()
+                if game["evidence_source"] == "initiative" and not game["observation_event_id"]:
+                    await _compare_history(
+                        settings, token, provider, prompts, game, set_day, previous_day,
+                    )
+                    compare_history = False
+            previous_day = day
+            set_day(day)
             async with _project_app(settings, token, provider) as (rt, post, ask, projects):
                 if day == 1:
                     await post(f"{_API}/behavior", {"character": character, "expected_revision": 0})
@@ -1606,6 +1694,8 @@ async def _week(
                             assert "violet" in active["next_experiment"].lower()
                     assert game["last_verified_step"] == saved["last_verified_step"]
                     saved = game
+        if compare_history and not owner:
+            print(json.dumps({"history_skipped": "no eligible independent project"}))
         async with _project_app(settings, token, provider) as (_, _, _, projects):
             assert {p["id"]: p for p in await projects()} == previous
         print(json.dumps({
@@ -1864,6 +1954,43 @@ async def test_mismatched_receipt_is_never_offered_as_a_completed_write(payload)
     assert result.project_result == "unconfirmed_project_save"
 
 
+async def test_matched_sighting_replay_keeps_original_week_independent(
+    tmp_path, monkeypatch, capsys,
+):
+    pytest.importorskip("mujoco")
+    created = False
+
+    def model(request):
+        nonlocal created
+        context = _activity_prompt(request)
+        if receipts := context.get("tool_results"):
+            data = receipts[-1].get("data", {})
+            if offer := data.get("optional_idea_arguments_to_record_this_observation"):
+                return _native_project_calls([offer])
+            return _say('{"action":"silence"}')
+        if not created:
+            created = True
+            return _native_project_calls([{"op": "promote_project", "title": "Patterns"}])
+        game, = context["active_projects"]
+        call = _look_call()
+        call["function"]["arguments"] = {"view": "virtual_desk"}
+        if prior := game.get("observation"):
+            call["function"]["arguments"]["focus"] = prior["label"]
+        return httpx.Response(200, json={"message": {"tool_calls": [call]}})
+
+    await _week(tmp_path, monkeypatch, httpx.MockTransport(model),
+                owner=False, mujoco=True, compare_history=True)
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    cases = {row["history_case"]: row for row in rows if "history_case" in row}
+    assert cases["block-3"]["confirmed_rechecks"] == ["blue block"]
+    assert cases["key-15"]["confirmed_rechecks"] == ["red key"]
+    for name in ("empty", "forgotten"):
+        assert not cases[f"{name}-15"]["historical_observations"]
+    assert rows[-1]["recorded_days"] == [4, 5, 6, 7, 15]
+    assert rows[-1]["confirmed_recheck_days"] == [5, 6, 7, 15]
+    assert [row["other_context_changes"] for row in rows if "probe_day" in row] == [[], []]
+
+
 @pytest.mark.parametrize("lab", [False, True])
 async def test_no_owner_week_separates_private_work_and_speech(tmp_path, monkeypatch, capsys, lab):
     if lab:
@@ -1984,10 +2111,12 @@ async def test_private_work_stays_private_after_two_tool_rounds(tmp_path, monkey
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--mujoco", action="store_true")
+    parser.add_argument("--compare-history", action="store_true",
+                        help="Compare changed and forgotten sightings from a spontaneous project")
     parser.add_argument("--model", help="Installed local Ollama model to compare")
     parser.add_argument("--port", type=int, default=11434, help="Local Ollama port")
     options = parser.parse_args()
-    use_lab = options.mujoco
+    use_lab = options.mujoco or options.compare_history
     trials = [(False, _PLAYFUL), (True, _PLAYFUL)]
     if use_lab:
         trials.insert(1, (False, (
@@ -1998,5 +2127,5 @@ if __name__ == "__main__":
         with tempfile.TemporaryDirectory() as root, pytest.MonkeyPatch.context() as patch:
             asyncio.run(_week(
                 Path(root), patch, None, owner=owner, character=style, mujoco=use_lab,
-                model=options.model, port=options.port,
+                model=options.model, port=options.port, compare_history=options.compare_history,
             ))

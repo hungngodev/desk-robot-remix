@@ -264,6 +264,16 @@ opportunities without a human save, then correction, pause and resume in a
 separate week. Add `--mujoco` for a changing desk and a second independent
 character trial. Compare what Pip chose to look at, what it saved and what
 it recalled after restart. Check whether the next experiment actually changed.
+
+Run `python tests/test_project_week.py --compare-history` for the same MuJoCo
+trial with additional restarts. When Pip starts a project before recording a
+sighting, the replay copies its closed temporary store. Each copy sees a
+different object or an empty desk. A fourth copy forgets the first saved
+sighting, if any. Compare the first search on identical desks after restart
+and on day 15. Check `other_context_changes` for competing explanations.
+An empty list alone cannot prove the memory affected the choice. A skipped
+comparison means the model left no eligible project to copy.
+
 The replay uses a simulated speaker. For file-based speech input and output on
 a supported Mac, use `python scripts/bench_mac_voice.py`.
 
