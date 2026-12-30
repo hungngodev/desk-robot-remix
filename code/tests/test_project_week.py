@@ -77,6 +77,45 @@ async def test_owner_pause_retires_pending_invitation(tmp_path, monkeypatch, sta
         assert speaker.spoken == before + ([(_ROBOT, "Ready for round two?")] if stale else [])
 
 
+@pytest.mark.parametrize("op", ["promote_project", "update_project", "pause_project"])
+async def test_private_proposal_cannot_invent_or_erase_verified_work(tmp_path, monkeypatch, op):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    receipts = []
+
+    def model(request):
+        context = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        if results := context.get("tool_results"):
+            receipts.extend(results)
+            return _say('{"action":"silence"}')
+        args = {"op": op, "next_experiment": "Alternate colors."}
+        if op == "promote_project":
+            args.update(title="Sketches", last_verified_step="We drew a house.")
+        else:
+            project, = context["active_projects"]
+            args.update(
+                project_id=project["id"], expected_revision=project["revision"],
+                last_verified_step="" if op == "pause_project" else "We drew a house.",
+            )
+        return _native_project_calls([args])
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
+        if op != "promote_project":
+            rt.memory.create_project(
+                _ROBOT, "Sketches", last_verified_step="Blue triangle.", evidence_source="owner",
+            )
+        await _opportunity(rt)
+        assert len(receipts) == 1 and receipts[0]["ok"]
+        assert not rt.conversation.speaker.spoken
+        project, = await projects()
+        assert project["next_experiment"] == "Alternate colors."
+        assert project["state"] == ("paused" if op == "pause_project" else "active")
+        assert project["last_verified_step"] == (
+            "" if op == "promote_project" else "Blue triangle."
+        )
+        assert project["evidence_source"] == ("initiative" if op == "promote_project" else "owner")
+
+
 async def _week(directory: Path, monkeypatch: pytest.MonkeyPatch, transport):
     """Owner corrections and state transitions go through authenticated routes."""
     token, _ = _set_env_tokens(monkeypatch)

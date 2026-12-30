@@ -1725,6 +1725,10 @@ def build_active_tool_registry(
                 "expires_at": revisited.expires_at if revisited is not None else None,
                 "reconsider_at": revisited.reconsider_at if revisited is not None else None,
             }
+        # A private proposal may change the experiment, never the owner's evidence.
+        directed = turn.role == "human" and turn.is_directed
+        step = call.arguments.get("last_verified_step") if directed else None
+        verified_step = step.strip()[:240] if isinstance(step, str) else None
         if op == "promote_project":
             title = str(call.arguments.get("title") or "").strip()[:120]
             summary = str(call.arguments.get("summary") or "").strip()[:240]
@@ -1740,7 +1744,8 @@ def build_active_tool_registry(
                 robot_id,
                 title,
                 summary,
-                last_verified_step=str(call.arguments.get("last_verified_step") or "")[:240],
+                last_verified_step=verified_step or "",
+                evidence_source="conversation" if directed else turn.role,
                 next_experiment=str(call.arguments.get("next_experiment") or "")[:240],
                 origin_idea_id=origin_idea_id,
                 source_event_id=source_event_id,
@@ -1767,9 +1772,7 @@ def build_active_tool_registry(
             existing = host.memory.get_project(robot_id, project_id)
             if existing is None:
                 raise RuntimeError("project_not_found_for_robot")
-            if existing.state == "paused" and (
-                turn.role != "human" or not turn.is_directed or op == "update_project"
-            ):
+            if existing.state == "paused" and (not directed or op == "update_project"):
                 raise RuntimeError("project_paused")
             exp_rev_raw = call.arguments.get("expected_revision")
             exp_rev = (
@@ -1796,11 +1799,7 @@ def build_active_tool_registry(
                     if isinstance(call.arguments.get("summary"), str)
                     else None
                 ),
-                last_verified_step=(
-                    str(call.arguments["last_verified_step"]).strip()[:240]
-                    if isinstance(call.arguments.get("last_verified_step"), str)
-                    else None
-                ),
+                last_verified_step=verified_step,
                 next_experiment=(
                     str(call.arguments["next_experiment"]).strip()[:240]
                     if isinstance(call.arguments.get("next_experiment"), str)
