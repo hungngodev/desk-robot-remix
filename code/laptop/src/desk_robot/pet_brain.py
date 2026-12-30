@@ -2386,6 +2386,8 @@ async def run_brain_turn(
     def _source_current() -> bool:
         if proactive is not None and not planning.permitted():
             return False
+        if admitted_target is not None and not admitted_target.permitted():
+            return False
         return _retired_reply() is None and all(
             target is None or target.text is not None
             for target in (admitted_target, planning_target_ref)
@@ -2903,6 +2905,15 @@ async def run_brain_turn(
                 return False
             return not local_model or all(check() for check in local_recall_permissions.values())
 
+        def _target_reference(text: str) -> TargetReference:
+            for target in (admitted_target, planning_target_ref):
+                if target is not None and target.text == text:
+                    return target
+            private = planning.permission is not None or (
+                local_model and bool(local_recall_permissions)
+            )
+            return TargetReference(text, turn_event_id, _recall_current if private else None)
+
         def _turn_permitted() -> bool:
             if not _reply_owner_current() or not _vision_current() or not _recall_current():
                 return False
@@ -3149,10 +3160,8 @@ async def run_brain_turn(
                 and active_turn.is_directed
                 and decision.active_target is not None
             ):
-                if (planning_target_ref is None
-                        or planning_target_ref.text != decision.active_target):
-                    planning_target_ref = TargetReference(decision.active_target, turn_event_id)
                 planning_target = decision.active_target
+                planning_target_ref = _target_reference(planning_target)
                 turn_state.set_pending_target(start_gen, planning_target_ref)
             round_calls = decision.tool_calls
             if project_writes.uncertain and any(c.name == "idea" for c in round_calls):
@@ -3817,10 +3826,8 @@ async def run_brain_turn(
                 _append_conversation_history(host, robot_id, role="assistant", text=speak_text)
         if not _vision_current():
             return await _visual_silence(submitted=outcome_label == "spoken")
-        if decision.active_target is not None and (
-            planning_target_ref is None or planning_target_ref.text != decision.active_target
-        ):
-            planning_target_ref = TargetReference(decision.active_target, turn_event_id)
+        if decision.active_target is not None:
+            planning_target_ref = _target_reference(decision.active_target)
         final_target = planning_target_ref.text if planning_target_ref is not None else None
         resolved = BrainDecision(
             action=decision.action,
@@ -3834,6 +3841,8 @@ async def run_brain_turn(
                 project_summary if proactive is None and decision.action == "silence" else ""
             ),
         )
+        # The next human turn can arrive while diagnostics are still writing.
+        turn_state.set_active_target(start_gen, planning_target_ref)
         if not await _record_terminal(resolved, action=resolved.action, outcome=outcome_label):
             return _settle(BrainDecision(action="silence", turn_generation=start_gen))
         # The outcome write can outlive access to the model's target and receipts.
@@ -3848,7 +3857,6 @@ async def run_brain_turn(
             return _settle(_visual_silence_result())
         if local_speech and outcome_label != "spoken" and not measurements_current():
             return _settle(BrainDecision(action="silence", turn_generation=start_gen))
-        turn_state.set_active_target(start_gen, planning_target_ref)
         if (
             clarification and speak_text == clarification and state_bag.get("timer_detail")
             and decision.action == "speak" and _reply_owner_current()

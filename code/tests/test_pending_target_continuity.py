@@ -502,7 +502,10 @@ async def test_actual_native_final_target_continues_while_old_diagnostic_owned(
 
 @pytest.mark.parametrize(
     "variant",
-    ["parked-then-signed", "none-then-signed", "parked-then-typed", "parked-then-signed-forget"],
+    [
+        "parked-then-signed", "none-then-signed", "parked-then-typed",
+        "parked-then-signed-forget", "signed-restore-after-tool",
+    ],
 )
 async def test_pending_prior_correction_cannot_outrank_accepted_current_final_target(
     tmp_path, monkeypatch, variant
@@ -595,9 +598,17 @@ async def test_pending_prior_correction_cannot_outrank_accepted_current_final_ta
             await a_release.wait()
             return reply({"action": "silence", "active_target": X})
         if prompt == PB:
-            # Explicit actual new source owns Y; no model-selected intermediate
-            # target for B will overwrite the older parked generation.
-            assert ctx["active_target"] == Y
+            if variant == "signed-restore-after-tool":
+                if not ctx.get("tool_results"):
+                    assert ctx["active_target"] == Y and ctx["ideas"]
+                    return reply({
+                        "action": "tool",
+                        "active_target": "temporary focus",
+                        "tool_calls": [{"name": "inspect", "arguments": {"target": "status"}}],
+                    })
+                assert ctx["active_target"] == "temporary focus"
+            else:
+                assert ctx["active_target"] == Y
             return reply({"action": "silence", "active_target": Y})
         assert prompt == PC
         return reply({"action": "silence"})

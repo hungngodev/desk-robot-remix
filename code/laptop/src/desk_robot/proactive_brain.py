@@ -336,6 +336,10 @@ class TargetReference:
 
     text: str | None
     source_event_id: str
+    permission: Callable[[], bool] | None = field(default=None, repr=False)
+
+    def permitted(self) -> bool:
+        return self.permission is None or self.permission()
 
 
 @dataclass(frozen=True, slots=True)
@@ -746,11 +750,13 @@ class TurnState:
 
     @property
     def active_target(self) -> str | None:
-        return self._active_target.text if self._active_target is not None else None
+        target = self.active_target_reference
+        return target.text if target is not None else None
 
     @property
     def active_target_reference(self) -> TargetReference | None:
-        return self._active_target
+        target = self._active_target
+        return target if target is not None and target.permitted() else None
 
     @property
     def pending_target(self) -> str | None:
@@ -759,7 +765,8 @@ class TurnState:
 
     @property
     def pending_target_reference(self) -> TargetReference | None:
-        return self._pending_target[1] if self._pending_target is not None else None
+        target = self._pending_target[1] if self._pending_target is not None else None
+        return target if target is not None and target.permitted() else None
 
     @property
     def priority(self) -> int:
@@ -867,7 +874,7 @@ class TurnState:
 
     def retire_forgotten_targets(self, event_ids: Sequence[str]) -> None:
         """Retire the exact target, including a reference held by current planning."""
-        pending = self.pending_target_reference
+        pending = self._pending_target[1] if self._pending_target is not None else None
         if self.reminder_correction and self.reminder_correction.source_event_id in event_ids:
             self.reminder_correction = None
         if self.timer_question and self.timer_question.task.source_event_id in event_ids:

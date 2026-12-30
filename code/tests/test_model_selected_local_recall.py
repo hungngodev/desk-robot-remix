@@ -324,7 +324,9 @@ async def test_directed_local_recall_retirement_preserves_unrelated_effects(
                 "action": "tool",
                 "text": "",
                 "mood": "none",
-                "active_target": "toy violin",
+                "active_target": (
+                    context["ideas"][0]["summary"] if change == "idea-consent" else "toy violin"
+                ),
                 "tool_calls": calls,
             }
         else:
@@ -386,6 +388,8 @@ async def test_directed_local_recall_retirement_preserves_unrelated_effects(
             witnessed=True,
         )
         speaker = rt.conversation.speaker
+        if change == "idea-consent":
+            rt.memory.save_idea(rid, late_idea)
         if change == "terminal-consent":
             record = pet_brain.record_brief_outcome
 
@@ -435,7 +439,14 @@ async def test_directed_local_recall_retirement_preserves_unrelated_effects(
                 assert rt.memory.get_episode(target, eid) is None
                 assert rt.conversation._private_memory_generation[target] > previous
             elif revoking:
+                state = rt.pet.turn_states[rid]
+                if change == "terminal-consent":
+                    assert state.active_target == retained_idea
+                if change == "idea-consent":
+                    assert state.pending_target == late_idea
                 settings.voice_memory_tools_enabled = False
+                if change in {"terminal-consent", "idea-consent"}:
+                    assert state.active_target is None and state.pending_target is None
             assert not speaker.spoken
             if change == "speaker":
                 rt.conversation.session_lock.release()
@@ -479,7 +490,12 @@ async def test_directed_local_recall_retirement_preserves_unrelated_effects(
             if revoking:
                 assert retained_idea not in reply.text + duplicate.text + replay.text
                 assert rt.pet.turn_states[rid].active_target != retained_idea
-            assert [idea.summary for idea in rt.memory.list_active_ideas(rid)] == [retained_idea]
+                if change in {"terminal-consent", "idea-consent"}:
+                    settings.voice_memory_tools_enabled = True
+                    assert state.active_target is None and state.pending_target is None
+            expected = [retained_idea, late_idea] if change == "idea-consent" else [retained_idea]
+            saved = [idea.summary for idea in rt.memory.list_active_ideas(rid)]
+            assert sorted(saved) == sorted(expected)
         finally:
             if (
                 change == "speaker"
