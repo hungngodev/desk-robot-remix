@@ -27,6 +27,7 @@ from .brain_arbiter import (
     PRIORITY_INITIATIVE,
     PRIORITY_STOP,
     desk_sighting_reply,
+    missing_battery_reading,
     power_claim_receipts,
     proactive_unverified_action_claim,
     visual_search_label,
@@ -3336,14 +3337,10 @@ async def run_brain_turn(
                 _claim_quantity_current(receipt, field) for field, receipt in required_claims
             )
 
-        def prepare_measurement_reply() -> bool:
+        def prepare_measurement_reply(*, missing: bool = False) -> bool:
             nonlocal speak_text, required_claims
-            if measurements_current():
+            if not missing and measurements_current():
                 return True
-            # Only a genuine directed question about a matched AUX battery
-            # reading gets an honest limitation instead of a stale number.
-            # The local path may also replace a definitively unsent claim
-            # after its original measurement expires before handoff.
             limitation = "No current battery reading."
             if (
                 proactive is not None or evaluate_only
@@ -3370,7 +3367,13 @@ async def run_brain_turn(
             if claim_receipts is not None:
                 required_claims, _ = claim_receipts
             proposed_text = speak_text
-            if claim_receipts is None or not prepare_measurement_reply():
+            missing = (
+                proactive is None and not required_claims
+                and missing_battery_reading(active_turn.text, speak_text, head_receipts)
+            )
+            if (claim_receipts is None and not missing) or not prepare_measurement_reply(
+                missing=missing,
+            ):
                 if proactive is not None:
                     state.suppress_initiative("unverified_or_contradictory_battery_claim")
                     if proactive.scheduled_activity:

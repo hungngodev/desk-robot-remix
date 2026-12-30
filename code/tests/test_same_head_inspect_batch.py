@@ -323,6 +323,10 @@ _CLAIM_CASES = [
      "The battery is at 82 percent.", 0, 0, False),
     ("later-aux-failed", ("aux_status", "aux_status"), None, "failed",
      "The battery is at 82 percent.", 0, 0, False),
+    ("missing-fuel-promise", ("aux_status",), None, "no-fuel",
+     "I can check your battery level. Let me look at the data.", 0, 0, False),
+    ("failed-read-promise", ("aux_status",), None, "failed",
+     "I don't have access to the battery level right now. Let me check again.", 0, 0, False),
 ]
 _OPTIONAL_CASES = [
     ("native-fuel-deadline", ("aux_status", "status"), None, None,
@@ -345,7 +349,7 @@ _OPTIONAL_CASES = [
     ] + [
         pytest.param(True, *case, id="optional-" + case[0])
         for case in _CLAIM_CASES + _OPTIONAL_CASES
-        if case[3] != "failed"  # Existing optional failure ends this read-only request.
+        if case[3] != "failed" and not case[0].endswith("-promise")
     ],
 )
 async def test_current_head_claims_use_exact_source_and_original_deadline(
@@ -396,12 +400,12 @@ async def test_current_head_claims_use_exact_source_and_original_deadline(
             result = await original_aux()
             if rt.pet._proactive_reads.get(RID) is asyncio.current_task():
                 aux_count += 1
-                if aux_count == 2 and retire_aux == "no-fuel":
+                if aux_count == targets.count("aux_status") and retire_aux == "no-fuel":
                     result["power"]["fuel_valid"] = False
-                if aux_count == 2 and retire_aux == "unavailable":
+                if aux_count == targets.count("aux_status") and retire_aux == "unavailable":
                     # The valid identity has no current bounded sample.
                     return {"robot_id": RID}
-                if aux_count == 2 and retire_aux == "failed":
+                if aux_count == targets.count("aux_status") and retire_aux == "failed":
                     raise HeadError("Synthetic current AUX read failed")
             return result
 
@@ -437,7 +441,10 @@ async def test_current_head_claims_use_exact_source_and_original_deadline(
                 f"{target}-{index}" for index, target in enumerate(targets)
             ]
             expected_text = reply if spoken else ""
-            if not optional and case_name == "fuel-expired":
+            if not optional and case_name in {
+                "fuel-expired", "later-aux-failed", "later-aux-no-fuel", "later-aux-unavailable",
+                "missing-fuel-promise", "failed-read-promise",
+            }:
                 expected_text = "No current battery reading."
             if not optional:
                 assert result["text"] == expected_text
@@ -570,14 +577,16 @@ async def test_later_read_cannot_revive_older_conflicting_measurement(
             assert model_rows[2]["ok"] is (latest != "failed")
             if new_aux:
                 assert model_rows[-1]["ok"]
+            expected = reply if spoken else ""
+            if new_aux == "cached":
+                # Retired conflicting evidence never returns as an asserted measurement.
+                expected = "No current battery reading."
             if not optional:
-                assert result["text"] == (reply if spoken else "")
+                assert result["text"] == expected
                 assert not result["motor_authorized"]
-            assert (clip in done) is spoken
-            assert synthesis == ([reply] if spoken else [])
-            assert [row["text"] for row in rt.conversation.speaker.spoken] == (
-                [reply] if spoken else []
-            )
+            assert (clip in done) is bool(expected)
+            assert synthesis == ([expected] if expected else [])
+            assert [row["text"] for row in rt.conversation.speaker.spoken] == synthesis
         finally:
             for task in (work, clip):
                 if not task.done():

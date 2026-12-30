@@ -1028,6 +1028,75 @@ def speech_claim_violates_receipt(
     ) is None
 
 
+def explicitly_requested(
+    clauses: list[str], is_request: list[bool], cue: re.Pattern[str],
+    elliptical: re.Pattern[str],
+) -> bool:
+    return any(
+        bool(is_request[i] and cue.search(piece))
+        or bool(i > 0 and any(is_request[:i])
+                and elliptical.fullmatch(piece))
+        for i, piece in enumerate(clauses)
+    )
+
+
+def request_clauses(utterance: str) -> tuple[list[str], list[bool]]:
+    clauses = [
+        piece.strip() for piece in re.split(
+            r",|\b(?:and|then|also)\b", utterance
+        ) if piece.strip()
+    ]
+    request_intro = re.compile(
+        r"^(?:(?:hey [a-z]+[, ]+|please )*)"
+        r"(?:what|where|how|can|could|would|do|does|did|is|are|"
+        r"check|show|tell me|report|read|inspect|look|give me)\b"
+    )
+    recall_intro = re.compile(
+        r"^(?:what did (?:i|we|you) (?:say|tell|talk|discuss)|"
+        r"what do you remember|do you remember|can you recall|"
+        r"tell me what (?:i|we|you) (?:said|told)|remind me)\b"
+    )
+    is_request = [
+        bool(request_intro.match(piece) and not recall_intro.match(piece))
+        for piece in clauses
+    ]
+    return clauses, is_request
+
+
+BATTERY_CUE = re.compile(
+    r"\b(?:battery|charge level|power level|cell voltage)\b"
+)
+
+
+def battery_requested(clauses: list[str], is_request: list[bool]) -> bool:
+    # A noun in a casual statement is not permission for a model-selected
+    # fuel-gauge read. Permit a question/imperative about a battery, plus
+    # a short coordinated noun phrase ("inspect the desk and battery").
+    # Never turn a historical recall question about a battery into a
+    # request for its CURRENT WROOM battery telemetry.
+    return explicitly_requested(
+        clauses, is_request, BATTERY_CUE, re.compile(
+            r"^(?:(?:my|your|the|a|this) )?"
+            r"(?:battery(?: level| status| charge| percentage| percent)?|"
+            r"charge level|power level|cell voltage)\??$"
+        ),
+    )
+
+
+def missing_battery_reading(
+    question: str, answer: str, attempts: Sequence[tuple[str, Mapping[str, object] | None]],
+) -> bool:
+    """Answer a directed battery check without promising another read that will never run."""
+    latest = dict(attempts)
+    if "aux_status" not in latest or not _POWER_TERM_RE.search(answer):
+        return False
+    # Normalize the compound "safety and battery readings" for replies only.
+    text = re.sub(r"\bbattery readings?\b", "battery", question.casefold().strip(" ?!."))
+    return battery_requested(*request_clauses(text)) and all(
+        _validated_receipt_power_bounds(row)[:2] == (None, None) for row in latest.values()
+    )
+
+
 def power_claim_receipts(
     text: str,
     attempts: Sequence[tuple[str, Mapping[str, object] | None]],
