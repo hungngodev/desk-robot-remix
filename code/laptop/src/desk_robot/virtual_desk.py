@@ -1181,7 +1181,12 @@ def _taper(profile: np.ndarray) -> float:
 
 
 def _spans_body(rows: np.ndarray, columns: np.ndarray) -> bool:
-    return rows.max() >= columns.size - 2 or columns.max() >= rows.size - 2
+    # A close, rotated wrapper can lose a few pixels at every corner.
+    # Require either a full chord within JPEG tolerance or 90% combined coverage.
+    width, height = columns.size, rows.size
+    horizontal, vertical = rows.max(), columns.max()
+    return (horizontal >= width - 2 or vertical >= height - 2
+            or horizontal + vertical >= 0.9 * (width + height))
 
 
 def _classify_blob(

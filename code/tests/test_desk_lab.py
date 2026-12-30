@@ -475,6 +475,8 @@ async def test_interactive_profile_observes_lift_and_replacement(
     ("key", "red keys", 381, 300, -3012),
     ("key", "red keys", 380, 300, -408),
     ("candy", "wrapped candy", 380.300, 301.491, -2040),
+    ("candy", "wrapped candy", 379.470, 304.458, 1851),
+    ("candy", "wrapped candy", 380.994, 305.193, -2592),
 ])
 async def test_pickup_keeps_rotated_target_in_view_through_lift(
     tmp_path, monkeypatch, target, label, x, y, yaw,
