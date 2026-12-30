@@ -488,6 +488,53 @@ async def test_pending_project_edit_cannot_restore_forgotten_view(
         assert not receipts
 
 
+@pytest.mark.parametrize("directed", [False, True])
+@pytest.mark.parametrize("effect", ["speak", "promote"])
+async def test_forget_plain_project_while_considering_it(tmp_path, monkeypatch, directed, effect):
+    token, _ = _set_env_tokens(monkeypatch)
+
+    async def model(request):
+        ctx = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        game, = ctx["active_projects"]
+        assert game["summary"] == "Scarlet episode" and "observation" not in game
+        await post(f"{_API}/forget", {"event_ids": ["game"]})
+        if effect == "promote":
+            return _native_project_calls([{"op": "promote_project", "title": game["summary"]}])
+        return (_say if directed else _invite)("Another round of Scarlet episode?")
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, ask, _):
+        rt.memory.create_project(_ROBOT, "Quiz", "Scarlet episode", source_event_id="game")
+        if directed:
+            assert not (await ask("revisit", "Another round?"))["text"]
+        else:
+            await _opportunity(rt)
+        assert not rt.conversation.speaker.spoken
+
+    async with _authorized_project_session(tmp_path, token, model) as (_, _, _, projects):
+        assert not await projects()
+
+
+@pytest.mark.parametrize("source", ["game", "unrelated"])
+async def test_retry_retires_only_the_project_context_used(tmp_path, monkeypatch, source):
+    token, _ = _set_env_tokens(monkeypatch)
+    calls = []
+
+    def model(request):
+        ctx = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        game, = ctx["active_projects"]
+        calls.append(game["id"])
+        return _say(game["summary"])
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, ask, _):
+        game = rt.memory.create_project(_ROBOT, "Quiz", "Scarlet episode", source_event_id="game")
+        first = await ask("revisit", "Another round?")
+        assert first["text"] == "Scarlet episode"
+        await post(f"{_API}/forget", {"event_ids": [source]})
+        replay = await ask("revisit", "Another round?")
+        assert replay["text"] == ("" if source == "game" else first["text"])
+        assert calls == [game.id]
+
+
 @pytest.mark.parametrize("expected", [None, 2])
 async def test_project_edit_uses_the_revision_shown_to_the_planner(
     tmp_path, monkeypatch, expected,

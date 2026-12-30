@@ -16,7 +16,7 @@ import unicodedata
 import uuid
 import weakref
 from collections.abc import Callable, Coroutine, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any
 
@@ -435,9 +435,16 @@ def _load_local_active_ideas(
     ]
 
 
+@dataclass(slots=True)
+class _PlanningProjects:
+    # Revisions belong to one decision. Sources span all decisions in a turn.
+    revisions: dict[str, int] = field(default_factory=dict)
+    sources: set[str] = field(default_factory=set)
+
+
 def _load_local_active_projects(
     host: Any, robot_id: str, *, query_text: str,
-    revisions: dict[str, int] | None = None,
+    planning: _PlanningProjects | None = None,
 ) -> list[dict[str, object]]:
     memory = getattr(host, "memory", None)
     list_projects = getattr(memory, "list_projects", None) if memory is not None else None
@@ -448,8 +455,8 @@ def _load_local_active_projects(
     except Exception:
         return []
     # An explicit owner request may retire a paused project. Keep its text private.
-    if revisions is not None:
-        revisions.update((p.id, p.revision) for p in projects)
+    if planning is not None:
+        planning.revisions.update((p.id, p.revision) for p in projects)
     projects = [p for p in projects if p.state == "active"]
     words = _memory.intent_tokens(query_text)
     now = time.time()
@@ -462,6 +469,11 @@ def _load_local_active_projects(
         return -len(words & terms), not due, -project.updated_at
 
     projects.sort(key=rank)
+    if planning is not None:
+        planning.sources.update(
+            source for p in projects[:5]
+            for source in (p.source_event_id, p.observation_event_id) if source
+        )
     return [
         {
             "id": p.id,
@@ -534,7 +546,7 @@ def build_working_context(
     include_private: bool | None = None,
     proactive: ProactiveTurnContext | None = None,
     local_time_override: Any = _UNSET,
-    project_revisions: dict[str, int] | None = None,
+    planning: _PlanningProjects | None = None,
     effective_behavior: tuple[str, tuple[str, ...], tuple[dict[str, object], ...], int]
     | None = None,
 ) -> dict[str, object]:
@@ -691,7 +703,7 @@ def build_working_context(
             if ideas:
                 raw["ideas"] = ideas
             projects = _load_local_active_projects(
-                host, robot_id, query_text=query_text, revisions=project_revisions,
+                host, robot_id, query_text=query_text, planning=planning,
             )
             if projects:
                 raw["active_projects"] = projects
@@ -2096,6 +2108,13 @@ class _TurnSettlement:
     retired: BrainDecision | None = None
     owner_finished: bool = False
     waiter_count: int = 0
+    projects: _PlanningProjects = field(default_factory=_PlanningProjects)
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedTurn:
+    decision: BrainDecision
+    project_sources: frozenset[str]
 
 
 def _release_turn_settlement(
@@ -2111,13 +2130,14 @@ def _release_turn_settlement(
 
 
 def _store_completed_turn(
-    completed: dict[str, dict[str, BrainDecision | None]],
+    completed: dict[str, dict[str, _CachedTurn | None]],
     robot_id: str,
     event_id: str,
     decision: BrainDecision | None,
+    project_sources: frozenset[str] = frozenset(),
 ) -> None:
     robot_cache = completed.setdefault(robot_id, {})
-    robot_cache[event_id] = decision
+    robot_cache[event_id] = _CachedTurn(decision, project_sources) if decision is not None else None
     while len(robot_cache) > _MAX_COMPLETED_TURNS_PER_ROBOT:
         robot_cache.pop(next(iter(robot_cache)))
 
@@ -2129,12 +2149,22 @@ def retire_forgotten_turns(host: Any, robot_id: str, event_ids: Sequence[str]) -
         turn_state.retire_forgotten_targets(event_ids)
     completed = host._completed_turns
     inflight = host._inflight_turns
-    for event_id in event_ids:
+    forgotten = set(event_ids)
+    retired_ids = forgotten.copy()
+    retired_ids.update(
+        key for key, item in completed.get(robot_id, {}).items()
+        if item is not None and not item.project_sources.isdisjoint(forgotten)
+    )
+    retired_ids.update(
+        key for (rid, key), owner in inflight.items()
+        if rid == robot_id and not owner.projects.sources.isdisjoint(forgotten)
+    )
+    for event_id in retired_ids:
         cached = completed.get(robot_id, {}).get(event_id)
         if cached is not None:
             _store_completed_turn(
                 completed, robot_id, event_id,
-                BrainDecision(action="silence", turn_generation=cached.turn_generation),
+                BrainDecision(action="silence", turn_generation=cached.decision.turn_generation),
             )
         pending = inflight.get((robot_id, event_id))
         if pending is not None and pending.retired is None:
@@ -2254,7 +2284,7 @@ async def run_brain_turn(
     explicit_event_id = _valid_event_id(turn.source_event_id)
     # A present None retires a turn that applied a tool effect but failed
     # before its reply. Never retain the original exception or replay the work.
-    completed_map: dict[str, dict[str, BrainDecision | None]] | None = getattr(
+    completed_map: dict[str, dict[str, _CachedTurn | None]] | None = getattr(
         host, "_completed_turns", None,
     )
     inflight_map: dict[tuple[str, str], _TurnSettlement] | None = getattr(
@@ -2279,7 +2309,7 @@ async def run_brain_turn(
             cached = robot_cache[explicit_event_id]
             if cached is None:
                 raise RuntimeError("Previous turn applied a tool effect before its reply failed")
-            return cached
+            return cached.decision
         existing = inflight_map.get(inflight_key) if inflight_key is not None else None
         if existing is not None:
             existing.waiter_count += 1
@@ -2328,6 +2358,7 @@ async def run_brain_turn(
     def _retired_reply() -> BrainDecision | None:
         return owned_settlement.retired if owned_settlement is not None else None
 
+    planning = owned_settlement.projects if owned_settlement else _PlanningProjects()
     project_current: Callable[[], bool] | None = None
 
     def _source_current() -> bool:
@@ -2502,18 +2533,21 @@ async def run_brain_turn(
             return scene_context is not None or sighting_current is not None
 
         def _cache(resolved: BrainDecision | None) -> None:
-            if explicit_event_id is not None and proactive is None and not evaluate_only:
-                # A retry can acknowledge a finished read, but cannot renew its
-                # camera grant, sensor lifetime or access to a forgotten memory.
-                _store_completed_turn(
-                    completed_map, robot_id, explicit_event_id,
-                    BrainDecision(action="silence", turn_generation=resolved.turn_generation)
-                    if resolved is not None and (
-                        has_visual_context() or inherited_private_target or project_current
-                        or executed_tools & READ_ONLY_ACTIVE_TOOLS
-                    )
-                    else resolved,
-                )
+            if explicit_event_id is None or proactive is not None or evaluate_only:
+                return
+            # A retry cannot renew access to private evidence.
+            if resolved and (
+                has_visual_context() or inherited_private_target
+                or executed_tools & READ_ONLY_ACTIVE_TOOLS
+            ):
+                resolved = BrainDecision(action="silence", turn_generation=resolved.turn_generation)
+            sources: frozenset[str] = frozenset()
+            if resolved and (
+                resolved.text or resolved.tool_results
+                or resolved.active_target != turn.active_target
+            ):
+                sources = frozenset(planning.sources)
+            _store_completed_turn(completed_map, robot_id, explicit_event_id, resolved, sources)
 
         def _settle(resolved: BrainDecision) -> BrainDecision:
             resolved = _retired_reply() or (
@@ -2525,7 +2559,7 @@ async def run_brain_turn(
                 # Concurrent retries cannot reuse the original caller's private evidence.
                 owned_future.set_result(
                     BrainDecision(action="silence", turn_generation=resolved.turn_generation)
-                    if has_visual_context() or "look" in executed_tools or project_current
+                    if has_visual_context() or "look" in executed_tools
                     or inherited_private_target or (local_model and local_recall_permissions)
                     else resolved
                 )
@@ -2870,7 +2904,7 @@ async def run_brain_turn(
             spatial_grant = sighting_current
             if spatial_grant is None and local_model and getattr(host, "spatial", None) is not None:
                 spatial_grant = host._extended_tool_permission(robot_id, "spatial_recall")
-            revisions: dict[str, int] = {}
+            planning.revisions.clear()
             context = build_working_context(
                 host,
                 robot_id,
@@ -2882,13 +2916,13 @@ async def run_brain_turn(
                 tool_summaries=tool_summaries,
                 proactive=proactive,
                 local_time_override=turn_local_time,
-                project_revisions=revisions,
+                planning=planning,
                 effective_behavior=(_character, _prefs, _habits, behavior_rev),
             )
             projects = context.get("active_projects", ())
-            state_bag["project_revisions"] = revisions
+            state_bag["project_revisions"] = planning.revisions
             state_bag["planning_projects"] = frozenset((p["id"], p["revision"]) for p in projects)
-            if project_current is None and any("observation" in p for p in projects):
+            if project_current is None and projects:
                 project_current = partial(
                     _recall_reply_permission(host, robot_id, memory=True), False,
                 )
