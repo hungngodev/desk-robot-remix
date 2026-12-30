@@ -31,11 +31,10 @@ from .config import (
     is_local_endpoint,
     load_settings,
     read_private_env,
-    renamed_character,
     secret,
 )
 from .conversation import conversation_turns
-from .memory import validate_pet_identity
+from .memory import clean_behavior_character, validate_pet_identity
 from .operations import OperationError
 from .private_files import parse_private_env
 from .realtime_omni_protocol import PICKUP_COLORS
@@ -382,14 +381,15 @@ async def _request_pet(client: httpx.AsyncClient, args: argparse.Namespace) -> o
                     character = profile.get("character")
                     if not isinstance(character, str):
                         raise ValueError("Invalid character in pet profile response")
-                if args.name is not None:
-                    character = renamed_character(character, profile["name"], args.name)
                 if preferences is None:
                     preferences = profile.get("preferences")
                     if not isinstance(preferences, list) or not all(
                         isinstance(item, str) for item in preferences
                     ):
                         raise ValueError("Invalid preferences in pet profile response")
+            character = clean_behavior_character(
+                character, profile["name"] if args.name is not None else None, args.name,
+            )
             proposal: dict[str, object] = {
                 "expected_revision": args.expected_revision,
                 "character": character,

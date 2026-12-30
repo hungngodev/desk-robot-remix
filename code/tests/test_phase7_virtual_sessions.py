@@ -200,6 +200,29 @@ async def test_profile_undo_cannot_reclaim_a_reused_name(tmp_path, monkeypatch, 
         assert [p["name"] for p in await profiles()] == ["Mèo" if target else "Pip", "Dot"]
 
 
+async def test_profile_names_after_changed_defaults(tmp_path):
+    settings = _make_settings(tmp_path, two_pets=True)
+    memory = MemoryStore(settings.memory_dir, [robot.id for robot in settings.robots])
+    memory.save_behavior_revision(
+        "robot-01", 0, name="Bean", character="Likes tea.", preferences=(),
+    )
+    settings.robots[1].name = "bean"
+
+    def restart():
+        return PetController(
+            settings, heads={}, scene=SimulatedScene(),
+            conversation=Conversation(settings, SimulatedChat(), SimulatedSpeaker(), memory=memory),
+            memory=memory,
+        )
+
+    with pytest.raises(ValueError, match="unique pet names"):
+        await restart().close()
+    settings.robots[1].name = "Dot"
+    restarted = restart()
+    assert [robot.name for robot in settings.robots] == ["Bean", "Dot"]
+    await restarted.close()
+
+
 async def test_profile_names_are_unique_across_concurrent_edits(tmp_path, monkeypatch):
     token, _ = _set_env_tokens(monkeypatch)
     settings = _make_settings(tmp_path, two_pets=True)

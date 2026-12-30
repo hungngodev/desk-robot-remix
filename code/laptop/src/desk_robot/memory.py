@@ -723,6 +723,20 @@ class BehaviorProfile:
     voice: str | None = None
 
 
+def clean_behavior_character(
+    character: str, old_name: str | None = None, new_name: str | None = None,
+) -> str:
+    if type(character) is not str or len(character) > _MAX_CHARACTER_LEN:
+        raise ValueError("Invalid character description")
+    if _INVALID_MEMORY_CHARACTER.search(character) or _RAW_MEDIA_MARKER.search(character):
+        raise ValueError("Invalid character description")
+    character = character.strip()
+    prefix = f"You are {old_name},"
+    if old_name and new_name and character.startswith(prefix):
+        character = f"You are {new_name}," + character[len(prefix):]
+    return character
+
+
 def validate_pet_identity(name: str | None, voice: str | None) -> None:
     if name is not None and pet_name_key(name) in (None, "robot"):
         raise ValueError("Invalid or reserved pet name")
@@ -4863,14 +4877,6 @@ class MemoryStore:
             )
         return self._behavior_from_row(row)
 
-    @staticmethod
-    def _clean_behavior_character(character: str) -> str:
-        if type(character) is not str or len(character) > _MAX_CHARACTER_LEN:
-            raise ValueError("Invalid character description")
-        if _INVALID_MEMORY_CHARACTER.search(character) or _RAW_MEDIA_MARKER.search(character):
-            raise ValueError("Invalid character description")
-        return character.strip()
-
     def save_behavior_revision(
         self,
         robot_id: str,
@@ -4891,7 +4897,7 @@ class MemoryStore:
         validate_pet_identity(name, voice)
         if name is not None and validate_name is not None:
             validate_name(name)
-        clean_character = self._clean_behavior_character(character)
+        clean_character = clean_behavior_character(character)
         clean_prefs = self._reject_permission_escalation(preferences)
         if constraints is not None and not isinstance(constraints, BehaviorConstraints):
             raise ValueError("constraints must be a BehaviorConstraints instance")
@@ -4994,7 +5000,7 @@ class MemoryStore:
             db.execute("BEGIN IMMEDIATE")
             if target_revision == 0:
                 name = voice = None
-                character = self._clean_behavior_character(default_character)
+                character = clean_behavior_character(default_character)
                 prefs = self._reject_permission_escalation(default_preferences)
                 constraints = BehaviorConstraints()
             else:

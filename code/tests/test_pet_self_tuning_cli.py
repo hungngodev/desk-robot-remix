@@ -556,6 +556,8 @@ def test_existing_profile_migrates_without_replacing_user_settings(tmp_path):
     ("You are Pip, a thoughtful companion.", "You are Mochi, a thoughtful companion."),
     ("You are Mochi, a thoughtful companion.", "You are Mochi, a thoughtful companion."),
     ("A friend of Pip, fond of tea.", "A friend of Pip, fond of tea."),
+    (" You are Pip, a pal.", "You are Mochi, a pal."),
+    ("You are Pip, a pal.  ", "You are Mochi, a pal."),
 ])
 async def test_explicit_character_preview_matches_save(tmp_path, monkeypatch, text, expected):
     parser = cli._build_parser()

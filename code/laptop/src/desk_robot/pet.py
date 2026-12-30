@@ -776,6 +776,7 @@ class PetController:
         self.proactive_bids = ProactiveBidTracker(backoff_enabled=False)
         for robot in settings.robots:
             self.sync_behavior_constraints(robot.id)
+        settings.validate_pet_names()
         self._bid_seq = 0
         self._bid_fences: dict[str, tuple[bool, int, int]] = {}
         self._group_last_spoken = -math.inf

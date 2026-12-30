@@ -178,13 +178,6 @@ class BellySqueezeCommissioning(BaseModel):
         return self.squeezed_max_raw <= threshold < self.unloaded_min_raw
 
 
-def renamed_character(character: str, old: str, new: str) -> str:
-    prefix = f"You are {old},"
-    if character.startswith(prefix):
-        return f"You are {new}," + character[len(prefix):]
-    return character
-
-
 class RobotConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True)
     _motion_toggle_generation: int = PrivateAttr(default=0)
@@ -475,8 +468,7 @@ class Settings(BaseModel):
         # volume. Reject case variants before initializing any fleet services.
         if not valid_unique_robot_ids(ids):
             raise ValueError("At least one robot and unique robot IDs are required")
-        if len({pet_name_key(r.name) for r in self.robots}) != len(ids):
-            raise ValueError("Fleet requires unique pet names after Unicode and case comparison")
+        self.validate_pet_names()
         credential_names = self.credential_env_names()
         if len(set(credential_names)) != len(credential_names):
             raise ValueError("Fleet requires unique credential environment names")
@@ -551,6 +543,10 @@ class Settings(BaseModel):
     def local_vision_model(self) -> str:
         """The named vision model is usable only at a local endpoint."""
         return self.vision_model if self.model_endpoint.is_local else ""
+
+    def validate_pet_names(self) -> None:
+        if len({pet_name_key(r.name) for r in self.robots}) != len(self.robots):
+            raise ValueError("Fleet requires unique pet names after Unicode and case comparison")
 
     def credential_env_names(self) -> tuple[str, ...]:
         extra = (self.model_api_key_env,) if self.model_api_key_env is not None else ()

@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .api_ingress import require_configured_robot, token_matches
 from .api_memory_mutations import _memory_storage_errors
 from .brain_arbiter import PRIORITY_HUMAN_SPEECH, MacAttentionSignal
-from .config import RobotConfig, Settings, renamed_character
+from .config import RobotConfig, Settings
 from .expression_policy import derive_expression_style
 from .memory import (
     BehaviorConstraints,
@@ -33,6 +33,7 @@ from .memory import (
     ProjectRevisionConflict,
     StandingIntent,
     StandingIntentState,
+    clean_behavior_character,
 )
 from .pet_brain import record_feedback_fact
 from .proactive_brain import InteractionTurn, VoiceSequence
@@ -668,9 +669,9 @@ def register_pet_routes(
                 memory.get_effective_behavior, robot_id, *_default_behavior(robot),
             )
             preferences = current.preferences
-        if request.name is not None and robot is not None:
-            character = renamed_character(character, robot.name, request.name)
         try:
+            if request.name is not None and robot is not None:
+                character = clean_behavior_character(character, robot.name, request.name)
             profile = await _mutate_behavior_profile(
                 active_runtime,
                 robot_id,
