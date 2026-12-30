@@ -3,6 +3,7 @@
 import asyncio
 import gc
 import json
+import math
 import os
 import sqlite3
 import sys
@@ -656,7 +657,7 @@ async def test_human_vad_cancels_optional_tool_without_waiting_for_transport(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", [
     "connect_after_recall", "connect_without_recall", "wrong_robot",
-    "elapsed", "failed_completion_clock", "superseded", "unverified_live_claim",
+    "before_deadline", "elapsed", "failed_completion_clock", "superseded", "unverified_live_claim",
 ])
 async def test_optional_aux_connect_loss_preserves_only_current_historical_context(
     settings, tmp_path, tokens, monkeypatch, case,
@@ -672,7 +673,8 @@ async def test_optional_aux_connect_loss_preserves_only_current_historical_conte
     offered = []
     history = []
     aux_requests = []
-    continuous = pet_module.continuous_monotonic()
+    # Crossing a power of two can round (start + 1.5) - start below the deadline.
+    continuous = math.nextafter(1023.0, math.inf)
     clock_errors = []
     fail_completion_clock = False
 
@@ -700,7 +702,9 @@ async def test_optional_aux_connect_loss_preserves_only_current_historical_conte
             if case == "wrong_robot":
                 return httpx.Response(200, json={"robot_id": "another-robot"})
             if case == "elapsed":
-                continuous += 1.5  # The dual-clock read budget is spent even on failure.
+                continuous += 1.5
+            if case == "before_deadline":
+                continuous = math.nextafter(continuous + 1.5, 0.0)
             if case == "failed_completion_clock":
                 fail_completion_clock = True
             if case == "superseded":
@@ -797,7 +801,7 @@ async def test_optional_aux_connect_loss_preserves_only_current_historical_conte
             assert aux_requests == ["GET"]
             assert clock_errors == (["after_aux_failure"] if case == "failed_completion_clock"
                                     else [])
-            if case == "connect_after_recall":
+            if case in ("connect_after_recall", "before_deadline"):
                 assert len(offered) == 3
                 assert speaker.spoken == [(robot.id, historical_line)]
             elif case == "unverified_live_claim":

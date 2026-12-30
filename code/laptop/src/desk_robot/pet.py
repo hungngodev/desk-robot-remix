@@ -3726,7 +3726,11 @@ class PetController:
             )
             if transport_s is None:
                 raise RuntimeError("Proactive tool acquisition clock invalid")
-            if transport_s >= _PROACTIVE_TOOL_TIMEOUT_S:
+            continuous_deadline = requested_continuous_at + _PROACTIVE_TOOL_TIMEOUT_S
+            if (
+                received_at >= requested_at + _PROACTIVE_TOOL_TIMEOUT_S
+                or received_continuous_at >= continuous_deadline
+            ):
                 raise TimeoutError("Optional proactive read-only tool timed out")
             if failure is not None:
                 raise _UnreachableProactiveAux("Optional AUX connection unavailable") from failure
