@@ -1199,7 +1199,8 @@ _DESK_SIGHT = re.compile(
     _PRESENT_SIGHT_RE.pattern + r"|\bi(?:['’]ve| have)? (?:just )?found\b", re.I,
 )
 _DESK_POSITION = re.compile(
-    rf"(?P<subject>.+?) (?:is|are)(?: visible[.!]?|(?: right)?{_LANDMARK.pattern}.+)", re.I,
+    r"(?P<subject>(?:(?:a|an|the) )?(?:[\w-]+ )?[\w-]+) (?:is|are)"
+    rf"(?:(?P<sighting> visible| on the virtual desk)[.!]?|(?: right)?{_LANDMARK.pattern}.+)", re.I,
 )
 _LOCATION_UNCERTAINTY = re.compile(
     r"[.,] (?:but )?I (?:can't|cannot|can’t) (?:tell|verify|confirm) "
@@ -1231,7 +1232,9 @@ def desk_sighting_reply(
     ]
     if not views:
         return text
-    nouns = {
+    from .virtual_desk import DESK_OBJECT_NOUNS
+
+    nouns = DESK_OBJECT_NOUNS | {
         label.split()[-1].casefold().removesuffix("s")
         for view in views for label in [view.get("target"), *view.get("visible_matches", [])]
         if isinstance(label, str) and label.strip()
@@ -1245,9 +1248,8 @@ def desk_sighting_reply(
             subject = visual_search_label(sentence[sight.end():].strip())
         elif position := _DESK_POSITION.fullmatch(sentence):
             subject = position["subject"]
-            if subject.split()[-1].casefold().removesuffix("s") not in nouns:
-                continue
-            if not re.fullmatch(r"(?:(?:a|an|the) )?(?:[\w-]+ )?[\w-]+", subject, re.I):
+            noun = subject.split()[-1].casefold().removesuffix("s")
+            if not position["sighting"] and noun not in nouns:
                 continue
         else:
             continue

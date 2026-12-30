@@ -83,6 +83,7 @@ _SHAPE_ALIASES: dict[str, ObjectShape] = {
     "cube": "block",
     "candy": "candy",
 }
+DESK_OBJECT_NOUNS = frozenset(_SHAPE_ALIASES)
 
 
 class VirtualDeskClock:
