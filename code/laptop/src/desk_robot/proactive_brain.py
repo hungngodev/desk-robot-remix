@@ -525,6 +525,45 @@ def _project_effect(call: ToolCall, data: Mapping[str, object]) -> str:
     return "unconfirmed_project_save"
 
 
+class InvestigationBudget:
+    """Reserve a decision after private research, within the original turn deadline."""
+
+    def __init__(self, rounds: int | None, *, scheduled: bool) -> None:
+        if rounds is not None and (type(rounds) is not int or rounds < 0):
+            raise ValueError("max_tool_rounds must be a non-negative integer")
+        self.reads_left = 3 if scheduled and rounds is None else None
+        self.limit = rounds if rounds is not None else (
+            self.reads_left + 1 if self.reads_left is not None else 2
+        )
+
+    def allows(self, name: str) -> bool:
+        return self.reads_left != 0 or name not in READ_ONLY_ACTIVE_TOOLS
+
+    def after_batch(
+        self, count: int, calls: Sequence[ToolCall], receipts: list[dict[str, object]],
+    ) -> bool:
+        if self.reads_left is None:
+            return count < self.limit
+        if any(call.name not in READ_ONLY_ACTIVE_TOOLS for call in calls):
+            # Extra research must never extend an existing chain of effects.
+            self.reads_left = None
+            self.limit = 2
+            return count < self.limit
+        self.reads_left = max(0, self.reads_left - len(calls))
+        if len(calls) == 1 and len(receipts) >= 2:
+            previous, last = receipts[-2:]
+            before, after = previous.get("data"), last.get("data")
+            if (previous["name"] == last["name"] == "look"
+                    and isinstance(before, Mapping) and isinstance(after, Mapping)
+                    and after.get("reason") == "unsupported_label"
+                    and all(before.get(k) == after.get(k) for k in (
+                        "source", "source_epoch", "target", "reason", "scene_labels",
+                    ))):
+                last["advisory"] = "Repeated unsupported query. No new evidence."
+                self.reads_left = 0
+        return count < self.limit
+
+
 class ProjectWrites:
     """Keep independent project outcomes until the turn settles."""
 

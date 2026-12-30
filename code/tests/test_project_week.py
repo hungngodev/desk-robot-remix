@@ -503,6 +503,8 @@ async def test_desk_claims_are_independent_of_tool_batching(
                     fn = _look_call()["function"]
                     if name == "survey":
                         del fn["arguments"]["focus"]
+                        if owner:
+                            fn["arguments"]["question"] = "What is in view?"
                 calls.append({"id": f"call_{len(prior) + len(calls)}", "function": fn})
             return httpx.Response(200, json={"message": {"tool_calls": calls}})
         # The executor groups reads before writes within a batch.
@@ -608,9 +610,10 @@ async def test_game_uses_only_a_unique_past_sighting_after_restart(
                     )
 
 
+@pytest.mark.parametrize("question", [None, "What can you see right now?"])
 @pytest.mark.parametrize("visible", [(), ("blue keys",), ("blue keys", "red keys")])
 async def test_unspecified_look_surveys_pixels_before_choosing_a_subject(
-    tmp_path, monkeypatch, visible,
+    tmp_path, monkeypatch, visible, question,
 ):
     token, _ = _set_env_tokens(monkeypatch)
     seen = []
@@ -626,6 +629,8 @@ async def test_unspecified_look_surveys_pixels_before_choosing_a_subject(
             return _say('{"action":"silence"}')
         call = _look_call()
         del call["function"]["arguments"]["focus"]
+        if question:
+            call["function"]["arguments"]["question"] = question
         return httpx.Response(200, json={"message": {"tool_calls": [call]}})
 
     async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, _):
@@ -634,6 +639,51 @@ async def test_unspecified_look_surveys_pixels_before_choosing_a_subject(
         await _set_scene(post, hide=[name for name in names if name not in visible])
         await _opportunity(rt)
         assert seen == [[name.removesuffix("s") for name in visible]]
+        assert not rt.conversation.speaker.spoken
+
+
+@pytest.mark.parametrize("first", ["question", "unsupported", "repeat"])
+async def test_idle_investigation_can_start_a_project_after_two_reads(
+    tmp_path, monkeypatch, first,
+):
+    token, _ = _set_env_tokens(monkeypatch)
+    tools = []
+
+    def model(request):
+        tools.append({t["function"]["name"] for t in json.loads(request.content)["tools"]})
+        rows = _activity_prompt(request).get("tool_results", [])
+        if len(tools) == 1:
+            args = {"question": "What is here?"} if first == "question" else {"focus": "desk"}
+        elif len(tools) == 2:
+            view = rows[-1]["data"]
+            if first == "question":
+                assert sorted(view["visible_matches"]) == ["blue key", "red tape"]
+            else:
+                assert view["reason"] == "unsupported_label" and "detected" not in view
+                assert not view["visible_matches"]
+                assert sorted(view["scene_labels"]) == ["blue key", "red tape"]
+            args = {"focus": "desk" if first == "repeat" else "blue key"}
+        elif len(tools) == 3:
+            assert "idea" in tools[-1] and "stay_silent" in tools[-1]
+            if first == "repeat":
+                assert rows[-1]["advisory"] and "look" not in tools[-1]
+            else:
+                assert rows[-1]["data"]["visible_matches"] == ["blue key"]
+            return _native_project_calls([{"op": "promote_project", "title": "Desk puzzle"}])
+        else:
+            assert rows[-1]["data"]["created"] is True
+            return _say('{"action":"silence"}')
+        call = _look_call()
+        call["id"] = f"read{len(tools)}"
+        call["function"]["arguments"] = {"view": "virtual_desk", **args}
+        return httpx.Response(200, json={"message": {"tool_calls": [call]}})
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, projects):
+        await _set_scene(post, "red_tape_blue_keys")
+        await _opportunity(rt)
+        project, = await projects()
+        assert project["evidence_source"] == "initiative" and not project["observed_label"]
+        assert len(tools) == 4 and tools[-1] == {"speak", "stay_silent"}
         assert not rt.conversation.speaker.spoken
 
 

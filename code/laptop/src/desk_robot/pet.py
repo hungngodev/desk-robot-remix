@@ -4529,7 +4529,7 @@ class PetController:
         turn: InteractionTurn,
         *,
         chat: Any = None,
-        max_tool_rounds: int = 2,
+        max_tool_rounds: int | None = None,
         proactive: _pet_brain.ProactiveTurnContext | None = None,
         evaluate_only: bool = False,
         session_valid: Callable[[], bool] | None = None,

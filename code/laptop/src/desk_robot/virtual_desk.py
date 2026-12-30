@@ -1428,9 +1428,13 @@ async def ground_desk_view(
     vision: Vision, frame: VirtualFrame, label: str,
 ) -> tuple[dict[str, object], str | None]:
     if label:
+        if isinstance(vision, HonestDeskVision) and not vision.supports(label):
+            scene = await vision.survey(frame.jpeg_bytes)
+            return {
+                "target": label, "reason": "unsupported_label", "visible_matches": [],
+                "scene_labels": [d.observed_label for d in scene[:8]],
+            }, None
         hits = await vision.detect(frame.jpeg_bytes, label)
-        if not hits and isinstance(vision, HonestDeskVision) and not vision.supports(label):
-            return {"target": label, "reason": "unsupported_label", "visible_matches": []}, None
     elif isinstance(vision, HonestDeskVision):
         hits = await vision.survey(frame.jpeg_bytes)
     else:

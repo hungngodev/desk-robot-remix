@@ -55,6 +55,7 @@ from .proactive_brain import (
     ActiveToolRegistry,
     BrainDecision,
     InteractionTurn,
+    InvestigationBudget,
     ProjectWrites,
     ReminderCorrection,
     TargetReference,
@@ -1386,7 +1387,7 @@ def build_active_tool_registry(
             raise RuntimeError("camera_consent_disabled")
         question = str(call.arguments.get("question") or "").strip()[:280]
         focus = str(call.arguments.get("focus", turn.active_target) or "").strip()[:80]
-        survey = not question and not focus and not turn.active_target
+        survey = not focus and not turn.active_target
         if not question:
             focus = focus or (turn.active_target or "").strip()[:80]
             question = (
@@ -1477,6 +1478,11 @@ def build_active_tool_registry(
                     view, subject = await ground_desk_view(
                         host.coordinator.vision, vframe, visual_search_label(focus),
                     )
+                    if survey and proactive is None and call.arguments.get("question"):
+                        # A scene inventory cannot settle a comparison or an ambiguous reference.
+                        view.pop("detected", None)
+                        view.pop("boxes", None)
+                        subject = None
                     result.update(view)
                     if state_bag and subject:
                         state_bag["candidate_looks"][call.call_id] = _ProjectLook(
@@ -2327,7 +2333,7 @@ async def run_brain_turn(
     turn: InteractionTurn,
     *,
     chat: Any = None,
-    max_tool_rounds: int = 2,
+    max_tool_rounds: int | None = None,
     proactive: ProactiveTurnContext | None = None,
     evaluate_only: bool = False,
     session_valid: Callable[[], bool] | None = None,
@@ -2340,8 +2346,9 @@ async def run_brain_turn(
     """
     if robot_id not in host.states:
         raise KeyError(f"Unknown robot_id: {robot_id}")
-    if type(max_tool_rounds) is not int or max_tool_rounds < 0:
-        raise ValueError("max_tool_rounds must be a non-negative integer")
+    budget = InvestigationBudget(
+        max_tool_rounds, scheduled=bool(proactive and proactive.scheduled_activity),
+    )
     robot = host.settings.robot(robot_id)
     state = host.states[robot_id]
     turn_state = host.turn_states[robot_id]
@@ -2985,7 +2992,7 @@ async def run_brain_turn(
             has_inspect = bool(_available_inspect_targets(host, robot_id))
             return tuple(
                 name for name in registry.available
-                if name != "inspect" or has_inspect
+                if (name != "inspect" or has_inspect) and budget.allows(name)
             )
 
         def timer_created() -> bool:
@@ -3197,7 +3204,7 @@ async def run_brain_turn(
             # The accepted turn owns one maintenance attempt, not each model
             # round. _invoke_decide rechecks this same owner after the await.
             await expire_local_context(host, robot_id)
-        decision = await _invoke_decide(allow_tools=max_tool_rounds > 0)
+        decision = await _invoke_decide(allow_tools=budget.limit > 0)
         if decision is None:
             return await _silence(state.last_initiative_suppression or "expired")
         if turn_state.generation != start_gen:
@@ -3209,8 +3216,10 @@ async def run_brain_turn(
             local_model and proactive is None and not evaluate_only
             and active_turn.role == "human" and active_turn.is_directed
         )
-        for round_idx in range(max_tool_rounds):
+        for round_idx in range(budget.limit):
             if decision.action != "tool" or not decision.tool_calls:
+                break
+            if any(not budget.allows(call.name) for call in decision.tool_calls):
                 break
             if proactive is not None and not _model_context_permitted():
                 state.suppressed += 1
@@ -3411,9 +3420,8 @@ async def run_brain_turn(
             pending_looks.clear()
             if local_reply_grant is not None:
                 break
-            decision = await _invoke_decide(
-                allow_tools=(round_idx + 1) < max_tool_rounds,
-            )
+            more = budget.after_batch(round_idx + 1, round_calls, tool_summaries)
+            decision = await _invoke_decide(allow_tools=more)
             if not _recall_current():
                 return await _recall_silence()
             if decision is None:
@@ -3425,6 +3433,8 @@ async def run_brain_turn(
 
             if not _vision_current():
                 return await _visual_silence()
+            if not more:
+                break
 
         if proactive is not None and not _model_context_permitted():
             if decision.action == "speak" and not evaluate_only:
