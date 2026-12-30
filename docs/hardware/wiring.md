@@ -107,6 +107,23 @@ give 940 Ω and 3.085 mA at 0.4 V. Just two sets with 200 pF give 398 ns rise.
 Both cases fail. Inventory fitted resistors, measure each load and verify
 reset and bus waveforms before selecting the harness.
 
+### How the cart reaches Pip
+
+Follow each path to its current owner. An implementation link identifies the
+interface to exercise. Physical results belong in the [trial record](../records/physical-trials.csv).
+
+| Purpose | Hardware and connection | Software or build evidence |
+| --- | --- | --- |
+| Speak, listen and see | Sense, built-in PDM mic and camera, OLED, MAX98357A, protected VIN branch, bypasses and 8 Ω speaker | [Head](../../code/firmware/head/sense/desk_robot_sense.cc), [Mac voice](../../code/laptop/src/desk_robot/mac_voice.py), [camera](../../code/laptop/src/desk_robot/pet_camera.py). Verify interruption, echo and actual completion separately. |
+| Express and respond to contact | RGB pixel with AHCT buffer, adapter and enable. Head touch is a separate stop input. CAP1188 uses eight leads and insulated foil zones. MAX30102 needs its own opt-in. | [Touch](../../code/firmware/body/lib/ExpansionTouch/ExpansionTouch.cpp), [paw](../../code/firmware/body/lib/PulsePad/PulsePad.cpp), [events](../../code/laptop/src/desk_robot/pet_aux.py). The optical pad reports contact only. |
+| Local reflexes and movement | WROOM, 28BYJ-48 pair, ULN2003 pair, bias resistors, bumpers, MPU6050, two muxes and eight optical lanes | [Wheels](../../code/firmware/body/lib/StepperDrive/StepperDrive.cpp), [range service](../../code/firmware/body/lib/TofBus/TofBus.cpp), [guard](../../code/firmware/body/lib/CliffGuard/CliffGuard.cpp). Independent motor cutoff still required. |
+| Find and handle objects | Wheel encoders and magnets, two MG90S, bulk capacitor, jaw and belly FSR dividers on ADS1115 | [Localization](../../code/laptop/src/desk_robot/spatial_runtime.py), [grasp](../../code/laptop/src/desk_robot/grasp_feedback.py), [controller](../../code/laptop/src/desk_robot/controller.py). Only a request permits pickup. Rotated objects remain unreliable in simulation. |
+| Notice nearby changes | Nose encoder and magnet, APDS9960, SHT41, BMP280, PN532, reed and PIR via expander | [Accessory service](../../code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp) and [brain](../../code/laptop/src/desk_robot/pet_brain.py). Verify each enabled signal from acquisition to a grounded response. |
+| Haptic response | FIT0774, switched 3 V supply, MOSFET, one-shot, timing parts, flyback and gate network | [Interlock](../../code/firmware/body/lib/AccessorySensors/HapticPulse.h). Verify uncertain trigger, LOW recovery and actual pulse width. |
+| Power and dock | Protected pack, charger, TS, switch, fuse, regulators, INA226 and shunt, MAX17048, adapter, cord, inlet, Nano, dual IR, seats and contacts | [Beacon](../../code/firmware/dock/src/main.cpp), [receivers](../../code/firmware/body/lib/TerminalIr/TerminalIr.cpp), [charge evidence](../../code/laptop/src/desk_robot/dock_evidence.py). A seat indication cannot prove net charging. |
+| Understand the room | USB XIAO nRF52840, SCD40, BME688, LD2410C, regulator, power branches and ventilated case | [Station](../../code/firmware/room_station/src/main.cpp) and [Mac](../../code/laptop/src/desk_robot/room_station.py). Reject stale readings. |
+| Assemble one unit | Prints, hardware, harnesses, optical openings and dock geometry | [Assembly](../cad/FUSION_ONE_ROBOT_ASSEMBLY.md), [dock fit](../cad/remixes/dock/README.md). Check mounted outlines including cables. |
+
 ### Recovering a stuck bus
 
 [TofBus](../../code/firmware/body/lib/TofBus/TofBus.cpp) can clock a transient
@@ -171,7 +188,7 @@ revision. Verify continuity before connecting power.
 
 [AccessorySensors](../../code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp)
 polls 7-bit `0x24`. No IRQ or reset lead is required or wired. Check for
-crossed wires, shorts and backfeed. The kit lists a 200 mm four-wire Grove
+crossed wires, shorts and backfeed. The kit lists a 200 mm four-wire 24 AWG Grove (2.0 mm pitch)
 lead, separate antenna and 120 mm IPX coax. Check the contents once.
 Include the mux termination in the harness. Reserve the antenna outline,
 connector height, coax bends and strain relief with the shell closed.
@@ -372,6 +389,44 @@ coordination, both-polarity calibration and thermal review. Verify the actual
 pack temperature window, 103AT-2 attachment, TS open and short response,
 charge current and termination on a suitable fixture.
 
+### Split supply study
+
+The [cart comparison](pip-cart.md#what-a-split-power-supply-and-the-remaining-electronics-could-cost)
+prices an alternative to the undersized single path. It requires a new layout.
+Do not attach it to the existing harness. After common pack protection and
+current sensing, model BQ24075 and #4082 serving logic and audio, plus
+a separate actuator branch with independent fail-low isolation upstream of
+[Pololu #4012](https://www.pololu.com/product/4012). Its disabled output can
+still pass battery voltage. An enable pin alone cannot isolate motors.
+
+Run `python scripts/pip_power.py` from `code/` with ngspice. The DC model
+uses 3.30 V at the cell, 85% efficiency, 65 mΩ on the logic branch and
+55 mΩ on the actuator branch. The 5 V loads are 1.181 A for logic with
+speech and 1.400 A for coils and two 0.50 A servo holds. Vary the common
+resistance of cell, protection, contacts, shunt and wire together.
+
+| Common mΩ | Logic VIN | Actuator VIN | Total pack current |
+| ---: | ---: | ---: | ---: |
+| 50 | 2.880 V | 2.879 V | 5.273 A |
+| 60 | 2.816 V | 2.816 V | 5.392 A |
+| 65 | 2.783 V | 2.783 V | 5.456 A |
+| 105 | 2.473 V | 2.472 V | 6.141 A |
+
+At 65 mΩ the logic input falls below the [2.8 V minimum](https://www.pololu.com/product/4082).
+Below-limit rows show the demand the model tries to sustain. They cannot
+predict actual converter output. Even at 50 mΩ the shared path exceeds 5 A.
+Check each branch against its actual current curve, startup and stall
+transients, heating, cutoff and reverse paths before choosing a layout.
+
+The [P1830R](https://www.keeppower.com.cn/products_detail.php?id=563)
+comparison requires a deeper tray, holder, protected leads and bonded sensor.
+Check actual cell limits against the [TI temperature window](https://www.ti.com/lit/ds/symlink/bq24075.pdf#page=29).
+The nominal 103AT-2 window spans 0–50 °C. TI's passive network can widen it only.
+A narrower range needs independent inhibition including tolerance, sensor
+fault and loss-of-power handling. The [reference board](https://burariweb.info/electronic-work/bq24075-development-board.html)
+needs a real TS connection, timer and fail-disabled charging review. Its IC
+price omits these changes. Never assume a fixed resistor senses temperature.
+
 ### Dock and station
 
 Program the [QRC-0673](https://qualityrcparts.com/product/nano-v3-0-development-board-atmega328p-ch340g-usb-c-5v-16mhz-for-arduino-ide-single/)
@@ -384,7 +439,12 @@ BQ IN. Leave exposed contacts dead during misalignment, removal, resets and
 wire faults. An open NC seat circuit on MCP23017 GPA0 or GPA1 can be a broken
 wire. Require separate positive seating validation. GPA2 and GPA3 read
 active-low PGOOD and CHG with 3.3 V pull-ups. Neither signal proves positive
-net charge. With actuators off, 4.7 V at OUT and 90% conversion, capture and
+net charge. [TI §9.3.6](https://www.ti.com/lit/ds/symlink/bq24075.pdf#page=29)
+specifies that CHG stays low during a temperature fault. With both seats
+and PGOOD present, a zero-current sample must still reset the
+[charging dwell](../../code/laptop/src/desk_robot/dock_evidence.py).
+
+With actuators off, 4.7 V at OUT and 90% conversion, capture and
 speech draw 1.396 A of a 1.5 A input budget before losses. At a 1.3 A limit
 this leaves a 96 mA deficit. Using 140 mA average camera and 2.4 mA idle
 amplifier gives about 603 mA headroom at 1.5 A.

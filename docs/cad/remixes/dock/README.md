@@ -171,70 +171,33 @@ pose, command autonomous docking, verify either independent seat switch,
 or authorize any contact charging.
 
 
-## Measured dual NC switch mounting screen
+## Unpowered seat and contact fit
 
-The two normally closed seat switches are independent mechanical safety
-inputs. Neither a valid AprilTag nor two optical NEC frames substitutes
-for physical switch actuation or verified charging. Before finalizing a
-switch bracket, measure the actual physical switch bodies, separation,
-positions, pretravel, planned mechanical stop and safe total travel.
-After the [locked Python 3.11 setup](../../../../code/README.md), return to
-the repository root. Create a **blank** per-dock JSON template with source
-hashes from the current CAD, never prefilled sample measurements:
+Use the actual dock ID and record the source revisions, dimensions and
+measurement uncertainty. Keep the power disconnected. Measure left and
+right NC switches separately from one dock datum. Check body width,
+height, center and lever sweep against the backstop, both IR apertures,
+the printed tag pocket and its border. For each switch, leave travel in
+reserve on both sides of the planned stop, after the operating point and
+before the safe travel limit. Verify that a broken wire cannot establish
+positive seating.
 
-```sh
-uv run --project code --no-sync python code/scripts/screen_dock_seat_mechanics.py --template-for-dock 1 --output dock01_measurements.json
-```
+The **nonconductive** 54 × 25 × 9 mm
+[contact gauge](../remaining_fit_gauges.scad) must clear both rails and
+the backstop. At the actual stop measure the underside height from the
+desk, subtract the base and gauge heights and require at least 2 mm
+remaining. Its blind pockets do not mount live spring pins.
 
-Enter the actual independent switch and dummy contact carrier dimensions
-only after caliper measurements. The generator refuses to overwrite an
-existing record, and the validator rejects the blank form. With the completed
-user-supplied JSON, run
-`uv run --project code --no-sync python code/scripts/screen_dock_seat_mechanics.py --measurements dock01_measurements.json`
-from the repository root. The JSON must include `dock_id` (1 through 5),
-`cad_source_sha256` of this exact SCAD file,
-and **separately for left and right**, each key prefixed `left_` and
-`right_`: `switch_center_x_mm` (measured independently from the dock
-reference so paired offsets are not silently assumed centered),
-`switch_body_width_mm`, `switch_body_height_mm`,
-`switch_center_z_mm`, `ir_emitter_center_z_mm`,
-`operating_displacement_mm`, `planned_stop_displacement_mm`,
-`safe_total_displacement_mm`, and `required_travel_reserve_mm`.
-These are distinct mounted bodies, not one nominally repeated switch. The measured
-travel reserve must fit both after the operating point and before the
-manufacturer's maximum total plunger travel; the program will reject a
-hard stop at the switch's travel limit. The mounted IR aperture must also
-remain inside the actual backstop height.
-
-The tool rejects missing, ambiguous or stale evidence. It checks both
-switch footprints against the actual printed tag pocket, nominal IR hole
-positions and available backstop perimeter, plus mechanical travel.
-This is a **2D paper clearance screen only**. Do not substitute example
-test dimensions for physical calipers, assume an NC contact polarity,
-cut unmeasured final switch holes, or energize charge contacts.
-
-
-## Source linked, nonpowered contact carrier layout preflight
-
-The same read only seat switch program also checks whether the original
-**nonconductive** 54 by 25 by 9 mm contact fit coupon can even sit in the
-unpowered dock channel without crossing the backstop or the physically
-measured robot underside. The source is
-[remaining_fit_gauges.scad](../remaining_fit_gauges.scad) and its
-`dock_contact_recess_gauge` part. Provide the exact
-`contact_cad_source_sha256` of that file with the actual measured
-`contact_center_y_mm`, `robot_underside_z_at_stop_mm` (relative to
-the desk surface, so the dock base thickness counts), and
-`required_contact_top_gap_mm` (at least 2 mm). The chosen example
-dimensions used in tests are **synthetic only** and are not docking
-measurements. The program explicitly refuses an overlapping backstop,
-too narrow rail channel, missing clearance or old file hash.
-
-This screen is only for a dummy **unpowered** gauge, not pogo pins.
-It cannot choose electrical contacts, determine polarity, accommodate real
-spring stroke, validate the robot's final approaching path, or energize
-charger rails. The result always marks `unpowered_contact_floor_layout.physical_contact_mate_verified`
-and top-level `charging_authorized` false regardless of apparent envelope fit.
+The [0906-3](https://www.mill-max.com/sites/default/files/external/catalog/2021-02/023-028.pdf#page=5)
+plunger is nominally 1.07 mm across. For a
+[1593-2](https://www.digikey.com/en/products/detail/mill-max-manufacturing-corp/1593-2-57-15-00-00-03-0/12323661)
+target of diameter 2.36 mm, full overlap allows at most
+(2.36 − 1.07) / 2 = **0.645 mm radial error** before tolerances.
+The passive rail allows ±2 mm laterally. It **cannot guarantee contact
+alignment**. Require a keyed locating feature ahead of both recessed
+pins, or revise the targets. Verify final center error in both axes,
+including yaw at each contact, PCB registration, print tolerance and wear.
+Keep the inlet isolated until both mechanical and electrical checks pass.
 
 ## Spring contact travel remains a separate physical gate
 
@@ -254,7 +217,8 @@ Both endpoints must be inside that contact's manufacturer-recommended
 working stroke range, with a measured reserve below the maximum safe travel.
 Record force, return, contact bounce and independent NC switch travel at
 the actual unpowered stop; reject an open contact or a bottomed spring.
-No nominal pogo stroke or force is specified until a contact is selected.
+Use the exact spring drawing for stroke and force. Include both pins and
+both switch forces in the approach budget.
 
 PGOOD is an electrical charger status, not a mechanical contact travel
 specification. Neither a CAD mesh nor this interval calculation proves

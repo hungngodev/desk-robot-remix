@@ -410,6 +410,38 @@ def test_ngspice_reproduces_dc_sweep(plan, coils, speech):
     assert pip_power.verify_spice(points) == 144
 
 
+def test_split_supply_loses_logic_margin_even_with_independent_actuators(plan):
+    import shutil
+
+    import pip_power
+
+    if shutil.which("ngspice") is None:
+        pytest.skip("optional independent ngspice check")
+    points = {path: (bus, logic, actuator, pack)
+              for path, bus, logic, actuator, pack in pip_power.split_rails(plan)}
+    assert len(points) == 12
+    assert points[60][1] > pip_power.CONVERTER_MIN_V > points[65][1]
+    for bus, logic, actuator, pack in points.values():
+        # The charger sees the logic current only. Check power balance on both rails.
+        logic_a, actuator_a = (bus - logic) / 0.065, (bus - actuator) / 0.055
+        assert logic_a < pip_power.BAT_MAX_A < pack
+        assert logic * logic_a * 0.85 == pytest.approx(5 * 1.18106, abs=0.0002)
+        assert actuator * actuator_a * 0.85 == pytest.approx(5 * 1.4, abs=0.0002)
+
+
+def test_comparison_nets_out_shared_materials_without_adding_them_to_checkout(plan):
+    report = pip_cart.render(plan)
+    assert "$317.08 before delivery" in report and "$17.08 over" in report
+    stores = pip_cart.checkout_template(plan)["stores"]
+    assert "illumn.com" not in stores
+    assert stores["digikey.com"]["items"]["bias_10k"]["order_quantity"] == 12
+    assert "20 × $0.027 | $0.22" in report
+    assert "MTR-06-003-M" in report and "3.201 V rail minimum" in report
+    plan["order_review"]["design_materials"]["CF14JT10K0"]["orders"] = 10
+    with pytest.raises(ValueError, match="replaced bias_10k"):
+        pip_cart.render(plan)
+
+
 def test_receiving_paid_sense_preserves_prior_spend_and_blocks_duplicate(plan):
     sense = next(part for part in plan["parts"] if part["id"] == "xiao_sense")
     sense["reported_owned_total"] = 1

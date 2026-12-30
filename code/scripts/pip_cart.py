@@ -92,7 +92,8 @@ def _line(item, scope, need, offer):
         source = "Paid, inspect delivery" if ordered else f"Reuse {need}, inspect"
         return Line(role, name, scope, need, 0, Decimal(0), paid, source)
     if "estimated_owned_total" in item:
-        return Line(role, name, scope, need, 0, None, paid, f"Recount, {stock} documented")
+        action = f"Recount, {stock} documented. " + offer.get("quote_gap", "")
+        return Line(role, name, scope, need, 0, None, paid, action.strip())
     if "quote" not in offer:
         action = offer.get("quote_gap", "Quote needed")
         return Line(role, name, scope, need, 0, None, paid, action)
@@ -290,6 +291,51 @@ def _comparison(rows, offers, subtotal, cap):
     return out
 
 
+def _design_estimate(rows, policy, subtotal, cap):
+    """Price an incomplete alternative separately. A replacement absorbs its original line."""
+    materials = policy["design_materials"]
+    priced = {line.role: line for line in rows if line.order}
+    total = subtotal
+    out = [
+        "## What a split power supply and the remaining electronics could cost", "",
+        "Design comparison only. These **do not enter checkout**. The cylinder requires "
+        "a different enclosure. [Power calculations and limits](wiring.md#split-supply-study) "
+        "explain why neither power layout is ready. The shared lots replace entire listed "
+        "lines where indicated. The five existing AO3400A devices cover two IR switches, "
+        "one haptic switch, one candidate RGB enable and a spare.", "",
+        "| Part | Order × USD | Added USD | Allocation |",
+        "| --- | ---: | ---: | --- |",
+    ]
+    for sku, part in materials.items():
+        count = _count(sku, part["orders"])
+        price = _usd(sku, part["usd"])
+        delta = (price * count).quantize(Decimal("0.01"), ROUND_HALF_UP)
+        allocation = part["use"]
+        if role := part.get("replaces"):
+            original = priced.pop(role, None)
+            if original is None or original.sku != sku or count < original.need:
+                raise ValueError(f"{sku}: review the replaced {role} order")
+            delta -= original.cost
+            allocation += f" (replaces ${original.cost:.2f})"
+        total += delta
+        out.append(
+            f"| [{sku}]({part['url']}) | {count} × ${price} | ${delta:.2f} | {allocation} |"
+        )
+    out.extend([
+        "",
+        f"**${total:.2f} before delivery** including ${total - subtotal:.2f} of changes "
+        f"and the recorded prior payment. This design is ${abs(total - cap):.2f} "
+        f"{'over' if total > cap else 'under'} the cap at this stage.",
+        "",
+        "This comparison assumes the servo and paw inventory suffices. Still missing are "
+        "carrier fabrication, pack assembly and holder, protection and cutoff circuits, "
+        "fasteners, prints, the dock interlock, remaining harness work and delivered charges. "
+        "The total is neither a quote nor a minimum overrun.", "",
+    ])
+    return out
+
+
+
 def _items(rows, store):
     return {
         line.role: {
@@ -391,6 +437,7 @@ def render(plan, *, checkout=None) -> str:
         "and checkout totals. Unpriced rows can overlap quoted components. Quote only the "
         "missing material or work. No order, fit or power approval follows from this sheet.",
         "",
+        "[Feature and code map](wiring.md#how-the-cart-reaches-pip) · "
         "[Source plan](full-feature-plan.json) · "
         f"[Stock and payment evidence]({policy['inventory_source']}) · "
         "[Assembly holds and cheaper alternatives](../HARDWARE.md#first-unit-shopping)",
@@ -458,6 +505,9 @@ def render(plan, *, checkout=None) -> str:
     for line in rows:
         if line.cost == 0:
             out.append(f"| {line.name} | {line.need} | {line.evidence} |")
+    if checkout is None and missing:
+        out.append("")
+        out.extend(_design_estimate(rows, policy, known + paid, cap))
     out.extend(["", "## Excluded from this order", ""])
     out.extend(f"- {line.scope} · {line.name}" for line in rows if not line.need)
     return "\n".join(out) + "\n"

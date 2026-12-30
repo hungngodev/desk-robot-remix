@@ -6,7 +6,7 @@
 
 Listings are dated price observations. Recheck stock, exact options, seller minima and checkout totals. Unpriced rows can overlap quoted components. Quote only the missing material or work. No order, fit or power approval follows from this sheet.
 
-[Source plan](full-feature-plan.json) · [Stock and payment evidence](https://github.com/hungngodev/desk-robot-remix/blob/7323a2e477a59699e3b51a78c74e65644c2b40bc/docs/hardware/fleet-inventory.json) · [Assembly holds and cheaper alternatives](../HARDWARE.md#first-unit-shopping)
+[Feature and code map](wiring.md#how-the-cart-reaches-pip) · [Source plan](full-feature-plan.json) · [Stock and payment evidence](https://github.com/hungngodev/desk-robot-remix/blob/7323a2e477a59699e3b51a78c74e65644c2b40bc/docs/hardware/fleet-inventory.json) · [Assembly holds and cheaper alternatives](../HARDWARE.md#first-unit-shopping)
 
 From `code/`, run `uv run --no-sync python scripts/pip_cart.py` to regenerate. Use `--checkout-template` to regenerate the private JSON worksheet. For pack listings, `order_quantity` counts packs. Multiply by `units_per_order` to check the number of pieces. Once the open rows are resolved, match each seller’s SKU, pack size, order quantity and line total to the plan, then enter ISO dates and all charges as USD strings (including `0.00`). Exclude already listed receipts from `other_prior_usd`. Use `--checkout /private/path.json` locally. Keep addresses and receipts out of Git.
 
@@ -112,8 +112,8 @@ With all these changes the same partial basket including prior spend would be **
 
 | Scope | Item | Need | Action |
 | --- | --- | ---: | --- |
-| Pip | MG90S positional servo | 2 | Recount, 1 documented |
-| Pip | MAX30102 optical heartbeat paw pad breakout | 1 | Recount, 0 documented |
+| Pip | MG90S positional servo | 2 | Recount, 1 documented. Recount both positional units. [Metal MTR-06-003-M](https://electropeak.com/towerpro-mg90s-9g-metal-gear-servo) is $1.79 per missing unit. Check case, horn and travel. |
+| Pip | MAX30102 optical heartbeat paw pad breakout | 1 | Recount, 0 documented. Recount first. [SEN-22-005](https://electropeak.com/max30102-blood-oxygen-wrist-heart-rate-pulse-detection-sensor-module-compatible-with-uno-r3-stm32) is $1.25 but its 3.3 V minimum exceeds the 3.201 V rail minimum. Do not order for this rail. |
 | Pip | 3.3 V FSR resistance-divider assembly (belly AIN0) | 1 | Quote solder-tab termination, strain relief and a measuring resistor. Calibrate 3.3 V AIN0 separately. Existing bias resistors are allocated. |
 | Pip | 3.3 V FSR resistance-divider assembly (jaw AIN1) | 1 | Quote a second solder-tab termination, strain relief and a jaw measuring resistor. Calibrate 3.3 V AIN1 independently. |
 | Pip | RGB buffer mounting and enable wiring | 1 | Quote assembly and default-disabled OE control. Adapter and third 100 nF capacitor listed separately. |
@@ -148,6 +148,42 @@ With all these changes the same partial basket including prior spend would be **
 | PIR SB00622A-2-V1.3 motion sensor | 1 | Reuse 1, inspect |
 | Adafruit BMP280 pressure and temperature breakout (reuse only) | 1 | Reuse 1, inspect |
 | DFRobot FIT0774 3 V coin vibration motor | 1 | Reuse 1, inspect |
+
+## What a split power supply and the remaining electronics could cost
+
+Design comparison only. These **do not enter checkout**. The cylinder requires a different enclosure. [Power calculations and limits](wiring.md#split-supply-study) explain why neither power layout is ready. The shared lots replace entire listed lines where indicated. The five existing AO3400A devices cover two IR switches, one haptic switch, one candidate RGB enable and a spare.
+
+| Part | Order × USD | Added USD | Allocation |
+| --- | ---: | ---: | --- |
+| [KeepPower P1830R](https://illumn.com/batteries/18650/18650-keeppower-3000mah-samsung-inr18650-30q-protected-high-discharge-button-top.html) | 1 × $9.99 | $9.99 | Protected cylinder, requires a deeper shell and a qualified holder |
+| [103AT-2](https://www.digikey.com/en/products/detail/semitec-usa-corp/103AT-2/16579059) | 1 × $0.68 | $0.68 | Pack thermal sensor, require bonded assembly |
+| [BQ24075RGTR](https://www.lcsc.com/product-image/C15464.html) | 1 × $1.029 | $1.03 | Logic power path IC only, carrier and TS circuit required |
+| [TMP390A2DRLR](https://www.digikey.com/en/products/detail/texas-instruments/TMP390A2DRLR/10434748) | 1 × $0.86 | $0.86 | Independent temperature cutout IC, no passives or fail-safe circuit included |
+| [Pololu 4012](https://www.pololu.com/product/4012) | 1 × $9.95 | $9.95 | Dedicated actuator boost, external isolation required |
+| [TPS259470LRPWR](https://www.digikey.com/en/products/detail/texas-instruments/TPS259470LRPWR/14124014) | 1 × $1.72 | $1.72 | Actuator branch protection IC only |
+| [XT30U-F](https://www.lcsc.com/product-image/C99102.html) | 5 × $0.2081 | $1.04 | Pack side, five-piece minimum |
+| [XT30U-M](https://www.lcsc.com/product-image/C99101.html) | 5 × $0.231 | $1.16 | Controller side, five-piece minimum |
+| [CAB-01-088-18AWG](https://electropeak.com/18awg-sillicone-wire-0-5m-black-0-5m-red) | 1 × $0.45 | $0.45 | Power pair, 0.5 m each color |
+| [INA226AIDGSR](https://www.digikey.com/en/products/detail/texas-instruments/INA226AIDGSR/2687236) | 1 × $3.19 | $3.19 | Cut tape, IC only. Use the listed 5 mΩ shunt once on a rated carrier |
+| [ELC-10-009](https://electropeak.com/double-sided-universal-board-3x7cm) | 5 × $0.24 | $1.20 | Five signal boards shared by IR, station and accessories |
+| [ELC-09-024](https://electropeak.com/catalog/product/view/id/6970/s/sot23-3-to-dip-3-pin-adapter-breakout-board/category/241/) | 50 × $0.02 | $1.00 | SOT-23 adapters, minimum lot shared by dock and accessories |
+| [Pololu 2491](https://www.pololu.com/product/2491/specs) | 1 × $3.55 | $3.55 | Four terminals for two emitters, radar and regulator |
+| [CAB-01-088-20AWG](https://electropeak.com/20awg-sillicone-wire-0-5m-black-0-5m-red) | 1 × $0.27 | $0.27 | 0.5 m each color for dock, emitters and station. Check cut lengths |
+| [FIT0343](https://www.dfrobot.com/product-1026.html) | 1 × $0.60 | $0.60 | 50 cable ties. Separate strain retention required |
+| [CF14JT1K00](https://www.digikey.com/en/products/detail/stackpole-electronics-inc/CF14JT1K00/1741314) | 2 × $0.10 | $0.20 | Two IR gates |
+| [CF14JT220R](https://www.digikey.com/en/products/detail/stackpole-electronics-inc/CF14JT220R/1741346) | 10 × $0.027 | $0.17 | Haptic, IR emitter and receiver circuits (replaces $0.10) |
+| [CF14JT10K0](https://www.digikey.com/en/products/detail/stackpole-electronics-inc/CF14JT10K0/1741265) | 20 × $0.027 | $0.22 | Twelve existing biases, four IR and four RGB (replaces $0.32) |
+| [CC0805KRX7R9BB104](https://www.lcsc.com/product-image/C49678.html) | 50 × $0.0166 | $0.29 | LCSC C49678 lot for existing bypasses, both receivers and radar (replaces $0.54) |
+| [PRT-17912](https://www.sparkfun.com/flexible-qwiic-cable-breadboard-jumper-4-pin.html) | 1 × $1.95 | $1.95 | BME688 lead if absent from kit |
+| [MFR-25FTE52-47K](https://www.digikey.com/en/products/detail/yageo/MFR-25FTE52-47K/9140226) | 2 × $0.10 | $0.20 | One test divider per belly and jaw channel. Check contact area |
+| [MCP1700-3002E/TO](https://www.digikey.com/en/products/detail/microchip-technology/MCP1700-3002E-TO/651116) | 1 × $0.50 | $0.50 | Haptic 3 V supply, check stall load and heat |
+| [CL31B106KOHNNNE](https://www.digikey.com/en/products/detail/samsung-electro-mechanics/CL31B106KOHNNNE/3886740) | 3 × $0.26 | $0.52 | Amplifier plus regulator input and output (replaces $0.26) |
+| [1551V4WH](https://www.digikey.com/en/products/detail/hammond-manufacturing/1551V4WH/9991609) | 1 × $3.62 | $3.62 | Vented case only. Requires board adapter, mounting hardware and RF review |
+
+**$317.08 before delivery** including $44.36 of changes and the recorded prior payment. This design is $17.08 over the cap at this stage.
+
+This comparison assumes the servo and paw inventory suffices. Still missing are carrier fabrication, pack assembly and holder, protection and cutoff circuits, fasteners, prints, the dock interlock, remaining harness work and delivered charges. The total is neither a quote nor a minimum overrun.
+
 
 ## Excluded from this order
 

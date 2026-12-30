@@ -174,7 +174,10 @@
       "reported_owned_total": 1,
       "notes": "Minimum one reported. About ten estimated. Confirm at least two positional units before buying any.",
       "group": "pet",
-      "estimated_owned_total": 10
+      "estimated_owned_total": 10,
+      "order_review": {
+        "quote_gap": "Recount both positional units. [Metal MTR-06-003-M](https://electropeak.com/towerpro-mg90s-9g-metal-gear-servo) is $1.79 per missing unit. Check case, horn and travel."
+      }
     },
     {
       "id": "imu",
@@ -223,7 +226,10 @@
       "reported_owned_total": 0,
       "notes": "Original user HTML says this is APPROVED as a robot-mounted paw pad and claims about five are already owned. Independent photo audit did not establish exact stock. No purchase before recount and module voltage check. Use WROOM I2C 0x57, not Sense GPIO41/42 PDM mic.",
       "group": "pet",
-      "estimated_owned_total": 5
+      "estimated_owned_total": 5,
+      "order_review": {
+        "quote_gap": "Recount first. [SEN-22-005](https://electropeak.com/max30102-blood-oxygen-wrist-heart-rate-pulse-detection-sensor-module-compatible-with-uno-r3-stm32) is $1.25 but its 3.3 V minimum exceeds the 3.201 V rail minimum. Do not order for this rail."
+      }
     },
     {
       "id": "cliff_obstacle",
@@ -1776,7 +1782,7 @@
             }
           ],
           "firmware": "implemented_mcp23017_dock_gpio_and_pn532_read_only_unverified",
-          "note": "PN532 7-bit 0x24 read only bounded status polling now sourced in WROOM. Confirm 3.3V breakout, actual I2C timing and whether reset or IRQ pins need wiring before declaring function qualified"
+          "note": "WROOM polls 0x24 over four wires (3.3 V, GND, SC5, SD5). No IRQ or reset required or wired. Review any future extra signals separately. Verify conversion, timing and coexistence with MCP23017."
         },
         {
           "channel": 6,
@@ -2436,6 +2442,156 @@
   ],
   "order_review": {
     "reviewed_on": "2026-12-29",
+    "design_materials": {
+      "KeepPower P1830R": {
+        "url": "https://illumn.com/batteries/18650/18650-keeppower-3000mah-samsung-inr18650-30q-protected-high-discharge-button-top.html",
+        "orders": 1,
+        "usd": "9.99",
+        "use": "Protected cylinder, requires a deeper shell and a qualified holder"
+      },
+      "103AT-2": {
+        "url": "https://www.digikey.com/en/products/detail/semitec-usa-corp/103AT-2/16579059",
+        "orders": 1,
+        "usd": "0.68",
+        "use": "Pack thermal sensor, require bonded assembly"
+      },
+      "BQ24075RGTR": {
+        "url": "https://www.lcsc.com/product-image/C15464.html",
+        "orders": 1,
+        "usd": "1.029",
+        "use": "Logic power path IC only, carrier and TS circuit required"
+      },
+      "TMP390A2DRLR": {
+        "url": "https://www.digikey.com/en/products/detail/texas-instruments/TMP390A2DRLR/10434748",
+        "orders": 1,
+        "usd": "0.86",
+        "use": "Independent temperature cutout IC, no passives or fail-safe circuit included"
+      },
+      "Pololu 4012": {
+        "url": "https://www.pololu.com/product/4012",
+        "orders": 1,
+        "usd": "9.95",
+        "use": "Dedicated actuator boost, external isolation required"
+      },
+      "TPS259470LRPWR": {
+        "url": "https://www.digikey.com/en/products/detail/texas-instruments/TPS259470LRPWR/14124014",
+        "orders": 1,
+        "usd": "1.72",
+        "use": "Actuator branch protection IC only"
+      },
+      "XT30U-F": {
+        "url": "https://www.lcsc.com/product-image/C99102.html",
+        "orders": 5,
+        "usd": "0.2081",
+        "use": "Pack side, five-piece minimum"
+      },
+      "XT30U-M": {
+        "url": "https://www.lcsc.com/product-image/C99101.html",
+        "orders": 5,
+        "usd": "0.231",
+        "use": "Controller side, five-piece minimum"
+      },
+      "CAB-01-088-18AWG": {
+        "url": "https://electropeak.com/18awg-sillicone-wire-0-5m-black-0-5m-red",
+        "orders": 1,
+        "usd": "0.45",
+        "use": "Power pair, 0.5 m each color"
+      },
+      "INA226AIDGSR": {
+        "url": "https://www.digikey.com/en/products/detail/texas-instruments/INA226AIDGSR/2687236",
+        "orders": 1,
+        "usd": "3.19",
+        "use": "Cut tape, IC only. Use the listed 5 m\u03a9 shunt once on a rated carrier"
+      },
+      "ELC-10-009": {
+        "url": "https://electropeak.com/double-sided-universal-board-3x7cm",
+        "orders": 5,
+        "usd": "0.24",
+        "use": "Five signal boards shared by IR, station and accessories"
+      },
+      "ELC-09-024": {
+        "url": "https://electropeak.com/catalog/product/view/id/6970/s/sot23-3-to-dip-3-pin-adapter-breakout-board/category/241/",
+        "orders": 50,
+        "usd": "0.02",
+        "use": "SOT-23 adapters, minimum lot shared by dock and accessories"
+      },
+      "Pololu 2491": {
+        "url": "https://www.pololu.com/product/2491/specs",
+        "orders": 1,
+        "usd": "3.55",
+        "use": "Four terminals for two emitters, radar and regulator"
+      },
+      "CAB-01-088-20AWG": {
+        "url": "https://electropeak.com/20awg-sillicone-wire-0-5m-black-0-5m-red",
+        "orders": 1,
+        "usd": "0.27",
+        "use": "0.5 m each color for dock, emitters and station. Check cut lengths"
+      },
+      "FIT0343": {
+        "url": "https://www.dfrobot.com/product-1026.html",
+        "orders": 1,
+        "usd": "0.60",
+        "use": "50 cable ties. Separate strain retention required"
+      },
+      "CF14JT1K00": {
+        "url": "https://www.digikey.com/en/products/detail/stackpole-electronics-inc/CF14JT1K00/1741314",
+        "orders": 2,
+        "usd": "0.10",
+        "use": "Two IR gates"
+      },
+      "CF14JT220R": {
+        "url": "https://www.digikey.com/en/products/detail/stackpole-electronics-inc/CF14JT220R/1741346",
+        "orders": 10,
+        "usd": "0.027",
+        "use": "Haptic, IR emitter and receiver circuits",
+        "replaces": "gate_r"
+      },
+      "CF14JT10K0": {
+        "url": "https://www.digikey.com/en/products/detail/stackpole-electronics-inc/CF14JT10K0/1741265",
+        "orders": 20,
+        "usd": "0.027",
+        "use": "Twelve existing biases, four IR and four RGB",
+        "replaces": "bias_10k"
+      },
+      "CC0805KRX7R9BB104": {
+        "url": "https://www.lcsc.com/product-image/C49678.html",
+        "orders": 50,
+        "usd": "0.0166",
+        "use": "LCSC C49678 lot for existing bypasses, both receivers and radar",
+        "replaces": "bypass_100nf"
+      },
+      "PRT-17912": {
+        "url": "https://www.sparkfun.com/flexible-qwiic-cable-breadboard-jumper-4-pin.html",
+        "orders": 1,
+        "usd": "1.95",
+        "use": "BME688 lead if absent from kit"
+      },
+      "MFR-25FTE52-47K": {
+        "url": "https://www.digikey.com/en/products/detail/yageo/MFR-25FTE52-47K/9140226",
+        "orders": 2,
+        "usd": "0.10",
+        "use": "One test divider per belly and jaw channel. Check contact area"
+      },
+      "MCP1700-3002E/TO": {
+        "url": "https://www.digikey.com/en/products/detail/microchip-technology/MCP1700-3002E-TO/651116",
+        "orders": 1,
+        "usd": "0.50",
+        "use": "Haptic 3 V supply, check stall load and heat"
+      },
+      "CL31B106KOHNNNE": {
+        "url": "https://www.digikey.com/en/products/detail/samsung-electro-mechanics/CL31B106KOHNNNE/3886740",
+        "orders": 3,
+        "usd": "0.26",
+        "use": "Amplifier plus regulator input and output",
+        "replaces": "amp_10uf"
+      },
+      "1551V4WH": {
+        "url": "https://www.digikey.com/en/products/detail/hammond-manufacturing/1551V4WH/9991609",
+        "orders": 1,
+        "usd": "3.62",
+        "use": "Vented case only. Requires board adapter, mounting hardware and RF review"
+      }
+    },
     "comparison_offers": {
       "fsr": {
         "vendor": "RobotShop",

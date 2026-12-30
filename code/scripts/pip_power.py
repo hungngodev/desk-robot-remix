@@ -98,6 +98,44 @@ def dock_headroom(plan, input_limit_a, *, capture, speech, out_v=4.7, efficiency
     return input_limit_a - 5 * load / (out_v * efficiency)
 
 
+def _spice_rows(netlist):
+    result = subprocess.run(
+        ["ngspice", "-n", "-b"], input=netlist, text=True, capture_output=True,
+        check=True, timeout=10,
+    )
+    return [line.split() for line in result.stdout.splitlines()
+            if line.strip() and line.split()[0].isdigit()]
+
+
+def split_rails(plan):
+    """Sensitivity only. Separate actuator boost after the protected pack and common shunt."""
+    logic_a = _logic_load(plan, capture=True, speech=True)
+    actuator_a = max(point.load_a for point in sweep(plan)) - logic_a
+    netlist = f"""Split rails under full load
+Vbat cell 0 3.3
+Vpath path 0 0
+Bcommon cell bus I=(V(cell)-V(bus))/V(path)
+Rlogic bus logic 65m
+Ract bus act 55m
+Bl logic 0 I=5*{logic_a}/(0.85*max(.5,V(logic)))
+Ba act 0 I=5*{actuator_a}/(0.85*max(.5,V(act)))
+.nodeset v(bus)=3 v(logic)=2.9 v(act)=2.9
+.options reltol=1e-9 abstol=1e-12 numdgt=9
+.dc Vpath 0.050 0.105 0.005
+.print dc v(bus) v(logic) v(act)
+.end
+"""
+    rows = _spice_rows(netlist)
+    for expected, row in zip(range(50, 106, 5), rows, strict=True):
+        _, path, bus, logic, actuator = map(float, row)
+        supply = (3.30 - bus) / path
+        branch = (bus - logic) / 0.065 + (bus - actuator) / 0.055
+        if (not math.isclose(path * 1000, expected) or min(logic, actuator) <= 3.30 / 2
+                or not math.isclose(supply, branch, abs_tol=1e-4)):
+            raise ValueError(f"Unexpected split-supply operating point: {row}")
+        yield expected, bus, logic, actuator, supply
+
+
 def verify_spice(points: list[Point]) -> int:
     """Compare all roots against an independent constant-power ngspice operating point."""
     checked = 0
@@ -115,12 +153,7 @@ Breg rail 0 I=5*({expected[0].load_a}+2*V(hold))/({eff}*max(.5,V(rail)))
 .print dc v(rail) i(Vbat)
 .end
 """
-        result = subprocess.run(
-            ["ngspice", "-n", "-b"], input=netlist, text=True, capture_output=True,
-            check=True, timeout=10,
-        )
-        rows = [line.split() for line in result.stdout.splitlines()
-                if line.strip() and line.split()[0].isdigit()]
+        rows = _spice_rows(netlist)
         for row, p in zip(rows, expected, strict=True):
             _, hold, rail, current = map(float, row)
             if not (math.isclose(hold, p.hold_a, abs_tol=1e-6)
@@ -179,4 +212,8 @@ if __name__ == "__main__":
     plan = json.loads(PLAN.read_text())
     report_mobile(plan)
     report_dock(plan)
+    if shutil.which("ngspice"):
+        print("Split supply at 3.30 V and 85%: common mΩ, bus V, logic V, actuator V, pack A")
+        for row in split_rails(plan):
+            print("%d %.3f %.3f %.3f %.3f" % row)
     print("Demand model only. Portable power and charging remain on HOLD.")
