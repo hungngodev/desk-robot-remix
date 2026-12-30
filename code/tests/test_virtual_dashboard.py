@@ -30,7 +30,7 @@ const elements = new Map();
 const permissionPosts = [];
 const turnPosts = [];
 const logs = [], authors = [], details = [];
-let advancePreview;
+let advancePreview, refreshFace;
 const tick = () => new Promise(setImmediate);
 let enabled = true;
 const hardware = scenario === 'hardware';
@@ -45,7 +45,7 @@ function element(id) {
   if (!elements.has(id)) {
     elements.set(id, {
       textContent: id === 'camBtn' ? 'Camera' : 'Mac mic',
-      style: {}, value: '', disabled: false, setAttribute() {},
+      style: {}, value: '', disabled: false, setAttribute(k, v) { this[k] = v; },
       prepend(div) {
         if (id !== 'log') return;
         const [author, text, detail] = div.children;
@@ -72,7 +72,7 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
   clearInterval() { advancePreview = undefined; },
   navigator: {language: 'en-US'},
   window: {
-    setTimeout() {}, addEventListener() {},
+    setTimeout(fn, ms) { if (ms === 300) refreshFace = fn; }, addEventListener() {},
   },
   crypto: {randomUUID: () => 'fixture'},
   async fetch(url, options) {
@@ -162,6 +162,30 @@ const click = id => element(id).onclick({currentTarget: element(id)});
   }
   if (scenario === 'cue_replay') {
     const scrub = element('scrubPreview');
+    const eye = element('eyeL'), phase = element('previewPhase'), led = element('previewLed');
+    const face = () => [eye.x, eye.height, eye.style.fill, led.style.background,
+                        phase.textContent, scrub.value];
+    async function stable() {
+      const before = face();
+      await refreshFace();
+      assert.deepEqual(face(), before);
+    }
+    const live = [eye.x, eye.height, eye.style.fill, '', 'Live face', '0'];
+    assert.equal(eye.height, '44');
+    scrub.value = '50'; scrub.oninput({target: scrub});
+    click('playPreview'); advancePreview();
+    assert.equal(eye.height, '30');
+    await stable();
+    click('pausePreview'); await stable();
+    scrub.value = '35'; scrub.oninput({target: scrub});
+    assert.equal(eye.height, '6');
+    await stable();
+    click('interruptPreview');
+    assert.equal(eye.style.fill, '#58a6ff');
+    await stable();
+    click('livePreview');
+    assert.deepEqual(face(), live);
+    assert.equal(turnPosts.length, 0);
     scrub.value = '90'; scrub.oninput({target: scrub});
     click('playPreview'); advancePreview();
     click('pausePreview'); assert.equal(advancePreview, undefined);
@@ -169,6 +193,7 @@ const click = id => element(id).onclick({currentTarget: element(id)});
     click('playPreview'); advancePreview();
     assert.equal(scrub.value, '100');
     advancePreview(); assert.equal(advancePreview, undefined);
+    assert.deepEqual(face(), live);
     click('playPreview'); advancePreview();
     assert.equal(scrub.value, '5');
     assert.match(element('previewPhase').textContent, /glance/);
@@ -509,7 +534,7 @@ function element(id) {
   return elements.get(id);
 }
 const ctx = vm.createContext({
-  document:{getElementById:element}, setEyes(){},
+  document:{getElementById:element}, previewPct:null, setEyes(){},
   fresh, failed, recovered, failedState, recoveredState, logs, pending,
   crypto:{randomUUID(){return 'local-fixture'}},
   async refresh(){}, async refreshStatus(){}, addLog(who,text,meta){logs.push([who,text,meta])},

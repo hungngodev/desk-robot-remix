@@ -359,9 +359,10 @@ def _render_ui_html(
     <button id="playPreview" type="button">Play</button>
     <button id="pausePreview" type="button">Pause</button>
     <button id="interruptPreview" type="button">Interrupt</button>
-    <span id="previewPhase" class="pill">phase: rest (0%)</span>
+    <button id="livePreview" type="button">Return to live</button>
+    <span id="previewPhase" class="pill">Live face</span>
   </div>
-  <input id="scrubPreview" type="range" min="0" max="100" value="0">
+  <input id="scrubPreview" type="range" min="0" max="100" value="0" aria-label="Cue preview">
 </section>
 
 <section class="card" style="margin-top:14px">
@@ -395,7 +396,7 @@ def _render_ui_html(
   const led = document.getElementById('previewLed');
   let curState = {{}};
   let previewTimer = null;
-  let previewPct = 0;
+  let previewPct = null;
 
   function setEyes(mood, dx = 0, blink = false) {{
     const h = blink ? 6 : mood === 'happy' ? 30 : mood === 'surprised' ? 56
@@ -435,7 +436,7 @@ def _render_ui_html(
   function renderState(st) {{
     curState = st || {{}};
     renderResume(st.pet_enabled, st.pet_generation);
-    setEyes(st.face || 'neutral');
+    if (previewPct === null) setEyes(st.face || 'neutral');
     document.getElementById('faceLabel').textContent = `face: ${{st.face || 'neutral'}}`;
     document.getElementById('targetLabel').textContent = `target: ${{st.active_target || 'none'}}`;
     document.getElementById('jobLabel').textContent = `job: ${{st.job_state || 'idle'}}`;
@@ -529,12 +530,7 @@ def _render_ui_html(
     if (id !== refreshId) return;
     if (!state.media.camera_available || state.media.source !== 'webcam'
         || state.media.source_epoch !== curState.media?.source_epoch) stopCamera();
-    if (!previewTimer) renderState(state);
-    else {{
-      curState = state;
-      renderResume(state.pet_enabled, state.pet_generation);
-      updateCameraCapture();
-    }}
+    renderState(state);
     return state;
   }}
 
@@ -730,18 +726,30 @@ def _render_ui_html(
   document.getElementById('scrubPreview').addEventListener('input', (ev) =>
     applyPreview(Number(ev.target.value)));
   document.getElementById('playPreview').addEventListener('click', () => {{
-    if (previewPct === 100) applyPreview(0);
+    if (previewPct === null || previewPct === 100) applyPreview(0);
     if (previewTimer) return;
     previewTimer = setInterval(() => {{
-      if (previewPct >= 100) {{ clearInterval(previewTimer); previewTimer = null; return; }}
-      applyPreview(previewPct + 5);
+      if (previewPct >= 100) showLiveFace();
+      else applyPreview(previewPct + 5);
     }}, 80);
   }});
-  document.getElementById('pausePreview').addEventListener('click', () => {{
-    if (previewTimer) {{ clearInterval(previewTimer); previewTimer = null; }}
-  }});
+  function pausePreview() {{
+    clearInterval(previewTimer);
+    previewTimer = null;
+  }}
+  function showLiveFace() {{
+    pausePreview();
+    previewPct = null;
+    setEyes(curState.face || 'neutral');
+    led.style.background = '';
+    document.getElementById('scrubPreview').value = '0';
+    document.getElementById('previewPhase').textContent = 'Live face';
+  }}
+  document.getElementById('livePreview').addEventListener('click', showLiveFace);
+  document.getElementById('pausePreview').addEventListener('click', pausePreview);
   document.getElementById('interruptPreview').addEventListener('click', () => {{
-    if (previewTimer) {{ clearInterval(previewTimer); previewTimer = null; }}
+    pausePreview();
+    previewPct ??= 0;
     setEyes('listening', 0, false);
     led.style.background = '#58a6ff';
     document.getElementById('previewPhase').textContent = 'phase: listening (interrupted)';
