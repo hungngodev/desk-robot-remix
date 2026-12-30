@@ -477,22 +477,30 @@ async def test_timer_reply_fills_only_missing_create_details(settings, arguments
         await pet.close()
 
 
-@pytest.mark.parametrize("case", ["unconfirmed", "unrelated", "no-call", "unrelated-speech"])
+@pytest.mark.parametrize("case", [
+    "unconfirmed", "unrelated", "no-call", "unrelated-speech", "implicit", "refused",
+])
 async def test_duration_alone_cannot_promise_a_reminder(settings, case):
     rid = settings.robots[0].id
     store = MemoryStore(settings.memory_dir, [r.id for r in settings.robots])
     speaker = SimulatedSpeaker(confirm_playback=case != "unconfirmed")
     claim = "Okay, I'll remind you in five minutes."
+    if case in ("implicit", "refused"):
+        claim = "I’ll let you know in five minutes."
     other = "Five minutes sounds like a good break."
     sequence = [BrainDecision(action="speak", text="How long?")]
     words = ["Hey Pip, remind me in a bit to stir the tea."]
-    if case != "unconfirmed":
+    if case in ("unrelated", "unrelated-speech"):
         sequence.append(BrainDecision(action="speak", text="The sky is usually blue."))
         words.append("What color is the sky on a clear day?")
     if case in ("unconfirmed", "unrelated"):
         sequence.append(BrainDecision(action="tool", tool_calls=(
             ToolCall("bad", "remind", {"op": "create", "message": "Tea."}),
             ToolCall("guess", "remind", {"trigger_query": "tea", "message": "Tea."}),
+        )))
+    if case == "refused":
+        sequence.append(BrainDecision(action="tool", tool_calls=(
+            ToolCall("private", "remind", {"op": "create", "bystander_present": True}),
         )))
     words.append("In five minutes.")
     sequence.append(BrainDecision(

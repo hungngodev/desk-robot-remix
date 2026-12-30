@@ -2027,7 +2027,8 @@ def _project_current_aux_summaries(
 
 _TIMER_ANSWER_WINDOW_S = 60.0
 _TIMER_PROMISE = re.compile(
-    r"\b(?:i(?:['’]ll| will|['’]m going to) (?:remind|notify|alert|ping) you"
+    r"\b(?:i(?:['’]ll| will|['’]m going to) "
+    r"(?:(?:remind|notify|alert|ping) you|let you know (?:in|when|after))"
     r"|(?:i(?:['’]ve| have)? |i(?:['’]ll| will) )(?:set|save[ds]?|schedule[ds]?|create[ds]?) "
     r"(?:a |the |your )?(?:timer|reminder|alarm)"
     r"|(?:timer|reminder|alarm)(?: is| has been| was|['’]s)? (?:set|saved|scheduled|created))\b",
