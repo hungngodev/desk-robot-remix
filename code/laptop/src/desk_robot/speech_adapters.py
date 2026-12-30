@@ -160,6 +160,21 @@ _SPEAK_RESPONSE = {
 }
 
 
+def _private_end(text: str, generation: int) -> BrainDecision:
+    if not text:
+        return BrainDecision(
+            action="silence", turn_generation=generation, silence_reason="empty_model_response",
+        )
+    try:
+        value = json.loads(text, object_pairs_hook=unique_json_pairs)
+    except (ValueError, RecursionError):
+        value = None
+    return BrainDecision(
+        action="silence", turn_generation=generation,
+        silence_reason="model_chose_silence" if value == {"action": "silence"} else "private_draft",
+    )
+
+
 def _spoken_invitation(calls: list) -> str | None:
     if len(calls) != 1 or not isinstance(calls[0], Mapping):
         return None
@@ -543,7 +558,7 @@ class OllamaChat:
             output = (
                 "This is a private activity, not an incoming message. Work with your tools on "
                 "what interests you, including projects of your own. For public speech call "
-                "speak. Plain text stays private. "
+                'speak. Plain text stays private. To finish quietly return {"action":"silence"}. '
             )
         elif not free_time:
             output += (
@@ -587,10 +602,7 @@ class OllamaChat:
                     "use update_project with its project_id and expected_revision."
                 )
             if private_activity and payload.get("tool_results"):
-                public_policy += (
-                    " Use the results already obtained. You can finish quietly with "
-                    '{"action":"silence"} or call speak if you want to share something.'
-                )
+                public_policy += " Use the results already obtained."
         messages: list[dict] = []
         if local:
             messages.append({"role": "system", "content": " ".join([*system_parts, public_policy])})
@@ -699,7 +711,8 @@ class OllamaChat:
                 return BrainDecision(
                     action="speak", text=invitation, turn_generation=turn_generation,
                 )
-            # Free-time drafts are private even when they resemble a public decision.
+            if not raw_tool_calls and raw_content_obj is not None:
+                return _private_end(raw_content, turn_generation)
             raw_content = ""
         native_calls = self._parse_native_tool_calls(
             raw_tool_calls, allowed, turn_generation,

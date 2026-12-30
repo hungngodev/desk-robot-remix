@@ -557,6 +557,9 @@ class BrainDecision:
     active_target: str | None = None
     turn_generation: int = 0
     tool_results: tuple[dict[str, object], ...] = ()
+    silence_reason: Literal[
+        "model_chose_silence", "private_draft", "empty_model_response",
+    ] = "model_chose_silence"
 
 
 def redact_context_for_endpoint(

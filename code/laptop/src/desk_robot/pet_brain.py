@@ -45,6 +45,7 @@ from .operations import OperationError
 from .pet_proactive import (
     NoFreshProactiveEvidence,
     UnreachableProactiveAux,
+    record_non_speak_decision,
     unavailable_proactive_aux,
 )
 from .proactive_brain import (
@@ -3395,9 +3396,9 @@ async def run_brain_turn(
                     state.last_activity_decision = "defer"
                 return await _silence("proactive_tool_loop_rejected", action="tool")
             if decision.action != "speak":
-                host._record_non_speak_decision(
+                record_non_speak_decision(
                     state,
-                    action=decision.action,
+                    decision=decision,
                     scheduled_activity=proactive.scheduled_activity,
                     context_permitted=_model_context_permitted(),
                 )

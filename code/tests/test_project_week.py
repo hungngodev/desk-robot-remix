@@ -146,7 +146,7 @@ def _response_kind(message):
         parsed = json.loads(text)
     except json.JSONDecodeError:
         return "text"
-    if isinstance(parsed, dict) and parsed.get("action") == "silence":
+    if parsed == {"action": "silence"}:
         return "explicit_silence"
     return "structured"
 
@@ -263,10 +263,16 @@ async def _week(
                         progress.append(day)
                 if not text and writes and state.last_activity_decision == "silence":
                     private_work.append(day)
-                if state.last_initiative_suppression == "model_chose_silence":
-                    if responses[-1:] == ["empty"]:
+                if state.last_activity_decision == "silence" and not receipts:
+                    kind = responses[-1]
+                    expected = {
+                        "explicit_silence": "model_chose_silence",
+                        "empty": "empty_model_response",
+                    }.get(kind, "private_draft")
+                    assert state.last_initiative_suppression == expected
+                    if kind == "empty":
                         empty.append(day)
-                    elif not receipts and responses[-1:] == ["explicit_silence"]:
+                    elif kind == "explicit_silence":
                         idle.append(day)
                 print(json.dumps({
                     "projects": [(p["title"], p["revision"], p["state"]) for p in current],
@@ -468,7 +474,11 @@ async def test_private_work_stays_private_after_two_tool_rounds(tmp_path, monkey
         return _say(json.dumps({"action": action, "text": "Private notes."}))
 
     async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
-        await _opportunity(rt)
+        state = await _opportunity(rt)
+        if ending != "speech":
+            assert state.last_initiative_suppression == "private_draft"
+            assert state.activity_silences == 0
+            assert "Private notes" not in str(rt.memory.list_outcomes(_ROBOT))
         expected = [(_ROBOT, "Try a puzzle?")] if ending == "speech" else []
         assert rt.conversation.speaker.spoken == expected
         assert len(await projects()) == 1

@@ -24,6 +24,7 @@ from .brain_arbiter import (
 from .brain_context import repeated_spontaneous_line
 from .config import Settings
 from .json_strict import is_nonnegative_finite_number
+from .proactive_brain import BrainDecision
 from .sensor_event_contract import (
     aux_claim_quantity,
     aux_quantity_timing,
@@ -249,24 +250,26 @@ def build_proactive_claim_grant(
 def record_non_speak_decision(
     state: ProactiveStateView,
     *,
-    action: str,
+    decision: BrainDecision,
     scheduled_activity: bool,
     context_permitted: bool,
 ) -> None:
     """Record suppression/activity telemetry for a non-speaking decision."""
     state.suppressed += 1
+    action = decision.action
     if action == "silence" and not context_permitted:
         state.last_initiative_suppression = "model_context_superseded"
         if scheduled_activity:
             state.last_activity_decision = "defer"
         return
     state.last_initiative_suppression = (
-        "model_chose_silence" if action == "silence"
+        decision.silence_reason if action == "silence"
         else "proactive_tool_loop_rejected"
     )
     if scheduled_activity:
         if action == "silence":
-            state.activity_silences += 1
+            if decision.silence_reason == "model_chose_silence":
+                state.activity_silences += 1
             state.last_activity_decision = "silence"
         else:
             state.last_activity_decision = "defer"

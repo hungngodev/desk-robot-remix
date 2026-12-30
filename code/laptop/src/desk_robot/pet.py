@@ -180,9 +180,6 @@ from .pet_proactive import (
     proactive_precheck_reason as _proactive_precheck,
 )
 from .pet_proactive import (
-    record_non_speak_decision as _proactive_record_non_speak,
-)
-from .pet_proactive import (
     validate_proactive_candidate_before_tts as _proactive_validate_candidate,
 )
 from .proactive_brain import (
@@ -4672,19 +4669,6 @@ class PetController:
                 await selected_cue()
         else:
             await selected_cue()
-
-    def _record_non_speak_decision(
-        self,
-        state: PetState,
-        *,
-        action: str,
-        scheduled_activity: bool,
-        context_permitted: bool,
-    ) -> None:
-        _proactive_record_non_speak(
-            state, action=action, scheduled_activity=scheduled_activity,
-            context_permitted=context_permitted,
-        )
 
     def _capture_proactive_grants(
         self,
