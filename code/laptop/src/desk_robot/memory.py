@@ -268,6 +268,12 @@ def _project_title_key(title: str) -> str:
 class ProjectRevisionConflict(RuntimeError):
     """Optimistic concurrency conflict on a long-term pet project revision."""
 
+    reason = "project_revision_conflict"
+
+
+class ProjectRetired(ProjectRevisionConflict):
+    reason = "project_retired"
+
 
 StandingIntentState = Literal[
     "armed", "claimed", "delivered", "ambiguous", "canceled", "expired"
@@ -4323,7 +4329,7 @@ class MemoryStore:
             if exists is None:
                 raise KeyError(f"Project not found: {project_id}")
             if str(exists[1]) == "retired":
-                raise ProjectRevisionConflict("Project is retired and cannot be modified")
+                raise ProjectRetired("Project is retired and cannot be modified")
             if int(exists[0]) != expected_revision:
                 raise ProjectRevisionConflict(
                     f"Project revision conflict: expected {expected_revision}, got {exists[0]}"

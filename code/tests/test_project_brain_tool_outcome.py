@@ -98,6 +98,14 @@ async def test_project_update_and_pause_receipts_are_truthful_to_next_planner(
         assert "data" not in receipt
         assert planner_inputs[1]["privacy_fenced"] is True
 
+    if remote:
+        assert "project_result" not in receipt
+    else:
+        assert receipt["project_result"] == {
+            "missing": "project_not_found_for_robot", "foreign": "project_not_found_for_robot",
+            "stale": "project_revision_conflict", "retired": "project_retired",
+            "success": "project_updated",
+        }[case]
     if case == "success":
         assert after.revision == before.revision + 1
         assert after.summary == mutation["summary"]

@@ -277,6 +277,8 @@ async def _week(
                 print(json.dumps({
                     "projects": [(p["title"], p["revision"], p["state"]) for p in current],
                     "tools": [(r["name"], r["ok"]) for r in receipts],
+                    "project_results": [r["project_result"] for r in receipts
+                                        if "project_result" in r],
                     "proposals": [p["next_experiment"] for p in current if p["id"] in writes],
                     "day": day, "model": settings.model_name, "requests": len(prompts),
                     "seconds": round(elapsed, 2), "decision": state.last_activity_decision,
@@ -403,6 +405,50 @@ async def test_autonomous_project_week(tmp_path, monkeypatch, origin):
     assert game["state"] == "active" and game["revision"] == 4
     assert game["summary"] == "Propose a harder variation."
     assert "too easy" in game["last_verified_step"]
+
+
+@pytest.mark.parametrize("case", ["paused", "invalid", "existing", "corrected"])
+async def test_private_save_needs_its_own_receipt(tmp_path, monkeypatch, case):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    title = "Block game"
+    outcomes = []
+
+    def model(request):
+        context = json.loads(json.loads(request.content)["messages"][1]["content"])
+        receipts = context.get("tool_results", [])
+        if not receipts:
+            op = "save" if case in ("invalid", "corrected") else "promote_project"
+            return _native_project_calls([{"op": op, "title": title, "summary": "Try red."}])
+        outcomes.append(receipts[-1]["project_result"])
+        if case == "corrected" and len(receipts) == 1:
+            return httpx.Response(200, json={"message": {"tool_calls": [{
+                "id": "retry", "function": {
+                    "name": "idea", "arguments": {"op": "promote_project", "title": title},
+                },
+            }]}})
+        return _invite("Saved. Let's play!")
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
+        if case in ("paused", "existing"):
+            game = rt.memory.create_project(_ROBOT, title, "Try blue.")
+            if case == "paused":
+                rt.memory.update_project(_ROBOT, game.id, game.revision, state="paused")
+        before = await projects()
+        state = await _opportunity(rt)
+        if case == "corrected":
+            assert outcomes == ["project_invalid_arguments", "project_created"]
+            assert len(await projects()) == 1
+            assert state.last_activity_decision == "speak"
+        else:
+            expected = {
+                "paused": "project_paused", "invalid": "project_invalid_arguments",
+                "existing": "project_existing",
+            }[case]
+            assert outcomes == [expected]
+            assert state.last_initiative_suppression == expected
+            assert await projects() == before
+            assert not rt.conversation.speaker.spoken
 
 
 async def test_no_owner_week_separates_private_work_and_speech(tmp_path, monkeypatch, capsys):

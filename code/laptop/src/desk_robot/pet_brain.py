@@ -973,8 +973,8 @@ def _record_project_saves(
 ) -> None:
     """Bind each promotion to its own receipt, including a corrected retry."""
     receipts = {
-        r.call_id: r for r in results if r.name == "idea" and r.ok and r.data.get("project_id")
-        and "created" in r.data
+        r.call_id: r for r in results
+        if r.name == "idea" and r.error != "duplicate_call_id"
     }
     for call in calls:
         if call.name != "idea" or not requests_project_creation(call.arguments):
@@ -984,7 +984,8 @@ def _record_project_saves(
         args = call.arguments
         request = (str(args.get("idea_id") or "").strip(), str(args.get("title") or "").strip())
         receipt = receipts.pop(call.call_id, None)
-        if saves.get(request) is None or (receipt and receipt.data.get("created") is True):
+        prior = saves.get(request)
+        if prior is None or not prior.ok or (receipt and receipt.data.get("created") is True):
             saves[request] = receipt
 
 
@@ -3203,6 +3204,8 @@ async def run_brain_turn(
                 if res.error:
                     entry["error"] = "local_tool_error" if hide_data else res.error
                 if not hide_data:
+                    if res.project_result:
+                        entry["project_result"] = res.project_result
                     entry["data"] = dict(res.data)
                     if (
                         res.name == "inspect"
@@ -3296,14 +3299,18 @@ async def run_brain_turn(
             }
             if len(created) < len(project_saves):
                 if proactive is not None:
-                    state.suppress_initiative("unconfirmed_project_save")
-                    return await _silence("unconfirmed_project_save", action="tool")
+                    reason = next((
+                        r.project_result for r in project_saves.values()
+                        if r and r.project_result and r.project_result != "project_created"
+                    ), "unconfirmed_project_save")
+                    state.suppress_initiative(reason)
+                    return await _silence(reason, action="tool")
                 if created:
                     speak_text = (
                         "One project was created." if len(created) == 1
                         else f"{len(created)} projects were created."
                     )
-                elif all(project_saves.values()):
+                elif all(r and r.ok for r in project_saves.values()):
                     speak_text = "No new project was created."
                 else:
                     speak_text = "I couldn't verify that the project was saved."

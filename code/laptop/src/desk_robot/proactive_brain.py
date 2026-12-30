@@ -27,6 +27,7 @@ from .json_strict import is_nonnegative_finite_number
 from .memory import (
     FICTIONAL_MEMORY_KINDS,
     MemoryStore,
+    ProjectRevisionConflict,
     match_curated_fact,
     voice_recall_local_window,
     voice_recall_scope,
@@ -391,6 +392,7 @@ class ToolResult:
     verified_charging: bool = False
     pickup_authorized: bool = False
     status: ToolResultStatus = "observed"
+    project_result: str | None = None
 
 
 def _validate_schema_value(key: str, value: object, spec: Mapping[str, object]) -> None:
@@ -462,6 +464,23 @@ def requests_project_creation(arguments: Mapping[str, object]) -> bool:
     return op == "promote_project" or (
         op == "save" and any(arguments.get(key) not in (None, "") for key in fields)
     )
+
+
+def _project_write(call: ToolCall) -> bool:
+    return call.name == "idea" and (
+        requests_project_creation(call.arguments)
+        or call.arguments.get("op") in ("update_project", "pause_project", "retire_project")
+    )
+
+
+def _project_effect(data: Mapping[str, object]) -> str:
+    if data.get("project_id"):
+        if data.get("created") is False:
+            return "project_existing"
+        for effect in ("created", "updated", "retired"):
+            if data.get(effect) is True:
+                return f"project_{effect}"
+    return "unconfirmed_project_save"
 
 
 def validate_tool_arguments(
@@ -848,6 +867,9 @@ class ActiveToolRegistry:
                 turn_generation=call.turn_generation,
                 ok=False,
                 error=f"invalid_arguments:{exc}"[:160],
+                project_result=(
+                    "project_invalid_arguments" if _project_write(call) else None
+                ),
                 local_only=local_only,
                 status="refused",
             )
@@ -874,6 +896,15 @@ class ActiveToolRegistry:
             raise
         except Exception as exc:
             err_msg = str(exc)[:160]
+            reason = None
+            if _project_write(call):
+                if isinstance(exc, ProjectRevisionConflict):
+                    reason = exc.reason
+                elif err_msg in {"project_paused", "project_not_found_for_robot",
+                                 "project_observation_unavailable"}:
+                    reason = err_msg
+                else:
+                    reason = "project_write_failed"
             err_status: ToolResultStatus = (
                 "canceled" if "superseded" in err_msg else "failed"
             )
@@ -883,6 +914,7 @@ class ActiveToolRegistry:
                 turn_generation=call.turn_generation,
                 ok=False,
                 error=err_msg,
+                project_result=reason,
                 local_only=local_only,
                 status=err_status,
             )
@@ -908,6 +940,7 @@ class ActiveToolRegistry:
             verified_charging=False,
             pickup_authorized=False,
             status=result_status,
+            project_result=_project_effect(data) if _project_write(call) else None,
         )
 
     async def execute_batch(
