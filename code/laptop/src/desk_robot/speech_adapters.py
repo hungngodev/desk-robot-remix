@@ -762,6 +762,8 @@ class OllamaChat:
         if raw_content_obj is None:
             raise ModelDecisionError("Invalid model decision message content")
         if not raw_content:
+            if free_time:
+                return _private_end(raw_content, turn_generation)
             return BrainDecision(
                 action="silence",
                 active_target=None,
@@ -812,6 +814,17 @@ class OllamaChat:
         if raw_text is not None and not isinstance(raw_text, str):
             raise ModelDecisionError("Invalid model decision text")
         text = (raw_text or "").strip()[:400]
+        # A fallback for an incomplete reply is never a voluntary idle decision.
+        if free_time and (
+            "action" not in parsed
+            or (action == "silence" and (text or calls))
+            or (action == "speak" and not text)
+            or (action == "tool" and not calls)
+        ):
+            return BrainDecision(
+                action="silence", turn_generation=turn_generation,
+                silence_reason="invalid_speech_response",
+            )
         if action == "tool" and not calls:
             action = "speak" if text else "silence"
         return BrainDecision(

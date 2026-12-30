@@ -19,7 +19,7 @@ from desk_robot.config import load_settings
 from desk_robot.object_detector import select_unique_detection
 from desk_robot.speech_adapters import runtime_http_client
 from PIL import Image
-from test_phase7_virtual_sessions import _set_env_tokens
+from test_phase7_virtual_sessions import _make_settings, _set_env_tokens
 from test_project_brain_tool_outcome import (
     _authorized_project_session,
     _native_project_calls,
@@ -95,6 +95,37 @@ async def test_bad_invitation_defers_without_poisoning_next_turn(tmp_path, monke
         assert state.last_activity_decision == "speak"
         assert state.last_initiative_suppression is None
         assert rt.conversation.speaker.spoken == [(_ROBOT, "Try a puzzle?")]
+
+
+@pytest.mark.parametrize("content,reason", [
+    ("", "empty_model_response"),
+    ("   ", "empty_model_response"),
+    ("{}", "invalid_speech_response"),
+    ('{"action":"tool","tool_calls":[]}', "invalid_speech_response"),
+    ('{"action":"speak","text":""}', "invalid_speech_response"),
+    ('{"action":"silence","text":"Draft"}', "invalid_speech_response"),
+    ('{"action":"silence","tool_calls":[{"name":"look"}]}', "invalid_speech_response"),
+    ('{"action":"tool","text":"Draft","tool_calls":[]}', "invalid_speech_response"),
+    ('{"action":"silence"}', "model_chose_silence"),
+    ('{"action":"silence","text":"","tool_calls":[]}', "model_chose_silence"),
+])
+async def test_local_openai_idle_silence_requires_a_choice(tmp_path, monkeypatch, content, reason):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = _make_settings(tmp_path)
+    settings.model_api_format = "openai"
+
+    def model(request):
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as client,
+        _project_app(settings, token, client) as (rt, _, _, projects),
+    ):
+        state = await _opportunity(rt)
+        assert state.last_initiative_suppression == reason
+        assert state.activity_silences == int(reason == "model_chose_silence")
+        assert not rt.conversation.speaker.spoken and not await projects()
 
 
 @pytest.mark.parametrize("choice", ["invite", "silent", "refocus"])
