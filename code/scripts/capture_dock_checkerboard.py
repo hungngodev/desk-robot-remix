@@ -221,9 +221,15 @@ async def main() -> None:
               file=sys.stderr, end="", flush=True)
         fd = sys.stdin.fileno()
         loop = asyncio.get_running_loop()
+
         def readable(waiter: asyncio.Future[None]) -> None:
             loop.remove_reader(fd)
-            waiter.set_result(None)
+            # SIGINT can cancel this waiter even between a done check and set_result.
+            try:
+                waiter.set_result(None)
+            except asyncio.InvalidStateError:
+                if not waiter.cancelled():
+                    raise
 
         blocking = os.get_blocking(fd)
         os.set_blocking(fd, False)
@@ -235,8 +241,7 @@ async def main() -> None:
                     ready = loop.create_future()
                     loop.add_reader(fd, readable, ready)
                     try:
-                        # SIGINT can cancel the waiter inside the readiness callback.
-                        await asyncio.shield(ready)
+                        await ready
                     finally:
                         loop.remove_reader(fd)
                     continue
