@@ -379,7 +379,8 @@ def _activity_prompt(request):
         assert call["function"]["name"] == messages[-1]["tool_name"] == "look"
         assert "tool_results" not in context
         result = json.loads(messages[-1]["content"])
-        result["target"] = call["function"]["arguments"]["focus"]
+        assert call["id"] == messages[-1]["tool_call_id"] == result["call_id"]
+        result["target"] = call["function"]["arguments"].get("focus")
         context["tool_results"] = [{
             "name": "look", "ok": True, "call_id": result["call_id"], "data": result,
         }]
@@ -416,9 +417,9 @@ async def test_idle_look_supports_only_its_observed_object(
     })
 
     def model(request):
-        context = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        context = _activity_prompt(request)
         if results := context.get("tool_results"):
-            assert results[-1]["ok"]
+            assert results[-1]["ok"] and results[-1]["data"]["captured"]
             if outcome == "retired":
                 rt.virtual_media.retire_desk_view(_ROBOT)
             if outcome == "consent_changed":
@@ -485,8 +486,11 @@ async def test_desk_claims_are_independent_of_tool_batching(
     def model(request):
         message = json.loads(request.content)["messages"][-1]
         if message["role"] == "tool":
-            assert owner and message["tool_name"] == "look"
-            if batches[0] == ["survey"]:
+            assert message["tool_name"] == "look"
+            if not owner:
+                observed = _activity_prompt(request)["tool_results"][0]["data"]["visible_matches"]
+                assert "blue key" in observed
+            elif batches[0] == ["survey"]:
                 assert "blue key" in message["content"] and "red tape" in message["content"]
             else:
                 assert message["content"].startswith("blue key.")
@@ -655,7 +659,11 @@ async def test_idle_investigation_can_start_a_project_after_two_reads(
         if len(tools) == 1:
             args = {"question": "What is here?"} if first == "question" else {"focus": "desk"}
         elif len(tools) == 2:
+            messages = json.loads(request.content)["messages"]
+            assert [m["role"] for m in messages] == ["system", "user", "assistant", "tool"]
+            assert messages[-2]["tool_calls"][0]["id"] == messages[-1]["tool_call_id"] == "read1"
             view = rows[-1]["data"]
+            assert "boxes" not in view and "received_at" not in view
             if first == "question":
                 assert sorted(view["visible_matches"]) == ["blue key", "red tape"]
             else:
@@ -1334,30 +1342,37 @@ def _observation_trace(first, receipts, previous, current):
 
 async def _week(
     directory: Path, monkeypatch: pytest.MonkeyPatch, transport, *, owner=True, character=_PLAYFUL,
-    mujoco=False,
+    mujoco=False, model=None, port=11434,
 ):
     """Owner corrections and state transitions go through authenticated routes."""
     token, _ = _set_env_tokens(monkeypatch)
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("Invalid local Ollama port")
+    endpoint = f"http://127.0.0.1:{port}"
     settings = load_settings(Path(__file__).parents[1] / "config/virtual-pet.toml", overrides={
         "memory_dir": directory / "memory", "trials_file": directory / "trials.csv",
         "virtual_world": "mujoco" if mujoco else "desk",
+        "model_endpoint_url": endpoint,
+        **({"model_name": model} if model else {}),
     })
     if (settings.mode, settings.virtual_interactive, settings.model_endpoint_url,
             settings.model_api_format, settings.model_api_key_env) != (
-        "simulation", True, "http://127.0.0.1:11434", "ollama", None,
+        "simulation", True, endpoint, "ollama", None,
     ):
         raise ValueError("Expected the virtual pet with local Ollama and no credentials")
     localtime = time.localtime
     now = 0.0
     monkeypatch.setattr(time, "time", lambda: now)
     monkeypatch.setattr(time, "localtime", lambda t=None: localtime(t if t is not None else now))
-    prompts, responses = [], []
+    prompts, responses, offered = [], [], []
 
     async def observe(request):
         if request.method != "POST":
             return
-        messages = json.loads(request.content)["messages"]
+        payload = json.loads(request.content)
+        messages = payload["messages"]
+        offered.append([t["function"]["name"] for t in payload.get("tools", [])])
         assert character in messages[0]["content"]
         prompts.append(_activity_prompt(request))
 
@@ -1369,6 +1384,8 @@ async def _week(
             return
         await response.aread()
         reply = response.json()
+        if transport is None and reply.get("model") != settings.model_name:
+            raise ValueError("Unexpected model in the local replay")
         message = reply.get("message", {})
         responses.append(_response_kind(message))
         print(json.dumps({
@@ -1427,6 +1444,7 @@ async def _week(
                     assert view["backend"] == "LabDesk"
                 prompts.clear()
                 responses.clear()
+                offered.clear()
                 start = time.monotonic()
                 state = await _opportunity(rt)
                 elapsed = time.monotonic() - start
@@ -1480,6 +1498,7 @@ async def _week(
                 print(json.dumps({
                     "projects": [(p["title"], p["revision"], p["state"]) for p in current],
                     "tools": [(r["name"], r["ok"]) for r in receipts],
+                    "available": offered,
                     "project_results": [r["project_result"] for r in receipts
                                         if "project_result" in r],
                     "proposals": [p["next_experiment"] for p in current if p["id"] in writes],
@@ -1916,7 +1935,10 @@ async def test_private_work_stays_private_after_two_tool_rounds(tmp_path, monkey
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--mujoco", action="store_true")
-    use_lab = parser.parse_args().mujoco
+    parser.add_argument("--model", help="Installed local Ollama model to compare")
+    parser.add_argument("--port", type=int, default=11434, help="Local Ollama port")
+    options = parser.parse_args()
+    use_lab = options.mujoco
     trials = [(False, _PLAYFUL), (True, _PLAYFUL)]
     if use_lab:
         trials.insert(1, (False, (
@@ -1927,4 +1949,5 @@ if __name__ == "__main__":
         with tempfile.TemporaryDirectory() as root, pytest.MonkeyPatch.context() as patch:
             asyncio.run(_week(
                 Path(root), patch, None, owner=owner, character=style, mujoco=use_lab,
+                model=options.model, port=options.port,
             ))

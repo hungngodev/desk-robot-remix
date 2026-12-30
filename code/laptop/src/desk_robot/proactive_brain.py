@@ -594,7 +594,7 @@ class ProjectWrites:
             args = call.arguments
             if requests_project_creation(args):
                 key = ("create", str(args.get("idea_id") or ""),
-                       str(args.get("title") or "").strip())
+                       str(args.get("title") or "").strip(), repr(args.get("look_call_id")))
             else:
                 # A corrected revision may repair the same edit, never a different field
                 # or value. Keep refused (possibly non-scalar) inputs safe to compare.

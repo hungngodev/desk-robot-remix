@@ -568,6 +568,32 @@ async def test_rootless_project_creation_receipts_keep_source_identity_truthful(
         assert await projects() == [other] and await projects("robot-02") == [peer]
 
 
+async def test_plain_creation_cannot_repair_a_rejected_sighting(tmp_path, monkeypatch):
+    token, _ = _set_env_tokens(monkeypatch)
+    proposal = {"op": "promote_project", "title": "Keys"}
+    claim = "I saved the sighting."
+
+    def model(request):
+        context = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        rows = context.get("tool_results", [])
+        if not rows:
+            return _native_project_calls([{**proposal, "look_call_id": "missing"}])
+        if len(rows) == 1:
+            assert rows[0]["project_result"] == "project_observation_unavailable"
+            return _native_project_calls([proposal], prefix="plain")
+        assert rows[1]["project_result"] == "project_created"
+        return httpx.Response(200, json={"message": {"content": json.dumps({
+            "action": "speak", "text": claim,
+        })}})
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, ask, projects):
+        result = await ask("missing-view", "Save the project with what you saw.")
+        project, = await projects()
+        assert project["observation_event_id"] is None
+        assert "couldn't verify" in result["text"] and claim not in result["text"]
+        assert rt.conversation.speaker.spoken == [("robot-01", result["text"])]
+
+
 @pytest.mark.parametrize("case", ["mixed", "retry", "temporary", "missing_root"])
 async def test_temporary_idea_cannot_confirm_a_continuing_project(tmp_path, monkeypatch, case):
     token, _ = _set_env_tokens(monkeypatch)

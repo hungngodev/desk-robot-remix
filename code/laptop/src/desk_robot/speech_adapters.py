@@ -226,16 +226,23 @@ def _desk_look_exchange(
         return None
     matches = data.get("visible_matches")
     if private_activity:
-        if not row.get("record_for_project") or data.get("source") != "virtual_desk":
+        if data.get("source") != "virtual_desk" or not isinstance(matches, list):
             return None
-        call = {"name": "look", "arguments": {"view": "virtual_desk", "focus": data["target"]}}
-        receipt = {
-            "visible_matches": matches, "call_id": row["call_id"], "captured": data["captured"],
-            "optional_idea_arguments_to_record_this_observation": row["record_for_project"],
-        }
+        call_id = row["call_id"]
+        arguments = {"view": "virtual_desk"}
+        if data.get("target"):
+            arguments["focus"] = data["target"]
+        call = {"id": call_id, "function": {"name": "look", "arguments": arguments}}
+        receipt = {key: data[key] for key in (
+            "captured", "source", "visible_matches", "reason", "scene_labels", "detected",
+        ) if key in data}
+        receipt["call_id"] = call_id
+        if offer := row.get("record_for_project"):
+            receipt["optional_idea_arguments_to_record_this_observation"] = offer
         return (
-            {"role": "assistant", "content": "", "tool_calls": [{"function": call}]},
-            {"role": "tool", "tool_name": "look", "content": json.dumps(receipt)},
+            {"role": "assistant", "content": "", "tool_calls": [call]},
+            {"role": "tool", "tool_name": "look", "tool_call_id": call_id,
+             "content": json.dumps(receipt)},
         )
     if data.get("source") == "virtual_desk" and data.get("reason") == "unsupported_label":
         summary = "Object label unsupported. Presence or absence is unknown"
