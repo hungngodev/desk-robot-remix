@@ -97,6 +97,33 @@ async def test_bad_invitation_defers_without_poisoning_next_turn(tmp_path, monke
         assert rt.conversation.speaker.spoken == [(_ROBOT, "Try a puzzle?")]
 
 
+@pytest.mark.parametrize("choice", ["invite", "silent", "refocus"])
+async def test_focus_allows_a_fresh_choice_and_retires_a_stale_one(tmp_path, monkeypatch, choice):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    offers = []
+
+    async def model(request):
+        offers.append(_activity_prompt(request)["deep_focus"])
+        if choice == "silent":
+            return _say('{"action":"silence"}')
+        if choice == "refocus":
+            await post(f"{_API}/deep-focus", {"active": False})
+            await post(f"{_API}/deep-focus", {"active": True})
+        return _invite("Try a puzzle?")
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, _):
+        await post(f"{_API}/deep-focus", {"active": True})
+        state = await _opportunity(rt)
+        assert offers == [True]
+        assert state.activity_silences == int(choice == "silent")
+        assert rt.conversation.speaker.spoken == (
+            [(_ROBOT, "Try a puzzle?")] if choice == "invite" else []
+        )
+        if choice == "refocus":
+            assert state.last_initiative_suppression == "model_context_superseded"
+
+
 @pytest.mark.parametrize("work", [False, True])
 @pytest.mark.parametrize("response", ["quiet", "extra", "missing", "mixed", "speak"])
 async def test_private_finish_preserves_prior_work_and_only_counts_idle_silence(

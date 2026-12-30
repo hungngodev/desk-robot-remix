@@ -5057,7 +5057,8 @@ class PetController:
                     current_robot_id=robot_id,
                 )
                 and not (non_focus_exempt and (
-                    state.deep_focus or offered_at < state.deep_focus_changed_at
+                    # Focus informs a new decision. Only a transition retires an older one.
+                    offered_at < state.deep_focus_changed_at
                     or (offered_deep_focus_revision is not None
                         and state.deep_focus_revision != offered_deep_focus_revision)
                     or (offered_job_revision is not None

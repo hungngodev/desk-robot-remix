@@ -13262,7 +13262,7 @@ def test_pet_timing_parameters_preserve_valid_numeric_boundaries(fleet, tmp_path
     (False, "focus"), (True, "focus"), (False, "clear"), (True, "clear"),
     (True, "quiet"), (True, "stop"), (True, "new_turn"),
 ])
-async def test_rejected_whistle_preserves_deferred_tap(fleet, tokens, monkeypatch, whistle, after):
+async def test_deferred_tap_or_whistle_rechecks_focus_and_interruption(fleet, tokens, monkeypatch, whistle, after):
     entered, release = asyncio.Event(), asyncio.Event()
     decisions = []
     turn = 7
@@ -13335,8 +13335,10 @@ async def test_rejected_whistle_preserves_deferred_tap(fleet, tokens, monkeypatc
         assert result.status_code == 200
         await wait_for(lambda: waiter.done() and pet._speech_task is None)
         assert state.deferred_speech_candidate is None
-        if not whistle and after in {"focus", "clear"}:
-            assert len(decisions) == 1 and "touch_tap" in json.dumps(decisions[0])
+        if after == "focus" or (not whistle and after == "clear"):
+            assert len(decisions) == 1
+            assert decisions[0]["deep_focus"] is (after == "focus")
+            assert decisions[0]["event"]["kind"] == ("whistle" if whistle else "touch_tap")
             assert state.last_initiative_suppression == "model_chose_silence"
         else:
             assert not decisions
@@ -15176,10 +15178,9 @@ async def test_camera_person_observation_coalesces_to_at_most_one_cosmetic_cue(
         await pet.close()
 
 
-async def test_deep_focus_forces_deterministic_activity_silence_without_recent_repeats(
+async def test_deep_focus_allows_exempt_battery_warning(
     fleet, tmp_path,
 ):
-    """PR #17 #4721402304: observed deep_focus forces deterministic silence with zero repeats."""
     ids = [robot.id for robot in fleet.robots]
     memory = MemoryStore(tmp_path, ids)
     speaker = PassiveBudgetSimulatedSpeaker()
