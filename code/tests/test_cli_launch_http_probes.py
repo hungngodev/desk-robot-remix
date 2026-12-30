@@ -253,7 +253,7 @@ async def test_launch_refuses_unverified_loopback_inference(monkeypatch, api_for
 @pytest.mark.parametrize("invalid", [
     None, {"disabled": 1}, {"disabled": "false"}, {"disabled": False},
 ])
-async def test_local_provider_rechecks_before_each_image_and_stream(monkeypatch, invalid):
+async def test_local_provider_rechecks_before_each_image_and_stream(mock_http_network, invalid):
     from desk_robot.speech_adapters import LocalInferenceUnavailable, runtime_http_client
 
     states = iter([{"disabled": True}, invalid, invalid])
@@ -266,11 +266,8 @@ async def test_local_provider_rechecks_before_each_image_and_stream(monkeypatch,
         sent.append(request.url.path)
         return httpx.Response(200, json={"message": {"content": "ok"}})
 
-    client = httpx.AsyncClient
-    monkeypatch.setattr(
-        cli.httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(serve), **kw),
-    )
     url = "http://127.0.0.1:11434/base/api/chat"
+    mock_http_network(serve)
     async with runtime_http_client() as http:
         await http.post(url, json={"model": "local"})
         with pytest.raises(LocalInferenceUnavailable):

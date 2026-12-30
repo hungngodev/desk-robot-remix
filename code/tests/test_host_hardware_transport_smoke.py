@@ -10,7 +10,6 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from desk_robot import room_station
-from desk_robot import runtime as runtime_module
 from desk_robot.api import create_app
 from desk_robot.vision import SceneChange
 
@@ -89,7 +88,9 @@ class MockBridge:
         })
 
 
-async def test_real_hardware_runtime_usb_voice_and_stop_lifecycle(settings, tokens, monkeypatch):
+async def test_real_hardware_runtime_usb_voice_and_stop_lifecycle(
+    settings, tokens, monkeypatch, mock_http_network,
+):
     settings.robots = settings.robots[:1]
     robot = settings.robots[0]
     robot.device_id = "smoke-head"
@@ -112,11 +113,7 @@ async def test_real_hardware_runtime_usb_voice_and_stop_lifecycle(settings, toke
 
     monkeypatch.setitem(sys.modules, "serial", SimpleNamespace(Serial=open_serial))
     monkeypatch.setattr(room_station, "require_local_serial_device", lambda _port: None)
-    monkeypatch.setattr(runtime_module, "httpx", SimpleNamespace(
-        AsyncClient=lambda **kwargs: httpx.AsyncClient(
-            transport=httpx.MockTransport(bridge), **kwargs,
-        ),
-    ))
+    mock_http_network(bridge)
     app = create_app(settings)
     tool = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
 
@@ -159,7 +156,7 @@ async def test_real_hardware_runtime_usb_voice_and_stop_lifecycle(settings, toke
 
 @pytest.mark.parametrize("owner", ["operator", "monitor", "shutdown"])
 async def test_native_stop_does_not_substitute_human_barge_for_missing_authority(
-    settings, tokens, monkeypatch, owner,
+    settings, tokens, monkeypatch, owner, mock_http_network,
 ):
     """Broken adapter contract cannot masquerade as a successful semantic STOP."""
     settings.robots = settings.robots[:1]
@@ -170,11 +167,7 @@ async def test_native_stop_does_not_substitute_human_barge_for_missing_authority
     settings.pet_autostart_enabled = False
     monkeypatch.setenv(settings.speech_bridge_token_env, "d" * 40)
     bridge = MockBridge(robot, tokens)
-    monkeypatch.setattr(runtime_module, "httpx", SimpleNamespace(
-        AsyncClient=lambda **kwargs: httpx.AsyncClient(
-            transport=httpx.MockTransport(bridge), **kwargs,
-        ),
-    ))
+    mock_http_network(bridge)
     app = create_app(settings)
     lifecycle = app.router.lifespan_context(app)
     await lifecycle.__aenter__()

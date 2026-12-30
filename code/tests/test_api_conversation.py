@@ -3010,7 +3010,7 @@ async def test_unrelated_pet_memory_revision_does_not_cancel_group(tmp_path):
     "ollama_error_frame", "ollama_error_after_speech", "ollama_malformed_error_frame",
 ])
 async def test_operator_group_reports_backend_unavailable_and_releases_speaker(
-    settings, tokens, monkeypatch, failure,
+    settings, tokens, monkeypatch, failure, mock_http_network,
 ):
     settings.mode = "hardware"
     settings.fleet_text_sharing_enabled = True
@@ -3028,6 +3028,9 @@ async def test_operator_group_reports_backend_unavailable_and_releases_speaker(
     async def backend(request):
         nonlocal lease, playback_seq
         path = request.url.path
+        if path == "/api/status" and request.url.port == httpx.URL(settings.model_endpoint_url).port:
+            assert request.method == "GET" and not request.content
+            return httpx.Response(200, json={"cloud": {"disabled": True}})
         if path == "/api/status":
             return httpx.Response(200, json={"playback_completed_seq": playback_seq})
         routes.append(path)
@@ -3090,13 +3093,11 @@ async def test_operator_group_reports_backend_unavailable_and_releases_speaker(
     async def absent_unrelated_devices():
         pass
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(backend)) as transports:
-        monkeypatch.setattr(
-            runtime_module, "httpx", SimpleNamespace(AsyncClient=lambda **_: transports),
-        )
+    mock_http_network(backend)
+    with monkeypatch.context() as runtime_patch:
         runtime = await runtime_module.Runtime.create(settings)
-        monkeypatch.setattr(runtime, "start", absent_unrelated_devices)
-        monkeypatch.setattr(runtime.coordinator, "close", absent_unrelated_devices)
+        runtime_patch.setattr(runtime, "start", absent_unrelated_devices)
+        runtime_patch.setattr(runtime.coordinator, "close", absent_unrelated_devices)
         app = create_app(settings, runtime)
         headers = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
         body = {
