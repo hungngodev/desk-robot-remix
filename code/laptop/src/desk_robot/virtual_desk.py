@@ -26,7 +26,7 @@ from .command_framing import drive_arguments, expected_ack, validate_command
 from .dock_ir import dock_beacon_code, validate_ir
 from .dock_timing import DOCK_OBSERVATION_MAX_AGE_MS
 from .expression_policy import simulated_face_state
-from .object_detector import DetectorFrame
+from .object_detector import DEFAULT_MIN_CONFIDENCE, DetectorFrame, select_unique_detection
 from .private_files import read_private_text, replace_private_text
 from .sensor_event_contract import is_uint
 from .spatial_capture import VerifiedStationaryCapture, capture_stationary_frame
@@ -1297,6 +1297,34 @@ class HonestDeskVision:
             for color, shape, box in self._blobs(jpeg, want_color)
             if want_shape is None or shape == want_shape
         ]
+
+    async def preview_placement(self, jpeg: bytes, target: str, landmark: str, *, lab: bool):
+        async def locate(query):
+            if _parse_label(query) is None:
+                return {"status": "unsupported_label"}
+            status, detection = select_unique_detection(
+                await self.detect(jpeg, query), query, PET_CAMERA_WIDTH, PET_CAMERA_HEIGHT,
+                DEFAULT_MIN_CONFIDENCE,
+            )
+            if detection is None:
+                return {"status": status}
+            if lab and query == target:
+                from .desk_lab import confirm_lab_pickup
+
+                if not confirm_lab_pickup(jpeg, detection.box, query):
+                    return {"status": "unconfirmed_shape"}
+            return {"status": status, "observed_label": detection.observed_label,
+                    "box_px": detection.box}
+
+        item = await locate(target)
+        reference = await locate(landmark)
+        status = "unresolved"
+        if "box_px" in item and "box_px" in reference:
+            x0, y0, x1, y1 = item["box_px"]
+            a, b, c, d = reference["box_px"]
+            separated = x1 <= a or c <= x0 or y1 <= b or d <= y0
+            status = "both_visible" if separated else "overlapping_candidates"
+        return {"status": status, "object": item, "landmark": reference}
 
     async def compare(self, before: bytes, after: bytes) -> SceneChange | None:
         if before == after:

@@ -22,6 +22,7 @@ from .object_targets import (
 from .vision import Detection, Vision, YoloWorldVision, validated_camera_sizes
 
 DEFAULT_FRAME_FRESH_US = 250_000
+DEFAULT_MIN_CONFIDENCE = 0.85
 
 
 @dataclass(frozen=True)
@@ -163,7 +164,7 @@ async def detect_object_frame(
     safety_clear: Callable[[], bool],
     fresh_us: int = DEFAULT_FRAME_FRESH_US,
     timeout_s: float = 2.0,
-    min_confidence: float = 0.85,
+    min_confidence: float = DEFAULT_MIN_CONFIDENCE,
 ) -> DetectorReceipt:
     """Inspect one frame, fail closed on stale completion or human/STOP priority.
 

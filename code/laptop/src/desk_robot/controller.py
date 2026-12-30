@@ -2421,6 +2421,44 @@ class Coordinator:
             terminal_seat_state="approach_complete_unseated",
         )
 
+    async def preview_placement(self, robot_id: str, target: str, landmark: str) -> dict:
+        from .virtual_desk import HonestDeskVision, VirtualDeskHead
+
+        self.robot(robot_id)
+        head = self.heads[robot_id]
+        vision = self.vision
+        if not isinstance(head, VirtualDeskHead) or not isinstance(vision, HonestDeskVision):
+            raise OperationError("Placement preview requires the virtual desk camera")
+
+        def scope():
+            return (self._permit_epoch[robot_id], head.motion_epoch, head.survey_revision,
+                    head.world.world_epoch, head.camera_identity[0])
+
+        if self._robot_busy(robot_id) or head.world.armed:
+            raise OperationError("Wait for the current movement to end")
+        started = _clock_stamp()
+        original = scope()
+
+        def require_current(frame):
+            if (self.closed or self.heads.get(robot_id) is not head or self.vision is not vision
+                    or head.camera_identity != frame or scope() != original
+                    or _stamp_age_s(started) > 2.0):
+                raise OperationError("Placement view changed or expired")
+
+        async def inspect_view():
+            jpeg = await head.snapshot()
+            frame = head.camera_identity
+            require_current(frame)
+            pair = await vision.preview_placement(
+                jpeg, target, landmark, lab=self.settings.virtual_world == "mujoco",
+            )
+            require_current(frame)
+            return {"frame_sequence": frame[1], **pair}
+
+        return await _bounded_head_reply(
+            inspect_view(), seconds=2.0, timeout_message="Placement preview timed out",
+        )
+
     def require_pickup_color(self, color: PickupColor | None) -> None:
         """Reject unsupported selections before admission or voice deferral."""
         if color is None:

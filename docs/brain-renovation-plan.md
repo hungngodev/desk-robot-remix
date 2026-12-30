@@ -2250,6 +2250,23 @@ For voice without a browser, use `uv run --no-sync desk-robot launch --no-browse
 
 In the browser, select the virtual desk and enable its camera. Ask about the keys. Use **Move Keys** or **Hide Keys**, ask again and interrupt during playback. Try turning off the camera while it looks. Expect the old observation to be discarded. Switch bodies and check that a saved project survives while movement remains off. Use typed turns when on-device recognition is unavailable. Repeat with a real microphone, local inference and audible playback before drawing conclusions about response time.
 
+### Inspect a placement request before moving
+
+In the interactive simulator use the operator credential to `POST /v1/robots/{robot_id}/pickup/preview`.
+The response identifies one virtual camera frame, the request, and separate pixel observations
+for the object and landmark. The request below exercises the missing mug detector.
+
+```json
+{"target":"key","color":"red","destination":{"relation":"beside","target":"mug"}}
+```
+
+Use `block` as the visible landmark control. `both_visible` means two distinct image boxes.
+A hidden block produces `camera_not_seen`. A mug returns `unsupported_label`.
+An intervening desk edit, newer frame or STOP invalidates the pending observation.
+No motion permit is consumed or issued. Keep the destination off the motion tool until
+metric placement, contact, transport and retreat work together. The ordinary pickup
+still returns the item in place and rejects destination fields.
+
 ## Whole-session scenarios
 
 Start each scenario from a known state. Use the actual application, routes, memory and scheduler. Inject synthetic stimuli only at the boundary being tested. The evaluator can see world truth and order events. The brain receives only available evidence. Save fixture IDs, seed, model settings and relative event order without private content.

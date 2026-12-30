@@ -90,6 +90,16 @@ class PickupRequest(BaseModel):
         return self
 
 
+class PlacementLandmark(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    relation: Literal["beside"]
+    target: Literal["mug", "block"]
+
+
+class PlacementPreview(PickupRequest):
+    destination: PlacementLandmark
+
+
 class QuietRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     quiet: bool
@@ -592,6 +602,19 @@ def create_app(
                 ),
             ).data()
         return coord.explore(robot_id).data()
+
+    if settings.virtual_interactive and settings.mode == "simulation":
+        @app.post("/v1/robots/{robot_id}/pickup/preview", dependencies=[Depends(operator)])
+        async def preview_placement(
+            robot_id: str, request: PlacementPreview, http_request: Request,
+        ):
+            """Inspect both candidates in one virtual view without submitting a job."""
+            await require_runtime_ready(http_request)
+            query = f"{request.color} {request.target}" if request.color else request.target
+            evidence = await coordinator().preview_placement(
+                robot_id, query, request.destination.target,
+            )
+            return {"request": request.model_dump(exclude_unset=True), **evidence}
 
     # A spoken key/candy request may consume ONE recent operator-granted
     # permit; the model cannot mint or extend that permit itself.

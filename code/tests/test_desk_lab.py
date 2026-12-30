@@ -341,16 +341,8 @@ def test_floor_rays_clear_offset_payloads_during_lift(label, forward, left, yaw)
     assert not all(desk.measure_floor_safe())
 
 
-@pytest.mark.parametrize("target,label,interrupt", [
-    ("key", "red keys", False),
-    ("candy", "wrapped candy", False),
-    ("key", "red keys", True),
-])
-async def test_s11_pickup_http_retains_world_and_reports_outcome(
-    tmp_path, monkeypatch, target, label, interrupt,
-):
-    import asyncio
-
+@pytest.fixture
+async def lab_http(tmp_path, monkeypatch):
     import httpx
     from desk_robot.simulator import SimulatedChat, SimulatedSpeaker
 
@@ -368,62 +360,149 @@ async def test_s11_pickup_http_retains_world_and_reports_outcome(
     async with app.router.lifespan_context(app), httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1",
     ) as client:
-        head = owner.coordinator.heads[robot.id]
-        world = head.world
-        item = world.objects[label]
-        world.objects = {label: item}
-        world.move_object(label, 380, 300)
-        start = item.x_mm, item.y_mm
-        capture = head.snapshot
-        raised = asyncio.Event()
-        samples = []
+        yield (robot, owner, client, {"Authorization": f"Bearer {operator}"},
+               {"Authorization": f"Bearer {tool}"})
 
-        async def observe():
-            jpeg = await capture()
-            if world.held_object == label and world.jaw_lift_mm >= 10:
-                samples.append(world.clock.now_ms)
-                raised.set()
-                if interrupt:
-                    await asyncio.Event().wait()
-            return jpeg
 
-        monkeypatch.setattr(head, "snapshot", observe)
-        robot.motion_enabled = True
-        api = f"/v1/robots/{robot.id}"
-        op = {"Authorization": f"Bearer {operator}"}
-        headers = {"Authorization": f"Bearer {tool}"}
-        assert (await client.post(api + "/enable", headers=op)).status_code == 200
-        request = {"target": target}
-        if target == "key":
-            request["color"] = "red"
-        response = await client.post(api + "/pickup", headers=headers, json=request)
-        assert response.status_code == 202 and response.json()["result"] is None
-        job_id = response.json()["id"]
-        async with asyncio.timeout(20):
-            if interrupt:
-                await raised.wait()
-                at_stop = len(head.commands)
+async def test_s11_preview_pairs_pixels_without_motion_or_grant(lab_http):
+    robot, owner, client, op, tool = lab_http
+    head = owner.coordinator.heads[robot.id]
+    world = head.world
+    world.objects = {k: world.objects[k] for k in ("red keys", "blue block")}
+    world.move_object("red keys", 380, 300)
+    before = head.commands.copy()
+    path = f"/v1/robots/{robot.id}/pickup"
+    dest = {"relation": "beside", "target": "block"}
+    request = {"target": "key", "color": "red", "destination": dest}
+
+    async def preview():
+        response = await client.post(path + "/preview", headers=op, json=request)
+        assert response.status_code == 200, response.text
+        assert response.json()["request"] == request
+        return response.json()
+
+    assert not robot.motion_enabled
+    assert (await client.post(path + "/preview", headers=tool, json=request)).status_code == 403
+    seq = head.camera_identity[1]
+    visible = await preview()
+    assert visible["frame_sequence"] == seq + 1 == head.camera_identity[1]
+    assert visible["object"]["observed_label"] == "red key"
+    assert visible["landmark"]["observed_label"] == "blue block"
+    assert visible["status"] == "both_visible"
+    world.objects["other block"] = DeskObject(
+        "other block", 420, 390, (25, 55, 235), "block",
+    )
+    ambiguous = await preview()
+    assert ambiguous["landmark"]["status"] == "inconclusive_multiple_candidates"
+    assert ambiguous["status"] == "unresolved"
+    world.set_occluded("other block", True)
+    world.set_occluded("blue block", True)
+    hidden = await preview()
+    assert hidden["landmark"] == {"status": "camera_not_seen"}
+    assert hidden["status"] == "unresolved"
+    dest["target"] = "mug"
+    assert (await preview())["landmark"] == {"status": "unsupported_label"}
+    assert (await client.post(path, headers=tool, json=request)).status_code == 422
+    dest["relation"] = "drop"
+    assert (await client.post(path + "/preview", headers=op, json=request)).status_code == 422
+    assert head.commands == before and not owner.coordinator.jobs
+
+
+@pytest.mark.parametrize("retire", ["move", "stop", "new_frame"])
+async def test_s11_preview_discards_late_evidence(lab_http, monkeypatch, retire):
+    robot, owner, client, op, _ = lab_http
+    head = owner.coordinator.heads[robot.id]
+    api = f"/v1/robots/{robot.id}"
+    vision = owner.coordinator.vision
+    detect = vision.detect
+    frames = []
+
+    async def change_scene(jpeg, query):
+        frames.append(jpeg)
+        seen = await detect(jpeg, query)
+        if query == "block":
+            if retire == "move":
+                head.world.move_object("blue block", 500, 300)
+            elif retire == "new_frame":
+                await head.snapshot()
+            else:
                 assert (await client.post(api + "/stop", headers=op)).status_code == 200
-            task = owner.coordinator.tasks[job_id]
-            if not task.cancelled():
-                await task
-        job = (await client.get(api + "/jobs/latest-pickup", headers=headers)).json()
-        assert job["id"] == job_id
-        assert head.world is world and world.objects[label] is item
-        assert not world.armed
+        return seen
+
+    monkeypatch.setattr(vision, "detect", change_scene)
+    result = await client.post(api + "/pickup/preview", headers=op, json={
+        "target": "candy", "destination": {"relation": "beside", "target": "block"},
+    })
+    assert result.status_code == 409 and "changed" in result.json()["error"]
+    assert len(frames) == 2 and frames[0] is frames[1]
+    assert not owner.coordinator.jobs and not head.world.armed
+
+
+@pytest.mark.parametrize("target,label,interrupt", [
+    ("key", "red keys", False),
+    ("candy", "wrapped candy", False),
+    ("key", "red keys", True),
+])
+async def test_s11_pickup_http_retains_world_and_reports_outcome(
+    lab_http, monkeypatch, target, label, interrupt,
+):
+    import asyncio
+
+    robot, owner, client, op, headers = lab_http
+    head = owner.coordinator.heads[robot.id]
+    world = head.world
+    item = world.objects[label]
+    world.objects = {label: item}
+    world.move_object(label, 380, 300)
+    start = item.x_mm, item.y_mm
+    capture = head.snapshot
+    raised = asyncio.Event()
+    samples = []
+
+    async def observe():
+        jpeg = await capture()
+        if world.held_object == label and world.jaw_lift_mm >= 10:
+            samples.append(world.clock.now_ms)
+            raised.set()
+            if interrupt:
+                await asyncio.Event().wait()
+        return jpeg
+
+    monkeypatch.setattr(head, "snapshot", observe)
+    robot.motion_enabled = True
+    api = f"/v1/robots/{robot.id}"
+    assert (await client.post(api + "/enable", headers=op)).status_code == 200
+    request = {"target": target}
+    if target == "key":
+        request["color"] = "red"
+    response = await client.post(api + "/pickup", headers=headers, json=request)
+    assert response.status_code == 202 and response.json()["result"] is None
+    job_id = response.json()["id"]
+    async with asyncio.timeout(20):
         if interrupt:
-            assert job["state"] == "cancelled" and job["result"] is None
-            assert not any(cmd.startswith(("drive ", "lift ", "grip "))
-                           for cmd in head.commands[at_stop:])
-            assert world.held_object == label
-        else:
-            assert job["state"] == "succeeded", job["error"]
-            assert job["result"]["placed_visually_verified"]
-            assert not job["result"]["physical_acceptance_pass"]
-            assert len(samples) >= 2 and samples[-1] - samples[0] >= 3000
-            assert world.held_object is None
-            # The pickup contract verifies a return in place, never a delivery.
-            assert (item.x_mm, item.y_mm) == start
+            await raised.wait()
+            at_stop = len(head.commands)
+            assert (await client.post(api + "/stop", headers=op)).status_code == 200
+        task = owner.coordinator.tasks[job_id]
+        if not task.cancelled():
+            await task
+    job = (await client.get(api + "/jobs/latest-pickup", headers=headers)).json()
+    assert job["id"] == job_id
+    assert head.world is world and world.objects[label] is item
+    assert not world.armed
+    if interrupt:
+        assert job["state"] == "cancelled" and job["result"] is None
+        assert not any(cmd.startswith(("drive ", "lift ", "grip "))
+                       for cmd in head.commands[at_stop:])
+        assert world.held_object == label
+    else:
+        assert job["state"] == "succeeded", job["error"]
+        assert job["result"]["placed_visually_verified"]
+        assert not job["result"]["physical_acceptance_pass"]
+        assert len(samples) >= 2 and samples[-1] - samples[0] >= 3000
+        assert world.held_object is None
+        # The pickup contract verifies a return in place, never a delivery.
+        assert (item.x_mm, item.y_mm) == start
 
 
 def _interactive_pickup(tmp_path, monkeypatch, backend):
