@@ -563,8 +563,11 @@ def _render_ui_html(
         out.text || '(' + out.action + ')', out.active_target || '');
       const results = Array.isArray(out.tool_results) ? out.tool_results : [];
       const lastIdea = results.filter(r => r?.name === 'idea').at(-1);
-      if (!out.text?.trim() && lastIdea?.ok === false) {{
-        addLog('System', 'The requested idea or project action did not complete.', '');
+      if (!out.text?.trim()) {{
+        if (out.project_notice) addLog('System', out.project_notice, '');
+        else if (lastIdea?.ok === false) {{
+          addLog('System', 'The requested idea or project action did not complete.', '');
+        }}
       }}
       if (results.some(r =>
         r?.name === 'look' && r.ok === false && r.status === 'failed'
@@ -993,7 +996,7 @@ def register_virtual_ui_routes(
             "mood": decision.mood,
             "active_target": decision.active_target,
             "turn_generation": decision.turn_generation,
-            "tool_results": [dict(item) for item in decision.tool_results],
+            **decision.tool_response(),
             "motor_authorized": False,
         }
 

@@ -694,6 +694,67 @@ async def test_one_project_receipt_cannot_verify_a_different_save(tmp_path, monk
         if case == "replay":
             assert [r["data"]["created"] for r in receipts] == [True, False]
             assert {r["data"]["project_id"] for r in receipts} == {saved[0]["id"]}
-        expected = claim if case == "distinct" else "One project was created."
+        expected = {
+            "distinct": claim,
+            "replay": "One project was created.",
+        }.get(case, "I confirmed one project change. I couldn't verify the other.")
         assert reply["text"] == expected
         assert rt.conversation.speaker.spoken == [("robot-01", expected)]
+
+
+@pytest.mark.parametrize("case", ["stale_first", "stale_last", "retry"])
+@pytest.mark.parametrize("quiet", [True, False])
+async def test_dashboard_settles_independent_edits_and_corrected_retry(
+    tmp_path, monkeypatch, case, quiet,
+):
+    from test_virtual_dashboard import _run_browser_scenario
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    robot = "robot-01"
+    claim = "I updated both projects."
+    partial = "I confirmed one project change. I couldn't verify the other."
+    retry = case == "retry"
+    observed = []
+
+    def model(request):
+        context = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        results = context.get("tool_results", [])
+        if not results:
+            edits = [current, stale] if case == "stale_last" else [stale, current]
+            return _native_project_calls(edits)
+        observed.append(results)
+        if retry and len(results) == 2:
+            return httpx.Response(200, json={"message": {"content": "", "tool_calls": [{
+                "id": "corrected", "function": {
+                    "name": "idea", "arguments": {**stale, "expected_revision": 2},
+                },
+            }]}})
+        reply = {"action": "silence"} if quiet else {"action": "speak", "text": claim}
+        return httpx.Response(200, json={"message": {"content": json.dumps(reply)}})
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, ask, _):
+        a = rt.memory.create_project(robot, "Paper kite", "Old")
+        b = rt.memory.create_project(robot, "Moon chart", "Old")
+        rt.memory.update_project(robot, b.id, b.revision, summary="Owner correction")
+        current = {"op": "update_project", "project_id": a.id, "expected_revision": 1,
+                   "summary": "New kite"}
+        stale = {**current, "project_id": b.id, "summary": "New chart"}
+        result = await ask("edits", "Change both projects.")
+        assert result["tool_results"] == observed[-1]
+        assert [r["ok"] for r in observed[-1]] == {
+            "stale_first": [False, True], "stale_last": [True, False], "retry": [False, True, True],
+        }[case]
+        assert result["action"] == ("silence" if quiet else "speak")
+        text = "" if quiet else claim if retry else partial
+        assert result["text"] == text
+        assert rt.conversation.speaker.spoken == ([] if quiet else [(robot, text)])
+        expected = [text or "(silence)"]
+        if quiet and not retry:
+            expected.append(partial)
+        _run_browser_scenario("project", turn={"payload": result, "expected": expected})
+
+    async with _authorized_project_session(tmp_path, token, model) as (_, _, _, projects):
+        assert {p["id"]: (p["revision"], p["summary"]) for p in await projects()} == {
+            a.id: (2, "New kite"), b.id: (3, "New chart") if retry else (2, "Owner correction"),
+        }

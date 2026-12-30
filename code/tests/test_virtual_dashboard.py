@@ -25,7 +25,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 
 const scenario = process.argv[1];
-const html = fs.readFileSync(0, 'utf8');
+const {html, turn} = JSON.parse(fs.readFileSync(0, 'utf8'));
 const elements = new Map();
 const permissionPosts = [];
 const turnPosts = [];
@@ -108,6 +108,7 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
     }
     if (url.endsWith('/turn')) {
       turnPosts.push(JSON.parse(options.body));
+      if (turn) return response(turn.payload);
       if (scenario === 'backend_unavailable') {
         switch (turnPosts.length) {
           case 1: return response({detail: 'Model backend unavailable'}, 503);
@@ -135,6 +136,15 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
 const click = id => element(id).onclick({currentTarget: element(id)});
 (async () => {
   await tick();  // First server state reached the page.
+  if (turn) {
+    element('turnInput').value = 'Change both projects';
+    element('turnForm').onsubmit({preventDefault() {}});
+    await tick();
+    assert.deepEqual(logs.slice(1), turn.expected);
+    assert.deepEqual(authors.slice(1), turn.expected.map((_,i)=>i ? 'System: ' : 'Mochi: '));
+    console.log('dashboard checks completed');
+    return;
+  }
   if (scenario.startsWith('status_')) {
     for (const message of ['hello', 'again']) {
       element('turnInput').value = message;
@@ -236,15 +246,18 @@ const click = id => element(id).onclick({currentTarget: element(id)});
 """
 
 
-def _run_browser_scenario(scenario: str):
+def _run_browser_scenario(scenario: str, *, turn=None):
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is unavailable for the virtual browser script test")
     result = subprocess.run(
         [node, "-e", _DASHBOARD_TEST, scenario],
-        input=_render_ui_html(
-            "robot-01", "Mochi", "csrf", mode="simulation", virtual_interactive=True,
-        ),
+        input=json.dumps({
+            "html": _render_ui_html(
+                "robot-01", "Mochi", "csrf", mode="simulation", virtual_interactive=True,
+            ),
+            "turn": turn,
+        }),
         text=True,
         capture_output=True,
         timeout=10,
@@ -348,7 +361,8 @@ async def test_authorized_dashboard_labels_mic_permission_not_capture(fleet, tok
 
     if mode == "hardware" and (node := shutil.which("node")):
         result = subprocess.run(
-            [node, "-e", _DASHBOARD_TEST, "hardware"], input=page.text, text=True,
+            [node, "-e", _DASHBOARD_TEST, "hardware"],
+            input=json.dumps({"html": page.text}), text=True,
             capture_output=True, timeout=10, check=False,
         )
         assert result.returncode == 0, result.stderr

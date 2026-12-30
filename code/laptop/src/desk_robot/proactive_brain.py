@@ -526,6 +526,7 @@ class ProjectWrites:
 
     def __init__(self) -> None:
         self.created: set[str] = set()
+        self.confirmed = 0
         self.failures: dict[tuple[str, str, str], str] = {}
         self.uncertain = False
 
@@ -562,13 +563,25 @@ class ProjectWrites:
             if receipt and receipt.ok and reason in (
                 "project_created", "project_updated", "project_retired",
             ):
+                self.confirmed += 1
                 if key in previous:
                     self.failures.pop(key, None)
             else:
                 self.failures[key] = reason
                 self.uncertain |= reason in ("project_write_failed", "unconfirmed_project_save")
 
-    def verified_summary(self) -> str:
+    def verified_summary(self, *, quiet: bool) -> str:
+        if not self.failures:
+            return ""
+        if self.confirmed and any(r != "project_existing" for r in self.failures.values()):
+            if self.confirmed == len(self.failures) == 1:
+                return "I confirmed one project change. I couldn't verify the other."
+            return "I confirmed some project changes, but couldn't verify all of them."
+        if quiet:
+            # Reuse of an existing project needs no interruption.
+            return "" if all(r == "project_existing" for r in self.failures.values()) else (
+                "The requested idea or project action did not complete."
+            )
         if self.created:
             return ("One project was created." if len(self.created) == 1
                     else f"{len(self.created)} projects were created.")
@@ -677,6 +690,14 @@ class BrainDecision:
     silence_reason: Literal[
         "model_chose_silence", "private_draft", "empty_model_response",
     ] = "model_chose_silence"
+    project_notice: str = ""
+
+    def tool_response(self) -> dict[str, object]:
+        """Expose settled feedback separately from speech and original planner receipts."""
+        response: dict[str, object] = {"tool_results": [dict(item) for item in self.tool_results]}
+        if self.project_notice:
+            response["project_notice"] = self.project_notice
+        return response
 
 
 def redact_context_for_endpoint(

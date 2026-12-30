@@ -3322,12 +3322,13 @@ async def run_brain_turn(
                 f"What should I remind you about in {duration}?" if timer_reply is None
                 else f"I couldn't confirm a reminder for {duration} from now."
             )
-        if project_writes.failures and decision.action == "speak":
+        project_summary = project_writes.verified_summary(quiet=decision.action == "silence")
+        if project_summary and decision.action == "speak":
             if proactive is not None:
                 reason = next(iter(project_writes.failures.values()))
                 state.suppress_initiative(reason)
                 return await _silence(reason, action="tool")
-            speak_text = project_writes.verified_summary()
+            speak_text = project_summary
         max_chars = getattr(constraints, "max_utterance_chars", None)
         if speak_text and type(max_chars) is int and max_chars > 0:
             speak_text = speak_text[:max_chars]
@@ -3731,6 +3732,9 @@ async def run_brain_turn(
             active_target=final_target,
             turn_generation=start_gen,
             tool_results=tuple(dict(item) for item in tool_summaries),
+            project_notice=(
+                project_summary if proactive is None and decision.action == "silence" else ""
+            ),
         )
         if not await _record_terminal(resolved, action=resolved.action, outcome=outcome_label):
             return _settle(BrainDecision(action="silence", turn_generation=start_gen))
