@@ -11,11 +11,16 @@ import threading
 import time
 import wave
 from io import BytesIO
+from types import SimpleNamespace
 
+import desk_robot.pet as pet_module
+import desk_robot.pet_brain as brain_module
+import desk_robot.virtual_media as media_module
 import httpx
 import pytest
 from desk_robot.api import create_app
 from desk_robot.mac_voice import MacVoice
+from desk_robot.transport import HeadError
 from test_aux_quantity_freshness import API, RID, answer, clock_ages, tool_call
 from test_phase7_virtual_sessions import _csrf_from_ui, _make_settings, _open_app, _set_env_tokens
 
@@ -25,6 +30,7 @@ from test_phase7_virtual_sessions import _csrf_from_ui, _make_settings, _open_ap
     [
         "current-number",
         "expired-number",
+        "read-failed",
         "expired-limitation",
         "contradiction",
         "physical-claim",
@@ -46,6 +52,7 @@ async def test_actual_directed_battery_expiry_reply(tmp_path, monkeypatch, case)
     cfg.pet_autostart_enabled = False
     cfg.camera_enabled = False
     text = {
+        "read-failed": "I can check your battery level. Let me look at the data.",
         "expired-limitation": "I don't have a current battery reading right now.",
         "contradiction": "The battery is at 12 percent.",
         "physical-claim": "The battery is at 82 percent. I picked up your keys.",
@@ -54,7 +61,18 @@ async def test_actual_directed_battery_expiry_reply(tmp_path, monkeypatch, case)
         "replacement-current": "The battery is at 54 percent.",
     }.get(case, "The battery is at 82 percent.")
     new_text, new_reply = "Tell me about the window.", "The window lets light in."
-    entered = asyncio.Event()
+    entered, release = asyncio.Event(), asyncio.Event()
+    clock = SimpleNamespace(awake=time.monotonic(), continuous=pet_module.continuous_monotonic())
+    test_time = SimpleNamespace(monotonic=lambda: clock.awake, time=time.time)
+    for module in (pet_module, brain_module, media_module):
+        monkeypatch.setattr(module, "time", test_time)
+    for module in (pet_module, brain_module):
+        monkeypatch.setattr(module, "continuous_monotonic", lambda: clock.continuous)
+
+    def advance():
+        clock.awake += 0.56
+        clock.continuous += 0.56
+
     replacements = case in {"source-replaced", "replacement-current"}
     raw, receipts, calls, synths, clips, acks = [], [], [], [], [], []
     emitted_at = []
@@ -64,6 +82,8 @@ async def test_actual_directed_battery_expiry_reply(tmp_path, monkeypatch, case)
         stream.writeframes(bytes(320))
 
     def age():
+        if case == "read-failed":
+            return None
         return clock_ages(rt, receipts[-1], raw[-1])[0]
 
     async def provider(req):
@@ -80,6 +100,11 @@ async def test_actual_directed_battery_expiry_reply(tmp_path, monkeypatch, case)
             assert ctx["text"] == "What is the current battery percentage?"
             return tool_call("aux", "aux_status")
         row = ctx["tool_results"][-1]
+        if case == "read-failed":
+            assert not row["ok"]
+            entered.set()
+            await release.wait()
+            return answer("speak", text)
         receipts.append(row["data"])
         assert row["ok"] and row["data"]["source"] == "virtual_read_only_aux_status"
         expected = 8200 if len(receipts) == 1 else 5400
@@ -101,8 +126,7 @@ async def test_actual_directed_battery_expiry_reply(tmp_path, monkeypatch, case)
             await asyncio.sleep(0.30)
             return tool_call("new-aux", "aux_status")
         entered.set()
-        if case not in {"current-number", "face-expired", "replacement-current"}:
-            await asyncio.sleep(0.56)
+        await release.wait()
         emitted_at.append(age())
         if case == "face-expired":
             return httpx.Response(
@@ -147,6 +171,8 @@ async def test_actual_directed_battery_expiry_reply(tmp_path, monkeypatch, case)
         async def read():
             row = await actual()
             raw.append(row)
+            if case == "read-failed":
+                raise HeadError("No sample")
             return row
 
         monkeypatch.setattr(head, "aux_status", read)
@@ -156,7 +182,7 @@ async def test_actual_directed_battery_expiry_reply(tmp_path, monkeypatch, case)
             async def held_face(event):
                 result = await real_face(event)
                 if event == "mood:thinking":
-                    await asyncio.sleep(0.56)
+                    advance()
                 return result
 
             monkeypatch.setattr(head, "face_event", held_face)
@@ -212,13 +238,21 @@ async def test_actual_directed_battery_expiry_reply(tmp_path, monkeypatch, case)
                     .json()
                 )
                 assert newer["text"] == new_reply
+            current = case in {"current-number", "face-expired", "replacement-current"}
+            if not current:
+                advance()
+            release.set()
             result = (await asyncio.wait_for(pending, 3)).raise_for_status().json()
-            assert len(raw) == len(receipts) == (2 if replacements else 1)
+            assert len(raw) == (2 if replacements else 1)
             assert len(calls) == (3 if case == "new-human" or replacements else 2)
             assert not result["motor_authorized"]
-            assert (emitted_at[0] < 0.5) is (
-                case in {"current-number", "face-expired", "replacement-current"}
-            )
+            if case == "read-failed":
+                assert not receipts and not result["tool_results"][0]["ok"]
+                assert result["text"] == "No current battery reading."
+                assert len(clips) == 1 and synths == [(result["text"], None)]
+                return
+            assert len(receipts) == len(raw)
+            assert (emitted_at[0] < 0.5) is current
             if case in {"current-number", "replacement-current"}:
                 assert result["text"] == text and len(clips) == len(synths) == 1
                 assert clips[0][1] < 0.5
@@ -247,6 +281,7 @@ async def test_actual_directed_battery_expiry_reply(tmp_path, monkeypatch, case)
                 else:
                     assert not clips and not synths
         finally:
+            release.set()
             if pending is not None and not pending.done():
                 await asyncio.gather(pending, return_exceptions=True)
             await asyncio.gather(*acks, return_exceptions=True)
