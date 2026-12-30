@@ -50,6 +50,8 @@ def test_launch_reports_probe_results_not_model_or_voice_readiness(
         )
 
     def smoke(request):
+        if request.url.path == "/api/status":
+            return httpx.Response(200, json={"cloud": {"disabled": True}})
         if request.url.path in ("/api/chat", "/v1/chat/completions"):
             assert json.loads(request.content)["model"] == settings.model_name
         else:
@@ -73,6 +75,7 @@ def test_launch_reports_probe_results_not_model_or_voice_readiness(
     retired = []
 
     def popen(command, **_kwargs):
+        assert _kwargs["env"]["OLLAMA_NO_CLOUD"] == "1"
         launched.append(command)
         return process
 
@@ -188,3 +191,63 @@ def test_cli_launch_profile_ownership(
         expected += [("app", mode, interactive), "serve"]
     assert effects == expected
     assert secrets_path.is_file()
+
+
+@pytest.mark.parametrize("field", ["model_name", "vision_model"])
+@pytest.mark.parametrize("model", ["foo:cloud", "org/foo:large-cloud", "foO:CLOUD "])
+def test_local_launch_rejects_explicit_cloud_models(field, model):
+    with pytest.raises(ValueError, match="Invalid configuration"):
+        cli.load_settings(_VIRTUAL_CONFIG, overrides={field: model})
+
+
+@pytest.mark.parametrize("api_format", ["ollama", "openai"])
+async def test_launch_refuses_unverified_loopback_inference(monkeypatch, api_format):
+    settings = cli.load_settings(_VIRTUAL_CONFIG, overrides={"model_api_format": api_format})
+    dispatched = []
+
+    def handle(request):
+        if request.url.path == "/api/status":
+            assert request.method == "GET" and not request.content
+            return httpx.Response(200, json={"cloud": {"disabled": False}})
+        dispatched.append(request.url.path)
+        return httpx.Response(503)
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        cli.httpx, "AsyncClient",
+        lambda **kw: real_client(transport=httpx.MockTransport(handle), **kw),
+    )
+    report = await cli._check_virtual_services(settings, 200, None)
+    assert not dispatched
+    assert report["model_decision"] == "local_execution_unverified"
+
+
+@pytest.mark.parametrize("invalid", [
+    None, {"disabled": 1}, {"disabled": "false"}, {"disabled": False},
+])
+async def test_local_provider_rechecks_before_each_image_and_stream(monkeypatch, invalid):
+    from desk_robot.speech_adapters import LocalInferenceUnavailable, runtime_http_client
+
+    states = iter([{"disabled": True}, invalid, invalid])
+    sent = []
+
+    def serve(request):
+        if request.url.path == "/base/api/status":
+            assert not request.content
+            return httpx.Response(200, json={"cloud": next(states)})
+        sent.append(request.url.path)
+        return httpx.Response(200, json={"message": {"content": "ok"}})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        cli.httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(serve), **kw),
+    )
+    url = "http://127.0.0.1:11434/base/api/chat"
+    async with runtime_http_client() as http:
+        await http.post(url, json={"model": "local"})
+        with pytest.raises(LocalInferenceUnavailable):
+            await http.post(url, json={"model": "alias", "images": ["fixture"]})
+        with pytest.raises(LocalInferenceUnavailable):
+            async with http.stream("POST", url, json={"messages": ["fixture"]}):
+                pytest.fail("unverified stream reached the model")
+    assert sent == ["/base/api/chat"]

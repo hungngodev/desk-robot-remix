@@ -36,6 +36,7 @@ from .simulator import (
 from .sleep_clock import continuous_monotonic, validate_elapsed_with_sleep
 from .soil_calibration import SoilCalibration
 from .spatial_runtime import SpatialRuntime
+from .speech_adapters import runtime_http_client
 from .transport import HttpHead
 from .virtual_desk import DeviceSessionManager, HonestDeskVision, VirtualDeskHead, VirtualDeskWorld
 from .virtual_media import VirtualMediaHub
@@ -274,7 +275,7 @@ class Runtime:
                 settings.mic_enabled = mic
         # This shared client carries head, voice and model credentials.
         # Ambient system proxies must not intercept private Mac/LAN traffic.
-        self.client = httpx.AsyncClient(trust_env=False)
+        self.client = runtime_http_client()
         self._camera_permission_tasks: set[asyncio.Task] = set()
         self._camera_revoke_unconfirmed: set[str] = set()
         self._save_games = heads is None and settings.virtual_interactive

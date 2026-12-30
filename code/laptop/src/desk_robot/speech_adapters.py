@@ -178,6 +178,38 @@ def _desk_look_exchange(results: object) -> tuple[dict, dict] | None:
     )
 
 
+class LocalInferenceUnavailable(httpx.RequestError):
+    """The local server did not confirm offline inference."""
+
+
+def runtime_http_client() -> httpx.AsyncClient:
+    """Guard both chat formats and image requests on the shared production transport."""
+    async def verify_inference(request: httpx.Request) -> None:
+        if request.method != "POST" or not is_local_endpoint(str(request.url)):
+            return
+        path = request.url.path
+        for suffix in ("/api/chat", "/v1/chat/completions"):
+            if path.endswith(suffix):
+                break
+        else:
+            return
+
+        # A loopback Ollama can forward even an innocently named alias to the cloud.
+        status = request.url.copy_with(path=path.removesuffix(suffix) + "/api/status")
+        try:
+            response = await client.get(status, timeout=2.0, follow_redirects=False)
+            response.raise_for_status()
+            data = response.json()
+        except (httpx.HTTPError, ValueError, RecursionError) as exc:
+            raise LocalInferenceUnavailable("Cannot verify local-only inference") from exc
+        cloud = data.get("cloud") if isinstance(data, dict) else None
+        if not isinstance(cloud, dict) or cloud.get("disabled") is not True:
+            raise LocalInferenceUnavailable("Start the local model server with OLLAMA_NO_CLOUD=1")
+
+    client = httpx.AsyncClient(trust_env=False, event_hooks={"request": [verify_inference]})
+    return client
+
+
 class OllamaChat:
     """Single model endpoint adapter supporting local Ollama and OpenAI-compatible HTTP APIs."""
 

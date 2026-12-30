@@ -85,6 +85,10 @@ Behavior constraints and profile edits never grant `motion`, `pickup`, `camera`,
 
 ## Single Model Endpoint & Remote-URL Privacy Fence
 
+A loopback address identifies the server. [Ollama can also route local API calls to cloud models](https://docs.ollama.com/cloud). Pip starts managed Ollama with `OLLAMA_NO_CLOUD=1`. For an existing service, use [local-only mode](https://docs.ollama.com/faq) and restart that service. Pip leaves personal server settings alone.
+
+Before sending a loopback chat, stream or vision request, the production client checks that the same service reports `cloud.disabled: true` at `/api/status`. The probe sends no prompt or image. If the status is unavailable or ambiguous, launch diagnostics report `local_execution_unverified`. This also applies to local OpenAI-compatible servers, which must provide that status to receive these requests. The check trusts the installed server and does not independently attest its execution environment.
+
 One unified endpoint configuration replaces separate local/cloud provider stacks (paid profiles such as `aliyun-volcengine`, `DASHSCOPE_API_KEY`, `VOLCENGINE_TTS_*`, and `aliyunbl_stream.py` are removed):
 
 | Field | Default | Notes |

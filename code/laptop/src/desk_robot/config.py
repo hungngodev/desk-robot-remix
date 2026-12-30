@@ -398,6 +398,10 @@ class Settings(BaseModel):
         ):
             raise ValueError("MuJoCo requires an interactive simulation profile")
         _require_service_url(self.model_endpoint_url, "model_endpoint_url")
+        if is_local_endpoint(self.model_endpoint_url):
+            for name in (self.model_name, self.vision_model):
+                if name.strip().casefold().endswith((":cloud", "-cloud")):
+                    raise ValueError("Remote cloud tags are unavailable for local inference")
         if self.mode == "hardware":
             if (
                 self.virtual_interactive

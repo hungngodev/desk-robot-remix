@@ -1021,10 +1021,10 @@ async def _check_virtual_services(
     settings: Settings, model_http: int | None, speech_http: int | None,
 ) -> dict[str, str]:
     from .simulator import LocalVirtualSpeaker
-    from .speech_adapters import OllamaChat
+    from .speech_adapters import LocalInferenceUnavailable, OllamaChat, runtime_http_client
 
     result = {"model_decision": "unavailable", "voice_synthesis": "unavailable"}
-    async with httpx.AsyncClient(trust_env=False) as client:
+    async with runtime_http_client() as client:
         if model_http == 200 and is_local_endpoint(settings.model_endpoint.url):
             try:
                 async with asyncio.timeout(45):
@@ -1032,6 +1032,8 @@ async def _check_virtual_services(
                         {"text": "Please say hello.", "role": "human"}, tools=(),
                     )
                 result["model_decision"] = answer.action
+            except LocalInferenceUnavailable:
+                result["model_decision"] = "local_execution_unverified"
             except (httpx.HTTPError, TimeoutError, RuntimeError, ValueError):
                 result["model_decision"] = "failed"
         if speech_http == 200 and is_local_endpoint(settings.kokoro_url):
@@ -1116,6 +1118,7 @@ def _launch_virtual_pet(
                     # Adopt the child before allowing SIGTERM to unwind this scope.
                     proc = subprocess.Popen(
                         [ollama_bin, "serve"],
+                        env={**os.environ, "OLLAMA_NO_CLOUD": "1", "OLLAMA_HOST": model_url},
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                     )
