@@ -693,7 +693,8 @@ class OllamaChat:
             for img in (images or ())
             if isinstance(img, (bytes, bytearray)) and img
         ]
-        user_text = json.dumps(user_payload, ensure_ascii=True)
+        # The model reads this inner JSON as text, so Unicode escapes obscure entire words.
+        user_text = json.dumps(user_payload, ensure_ascii=not local)
         if encoded_images and ep.api_format == "openai":
             user_content: object = [
                 {"type": "text", "text": user_text},
