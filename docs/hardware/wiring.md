@@ -361,6 +361,35 @@ Failures count each point once if demand exceeds 4.5 A or VIN falls below
    0.30 A per servo the load falls to 1.566 A and clears both screens.
    Verify sustained output at actual VIN, enclosure temperature and airflow.
 
+**Would a higher cell voltage or lower volume suffice?** No. The extra
+144 points in [pip_power.py](../../code/scripts/pip_power.py) use a
+hypothetical 3.50 V source. The rows below keep capture, all eight rangers
+and the coils on at 85% converter efficiency and 105 mΩ total path resistance.
+The speaker figures are electrical output assumptions. A volume setting
+does not establish a power limit.
+
+| Speaker W | Grip A | Lift A | 5 V load A | Converter VIN | Pack A |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.25 | 0.20 | 0.05 | 1.668 | 3.176 V | 3.08979 |
+| 0.25 | 0.50 | 0.40 | 2.318 | 3.027 V | **4.50455** |
+| Idle | 0.50 | 0.50 | 2.366 | 3.015 V | **4.61573** |
+| 1.00 | 0.50 | 0.50 | 2.581 | 2.962 V | **5.12627** |
+
+The second row exceeds the 4.5 A bound before rounding. The first clears
+the DC screens only. With the separate actuator branch below, 3.50 V at
+full load still draws 5.021 A through 65 mΩ of shared path. Logic VIN
+falls from 2.831 V at 95 mΩ to 2.795 V at 100 mΩ. A higher operating
+threshold alone cannot qualify either circuit.
+
+Closing a mux disconnects its bus lines. Each [ranger](../../code/firmware/body/lib/TofBus/TofBus.cpp)
+continues converting. If conversions used the full 33 ms budget one at a
+time, five critical and three side sensors would require
+`5 × 33/200 + 3 × 33/351 = 1.107` seconds per second to meet their
+[freshness limits](../../code/firmware/body/include/TofWireLimits.h), before
+bus overhead. [Scan order](../../code/firmware/body/lib/TofBus/RangeScanOrder.h)
+already skips side polls after half a critical window. Count every powered
+sensor until a different schedule proves both freshness and current.
+
 **Check the charger separately.** [TI SLUS810N §9.3.4.2](https://www.ti.com/lit/ds/symlink/bq24075.pdf#page=24)
 describes BAT-to-OUT short detection and retries even without an input supply.
 [§8.5](https://www.ti.com/lit/ds/symlink/bq24075.pdf#page=12) lists 200–300 mV

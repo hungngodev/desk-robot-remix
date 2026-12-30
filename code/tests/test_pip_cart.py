@@ -308,7 +308,7 @@ def test_power_sweep_detects_combined_demand(plan):
         assert p.rail_v + p.pack_a * p.path_ohm == pytest.approx(p.cell_v)
         assert p.rail_v * p.pack_a * p.efficiency == pytest.approx(p.load_a * 5)
     nominal, overload = [
-        next(p for p in points if (p.cell_v, p.efficiency, p.path_ohm, p.hold_a)
+        next(p for p in points if (p.cell_v, p.efficiency, p.path_ohm, p.grip_a)
              == (3.3, 0.90, 0.055, hold))
         for hold in (0.2, 0.5)
     ]
@@ -336,10 +336,10 @@ def test_capture_profiles_keep_both_holds(
 ):
     import pip_power
 
-    points = pip_power.sweep(plan, coils=coils, speech=speech)
+    points = pip_power.sweep(plan, coils=coils, speaker_w=float(speech))
     assert sum(p.pack_a > 4.5 or p.rail_v < 2.8 for p in points) == failures
     worst = max(points, key=lambda p: p.pack_a)
-    assert worst.hold_a == 0.5
+    assert worst.grip_a == 0.5
     assert worst.pack_a == pytest.approx(pack_a, abs=0.0005)
     assert worst.hold_limit_a() == pytest.approx(hold_limit, abs=0.0005)
     # A flat, illustrative 5 V output cap further constrains every schedule.
@@ -352,10 +352,10 @@ def test_capture_profiles_keep_both_holds(
 def test_stationary_idle_audio_still_requires_a_converter_and_bq_drop_check(plan):
     import pip_power
 
-    points = pip_power.sweep(plan, coils=False, speech=False)
+    points = pip_power.sweep(plan, coils=False, speaker_w=0)
     peak = max(points, key=lambda p: p.pack_a)
     assert pip_power.BQ_SC_MIN_V / peak.pack_a == pytest.approx(0.04977, abs=1e-5)
-    within_screen = {p.hold_a for p in points if p.load_a <= pip_power.LOW_VIN_OUTPUT_A}
+    within_screen = {p.grip_a for p in points if p.load_a <= pip_power.LOW_VIN_OUTPUT_A}
     assert within_screen == {0.0, 0.1, 0.2, 0.3}
 
 
@@ -371,7 +371,7 @@ def test_path_redesign_can_be_current_or_voltage_limited(plan):
     assert replace(worst, path_ohm=0).hold_limit_a() < 0.5
     # At 125 mΩ, the 2.8 V floor binds at 4 A before the 4.5 A ceiling.
     sag = replace(worst, path_ohm=0.125)
-    assert sag.load_a + 2 * (sag.hold_limit_a() - sag.hold_a) == pytest.approx(4 * 2.8 * 0.85 / 5)
+    assert sag.load_a + 2 * (sag.hold_limit_a() - sag.grip_a) == pytest.approx(4 * 2.8 * 0.85 / 5)
     nominal = max((p for p in points if p.efficiency == 0.90), key=lambda p: p.pack_a)
     assert nominal.max_path_ohm(4.5) == pytest.approx(0.02522, abs=1e-5)
     for rating, expected_v in [(5, worst.load_a / 0.85), (6, 2.8)]:
@@ -410,7 +410,7 @@ def test_ngspice_reproduces_dc_sweep(plan, coils, speech):
 
     if shutil.which("ngspice") is None:
         pytest.skip("optional independent ngspice check")
-    points = pip_power.sweep(plan, coils=coils, speech=speech)
+    points = pip_power.sweep(plan, coils=coils, speaker_w=float(speech))
     assert pip_power.verify_spice(points) == 144
 
 
@@ -645,3 +645,51 @@ def test_split_design_prices_shared_mosfets_once(plan, owned, expected):
     assert f"${expected} before delivery" in pip_cart.render(plan)
     actual = pip_cart.checkout_template(plan)["stores"]["lcsc.com"]["items"]
     assert ("dock_ir_transistor_channels" in actual) == (owned == 0)
+
+
+def test_higher_floor_still_overloads_with_asymmetric_holds(plan):
+    import pip_power
+
+    def at_corner(speaker, grip, lift):
+        points = pip_power.sweep(plan, cells=(3.50,), speaker_w=speaker, fixed_lift_a=lift)
+        return next(p for p in points
+                    if (p.efficiency, p.path_ohm, p.grip_a) == (0.85, 0.105, grip))
+
+    light = at_corner(0.25, 0.2, 0.05)
+    assert light.load_a == pytest.approx(1.668, abs=0.0005)
+    assert light.pack_a == pytest.approx(3.090, abs=0.0005)
+    heavy = at_corner(0.25, 0.5, 0.4)
+    assert heavy.pack_a == pytest.approx(4.50455, abs=0.00001)
+    assert round(heavy.pack_a, 2) == 4.50 and heavy.outside_bounds
+    assert not light.outside_bounds
+    assert at_corner(0, 0.5, 0.5).outside_bounds
+    assert not at_corner(0.25, 0.5, 0.3).outside_bounds
+    assert heavy.hold_limit_a() == pytest.approx(light.hold_limit_a())
+
+
+def test_ngspice_checks_higher_floor_and_split_voltage(plan):
+    import shutil
+
+    import pip_power
+
+    if shutil.which("ngspice") is None:
+        pytest.skip("optional independent ngspice check")
+    for watts, lift in ((0.25, 0.05), (0.25, 0.4), (0.0, 0.5), (1.0, 0.5)):
+        points = pip_power.sweep(plan, cells=(3.50,), speaker_w=watts, fixed_lift_a=lift)
+        assert pip_power.verify_spice(points) == 36
+    points = {p[0]: p[1:] for p in pip_power.split_rails(plan, cell_v=3.5)}
+    bus, logic, actuator, pack = points[65]
+    assert pack == pytest.approx(5.02058, abs=0.0001)
+    assert logic * (bus - logic) / 0.065 * 0.85 == pytest.approx(5 * 1.18106, abs=0.0002)
+    assert actuator * (bus - actuator) / 0.055 * 0.85 == pytest.approx(5 * 1.4, abs=0.0002)
+    assert points[100][1] < pip_power.CONVERTER_MIN_V < points[95][1]
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"speaker_w": -0.25}, {"fixed_lift_a": 0.6}, {"cells": (float("nan"),)}, {"cells": ()},
+])
+def test_power_model_rejects_unmodeled_loads(plan, kwargs):
+    import pip_power
+
+    with pytest.raises(ValueError, match="modeled"):
+        pip_power.sweep(plan, **kwargs)

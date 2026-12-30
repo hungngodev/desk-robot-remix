@@ -20,10 +20,15 @@ class Point:
     cell_v: float
     efficiency: float
     path_ohm: float
-    hold_a: float  # per servo
+    grip_a: float
+    lift_a: float
     load_a: float  # 5 V
     rail_v: float  # converter input
     pack_a: float
+
+    @property
+    def outside_bounds(self):
+        return self.pack_a > BAT_MAX_A or self.rail_v < CONVERTER_MIN_V
 
     def hold_limit_a(self, output_cap_a=math.inf):
         """Equal per-servo budget before margin. Negative means even the base fails."""
@@ -32,7 +37,7 @@ class Point:
             current = (self.cell_v - CONVERTER_MIN_V) / self.path_ohm
         rail = self.cell_v - current * self.path_ohm
         available = min(output_cap_a, self.efficiency * current * rail / 5)
-        return (available - (self.load_a - 2 * self.hold_a)) / 2
+        return (available - (self.load_a - self.grip_a - self.lift_a)) / 2
 
     def max_path_ohm(self, current_limit_a):
         """Necessary total resistance ceiling for this load on a candidate path."""
@@ -44,7 +49,9 @@ class Point:
         return (self.cell_v - min_rail) * min_rail / watts
 
 
-def _logic_load(plan, *, capture, speech):
+def _logic_load(plan, *, capture, speaker_w):
+    if not 0 <= speaker_w <= 1:
+        raise ValueError("Speaker output must be in the modeled 0–1 W range")
     audio = plan["audio_output_power_contract"]
     ranges = plan["range_breakout_power_contract"]
     if (audio["amplifier_vdd_v"], audio["speaker_nominal_impedance_ohm"]) != (5, 8):
@@ -53,11 +60,13 @@ def _logic_load(plan, *, capture, speech):
         raise ValueError("Recalculate for a changed 8-lane 3.3 V range supply")
     # All modules remain powered even while the two muxes are closed.
     sensors = 3.3 * (8 * 0.040 + 0.180) / (0.90 * 5)
-    head_audio = (0.347 if capture else 0.140) + (1 / (0.92 * 5) if speech else 0.0024)
+    head_audio = (0.347 if capture else 0.140) + (speaker_w / (0.92 * 5) if speaker_w else 0.0024)
     return head_audio + 0.200 + 0.050 + sensors
 
 
-def sweep(plan, *, coils=True, speech=True) -> list[Point]:
+def sweep(
+    plan, *, coils=True, speaker_w=1.0, fixed_lift_a=None, cells=(3.30, 3.35, 3.70, 4.20)
+) -> list[Point]:
     """Solve Vrail = Vcell - I*R and input power = output power / efficiency."""
     qty = {p["id"]: p["per_robot"] for p in plan["parts"]}
     links = {p["id"]: p["order_review"] for p in plan["linked_subassemblies"]}
@@ -66,18 +75,23 @@ def sweep(plan, *, coils=True, speech=True) -> list[Point]:
             or links["boost_5v_candidate"]["sku"] != "4082"
             or "bq24075_charger_candidate" not in links):
         raise ValueError("Review the motor, sensing, charger and converter model")
-    base = _logic_load(plan, capture=True, speech=speech)
+    if fixed_lift_a is not None and not 0 <= fixed_lift_a <= 0.5:
+        raise ValueError("Lift current must be in the modeled 0–0.5 A range")
+    base = _logic_load(plan, capture=True, speaker_w=speaker_w)
     if coils:
         base += qty["stepper"] * 2 * 5 / 50
     points = []
     # Include both the motion floor and the distinct recovery threshold in BatterySafety.h.
+    if not cells or any(not 3.30 <= v <= 4.20 for v in cells):
+        raise ValueError("Cell voltage outside the modeled range")
     for cell, eff, path, step in product(
-        (3.30, 3.35, 3.70, 4.20), (0.85, 0.90), (0.005, 0.055, 0.105), range(6)
+        cells, (0.85, 0.90), (0.005, 0.055, 0.105), range(6)
     ):
-        hold = step / 10
-        load = base + qty["mg90s"] * hold
+        grip = step / 10
+        lift = grip if fixed_lift_a is None else fixed_lift_a
+        load = base + grip + lift
         rail = (cell + math.sqrt(cell**2 - 4 * path * load * 5 / eff)) / 2
-        points.append(Point(cell, eff, path, hold, load, rail, load * 5 / eff / rail))
+        points.append(Point(cell, eff, path, grip, lift, load, rail, load * 5 / eff / rail))
     return points
 
 
@@ -94,7 +108,7 @@ def dock_limits(ohm, tolerance):
 
 def dock_headroom(plan, input_limit_a, *, capture, speech, out_v=4.7, efficiency=0.90):
     """Actuators off. Upper bound before other losses, not net battery current."""
-    load = _logic_load(plan, capture=capture, speech=speech)
+    load = _logic_load(plan, capture=capture, speaker_w=float(speech))
     return input_limit_a - 5 * load / (out_v * efficiency)
 
 
@@ -107,12 +121,14 @@ def _spice_rows(netlist):
             if line.strip() and line.split()[0].isdigit()]
 
 
-def split_rails(plan):
+def split_rails(plan, *, cell_v=3.30):
     """Sensitivity only. Separate actuator boost after the protected pack and common shunt."""
-    logic_a = _logic_load(plan, capture=True, speech=True)
+    if not 3.3 <= cell_v <= 4.2:
+        raise ValueError("Cell voltage outside the modeled range")
+    logic_a = _logic_load(plan, capture=True, speaker_w=1.0)
     actuator_a = max(point.load_a for point in sweep(plan)) - logic_a
     netlist = f"""Split rails under full load
-Vbat cell 0 3.3
+Vbat cell 0 {cell_v}
 Vpath path 0 0
 Bcommon cell bus I=(V(cell)-V(bus))/V(path)
 Rlogic bus logic 65m
@@ -128,9 +144,9 @@ Ba act 0 I=5*{actuator_a}/(0.85*max(.5,V(act)))
     rows = _spice_rows(netlist)
     for expected, row in zip(range(50, 106, 5), rows, strict=True):
         _, path, bus, logic, actuator = map(float, row)
-        supply = (3.30 - bus) / path
+        supply = (cell_v - bus) / path
         branch = (bus - logic) / 0.065 + (bus - actuator) / 0.055
-        if (not math.isclose(path * 1000, expected) or min(logic, actuator) <= 3.30 / 2
+        if (not math.isclose(path * 1000, expected) or min(logic, actuator) <= cell_v / 2
                 or not math.isclose(supply, branch, abs_tol=1e-4)):
             raise ValueError(f"Unexpected split-supply operating point: {row}")
         yield expected, bus, logic, actuator, supply
@@ -143,11 +159,13 @@ def verify_spice(points: list[Point]) -> int:
         points, key=lambda p: (p.cell_v, p.efficiency, p.path_ohm)
     ):
         expected = list(group)
-        netlist = f"""Pip 1S DC demand, Vhold represents amperes per servo
+        slope = 1 if expected[0].lift_a == expected[-1].lift_a else 2
+        netlist = f"""Pip 1S DC demand, Vhold represents grip amperes
 Vbat cell 0 {cell}
 Rpath cell rail {path}
 Vhold hold 0 0
-Breg rail 0 I=5*({expected[0].load_a}+2*V(hold))/({eff}*max(.5,V(rail)))
+.nodeset v(rail)={cell}
+Breg rail 0 I=5*({expected[0].load_a}+{slope}*V(hold))/({eff}*max(.5,V(rail)))
 .options reltol=1e-9 abstol=1e-12
 .dc Vhold 0.0 0.5 0.1
 .print dc v(rail) i(Vbat)
@@ -156,7 +174,7 @@ Breg rail 0 I=5*({expected[0].load_a}+2*V(hold))/({eff}*max(.5,V(rail)))
         rows = _spice_rows(netlist)
         for row, p in zip(rows, expected, strict=True):
             _, hold, rail, current = map(float, row)
-            if not (math.isclose(hold, p.hold_a, abs_tol=1e-6)
+            if not (math.isclose(hold, p.grip_a, abs_tol=1e-6)
                     and math.isclose(rail, p.rail_v, abs_tol=1e-5)
                     and math.isclose(-current, p.pack_a, abs_tol=1e-5)):
                 raise ValueError(f"ngspice mismatch for {p}: {row}")
@@ -169,16 +187,16 @@ def report_mobile(plan):
     checked = 0
     print(f"Capture with both servos held. Extra flat output screen {LOW_VIN_OUTPUT_A} A.")
     for coils, speech in product((True, False), repeat=2):
-        points = sweep(plan, coils=coils, speech=speech)
+        points = sweep(plan, coils=coils, speaker_w=float(speech))
         if simulate:
             checked += verify_spice(points)
         worst = max(points, key=lambda p: p.pack_a)
-        failures = sum(p.pack_a > BAT_MAX_A or p.rail_v < CONVERTER_MIN_V for p in points)
+        failures = sum(p.outside_bounds for p in points)
         print(f"Coils={coils}, speech={speech}, {failures}/{len(points)} outside bounds "
               f"({sum(p.pack_a > BAT_MAX_A for p in points)} above {BAT_MAX_A} A, "
               f"{sum(p.rail_v < CONVERTER_MIN_V for p in points)} below {CONVERTER_MIN_V} V)")
         print(f"  Worst at {worst.cell_v:.2f} V, {worst.efficiency:.0%}, "
-              f"{worst.path_ohm * 1000:.0f} mΩ, {worst.hold_a:.2f} A/servo. "
+              f"{worst.path_ohm * 1000:.0f} mΩ, {worst.grip_a:.2f} A/servo. "
               f"Load {worst.load_a:.3f} A, VIN {worst.rail_v:.3f} V, pack {worst.pack_a:.3f} A")
         print(f"  Path loss {worst.pack_a**2 * worst.path_ohm:.2f} W, "
               f"converter loss {worst.rail_v * worst.pack_a - 5 * worst.load_a:.2f} W")
@@ -192,6 +210,18 @@ def report_mobile(plan):
                     path = peak.max_path_ohm(rating)
                     bound = "infeasible even at 0 Ω" if path is None else f"≤{path * 1000:.2f} mΩ"
                     print(f"  {eff:.0%}, {rating} A path, total resistance {bound}")
+    print("3.50 V, 85%, 105 mΩ, capture and coils on. Separate grip and lift loads.")
+    for speaker_w, lift in ((0.25, 0.05), (0.25, 0.4), (0.0, 0.5), (1.0, 0.5)):
+        points = sweep(plan, cells=(3.50,), speaker_w=speaker_w, fixed_lift_a=lift)
+        if simulate:
+            checked += verify_spice(points)
+        for p in points:
+            if (p.efficiency, p.path_ohm) != (0.85, 0.105):
+                continue
+            print(f"  {speaker_w:.2f} W, grip {p.grip_a:.2f} A, lift {p.lift_a:.2f} A, "
+                  f"load {p.load_a:.3f} A, VIN {p.rail_v:.3f} V, pack {p.pack_a:.5f} A, "
+                  f"outside bounds={p.outside_bounds}, "
+                  f"above flat screen={p.load_a > LOW_VIN_OUTPUT_A}")
     print(f"ngspice matched {checked} points" if simulate else "Analytical only, no ngspice.")
 
 
@@ -213,7 +243,9 @@ if __name__ == "__main__":
     report_mobile(plan)
     report_dock(plan)
     if shutil.which("ngspice"):
-        print("Split supply at 3.30 V and 85%: common mΩ, bus V, logic V, actuator V, pack A")
-        for row in split_rails(plan):
-            print("%d %.3f %.3f %.3f %.3f" % row)
+        for cell in (3.30, 3.50):
+            print(f"Split supply at {cell:.2f} V and 85%: "
+                  "common mΩ, bus V, logic V, actuator V, pack A")
+            for row in split_rails(plan, cell_v=cell):
+                print("%d %.3f %.3f %.3f %.3f" % row)
     print("Demand model only. Portable power and charging remain on HOLD.")
