@@ -366,8 +366,14 @@ class OllamaChat:
         if api_format == "openai":
             choices = body.get("choices")
             first = choices[0] if isinstance(choices, list) and choices else None
-            message = first.get("message") if isinstance(first, dict) else None
+            if not isinstance(first, dict) or first.get("finish_reason", "stop") not in (
+                "stop", "tool_calls",
+            ):
+                raise error_cls(error_message)
+            message = first.get("message")
         else:
+            if body.get("done", True) is not True or body.get("done_reason", "stop") != "stop":
+                raise error_cls(error_message)
             message = body.get("message")
         if not isinstance(message, dict):
             raise error_cls(error_message)
