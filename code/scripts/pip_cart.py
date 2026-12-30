@@ -24,6 +24,7 @@ class Line:
     evidence: str = ""
     seller: str = ""
     sku: str = ""
+    product_url: str = ""
     units_per_order: int = 1
     shortfall: int = 0  # Pieces needed before applying a seller’s packs or minimum.
 
@@ -62,7 +63,8 @@ def _listing(line, offer, missing):
         minimum = _count(role, quote.get("minimum_order_units", 1))
         step = _count(role, quote.get("order_increment", 1))
         size = 1
-        lots = ((max(missing, minimum) + step - 1) // step) * step
+        priced_from = _count(role, quote.get("minimum_priced_units", 1))
+        lots = ((max(missing, minimum, priced_from) + step - 1) // step) * step
         price = _usd(role, quote["unit_price_usd"])
         label = f"{lots} × ${price}"
     else:
@@ -74,7 +76,8 @@ def _listing(line, offer, missing):
     seller = url.hostname.removeprefix("www.")
     return replace(
         line, order=lots * size, units_per_order=size, cost=cost, shortfall=missing,
-        evidence=f"{link} · {label} · {observed}", seller=seller, sku=offer["sku"],
+        evidence=f"{link} · {label} · {observed}", seller=seller,
+        sku=offer["sku"], product_url=offer["product_url"],
     )
 
 
@@ -294,7 +297,7 @@ def _comparison(rows, offers, subtotal, cap):
 def _design_estimate(rows, policy, subtotal, cap):
     """Price an incomplete alternative separately. A replacement absorbs its original line."""
     materials = policy["design_materials"]
-    priced = {line.role: line for line in rows if line.order}
+    originals = {line.role: line for line in rows}
     total = subtotal
     out = [
         "## What a split power supply and the remaining electronics could cost", "",
@@ -312,14 +315,21 @@ def _design_estimate(rows, policy, subtotal, cap):
         delta = (price * count).quantize(Decimal("0.01"), ROUND_HALF_UP)
         allocation = part["use"]
         if role := part.get("replaces"):
-            original = priced.pop(role, None)
-            if original is None or original.sku != sku or count < original.need:
+            original = originals.pop(role, None)
+            if original is None:
+                raise ValueError(f"{sku}: unknown or repeated role {role}")
+            if original.shortfall != original.need:
+                return [out[0], "", f"Reprice the shared {sku} lot after the stock change."]
+            if original.sku != sku or count < original.need + _count(sku, part["additional_units"]):
                 raise ValueError(f"{sku}: review the replaced {role} order")
+            url = part.get("url", original.product_url)
             delta -= original.cost
             allocation += f" (replaces ${original.cost:.2f})"
+        else:
+            url = part["url"]
         total += delta
         out.append(
-            f"| [{sku}]({part['url']}) | {count} × ${price} | ${delta:.2f} | {allocation} |"
+            f"| [{sku}]({url}) | {count} × ${price} | ${delta:.2f} | {allocation} |"
         )
     out.extend([
         "",

@@ -1038,8 +1038,8 @@
             "qualification_status": "HOLD",
             "vendor": "Stackpole",
             "sku": "CF14JT10K0",
-            "product_url": "https://www.digikey.com/en/products/detail/stackpole-electronics-inc/CF14JT10K0/1830374",
-            "quote": {"unit_price_usd": "0.0270", "observed_on": "2026-12-29", "evidence_kind": "indexed_seller_listing", "checkout_verified": false}
+            "product_url": "https://www.digikey.com/en/products/detail/stackpole-electronics-inc/CF14JT10K0/1741265",
+            "quote": {"unit_price_usd": "0.0270", "minimum_priced_units": 10, "observed_on": "2026-12-29", "evidence_kind": "indexed_seller_listing", "checkout_verified": false}
           },
           {
             "id": "bypass_100nf",
@@ -2244,16 +2244,16 @@
           },
           {
             "id": "room_usb_c_data_cable",
-            "name": "Data-capable USB-C cable (not charge-only)",
+            "name": "1 m USB-C to USB-C data cable for the station (check spares first)",
             "quantity_per_unit": 1,
             "fleet_quantity": 1,
             "cost_binding": "separate_candidate",
-            "vendor": "SparkFun",
-            "sku": "CAB-16905",
+            "vendor": "Amphenol",
+            "sku": "10165794-Z0100YBLF",
             "qualification_status": "HOLD",
-            "product_url": "https://www.sparkfun.com/usb-2-0-type-c-cable-1-meter.html",
+            "product_url": "https://www.digikey.com/en/products/detail/amphenol-icc-fci/10165794-Z0100YBLF/22527932",
             "notes": "1 m USB-C to USB-C USB 2.0 data cable. Inspect existing stock first. Confirm host current, connector and voltage drop.",
-            "quote": {"unit_price_usd": "6.50", "observed_on": "2026-12-29", "availability": "Listed for one, checkout and delivery unverified.", "evidence_kind": "indexed_seller_listing", "checkout_verified": false}
+            "quote": {"unit_price_usd": "4.67", "observed_on": "2026-12-29", "availability": "Single cable. Recheck tariffs and delivered price.", "evidence_kind": "indexed_seller_listing", "checkout_verified": false}
           },
           {
             "id": "room_ventilated_enclosure",
@@ -2540,17 +2540,17 @@
         "use": "Two IR gates"
       },
       "CF14JT220R": {
-        "url": "https://www.digikey.com/en/products/detail/stackpole-electronics-inc/CF14JT220R/1741346",
         "orders": 10,
         "usd": "0.027",
         "use": "Haptic, IR emitter and receiver circuits",
+        "additional_units": 4,
         "replaces": "gate_r"
       },
       "CF14JT10K0": {
-        "url": "https://www.digikey.com/en/products/detail/stackpole-electronics-inc/CF14JT10K0/1741265",
         "orders": 20,
         "usd": "0.027",
         "use": "Twelve existing biases, four IR and four RGB",
+        "additional_units": 8,
         "replaces": "bias_10k"
       },
       "CC0805KRX7R9BB104": {
@@ -2558,6 +2558,7 @@
         "orders": 50,
         "usd": "0.0166",
         "use": "LCSC C49678 lot for existing bypasses, both receivers and radar",
+        "additional_units": 3,
         "replaces": "bypass_100nf"
       },
       "PRT-17912": {
@@ -2579,10 +2580,10 @@
         "use": "Haptic 3 V supply, check stall load and heat"
       },
       "CL31B106KOHNNNE": {
-        "url": "https://www.digikey.com/en/products/detail/samsung-electro-mechanics/CL31B106KOHNNNE/3886740",
         "orders": 3,
         "usd": "0.26",
         "use": "Amplifier plus regulator input and output",
+        "additional_units": 2,
         "replaces": "amp_10uf"
       },
       "1551V4WH": {

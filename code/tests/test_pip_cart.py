@@ -157,15 +157,15 @@ def test_reject_double_counting_and_orphaned_bindings(plan):
 def test_published_buyer_view_tracks_plan_and_never_grants_release(plan):
     sheet = pip_cart.render(plan)
     assert sheet == (HARDWARE / "pip-cart.md").read_text()
-    assert "$259.05" in sheet and "$272.72" in sheet and "at most $27.28" in sheet
-    assert "$262.28" in sheet and "$10.44 saved" in sheet and "20 open rows" in sheet
+    assert "$257.22" in sheet and "$270.89" in sheet and "at most $29.11" in sheet
+    assert "$260.45" in sheet and "$10.44 saved" in sheet and "20 open rows" in sheet
     assert "Quote needed" not in sheet
     assert "delivery ZIP" not in sheet and "HOLD" in sheet
     # Show the selected basket difference separately from the incomplete alternatives.
     imu = next(p for p in plan["parts"] if p["id"] == "imu")
     imu["order_review"]["quote"]["unit_price_usd"] = "31.94"
     updated = pip_cart.render(plan)
-    assert "$302.72" in updated and "$2.72 over" in updated and "$292.28" in updated
+    assert "$300.89" in updated and "$0.89 over" in updated and "$290.45" in updated
     assert "HOLD" in updated
 
 
@@ -268,7 +268,7 @@ def test_partial_order_requires_its_paid_total_and_prices_only_the_balance(plan)
     assert row.paid == Decimal("2.99")
     store = pip_cart.checkout_template(plan)["stores"]["aliexpress.com"]
     assert store["items"]["cliff_obstacle"]["order_quantity"] == 3
-    assert "$272.72 accounted for" in pip_cart.render(plan)
+    assert "$270.89 accounted for" in pip_cart.render(plan)
 
 
 def test_seller_minima_hold_when_stock_covers_part_of_a_pack(plan):
@@ -431,7 +431,7 @@ def test_split_supply_loses_logic_margin_even_with_independent_actuators(plan):
 
 def test_comparison_nets_out_shared_materials_without_adding_them_to_checkout(plan):
     report = pip_cart.render(plan)
-    assert "$317.08 before delivery" in report and "$17.08 over" in report
+    assert "$315.25 before delivery" in report and "$15.25 over" in report
     stores = pip_cart.checkout_template(plan)["stores"]
     assert "illumn.com" not in stores
     assert stores["digikey.com"]["items"]["bias_10k"]["order_quantity"] == 12
@@ -440,6 +440,29 @@ def test_comparison_nets_out_shared_materials_without_adding_them_to_checkout(pl
     plan["order_review"]["design_materials"]["CF14JT10K0"]["orders"] = 10
     with pytest.raises(ValueError, match="replaced bias_10k"):
         pip_cart.render(plan)
+
+
+def test_shared_resistor_lot_uses_the_same_listing_and_covers_all_biases(plan):
+    report = pip_cart.render(plan)
+    assert report.count("/CF14JT10K0/1741265)") == 2
+    plan["order_review"]["design_materials"]["CF14JT10K0"]["orders"] = 19
+    with pytest.raises(ValueError, match="replaced bias_10k"):
+        pip_cart.render(plan)
+
+
+@pytest.mark.parametrize("on_hand", [4, 12])
+def test_recounting_resistors_keeps_basket_and_retires_stale_bulk_estimate(plan, on_hand):
+    switch = next(item for item in plan["parts"] if item["id"] == "switch_power")
+    parts = switch["order_review"]["required_subcomponents"]
+    bias = next(item for item in parts if item["id"] == "bias_10k")
+    bias["reported_owned_total"] = on_hand
+    report = pip_cart.render(plan)
+    assert "Reprice the shared" in report and "$315.25" not in report
+    seller = pip_cart.checkout_template(plan)["stores"]["digikey.com"]["items"]
+    if on_hand == 12:
+        assert "bias_10k" not in seller
+    else:
+        assert seller["bias_10k"]["order_quantity"] == 10  # Preserve the quoted price break.
 
 
 def test_receiving_paid_sense_preserves_prior_spend_and_blocks_duplicate(plan):

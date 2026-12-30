@@ -2,7 +2,7 @@
 
 **Purchasing HOLD** · One robot, one dock and one shared station. Delivered cap **$300.00** (USD).
 
-**$272.72 accounted for** = $259.05 in 52 listing lines + $13.67 prior spend including Sense. That leaves **at most $27.28** before 20 open rows, shipping, sales tax, duties, fees and any other prior receipts.
+**$270.89 accounted for** = $257.22 in 52 listing lines + $13.67 prior spend including Sense. That leaves **at most $29.11** before 20 open rows, shipping, sales tax, duties, fees and any other prior receipts.
 
 Listings are dated price observations. Recheck stock, exact options, seller minima and checkout totals. Unpriced rows can overlap quoted components. Quote only the missing material or work. No order, fit or power approval follows from this sheet.
 
@@ -19,14 +19,14 @@ The same lines grouped by store, before shipping and tax. Count each line once.
 | 7semi.com | 5 | $57.28 |
 | aliexpress.com | 2 | $14.55 |
 | dfrobot.com | 2 | $7.70 |
-| digikey.com | 19 | $41.99 |
+| digikey.com | 20 | $46.66 |
 | electropeak.com | 5 | $16.34 |
 | hlktech.net | 1 | $2.46 |
 | lcsc.com | 5 | $3.49 |
 | pololu.com | 2 | $23.90 |
 | qualityrcparts.com | 1 | $8.49 |
 | seeedstudio.com | 2 | $26.49 |
-| sparkfun.com | 5 | $29.40 |
+| sparkfun.com | 4 | $22.90 |
 | superstitionhobbies.com | 1 | $1.99 |
 | trcelectronics.com | 2 | $24.97 |
 
@@ -39,7 +39,7 @@ These replace individual listings only if the checks pass. The selected basket a
 | [RobotShop 34-00015](https://www.robotshop.com/products/interlink-electronics-circular-fsr-short-34-00015) · 2 × $7.30 · 2026-12-29 | $14.60 | $4.10 | Same 34-00015 solder tabs. Switch only if the extra delivered charges are below the saving. |
 | [ElectroPeak ARD-01-052](https://electropeak.com/nano-ch340g-arduino-usb-type-c-interface) · 1 × $2.15 · 2026-12-29 | $2.15 | $6.34 | The USB-C listing identifies ATmega328P and CH340G but omits clock and logic voltage. Verify 16 MHz and 5 V before substitution. |
 
-With all these changes the same partial basket including prior spend would be **$262.28** ($10.44 saved). Cap minus that subtotal is $37.72. Include the extra shipment if testing one range two-pack before the other three. The complete delivered total and the minimum overrun remain unknown.
+With all these changes the same partial basket including prior spend would be **$260.45** ($10.44 saved). Cap minus that subtotal is $39.55. Include the extra shipment if testing one range two-pack before the other three. The complete delivered total and the minimum overrun remain unknown.
 
 ## Pip · $146.53 listed
 
@@ -67,7 +67,7 @@ With all these changes the same partial basket including prior spend would be **
 | MAX98357A VIN branch, one keyed mating pair with 20 AWG leads for the shared #4082 rail | 1 | [Superstition Hobbies SSH094](https://superstitionhobbies.com/products/ssh094-jst-2pin-male-female-plug-connector) · 1 × $1.99 · 2026-12-29 | $1.99 |
 | 470 uF, 10 V servo bulk capacitor | 1 | [Panasonic EEU-FR1A471](https://www.digikey.com/en/products/detail/panasonic-electronic-components/EEU-FR1A471/9921021) · 1 × $0.71 · 2026-12-29 | $0.71 |
 | 1N5817 Schottky for head isolation review | 1 | [Diotec 1N5817](https://www.digikey.com/en/products/detail/diotec-semiconductor/1N5817/22599051) · 1 × $0.30 · 2026-12-29 | $0.30 |
-| 10 kOhm 5% bias resistors (10 actuator, 1 bumper, 1 haptic) | 12 | [Stackpole CF14JT10K0](https://www.digikey.com/en/products/detail/stackpole-electronics-inc/CF14JT10K0/1830374) · 12 × $0.0270 · 2026-12-29 | $0.32 |
+| 10 kOhm 5% bias resistors (10 actuator, 1 bumper, 1 haptic) | 12 | [Stackpole CF14JT10K0](https://www.digikey.com/en/products/detail/stackpole-electronics-inc/CF14JT10K0/1741265) · 12 × $0.0270 · 2026-12-29 | $0.32 |
 | 100 nF X7R 0805 (one each for amp, timer and RGB buffer) | 3 | [Yageo CC0805KRX7R9BB104](https://www.digikey.com/en/products/detail/yageo/CC0805KRX7R9BB104/302874) · 3 × $0.18 · 2026-12-29 | $0.54 |
 | 10 uF X7R 16 V 1206 for amplifier | 1 | [Samsung CL31B106KOHNNNE](https://www.digikey.com/en/products/detail/samsung-electro-mechanics/CL31B106KOHNNNE/3886740) · 1 × $0.26 · 2026-12-29 | $0.26 |
 | Normally closed micro bumper switch | 2 | [Aratas (formerly Omron Components) D2F-01L3](https://www.digikey.com/en/products/detail/omron-electronics-inc-emc-div/D2F-01L3/368448) · 2 × $2.35 · 2026-12-29 | $4.70 |
@@ -97,7 +97,7 @@ With all these changes the same partial basket including prior spend would be **
 | 2.1 x 5.5 mm 8 A right-angle PCB jack | 1 | [Same Sky PJ-063AH](https://www.digikey.com/en/products/detail/same-sky-formerly-cui-devices/PJ-063AH/2161208) · 1 × $1.62 · 2026-12-29 | $1.62 |
 | IR emitter driver (bare MOSFET) | 2 | [Alpha & Omega Semiconductor AO3400A](https://www.lcsc.com/product-detail/C20917.html) · [5 × $0.0788](https://www.lcsc.com/product-image/C20917.html) · 2026-12-29 | $0.39 |
 
-## Station · $68.33 listed
+## Station · $66.50 listed
 
 | Part | Need | Listing, order size and observation date | USD |
 | --- | ---: | --- | ---: |
@@ -106,7 +106,7 @@ With all these changes the same partial basket including prior spend would be **
 | LD2410C mmWave presence module | 1 | [Hi-Link HLK-LD2410C](https://www.hlktech.net/index.php?id=1095) · 1 × $2.46 · 2026-12-29 | $2.46 |
 | Station controller with timestamped USB serial protocol, Seeed Studio XIAO nRF52840 (XIAO BLE) | 1 | [Seeed Studio 102010448](https://www.seeedstudio.com/Seeed-XIAO-BLE-nRF52840-p-5201.html) · 1 × $9.99 · 2026-12-29 | $9.99 |
 | External >=500 mA 3.3 V regulator off USB 5 V (for SCD40/BME688) | 1 | [7Semi BO-10156](https://7semi.com/7semi-ap7361c-ldo-5v-input-to-fixed-3-3v-output/) · 1 × $1.52 · 2026-12-29 | $1.52 |
-| Data-capable USB-C cable (not charge-only) | 1 | [SparkFun CAB-16905](https://www.sparkfun.com/usb-2-0-type-c-cable-1-meter.html) · 1 × $6.50 · 2026-12-29 | $6.50 |
+| 1 m USB-C to USB-C data cable for the station (check spares first) | 1 | [Amphenol 10165794-Z0100YBLF](https://www.digikey.com/en/products/detail/amphenol-icc-fci/10165794-Z0100YBLF/22527932) · 1 × $4.67 · 2026-12-29 | $4.67 |
 
 ## Missing prices and recounts
 
@@ -180,7 +180,7 @@ Design comparison only. These **do not enter checkout**. The cylinder requires a
 | [CL31B106KOHNNNE](https://www.digikey.com/en/products/detail/samsung-electro-mechanics/CL31B106KOHNNNE/3886740) | 3 × $0.26 | $0.52 | Amplifier plus regulator input and output (replaces $0.26) |
 | [1551V4WH](https://www.digikey.com/en/products/detail/hammond-manufacturing/1551V4WH/9991609) | 1 × $3.62 | $3.62 | Vented case only. Requires board adapter, mounting hardware and RF review |
 
-**$317.08 before delivery** including $44.36 of changes and the recorded prior payment. This design is $17.08 over the cap at this stage.
+**$315.25 before delivery** including $44.36 of changes and the recorded prior payment. This design is $15.25 over the cap at this stage.
 
 This comparison assumes the servo and paw inventory suffices. Still missing are carrier fabrication, pack assembly and holder, protection and cutoff circuits, fasteners, prints, the dock interlock, remaining harness work and delivered charges. The total is neither a quote nor a minimum overrun.
 
