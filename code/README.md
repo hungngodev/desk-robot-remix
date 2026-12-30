@@ -249,17 +249,27 @@ After the locked setup above, run these from `code/`:
 uv run --no-sync python scripts/restore_upstreams.py
 
 # Run verification suites (python, body, wroom, sense, room, dock, virtual, or all)
-uv run --no-sync python scripts/verify_system.py --suite body --report /tmp/body-report.json
+(
+set -eu
+reports="$(mktemp -d)"
+reports="$(cd "$reports" && pwd -P)"
+uv run --no-sync python scripts/verify_system.py --suite body --report "$reports/body.json"
 
 # Run deterministic hardware-free whole-session virtual replay (S01–S15 + Phases 2–6)
-uv run --no-sync python scripts/verify_system.py --suite virtual --report "$(cd "$(mktemp -d)" && pwd -P)/virtual-report.json"
+uv run --no-sync python scripts/verify_system.py --suite virtual --report "$reports/virtual.json"
+)
 
 # Read-only WROOM USB inspection (motors disconnected / on stand)
 uv run --no-sync python scripts/serial_bench.py --port /dev/ttyUSB0 --inspect --samples 10
 
-# Inspect selected interaction outcomes and long-term projects
+# Inspect long-term projects
 uv run --no-sync desk-robot --config config/virtual-pet.toml pet projects robot-01
-uv run --no-sync desk-robot --config config/virtual-pet.toml pet inspect-outcome robot-01 <outcome_id>
+```
+
+To inspect one interaction, set `outcome_id` to its actual ID and run the following command.
+
+```sh
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet inspect-outcome robot-01 "${outcome_id:?Set outcome_id first}"
 ```
 
 The machine plan [full-feature-plan.json](../docs/hardware/full-feature-plan.json) and

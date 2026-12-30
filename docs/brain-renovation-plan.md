@@ -2288,8 +2288,7 @@ From `code/`, run the following checks after installing the dependencies.
 set -eu
 uv run --no-sync ruff check laptop/src laptop/server/overlay laptop/server/*.py tests scripts firmware/head/*.py firmware/head/tests
 uv run --no-sync pytest -q -ra tests firmware/head/tests
-mkdir -p ../docs/records/local
-reports="$(mktemp -d ../docs/records/local/verify.XXXXXX)"
+reports="$(mktemp -d)"
 reports="$(cd "$reports" && pwd -P)"
 uv run --no-sync python scripts/verify_system.py --suite body --report "$reports/body.json"
 uv run --no-sync python scripts/verify_system.py --suite all --report "$reports/all.json"

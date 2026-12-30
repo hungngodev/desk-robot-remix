@@ -2624,18 +2624,15 @@ async def test_scheduled_group_topic_survives_attention_handoff(
         robot_id = "robot-01"
         runtime.pet.start(robot_id)
         runtime.pet.set_voice_monitor_ready(True)
-        # Keep the current offer on real paired clocks; only the genuine
-        # prior group has an older observation timestamp in the expiry case.
-        group_at = time.monotonic() - delay
-        with monkeypatch.context() as patch:
-            for module in (attention, conversation):
-                patch.setattr(module, "time", SimpleNamespace(
-                    monotonic=lambda: group_at, time=time.time,
-                ))
-            await runtime.conversation.run(["robot-02", robot_id], topic, 2)
+        await runtime.conversation.run(["robot-02", robot_id], topic, 2)
         change = SceneChange("activity_reconsideration", "Scheduled check", 1.0)
         expected = topic if len(topic) <= 100 else "x" * 99 + "…"
-        _, data = await capture_proactive_prompt(runtime.pet, robot_id, change)
+        # Age the completed group on read. Backdating can predate a fresh runner's boot.
+        clock = conversation.continuous_monotonic
+        with monkeypatch.context() as patch:
+            for module in (attention, conversation):
+                patch.setattr(module, "continuous_monotonic", lambda: clock() + delay)
+            _, data = await capture_proactive_prompt(runtime.pet, robot_id, change)
         assert data["event"] is None and data["role"] == "initiative"
         cues = data["interaction_cues"]
         assert len(cues) <= 400
