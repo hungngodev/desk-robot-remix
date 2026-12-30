@@ -1277,6 +1277,13 @@ def _touches_vertical_edge(pixels: np.ndarray, x0: int, y0: int, x1: int, y1: in
     return False
 
 
+def _closed_ring(blob: np.ndarray) -> bool:
+    """A center connected to the background may be a gap between teeth."""
+    mask = Image.fromarray(np.pad(blob, 1).astype(np.uint8))
+    ImageDraw.floodfill(mask, (0, 0), 2)
+    return mask.getpixel((mask.width // 2, mask.height // 2)) == 0
+
+
 class HonestDeskVision:
     """Pixel-only detector: classifies color + silhouette with zero world label access."""
 
@@ -1336,6 +1343,8 @@ class HonestDeskVision:
                     & (pixels[:, :, 2] >= blo) & (pixels[:, :, 2] <= bhi)
                 )
             blobs = _connected_blobs(mask)
+            shapes: dict[int, ObjectShape] = {}
+            rings: set[int] = set()
             for i, (x0, y0, x1, y1, area) in enumerate(blobs):
                 if x0 == 0 or y0 == 0 or x1 == mask.shape[1] or y1 == mask.shape[0]:
                     continue  # A clipped block can look like a key.
@@ -1353,12 +1362,22 @@ class HonestDeskVision:
                         detected_shape = "candy"
                 if detected_shape is None or _touches_vertical_edge(pixels, x0, y0, x1, y1):
                     continue
+                shapes[i] = detected_shape
+                if detected_shape == "tape" and len(blobs) > 1 and _closed_ring(blob):
+                    rings.add(i)
+            for i, detected_shape in shapes.items():
+                x0, y0, x1, y1, area = blobs[i]
                 # A jaw or post can split a key. Its bow alone resembles
                 # a wrapper, even when the visible shaft is much smaller.
                 if any(
                     min(y1, bottom) - max(y0, top) > max(0, left - x1, x0 - right)
                     for j, (left, top, right, bottom, size) in enumerate(blobs)
                     if i != j and (detected_shape == "candy" or 2 * size >= area)
+                    and not (
+                        (right < x0 or left > x1)
+                        and ((i in rings and shapes.get(j) == "key")
+                             or (j in rings and detected_shape == "key"))
+                    )
                 ):
                     continue
                 yield cname, detected_shape, (float(x0), float(y0), float(x1), float(y1))

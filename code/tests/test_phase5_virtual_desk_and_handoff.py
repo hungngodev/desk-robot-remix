@@ -137,6 +137,16 @@ async def test_honest_desk_vision_red_tape_blue_keys_occlusion_and_spectator():
     assert await vis.detect(await h.snapshot(), "red keys") == []
 
 
+async def test_same_color_neighbors_with_a_closed_ring_stay_distinct():
+    world = VirtualDeskWorld()
+    world.move_object("red keys", 510, 280)
+    vision = HonestDeskVision()
+    found = await vision.detect(world.render_pet_camera(), "red")
+    assert sorted(d.observed_label for d in found) == ["red key", "red tape"]
+    world.set_occluded("red keys", True)
+    assert not await vision.detect(world.render_pet_camera(), "red key")
+
+
 async def test_discovery_requires_one_new_visible_subject():
     world = VirtualDeskWorld()
     vision = HonestDeskVision()
