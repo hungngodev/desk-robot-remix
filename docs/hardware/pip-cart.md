@@ -128,8 +128,8 @@ With all these changes the same partial basket including prior spend would be **
 | Pip | Filament, printed chassis/head/gripper mounts, fasteners, inserts, insulated harness | 1 | Slice the chassis, head, gripper and both brackets. Quote hardware, filament and harness net of stock. Include fabrication, termination and strain relief for eight touch pads. Exclude the listed leads and tapes. |
 | Station | Room station power branch decoupling, terminals and >200 mA 5 V VBUS wiring for LD2410C | 1 | Price radar wiring on a separate >200 mA VBUS branch, terminals and bypass parts. Verify USB and LDO thermal budget. |
 | Station | Ventilated stationary USB enclosure | 1 | Slice vented case with robot prints. Check sensor airflow and temperature bias. |
-| Pip | BQ24075 power path with real TS input and no duplicate gauge | 1 | Quote a complete carrier with pack TS, CHG and PGOOD, thermal review and input limiting. A bare IC price excludes the board. |
-| Pip | Protected 1S pack with connected NTC | 1 | Quote a protected 4.2 V 1S pouch, bonded 103AT-2 and rated keyed 22 AWG or thicker leads. Require a finished drawing within 86 x 35 x 14 mm, >=5 A continuous PCM and matching cell limits. |
+| Pip | BQ24075 power path with real TS input and no duplicate gauge | 1 | Quote the carrier with pack TS, CHG and PGOOD, thermal review and input limiting. Include both 3.3 V status pull-ups unless already fitted. The 20 bias resistors in the comparison are allocated elsewhere. |
+| Pip | Protected 1S pack with connected NTC | 1 | Quote a protected 4.2 V 1S pouch, bonded 103AT-2 with keyed temperature lead and mating termination, and rated keyed 22 AWG or thicker power leads. Require a finished drawing within 86 x 35 x 14 mm, >=5 A continuous PCM and matching cell limits. |
 | Dock | DC harness, strain relief and inlet mounting (jack listed separately) | 1 | Quote inlet mounting, leads and strain relief. Check insertion and polarity. Adapter, jack and cord are listed. |
 | Dock | Driver carrier, gate resistor, pulldown, LED current limiting and connector | 2 | Two sets of gate, pulldown and LED resistors with carrier and connectors. Include both receiver bias circuits on the robot harness. |
 
@@ -156,7 +156,7 @@ Design comparison only. These **do not enter checkout**. The cylinder requires a
 | Part | Order × USD | Added USD | Allocation |
 | --- | ---: | ---: | --- |
 | [KeepPower P1830R](https://illumn.com/batteries/18650/18650-keeppower-3000mah-samsung-inr18650-30q-protected-high-discharge-button-top.html) | 1 × $9.99 | $9.99 | Protected cylinder, requires a deeper shell and a qualified holder |
-| [103AT-2](https://www.digikey.com/en/products/detail/semitec-usa-corp/103AT-2/16579059) | 1 × $0.68 | $0.68 | Pack thermal sensor, require bonded assembly |
+| [103AT-2](https://www.digikey.com/en/products/detail/semitec-usa-corp/103AT-2/16579059) | 1 × $0.68 | $0.68 | Require bonded assembly and a separate keyed TS lead and termination. The two XT30U contacts are power only. |
 | [BQ24075RGTR](https://www.lcsc.com/product-image/C15464.html) | 1 × $1.029 | $1.03 | Logic power path IC only, carrier and TS circuit required |
 | [TMP390A2DRLR](https://www.digikey.com/en/products/detail/texas-instruments/TMP390A2DRLR/10434748) | 1 × $0.86 | $0.86 | Independent temperature cutout IC, no passives or fail-safe circuit included |
 | [Pololu 4012](https://www.pololu.com/product/4012) | 1 × $9.95 | $9.95 | Dedicated actuator boost, external isolation required |

@@ -1991,7 +1991,7 @@
       "name": "BQ24075 power path with real TS input and no duplicate gauge",
       "disposition": "unresolved",
       "order_review": {
-        "quote_gap": "Quote a complete carrier with pack TS, CHG and PGOOD, thermal review and input limiting. A bare IC price excludes the board.",
+        "quote_gap": "Quote the carrier with pack TS, CHG and PGOOD, thermal review and input limiting. Include both 3.3 V status pull-ups unless already fitted. The 20 bias resistors in the comparison are allocated elsewhere.",
         "selection_summary": "BQ24075 selected at IC level with a pack-mounted Semitec 103AT-2 on TS. Use only the separate MAX17048 gauge. Exact compact carrier unresolved.",
         "disposition": "exact_carrier_required",
         "cost_binding": "additional_component",
@@ -2049,7 +2049,7 @@
       "name": "Protected 1S pack with connected NTC",
       "disposition": "unresolved",
       "order_review": {
-        "quote_gap": "Quote a protected 4.2 V 1S pouch, bonded 103AT-2 and rated keyed 22 AWG or thicker leads. Require a finished drawing within 86 x 35 x 14 mm, >=5 A continuous PCM and matching cell limits.",
+        "quote_gap": "Quote a protected 4.2 V 1S pouch, bonded 103AT-2 with keyed temperature lead and mating termination, and rated keyed 22 AWG or thicker power leads. Require a finished drawing within 86 x 35 x 14 mm, >=5 A continuous PCM and matching cell limits.",
         "selection_summary": "Protected 1S flat pouch pack (<=86 x 35 x 14 mm CAD envelope, >=5 A continuous PCM, >=22 AWG rated connector) with real Semitec 103AT-2 NTC (10 kOhm @ 25 C, B25/85 = 3435 K per Semitec AT series). Cylindrical 18650 (dia 18.2 mm, ~21-22 mm w/ holder) does NOT fit the 14 mm tray without deepening tray to >=22 mm + >=5 A PCM + Kapton-strapped 103AT-2 NTC.",
         "disposition": "exact_carrier_required",
         "cost_binding": "additional_component",
@@ -2453,7 +2453,7 @@
         "url": "https://www.digikey.com/en/products/detail/semitec-usa-corp/103AT-2/16579059",
         "orders": 1,
         "usd": "0.68",
-        "use": "Pack thermal sensor, require bonded assembly"
+        "use": "Require bonded assembly and a separate keyed TS lead and termination. The two XT30U contacts are power only."
       },
       "BQ24075RGTR": {
         "url": "https://www.lcsc.com/product-image/C15464.html",
