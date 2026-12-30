@@ -33,7 +33,8 @@ from .spatial_capture import VerifiedStationaryCapture, capture_stationary_frame
 from .spatial_pose import PoseError, PoseFence, PoseReceipt
 from .tof_optics import CRITICAL_EXPIRY_MS, MIN_SIGNAL_97, SIDE_EXPIRY_MS, validate_optics
 from .transport import HeadError
-from .vision import Detection, SceneChange
+from .virtual_media import VirtualFrame
+from .vision import Detection, SceneChange, Vision
 
 ObjectShape = Literal["key", "tape", "block", "candy"]
 BODY_IDLE_WATCHDOG_MS = 500
@@ -1291,16 +1292,28 @@ class HonestDeskVision:
         parsed = _parse_label(label)
         if parsed is None:
             return []
-        want_color, want_shape = parsed
+        return await asyncio.to_thread(self._find, jpeg, label, *parsed)
+
+    async def survey(self, jpeg: bytes) -> list[Detection]:
+        return await asyncio.to_thread(self._find, jpeg, None, None, None)
+
+    @staticmethod
+    def supports(label: str) -> bool:
+        return _parse_label(label) is not None
+
+    def _find(
+        self, jpeg: bytes, label: str | None,
+        want_color: str | None, want_shape: ObjectShape | None,
+    ) -> list[Detection]:
         return [
-            Detection(label, 0.92, box, observed_label=f"{color} {shape}")
+            Detection(label or f"{color} {shape}", 0.92, box, observed_label=f"{color} {shape}")
             for color, shape, box in self._blobs(jpeg, want_color)
             if want_shape is None or shape == want_shape
         ]
 
     async def preview_placement(self, jpeg: bytes, target: str, landmark: str, *, lab: bool):
         async def locate(query):
-            if _parse_label(query) is None:
+            if not self.supports(query):
                 return {"status": "unsupported_label"}
             status, detection = select_unique_detection(
                 await self.detect(jpeg, query), query, PET_CAMERA_WIDTH, PET_CAMERA_HEIGHT,
@@ -1409,6 +1422,30 @@ class HonestDeskVision:
                 ):
                     continue
                 yield cname, detected_shape, (float(x0), float(y0), float(x1), float(y1))
+
+
+async def ground_desk_view(
+    vision: Vision, frame: VirtualFrame, label: str,
+) -> tuple[dict[str, object], str | None]:
+    if label:
+        hits = await vision.detect(frame.jpeg_bytes, label)
+        if not hits and isinstance(vision, HonestDeskVision) and not vision.supports(label):
+            return {"target": label, "reason": "unsupported_label", "visible_matches": []}, None
+    elif isinstance(vision, HonestDeskVision):
+        hits = await vision.survey(frame.jpeg_bytes)
+    else:
+        return {}, None
+    info: dict[str, object] = {
+        "target": label or None, "detected": bool(hits), "boxes": [list(d.box) for d in hits[:8]],
+    }
+    if all(isinstance(d, Detection) and d.observed_label for d in hits[:8]):
+        info["visible_matches"] = [d.observed_label for d in hits[:8]]
+    if not label and len(hits) != 1:
+        return info, None
+    _, hit = select_unique_detection(
+        hits, label or hits[0].label, frame.width, frame.height, DEFAULT_MIN_CONFIDENCE,
+    )
+    return info, hit.observed_label if hit else None
 
 
 @dataclass(frozen=True, slots=True)

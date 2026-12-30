@@ -2299,7 +2299,10 @@ async def test_visible_objects_come_from_the_interactive_desks_camera(tmp_path, 
         near = await look("blue keys near the laptop")
         assert near["target"] == "blue keys"
         assert near["visible_matches"] == ["blue key"]
-        assert (await look("purple keys near blue keys"))["visible_matches"] == []
+        unsupported = await look("purple keys near blue keys")
+        assert unsupported["reason"] == "unsupported_label"
+        assert not unsupported["visible_matches"] and "detected" not in unsupported
+        assert sorted((await look(None))["visible_matches"]) == ["blue key", "red tape"]
         response = await client.post(path, headers=hdr, json={
             "action": "set_occluded", "name": "blue keys", "occluded": True,
         })

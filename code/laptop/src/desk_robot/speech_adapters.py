@@ -237,7 +237,9 @@ def _desk_look_exchange(
             {"role": "assistant", "content": "", "tool_calls": [{"function": call}]},
             {"role": "tool", "tool_name": "look", "content": json.dumps(receipt)},
         )
-    if data.get("source") == "virtual_desk" and isinstance(matches, list):
+    if data.get("source") == "virtual_desk" and data.get("reason") == "unsupported_label":
+        summary = "Object label unsupported. Presence or absence is unknown"
+    elif data.get("source") == "virtual_desk" and isinstance(matches, list):
         summary = ", ".join(matches) or "No matching items in view"
     elif data.get("reason") == "camera_disabled_or_unavailable":
         summary = "Camera unavailable. No visual evidence"

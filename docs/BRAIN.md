@@ -183,6 +183,8 @@ Every await preserves `robot_id`, `turn_generation`, `consent_revision`, and `ca
 
 Suppose you tap Pip, clap and ask “What changed?” The [decision loop](../code/laptop/src/desk_robot/pet_brain.py) can request `look` and `inspect` together. Each result has its own call ID. For a current view, Pip uses the latest eligible image. A comparison can include two endpoints or preserve a brief intervening event as a third image. The wording heuristic still needs testing with real speech.
 
+On the simulated desk, Pip can call `look` without a subject to find visible objects. Parallel searches in one batch share an image. A later focused search takes a fresh image. Pip can report a sighting if that search uniquely confirms one of the objects from the survey. An unsupported label leaves presence unknown. A sighting alone grants no permission to pick up or move an object.
+
 ```mermaid
 flowchart LR
     A["WROOM event / voice onset / reported sound"] --> H["One pet's recent events"]

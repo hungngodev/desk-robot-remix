@@ -42,7 +42,6 @@ from .memory import (
     StandingIntent,
 )
 from .memory_worker import DIRECTED_TERMINAL_SOURCE, MemoryWriteBackpressure
-from .object_detector import select_unique_detection
 from .operations import OperationError
 from .pet_proactive import (
     NoFreshProactiveEvidence,
@@ -95,7 +94,8 @@ from .spoken_requests import (
     strip_spoken_address,
 )
 from .transport import HeadError
-from .vision import VISION_ABSTENTION, Detection, OllamaScene, SceneChange
+from .virtual_desk import ground_desk_view
+from .vision import VISION_ABSTENTION, OllamaScene, SceneChange
 
 logger = logging.getLogger(__name__)
 _EVENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
@@ -1262,6 +1262,25 @@ class _ProjectLook:
         return self.label, self.at
 
 
+def _desk_speech_label(looks: list[tuple[ToolResult, _ProjectLook | None]]) -> str | None:
+    """One unique sighting, optionally selected from a preceding survey."""
+    if not looks or len(looks) > 2:
+        return None
+    last, hit = looks[-1]
+    if hit is None or len(looks) == 1:
+        return hit.label if hit else None
+    first = looks[0][0]
+    survey, focus = first.data, last.data
+    if (
+        first.ok and survey.get("source") == "virtual_desk" and survey.get("target") is None
+        and focus.get("target") and survey.get("source_epoch") == focus.get("source_epoch")
+        and survey.get("received_at") != focus.get("received_at")
+        and survey.get("visible_matches", []).count(hit.label) == 1
+    ):
+        return hit.label
+    return None
+
+
 def _offer_project_observation(
     context: dict[str, object], looks: Mapping[str, _ProjectLook],
 ) -> None:
@@ -1290,6 +1309,7 @@ def build_active_tool_registry(
     """Build the 7-tool ActiveToolRegistry wired to live runtime owners."""
     endpoint_url = host.settings.model_endpoint_url
     motion_generation = (state_bag or {}).get("motion_toggle_generation")
+    desk_capture_lock = asyncio.Lock()
 
     async def handle_look(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
         turn_gen = turn.turn_generation
@@ -1366,6 +1386,7 @@ def build_active_tool_registry(
             raise RuntimeError("camera_consent_disabled")
         question = str(call.arguments.get("question") or "").strip()[:280]
         focus = str(call.arguments.get("focus", turn.active_target) or "").strip()[:80]
+        survey = not question and not focus and not turn.active_target
         if not question:
             focus = focus or (turn.active_target or "").strip()[:80]
             question = (
@@ -1403,10 +1424,22 @@ def build_active_tool_registry(
             if onboard or vframe is not None:
                 _remember_visual_check()
             if onboard:
-                pixels = await head.snapshot()
-                if not _look_permitted():
-                    raise RuntimeError("camera_consent_revoked_or_superseded")
-                vframe = virtual_media.record_desk_view(robot_id, pixels, source_epoch)
+                # Share one exposure even if the renderer yields during capture.
+                async with desk_capture_lock:
+                    if not _look_permitted():
+                        raise RuntimeError("camera_consent_revoked_or_superseded")
+                    cached = state_bag.get("desk_frame") if state_bag is not None else None
+                    if cached is None:
+                        pixels = await head.snapshot()
+                        if not _look_permitted():
+                            raise RuntimeError("camera_consent_revoked_or_superseded")
+                        vframe = virtual_media.record_desk_view(robot_id, pixels, source_epoch)
+                        if state_bag is not None:
+                            state_bag["desk_frame"] = (desk_view_revision, vframe)
+                    else:
+                        revision, vframe = cached
+                        if revision != desk_view_revision or vframe.source_epoch != source_epoch:
+                            raise RuntimeError("camera_frame_expired_or_revoked")
             if vframe is None and (
                 host.settings.virtual_interactive or vstatus["source"] == "webcam"
             ):
@@ -1437,24 +1470,20 @@ def build_active_tool_registry(
                     "vlm_available": bool(vstatus["vision_available"]),
                     "verified_motion": False,
                 }
-                if vframe.source == "virtual_desk" and focus and host.settings.virtual_interactive:
-                    label = visual_search_label(focus)
-                    detections = await host.coordinator.vision.detect(vframe.jpeg_bytes, label)
-                    result["target"] = label
-                    result["detected"] = bool(detections)
-                    result["boxes"] = [list(d.box) for d in detections[:8]]
-                    if all(isinstance(d, Detection) and d.observed_label for d in detections[:8]):
-                        result["visible_matches"] = [d.observed_label for d in detections[:8]]
-                    if state_bag:
-                        _, hit = select_unique_detection(
-                            detections, label, vframe.width, vframe.height, 0.85,
+                if (
+                    vframe.source == "virtual_desk" and host.settings.virtual_interactive
+                    and (focus or (onboard and survey))
+                ):
+                    view, subject = await ground_desk_view(
+                        host.coordinator.vision, vframe, visual_search_label(focus),
+                    )
+                    result.update(view)
+                    if state_bag and subject:
+                        state_bag["candidate_looks"][call.call_id] = _ProjectLook(
+                            state_bag.get("planning_projects", frozenset()), subject,
+                            time.time() - (time.monotonic() - vframe.received_at),
+                            state_bag["turn_permitted"],
                         )
-                        if hit and hit.observed_label:
-                            state_bag["candidate_looks"][call.call_id] = _ProjectLook(
-                                state_bag.get("planning_projects", frozenset()), hit.observed_label,
-                                time.time() - (time.monotonic() - vframe.received_at),
-                                state_bag["turn_permitted"],
-                            )
                 scene = host.scene
 
                 def current_image() -> bool:
@@ -2849,7 +2878,7 @@ async def run_brain_turn(
             )
         pending_looks: dict[str, tuple[Callable[..., bool], Callable[..., bool]]] = {}
         look_summaries: dict[int, tuple[Callable[..., bool], Callable[..., bool]]] = {}
-        turn_looks: list[_ProjectLook | None] = []
+        turn_looks: list[tuple[ToolResult, _ProjectLook | None]] = []
         state_bag: dict[str, Any] = {
             "local_recall_permissions": local_recall_permissions,
             "visual_checks": pending_looks,
@@ -3253,6 +3282,8 @@ async def run_brain_turn(
                     )
                     return await _silence(state.last_initiative_suppression, action="tool")
                 raise
+            finally:
+                state_bag.pop("desk_frame", None)
             completed_effect = completed_effect or any(map(_completed_tool_effect, results))
             project_writes.record(round_calls, results, start_gen)
             completed_effect |= project_writes.uncertain
@@ -3372,10 +3403,9 @@ async def run_brain_turn(
                 r.call_id: candidates[r.call_id] for r in results
                 if r.name == "look" and r.ok and r.call_id in candidates
             }
-            # Speech uses one look across the turn. Project writes still require
-            # the preceding batch. Count failed and ambiguous reads as attempts.
             turn_looks.extend(
-                state_bag["completed_looks"].get(r.call_id) for r in results if r.name == "look"
+                (r, state_bag["completed_looks"].get(r.call_id))
+                for r in results if r.name == "look"
             )
             candidates.clear()
             pending_looks.clear()
@@ -3438,7 +3468,7 @@ async def run_brain_turn(
                 state.last_activity_decision = "defer"
             return await _silence(state.last_initiative_suppression or "model_context_superseded")
 
-        desk_label = turn_looks[0].label if len(turn_looks) == 1 and turn_looks[0] else None
+        desk_label = _desk_speech_label(turn_looks)
         proposed = decision.text.strip() if decision.action == "speak" else ""
         speak_text = desk_sighting_reply(proposed, tool_summaries, desk_label=desk_label)
         if proactive is not None and speak_text != proposed:

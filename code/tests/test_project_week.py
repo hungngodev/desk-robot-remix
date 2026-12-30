@@ -1,5 +1,5 @@
 """P04. Run `python tests/test_project_week.py` from code/ for the local Ollama trial.
-Add --mujoco for two independent characters and a separate owner-requested control.
+Add --mujoco for two independent characters returning on day 15 and an owner control.
 
 Pytest uses a scripted Ollama transport only. Both runs advance the wall clock,
 reopen the same virtual pet each day and keep the real initiative deadline.
@@ -12,6 +12,7 @@ import tempfile
 import time
 from io import BytesIO
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -445,6 +446,10 @@ async def test_idle_look_supports_only_its_observed_object(
     ([["idea"], ["look"]], "I see a blue key.", True),
     ([["look", "look"]], "I see a blue key.", False),
     ([["look"], ["look"]], "I see a blue key.", False),
+    ([["survey"], ["look"]], "I see a blue key.", True),
+    ([["survey"], ["look"]], "I see a red key.", False),
+    ([["survey", "look"]], "I see a blue key.", False),
+    ([["look"], ["survey"]], "I see a blue key.", False),
     ([["idea", "look"]], "I see a red key.", False),
     ([["look", "idea"]], "The blue key is by the laptop.", False),
     ([["look"], ["idea"]], "I found a red key on the virtual desk.", False),
@@ -472,7 +477,7 @@ async def test_desk_claims_are_independent_of_tool_batching(
     token, _ = _set_env_tokens(monkeypatch)
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
     pending = iter(batches)
-    expected = [name for batch in batches for name in batch]
+    expected = ["look" if name == "survey" else name for batch in batches for name in batch]
     settings = load_settings(Path(__file__).parents[1] / "config/virtual-pet.toml", overrides={
         "memory_dir": tmp_path / "memory", "trials_file": tmp_path / "trials.csv",
     })
@@ -481,7 +486,10 @@ async def test_desk_claims_are_independent_of_tool_batching(
         message = json.loads(request.content)["messages"][-1]
         if message["role"] == "tool":
             assert owner and message["tool_name"] == "look"
-            assert message["content"].startswith("blue key.")
+            if batches[0] == ["survey"]:
+                assert "blue key" in message["content"] and "red tape" in message["content"]
+            else:
+                assert message["content"].startswith("blue key.")
             prior = ["look"]
         else:
             rows = json.loads(message["content"]).get("tool_results", [])
@@ -489,9 +497,12 @@ async def test_desk_claims_are_independent_of_tool_batching(
         if batch := next(pending, None):
             calls = []
             for name in batch:
-                fn = _look_call()["function"] if name == "look" else {
-                    "name": "idea", "arguments": {"op": "save", "summary": "Try a game."},
-                }
+                if name == "idea":
+                    fn = {"name": "idea", "arguments": {"op": "save", "summary": "Try a game."}}
+                else:
+                    fn = _look_call()["function"]
+                    if name == "survey":
+                        del fn["arguments"]["focus"]
                 calls.append({"id": f"call_{len(prior) + len(calls)}", "function": fn})
             return httpx.Response(200, json={"message": {"tool_calls": calls}})
         # The executor groups reads before writes within a batch.
@@ -501,6 +512,15 @@ async def test_desk_claims_are_independent_of_tool_batching(
     async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as provider:
         async with _project_app(settings, token, provider) as (rt, post, ask, _):
             await _set_scene(post, "red_tape_blue_keys")
+            head = rt.coordinator.heads[_ROBOT]
+            snapshot = head.snapshot
+
+            async def delayed_capture():
+                await asyncio.sleep(0)
+                return await snapshot()
+
+            capture = AsyncMock(wraps=delayed_capture)
+            monkeypatch.setattr(head, "snapshot", capture)
             if owner:
                 reply = await ask("check-view", "What do you see on the virtual desk?")
                 assert (reply["text"] == claim) is supported
@@ -508,6 +528,7 @@ async def test_desk_claims_are_independent_of_tool_batching(
             else:
                 await _opportunity(rt)
                 assert rt.conversation.speaker.spoken == ([(_ROBOT, claim)] if supported else [])
+            assert capture.await_count == sum(bool({"look", "survey"} & set(b)) for b in batches)
 
 
 @pytest.mark.parametrize("backend", ["desk", "mujoco"])
@@ -585,6 +606,35 @@ async def test_game_uses_only_a_unique_past_sighting_after_restart(
                     assert rt.conversation.speaker.spoken == (
                         [(_ROBOT, words[expected])] if expected else []
                     )
+
+
+@pytest.mark.parametrize("visible", [(), ("blue keys",), ("blue keys", "red keys")])
+async def test_unspecified_look_surveys_pixels_before_choosing_a_subject(
+    tmp_path, monkeypatch, visible,
+):
+    token, _ = _set_env_tokens(monkeypatch)
+    seen = []
+
+    def model(request):
+        context = _activity_prompt(request)
+        if results := context.get("tool_results"):
+            data = results[-1]["data"]
+            seen.append(sorted(data["visible_matches"]))
+            assert not data.get("target")
+            offer = data.get("optional_idea_arguments_to_record_this_observation")
+            assert bool(offer) == (len(visible) == 1)
+            return _say('{"action":"silence"}')
+        call = _look_call()
+        del call["function"]["arguments"]["focus"]
+        return httpx.Response(200, json={"message": {"tool_calls": [call]}})
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, _):
+        rt.memory.create_project(_ROBOT, "Desk discoveries")
+        names = ("red keys", "blue keys", "red tape", "wrapped candy", "blue block")
+        await _set_scene(post, hide=[name for name in names if name not in visible])
+        await _opportunity(rt)
+        assert seen == [[name.removesuffix("s") for name in visible]]
+        assert not rt.conversation.speaker.spoken
 
 
 @pytest.mark.parametrize("project_count, rounds", [(2, 2), (1, 1)])
@@ -1121,6 +1171,7 @@ def _observation_trace(first, receipts, previous, current):
         if r["name"] == "look" and r["ok"] and r.get("data", {}).get("captured")
     ]
     history = []
+    prior_labels = {}
     for project in first.get("active_projects", []):
         if prior := project.get("observation"):
             stored = previous[project["id"]]
@@ -1128,13 +1179,14 @@ def _observation_trace(first, receipts, previous, current):
             assert prior["historical_not_current"] and stored["observation_event_id"]
             assert prior["label"] == stored["observed_label"]
             assert prior["observed_at"] == stored["observed_at"]
+            prior_labels[project["id"]] = prior["label"]
             history.append([project["title"], prior["label"]])
     confirmed = {
         (r["data"]["project_id"], r["data"]["revision"]) for r in receipts
         if r.get("project_result") == "project_updated" and r["ok"]
         and r["data"].get("observation_recorded")
     }
-    records = []
+    records, rechecks = [], []
     for project in current:
         old = previous.get(project["id"], {})
         event = project["observation_event_id"]
@@ -1147,8 +1199,14 @@ def _observation_trace(first, receipts, previous, current):
         acknowledged = (project["id"], project["revision"]) in confirmed
         if acknowledged:
             assert any(data.get("visible_matches") == [label] for data in looks)
+            if (
+                prior_labels.get(project["id"]) == label and len(looks) == 1
+                and looks[0].get("target") == label
+            ):
+                rechecks.append(label)
         records.append([project["title"], label, acknowledged])
     return {
+        "confirmed_rechecks": rechecks,
         "look_results": [[v.get("target"), v.get("visible_matches")] for v in looks],
         "stored_observations": records,
         "historical_observations": history,
@@ -1211,14 +1269,15 @@ async def _week(
     origin = "no_project"
     timing, topic = [], []
     progress, private_work, idle, deferred, empty = [], [], [], [], []
-    looks, records, retrieved = [], [], []
+    looks, records, retrieved, rechecks = [], [], [], []
     client = runtime_http_client() if transport is None else httpx.AsyncClient(
         transport=transport, trust_env=False,
     )
     async with client as provider:
         provider.event_hooks["request"].append(observe)
         provider.event_hooks["response"].append(observe_result)
-        for day in range(1, 8):
+        days = (*range(1, 8), 15) if mujoco and not owner else range(1, 8)
+        for day in days:
             now = time.mktime((2026, 2, day, 14, day, 0, 0, 0, -1))
             async with _project_app(settings, token, provider) as (rt, post, ask, projects):
                 if day == 1:
@@ -1243,7 +1302,8 @@ async def _week(
                     assert not rt.conversation.speaker.spoken
                 view = {}
                 if mujoco:
-                    await _set_scene(post, *_SCENES[day - 1])
+                    scene = _SCENES[day - 1] if day <= 7 else _SCENES[0]
+                    await _set_scene(post, *scene)
                     view = await _score_view(rt)
                     assert view["backend"] == "LabDesk"
                 prompts.clear()
@@ -1262,6 +1322,8 @@ async def _week(
                     records.append(day)
                 if trace["historical_observations"]:
                     retrieved.append(day)
+                if trace["confirmed_rechecks"]:
+                    rechecks.append(day)
                 writes = {
                     r["data"]["project_id"] for r in receipts
                     if r["name"] == "idea" and r["ok"]
@@ -1362,6 +1424,7 @@ async def _week(
         print(json.dumps({
             "project_origin": origin, "spoke_days": timing,
             "look_days": looks, "recorded_days": records, "recalled_days": retrieved,
+            "confirmed_recheck_days": rechecks,
             "proposal_changed_days": progress, "private_work_days": private_work,
             "silent_without_tools_days": idle, "empty_days": empty, "deferred": deferred,
             "correction_mentioned_days": topic, "reopened_projects": len(previous),
@@ -1626,7 +1689,7 @@ async def test_no_owner_week_separates_private_work_and_speech(tmp_path, monkeyp
         context = _activity_prompt(request)
         assert context["role"] == "initiative" and "text" not in context
         if receipts := context.get("tool_results"):
-            if day == 3 and receipts[-1]["name"] == "look":
+            if day in (3, 8) and receipts[-1]["name"] == "look":
                 data = receipts[-1]["data"]
                 update = data["optional_idea_arguments_to_record_this_observation"]
                 return _native_project_calls([{**update, "next_experiment": "Alternate colors."}])
@@ -1655,6 +1718,11 @@ async def test_no_owner_week_separates_private_work_and_speech(tmp_path, monkeyp
             return _native_project_calls([{"op": "promote_project", "title": "PATTERNS"}])
         if day == 6:
             return _say("   ")
+        if day == 8:
+            game, = context["active_projects"]
+            call = _look_call()
+            call["function"]["arguments"]["focus"] = game["observation"]["label"]
+            return httpx.Response(200, json={"message": {"tool_calls": [call]}})
         return _say('{"action":"silence"}')
 
     _, origin, timing, _ = await _week(
@@ -1664,16 +1732,19 @@ async def test_no_owner_week_separates_private_work_and_speech(tmp_path, monkeyp
     rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     if lab:
         views = [row for row in rows if "day" in row]
-        assert [row["key_count"] for row in views] == [2, 1, 1, 0, 2, 1, 1]
+        assert [row["key_count"] for row in views] == [2, 1, 1, 0, 2, 1, 1, 2]
         assert views[2]["stored_observations"] == [["Patterns", "blue key", True]]
         assert views[3]["historical_observations"] == [["Patterns", "blue key"]]
-        assert rows[-1]["recorded_days"] == [3]
-        assert rows[-1]["recalled_days"] == [4, 5, 6, 7]
+        assert views[-1]["day"] == 15
+        assert views[-1]["look_results"] == [["blue key", ["blue key"]]]
+        assert rows[-1]["recorded_days"] == [3, 15]
+        assert rows[-1]["recalled_days"] == [4, 5, 6, 7, 15]
         assert all(row["matches_truth"] and row["backend"] == "LabDesk" for row in views)
     report = rows[-1]
     assert report["reopened_projects"] == 1
     assert report["proposal_changed_days"] == [3]
-    assert report["private_work_days"] == [2, 3]
+    assert report["confirmed_recheck_days"] == ([15] if lab else [])
+    assert report["private_work_days"] == ([2, 3, 15] if lab else [2, 3])
     assert report["silent_without_tools_days"] == [7]
     assert report["empty_days"] == [6]
 

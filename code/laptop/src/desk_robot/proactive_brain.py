@@ -119,8 +119,8 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
     "look": {
         "description": (
             "Find, see or identify an object with a fresh image. "
-            'For example, look for a blue mug with {"focus":"blue mug"}. '
-            "Use view=virtual_desk for simulated objects."
+            "Use view=virtual_desk for simulated objects. Omit focus to survey "
+            "the desk when you have no subject yet."
         ),
         "parameters": {
             "type": "object",
