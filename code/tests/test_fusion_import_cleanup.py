@@ -10,6 +10,22 @@ import pytest
 SCRIPT = Path(__file__).resolve().parents[2] / "docs/cad/remixes/fusion_one_robot_scaffold.py"
 
 
+def test_staging_originals_or_a_partial_adapter_kit(tmp_path):
+    scaffold = runpy.run_path(str(SCRIPT))
+    verify = scaffold["verify_optional_fit_references"]
+    assert verify(tmp_path) is None
+
+    exporter = Path(__file__).resolve().parents[1] / "scripts/export_fit_kit.py"
+    local = tmp_path / "code/scripts/export_fit_kit.py"
+    local.parent.mkdir(parents=True)
+    local.write_bytes(exporter.read_bytes())
+    adapters = tmp_path / "docs/cad/remixes/adapter_stls"
+    adapters.mkdir(parents=True)
+    (adapters / (scaffold["ADAPTER_NAMES"][0] + ".stl")).touch()
+    with pytest.raises(ValueError, match="manifest missing"):
+        verify(tmp_path)
+
+
 @pytest.fixture
 def fusion(monkeypatch, tmp_path):
     run = runpy.run_path(str(SCRIPT))["run"]

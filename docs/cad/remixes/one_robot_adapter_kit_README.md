@@ -201,8 +201,21 @@ gates remain mandatory.
 
 ## Fusion assembly scaffold
 
-New [fusion_assembly_scaffold.py](fusion_assembly_scaffold.py) is a **Fusion GUI script**, not a generic system Python command. Place it within your cloned repository at `docs/cad/remixes/` and unzip the adapter STLs into `docs/cad/remixes/adapter_stls/`. Run in **Fusion > Utilities > Scripts and Add-Ins**. It creates a NEW direct design and stages **12 saved original STLs, up to seven adapters, and up to 17 provisional dock, battery, contact, jaw, speaker, and sensor fit references** as individually named components, interpreting unitless STL coordinates as millimeters. Generate the optional references with `python3 code/scripts/export_fit_kit.py` first. Missing original licensed meshes fail the import; missing optional fit references are omitted, not invented. It deliberately does **not** guess mesh transforms, join tracks, install a battery, make an electrical connector, or create joints. Ground/Align/Joint/Interference remains necessary after real measurements. Source and manifest are syntax checked, but Fusion GUI execution is not available in CI. See [Autodesk MeshBodies.add documentation](https://help.autodesk.com/cloudhelp/ENU/Fusion-360-API/files/fusion_MeshBodies_add.htm).
+Run [fusion_assembly_scaffold.py](fusion_assembly_scaffold.py) from this
+checkout in **Fusion → Utilities → Scripts and Add-Ins**. The
+[importer](fusion_one_robot_scaffold.py) checks the original licensed meshes
+and validates the generated files before it creates a design.
 
+- **Originals only.** With no generated candidates present, import the 12 saved originals.
+- **Complete kit.** If any candidate is present, run the [export and verification](#reproducible-prototype-stl-export)
+  first. The seven adapters and 17 provisional references must match the manifest.
+  Regenerate the full kit if files are missing, mixed or stale.
+
+Each mesh becomes a named component in a new direct design. Interpret
+[STL coordinates in millimeters](https://help.autodesk.com/cloudhelp/ENU/Fusion-360-API/files/fusion_MeshBodies_add.htm).
+Use measured parts to ground and align components, add joints and check interference.
+CI checks files and provenance. Fusion import, battery fit, track assembly and
+electrical docking still need separate checks.
 
 ## Measured printer build volume screen
 

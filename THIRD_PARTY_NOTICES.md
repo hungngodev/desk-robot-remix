@@ -1,7 +1,8 @@
 # Third-party notices
 
 The [root MIT license](LICENSE) covers original integration code only.
-The authoritative source and reuse inventory is [docs/ATTRIBUTION.md](docs/ATTRIBUTION.md).
+Use the pinned revisions and component notices below. The previous
+[attribution inventory](https://github.com/hungngodev/desk-robot-remix/blob/7323a2e477a59699e3b51a78c74e65644c2b40bc/docs/ATTRIBUTION.md) is historical.
 Do not apply the root MIT grant to upstream software, model weights, CAD,
 fonts, or other assets.
 
@@ -62,8 +63,7 @@ The core's USB CDC implementation comes from its pinned
 [Adafruit TinyUSB MIT submodule](https://github.com/adafruit/Adafruit_TinyUSB_Arduino/blob/e58ed11de15e2cfbd71f1a79cf84a2372ba27e08/LICENSE).
 These sources retain their upstream notices; the room-station source and
 relinking distribution hold above also applies to the linked core.
-The XIAO profiles use immutable core source instead of Seeed's mutable hosted
-archive; the four Feather profiles retain their separate existing platform and core pins.
+Both [XIAO station profiles](code/firmware/room_station/platformio.ini) pin the core source by revision.
 
 Keep dependency and model notices from the exact distributed revisions.
 Research references are not automatically incorporated dependencies.
