@@ -474,14 +474,85 @@ def _project_write(call: ToolCall) -> bool:
     )
 
 
-def _project_effect(data: Mapping[str, object]) -> str:
-    if data.get("project_id"):
-        if data.get("created") is False:
-            return "project_existing"
-        for effect in ("created", "updated", "retired"):
-            if data.get(effect) is True:
-                return f"project_{effect}"
+def _project_effect(call: ToolCall, data: Mapping[str, object]) -> str:
+    args = call.arguments
+    project = data.get("project_id")
+    op = args.get("op")
+    revision = data.get("revision")
+    effects = [k for k in ("created", "updated", "retired") if k in data]
+    if isinstance(project, str) and project.strip() and len(effects) == 1:
+        if op == "promote_project" and type(revision) is int and revision > 0:
+            if data.get("created") is True:
+                return "project_created"
+            if data.get("created") is False:
+                return "project_existing"
+        elif project == args.get("project_id"):
+            if op == "retire_project" and data.get("retired") is True:
+                return "project_retired"
+            expected = args.get("expected_revision")
+            if (op in ("update_project", "pause_project") and data.get("updated") is True
+                    and type(revision) is int and revision > 0
+                    and (expected is None or revision == expected + 1)
+                    and data.get("state") == ("paused" if op == "pause_project" else "active")
+                    and (not args.get("look_call_id") or data.get("observation_recorded") is True)):
+                return "project_updated"
     return "unconfirmed_project_save"
+
+
+class ProjectWrites:
+    """Keep independent project outcomes until the turn settles."""
+
+    def __init__(self) -> None:
+        self.created: set[str] = set()
+        self.failures: dict[tuple[str, str, str], str] = {}
+        self.uncertain = False
+
+    def record(
+        self, calls: Sequence[ToolCall], results: Sequence[ToolResult], generation: int,
+    ) -> None:
+        receipts = {
+            r.call_id: r for r in results
+            if r.name == "idea" and r.error != "duplicate_call_id"
+            and r.turn_generation == generation
+        }
+        previous = set(self.failures)
+        for call in calls:
+            # A refused duplicate cannot borrow the first call's result, even across operations.
+            receipt = receipts.pop(call.call_id, None)
+            if not _project_write(call):
+                continue
+            args = call.arguments
+            if requests_project_creation(args):
+                key = ("create", str(args.get("idea_id") or ""),
+                       str(args.get("title") or "").strip())
+            else:
+                key = (str(args["op"]), str(args.get("project_id")), str(args.get("look_call_id")))
+            reason = "unconfirmed_project_save"
+            if receipt and receipt.ok:
+                reason = _project_effect(call, receipt.data)
+                if reason == "project_created":
+                    project_id = str(receipt.data["project_id"])
+                    if project_id in self.created:
+                        reason = "project_existing"
+                    self.created.add(project_id)
+            elif receipt and receipt.project_result:
+                reason = receipt.project_result
+            if receipt and receipt.ok and reason in (
+                "project_created", "project_updated", "project_retired",
+            ):
+                if key in previous:
+                    self.failures.pop(key, None)
+            else:
+                self.failures[key] = reason
+                self.uncertain |= reason in ("project_write_failed", "unconfirmed_project_save")
+
+    def verified_summary(self) -> str:
+        if self.created:
+            return ("One project was created." if len(self.created) == 1
+                    else f"{len(self.created)} projects were created.")
+        if all(reason == "project_existing" for reason in self.failures.values()):
+            return "No new project was created."
+        return "I couldn't verify that the project was saved."
 
 
 def validate_tool_arguments(
@@ -924,6 +995,12 @@ class ActiveToolRegistry:
                 status=err_status,
             )
         data = dict(payload) if isinstance(payload, Mapping) else {}
+        project_result = _project_effect(call, data) if _project_write(call) else None
+        if project_result == "unconfirmed_project_save":
+            return ToolResult(
+                call_id=call.call_id, name=call.name, turn_generation=call.turn_generation,
+                ok=False, error=project_result, project_result=project_result, status="failed",
+            )
         result_status: ToolResultStatus = "observed"
         if call.name == "approach":
             # Navigation proposals NEVER authorize pickup or grasping.
@@ -945,7 +1022,7 @@ class ActiveToolRegistry:
             verified_charging=False,
             pickup_authorized=False,
             status=result_status,
-            project_result=_project_effect(data) if _project_write(call) else None,
+            project_result=project_result,
         )
 
     async def execute_batch(

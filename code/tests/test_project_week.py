@@ -643,6 +643,93 @@ async def test_private_save_needs_its_own_receipt(tmp_path, monkeypatch, case):
             assert not rt.conversation.speaker.spoken
 
 
+@pytest.mark.parametrize("case", [
+    "partial", "same_id", "next_round", "lost_receipt", "lost_reply",
+])
+async def test_private_write_failure_cannot_confirm_another_request(tmp_path, monkeypatch, case):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    attempts = []
+    create = {"op": "promote_project", "title": "Stars"}
+
+    def model(request):
+        ctx = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        receipts = ctx.get("tool_results", [])
+        if not receipts:
+            game, = ctx["active_projects"]
+            change = {"op": "update_project", "project_id": game["id"], "summary": "Moon",
+                      "expected_revision": game["revision"] - int(case == "partial")}
+            if case == "partial":
+                return _native_project_calls([create, change])
+            if case == "same_id":
+                calls = _native_project_calls([change, create]).json()["message"]["tool_calls"]
+                calls[1]["id"] = calls[0]["id"]
+                return httpx.Response(200, json={"message": {"tool_calls": calls}})
+            return _native_project_calls([change])
+        if case == "next_round" and len(receipts) == 1:
+            return _native_project_calls([create])
+        if case == "lost_reply":
+            raise httpx.ReadTimeout("provider reply lost")
+        return _invite("All saved!")
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
+        original = rt.memory.create_project(_ROBOT, "Colors")
+        update = rt.memory.update_project
+
+        def write(*args, **kwargs):
+            attempts.append(args[1])
+            result = update(*args, **kwargs)
+            if case == "lost_receipt":
+                raise TimeoutError("receipt lost")
+            return result
+
+        monkeypatch.setattr(rt.memory, "update_project", write)
+        if case == "lost_reply":
+            rt.pet.states[_ROBOT].enabled = True
+            rt.pet.set_voice_monitor_ready(True)
+            await rt.pet._reconsider_activity()
+            await rt.pet._speech_tasks[_ROBOT]
+        else:
+            await _opportunity(rt)
+        assert attempts == [original.id]
+        assert not rt.conversation.speaker.spoken
+        snapshot = await projects()
+        assert len(snapshot) == (2 if case == "partial" else 1)
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
+        assert await projects() == snapshot
+        current = rt.memory.get_project(_ROBOT, original.id)
+        assert current.revision == (1 if case == "partial" else 2)
+        corrected = rt.memory.update_project(
+            _ROBOT, original.id, current.revision, last_verified_step="Owner correction",
+        )
+        assert corrected.last_verified_step == "Owner correction"
+
+
+@pytest.mark.parametrize("payload", [
+    {"updated": True, "revision": 3, "state": "active"},
+    {"created": True, "project_id": "game", "revision": 3},
+    {"updated": True, "project_id": "other", "revision": 3, "state": "active"},
+    {"updated": True, "project_id": "game", "revision": 4, "state": "active"},
+])
+async def test_mismatched_receipt_is_never_offered_as_a_completed_write(payload):
+    from desk_robot.proactive_brain import ActiveToolRegistry, InteractionTurn, ToolCall, TurnState
+
+    async def idea(call, turn):
+        return payload
+
+    registry = ActiveToolRegistry({"idea": idea})
+    state = TurnState()
+    turn = InteractionTurn(_ROBOT, state.generation, "initiative", "")
+    call = ToolCall("edit", "idea", {
+        "op": "update_project", "project_id": "game", "expected_revision": 2,
+    })
+    result, = await registry.execute_batch(
+        [call], turn, state, endpoint_url="http://127.0.0.1:11434", motion_ready=False,
+    )
+    assert not result.ok and not result.data
+    assert result.project_result == "unconfirmed_project_save"
+
+
 async def test_no_owner_week_separates_private_work_and_speech(tmp_path, monkeypatch, capsys):
     day = 0
 

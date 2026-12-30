@@ -54,6 +54,7 @@ from .proactive_brain import (
     ActiveToolRegistry,
     BrainDecision,
     InteractionTurn,
+    ProjectWrites,
     ReminderCorrection,
     TargetReference,
     TimerQuestion,
@@ -65,7 +66,6 @@ from .proactive_brain import (
     proactive_spatial_recall_receipt,
     recall_memory_read,
     redact_context_for_endpoint,
-    requests_project_creation,
 )
 from .sensor_event_contract import (
     DIRECT_INTERACTION_KINDS,
@@ -970,28 +970,6 @@ def _synthesize_local_recall_reply(data: Mapping[str, object]) -> str:
             if labels:
                 parts.append(f"{heading}: {', '.join(labels)}.")
     return " ".join(parts) if parts else "I checked local memory and found nothing matching."
-
-
-def _record_project_saves(
-    saves: dict[tuple[str, str], ToolResult | None],
-    calls: Sequence[ToolCall], results: Sequence[ToolResult],
-) -> None:
-    """Bind each promotion to its own receipt, including a corrected retry."""
-    receipts = {
-        r.call_id: r for r in results
-        if r.name == "idea" and r.error != "duplicate_call_id"
-    }
-    for call in calls:
-        if call.name != "idea" or not requests_project_creation(call.arguments):
-            continue
-        # The requested title and origin associate retries within this turn
-        # only. The repository's project ID determines distinct saves.
-        args = call.arguments
-        request = (str(args.get("idea_id") or "").strip(), str(args.get("title") or "").strip())
-        receipt = receipts.pop(call.call_id, None)
-        prior = saves.get(request)
-        if prior is None or not prior.ok or (receipt and receipt.data.get("created") is True):
-            saves[request] = receipt
 
 
 def _completed_tool_effect(result: ToolResult) -> bool:
@@ -2508,7 +2486,7 @@ async def run_brain_turn(
                 turn_state.bind_admitted_target(start_gen, previous.task)
         timer_owner = _timer_owner(host, robot_id) if detail else None
         executed_tools: set[str] = set()
-        project_saves: dict[tuple[str, str], ToolResult | None] = {}
+        project_writes = ProjectWrites()
         seen_call_ids: set[str] = set()
         local_recall_permissions: dict[str, Callable[[], bool]] = {}
         scene_context: SceneCheckpoint | None = None
@@ -3095,6 +3073,8 @@ async def run_brain_turn(
                 planning_target = decision.active_target
                 turn_state.set_pending_target(start_gen, planning_target_ref)
             round_calls = decision.tool_calls
+            if project_writes.uncertain and any(c.name == "idea" for c in round_calls):
+                return await _silence("unconfirmed_project_save", action="tool")
             if timer_reply is not None:
                 round_calls = tuple(_bind_timer_create(c, timer_reply[1]) for c in round_calls)
             if planning_target != active_turn.active_target:
@@ -3153,7 +3133,8 @@ async def run_brain_turn(
                     return await _silence(state.last_initiative_suppression, action="tool")
                 raise
             completed_effect = completed_effect or any(map(_completed_tool_effect, results))
-            _record_project_saves(project_saves, round_calls, results)
+            project_writes.record(round_calls, results, start_gen)
+            completed_effect |= project_writes.uncertain
             if caller_task is not None and caller_task.cancelling() > prior_cancellations:
                 # The scheduler may have recovered a receipt at the canceled
                 # await boundary. Retire it before propagating caller cancellation.
@@ -3343,28 +3324,12 @@ async def run_brain_turn(
                 f"What should I remind you about in {duration}?" if timer_reply is None
                 else f"I couldn't confirm a reminder for {duration} from now."
             )
-        if project_saves and decision.action == "speak":
-            created = {
-                r.data["project_id"] for r in project_saves.values()
-                if r is not None and r.data.get("created") is True
-            }
-            if len(created) < len(project_saves):
-                if proactive is not None:
-                    reason = next((
-                        r.project_result for r in project_saves.values()
-                        if r and r.project_result and r.project_result != "project_created"
-                    ), "unconfirmed_project_save")
-                    state.suppress_initiative(reason)
-                    return await _silence(reason, action="tool")
-                if created:
-                    speak_text = (
-                        "One project was created." if len(created) == 1
-                        else f"{len(created)} projects were created."
-                    )
-                elif all(r and r.ok for r in project_saves.values()):
-                    speak_text = "No new project was created."
-                else:
-                    speak_text = "I couldn't verify that the project was saved."
+        if project_writes.failures and decision.action == "speak":
+            if proactive is not None:
+                reason = next(iter(project_writes.failures.values()))
+                state.suppress_initiative(reason)
+                return await _silence(reason, action="tool")
+            speak_text = project_writes.verified_summary()
         max_chars = getattr(constraints, "max_utterance_chars", None)
         if speak_text and type(max_chars) is int and max_chars > 0:
             speak_text = speak_text[:max_chars]
