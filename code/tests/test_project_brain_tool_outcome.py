@@ -702,18 +702,32 @@ async def test_one_project_receipt_cannot_verify_a_different_save(tmp_path, monk
         assert rt.conversation.speaker.spoken == [("robot-01", expected)]
 
 
+def _assert_project_reply(rt, result, *, quiet, repaired, claim):
+    from test_virtual_dashboard import _run_browser_scenario
+
+    partial = "I confirmed one project change. I couldn't verify the other."
+    text = "" if quiet else claim if repaired else partial
+    assert result["action"] == ("silence" if quiet else "speak")
+    assert result["text"] == text
+    assert rt.conversation.speaker.spoken == ([] if quiet else [("robot-01", text)])
+    expected = [text or "(silence)"]
+    if quiet and not repaired:
+        assert result["project_notice"] == partial
+        expected.append(partial)
+    else:
+        assert "project_notice" not in result
+    _run_browser_scenario("project", turn={"payload": result, "expected": expected})
+
+
 @pytest.mark.parametrize("case", ["stale_first", "stale_last", "retry"])
 @pytest.mark.parametrize("quiet", [True, False])
 async def test_dashboard_settles_independent_edits_and_corrected_retry(
     tmp_path, monkeypatch, case, quiet,
 ):
-    from test_virtual_dashboard import _run_browser_scenario
-
     token, _ = _set_env_tokens(monkeypatch)
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
     robot = "robot-01"
     claim = "I updated both projects."
-    partial = "I confirmed one project change. I couldn't verify the other."
     retry = case == "retry"
     observed = []
 
@@ -745,16 +759,56 @@ async def test_dashboard_settles_independent_edits_and_corrected_retry(
         assert [r["ok"] for r in observed[-1]] == {
             "stale_first": [False, True], "stale_last": [True, False], "retry": [False, True, True],
         }[case]
-        assert result["action"] == ("silence" if quiet else "speak")
-        text = "" if quiet else claim if retry else partial
-        assert result["text"] == text
-        assert rt.conversation.speaker.spoken == ([] if quiet else [(robot, text)])
-        expected = [text or "(silence)"]
-        if quiet and not retry:
-            expected.append(partial)
-        _run_browser_scenario("project", turn={"payload": result, "expected": expected})
+        _assert_project_reply(rt, result, quiet=quiet, repaired=retry, claim=claim)
 
     async with _authorized_project_session(tmp_path, token, model) as (_, _, _, projects):
         assert {p["id"]: (p["revision"], p["summary"]) for p in await projects()} == {
             a.id: (2, "New kite"), b.id: (3, "New chart") if retry else (2, "Owner correction"),
         }
+
+
+@pytest.mark.parametrize("quiet", [True, False])
+@pytest.mark.parametrize(("second_edit", "repaired"), [
+    ({"next_experiment": "Check the moonrise"}, False),
+    ({"summary": "Different summary"}, False),
+    ({"summary": "New chart"}, True),
+])
+async def test_project_retry_matches_the_requested_fields_and_values(
+    tmp_path, monkeypatch, quiet, second_edit, repaired,
+):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    claim = "I changed the summary to New chart."
+    seen = []
+
+    def model(request):
+        context = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        receipts = context.get("tool_results", [])
+        seen.append(receipts)
+        if len(receipts) < 2:
+            revision = len(receipts) + 1
+            edit = second_edit if receipts else {"summary": "New chart"}
+            return httpx.Response(200, json={"message": {"tool_calls": [{
+                "id": f"edit_{revision}", "function": {"name": "idea", "arguments": {
+                    "op": "update_project", "project_id": chart.id, "expected_revision": revision,
+                    **edit,
+                }},
+            }]}})
+        reply = {"action": "silence"} if quiet else {"action": "speak", "text": claim}
+        return httpx.Response(200, json={"message": {"content": json.dumps(reply)}})
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, ask, _):
+        chart = rt.memory.create_project("robot-01", "Moon chart", "Old")
+        rt.memory.update_project("robot-01", chart.id, 1, summary="Owner correction")
+        result = await ask("edit-chart", "Set the summary to New chart. Check the moonrise next.")
+        assert result["tool_results"] == seen[-1]
+        assert [r["project_result"] for r in seen[-1]] == [
+            "project_revision_conflict", "project_updated",
+        ]
+        _assert_project_reply(rt, result, quiet=quiet, repaired=repaired, claim=claim)
+
+    async with _authorized_project_session(tmp_path, token, model) as (_, _, _, projects):
+        saved, = await projects()
+        assert saved["id"] == chart.id and saved["revision"] == 3
+        assert saved["summary"] == second_edit.get("summary", "Owner correction")
+        assert saved["next_experiment"] == second_edit.get("next_experiment", "")

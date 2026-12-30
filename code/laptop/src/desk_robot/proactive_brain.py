@@ -527,7 +527,7 @@ class ProjectWrites:
     def __init__(self) -> None:
         self.created: set[str] = set()
         self.confirmed = 0
-        self.failures: dict[tuple[str, str, str], str] = {}
+        self.failures: dict[tuple[str, ...], str] = {}
         self.uncertain = False
 
     def record(
@@ -549,7 +549,12 @@ class ProjectWrites:
                 key = ("create", str(args.get("idea_id") or ""),
                        str(args.get("title") or "").strip())
             else:
-                key = (str(args["op"]), str(args.get("project_id")), str(args.get("look_call_id")))
+                # A corrected revision may repair the same edit, never a different field
+                # or value. Keep refused (possibly non-scalar) inputs safe to compare.
+                fields = ("look_call_id", "title", "summary", "last_verified_step",
+                          "next_experiment", "reconsider_at")
+                key = (str(args["op"]), str(args.get("project_id")),
+                       *(repr(args.get(field, ...)) for field in fields))
             reason = "unconfirmed_project_save"
             if receipt and receipt.ok:
                 reason = _project_effect(call, receipt.data)
