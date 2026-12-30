@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-29",
+  "updated_at": "2026-12-30",
   "target_robots": 5,
   "decision": "selected_full_five_pet_electrical_and_module_architecture_not_physically_qualified",
   "fixed_scope": "Five distinct autonomous tracked desk pets with independent memory and speech, ordinary-speech interruption, consented camera, touch and handling, safe operator-enabled exploration, real key and wrapped-candy lift/grip, and one dedicated independently qualified charging dock per pet; one read-only room station shared by the fleet. The FIRST complete unit must also find, record and retrieve supported stationary objects using calibrated map anchoring, verified wheel displacement, safe known support and fresh arrival checks. Reuse existing 49 parent roles and 14 overlapping linked decisions. One fully featured core is physically qualified before the remaining four.",
@@ -2600,7 +2600,7 @@
         "product_url": "https://www.robotshop.com/products/interlink-electronics-circular-fsr-short-34-00015",
         "quote": {
           "unit_price_usd": "7.30",
-          "observed_on": "2026-12-29",
+          "observed_on": "2026-12-30",
           "checkout_verified": false
         },
         "checks": "Same 34-00015 solder tabs. Switch only if the extra delivered charges are below the saving."
@@ -2611,7 +2611,7 @@
         "product_url": "https://electropeak.com/nano-ch340g-arduino-usb-type-c-interface",
         "quote": {
           "unit_price_usd": "2.15",
-          "observed_on": "2026-12-29",
+          "observed_on": "2026-12-30",
           "checkout_verified": false
         },
         "checks": "The USB-C listing identifies ATmega328P and CH340G but omits clock and logic voltage. Verify 16 MHz and 5 V before substitution."
@@ -2620,14 +2620,13 @@
     "scope": "one_robot_one_dock_one_shared_station",
     "selected_motor_variant": "stepper",
     "fuel_gauge_count": 1,
-    "budget_change_approved": true,
-    "purpose": "User-selected ordering design with approved $300.00 first-unit cap. Published specifications and listing quotes support order review before delivery/calibration; metadata is not a physical receipt, inspected stock, checkout, payment or complete-robot purchase approval.",
+    "purpose": "Use the flexible delivered target for one complete unit. Prefer widely supported compatible parts and the lowest delivered cost. Explain any premium while preserving required features. Published specifications and listing quotes support order review before delivery/calibration; metadata is not a physical receipt, inspected stock, checkout, payment or complete-robot purchase approval.",
     "post_delivery_checks": [
       "Inspect actual received quantity, PCB revision, polarity and connector pinout before applying power.",
       "Complete existing isolated rail, thermal, charging, stall-cutoff and loaded motion acceptance before their applicable physical release.",
       "Calibrate range/cliff surfaces, encoders, grip, touch, soil dry/wet points, room sensor offsets and dock optics after delivery."
     ],
-    "delivered_cap_usd": "300.00",
+    "delivered_target_usd": "300.00",
     "inventory_source": "https://github.com/hungngodev/desk-robot-remix/blob/7323a2e477a59699e3b51a78c74e65644c2b40bc/docs/hardware/fleet-inventory.json"
   }
 }

@@ -1,14 +1,14 @@
 # Pip · first-unit shopping review
 
-**Purchasing HOLD** · One robot, one dock and one shared station. Delivered cap **$300.00** (USD).
+**Purchasing HOLD** · One robot, one dock and one shared station. Flexible delivered target **$300.00** (USD).
 
-**$270.89 accounted for** = $257.22 in 52 listing lines + $13.67 prior spend including Sense. That leaves **at most $29.11** before 20 open rows, shipping, sales tax, duties, fees and any other prior receipts.
+**$270.89 accounted for** = $257.22 in 52 listing lines + $13.67 prior spend including Sense. This is **$29.11 below target** before 20 open rows, shipping, sales tax, duties, fees and any other prior receipts.
 
 Listings are dated price observations. Recheck stock, exact options, seller minima and checkout totals. Unpriced rows can overlap quoted components. Quote only the missing material or work. No order, fit or power approval follows from this sheet.
 
 [Feature and code map](wiring.md#how-the-cart-reaches-pip) · [Source plan](full-feature-plan.json) · [Stock and payment evidence](https://github.com/hungngodev/desk-robot-remix/blob/7323a2e477a59699e3b51a78c74e65644c2b40bc/docs/hardware/fleet-inventory.json) · [Assembly holds and cheaper alternatives](../HARDWARE.md#first-unit-shopping)
 
-From `code/`, run `uv run --no-sync python scripts/pip_cart.py` to regenerate. Use `--checkout-template` to regenerate the private JSON worksheet. For pack listings, `order_quantity` counts packs. Multiply by `units_per_order` to check the number of pieces. Once the open rows are resolved, match each seller’s SKU, pack size, order quantity and line total to the plan, then enter ISO dates and all charges as USD strings (including `0.00`). Exclude already listed receipts from `other_prior_usd`. Use `--checkout /private/path.json` locally. Keep addresses and receipts out of Git.
+From `code/`, run `uv run --no-sync python scripts/pip_cart.py` to regenerate. Use `--checkout-template` to regenerate the private JSON worksheet. For an alternative basket, use the same `--substitute ROLE` arguments when generating and checking the worksheet. Repeat the argument for each substitution. For pack listings, `order_quantity` counts packs. Multiply by `units_per_order` to check the number of pieces. Once the open rows are resolved, match each seller’s SKU, pack size, order quantity and line total to the plan, then enter ISO dates and all charges as USD strings (including `0.00`). Exclude already listed receipts from `other_prior_usd`. Use `--checkout /private/path.json` locally. Keep addresses and receipts out of Git.
 
 ## Compare checkout totals
 
@@ -32,14 +32,21 @@ The same lines grouped by store, before shipping and tax. Count each line once.
 
 ## Lower-cost listings pending review
 
-These replace individual listings only if the checks pass. The selected basket above is unchanged.
+These are price comparisons. Check the exact variant before switching. Compare shipping and tax for the whole order, including a separate range sample shipment if needed.
 
-| Alternative and quantity | USD | Save | Check before substitution |
-| --- | ---: | ---: | --- |
-| [RobotShop 34-00015](https://www.robotshop.com/products/interlink-electronics-circular-fsr-short-34-00015) · 2 × $7.30 · 2026-12-29 | $14.60 | $4.10 | Same 34-00015 solder tabs. Switch only if the extra delivered charges are below the saving. |
-| [ElectroPeak ARD-01-052](https://electropeak.com/nano-ch340g-arduino-usb-type-c-interface) · 1 × $2.15 · 2026-12-29 | $2.15 | $6.34 | The USB-C listing identifies ATmega328P and CH340G but omits clock and logic voltage. Verify 16 MHz and 5 V before substitution. |
+| Replacement role | Listing | USD | Check before substitution |
+| --- | --- | ---: | --- |
+| `fsr` | [RobotShop 34-00015](https://www.robotshop.com/products/interlink-electronics-circular-fsr-short-34-00015) · 2 × $7.30 · 2026-12-30 | $14.60 | Same 34-00015 solder tabs. Switch only if the extra delivered charges are below the saving. |
+| `dock_ir_beacon_controller` | [ElectroPeak ARD-01-052](https://electropeak.com/nano-ch340g-arduino-usb-type-c-interface) · 1 × $2.15 · 2026-12-30 | $2.15 | The USB-C listing identifies ATmega328P and CH340G but omits clock and logic voltage. Verify 16 MHz and 5 V before substitution. |
 
-With all these changes the same partial basket including prior spend would be **$260.45** ($10.44 saved). Cap minus that subtotal is $39.55. Include the extra shipment if testing one range two-pack before the other three. The complete delivered total and the minimum overrun remain unknown.
+| Substitutions | Sellers | Items and prior spend | Change before delivery |
+| --- | ---: | ---: | ---: |
+| Original | 13 | $270.89 | — |
+| fsr | 14 | $266.79 | $4.10 saved |
+| dock_ir_beacon_controller | 12 | $264.55 | $6.34 saved |
+| fsr + dock_ir_beacon_controller | 13 | $260.45 | $10.44 saved |
+
+Any saving disappears if extra delivered charges reach that amount.
 
 ## Pip · $146.53 listed
 
@@ -151,10 +158,11 @@ With all these changes the same partial basket including prior spend would be **
 
 ## What a split power supply and the remaining electronics could cost
 
-Design comparison only. These **do not enter checkout**. The cylinder requires a different enclosure. [Power calculations and limits](wiring.md#split-supply-study) explain why neither power layout is ready. The shared lots replace entire listed lines where indicated. The five existing AO3400A devices cover two IR switches, one haptic switch, one candidate RGB enable and a spare.
+Design comparison only. These **do not enter checkout**. The cylinder requires a different enclosure. [Power calculations and limits](wiring.md#split-supply-study) explain why neither power layout is ready. The shared lots replace entire listed lines where indicated. Allow five AO3400A devices for two IR switches, one haptic switch, one candidate RGB enable and a spare.
 
 | Part | Order × USD | Added USD | Allocation |
 | --- | ---: | ---: | --- |
+| AO3400A | [Alpha & Omega Semiconductor AO3400A](https://www.lcsc.com/product-detail/C20917.html) · [5 × $0.0788](https://www.lcsc.com/product-image/C20917.html) · 2026-12-29 | $0.00 | Shared lot after crediting the dock order |
 | [KeepPower P1830R](https://illumn.com/batteries/18650/18650-keeppower-3000mah-samsung-inr18650-30q-protected-high-discharge-button-top.html) | 1 × $9.99 | $9.99 | Protected cylinder, requires a deeper shell and a qualified holder |
 | [103AT-2](https://www.digikey.com/en/products/detail/semitec-usa-corp/103AT-2/16579059) | 1 × $0.68 | $0.68 | Require bonded assembly and a separate keyed TS lead and termination. The two XT30U contacts are power only. |
 | [BQ24075RGTR](https://www.lcsc.com/product-image/C15464.html) | 1 × $1.029 | $1.03 | Logic power path IC only, carrier and TS circuit required |
@@ -180,9 +188,9 @@ Design comparison only. These **do not enter checkout**. The cylinder requires a
 | [CL31B106KOHNNNE](https://www.digikey.com/en/products/detail/samsung-electro-mechanics/CL31B106KOHNNNE/3886740) | 3 × $0.26 | $0.52 | Amplifier plus regulator input and output (replaces $0.26) |
 | [1551V4WH](https://www.digikey.com/en/products/detail/hammond-manufacturing/1551V4WH/9991609) | 1 × $3.62 | $3.62 | Vented case only. Requires board adapter, mounting hardware and RF review |
 
-**$315.25 before delivery** including $44.36 of changes and the recorded prior payment. This design is $15.25 over the cap at this stage.
+**$315.25 before delivery** including $44.36 of changes and the recorded prior payment. This design is $15.25 over the target at this stage.
 
-This comparison assumes the servo and paw inventory suffices. Still missing are carrier fabrication, pack assembly and holder, protection and cutoff circuits, fasteners, prints, the dock interlock, remaining harness work and delivered charges. The total is neither a quote nor a minimum overrun.
+This comparison assumes the servo and paw inventory suffices. Still missing are carrier fabrication, pack assembly and holder, protection and cutoff circuits, fasteners, prints, the dock interlock, remaining harness work and delivered charges. The total is a partial estimate.
 
 
 ## Excluded from this order

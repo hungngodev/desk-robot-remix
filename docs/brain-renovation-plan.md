@@ -465,7 +465,7 @@ These are engineering choices to evaluate, distinct from the owner's settled pro
 
 ## First-unit purchasing
 
-**No full order yet.** Use the [generated shopping page](hardware/pip-cart.md) and [its source of truth](hardware/full-feature-plan.json). The $300 delivered cap includes one robot, one dock, the entire shared station, prior purchases, shipping, tax, duties, fees and packaging. Retain every required feature. No new Adafruit purchases. The photographed boards are evidence of presence, not quantity, suitability or payment. The historical $50 target and pilot cart are superseded for this decision.
+**No full order yet.** Use the [generated shopping page](hardware/pip-cart.md) and [its source of truth](hardware/full-feature-plan.json). The flexible $300 delivered target includes one robot, one dock, the entire shared station, prior purchases, shipping, tax, duties, fees and packaging. Retain every required feature. No new Adafruit purchases. The photographed boards are evidence of presence, not quantity, suitability or payment. The historical $50 target and pilot cart are superseded for this decision.
 
 | Quantity or amount | Interpretation |
 |---|---|
@@ -507,7 +507,7 @@ Record each decision separately. A merge moves reviewed software forward. It can
 |---|---|---|
 | Advance a follow-up | All changed callers agree, key negative and positive cases run, exact-head checks pass, no unresolved behavior conflict or lost local edit. | An unrelated sibling is ready, or an untested stack is healthy. |
 | Advance #2081 | Combined software tree and real launch path pass the session matrix, simulated hardware exercises actual owners, release blockers below have evidence, and builder and shopping records are internally consistent. | Physical qualification, delivery, cost of items without quotes. |
-| Place the complete order | Every required variant, stock count, pack, connector, fabrication, wiring and support role has an explicit disposition. Delivered total and prior spend are reconciled. The engineering review supports compatibility. If over cap, record explicit budget approval first. | Fitted acoustic performance, battery runtime, grip repeatability, thermal behavior. |
+| Place the complete order | Every required variant, stock count, pack, connector, fabrication, wiring and support role has an explicit disposition. Delivered total and prior spend are reconciled. The engineering review supports compatibility. Select the cheapest compatible delivered build and justify any amount above target. | Fitted acoustic performance, battery runtime, grip repeatability, thermal behavior. |
 | Enable a fitted unit | Assembly-specific commissioning and independent hardware protections pass. Keep failed capabilities unavailable while other functions continue. | Results for other devices or a five-pet installation. |
 
 ### Acceptance matrix

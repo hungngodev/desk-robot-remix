@@ -22,7 +22,7 @@ Retired research/audit docs live in Git history at [`7323a2e47`](https://github.
 - **ESP32-WROOM-32** owns local motor inhibition, watchdogs (500 ms / 200 ms moving), 250 ms drive pulse cap, NC bumper, fuel/dock lockouts, safe optional-accessory auto-discovery, `<1904`-byte UART status frames (`kReplyCapacity=1904`), and USB-only `rearm`.
 - **Startup motion invariant (Q7 `L190553`):** `motion_enabled=False` on startup; pickup is always request-only (`pickup_authorized=False`).
 - **Drivetrain:** retain **28BYJ-48 + ULN2003** with `DESK_ROBOT_STEPPER_HARDWARE_CUTOFF_QUALIFIED=0` (and DC cutoff flag `0`) until independent fail-low rail cutoff is physically measured. All 8 `VL53L0X` lanes (`0x70`) and `0x71` accessory separation stay intact.
-- **No new Adafruit hardware purchases.** Unit 1 delivered cap is `$300.00` USD.
+- **No new Adafruit hardware purchases.** Use $300 delivered as a flexible target for Unit 1. Prefer common, compatible parts and explain any premium over the cheapest viable basket.
 - **Privacy:** raw audio/video persistence OFF by default; `"don't remember this"` cascades `forget_linked_context` (`short_lived_ideas`, `standing_intents`, `interaction_outcomes`); 7-day brief outcome history; models supply evidence only, never motor authority.
 
 ## Verification

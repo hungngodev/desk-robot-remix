@@ -21,8 +21,8 @@ The bank is omitted because its size/mass are unknown, not presumed hidden insid
 verified `$13.67` payment floor and Nov 7 carrier notice — **not** inspected
 usable hardware or a reconciled total; the earlier `$18.87` listing displayed in
 the 2026-11-03 concept artwork is historical only). For current quantities,
-selected carriers and the `$300.00` first-unit cap, use
-[first-robot-order-review.md](../../../hardware/first-robot-order-review.md). No
+selected carriers and the flexible delivered target, use the
+[first-unit shopping review](../../../hardware/pip-cart.md). No
 electronic board is fitted by this concept, and the drawing does not establish
 audio/AEC performance or require a replacement head.
 

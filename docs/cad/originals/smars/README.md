@@ -25,7 +25,7 @@ under the selected first-unit plan. For the selected 5 V `28BYJ-48` + `ULN2003`
 stepper build, route through [the 28BYJ-48 SMARS remix](../smars-stepper/README.md),
 [the Fusion assembly guide](../../FUSION_ONE_ROBOT_ASSEMBLY.md),
 [the Fusion measurement sheet](../../FUSION_MEASUREMENT_SHEET.md), and
-[the first-robot order review](../../../hardware/first-robot-order-review.md).
+[the first-unit shopping review](../../../hardware/pip-cart.md).
 
 STL has no unit metadata. Check millimeters against the dimensioned motors and
 original assembly before slicing. These are collected source files, not a

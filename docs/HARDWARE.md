@@ -4,7 +4,7 @@
 
 Hardware records and generated shopping view
 - [First-unit shopping review](hardware/pip-cart.md) with seller links, pack counts, reported stock and missing prices
-- Component allocation & pricing cap: [hardware/full-feature-plan.json](hardware/full-feature-plan.json)
+- Component allocation and delivered target: [hardware/full-feature-plan.json](hardware/full-feature-plan.json)
 - Detailed pin, bus, reset-bias & power wiring: [hardware/wiring.md](hardware/wiring.md)
 - Physical measurement ledger: [records/physical-trials.csv](records/physical-trials.csv)
 - CAD meshes, STL/3MF, renders & topology reviews: `cad/`
@@ -40,7 +40,7 @@ Hardware records and generated shopping view
 - **Charger:** TI **`BQ24075`** power path with real pack NTC on `TS`. [TI SLUS810N §§8.3, 8.5](https://www.ti.com/lit/ds/symlink/bq24075.pdf) lists 4.5 A maximum recommended discharge, 1.5 A charge and 50 mV typical / 100 mV maximum BAT-to-OUT drop at 1 A, VIN = 0 and VBAT > 3 V. Verify loaded drop and heating on the exact carrier. `MCP73871` and `IP5306` rejected.
 - **5 V rail:** **Pololu `#4082` (`S13V30F5`)** buck-boost (pending low-VIN bench qualification). Generic `XL63070`/`TPS63070` clones rejected. The [DC sweep](hardware/wiring.md#mobile-load-and-charge-budget) finds cases above the charger discharge limit and below the converter input minimum. Keep portable power, live charging and actuator release on hold.
 - **Current measurement:** [Body firmware](../code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp) defaults `DESK_ROBOT_PACK_SHUNT_MOHM` to `0` (current conversion disabled). The only enabled value is `5`. [Vishay WSL25125L000FEA18](https://www.lcsc.com/product-detail/C844694.html) is a 5 mΩ resistor candidate. Require a rated INA226 current path, Kelvin sense routing, thermal checks and signed calibration.
-- **Cap & policy:** **$300.00 USD** delivered Unit 1 cap (includes `$13.67` prior Sense spend, dock, and shared station). **No new Adafruit hardware purchases.**
+- **The flexible $300 delivered target** includes the $13.67 Sense payment, dock and shared station. Prefer widely supported parts. Choose the lowest delivered cost among compatible designs and explain any premium. **No new Adafruit hardware purchases.**
 
 ### First-unit shopping
 

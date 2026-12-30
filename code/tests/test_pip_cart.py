@@ -157,7 +157,7 @@ def test_reject_double_counting_and_orphaned_bindings(plan):
 def test_published_buyer_view_tracks_plan_and_never_grants_release(plan):
     sheet = pip_cart.render(plan)
     assert sheet == (HARDWARE / "pip-cart.md").read_text()
-    assert "$257.22" in sheet and "$270.89" in sheet and "at most $29.11" in sheet
+    assert "$257.22" in sheet and "$270.89" in sheet and "$29.11 below target" in sheet
     assert "$260.45" in sheet and "$10.44 saved" in sheet and "20 open rows" in sheet
     assert "Quote needed" not in sheet
     assert "delivery ZIP" not in sheet and "HOLD" in sheet
@@ -283,11 +283,15 @@ def test_seller_minima_hold_when_stock_covers_part_of_a_pack(plan):
             pip_cart.project(plan)
 
 
-def test_cap_and_delivered_destination_cannot_drift(plan):
-    plan["order_review"]["delivered_cap_usd"] = "350.00"
-    with pytest.raises(ValueError, match="cap"):
+def test_target_is_configurable_and_destination_stays_private(plan):
+    plan["order_review"]["delivered_target_usd"] = "350.00"
+    report = pip_cart.render(plan)
+    assert "$350.00" in report and "$79.11 below target" in report
+    assert "HOLD" in report
+    plan["order_review"]["delivered_target_usd"] = "-1.00"
+    with pytest.raises(ValueError, match="target"):
         pip_cart.render(plan)
-    plan["order_review"]["delivered_cap_usd"] = "300.00"
+    plan["order_review"]["delivered_target_usd"] = "300.00"
     plan["order_review"]["destination_zip"] = "00000"
     with pytest.raises(ValueError, match="ZIP"):
         pip_cart.render(plan)
@@ -511,8 +515,8 @@ def quoted(plan):
 
 @pytest.mark.parametrize(
     "tax,amount,status",
-    [("1.63", "299.99", "within cap"), ("1.64", "300.00", "within cap"),
-     ("1.65", "300.01", "$0.01 over cap")],
+    [("1.63", "299.99", "within target"), ("1.64", "300.00", "within target"),
+     ("1.65", "300.01", "$0.01 over target")],
 )
 def test_delivered_budget_accounts_for_each_charge_once(plan, quoted, tax, amount, status):
     quoted["stores"]["electropeak.com"]["tax_usd"] = tax
@@ -595,3 +599,49 @@ def test_comparison_prices_only_the_shortfall_after_stock(plan):
     assert next(row for row in pip_cart.project(plan) if row.role == "fsr").order == 5
     report = pip_cart.render(plan)
     assert "1 × $7.30" in report and "$39.45" in report
+
+
+def test_comparison_preserves_independent_supplier_baskets(plan):
+    sheet = pip_cart.render(plan)
+    for sellers, amount in [(13, "270.89"), (14, "266.79"), (12, "264.55"), (13, "260.45")]:
+        assert f"| {sellers} | ${amount} |" in sheet
+    nano = ("dock_ir_beacon_controller",)
+    before = pip_cart.checkout_template(plan)["stores"]
+    after = pip_cart.checkout_template(plan, substitutes=nano)["stores"]
+    assert set(before) - set(after) == {"qualityrcparts.com"}
+    assert after["electropeak.com"]["items"][nano[0]]["sku"] == "ARD-01-052"
+    assert before["digikey.com"] == after["digikey.com"]
+    with pytest.raises(ValueError, match="substitution"):
+        pip_cart.checkout_template(plan, substitutes=("unknown",))
+
+
+def test_seller_change_can_erase_the_saving(plan, quoted):
+    fsr = next(item for item in plan["parts"] if item["id"] == "fsr")
+    fsr["reported_owned_total"] = 0
+
+    def quote(selection, freight):
+        stores = pip_cart.checkout_template(plan, substitutes=selection)["stores"]
+        for seller, order in stores.items():
+            fees = dict(quoted["stores"]["electropeak.com"])
+            if seller != "electropeak.com":
+                fees.update(shipping_usd=freight, tax_usd="0.00", duty_usd="0.00", fees_usd="0.00")
+            order.update(fees, items=order["items"])
+        return dict(quoted, stores=stores)
+
+    original, changed = quote((), "0.00"), quote(("fsr",), "5.00")
+    assert "Delivered quote $318.70" in pip_cart.render(plan, checkout=original)
+    assert "Delivered quote $319.60" in pip_cart.render(
+        plan, checkout=changed, substitutes=("fsr",),
+    )
+    with pytest.raises(ValueError, match="seller"):
+        pip_cart.render(plan, checkout=original, substitutes=("fsr",))
+
+
+@pytest.mark.parametrize(("owned", "expected"), [(0, "315.25"), (2, "315.25"), (5, "314.86")])
+def test_split_design_prices_shared_mosfets_once(plan, owned, expected):
+    dock = next(item for item in plan["linked_subassemblies"]
+                if item["id"] == "dock_ir_transistor_channels")
+    dock["reported_owned_total"] = owned
+    assert f"${expected} before delivery" in pip_cart.render(plan)
+    actual = pip_cart.checkout_template(plan)["stores"]["lcsc.com"]["items"]
+    assert ("dock_ir_transistor_channels" in actual) == (owned == 0)

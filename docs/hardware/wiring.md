@@ -779,7 +779,7 @@ and temperature *only* if its existing vendor driver is selected and tested on
 the actual hardware. Its address may conflict with an optional Berry pressure
 chip if someone wires both upstream: keep BMP280 on ACCESSORY mux 0x71 channel 3. No extra I2C
 sampling may starve five-channel floor polling. None of this bypasses WROOM
-local guard, MPU heartbeat, one-use operator permit, or the canonical first-unit $300.00 delivered cap ([full-feature-plan.json](full-feature-plan.json), raised from the historical $50 cap on 2026-11-30).
+local guard, MPU heartbeat or one-use operator permit. Use the [first-unit plan](full-feature-plan.json) for the flexible delivered target.
 
 
 ### Inspect extra sensor and MPU wiring without arming motors

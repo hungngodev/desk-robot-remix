@@ -75,7 +75,7 @@ Compact log of durable architecture, product, and hardware decisions.
 | IMU | Owned BerryIMU V1 | **MPU6050 (GY-521)** upstream `GPIO21/22` (`0` owned stock; BerryIMU spare only). |
 | Room station MCU | Adafruit Feather nRF52840 | **Seeed XIAO nRF52840 (`102010448`)** + external `>=500 mA` 3.3 V regulator off USB 5 V. |
 | Soil probe (`SEN0193`) | Wave-1 required | Deferred optional (`ROOM_SOIL_FITTED=1` retained in `room_full`). |
-| First-unit budget cap | Historical `$50` prototype cap | **$300.00 USD** delivered (incl. `$13.67` Sense floor, dock, station). **No new Adafruit purchases.** |
+| First-unit delivered target | Historical `$50` prototype cap | **$300.00 USD** is flexible, including $13.67 spent on Sense, dock and station costs. Prefer common parts and the cheapest compatible delivered basket. **No new Adafruit purchases.** |
 | Head face engine | GPLv3 RoboEyes | MIT Stackchan HSM + original local LVGL eye overlay (`face_eye_animator.hpp`, `ExpressionStyle` NVS `dr_expr`). |
 | Docking & spatial retrieval | Originally deferred expansions | Required in Unit 1 (dedicated dock A6 + spatial recall 9/10 reanchor <=20 mm, 8/10 return). |
 | Motion session | 120/300 s renewal | Active until user pauses/stops (always boots `motion_enabled=False`; short per-drive deadlines & watchdog retained). |
