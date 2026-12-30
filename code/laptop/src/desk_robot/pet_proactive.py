@@ -256,6 +256,7 @@ def record_non_speak_decision(
     decision: BrainDecision,
     scheduled_activity: bool,
     context_permitted: bool,
+    used_tools: bool,
 ) -> None:
     """Record suppression/activity telemetry for a non-speaking decision."""
     state.suppressed += 1
@@ -273,7 +274,7 @@ def record_non_speak_decision(
         if action != "silence" or decision.silence_reason == "invalid_speech_response":
             state.last_activity_decision = "defer"
             return
-        if decision.silence_reason == "model_chose_silence":
+        if not used_tools and decision.silence_reason == "model_chose_silence":
             state.activity_silences += 1
         state.last_activity_decision = "silence"
 

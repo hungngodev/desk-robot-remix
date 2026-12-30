@@ -97,6 +97,49 @@ async def test_bad_invitation_defers_without_poisoning_next_turn(tmp_path, monke
         assert rt.conversation.speaker.spoken == [(_ROBOT, "Try a puzzle?")]
 
 
+@pytest.mark.parametrize("work", [False, True])
+@pytest.mark.parametrize("response", ["quiet", "extra", "missing", "mixed", "speak"])
+async def test_private_finish_preserves_prior_work_and_only_counts_idle_silence(
+    tmp_path, monkeypatch, work, response,
+):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    save = _native_project_calls([{"op": "promote_project", "title": "Puzzle"}])
+    calls = 0
+
+    def model(request):
+        nonlocal calls
+        calls += 1
+        tools = json.loads(request.content)["tools"]
+        names = {t["function"]["name"] for t in tools}
+        assert {"speak", "stay_silent"} <= names
+        if work and calls == 1:
+            return save
+        quiet = {"name": "stay_silent", "arguments": {}}
+        replies = [{"function": quiet}]
+        if response == "extra":
+            quiet["arguments"] = {"text": "Private thought"}
+        elif response == "missing":
+            del quiet["arguments"]
+        elif response == "mixed":
+            replies = save.json()["message"]["tool_calls"] + replies
+        elif response == "speak":
+            replies += _invite("Play?").json()["message"]["tool_calls"]
+        return httpx.Response(200, json={"message": {"tool_calls": replies}})
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
+        state = await _opportunity(rt)
+        valid = response == "quiet"
+        assert calls == 1 + int(work)
+        assert state.last_activity_decision == ("silence" if valid else "defer")
+        assert state.last_initiative_suppression == (
+            "model_chose_silence" if valid else "invalid_speech_response"
+        )
+        assert state.activity_silences == int(valid and not work)
+        assert not rt.conversation.speaker.spoken
+        assert len(await projects()) == int(work)
+
+
 async def test_invitation_cannot_be_combined_with_project_writes(tmp_path, monkeypatch):
     token, _ = _set_env_tokens(monkeypatch)
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
@@ -825,7 +868,11 @@ def test_reopened_planner_retracts_dependent_proposals_only(tmp_path, action, co
 
 
 def _response_kind(message):
-    if message.get("tool_calls"):
+    if calls := message.get("tool_calls"):
+        if len(calls) == 1:
+            fn = calls[0].get("function", {})
+            if fn.get("name") == "stay_silent" and fn.get("arguments") == {}:
+                return "explicit_silence"
         return "native_call"
     text = (message.get("content") or "").strip()
     if not text:
@@ -1328,7 +1375,9 @@ async def test_no_owner_week_separates_private_work_and_speech(tmp_path, monkeyp
     assert report["empty_days"] == [6]
 
 
-@pytest.mark.parametrize("ending", ["speech", "json_speech", "draft", "incomplete", "blank"])
+@pytest.mark.parametrize("ending", [
+    "speech", "json_speech", "draft", "incomplete", "blank", "silent",
+])
 async def test_private_work_stays_private_after_two_tool_rounds(tmp_path, monkeypatch, ending):
     token, _ = _set_env_tokens(monkeypatch)
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
@@ -1345,6 +1394,10 @@ async def test_private_work_stays_private_after_two_tool_rounds(tmp_path, monkey
             return _native_project_calls([{"op": "promote_project", "title": "Puzzle"}])
         if ending == "speech":
             return _invite("Try a puzzle?")
+        if ending == "silent":
+            return httpx.Response(200, json={"message": {"tool_calls": [
+                {"function": {"name": "stay_silent", "arguments": {}}},
+            ]}})
         if ending == "blank":
             return _invite(" ")
         if ending == "draft":
@@ -1355,16 +1408,16 @@ async def test_private_work_stays_private_after_two_tool_rounds(tmp_path, monkey
     async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
         state = await _opportunity(rt)
         if ending != "speech":
-            assert state.last_initiative_suppression == (
-                "invalid_speech_response" if ending == "blank" else "private_draft"
-            )
+            assert state.last_initiative_suppression == {
+                "blank": "invalid_speech_response", "silent": "model_chose_silence",
+            }.get(ending, "private_draft")
             assert state.last_activity_decision == ("defer" if ending == "blank" else "silence")
             assert state.activity_silences == 0
             assert "Private notes" not in str(rt.memory.list_outcomes(_ROBOT))
         expected = [(_ROBOT, "Try a puzzle?")] if ending == "speech" else []
         assert rt.conversation.speaker.spoken == expected
         assert len(await projects()) == 1
-        assert len(rounds) == 3 and rounds[-1] == {"speak"}
+        assert len(rounds) == 3 and rounds[-1] == {"speak", "stay_silent"}
 
 
 if __name__ == "__main__":

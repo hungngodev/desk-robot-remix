@@ -146,6 +146,15 @@ class OllamaPlannerResponseError(RuntimeError):
 
 
 # A local model output mapped to BrainDecision, never a directly executable tool.
+_SILENT_RESPONSE = {
+    "type": "function",
+    "function": {
+        "name": "stay_silent",
+        "description": "Finish privately without speaking. Use this alone, after any private work.",
+        "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+}
+
 _SPEAK_RESPONSE = {
     "type": "function",
     "function": {
@@ -178,19 +187,24 @@ def _private_end(text: str, generation: int) -> BrainDecision:
     )
 
 
-def _spoken_invitation(calls: list, generation: int) -> BrainDecision | None:
+def _private_response(calls: list, generation: int) -> BrainDecision | None:
     for call in calls:
         fn = call.get("function") if isinstance(call, Mapping) else None
-        if not isinstance(fn, Mapping) or fn.get("name") != "speak":
+        if not isinstance(fn, Mapping) or fn.get("name") not in ("speak", "stay_silent"):
             continue
         args = fn.get("arguments")
-        line = args.get("text") if isinstance(args, Mapping) and set(args) == {"text"} else None
-        if len(calls) != 1 or not isinstance(line, str) or not line.strip() or len(line) > 400:
-            return BrainDecision(
-                action="silence", turn_generation=generation,
-                silence_reason="invalid_speech_response",
-            )
-        return BrainDecision(action="speak", text=line.strip(), turn_generation=generation)
+        if len(calls) == 1 and isinstance(args, Mapping):
+            if fn["name"] == "stay_silent" and not args:
+                return BrainDecision(action="silence", turn_generation=generation)
+            if fn["name"] == "speak" and set(args) == {"text"}:
+                line = args["text"]
+                if isinstance(line, str) and line.strip() and len(line) <= 400:
+                    return BrainDecision(
+                        action="speak", text=line.strip(), turn_generation=generation,
+                    )
+        return BrainDecision(
+            action="silence", turn_generation=generation, silence_reason="invalid_speech_response",
+        )
     return None
 
 
@@ -562,7 +576,7 @@ class OllamaChat:
             output = (
                 "This is a private activity, not an incoming message. Work with your tools on "
                 "what interests you, including projects of your own. For public speech call "
-                'speak. Plain text stays private. To finish quietly return {"action":"silence"}. '
+                'speak. Plain text stays private. To finish quietly call stay_silent. '
             )
         elif not free_time:
             output += (
@@ -689,7 +703,7 @@ class OllamaChat:
         }
         tool_defs = self._build_tool_defs(allowed)
         if private_activity:
-            tool_defs.append(_SPEAK_RESPONSE)
+            tool_defs.extend((_SPEAK_RESPONSE, _SILENT_RESPONSE))
         raw_msg = await self._chat_raw(
             messages,
             public_system_instruction=None if local else public_policy,
@@ -709,8 +723,8 @@ class OllamaChat:
             raise ModelDecisionError("Invalid model decision message content")
         raw_content = (raw_content_obj or "").strip()
         if private_activity:
-            if invitation := _spoken_invitation(raw_tool_calls or [], turn_generation):
-                return invitation
+            if response := _private_response(raw_tool_calls or [], turn_generation):
+                return response
             if not raw_tool_calls and raw_content_obj is not None:
                 return _private_end(raw_content, turn_generation)
             raw_content = ""

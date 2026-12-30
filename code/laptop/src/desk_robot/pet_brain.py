@@ -3500,6 +3500,7 @@ async def run_brain_turn(
                     state,
                     decision=decision,
                     scheduled_activity=proactive.scheduled_activity,
+                    used_tools=bool(executed_tools),
                     context_permitted=_model_context_permitted(),
                 )
                 return await _silence(
