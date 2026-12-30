@@ -79,6 +79,9 @@ async def test_actual_interruption_can_be_annotated_without_learning(feedback_ap
 
 @pytest.mark.parametrize(("select_outcome", "feedback", "signal"), [
     (False, "Helpful", "positive"), (True, "Not helpful", "negative"),
+    (True, "Rất hữu ích.", "positive"), (False, "Không hữu ích.", "negative"),
+    (True, "Tôi chưa có ý kiến.", None), (True, "Cái này hay xảy ra.", None),
+    (False, "Hữu ích không?", None), (True, "Không hay lắm.", "negative"),
 ])
 async def test_completed_simulated_reply_preserves_feedback_learning(
     feedback_app, select_outcome, feedback, signal,
@@ -108,7 +111,9 @@ async def test_completed_simulated_reply_preserves_feedback_learning(
             payload["outcome_id"] = row.id
         result = await client.post(f"{_PET}/feedback", headers=auth, json=payload)
         assert result.status_code == 200 and result.json()["updated"] == 1
-        assert _signal(rt.memory) == {"signal": signal, "event_id": event_id}
+        assert rt.memory.get_outcome(_RID, row.id).feedback == feedback
+        expected = {"signal": signal, "event_id": event_id} if signal else None
+        assert _signal(rt.memory) == expected
 
 
 async def test_feedback_requires_selected_effect_but_keeps_operator_annotation(feedback_app):
@@ -161,6 +166,9 @@ async def test_feedback_requires_selected_effect_but_keeps_operator_annotation(f
     ("Not right now", None), ("Wrong moment", None),
     ("Great suggestion, wrong moment", "positive"),
     ("Helpful, but badly timed", "positive"), ("Not helpful, bad timing", "negative"),
+    ("Hay lắm, nhưng sai thời điểm.", "positive"),
+    ("Helpful, nhưng không đúng lúc.", "positive"),
+    ("Không hữu ích, bad timing.", "negative"), ("Sai thời điểm.", None),
 ])
 def test_timing_is_distinct_from_usefulness(tmp_path, text, topic):
     store = MemoryStore(tmp_path, [_RID])

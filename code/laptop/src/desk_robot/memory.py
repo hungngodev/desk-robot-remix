@@ -174,8 +174,14 @@ _FEEDBACK_NEGATED_POS_RE = re.compile(
 )
 _FEEDBACK_TIMING_NEG_RE = re.compile(
     r"\b(?:badly timed|bad timing|wrong (?:time|moment)|terrible timing|poor timing|"
-    r"busy right now|not right now|wait until|too early|too late|interrupted)\b",
+    r"busy right now|not right now|wait until|too early|too late|interrupted|"
+    r"sai thời điểm|không đúng lúc)\b",
     re.I,
+)
+# Require an explicit assessment. "Hay" alone also means "often" or "or".
+_FEEDBACK_VI_RATING = re.compile(
+    r"(?P<negative>không|chưa)?\s*(?:rất )?(?:hữu ích|hay lắm)"
+    r"(?:[,.!\s]+(?:nhưng|but))?[,.!\s]*"
 )
 _FEEDBACK_POS_RE = re.compile(
     r"\b(?:good|nice|helpful|thanks|thank you|great|useful|spot on)\b",
@@ -206,6 +212,9 @@ def _classify_feedback_signal(feedback: str) -> dict[str, str]:
     words, negated = _FEEDBACK_NEGATED_POS_RE.subn(" ", words)
     positive = _FEEDBACK_POS_RE.search(words) is not None
     negative = bool(negated or _FEEDBACK_NEG_RE.search(words))
+    if rating := _FEEDBACK_VI_RATING.fullmatch(words.strip()):
+        negative = bool(rating["negative"])
+        positive = not negative
     topic = None if positive == negative else ("positive" if positive else "negative")
     if timing:
         signal = {"signal": "timing_negative"}
