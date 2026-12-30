@@ -3175,6 +3175,14 @@ class MemoryStore:
                 raise ValueError("A timer has one delivery")
 
     def create_standing_intent(
+        self, robot_id: str, trigger_kind: str, trigger_query: str, message: str, **options,
+    ) -> StandingIntent:
+        intent, _ = self.record_standing_intent(
+            robot_id, trigger_kind, trigger_query, message, **options,
+        )
+        return intent
+
+    def record_standing_intent(
         self,
         robot_id: str,
         trigger_kind: str,
@@ -3189,7 +3197,8 @@ class MemoryStore:
         source_event_id: str | None = None,
         scope: StandingIntentScope = "private",
         now: float | None = None,
-    ) -> StandingIntent:
+    ) -> tuple[StandingIntent, bool]:
+        """Return the reminder and whether this transaction inserted it."""
         self._require_robot(robot_id)
         if type(trigger_kind) is not str or not _SAFE_KEY.fullmatch(trigger_kind):
             raise ValueError("Invalid standing intent trigger_kind")
@@ -3254,7 +3263,7 @@ class MemoryStore:
                             "This request already has a different reminder. "
                             "Ask separately to create another."
                         )
-                    return intent
+                    return intent, False
             self._check_schedule(trigger_kind, due_val, deadline_val, max_deliveries)
             if source_event_id is not None:
                 self._require_unsealed_event_write(db)
@@ -3274,7 +3283,7 @@ class MemoryStore:
                 (resolved_id,),
             ).fetchone()
         assert row is not None
-        return self._intent_from_row(row)
+        return self._intent_from_row(row), True
 
     def open_standing_lease(self, robot_id: str, source_event_id: str | None) -> StandingLease:
         lease = StandingLease(robot_id, source_event_id)

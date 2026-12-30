@@ -59,6 +59,15 @@ def tool(call_id, **arguments):
     )
 
 
+def _advance_clocks(monkeypatch):
+    for mod in (pet, pet_brain):
+        continuous = mod.continuous_monotonic
+        monkeypatch.setattr(mod, "continuous_monotonic", lambda f=continuous: f() + 600)
+        monkeypatch.setattr(mod, "time", SimpleNamespace(
+            time=lambda: time.time() + 600, monotonic=lambda: time.monotonic() + 600,
+        ))
+
+
 def silence():
     return httpx.Response(200, json={"message": {"content": json.dumps({"action": "silence"})}})
 
@@ -66,7 +75,7 @@ def silence():
 @pytest.mark.parametrize(
     "case",
     ["later-update-omitted", "later-cancel-false", "later-explicit-true", "operator-confirmed",
-     "adjacent", "adjacent-cancel"],
+     "adjacent", "adjacent-cancel", "warm-retry", "evicted-retry"],
 )
 async def test_actual_signed_reminder_unverified_later_mutation(
     tmp_path, monkeypatch, bridge, case
@@ -115,7 +124,7 @@ async def test_actual_signed_reminder_unverified_later_mutation(
         pet_quiet_hours=None,
     )
     created_id = None
-    adjacent = case in ("adjacent", "adjacent-cancel")
+    adjacent = case in ("adjacent", "adjacent-cancel", "warm-retry", "evicted-retry")
     first_words = ORIGINAL_WORDS
     if adjacent:
         first_words = "Remind me when you see the blue cloth to pack it."
@@ -333,6 +342,9 @@ async def test_actual_signed_reminder_unverified_later_mutation(
                                 == {RID: generation}
                             )
 
+                            return await forward(words, generation)
+
+                        async def forward(words, generation):
                             def current():
                                 return (
                                     bridge.connections.get(DEV) is hw
@@ -357,6 +369,20 @@ async def test_actual_signed_reminder_unverified_later_mutation(
                             return result
 
                         original = await voice(first_words, 1)
+                        if case in ("warm-retry", "evicted-retry"):
+                            before = await rows()
+                            _advance_clocks(monkeypatch)
+                            if case == "evicted-retry":
+                                rt.pet._completed_turns[RID].clear()
+                            retry = await forward(first_words, 1)
+                            assert retry["event_id"] == original["event_id"]
+                            assert await rows() == before
+                            response = await voice(LATER_CANCEL, 2)
+                            result, = response["tool_results"]
+                            assert not result["data"]["canceled"]
+                            assert result["data"]["requires_mac_confirmation"]
+                            assert await rows() == before
+                            return
                         if adjacent:
                             assert (await rows())[created_id]["message"] == INITIAL
                             cancel = case == "adjacent-cancel"
@@ -552,12 +578,7 @@ async def test_mac_reminder_correction(tmp_path, monkeypatch, case):
                 assert spoken == ["Saved."]
                 return
             if case == "delayed":
-                for mod in (pet, pet_brain):
-                    continuous = mod.continuous_monotonic
-                    monkeypatch.setattr(mod, "continuous_monotonic", lambda f=continuous: f() + 600)
-                    monkeypatch.setattr(mod, "time", SimpleNamespace(
-                        time=lambda: time.time() + 600, monotonic=lambda: time.monotonic() + 600,
-                    ))
+                _advance_clocks(monkeypatch)
             pending = None
             if case == "late_result":
                 pending = asyncio.create_task(say(2, FOLLOW))

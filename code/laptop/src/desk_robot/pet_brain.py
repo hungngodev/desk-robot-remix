@@ -1176,7 +1176,7 @@ async def _handle_remind(
         if type(deadline_raw) in (int, float)
         else None
     )
-    intent = host.memory.create_standing_intent(
+    intent, inserted = host.memory.record_standing_intent(
         robot_id,
         trigger_kind,
         trigger_query,
@@ -1190,7 +1190,7 @@ async def _handle_remind(
     saved = intent.state not in ("canceled", "delivered", "expired")
     owner = state_bag.get("correction_owner") if state_bag else None
     if (
-        owner is not None and turn.voice is not None and saved and intent.revision == 1
+        inserted and owner is not None and turn.voice is not None and saved
         and not identity_uncertain and not bystander_present and source_event_id
         and source_event_id == turn.source_event_id == intent.source_event_id
         and state_bag["turn_permitted"]()
