@@ -250,6 +250,11 @@ def build_proactive_claim_grant(
     )
 
 
+def _tool_accepted(receipt: Mapping[str, object]) -> bool:
+    # A refusal can be delivered successfully without accepting the requested action.
+    return receipt["ok"] is True and receipt["status"] in ("observed", "queued")
+
+
 def record_non_speak_decision(
     state: ProactiveStateView,
     *,
@@ -278,10 +283,11 @@ def record_non_speak_decision(
     failure = next(
         (code for code in projects.failures.values() if code != "project_existing"), None,
     )
+
     if projects.uncertain:
         outcome = "tool_unconfirmed"
-    elif failure or any(not r["ok"] and not r.get("project_result") for r in receipts):
-        outcome = "tool_partial" if any(r["ok"] for r in receipts) else "tool_failed"
+    elif failure or any(not _tool_accepted(r) and not r.get("project_result") for r in receipts):
+        outcome = "tool_partial" if any(map(_tool_accepted, receipts)) else "tool_failed"
     if action != "silence" or decision.silence_reason == "invalid_speech_response":
         state.last_activity_decision = "defer"
         return outcome

@@ -378,3 +378,38 @@ def test_survey_alias_never_guesses_among_labels_or_discards_qualifiers():
     seen = {"red keys", "blue keys", "yellow candy"}
     for target in ("keys", "red blue keys", "green key", "key near laptop", "red"):
         assert virtual_desk.survey_label(target, seen) == target
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_quiet_approach_refusal_is_not_completed_work(tmp_path, mixed):
+    from test_project_week import _opportunity
+
+    rt = await launch(tmp_path, "desk")
+    receipts = []
+
+    class Planner:
+        async def decide(self, context, tools, *, turn_generation):
+            if context.get("tool_results"):
+                receipts.extend(context["tool_results"])
+                return BrainDecision(action="silence", silence_reason="model_chose_silence")
+            calls = (ToolCall("go", "approach", {"target": "red key", "max_steps": 1}),)
+            if mixed:
+                calls = (ToolCall("see", "look", {"focus": "red keys"}), *calls)
+            return BrainDecision(action="tool", tool_calls=calls)
+
+    try:
+        await rt.apply_owner_permissions(ROBOT, camera_enabled=True, motion_enabled=True)
+        rt.pet.conversation.chat = Planner()
+        rt.pet.states[ROBOT].enabled = True
+        await rt.pet._touch_from_body(ROBOT, rt.pet.states[ROBOT].generation)
+        async with rt.coordinator.locks[ROBOT]:
+            state = await _opportunity(rt)
+        row = receipts[-1]
+        assert row["ok"] and row["status"] == "refused" and not row["data"]["dispatched"]
+        expected = "tool_partial" if mixed else "tool_failed"
+        assert state.last_activity_decision == expected and state.activity_silences == 0
+        outcome, = rt.memory.list_outcomes(ROBOT)
+        assert outcome.outcome == expected
+        assert not rt.coordinator.jobs and not rt.coordinator.heads[ROBOT].commands
+    finally:
+        await rt.close()
