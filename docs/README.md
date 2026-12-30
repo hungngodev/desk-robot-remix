@@ -35,7 +35,7 @@ uv run --no-sync ruff check laptop/src laptop/server/overlay laptop/server/*.py 
 ### Local AI stack (100% local, zero paid APIs)
 
 - **LLM / VLM:** Ollama at `http://127.0.0.1:11434` (configured via `model_endpoint_url` / `model_api_format = "ollama" | "openai"`).
-- **STT:** FunASR or local Whisper.
+- **Speech input:** The virtual pet uses the native Mac helper. The Sense bridge has a separate recognition path. See [local setup](../code/README.md#prepare-local-speech-and-reasoning-on-a-mac).
 - **TTS:** Kokoro local synthesis.
 - **CLI:** Start `uv run --no-sync desk-robot launch` (single virtual pet, `/ui` face & desk controls, Motion off). While it runs, use another terminal in `code/` for `uv run --no-sync desk-robot --config config/virtual-pet.toml pet list` and the other [self-tuning commands](BRAIN.md#cli--api-self-tuning). For a running paired pet, use the same profile it was started with instead (pairing creates `config/local.toml` by default).
 - **Startup defaults:** `motion_enabled=False` (Q7 `L190553`), `pet_autostart_enabled=True`, `fleet_text_auto_fanout_enabled=False` (Q41), `mac_attention_enabled=False` (Q15).

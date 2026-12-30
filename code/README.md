@@ -14,6 +14,49 @@ Run development commands from this folder. From the repository root, use
 make skipped tests fail.
 See the [handbook](../docs/README.md) and [hardware reference](../docs/HARDWARE.md) for board-specific steps.
 
+## Prepare local speech and reasoning on a Mac
+
+Skip installation if both services already pass the launch check. Downloads
+need internet access. Inference runs locally. Keep both service terminals open.
+
+1. Install [Ollama for Mac](https://ollama.com/download/mac). With its desktop
+   server closed, start a [local-only server](https://docs.ollama.com/faq)
+   in the first terminal. The tested server was 0.40.26.
+
+   ```sh
+   OLLAMA_NO_CLOUD=1 OLLAMA_HOST=127.0.0.1:11434 ollama serve
+   ```
+
+2. From `code/` in a second terminal, download [Qwen3 8B](https://ollama.com/library/qwen3:8b)
+   and prepare [Kokoro-FastAPI v0.11.0](https://github.com/remsky/Kokoro-FastAPI/tree/38426e128e7cd3282ebd25e37bbe213304785256)
+   once. The release includes the preset voice `af_heart`.
+
+   ```sh
+   OLLAMA_HOST=127.0.0.1:11434 ollama pull qwen3:8b
+   mkdir -p ../.tools
+   git clone --depth 1 --branch v0.11.0 https://github.com/remsky/Kokoro-FastAPI.git ../.tools/kokoro
+   cd ../.tools/kokoro
+   uv sync --locked --extra cpu --python 3.11
+   .venv/bin/python docker/scripts/download_model.py --output api/src/models/v1_0
+   ```
+
+3. Start the CPU voice service from that Kokoro directory. On later launches
+   skip the downloads and use `cd ../.tools/kokoro` from `code/`.
+
+   ```sh
+   USE_GPU=false PYTHONPATH="$PWD:$PWD/api" MODEL_DIR=src/models \
+   VOICES_DIR=src/voices/v1_0 WEB_PLAYER_PATH="$PWD/web" \
+   HF_HUB_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 DO_NOT_TRACK=1 \
+   .venv/bin/python -m uvicorn api.src.main:app --host 127.0.0.1 --port 8880
+   ```
+
+4. From `code/` in a third terminal, run `uv run --no-sync desk-robot launch --check-only`.
+   Confirm a model decision and `voice_synthesis` set to `wav` before using
+   personal inputs. If the local check fails, verify that the service on port
+   11434 reports `cloud.disabled` as true at `/api/status`. For a speech
+   failure, check port 8880, the model files and voice. The check does not
+   test acoustics. Use Control-C to stop each service you started.
+
 ## Launch one virtual pet locally
 
 Run the single local virtual pet (`robot-01`, Pip) with no physical hardware,
