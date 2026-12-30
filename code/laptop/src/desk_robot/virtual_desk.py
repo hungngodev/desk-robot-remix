@@ -1009,6 +1009,9 @@ class VirtualDeskWorld:
             },
         }
 
+    def release_camera(self) -> None:
+        """Release any renderer owned by this world. The flat desk keeps none."""
+
     def render_pet_camera(
         self, width: int = PET_CAMERA_WIDTH, height: int = PET_CAMERA_HEIGHT,
     ) -> bytes:

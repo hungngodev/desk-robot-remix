@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from io import BytesIO
+from threading import local
 from xml.etree.ElementTree import Element, SubElement, tostring
 
 from PIL import Image
@@ -34,6 +35,9 @@ class LabDesk(VirtualDeskWorld):
     """Use one 3D scene for all eight sensors and the fixed onboard camera."""
 
     _layout = None
+    # MuJoCo frees GL resources in the current context. Close the old view
+    # before creating another on this thread, even when alternating pets.
+    _camera = local()
 
     def __post_init__(self) -> None:
         import mujoco
@@ -61,6 +65,7 @@ class LabDesk(VirtualDeskWorld):
         )
         if layout != self._layout:
             model = self._compile(objects)
+            self.release_camera()
             self._data = self._mj.MjData(model)
             self._model = model
             self._layout = layout
@@ -249,11 +254,24 @@ class LabDesk(VirtualDeskWorld):
     def observer_view(self) -> bytes:
         return self._render("observer", 960, 720)
 
+    def release_camera(self) -> None:
+        view = getattr(self._camera, "view", None)
+        if view is not None and view.model is getattr(self, "_model", None):
+            view.close()
+            self._camera.view = None
+
     def _render(self, camera: str, width: int, height: int) -> bytes:
         data = self._scene()
-        with self._mj.Renderer(self._model, height=height, width=width) as renderer:
-            renderer.update_scene(data, camera=camera)
-            frame = renderer.render()
+        view = getattr(self._camera, "view", None)
+        if view is not None and (
+            view.model is not self._model or (view.width, view.height) != (width, height)
+        ):
+            view.close()
+            self._camera.view = view = None
+        if view is None:
+            self._camera.view = view = self._mj.Renderer(self._model, height=height, width=width)
+        view.update_scene(data, camera=camera)
+        frame = view.render()
         out = BytesIO()
         Image.fromarray(frame).save(out, "JPEG", quality=95)
         return out.getvalue()

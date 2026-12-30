@@ -741,6 +741,8 @@ class Runtime:
             await asyncio.gather(*pending, return_exceptions=True)
         calls = []
         for head in getattr(self.coordinator, "heads", {}).values():
+            if isinstance(head, VirtualDeskHead):
+                head.world.release_camera()
             retire = getattr(head, "retire_camera_permission", None)
             if callable(retire):
                 retire()
@@ -803,6 +805,7 @@ class Runtime:
             new_head=VirtualDeskHead(robot_id, world, clock=time.monotonic),
             runtime=self,
         )
+        active.release_camera()
         if suspended is not None:
             self._suspended_virtual_games[robot_id] = suspended
         else:

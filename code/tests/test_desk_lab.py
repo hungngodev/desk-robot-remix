@@ -4,6 +4,7 @@ import base64
 import math
 import sys
 from io import BytesIO
+from unittest.mock import Mock
 
 import pytest
 from desk_robot import cli
@@ -16,8 +17,18 @@ from PIL import Image
 
 
 @pytest.mark.asyncio
-async def test_onboard_sensor_fusion_and_body_handoff(tmp_path):
-    pytest.importorskip("mujoco")
+async def test_onboard_sensor_fusion_and_body_handoff(tmp_path, monkeypatch):
+    mj = pytest.importorskip("mujoco")
+    renderer = mj.Renderer
+    opened = []
+
+    def create(*args, **kwargs):
+        real = renderer(*args, **kwargs)
+        view = Mock(wraps=real, width=real.width, height=real.height, model=real.model)
+        opened.append(view)
+        return view
+
+    monkeypatch.setattr(mj, "Renderer", create)
     settings = Settings(
         mode="simulation",
         virtual_interactive=True,
@@ -31,10 +42,19 @@ async def test_onboard_sensor_fusion_and_body_handoff(tmp_path):
         world = runtime.world_for("pip")
         world.objects = {"red keys": world.objects["red keys"]}
         vision = HonestDeskVision()
-        assert await vision.detect(await head.snapshot(), "red keys")
+        first = await head.snapshot()
+        assert await vision.detect(first, "red keys")
+        world.yaw_mrad = 75
+        assert await head.snapshot() != first
+        world.yaw_mrad = 0
+        assert await head.snapshot() == first
+        assert len(opened) == 1
+        opened[0].close.assert_not_called()
         assert all(world.measure_floor_safe())
         world.move_object("red keys", 355, 300)
         assert not await vision.detect(await head.snapshot(), "red keys")
+        assert len(opened) == 2
+        opened[0].close.assert_called_once_with()
         world.move_object("red keys", 520, 300)
         world.obstacles["book"] = DeskObstacle("book", 415, 230, 35, 140)
         assert not await vision.detect(await head.snapshot(), "red keys")
@@ -49,8 +69,28 @@ async def test_onboard_sensor_fusion_and_body_handoff(tmp_path):
         fresh = runtime.replace_virtual_body("pip")
         assert type(fresh) is type(world)
         assert not fresh.armed
+        opened[-1].close.assert_called_once_with()
+        assert fresh.render_pet_camera()
     finally:
         await runtime.close()
+    opened[-1].close.assert_called_once_with()
+
+
+def test_retiring_one_lab_camera_keeps_the_other_world_intact():
+    pytest.importorskip("mujoco")
+    from desk_robot.desk_lab import LabDesk
+
+    first, second = LabDesk(), LabDesk()
+    try:
+        second.move_object("red keys", 380, 300)
+        before = first.render_pet_camera()
+        expected = second.render_pet_camera()
+        assert before != expected
+        first.release_camera()
+        assert second.render_pet_camera() == expected
+    finally:
+        first.release_camera()
+        second.release_camera()
 
 
 @pytest.mark.parametrize("swap", [False, True])
@@ -464,7 +504,7 @@ async def test_interactive_pickup_steers_on_pixels_before_closing(
         drives = [cmd for cmd in head.commands if cmd.startswith("drive ")]
         assert 1 < len(drives) < 24, (job.events, job.error)
         observations = [event for event in job.events if event.startswith("observe ")]
-        assert len(observations) == len(drives) + 1
+        assert len(observations) == len(drives) + 1, (job.error, job.events)
         assert not any(world.motor) and head.commands[-1] == "halt"
         if stalled:
             assert job.state == "failed" and "no visible progress" in job.error
