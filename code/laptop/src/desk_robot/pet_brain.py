@@ -2369,7 +2369,9 @@ async def run_brain_turn(
     project_current: Callable[[], bool] | None = None
 
     def _source_current() -> bool:
-        return _retired_reply() is None and (project_current is None or project_current()) and all(
+        if proactive is not None and project_current is not None and not project_current():
+            return False
+        return _retired_reply() is None and all(
             target is None or target.text is not None
             for target in (admitted_target, planning_target_ref)
         )
@@ -2819,8 +2821,8 @@ async def run_brain_turn(
             "incomplete_timer": mac_request and bool(duration or previous or body is None),
             # Navigation owns live pose and obstacle checks after dispatch.
             # Keep the original source and authority bound to its reference.
-            "source_current": lambda: _source_current() and _vision_current(
-                require_freshness=False,
+            "source_current": lambda: (
+                _source_current() and _recall_current() and _vision_current(require_freshness=False)
             ),
             "turn_permitted": lambda: _turn_permitted(),
             "motion_toggle_generation": motion_generation,
@@ -2878,6 +2880,10 @@ async def run_brain_turn(
             )
 
         def _recall_current() -> bool:
+            # A directed turn can still acknowledge completed effects after losing
+            # access to the private planning context that informed its reply.
+            if proactive is None and project_current is not None and not project_current():
+                return False
             return not local_model or all(check() for check in local_recall_permissions.values())
 
         def _turn_permitted() -> bool:
@@ -2981,6 +2987,8 @@ async def run_brain_turn(
             return _settle(resolved)
 
         def _visual_silence_result() -> BrainDecision:
+            if not _recall_current():
+                return _recall_silence_result()
             current_rows: tuple[dict[str, object], ...] = ()
             if (
                 visual_admission and _reply_owner_current()
@@ -3006,13 +3014,13 @@ async def run_brain_turn(
 
         def _recall_silence_result() -> BrainDecision:
             # The invalidated read cannot authorize a reply or renew its receipt.
-            # Acknowledge unrelated completed calls without reissuing data.
+            # Model-supplied identifiers and targets may quote private context.
             receipts = tuple(
-                {key: row[key] for key in ("call_id", "name", "ok", "status")}
+                {key: row[key] for key in ("name", "ok", "status")}
                 for row in tool_summaries
                 if row["name"] != "recall"
             ) if _reply_owner_current() else ()
-            return _silence_result(receipts)
+            return BrainDecision(action="silence", turn_generation=start_gen, tool_results=receipts)
 
         async def _recall_silence() -> BrainDecision:
             return await _silence(
@@ -3035,7 +3043,7 @@ async def run_brain_turn(
                 ):
                     return None
                 choice = await decide_fn(context, available_tools, turn_generation=start_gen)
-                return choice if _source_current() else None
+                return choice if _source_current() and _recall_current() else None
             declined_turn = False
             declined_evidence = False
 
@@ -3794,7 +3802,6 @@ async def run_brain_turn(
         ):
             planning_target_ref = TargetReference(decision.active_target, turn_event_id)
         final_target = planning_target_ref.text if planning_target_ref is not None else None
-        turn_state.set_active_target(start_gen, planning_target_ref)
         resolved = BrainDecision(
             action=decision.action,
             text=speak_text,
@@ -3809,8 +3816,7 @@ async def run_brain_turn(
         )
         if not await _record_terminal(resolved, action=resolved.action, outcome=outcome_label):
             return _settle(BrainDecision(action="silence", turn_generation=start_gen))
-        # Reproject outward authority after the log wait without a second
-        # outcome, another action, or a new write to history/target state.
+        # The outcome write can outlive access to the model's target and receipts.
         if claim_receipts is not None and claim_receipts[0] and not required_claims:
             # The truthful limitation must not re-export any expired sibling
             # field as current after the terminal wait. Keep the acquisition intact.
@@ -3822,6 +3828,7 @@ async def run_brain_turn(
             return _settle(_visual_silence_result())
         if local_speech and outcome_label != "spoken" and not measurements_current():
             return _settle(BrainDecision(action="silence", turn_generation=start_gen))
+        turn_state.set_active_target(start_gen, planning_target_ref)
         if (
             clarification and speak_text == clarification and state_bag.get("timer_detail")
             and decision.action == "speak" and _reply_owner_current()

@@ -270,14 +270,19 @@ async def test_model_selected_local_recall_preserves_safe_sibling_results(
         "speaker-error",
         "all",
         "no-recall",
+        "idea-consent",
+        "terminal-consent",
         "provider-error",
     ],
 )
 async def test_directed_local_recall_retirement_preserves_unrelated_effects(
     settings, tokens, monkeypatch, change
 ):
+    from desk_robot import pet_brain
     from desk_robot.api import create_app
 
+    revoking = change in {"consent", "idea-consent", "terminal-consent"}
+    recalls = change not in {"no-recall", "idea-consent", "terminal-consent"}
     settings.voice_memory_tools_enabled = True
     settings.model_endpoint_url = "http://127.0.0.1:11434"
     settings.model_name = "inert-review"
@@ -291,7 +296,10 @@ async def test_directed_local_recall_retirement_preserves_unrelated_effects(
     late_idea = "File the synthetic notebook."
 
     def model_tool(name, **arguments):
-        return {"name": name, "arguments": arguments}
+        tool = {"name": name, "arguments": arguments}
+        if revoking and name == "inspect":
+            tool["id"] = retained_idea
+        return tool
 
     async def model(req):
         context = json.loads(json.loads(req.content)["messages"][-1]["content"])
@@ -302,7 +310,7 @@ async def test_directed_local_recall_retirement_preserves_unrelated_effects(
                 model_tool("inspect", target="status"),
                 model_tool("idea", op="save", summary=retained_idea),
             ]
-            if change != "no-recall":
+            if recalls:
                 calls.insert(
                     0,
                     model_tool(
@@ -322,16 +330,19 @@ async def test_directed_local_recall_retirement_preserves_unrelated_effects(
         else:
             assert any(row["name"] == "inspect" and row["ok"] for row in reads), reads
             assert any(row["name"] == "idea" and row["ok"] for row in reads), reads
-            if change != "no-recall":
+            if recalls:
                 recalled = next(row["data"] for row in reads if row["name"] == "recall")
                 assert [row["summary"] for row in recalled["memory_recall"]["episodes"]] == [note]
-            if change != "speaker-error":
+            if change not in {"speaker-error", "terminal-consent"}:
                 ready.set()
                 if change != "speaker":
                     await release.wait()
             if change == "provider-error":
                 return httpx.Response(503, text="Inert model unavailable")
-            if change == "late-tool":
+            if change == "terminal-consent":
+                assert context["ideas"][0]["summary"] == retained_idea
+                decision = {"action": "silence", "active_target": retained_idea}
+            elif change == "late-tool":
                 decision = {
                     "action": "tool",
                     "text": "",
@@ -342,7 +353,7 @@ async def test_directed_local_recall_retirement_preserves_unrelated_effects(
             else:
                 decision = {
                     "action": "speak",
-                    "text": current_reply if change == "no-recall" else note,
+                    "text": note if recalls else current_reply,
                     "mood": "none",
                     "active_target": "toy violin",
                     "tool_calls": [],
@@ -375,6 +386,15 @@ async def test_directed_local_recall_retirement_preserves_unrelated_effects(
             witnessed=True,
         )
         speaker = rt.conversation.speaker
+        if change == "terminal-consent":
+            record = pet_brain.record_brief_outcome
+
+            async def delayed_outcome(*args, **kwargs):
+                ready.set()
+                await release.wait()
+                await record(*args, **kwargs)
+
+            monkeypatch.setattr(pet_brain, "record_brief_outcome", delayed_outcome)
         if change == "speaker":
             await rt.conversation.session_lock.acquire()
         if change == "speaker-error":
@@ -414,7 +434,7 @@ async def test_directed_local_recall_retirement_preserves_unrelated_effects(
                 assert removed.status_code == 200 and removed.json()["removed"] is True
                 assert rt.memory.get_episode(target, eid) is None
                 assert rt.conversation._private_memory_generation[target] > previous
-            elif change == "consent":
+            elif revoking:
                 settings.voice_memory_tools_enabled = False
             assert not speaker.spoken
             if change == "speaker":
@@ -433,16 +453,16 @@ async def test_directed_local_recall_retirement_preserves_unrelated_effects(
                     reply.text,
                     duplicate.text,
                 )
-                if change in ("delete", "consent", "late-tool", "speaker", "all"):
+                if revoking or change in ("delete", "late-tool", "speaker", "all"):
                     assert not speaker.spoken and note not in reply.text
                     assert not reply.json()["text"]
                     assert {row["name"] for row in reply.json()["tool_results"]} >= {
                         "inspect",
                         "idea",
                     }
-                    assert not any(
-                        row.get("name") == "recall" for row in reply.json()["tool_results"]
-                    )
+                    for row in reply.json()["tool_results"]:
+                        assert row["name"] != "recall"
+                        assert set(row) == {"name", "ok", "status"}
                 elif change == "no-recall":
                     assert speaker.spoken == [(rid, current_reply)]
                     assert reply.json()["text"] == current_reply
@@ -456,6 +476,9 @@ async def test_directed_local_recall_retirement_preserves_unrelated_effects(
                 replay.status_code == 200 and not replay.json()["text"] and note not in replay.text
             )
             assert len(prompts) == count
+            if revoking:
+                assert retained_idea not in reply.text + duplicate.text + replay.text
+                assert rt.pet.turn_states[rid].active_target != retained_idea
             assert [idea.summary for idea in rt.memory.list_active_ideas(rid)] == [retained_idea]
         finally:
             if (
