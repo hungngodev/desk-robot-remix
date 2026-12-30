@@ -316,6 +316,9 @@ def load_effective_behavior(
             robot_id, default_character=robot.persona, default_preferences=prefs,
         )
         character = profile.character or robot.persona
+        if isinstance(profile, _memory.BehaviorProfile) and profile.name:
+            if not character.startswith(f"You are {profile.name},"):
+                character = f"Your name is {profile.name}. {character}"
         revision = profile.revision
         prefs = tuple(profile.preferences)
         constraints = getattr(profile, "constraints", None)
@@ -334,10 +337,8 @@ def load_effective_behavior(
     return character, prefs, tuple(habits), revision, constraints
 
 
-def load_behavior_constraints(
-    host: Any, robot_id: str,
-) -> tuple[int, BehaviorConstraints] | None:
-    """Load the durable revision and constraints without private behavior context."""
+def load_behavior_profile(host: Any, robot_id: str) -> _memory.BehaviorProfile | None:
+    """Read one revision for identity and policy, independently of conversational recall."""
     memory = getattr(host, "memory", None)
     get_behavior = getattr(memory, "get_effective_behavior", None) if memory is not None else None
     if callable(get_behavior):
@@ -347,7 +348,7 @@ def load_behavior_constraints(
             )
             constraints = getattr(profile, "constraints", None)
             if constraints is not None:
-                return profile.revision, constraints
+                return profile
         except Exception:
             pass
     return None
@@ -2561,8 +2562,8 @@ async def run_brain_turn(
         )
         if constraints is None:
             # Operator constraints also apply when a private profile is not admitted.
-            policy = load_behavior_constraints(host, robot_id)
-            constraints = policy[1] if policy is not None else None
+            profile = load_behavior_profile(host, robot_id)
+            constraints = profile.constraints if profile is not None else None
         if (
             local_model
             and getattr(host.settings, "mac_attention_enabled", False)

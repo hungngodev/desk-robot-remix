@@ -37,6 +37,7 @@ from .private_files import (
     validate_private_directory_ancestry,
     validate_private_sqlite_files,
 )
+from .realtime_omni_protocol import pet_name_key
 from .sensor_event_contract import (
     EXTERNAL_SOUND_REPORT,
     PHYSICAL_INITIATIVE_KINDS,
@@ -708,6 +709,17 @@ class BehaviorProfile:
     note: str
     created_at: float
     constraints: BehaviorConstraints = field(default_factory=BehaviorConstraints)
+    name: str | None = None
+    voice: str | None = None
+
+
+def validate_pet_identity(name: str | None, voice: str | None) -> None:
+    if name is not None and pet_name_key(name) in (None, "robot"):
+        raise ValueError("Invalid or reserved pet name")
+    if voice is not None and (
+        not isinstance(voice, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", voice)
+    ):
+        raise ValueError("Use a local voice ID such as af_heart")
 
 
 _INVALID_MEMORY_CHARACTER = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]")
@@ -1507,10 +1519,16 @@ class MemoryStore:
                          character TEXT NOT NULL,
                          preferences_json TEXT NOT NULL,
                          constraints_json TEXT NOT NULL DEFAULT '{}',
+                         name TEXT,
+                         voice TEXT,
                          note TEXT NOT NULL DEFAULT '',
                          created_at REAL NOT NULL
                        )"""
         )
+        columns = {row[1] for row in db.execute("PRAGMA table_info(pet_behavior_revisions)")}
+        for column in ("name", "voice"):
+            if column not in columns:
+                db.execute(f"ALTER TABLE pet_behavior_revisions ADD COLUMN {column} TEXT")
         db.execute(
             """CREATE INDEX IF NOT EXISTS pet_behavior_revisions_robot_rev
                        ON pet_behavior_revisions(robot_id, revision DESC)"""
@@ -4683,7 +4701,10 @@ class MemoryStore:
                 constraints = BehaviorConstraints.from_mapping(parsed)
             except (json.JSONDecodeError, ValueError):
                 constraints = BehaviorConstraints()
+        validate_pet_identity(row[7], row[8])
         return BehaviorProfile(
+            name=row[7],
+            voice=row[8],
             revision=int(row[0]),
             robot_id=str(row[1]),
             character=str(row[2]),
@@ -4702,7 +4723,7 @@ class MemoryStore:
         with self._connect(robot_id) as db:
             row = db.execute(
                 """SELECT revision, robot_id, character, preferences_json, note,
-                          created_at, constraints_json
+                          created_at, constraints_json, name, voice
                      FROM pet_behavior_revisions
                     WHERE robot_id=? AND revision=?""",
                 (robot_id, revision),
@@ -4717,7 +4738,7 @@ class MemoryStore:
         with self._connect(robot_id) as db:
             row = db.execute(
                 """SELECT revision, robot_id, character, preferences_json, note,
-                          created_at, constraints_json
+                          created_at, constraints_json, name, voice
                      FROM pet_behavior_revisions
                     WHERE robot_id=?
                     ORDER BY revision DESC
@@ -4752,12 +4773,15 @@ class MemoryStore:
         character: str,
         preferences: Iterable[str],
         constraints: BehaviorConstraints | None = None,
+        name: str | None = None,
+        voice: str | None = None,
         note: str = "",
         now: float | None = None,
     ) -> BehaviorProfile:
         self._require_robot(robot_id)
         if type(expected_revision) is not int or expected_revision < 0:
             raise ValueError("expected_revision must be a non-negative integer")
+        validate_pet_identity(name, voice)
         clean_character = self._clean_behavior_character(character)
         clean_prefs = self._reject_permission_escalation(preferences)
         if constraints is not None and not isinstance(constraints, BehaviorConstraints):
@@ -4772,7 +4796,7 @@ class MemoryStore:
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
             current_row = db.execute(
-                """SELECT revision, constraints_json
+                """SELECT revision, constraints_json, name, voice
                      FROM pet_behavior_revisions
                     WHERE robot_id=?
                     ORDER BY revision DESC
@@ -4784,6 +4808,9 @@ class MemoryStore:
                 raise BehaviorRevisionConflict(
                     f"Expected behavior revision {expected_revision}, got {current_rev}"
                 )
+            if current_row is not None:
+                name = name or current_row[2]
+                voice = voice or current_row[3]
             if constraints is None:
                 effective_constraints = BehaviorConstraints()
                 if current_row is not None and current_row[1] is not None:
@@ -4804,14 +4831,17 @@ class MemoryStore:
             cursor = db.execute(
                 """INSERT INTO pet_behavior_revisions (
                        robot_id, character, preferences_json, constraints_json,
-                       note, created_at
-                   ) VALUES (?, ?, ?, ?, ?, ?)""",
-                (robot_id, clean_character, prefs_json, constraints_json, clean_note, ts),
+                       note, created_at, name, voice
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (robot_id, clean_character, prefs_json, constraints_json, clean_note,
+                 ts, name, voice),
             )
             new_rev = int(cursor.lastrowid)
         return BehaviorProfile(
             robot_id=robot_id,
             revision=new_rev,
+            name=name,
+            voice=voice,
             character=clean_character,
             preferences=clean_prefs,
             note=clean_note,
@@ -4828,7 +4858,7 @@ class MemoryStore:
         with self._connect(robot_id) as db:
             rows = db.execute(
                 """SELECT revision, robot_id, character, preferences_json, note,
-                          created_at, constraints_json
+                          created_at, constraints_json, name, voice
                      FROM pet_behavior_revisions
                     WHERE robot_id=?
                     ORDER BY revision DESC
@@ -4853,13 +4883,14 @@ class MemoryStore:
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
             if target_revision == 0:
+                name = voice = None
                 character = self._clean_behavior_character(default_character)
                 prefs = self._reject_permission_escalation(default_preferences)
                 constraints = BehaviorConstraints()
             else:
                 target = db.execute(
                     """SELECT revision, robot_id, character, preferences_json, note,
-                              created_at, constraints_json
+                              created_at, constraints_json, name, voice
                          FROM pet_behavior_revisions
                         WHERE robot_id=? AND revision=?""",
                     (robot_id, target_revision),
@@ -4867,6 +4898,7 @@ class MemoryStore:
                 if target is None:
                     raise ValueError("Target behavior revision not found")
                 restored = self._behavior_from_row(target)
+                name, voice = restored.name, restored.voice
                 character = restored.character
                 prefs = self._reject_permission_escalation(restored.preferences)
                 constraints = restored.constraints
@@ -4878,14 +4910,16 @@ class MemoryStore:
             cursor = db.execute(
                 """INSERT INTO pet_behavior_revisions (
                        robot_id, character, preferences_json, constraints_json,
-                       note, created_at
-                   ) VALUES (?, ?, ?, ?, ?, ?)""",
-                (robot_id, character, prefs_json, constraints_json, note, ts),
+                       note, created_at, name, voice
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (robot_id, character, prefs_json, constraints_json, note, ts, name, voice),
             )
             new_rev = int(cursor.lastrowid)
         return BehaviorProfile(
             robot_id=robot_id,
             revision=new_rev,
+            name=name,
+            voice=voice,
             character=character,
             preferences=prefs,
             note=note,

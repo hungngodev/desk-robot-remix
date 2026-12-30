@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .api_ingress import require_configured_robot, token_matches
 from .api_memory_mutations import _memory_storage_errors
 from .brain_arbiter import PRIORITY_HUMAN_SPEECH, MacAttentionSignal
-from .config import RobotConfig, Settings
+from .config import RobotConfig, Settings, renamed_character
 from .expression_policy import derive_expression_style
 from .memory import (
     BehaviorConstraints,
@@ -36,6 +36,7 @@ from .memory import (
 )
 from .pet_brain import record_feedback_fact
 from .proactive_brain import InteractionTurn, VoiceSequence
+from .realtime_omni_protocol import pet_name_key
 from .runtime import audio_permission_fields
 from .speech_adapters import ModelDecisionError
 from .streamed_ollama import OllamaStreamProviderError
@@ -78,6 +79,8 @@ class ReviewSelectionRequest(BaseModel):
 class BehaviorUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_revision: int = Field(strict=True, ge=0)
+    name: str | None = Field(default=None, max_length=128)
+    voice: str | None = Field(default=None, max_length=64)
     character: str = Field(max_length=600)
     preferences: list[str] = Field(default_factory=list, max_length=24)
     note: str = Field(default="", max_length=200)
@@ -193,6 +196,8 @@ def _serialize_behavior(profile: BehaviorProfile) -> dict[str, object]:
     return {
         "robot_id": profile.robot_id,
         "revision": profile.revision,
+        "name": profile.name,
+        "voice": profile.voice,
         "character": profile.character,
         "preferences": list(profile.preferences),
         "constraints": profile.constraints.as_dict(),
@@ -362,7 +367,8 @@ def register_pet_routes(
         )
         return {
             "robot_id": robot_id,
-            "name": getattr(robot, "name", robot_id) if robot is not None else robot_id,
+            "name": profile.name or getattr(robot, "name", robot_id),
+            "voice": profile.voice or getattr(robot, "voice", None),
             "character": profile.character,
             "preferences": list(profile.preferences),
             "revision": profile.revision,
@@ -642,15 +648,33 @@ def register_pet_routes(
         active_runtime, active_settings, memory = _resolve_runtime_and_settings(
             app, runtime, settings,
         )
-        _require_robot(active_settings, memory, robot_id)
+        robot = _require_robot(active_settings, memory, robot_id)
+        character = request.character
+        preferences = tuple(request.preferences)
+        if "preferences" not in request.model_fields_set and (
+            request.name is not None or request.voice is not None
+        ):
+            current = await _run_memory(
+                memory.get_effective_behavior, robot_id, *_default_behavior(robot),
+            )
+            preferences = current.preferences
+        if request.name is not None and robot is not None:
+            if any(
+                r.id != robot_id and pet_name_key(r.name) == pet_name_key(request.name)
+                for r in active_settings.robots
+            ):
+                raise HTTPException(422, "Another pet already uses that name")
+            character = renamed_character(character, robot.name, request.name)
         try:
             profile = await _mutate_behavior_profile(
                 active_runtime,
                 robot_id,
                 memory.save_behavior_revision,
                 request.expected_revision,
-                character=request.character,
-                preferences=tuple(request.preferences),
+                character=character,
+                name=request.name,
+                voice=request.voice,
+                preferences=preferences,
                 note=request.note,
             )
         except BehaviorRevisionConflict as exc:

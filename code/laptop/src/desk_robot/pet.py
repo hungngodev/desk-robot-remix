@@ -4441,20 +4441,19 @@ class PetController:
         self, robot_id: str, profile: BehaviorProfile | None = None,
     ) -> BehaviorConstraints | None:
         """Apply the latest known durable policy, without rereading a committed profile."""
-        policy = (
-            (profile.revision, profile.constraints)
-            if profile is not None
-            else _pet_brain.load_behavior_constraints(self, robot_id)
-        )
-        if policy is None:
+        if profile is None:
+            profile = _pet_brain.load_behavior_profile(self, robot_id)
+        if profile is None:
             # A failed read cannot erase an already applied revision.
             self._synced_constraints.setdefault(robot_id, None)
             return None
         current = self._synced_constraints.get(robot_id)
-        if current is not None and policy[0] < current[0]:
+        if current is not None and profile.revision < current[0]:
             return current[1]
-        self._synced_constraints[robot_id] = policy
-        constraints = policy[1]
+        if isinstance(profile, BehaviorProfile):
+            self.settings.robot(robot_id).apply_identity(profile.name, profile.voice)
+        constraints = profile.constraints
+        self._synced_constraints[robot_id] = profile.revision, constraints
         self.proactive_bids.set_backoff_enabled(
             constraints.backoff_enabled, robot_id=robot_id,
         )
@@ -4781,8 +4780,8 @@ class PetController:
             getattr(self.multimodal.hub, "spoken_history", {}).get(robot_id, ())
             if self.multimodal is not None else ()
         )
-        policy = _pet_brain.load_behavior_constraints(self, robot_id)
-        constraints = policy[1] if policy is not None else None
+        profile = _pet_brain.load_behavior_profile(self, robot_id)
+        constraints = profile.constraints if profile is not None else None
         dedup_window_s = float(getattr(constraints, "dedup_window_s", 0.0) or 0.0)
         return _proactive_validate_candidate(
             settings=self.settings,

@@ -265,7 +265,7 @@ uv run --no-sync desk-robot --config config/virtual-pet.toml pet history <robot>
 uv run --no-sync desk-robot --config config/virtual-pet.toml pet feedback <robot> <event_id> <text> [--outcome-id <outcome_id>]
 uv run --no-sync desk-robot --config config/virtual-pet.toml pet inspect-outcome <robot> <outcome_id>
 uv run --no-sync desk-robot --config config/virtual-pet.toml pet projects <robot>
-uv run --no-sync desk-robot --config config/virtual-pet.toml pet edit <robot> --expected-revision <rev> [--character <text>] [--preference <pref> ...] [--note <text>] [--dry-run]
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet edit <robot> --expected-revision <rev> [--name <name>] [--voice <voice-id>] [--character <text>] [--preference <pref> ...] [--note <text>] [--dry-run]
 uv run --no-sync desk-robot --config config/virtual-pet.toml pet apply <robot> <file>
 uv run --no-sync desk-robot --config config/virtual-pet.toml pet undo <robot> <target_revision>
 uv run --no-sync desk-robot --config config/virtual-pet.toml pet reset-habits <robot>

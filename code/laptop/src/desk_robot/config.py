@@ -178,6 +178,13 @@ class BellySqueezeCommissioning(BaseModel):
         return self.squeezed_max_raw <= threshold < self.unloaded_min_raw
 
 
+def renamed_character(character: str, old: str, new: str) -> str:
+    prefix = f"You are {old},"
+    if character.startswith(prefix):
+        return f"You are {new}," + character[len(prefix):]
+    return character
+
+
 class RobotConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True)
     _motion_toggle_generation: int = PrivateAttr(default=0)
@@ -220,6 +227,15 @@ class RobotConfig(BaseModel):
     dock_turn_sign: int | None = Field(default=None, strict=True, ge=-1, le=1)
     dock_forward_sign: int | None = Field(default=None, strict=True, ge=-1, le=1)
     voice: str = "af_heart"
+    _configured_identity: tuple[str, str] | None = PrivateAttr(default=None)
+
+    def apply_identity(self, name: str | None, voice: str | None) -> None:
+        if self._configured_identity is None:
+            if name is None and voice is None:
+                return
+            self._configured_identity = self.name, self.voice
+        self.name = name or self._configured_identity[0]
+        self.voice = voice or self._configured_identity[1]
 
     @property
     def motion_toggle_generation(self) -> int:

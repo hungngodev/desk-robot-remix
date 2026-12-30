@@ -73,6 +73,29 @@ Useful options:
 - `--no-browser` — start the server without opening the `/ui` view automatically.
 - `--start-ollama` — optionally start local `ollama serve` if unreachable (only session-started processes stop on exit).
 
+### Choose a name, voice and character
+
+Pip works with the defaults. To personalize the pet, leave the app running
+and use a second terminal in `code/`. Check the current revision with
+`show`. The example assumes a new profile at revision 0.
+
+```sh
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet show robot-01
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet edit robot-01 \
+  --expected-revision 0 --name Mochi --voice af_bella \
+  --character "You are Mochi, an observant desk companion." --dry-run
+```
+
+The preview prints the proposed settings and saves nothing. Stop here to
+cancel. Choose a voice installed in your local Kokoro service. Remove
+`--dry-run` to save. A stale revision leaves the newer edit intact. Use
+`show` again before retrying. Reload the dashboard to see the new title.
+The name and voice follow the same pet ID after restart. Motion stays off.
+Restore the original settings with
+`uv run --no-sync desk-robot --config config/virtual-pet.toml pet undo robot-01 0`.
+[The full command list](../docs/BRAIN.md#cli-commands-implemented-in-clipy)
+also covers preferences, reminders and history.
+
 ### Inspect the 3D desk
 
 Install the optional lab once. Run these commands in `code/` with the same

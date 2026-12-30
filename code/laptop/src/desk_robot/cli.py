@@ -31,9 +31,11 @@ from .config import (
     is_local_endpoint,
     load_settings,
     read_private_env,
+    renamed_character,
     secret,
 )
 from .conversation import conversation_turns
+from .memory import validate_pet_identity
 from .operations import OperationError
 from .private_files import parse_private_env
 from .realtime_omni_protocol import PICKUP_COLORS
@@ -314,10 +316,11 @@ def _read_behavior_proposal(path: Path) -> dict[str, object]:
     if not isinstance(data, dict):
         raise ValueError("Proposal JSON must be an object")
     required = {"expected_revision", "character", "preferences"}
-    allowed = required | {"note"}
+    allowed = required | {"note", "name", "voice"}
     if not required.issubset(data.keys()) or set(data.keys()) - allowed:
         raise ValueError(
-            "Proposal JSON must contain expected_revision, character, preferences (optional note)"
+            "Proposal JSON must contain expected_revision, character, preferences"
+            " (optional name, voice and note)"
         )
     return data
 
@@ -366,6 +369,7 @@ async def _request_pet(client: httpx.AsyncClient, args: argparse.Namespace) -> o
         elif cmd == "projects":
             result = await client.get(f"/v1/pet/{robot}/projects", timeout=8)
         elif cmd == "edit":
+            validate_pet_identity(args.name, args.voice)
             character = args.character
             preferences = args.preference
             if character is None or preferences is None:
@@ -378,6 +382,8 @@ async def _request_pet(client: httpx.AsyncClient, args: argparse.Namespace) -> o
                     character = profile.get("character")
                     if not isinstance(character, str):
                         raise ValueError("Invalid character in pet profile response")
+                    if args.name is not None:
+                        character = renamed_character(character, profile["name"], args.name)
                 if preferences is None:
                     preferences = profile.get("preferences")
                     if not isinstance(preferences, list) or not all(
@@ -390,6 +396,10 @@ async def _request_pet(client: httpx.AsyncClient, args: argparse.Namespace) -> o
                 "preferences": preferences,
                 "note": args.note,
             }
+            if args.name is not None:
+                proposal["name"] = args.name
+            if args.voice is not None:
+                proposal["voice"] = args.voice
             if args.dry_run:
                 return {"robot_id": robot, "dry_run": True, "proposal": proposal}
             result = await client.post(
@@ -628,6 +638,8 @@ def _add_pet_subparser(sub: argparse._SubParsersAction) -> None:
     )
     edit.add_argument("robot")
     edit.add_argument("--expected-revision", type=int, required=True)
+    edit.add_argument("--name", help="Set the pet's spoken name without changing its ID")
+    edit.add_argument("--voice", help="Select an installed Kokoro voice, e.g. af_heart")
     edit.add_argument("--character", default=None)
     edit.add_argument("--preference", action="append")
     edit.add_argument("--note", default="")
