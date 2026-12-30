@@ -20,7 +20,7 @@ from desk_robot.brain_arbiter import (
     backoff_seconds,
     claim_grant_allows,
     evaluate_receptivity,
-    qualitative_claim_violates_grant,
+    qualitative_claim_rejection,
 )
 from desk_robot.conversation import Conversation
 from desk_robot.conversation_consent import GroupContextConsent
@@ -386,48 +386,48 @@ def test_visual_recurring_region_nuisance():
 
 def test_claim_scoped_evidence_grant_blocks_hallucinations_keeps_metaphor():
     """#235: qualitative charge/distance/memory-as-sight claims fenced without breaking idioms."""
-    assert qualitative_claim_violates_grant(
+    assert qualitative_claim_rejection(
         "My charge is getting low.", None,
         now=10.0, robot_id="robot-01", consent_epoch=1, logical_turn_id=5,
-    ) is True
-    assert qualitative_claim_violates_grant(
+    ) == "unverified_or_contradictory_battery_claim"
+    assert qualitative_claim_rejection(
         "My social battery is getting low today!", None,
         now=10.0, robot_id="robot-01", consent_epoch=1, logical_turn_id=5,
-    ) is False
+    ) is None
     low_grant = EvidenceClaimGrant(
         robot_id="robot-01", evidence_id="ev-1", kind="aux_status",
         source_boot=1, acquisition_id=2, acquired_at=9.0, field_expires_at=12.0,
         consent_epoch=1, logical_turn_id=5, qualified=True,
         measured_fields={"soc_centi": 1200, "battery_low": True},
     )
-    assert qualitative_claim_violates_grant(
+    assert qualitative_claim_rejection(
         "My charge is getting low.", low_grant,
         now=10.0, robot_id="robot-01", consent_epoch=1, logical_turn_id=5,
-    ) is False
+    ) is None
     for state in ("critical", "empty", "dead", "depleted", "completely drained"):
-        assert qualitative_claim_violates_grant(
+        assert qualitative_claim_rejection(
             f"My battery is {state}.", low_grant,
             now=10.0, robot_id="robot-01", consent_epoch=1, logical_turn_id=5,
-        ) is True
-    assert qualitative_claim_violates_grant(
+        ) == "unverified_or_contradictory_battery_claim"
+    assert qualitative_claim_rejection(
         "The cup is 15 cm away from me.", low_grant,
         now=10.0, robot_id="robot-01", consent_epoch=1, logical_turn_id=5,
-    ) is True
+    ) == "unverified_distance_claim"
     mem_grant = EvidenceClaimGrant(
         robot_id="robot-01", evidence_id="mem-1", kind="memory",
         source_boot=None, acquisition_id=1, acquired_at=9.0, field_expires_at=20.0,
         consent_epoch=1, logical_turn_id=5, qualified=True, measured_fields={},
     )
     for opening in ("I can see", "I'm seeing", "I’m seeing", "I am seeing"):
-        assert qualitative_claim_violates_grant(
+        assert qualitative_claim_rejection(
             f"{opening} the red mug right now.", mem_grant,
             now=10.0, robot_id="robot-01", consent_epoch=1, logical_turn_id=5,
-        ) is True
+        ) == "unverified_visual_claim"
     for opening in ("I've grabbed", "I’ve grabbed", "I have grabbed"):
-        assert qualitative_claim_violates_grant(
+        assert qualitative_claim_rejection(
             f"{opening} the red mug.", mem_grant,
             now=10.0, robot_id="robot-01", consent_epoch=1, logical_turn_id=5,
-        ) is True
+        ) == "unverified_physical_action_claim"
     assert claim_grant_allows(
         low_grant, robot_id="robot-01", now=13.0, consent_epoch=1, logical_turn_id=5,
     ) is False

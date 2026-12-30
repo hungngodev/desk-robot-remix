@@ -19,7 +19,7 @@ from .brain_arbiter import (
     power_claim_receipts,
     proactive_battery_claim_violates_receipt,
     proactive_unverified_action_claim,
-    qualitative_claim_violates_grant,
+    qualitative_claim_rejection,
 )
 from .brain_context import repeated_spontaneous_line
 from .config import Settings
@@ -495,23 +495,24 @@ def validate_proactive_candidate_before_tts(
         )
     ):
         claim_grant = None
-    if qualitative_claim_violates_grant(
+    rejection = qualitative_claim_rejection(
         clean, claim_grant, now=now_mono, robot_id=robot_id,
         consent_epoch=settings.camera_consent_generation,
         logical_turn_id=generation,
-    ):
-        state.suppress_initiative("unverified_or_contradictory_battery_claim")
+    )
+    if rejection:
+        state.suppress_initiative(rejection)
         return None
     if evidence is not None:
         without_receipt = build_claim_grant(
             robot_id, state, change=change, generation=generation,
             offered_at=offered_at, fresh_receipt=None, camera_derived=camera_derived,
         )
-        requires_qualitative = qualitative_claim_violates_grant(
+        requires_qualitative = qualitative_claim_rejection(
             clean, without_receipt, now=now_mono, robot_id=robot_id,
             consent_epoch=settings.camera_consent_generation,
             logical_turn_id=generation,
-        )
+        ) is not None
         if head_receipts:
             if requires_qualitative and fresh_receipt is not None:
                 required_receipts += ((0, fresh_receipt),)

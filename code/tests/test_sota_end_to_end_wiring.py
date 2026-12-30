@@ -980,7 +980,7 @@ def test_ast_zero_unwired_sota_subsystems():
         "claim_grant_allows": ROOT / "laptop/src/desk_robot/brain_arbiter.py",
         "ProactiveBidTracker": ROOT / "laptop/src/desk_robot/brain_arbiter.py",
         "EvidenceClaimGrant": ROOT / "laptop/src/desk_robot/brain_arbiter.py",
-        "qualitative_claim_violates_grant": ROOT / "laptop/src/desk_robot/brain_arbiter.py",
+        "qualitative_claim_rejection": ROOT / "laptop/src/desk_robot/brain_arbiter.py",
         "validate_stationary_bracket": ROOT / "laptop/src/desk_robot/spatial_bracket.py",
         "FloorProjectionCalibration": ROOT / "laptop/src/desk_robot/spatial_projection.py",
     }

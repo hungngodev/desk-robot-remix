@@ -60,6 +60,31 @@ def _invite(text):
     ]}})
 
 
+@pytest.mark.parametrize(("invitation", "reason"), [
+    ("I can see the red key.", "unverified_visual_claim"),
+    ("The key is 18 cm away.", "unverified_distance_claim"),
+    ("My battery is low.", "unverified_or_contradictory_battery_claim"),
+    ("I grabbed the key.", "unverified_physical_action_claim"),
+    ("I see what you mean. Want to play again?", None),
+])
+async def test_idle_status_identifies_the_unsupported_claim(
+    tmp_path, monkeypatch, invitation, reason,
+):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+
+    def model(request):
+        return _invite(invitation)
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, _):
+        await _opportunity(rt)
+        status = rt.pet.status(_ROBOT)
+        assert status["last_initiative_suppression"] == reason
+        assert status["last_activity_decision"] == ("defer" if reason else "speak")
+        assert status["activity_silences"] == 0
+        assert rt.conversation.speaker.spoken == ([] if reason else [(_ROBOT, invitation)])
+
+
 @pytest.mark.parametrize("stale", [False, True])
 async def test_owner_pause_retires_pending_invitation(tmp_path, monkeypatch, stale):
     token, _ = _set_env_tokens(monkeypatch)

@@ -805,7 +805,7 @@ def _distance_claim_violates_grant(distance: re.Match[str], measured: object) ->
     )
 
 
-def qualitative_claim_violates_grant(
+def qualitative_claim_rejection(
     text: str,
     grant: EvidenceClaimGrant | None,
     *,
@@ -813,13 +813,13 @@ def qualitative_claim_violates_grant(
     robot_id: str,
     consent_epoch: int,
     logical_turn_id: int | str,
-) -> bool:
-    """Reject unsupported qualitative charge, exact range, or memory-as-sight claims."""
+) -> str | None:
+    """Return the first unsupported claim category without retaining the proposed words."""
     if not isinstance(text, str):
-        return True
+        return "invalid_claim_text"
     normalized = " ".join(text.split())
     if not normalized:
-        return False
+        return None
     cleaned_for_idiom = _SOCIAL_METAPHOR_RE.sub("", normalized)
     scope = dict(
         robot_id=robot_id, now=now, consent_epoch=consent_epoch, logical_turn_id=logical_turn_id,
@@ -828,26 +828,26 @@ def qualitative_claim_violates_grant(
         if not claim_grant_allows(grant, **scope) or grant.kind not in {
             "battery_low", "status", "aux_status", "fuel_gauge",
         }:
-            return True
+            return "unverified_or_contradictory_battery_claim"
         state = battery_match.group("state").lower()
         if _battery_claim_violates_grant(state, grant.measured_fields):
-            return True
+            return "unverified_or_contradictory_battery_claim"
     for distance in _EXACT_DISTANCE_CLAIM_RE.finditer(normalized):
         if not claim_grant_allows(grant, **scope, required_field="tof_range_mm"):
-            return True
+            return "unverified_distance_claim"
         if _distance_claim_violates_grant(distance, grant.measured_fields["tof_range_mm"]):
-            return True
+            return "unverified_distance_claim"
     if _PRESENT_SIGHT_RE.search(cleaned_for_idiom):
         if not claim_grant_allows(grant, **scope, required_field="visual_observation"):
-            return True
+            return "unverified_visual_claim"
         observation = grant.measured_fields["visual_observation"]
         if not isinstance(observation, str) or not observation.strip():
-            return True
+            return "unverified_visual_claim"
     if _COMPLETED_GRASP_RE.search(normalized):
         if (not claim_grant_allows(grant, **scope, required_field="physical_grasp_verified")
                 or grant.measured_fields["physical_grasp_verified"] is not True):
-            return True
-    return False
+            return "unverified_physical_action_claim"
+    return None
 
 
 # --- Physical receipt truthfulness guards (consolidated from deleted personality_policy) ---
