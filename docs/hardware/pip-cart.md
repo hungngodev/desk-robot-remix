@@ -2,7 +2,7 @@
 
 **Purchasing HOLD** · One robot, one dock and one shared station. Delivered cap **$300.00** (USD).
 
-**$297.06 accounted for** = $283.39 in 52 listing lines + $13.67 prior spend including Sense. That leaves **at most $2.94** before 20 open rows, shipping, sales tax, duties, fees and any other prior receipts.
+**$272.72 accounted for** = $259.05 in 52 listing lines + $13.67 prior spend including Sense. That leaves **at most $27.28** before 20 open rows, shipping, sales tax, duties, fees and any other prior receipts.
 
 Listings are dated price observations. Recheck stock, exact options, seller minima and checkout totals. Unpriced rows can overlap quoted components. Quote only the missing material or work. No order, fit or power approval follows from this sheet.
 
@@ -16,7 +16,7 @@ The same lines grouped by store, before shipping and tax. Count each line once.
 
 | Store | Lines | USD |
 | --- | ---: | ---: |
-| 7semi.com | 4 | $42.42 |
+| 7semi.com | 5 | $57.28 |
 | aliexpress.com | 2 | $14.55 |
 | dfrobot.com | 2 | $7.70 |
 | digikey.com | 19 | $41.99 |
@@ -24,12 +24,11 @@ The same lines grouped by store, before shipping and tax. Count each line once.
 | hlktech.net | 1 | $2.46 |
 | lcsc.com | 5 | $3.49 |
 | pololu.com | 2 | $23.90 |
+| qualityrcparts.com | 1 | $8.49 |
 | seeedstudio.com | 2 | $26.49 |
 | sparkfun.com | 5 | $29.40 |
-| store-usa.arduino.cc | 1 | $25.70 |
 | superstitionhobbies.com | 1 | $1.99 |
 | trcelectronics.com | 2 | $24.97 |
-| waveshare.com | 1 | $21.99 |
 
 ## Lower-cost listings pending review
 
@@ -37,12 +36,10 @@ These replace individual listings only if the checks pass. The selected basket a
 
 | Alternative and quantity | USD | Save | Check before substitution |
 | --- | ---: | ---: | --- |
-| [ElectroPeak ARD-01-052](https://electropeak.com/nano-ch340g-arduino-usb-type-c-interface) · 1 × $2.50 · 2026-12-29 | $2.50 | $23.20 | Confirm ATmega328P, 16 MHz, 5 V, CH340G bootloader, pinout, USB isolation, fit and NEC timing. |
-| [ElectroPeak COM-05-067](https://electropeak.com/tca9548a-1-to-8-i2c-8-way-multi-channel-expansion-board) · 2 × $0.47 · 2026-12-29 | $0.94 | $12.96 | Check both 3.3 V boards, 0x70 and 0x71, reset, pull-ups, connectors and all sixteen lanes. |
-| [7Semi ES-12170](https://7semi.com/bme688-environmental-sensor-nano-breakout-qwiic/) · 1 × $14.86 · 2026-12-29 | $14.86 | $7.13 | Check address, heater load, pull-ups, connector pitch and fit. |
-| [RobotShop 34-00015](https://www.robotshop.com/products/interlink-electronics-circular-fsr-short-34-00015) · 2 × $7.30 · 2026-12-29 | $14.60 | $4.10 | Confirm 34-00015 solder tabs and 12.7 mm active diameter against the Interlink drawing. Reprice additional freight before switching. |
+| [RobotShop 34-00015](https://www.robotshop.com/products/interlink-electronics-circular-fsr-short-34-00015) · 2 × $7.30 · 2026-12-29 | $14.60 | $4.10 | Same 34-00015 solder tabs. Switch only if the extra delivered charges are below the saving. |
+| [ElectroPeak ARD-01-052](https://electropeak.com/nano-ch340g-arduino-usb-type-c-interface) · 1 × $2.15 · 2026-12-29 | $2.15 | $6.34 | The USB-C listing identifies ATmega328P and CH340G but omits clock and logic voltage. Verify 16 MHz and 5 V before substitution. |
 
-With all these changes the same partial basket including prior spend would be **$249.67** ($47.39 saved). Cap minus that subtotal is $50.33. Include the extra shipment if testing one range two-pack before the other three. The complete delivered total and the minimum overrun remain unknown.
+With all these changes the same partial basket including prior spend would be **$262.28** ($10.44 saved). Cap minus that subtotal is $37.72. Include the extra shipment if testing one range two-pack before the other three. The complete delivered total and the minimum overrun remain unknown.
 
 ## Pip · $146.53 listed
 
@@ -86,11 +83,11 @@ With all these changes the same partial basket including prior spend would be **
 | 38 kHz dock IR receiver for individual directional baffle | 2 | [Vishay TSOP38438](https://www.digikey.com/en/products/detail/vishay-semiconductor-opto-division/TSOP38438/4073478) · 2 × $0.84 · 2026-12-29 | $1.68 |
 | 5V switching regulator | 1 | [Pololu 4082](https://www.pololu.com/product/4082) · 1 × $17.95 · 2026-12-29 | $17.95 |
 
-## Dock · $61.40 listed
+## Dock · $44.19 listed
 
 | Part | Need | Listing, order size and observation date | USD |
 | --- | ---: | --- | ---: |
-| Independent powered 38 kHz classic NEC dock beacon controller and programmable board | 1 | [Arduino A000005](https://store-usa.arduino.cc/products/arduino-nano) · 1 × $25.70 · 2026-12-29 | $25.70 |
+| Independent powered 38 kHz classic NEC dock beacon controller and programmable board | 1 | [Quality RC Parts QRC-0673](https://qualityrcparts.com/product/nano-v3-0-development-board-atmega328p-ch340g-usb-c-5v-16mhz-for-arduino-ide-single/) · 1 × $8.49 · 2026-12-29 | $8.49 |
 | 940 nm 38 kHz dock IR emitter (bare LED) | 2 | [Vishay TSAL6200](https://www.lcsc.com/product-detail/C55528.html) · [5 × $0.1758](https://www.lcsc.com/product-image/C55528.html) · 2026-12-29 | $0.88 |
 | Two independent NC seat inputs, separate from both bumpers | 2 | [Aratas D2F-01L3](https://www.digikey.com/en/products/detail/aratas-formerly-omron-components/D2F-01L3/368448) · 2 × $2.35 · 2026-12-29 | $4.70 |
 | Recessed input and return spring pins, 2 A each, 60 gf at mid travel | 2 | [Mill-Max 0906-3-15-20-75-14-11-0](https://www.digikey.com/en/products/detail/mill-max-manufacturing-corp/0906-3-15-20-75-14-11-0/1147051) · 2 × $0.90 · 2026-12-29 | $1.80 |
@@ -100,12 +97,12 @@ With all these changes the same partial basket including prior spend would be **
 | 2.1 x 5.5 mm 8 A right-angle PCB jack | 1 | [Same Sky PJ-063AH](https://www.digikey.com/en/products/detail/same-sky-formerly-cui-devices/PJ-063AH/2161208) · 1 × $1.62 · 2026-12-29 | $1.62 |
 | IR emitter driver (bare MOSFET) | 2 | [Alpha & Omega Semiconductor AO3400A](https://www.lcsc.com/product-detail/C20917.html) · [5 × $0.0788](https://www.lcsc.com/product-image/C20917.html) · 2026-12-29 | $0.39 |
 
-## Station · $75.46 listed
+## Station · $68.33 listed
 
 | Part | Need | Listing, order size and observation date | USD |
 | --- | ---: | --- | ---: |
 | SCD40 real CO2 | 1 | [7Semi ES-12129-v1](https://7semi.com/7semi-scd40-co2-temperature-and-humidity-sensor-breakout-mini/) · 1 × $33.00 · 2026-12-29 | $33.00 |
-| BME688 VOC gas and ambient | 1 | [Waveshare 24244](https://www.waveshare.com/bme68x-environmental-sensor.htm?sku=24244) · 1 × $21.99 · 2026-12-29 | $21.99 |
+| BME688 VOC gas and ambient | 1 | [7Semi ES-12170](https://7semi.com/bme688-environmental-sensor-nano-breakout-qwiic/) · 1 × $14.86 · 2026-12-29 | $14.86 |
 | LD2410C mmWave presence module | 1 | [Hi-Link HLK-LD2410C](https://www.hlktech.net/index.php?id=1095) · 1 × $2.46 · 2026-12-29 | $2.46 |
 | Station controller with timestamped USB serial protocol, Seeed Studio XIAO nRF52840 (XIAO BLE) | 1 | [Seeed Studio 102010448](https://www.seeedstudio.com/Seeed-XIAO-BLE-nRF52840-p-5201.html) · 1 × $9.99 · 2026-12-29 | $9.99 |
 | External >=500 mA 3.3 V regulator off USB 5 V (for SCD40/BME688) | 1 | [7Semi BO-10156](https://7semi.com/7semi-ap7361c-ldo-5v-input-to-fixed-3-3v-output/) · 1 × $1.52 · 2026-12-29 | $1.52 |

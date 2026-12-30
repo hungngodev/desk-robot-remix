@@ -312,6 +312,10 @@ charge current and termination on a suitable fixture.
 
 ### Dock and station
 
+Program the [QRC-0673](https://qualityrcparts.com/product/nano-v3-0-development-board-atmega328p-ch340g-usb-c-5v-16mhz-for-arduino-ide-single/)
+with the [Nano target](../../code/firmware/dock/platformio.ini) and dock input disconnected.
+Use the station USB-C data cable. Check the 5 V, 16 MHz ATmega328P marking,
+header orientation, bootloader and USB power isolation before fitting.
 Nano D3 drives only the two IR driver inputs. The 3 A adapter also supplies
 the beacon. Only the independently limited, normally off dock path may feed
 BQ IN. Leave exposed contacts dead during misalignment, removal, resets and
@@ -341,10 +345,13 @@ mode through capture peaks and measure signed battery current, termination
 and temperature before accepting any setting.
 
 Keep the USB room station separate. Use XIAO nRF52840 D4/D5 for I²C and
-D6 TX / D7 RX crossed to LD2410C RX / TX at 3.3 V. Match the
+D6 TX / D7 RX crossed to LD2410C RX / TX at 3.3 V. Configure a factory
+256000 baud module to [115200 before use](../../code/firmware/room_station/README.md). Match the
 [firmware](../../code/firmware/room_station/src/main.cpp) default 115200 8N1.
 Provide a separate >200 mA 5 V radar branch. The [station budget](full-feature-plan.json)
-allows 205 mA for SCD40 and 12 mA for BME688. At 5.2 V the external
+allows 205 mA for SCD40 and 12 mA for BME688. The [ES-12170](https://7semi.com/bme688-environmental-sensor-nano-breakout-qwiic/)
+uses the existing alternate address 0x76 at 3.3 V. Check the Qwiic cable, combined
+line pull-ups and 0x01 variant ID at commissioning. At 5.2 V the external
 3.3 V LDO loses about 0.412 W at 217 mA and 0.95 W at 500 mA. Verify
 simultaneous VBUS capacity, cable drop, enclosure heating and resets.
 

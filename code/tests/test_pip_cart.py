@@ -157,15 +157,15 @@ def test_reject_double_counting_and_orphaned_bindings(plan):
 def test_published_buyer_view_tracks_plan_and_never_grants_release(plan):
     sheet = pip_cart.render(plan)
     assert sheet == (HARDWARE / "pip-cart.md").read_text()
-    assert "$283.39" in sheet and "$297.06" in sheet and "at most $2.94" in sheet
-    assert "$249.67" in sheet and "$47.39 saved" in sheet and "20 open rows" in sheet
+    assert "$259.05" in sheet and "$272.72" in sheet and "at most $27.28" in sheet
+    assert "$262.28" in sheet and "$10.44 saved" in sheet and "20 open rows" in sheet
     assert "Quote needed" not in sheet
     assert "delivery ZIP" not in sheet and "HOLD" in sheet
     # Show the selected basket difference separately from the incomplete alternatives.
     imu = next(p for p in plan["parts"] if p["id"] == "imu")
     imu["order_review"]["quote"]["unit_price_usd"] = "31.94"
     updated = pip_cart.render(plan)
-    assert "$327.06" in updated and "$27.06 over" in updated and "$279.67" in updated
+    assert "$302.72" in updated and "$2.72 over" in updated and "$292.28" in updated
     assert "HOLD" in updated
 
 
@@ -268,7 +268,7 @@ def test_partial_order_requires_its_paid_total_and_prices_only_the_balance(plan)
     assert row.paid == Decimal("2.99")
     store = pip_cart.checkout_template(plan)["stores"]["aliexpress.com"]
     assert store["items"]["cliff_obstacle"]["order_quantity"] == 3
-    assert "$297.06 accounted for" in pip_cart.render(plan)
+    assert "$272.72 accounted for" in pip_cart.render(plan)
 
 
 def test_seller_minima_hold_when_stock_covers_part_of_a_pack(plan):
@@ -534,9 +534,9 @@ def test_amplifier_links_cannot_disappear_while_owners_remain(plan):
 
 
 def test_comparison_prices_only_the_shortfall_after_stock(plan):
-    mux = next(part for part in plan["parts"] if part["id"] == "i2c_mux")
-    mux["reported_owned_total"] = 1
-    mux["order_review"]["quote"]["minimum_order_units"] = 5
-    assert next(row for row in pip_cart.project(plan) if row.role == "i2c_mux").order == 5
+    pad = next(part for part in plan["parts"] if part["id"] == "fsr")
+    pad["reported_owned_total"] = 1
+    pad["order_review"]["quote"]["minimum_order_units"] = 5
+    assert next(row for row in pip_cart.project(plan) if row.role == "fsr").order == 5
     report = pip_cart.render(plan)
-    assert "1 × $0.47" in report and "$34.28" in report
+    assert "1 × $7.30" in report and "$39.45" in report
