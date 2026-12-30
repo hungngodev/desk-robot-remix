@@ -418,6 +418,82 @@ async def test_observation_never_crosses_a_changed_project_or_view(tmp_path, mon
             assert attempts[0] == "retired_at_write"
 
 
+@pytest.mark.parametrize(("directed", "op", "revision"), [
+    (False, "update_project", None),
+    (True, "update_project", None),
+    (False, "update_project", 3),
+    (True, "pause_project", None),
+    (True, "retire_project", 3),
+    (True, "reply", None),
+    (False, "reply", None),
+])
+async def test_pending_project_edit_cannot_restore_forgotten_view(
+    tmp_path, monkeypatch, directed, op, revision,
+):
+    token, _ = _set_env_tokens(monkeypatch)
+    receipts = []
+
+    async def model(request):
+        ctx = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        if results := ctx.get("tool_results"):
+            receipts.extend(results)
+            return _say('{"action":"silence"}')
+        game, = ctx["active_projects"]
+        assert game["revision"] == 2 and game["observation"]["label"] == "blue key"
+        await post(f"{_API}/forget", {"event_ids": ["old-view"]})
+        if op == "reply":
+            return (_say if directed else _invite)("Try the blue key again?")
+        edit = {"op": op, "project_id": game["id"], "summary": "Try the blue key"}
+        if revision is not None:
+            edit["expected_revision"] = revision
+        return _native_project_calls([edit])
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, ask, _):
+        game = rt.memory.create_project(_ROBOT, "Key game", "Original", source_event_id="game")
+        rt.memory.update_project(
+            _ROBOT, game.id, game.revision, source_event_id="old-view",
+            desk_observation=lambda: ("blue key", 100.0),
+        )
+        if directed:
+            reply = await ask("revise", "Change our key game.")
+            assert not reply["text"]
+        else:
+            await _opportunity(rt)
+        assert not rt.conversation.speaker.spoken
+
+    async with _authorized_project_session(tmp_path, token, model) as (_, _, _, projects):
+        kept, = await projects()
+        assert kept["revision"] == 3 and kept["state"] == "active"
+        assert kept["summary"] == "Original" and kept["observed_label"] is None
+        assert not receipts
+
+
+@pytest.mark.parametrize("expected", [None, 2])
+async def test_project_edit_uses_the_revision_shown_to_the_planner(
+    tmp_path, monkeypatch, expected,
+):
+    token, _ = _set_env_tokens(monkeypatch)
+
+    def model(request):
+        ctx = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        if results := ctx.get("tool_results"):
+            assert results[-1]["project_result"] == "project_revision_conflict"
+            return _say('{"action":"silence"}')
+        game, = ctx["active_projects"]
+        rt.memory.update_project(_ROBOT, game["id"], game["revision"], summary="Operator edit")
+        return _native_project_calls([{
+            "op": "update_project", "project_id": game["id"],
+            "expected_revision": expected, "summary": "Late edit",
+        }])
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, ask, projects):
+        rt.memory.create_project(_ROBOT, "Key game", "Original")
+        result = await ask("revise", "Change our key game.")
+        assert result["tool_results"][0]["project_result"] == "project_revision_conflict"
+        kept, = await projects()
+        assert kept["revision"] == 2 and kept["summary"] == "Operator edit"
+
+
 def test_forget_observation_keeps_original_project_and_fences_delayed_write(tmp_path):
     from desk_robot.memory import MemoryStore
 
@@ -887,6 +963,10 @@ async def test_private_write_failure_cannot_confirm_another_request(tmp_path, mo
             return _native_project_calls([change])
         if case == "next_round" and len(receipts) == 1:
             return _native_project_calls([create])
+        if case == "partial":
+            assert [r["project_result"] for r in receipts] == [
+                "project_created", "project_revision_conflict",
+            ]
         if case == "lost_reply":
             raise httpx.ReadTimeout("provider reply lost")
         return _invite("All saved!")
@@ -910,7 +990,7 @@ async def test_private_write_failure_cannot_confirm_another_request(tmp_path, mo
             await rt.pet._speech_tasks[_ROBOT]
         else:
             await _opportunity(rt)
-        assert attempts == [original.id]
+        assert attempts == ([] if case == "partial" else [original.id])
         assert not rt.conversation.speaker.spoken
         snapshot = await projects()
         assert len(snapshot) == (2 if case == "partial" else 1)

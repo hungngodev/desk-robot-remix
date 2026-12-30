@@ -437,15 +437,20 @@ def _load_local_active_ideas(
 
 def _load_local_active_projects(
     host: Any, robot_id: str, *, query_text: str,
+    revisions: dict[str, int] | None = None,
 ) -> list[dict[str, object]]:
     memory = getattr(host, "memory", None)
     list_projects = getattr(memory, "list_projects", None) if memory is not None else None
     if not callable(list_projects):
         return []
     try:
-        projects = list_projects(robot_id, states=("active",))
+        projects = list_projects(robot_id)
     except Exception:
         return []
+    # An explicit owner request may retire a paused project. Keep its text private.
+    if revisions is not None:
+        revisions.update((p.id, p.revision) for p in projects)
+    projects = [p for p in projects if p.state == "active"]
     words = _memory.intent_tokens(query_text)
     now = time.time()
 
@@ -529,6 +534,7 @@ def build_working_context(
     include_private: bool | None = None,
     proactive: ProactiveTurnContext | None = None,
     local_time_override: Any = _UNSET,
+    project_revisions: dict[str, int] | None = None,
     effective_behavior: tuple[str, tuple[str, ...], tuple[dict[str, object], ...], int]
     | None = None,
 ) -> dict[str, object]:
@@ -684,7 +690,9 @@ def build_working_context(
             ideas = _load_local_active_ideas(host, robot_id, query_text=query_text)
             if ideas:
                 raw["ideas"] = ideas
-            projects = _load_local_active_projects(host, robot_id, query_text=query_text)
+            projects = _load_local_active_projects(
+                host, robot_id, query_text=query_text, revisions=project_revisions,
+            )
             if projects:
                 raw["active_projects"] = projects
             # Only a due wake can initiate a timer announcement.
@@ -1783,10 +1791,13 @@ def build_active_tool_registry(
                 raise RuntimeError("project_not_found_for_robot")
             if existing.state == "paused" and (not directed or op == "update_project"):
                 raise RuntimeError("project_paused")
-            exp_rev_raw = call.arguments.get("expected_revision")
-            exp_rev = (
-                exp_rev_raw if type(exp_rev_raw) is int else existing.revision
-            )
+            # A late decision cannot borrow a newer revision from the store.
+            planned = (state_bag or {}).get("project_revisions", {}).get(project_id)
+            exp_rev = call.arguments.get("expected_revision")
+            if exp_rev is None:
+                exp_rev = planned
+            if exp_rev is None or (planned is not None and exp_rev != planned):
+                raise _memory.ProjectRevisionConflict("Project revision conflict")
             if op == "retire_project":
                 retired = host.memory.update_project(
                     robot_id, project_id, exp_rev, state="retired",
@@ -2320,8 +2331,10 @@ async def run_brain_turn(
     def _retired_reply() -> BrainDecision | None:
         return owned_settlement.retired if owned_settlement is not None else None
 
+    project_current: Callable[[], bool] | None = None
+
     def _source_current() -> bool:
-        return _retired_reply() is None and all(
+        return _retired_reply() is None and (project_current is None or project_current()) and all(
             target is None or target.text is not None
             for target in (admitted_target, planning_target_ref)
         )
@@ -2499,7 +2512,7 @@ async def run_brain_turn(
                     completed_map, robot_id, explicit_event_id,
                     BrainDecision(action="silence", turn_generation=resolved.turn_generation)
                     if resolved is not None and (
-                        has_visual_context() or inherited_private_target
+                        has_visual_context() or inherited_private_target or project_current
                         or executed_tools & READ_ONLY_ACTIVE_TOOLS
                     )
                     else resolved,
@@ -2515,7 +2528,7 @@ async def run_brain_turn(
                 # Concurrent retries cannot reuse the original caller's private evidence.
                 owned_future.set_result(
                     BrainDecision(action="silence", turn_generation=resolved.turn_generation)
-                    if has_visual_context() or "look" in executed_tools
+                    if has_visual_context() or "look" in executed_tools or project_current
                     or inherited_private_target or (local_model and local_recall_permissions)
                     else resolved
                 )
@@ -2856,10 +2869,11 @@ async def run_brain_turn(
             )
 
         def _build_context() -> dict[str, object]:
-            nonlocal sighting_current
+            nonlocal sighting_current, project_current
             spatial_grant = sighting_current
             if spatial_grant is None and local_model and getattr(host, "spatial", None) is not None:
                 spatial_grant = host._extended_tool_permission(robot_id, "spatial_recall")
+            revisions: dict[str, int] = {}
             context = build_working_context(
                 host,
                 robot_id,
@@ -2871,11 +2885,16 @@ async def run_brain_turn(
                 tool_summaries=tool_summaries,
                 proactive=proactive,
                 local_time_override=turn_local_time,
+                project_revisions=revisions,
                 effective_behavior=(_character, _prefs, _habits, behavior_rev),
             )
-            state_bag["planning_projects"] = frozenset(
-                (p["id"], p["revision"]) for p in context.get("active_projects", ())
-            )
+            projects = context.get("active_projects", ())
+            state_bag["project_revisions"] = revisions
+            state_bag["planning_projects"] = frozenset((p["id"], p["revision"]) for p in projects)
+            if project_current is None and any("observation" in p for p in projects):
+                project_current = partial(
+                    _recall_reply_permission(host, robot_id, memory=True), False,
+                )
             if local_model and duration:
                 # Prior dialogue is not a live request after a canceled or superseded question.
                 context["timer_answer"] = {
@@ -2972,7 +2991,7 @@ async def run_brain_turn(
                 available_tools = _round_available_tools(allow_tools)
                 # Working context can spend the remaining Look lifetime in SQLite.
                 if (
-                    (has_visual_evidence() or local_recall_permissions)
+                    (has_visual_evidence() or local_recall_permissions or project_current)
                     and not _turn_permitted()
                 ):
                     return None
@@ -2993,7 +3012,7 @@ async def run_brain_turn(
                 model_context = _build_context()
                 if projects := model_context.get("active_projects"):
                     turn_state.bind_initiative_projects(start_gen, [p["id"] for p in projects])
-                if sighting_current is not None and not _turn_permitted():
+                if (sighting_current or project_current) and not _turn_permitted():
                     declined_turn = True
                     return None
                 if evidence is not None and not evidence.permitted():
