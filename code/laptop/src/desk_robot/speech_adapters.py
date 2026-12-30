@@ -144,6 +144,37 @@ class OllamaPlannerResponseError(RuntimeError):
     """Ollama did not return a bounded read-only planner message."""
 
 
+# A local model output mapped to BrainDecision, never a directly executable tool.
+_SPEAK_RESPONSE = {
+    "type": "function",
+    "function": {
+        "name": "speak",
+        "description": "Say something aloud when you want to engage someone. "
+                       "Use this alone, after any private work.",
+        "parameters": {
+            "type": "object",
+            "properties": {"text": {"type": "string", "maxLength": 400}},
+            "required": ["text"], "additionalProperties": False,
+        },
+    },
+}
+
+
+def _spoken_invitation(calls: list) -> str | None:
+    if len(calls) != 1 or not isinstance(calls[0], Mapping):
+        return None
+    fn = calls[0].get("function")
+    if not isinstance(fn, Mapping) or fn.get("name") != "speak":
+        return None
+    args = fn.get("arguments")
+    if not isinstance(args, Mapping) or set(args) != {"text"}:
+        raise ModelDecisionError("Invalid speech response")
+    line = args["text"]
+    if not isinstance(line, str) or not line.strip() or len(line) > 400:
+        raise ModelDecisionError("Invalid speech response")
+    return line.strip()
+
+
 class ModelDecisionError(RuntimeError):
     """Model endpoint returned an invalid or unavailable decision response."""
 
@@ -507,13 +538,22 @@ class OllamaChat:
             local and payload.get("role") == "initiative" and not payload.get("is_directed")
             and "event" in payload and payload["event"] is None
         )
+        private_activity = free_time and ep.api_format == "ollama"
+        if private_activity:
+            output = (
+                "This is a private activity, not an incoming message. Work with your tools on "
+                "what interests you, including projects of your own. For public speech call "
+                "speak. Plain text stays private. "
+            )
+        elif not free_time:
+            output += (
+                "Answer a direct request or use a tool. If the human corrects active_target, "
+                "check again with look. Use the corrected color plus the original object noun "
+                "as focus. When you have tool_results, answer from that evidence. "
+            )
         public_policy = (
             output
-            + ("" if free_time else "Answer a direct request or use a tool. ")
-            + "If the human corrects active_target, "
-            "check again with look. Use the corrected color plus the original object noun "
-            "as focus. When you have tool_results, answer from that evidence. "
-            "A requested target or landmark is not evidence. On the virtual desk only "
+            + "A requested target or landmark is not evidence. On the virtual desk only "
             "visible_matches are sightings. Relative position is unknown. "
             "If captured is false, explain that you cannot check. "
             "Never alter or fabricate battery percentages, cell voltages, ToF ranges, "
@@ -543,7 +583,13 @@ class OllamaChat:
             )
             if "idea" in allowed:
                 public_policy += (
-                    " Use idea to keep a continuing project or develop an existing one."
+                    " Use idea to keep a continuing project. To develop an existing one "
+                    "use update_project with its project_id and expected_revision."
+                )
+            if private_activity and payload.get("tool_results"):
+                public_policy += (
+                    " Use the results already obtained. You can finish quietly with "
+                    '{"action":"silence"} or call speak if you want to share something.'
                 )
         messages: list[dict] = []
         if local:
@@ -627,12 +673,14 @@ class OllamaChat:
             "required": ["action", "text", "mood", "active_target", "tool_calls"],
             "additionalProperties": False,
         }
-        tool_defs = self._build_tool_defs(allowed) if allowed else None
+        tool_defs = self._build_tool_defs(allowed)
+        if private_activity:
+            tool_defs.append(_SPEAK_RESPONSE)
         raw_msg = await self._chat_raw(
             messages,
             public_system_instruction=None if local else public_policy,
             schema=schema,
-            tools=tool_defs,
+            tools=tool_defs or None,
             max_tokens=512,
             temperature=0.4,
             timeout=30,
@@ -646,6 +694,13 @@ class OllamaChat:
         if raw_content_obj is not None and not isinstance(raw_content_obj, str):
             raise ModelDecisionError("Invalid model decision message content")
         raw_content = (raw_content_obj or "").strip()
+        if private_activity:
+            if invitation := _spoken_invitation(raw_tool_calls or []):
+                return BrainDecision(
+                    action="speak", text=invitation, turn_generation=turn_generation,
+                )
+            # Free-time drafts are private even when they resemble a public decision.
+            raw_content = ""
         native_calls = self._parse_native_tool_calls(
             raw_tool_calls, allowed, turn_generation,
         )

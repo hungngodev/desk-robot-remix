@@ -583,7 +583,9 @@ async def test_hardware_free_time_uses_private_projects_only_with_memory_consent
         prompts.append(context)
         project = context.get("active_projects", [])
         text = project[0]["next_experiment"] if project else independent
-        return httpx.Response(200, json={"message": {"content": text}})
+        return httpx.Response(200, json={"message": {"tool_calls": [
+            {"function": {"name": "speak", "arguments": {"text": text}}},
+        ]}})
 
     settings, memory, _, speaker, conversation, pet = _make_pet(
         tmp_path, speaker=PassiveBudgetSimulatedSpeaker(),

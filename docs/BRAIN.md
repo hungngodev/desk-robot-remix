@@ -234,6 +234,28 @@ Score local measurements from `code/` with `uv run --no-sync python scripts/chec
 
 Run [the tool regressions](../code/tests/test_phase4_tools_and_memory.py) to reproduce the camera and body cases. [The session suite](../code/tests/test_phase7_virtual_sessions.py) exercises the virtual desk, interruption, review revocation, body swap and playback failures.
 
+### Private initiative and speech
+
+A scheduled opportunity with no incoming event gives the local Ollama adapter a
+private workspace. Pip can use the existing seven tools, stay quiet, or offer
+a line through the native `speak` response. The adapter turns that line into a
+normal speech decision. Only the regular speech path can play it. Even after
+the last tool round, private drafts and empty completions stay off the speaker.
+Directed messages and sensor events keep their existing response format.
+
+A recurring self-started proposal with the same normalized title reuses the
+active project. Pausing it also prevents recreation under that title.
+Only an owner request can supply a verified step through the idea tool.
+An experiment proposed for next time is evidence of planning.
+
+From `code/`, run `python tests/test_project_week.py` with the local provider
+ready. The [week replay](../code/tests/test_project_week.py) first offers seven
+opportunities without a human save. A second, independent week exercises
+correction, pause and resume. Compare saved revisions after reopening, private
+writes, explicit silence, empty completions, deferred turns and playback.
+The replay uses a simulated speaker. For file-based speech input and output on
+a supported Mac, use `python scripts/bench_mac_voice.py`.
+
 ## Barge-in, Priority Ladder & Playback Receipts
 
 ```text

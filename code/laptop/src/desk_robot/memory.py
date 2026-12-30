@@ -261,6 +261,10 @@ class BehaviorRevisionConflict(RuntimeError):
     """Optimistic concurrency conflict on a pet behavior profile revision."""
 
 
+def _project_title_key(title: str) -> str:
+    return unicodedata.normalize("NFC", " ".join(title.casefold().split()))
+
+
 class ProjectRevisionConflict(RuntimeError):
     """Optimistic concurrency conflict on a long-term pet project revision."""
 
@@ -4178,6 +4182,23 @@ class MemoryStore:
                     (robot_id, origin_idea_id),
                 ).fetchone() is None:
                     raise ValueError("Origin idea not found for robot")
+            if clean_src == "initiative":
+                # A recurring idea may rediscover a project that is hidden during a pause.
+                key = _project_title_key(clean_title)
+                rows = db.execute(
+                    f"""SELECT {self._PROJECT_COLUMNS} FROM pet_projects
+                        WHERE robot_id=? AND state IN ('active', 'paused')
+                        ORDER BY state DESC, updated_at DESC, id""", (robot_id,),
+                )
+                for row in rows:
+                    prior = self._project_from_row(row)
+                    title_key = _project_title_key(prior.title)
+                    if prior.state == "paused":
+                        extends_title = " " in title_key and f" {title_key} " in f" {key} "
+                        if title_key == key or extends_title:
+                            raise RuntimeError("project_paused")
+                    elif title_key == key:
+                        return prior
             if source_event_id is not None:
                 self._require_unsealed_event_write(db)
             db.execute(

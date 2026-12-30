@@ -13,6 +13,7 @@ from pathlib import Path
 import httpx
 import pytest
 from desk_robot.config import load_settings
+from desk_robot.speech_adapters import runtime_http_client
 from test_phase7_virtual_sessions import _set_env_tokens
 from test_project_brain_tool_outcome import (
     _authorized_project_session,
@@ -48,6 +49,12 @@ def _say(text):
     return httpx.Response(200, json={"message": {"content": text}})
 
 
+def _invite(text):
+    return httpx.Response(200, json={"message": {"tool_calls": [
+        {"function": {"name": "speak", "arguments": {"text": text}}},
+    ]}})
+
+
 @pytest.mark.parametrize("stale", [False, True])
 async def test_owner_pause_retires_pending_invitation(tmp_path, monkeypatch, stale):
     token, _ = _set_env_tokens(monkeypatch)
@@ -66,7 +73,7 @@ async def test_owner_pause_retires_pending_invitation(tmp_path, monkeypatch, sta
             })
         except httpx.HTTPStatusError as exc:
             assert stale and exc.response.status_code == 409
-        return _say("Ready for round two?")
+        return _invite("Ready for round two?")
 
     async with _authorized_project_session(tmp_path, token, model) as (rt, post, ask, projects):
         await ask("game", "Save the block game.")
@@ -116,7 +123,37 @@ async def test_private_proposal_cannot_invent_or_erase_verified_work(tmp_path, m
         assert project["evidence_source"] == ("initiative" if op == "promote_project" else "owner")
 
 
-async def _week(directory: Path, monkeypatch: pytest.MonkeyPatch, transport):
+def test_initiative_respects_paused_title_without_merging_distinct_requests(tmp_path):
+    from desk_robot.memory import MemoryStore
+
+    store = MemoryStore(tmp_path, [_ROBOT])
+    first = store.create_project(_ROBOT, "Block game")
+    store.update_project(_ROBOT, first.id, first.revision, state="paused")
+    with pytest.raises(RuntimeError, match="project_paused"):
+        store.create_project(_ROBOT, "BLOCK game with hints", evidence_source="initiative")
+    other = store.create_project(_ROBOT, "Memory game", evidence_source="initiative")
+    assert other.id != first.id
+    assert store.create_project(_ROBOT, "Block game").id != first.id
+
+
+def _response_kind(message):
+    if message.get("tool_calls"):
+        return "native_call"
+    text = (message.get("content") or "").strip()
+    if not text:
+        return "empty"
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return "text"
+    if isinstance(parsed, dict) and parsed.get("action") == "silence":
+        return "explicit_silence"
+    return "structured"
+
+
+async def _week(
+    directory: Path, monkeypatch: pytest.MonkeyPatch, transport, *, owner=True, character=_PLAYFUL,
+):
     """Owner corrections and state transitions go through authenticated routes."""
     token, _ = _set_env_tokens(monkeypatch)
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
@@ -132,18 +169,27 @@ async def _week(directory: Path, monkeypatch: pytest.MonkeyPatch, transport):
     now = 0.0
     monkeypatch.setattr(time, "time", lambda: now)
     monkeypatch.setattr(time, "localtime", lambda t=None: localtime(t if t is not None else now))
-    prompts = []
+    prompts, responses = [], []
 
     async def observe(request):
+        if request.method != "POST":
+            return
         messages = json.loads(request.content)["messages"]
-        assert _PLAYFUL in messages[0]["content"]
+        assert character in messages[0]["content"]
         prompts.append(json.loads(messages[1]["content"]))
 
     async def observe_result(response):
+        if response.request.method != "POST":
+            return
+        if not response.is_success:
+            print(json.dumps({"provider_error": response.status_code}), flush=True)
+            return
         await response.aread()
         reply = response.json()
         message = reply.get("message", {})
+        responses.append(_response_kind(message))
         print(json.dumps({
+            "response": responses[-1],
             "model_calls": [
                 (f.get("name"), f.get("arguments", {}).get("op"), sorted(f.get("arguments", {})))
                 for call in message.get("tool_calls", []) for f in [call["function"]]
@@ -153,21 +199,25 @@ async def _week(directory: Path, monkeypatch: pytest.MonkeyPatch, transport):
             "finish": reply.get("done_reason"),
         }), flush=True)
 
+    previous = {}
     saved = None
-    origin = "initiative"
+    origin = "no_project"
     timing, topic = [], []
-    async with httpx.AsyncClient(
+    progress, private_work, idle, deferred, empty = [], [], [], [], []
+    client = runtime_http_client() if transport is None else httpx.AsyncClient(
         transport=transport, trust_env=False,
-        event_hooks={"request": [observe], "response": [observe_result]},
-    ) as provider:
+    )
+    async with client as provider:
+        provider.event_hooks["request"].append(observe)
+        provider.event_hooks["response"].append(observe_result)
         for day in range(1, 8):
             now = time.mktime((2026, 2, day, 14, day, 0, 0, 0, -1))
             async with _project_app(settings, token, provider) as (rt, post, ask, projects):
                 if day == 1:
-                    await post(f"{_API}/behavior", {"character": _PLAYFUL, "expected_revision": 0})
+                    await post(f"{_API}/behavior", {"character": character, "expected_revision": 0})
                 else:
-                    assert saved in await projects()
-                if day in (3, 6):
+                    assert {p["id"]: p for p in await projects()} == previous
+                if owner and day in (3, 6):
                     edit = {"state": "paused" if day == 3 else "active"}
                     if day == 3:
                         edit.update(
@@ -181,28 +231,67 @@ async def _week(directory: Path, monkeypatch: pytest.MonkeyPatch, transport):
                     assert updated["state"] == edit["state"]
                     assert updated["revision"] == saved["revision"] + 1
                     saved = next(p for p in await projects() if p["id"] == updated["id"])
+                    previous[saved["id"]] = saved
                     assert not rt.conversation.speaker.spoken
                 prompts.clear()
+                responses.clear()
                 start = time.monotonic()
                 state = await _opportunity(rt)
                 elapsed = time.monotonic() - start
                 spoken = rt.conversation.speaker.spoken
                 text = " ".join(line for _, line in spoken)
                 current = await projects()
+                receipts = prompts[-1].get("tool_results", []) if prompts else []
+                writes = {
+                    r["data"]["project_id"] for r in receipts
+                    if r["name"] == "idea" and r["ok"]
+                    and (r["data"].get("updated") or r["data"].get("created"))
+                }
+                for p in current:
+                    if saved is not None and p["id"] != saved["id"]:
+                        continue
+                    old = previous.get(p["id"])
+                    if p["id"] not in writes:
+                        continue
+                    if old is None:
+                        assert p["evidence_source"] == "initiative"
+                        origin = "initiative"
+                    elif p["revision"] > old["revision"] and any(
+                        p[field].strip() and p[field].strip() != old[field].strip()
+                        for field in ("summary", "next_experiment")
+                    ):
+                        progress.append(day)
+                if not text and writes and state.last_activity_decision == "silence":
+                    private_work.append(day)
+                if state.last_initiative_suppression == "model_chose_silence":
+                    if responses[-1:] == ["empty"]:
+                        empty.append(day)
+                    elif not receipts and responses[-1:] == ["explicit_silence"]:
+                        idle.append(day)
                 print(json.dumps({
                     "projects": [(p["title"], p["revision"], p["state"]) for p in current],
-                    "tools": [(r["name"], r["ok"]) for r in prompts[-1].get("tool_results", [])]
-                    if prompts else [],
+                    "tools": [(r["name"], r["ok"]) for r in receipts],
+                    "proposals": [p["next_experiment"] for p in current if p["id"] in writes],
                     "day": day, "model": settings.model_name, "requests": len(prompts),
                     "seconds": round(elapsed, 2), "decision": state.last_activity_decision,
-                    "suppression": state.last_initiative_suppression, "spoken": text,
+                    "suppression": state.last_initiative_suppression,
                 }), flush=True)
                 assert prompts and all(
                     p["role"] == "initiative" and not p["is_directed"] and p["event"] is None
                     for p in prompts
                 )
-                assert state.last_activity_decision in ("silence", "speak")
+                if state.last_activity_decision == "defer":
+                    deferred.append((day, state.last_initiative_suppression))
+                else:
+                    assert state.last_activity_decision in ("silence", "speak")
                 assert bool(spoken) == (state.last_activity_decision == "speak")
+                if text:
+                    timing.append(day)
+                    if "violet" in text.lower() or "swap" in text.lower():
+                        topic.append(day)
+                previous = {p["id"]: p for p in current}
+                if not owner:
+                    continue
                 if day == 1 and not current:
                     # An invitation, silence and a durable save are different choices.
                     origin = "owner_requested_save"
@@ -211,7 +300,8 @@ async def _week(directory: Path, monkeypatch: pytest.MonkeyPatch, transport):
                         "and invent the first round."
                     ))
                     current = await projects()
-                    print(json.dumps({"origin": origin, "reply": result["text"]}), flush=True)
+                    assert result["text"]
+                    previous = {p["id"]: p for p in current}
                 if day == 1:
                     assert len(current) == 1, f"Expected one initial project, got {current}"
                     saved, = current
@@ -231,15 +321,18 @@ async def _week(directory: Path, monkeypatch: pytest.MonkeyPatch, transport):
                         assert active["revision"] == saved["revision"]
                         if day == 6:
                             assert "violet" in active["next_experiment"].lower()
+                    assert game["last_verified_step"] == saved["last_verified_step"]
                     saved = game
-                if text:
-                    timing.append(day)
-                    if "violet" in text.lower() or "swap" in text.lower():
-                        topic.append(day)
+        async with _project_app(settings, token, provider) as (_, _, _, projects):
+            assert {p["id"]: p for p in await projects()} == previous
         print(json.dumps({
             "project_origin": origin, "spoke_days": timing,
-            "correction_mentioned_days": topic, "final_revision": saved["revision"],
+            "proposal_changed_days": progress, "private_work_days": private_work,
+            "silent_without_tools_days": idle, "empty_days": empty, "deferred": deferred,
+            "correction_mentioned_days": topic, "reopened_projects": len(previous),
         }))
+        if transport is not None:
+            assert not deferred
         return saved, origin, timing, topic
 
 
@@ -253,18 +346,19 @@ async def test_autonomous_project_week(tmp_path, monkeypatch, origin):
         context = json.loads(json.loads(request.content)["messages"][-1]["content"])
         if results := context.get("tool_results"):
             result, = results
-            if day == 4:
+            if day in (4, 5):
                 assert not result["ok"] and "project_paused" in result["error"]
                 return _say('{"action":"silence"}')
             assert result["ok"]
             if day == 1:
                 project_id = result["data"]["project_id"]
-                return _say("Want to guess which block moved?")
-            return _say("Let's swap roles. Could you hide the violet block?")
+                respond = _invite if context["role"] == "initiative" else _say
+                return respond("Want to guess which block moved?")
+            return _invite("Let's swap roles. Could you hide the violet block?")
         if context["role"] == "initiative":
             day += 1
             if day == 1 and origin == "owner_requested_save":
-                return _say("How about a game of guessing which block moved?")
+                return _invite("How about a game of guessing which block moved?")
         if day == 1:
             return _native_project_calls([{
                 "op": "promote_project", "title": "Block game",
@@ -275,14 +369,18 @@ async def test_autonomous_project_week(tmp_path, monkeypatch, origin):
             assert "which block moved?" not in context["historical_context"]
             assert "playback unverified" in context["historical_context"]
             assert context["active_projects"][0]["next_experiment"] == "Hide blue."
-            return _say("Ready to play the Block game with the blue block?")
+            return _invite("Ready to play the Block game with the blue block?")
         if day == 3:
             assert "blue block" not in json.dumps(context)
             assert "Block game" not in json.dumps(context)
-            return _say("Want to invent a story about the moon?")
+            return _invite("Want to invent a story about the moon?")
         if day == 4:
             return _native_project_calls([{
                 "op": "update_project", "project_id": project_id, "summary": "Reopening!",
+            }])
+        if day == 5:
+            return _native_project_calls([{
+                "op": "promote_project", "title": "Colorful BLOCK  game",
             }])
         if day == 6:
             game, = context["active_projects"]
@@ -301,6 +399,83 @@ async def test_autonomous_project_week(tmp_path, monkeypatch, origin):
     assert "too easy" in game["last_verified_step"]
 
 
+async def test_no_owner_week_separates_private_work_and_speech(tmp_path, monkeypatch, capsys):
+    day = 0
+
+    def model(request):
+        nonlocal day
+        body = json.loads(request.content)
+        context = json.loads(body["messages"][1]["content"])
+        assert context["role"] == "initiative" and "text" not in context
+        if receipts := context.get("tool_results"):
+            if day == 5:
+                assert receipts[0]["ok"] and not receipts[0]["data"]["created"]
+            return _say('{"action":"silence"}')
+        day += 1
+        if day == 1:
+            return _say("Considering a new game privately.")
+        if day == 2:
+            return _native_project_calls([{
+                "op": "promote_project", "title": "Patterns", "next_experiment": "Hide blue.",
+            }])
+        if day == 3:
+            game, = context["active_projects"]
+            return _native_project_calls([{
+                "op": "update_project", "project_id": game["id"],
+                "expected_revision": game["revision"], "next_experiment": "Alternate colors.",
+            }])
+        if day == 4:
+            assert "speak" in {f["function"]["name"] for f in body["tools"]}
+            return _invite("Want to try a pattern puzzle?")
+        if day == 5:
+            return _native_project_calls([{"op": "promote_project", "title": "PATTERNS"}])
+        if day == 6:
+            return _say("   ")
+        return _say('{"action":"silence"}')
+
+    _, origin, timing, _ = await _week(
+        tmp_path, monkeypatch, httpx.MockTransport(model), owner=False,
+    )
+    assert origin == "initiative" and timing == [4]
+    report = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert report["reopened_projects"] == 1
+    assert report["proposal_changed_days"] == [3]
+    assert report["private_work_days"] == [2, 3]
+    assert report["silent_without_tools_days"] == [7]
+    assert report["empty_days"] == [6]
+
+
+@pytest.mark.parametrize("ending", ["speech", "json_speech", "draft", "incomplete"])
+async def test_private_work_stays_private_after_two_tool_rounds(tmp_path, monkeypatch, ending):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    rounds = []
+
+    def model(request):
+        payload = json.loads(request.content)
+        rounds.append({t["function"]["name"] for t in payload.get("tools", [])})
+        if len(rounds) == 1:
+            return httpx.Response(200, json={"message": {"tool_calls": [
+                {"function": {"name": "recall", "arguments": {"op": "search", "query": "puzzle"}}},
+            ]}})
+        if len(rounds) == 2:
+            return _native_project_calls([{"op": "promote_project", "title": "Puzzle"}])
+        if ending == "speech":
+            return _invite("Try a puzzle?")
+        if ending == "draft":
+            return _say("Private notes.")
+        action = "tool" if ending == "incomplete" else "speak"
+        return _say(json.dumps({"action": action, "text": "Private notes."}))
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
+        await _opportunity(rt)
+        expected = [(_ROBOT, "Try a puzzle?")] if ending == "speech" else []
+        assert rt.conversation.speaker.spoken == expected
+        assert len(await projects()) == 1
+        assert len(rounds) == 3 and rounds[-1] == {"speak"}
+
+
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as root, pytest.MonkeyPatch.context() as patch:
-        asyncio.run(_week(Path(root), patch, httpx.AsyncHTTPTransport(trust_env=False)))
+    for owner in (False, True):
+        with tempfile.TemporaryDirectory() as root, pytest.MonkeyPatch.context() as patch:
+            asyncio.run(_week(Path(root), patch, None, owner=owner))
