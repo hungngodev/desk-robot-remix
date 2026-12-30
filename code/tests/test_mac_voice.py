@@ -32,9 +32,11 @@ def test_native_pcm_and_muted_session():
     assert json.loads(result.stdout) == {"event": "mic", "epoch": 7, "status": "muted"}
 
 
-@pytest.mark.parametrize("tabs", [0, 2])
-async def test_single_audio_owner_survives_tab_and_turn_changes(tmp_path, monkeypatch, tabs):
-    _set_env_tokens(monkeypatch)
+@pytest.mark.parametrize("tabs, retire", [(0, None), (2, None), (0, "forget"), (0, "stop")])
+async def test_single_audio_owner_survives_tab_and_turn_changes(
+    tmp_path, monkeypatch, tabs, retire,
+):
+    token, _ = _set_env_tokens(monkeypatch)
     settings = _make_settings(tmp_path)
     settings.pet_autostart_enabled = False
     app = create_app(settings)
@@ -58,7 +60,7 @@ async def test_single_audio_owner_survives_tab_and_turn_changes(tmp_path, monkey
         payload = json.loads(request.content)
         if request.url.path == "/api/chat":
             context = json.loads(payload["messages"][-1]["content"])
-            requests.append(context["text"])
+            requests.append((context["text"], context.get("active_target")))
             return httpx.Response(200, json={"message": {"content": json.dumps({
                 "action": "speak", "text": "Hello there.", "active_target": "keys",
             })}})
@@ -113,6 +115,25 @@ async def test_single_audio_owner_survives_tab_and_turn_changes(tmp_path, monkey
             await event("onset", 2)
             assert out[-1] == {"op": "stop", "id": first["id"]}
             assert not speaker.last_playback_confirmed_for(rid)
+            if retire:
+                state = rt.pet.turn_states[rid]
+                subject = state.pending_target_reference
+                assert subject is not None and subject.text == "keys"
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app), base_url="http://127.0.0.1",
+                    headers={"Authorization": f"Bearer {token}"},
+                ) as operator:
+                    if retire == "forget":
+                        response = await operator.post(
+                            f"/v1/pet/{rid}/forget", json={"event_ids": [subject.source_event_id]},
+                        )
+                    else:
+                        response = await operator.post(f"/v1/robots/{rid}/stop")
+                    response.raise_for_status()
+                assert state.pending_target is None
+                if retire == "stop":
+                    assert state.active_target is None
+                    return
             await event("words", 2, text="Actually the red ones.")
             second = await asyncio.wait_for(played.get(), 2)
             assert second["id"] != first["id"]
@@ -122,7 +143,10 @@ async def test_single_audio_owner_survives_tab_and_turn_changes(tmp_path, monkey
             await asyncio.wait_for(voice.turn, 2)
             assert speaker.last_playback_confirmed_for(rid)
             assert len(speaker.spoken) == 1
-            assert requests == ["Where are my keys?", "Actually the red ones."]
+            assert requests == [
+                ("Where are my keys?", None),
+                ("Actually the red ones.", None if retire else "keys"),
+            ]
             assert not settings.robots[0].motion_enabled
         finally:
             await voice.close()

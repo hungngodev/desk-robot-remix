@@ -3181,6 +3181,10 @@ async def run_brain_turn(
         if not _vision_current():
             return await _visual_silence()
 
+        track_subject = (
+            local_model and proactive is None and not evaluate_only
+            and active_turn.role == "human" and active_turn.is_directed
+        )
         for round_idx in range(max_tool_rounds):
             if decision.action != "tool" or not decision.tool_calls:
                 break
@@ -3190,14 +3194,7 @@ async def run_brain_turn(
                 if proactive.scheduled_activity:
                     state.last_activity_decision = "defer"
                 return await _silence("tool_candidate_superseded", action="tool")
-            if (
-                local_model
-                and proactive is None
-                and not evaluate_only
-                and active_turn.role == "human"
-                and active_turn.is_directed
-                and decision.active_target is not None
-            ):
+            if track_subject and decision.active_target is not None:
                 planning_target = decision.active_target
                 planning_target_ref = _target_reference(planning_target)
                 turn_state.set_pending_target(start_gen, planning_target_ref)
@@ -3729,6 +3726,10 @@ async def run_brain_turn(
                     pass
         outcome_label = "silence"
         if decision.action == "speak" and speak_text and not evaluate_only:
+            # A correction can interrupt playback. Keep the subject without claiming delivery.
+            if track_subject and not tool_summaries and decision.active_target is not None:
+                planning_target_ref = _target_reference(decision.active_target)
+                turn_state.set_pending_target(start_gen, planning_target_ref)
             conversation = host.conversation
             stop_gen = conversation.stop_generation
             owner_revoked = False
