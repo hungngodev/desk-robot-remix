@@ -21,7 +21,7 @@ import sqlite3
 import stat
 import time
 import unicodedata
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, tzinfo
@@ -1535,6 +1535,8 @@ class MemoryStore:
         for column, kind in (
             ("observed_label", "TEXT"), ("observed_at", "REAL"),
             ("observation_event_id", "TEXT"), ("observation_source", "TEXT"),
+            ("derived_title", "TEXT"), ("derived_summary", "TEXT"),
+            ("derived_next_experiment", "TEXT"),
         ):
             if column not in columns:
                 db.execute(f"ALTER TABLE pet_projects ADD COLUMN {column} {kind}")
@@ -2731,6 +2733,7 @@ class MemoryStore:
                     "WHERE event_id=? AND relay_token IS NOT NULL", (event_id,),
                 )
                 return False
+            self._retract_observations(db, robot_id, [event_id])
             # Only the operator-correctable description changes. Event identity,
             # source, firsthand/peer attribution, kind, time and confidence stay
             # immutable, and the existing FTS UPDATE trigger refreshes search.
@@ -3863,14 +3866,30 @@ class MemoryStore:
         "source_event_id, created_at, updated_at, reconsider_at"
     )
     _PROJECT_COLUMNS = (
-        "id, robot_id, revision, title, summary, last_verified_step, "
-        "next_experiment, evidence_source, state, origin_idea_id, "
+        "id, robot_id, revision, COALESCE(derived_title, title), "
+        "COALESCE(derived_summary, summary), last_verified_step, "
+        "COALESCE(derived_next_experiment, next_experiment), evidence_source, state, "
+        "origin_idea_id, "
         "source_event_id, reconsider_at, created_at, updated_at, "
         "observed_label, observed_at, observation_event_id, observation_source"
     )
+    _CLEAR_PROPOSAL = "derived_title=NULL, derived_summary=NULL, derived_next_experiment=NULL"
     _CLEAR_OBSERVATION = (
-        "observed_label=NULL, observed_at=NULL, observation_event_id=NULL, observation_source=NULL"
+        "observed_label=NULL, observed_at=NULL, observation_event_id=NULL, "
+        "observation_source=NULL, "
+        + _CLEAR_PROPOSAL
     )
+
+    @classmethod
+    def _retract_observations(
+        cls, db: sqlite3.Connection, robot_id: str, event_ids: Sequence[str],
+    ) -> None:
+        marks = ",".join("?" for _ in event_ids)
+        db.execute(
+            f"UPDATE pet_projects SET {cls._CLEAR_OBSERVATION}, revision=revision+1 "
+            f"WHERE robot_id=? AND observation_event_id IN ({marks})",
+            (robot_id, *event_ids),
+        )
 
     @staticmethod
     def _idea_from_row(row: tuple[object, ...]) -> PetIdea:
@@ -4303,26 +4322,19 @@ class MemoryStore:
         updates = ["revision=revision+1", "updated_at=?"]
         ts = self._coerce_now(now)
         params: list[object] = [ts]
+        proposal = {}
         if title is not None:
-            updates.append("title=?")
-            params.append(self._validate_brief_text(title, _MAX_PROJECT_TITLE_LEN, "project title"))
-        if summary is not None:
-            updates.append("summary=?")
-            params.append(
-                self._bound_metadata_str(summary, _MAX_PROJECT_TEXT_LEN, "project summary")
+            proposal["title"] = self._validate_brief_text(
+                title, _MAX_PROJECT_TITLE_LEN, "project title",
             )
+        for key, value in (("summary", summary), ("next_experiment", next_experiment)):
+            if value is not None:
+                proposal[key] = self._bound_metadata_str(value, _MAX_PROJECT_TEXT_LEN, key)
         if last_verified_step is not None:
             updates.append("last_verified_step=?")
             params.append(
                 self._bound_metadata_str(
                     last_verified_step, _MAX_PROJECT_TEXT_LEN, "last_verified_step",
-                )
-            )
-        if next_experiment is not None:
-            updates.append("next_experiment=?")
-            params.append(
-                self._bound_metadata_str(
-                    next_experiment, _MAX_PROJECT_TEXT_LEN, "next_experiment",
                 )
             )
         if evidence_source is not None:
@@ -4342,7 +4354,8 @@ class MemoryStore:
             db.execute("BEGIN IMMEDIATE")
             self._require_event_write(db, source_event_id)
             exists = db.execute(
-                "SELECT revision, state FROM pet_projects WHERE id=? AND robot_id=?",
+                "SELECT revision, state, observation_event_id FROM pet_projects "
+                "WHERE id=? AND robot_id=?",
                 (project_id, robot_id),
             ).fetchone()
             if exists is None:
@@ -4362,12 +4375,20 @@ class MemoryStore:
                     raise RuntimeError("project_observation_unavailable")
                 # Waiting for the writer lock may have retired the camera view or turn.
                 label, at = desk_observation()
+                updates.append(self._CLEAR_PROPOSAL)
                 updates.extend(("observed_label=?", "observed_at=?", "observation_event_id=?",
                                 "observation_source='virtual_desk'"))
                 params.extend((self._validate_brief_text(label, 96, "observed label"),
                                self._coerce_now(at), source_event_id))
             elif last_verified_step is not None:
                 updates.append(self._CLEAR_OBSERVATION)
+            # Keep the owner's baseline underneath planner edits made with sighting context.
+            derived = exists[2] and source_event_id and last_verified_step is None
+            for key, value in proposal.items():
+                if not derived and last_verified_step is None:
+                    updates.append(f"derived_{key}=NULL")
+                updates.append(f"derived_{key}=?" if derived else f"{key}=?")
+                params.append(value)
             params.extend((project_id, robot_id, expected_revision))
             cursor = db.execute(
                 f"UPDATE pet_projects SET {', '.join(updates)} "
@@ -5142,11 +5163,7 @@ class MemoryStore:
             f"DELETE FROM pet_projects WHERE robot_id=? AND source_event_id IN ({marks})",
             (robot_id, *clean_ids),
         ).rowcount
-        db.execute(
-            f"UPDATE pet_projects SET {cls._CLEAR_OBSERVATION}, revision=revision+1 "
-            f"WHERE robot_id=? AND observation_event_id IN ({marks})",
-            (robot_id, *clean_ids),
-        )
+        cls._retract_observations(db, robot_id, clean_ids)
         db.execute(
             f"DELETE FROM learned_habits WHERE robot_id=? AND source_event_id IN ({marks})",
             (robot_id, *clean_ids),

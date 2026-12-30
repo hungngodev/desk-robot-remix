@@ -328,6 +328,52 @@ def test_forget_observation_keeps_original_project_and_fences_delayed_write(tmp_
     assert MemoryStore(tmp_path, [_ROBOT]).get_project(_ROBOT, game.id) is None
 
 
+@pytest.mark.parametrize("action", ["forget", "correct", "replace", "owner"])
+def test_reopened_planner_retracts_dependent_proposals_only(tmp_path, action):
+    from types import SimpleNamespace
+
+    from desk_robot.memory import MemoryStore
+    from desk_robot.pet_brain import _load_local_active_projects
+
+    store = MemoryStore(tmp_path, [_ROBOT])
+    game = store.create_project(
+        _ROBOT, "Guess", "Keep score", last_verified_step="My rules", next_experiment="Round two",
+        source_event_id="start",
+    )
+    store.remember(_ROBOT, "look", "Blue key", kind="object", source_robot=_ROBOT, witnessed=True)
+    seen = store.update_project(
+        _ROBOT, game.id, game.revision, source_event_id="look",
+        desk_observation=lambda: ("blue key", 100.0),
+    )
+    changed = store.update_project(
+        _ROBOT, game.id, seen.revision, title="Guess blue", summary="Key was blue",
+        next_experiment="Why blue?", source_event_id="reconsider",
+    )
+    assert changed.next_experiment == "Why blue?"
+    if action == "forget":
+        store.forget_linked_context(_ROBOT, event_ids=("look",))
+    elif action == "correct":
+        assert store.correct_episode(_ROBOT, "look", "Green key")
+    elif action == "replace":
+        store.update_project(
+            _ROBOT, game.id, changed.revision, source_event_id="next",
+            desk_observation=lambda: ("red key", 200.0),
+        )
+    else:
+        store.update_project(_ROBOT, game.id, changed.revision, last_verified_step="New rules")
+    host = SimpleNamespace(memory=MemoryStore(tmp_path, [_ROBOT]))
+    restored, = _load_local_active_projects(host, _ROBOT, query_text="")
+    assert restored["revision"] == changed.revision + 1
+    assert (restored["title"], restored["summary"], restored["next_experiment"]) == (
+        "Guess", "Keep score", "Round two",
+    )
+    assert restored["last_verified_step"] == ("New rules" if action == "owner" else "My rules")
+    if action == "replace":
+        assert restored["observation"]["label"] == "red key"
+    else:
+        assert "observation" not in restored
+
+
 def _response_kind(message):
     if message.get("tool_calls"):
         return "native_call"
