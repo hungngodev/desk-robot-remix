@@ -1,19 +1,24 @@
 """P04. Run `python tests/test_project_week.py` from code/ for the local Ollama trial.
+Add --mujoco for two independent characters and a separate owner-requested control.
 
 Pytest uses a scripted Ollama transport only. Both runs advance the wall clock,
 reopen the same virtual pet each day and keep the real initiative deadline.
 """
 
+import argparse
 import asyncio
 import json
 import tempfile
 import time
+from io import BytesIO
 from pathlib import Path
 
 import httpx
 import pytest
 from desk_robot.config import load_settings
+from desk_robot.object_detector import select_unique_detection
 from desk_robot.speech_adapters import runtime_http_client
+from PIL import Image
 from test_phase7_virtual_sessions import _set_env_tokens
 from test_project_brain_tool_outcome import (
     _authorized_project_session,
@@ -389,14 +394,41 @@ def _response_kind(message):
     return "structured"
 
 
+_SCENES = (
+    ("default", ()), ("default", ("blue keys",)), ("red_tape_blue_keys", ()),
+    ("red_tape_blue_keys", ("blue keys",)), ("default", ()),
+    ("default", ("blue keys",)), ("red_tape_blue_keys", ()),
+)
+
+
+async def _score_view(rt):
+    world = rt.world_for(_ROBOT)
+    truth = world.truth_snapshot()
+    expected = sorted(
+        name.removesuffix("s") for name, obj in truth["objects"].items()
+        if obj["shape"] == "key" and not obj["occluded"]
+    )
+    jpeg = await rt.coordinator.heads[_ROBOT].snapshot()
+    hits = await rt.coordinator.vision.detect(jpeg, "keys")
+    with Image.open(BytesIO(jpeg)) as frame:
+        status, _ = select_unique_detection(hits, "keys", *frame.size, 0.85)
+    observed = sorted(hit.observed_label for hit in hits)
+    return {
+        "backend": type(world).__name__, "neutral_view": status,
+        "matches_truth": observed == expected, "key_count": len(expected),
+    }
+
+
 async def _week(
     directory: Path, monkeypatch: pytest.MonkeyPatch, transport, *, owner=True, character=_PLAYFUL,
+    mujoco=False,
 ):
     """Owner corrections and state transitions go through authenticated routes."""
     token, _ = _set_env_tokens(monkeypatch)
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
     settings = load_settings(Path(__file__).parents[1] / "config/virtual-pet.toml", overrides={
         "memory_dir": directory / "memory", "trials_file": directory / "trials.csv",
+        "virtual_world": "mujoco" if mujoco else "desk",
     })
     if (settings.mode, settings.virtual_interactive, settings.model_endpoint_url,
             settings.model_api_format, settings.model_api_key_env) != (
@@ -442,6 +474,7 @@ async def _week(
     origin = "no_project"
     timing, topic = [], []
     progress, private_work, idle, deferred, empty = [], [], [], [], []
+    looks, records, retrieved = [], [], []
     client = runtime_http_client() if transport is None else httpx.AsyncClient(
         transport=transport, trust_env=False,
     )
@@ -471,6 +504,11 @@ async def _week(
                     saved = next(p for p in await projects() if p["id"] == updated["id"])
                     previous[saved["id"]] = saved
                     assert not rt.conversation.speaker.spoken
+                view = {}
+                if mujoco:
+                    await _set_scene(post, *_SCENES[day - 1])
+                    view = await _score_view(rt)
+                    assert view["backend"] == "LabDesk"
                 prompts.clear()
                 responses.clear()
                 start = time.monotonic()
@@ -480,6 +518,15 @@ async def _week(
                 text = " ".join(line for _, line in spoken)
                 current = await projects()
                 receipts = prompts[-1].get("tool_results", []) if prompts else []
+                if any(r["name"] == "look" for r in receipts):
+                    looks.append(day)
+                if any(r.get("data", {}).get("observation_recorded") for r in receipts):
+                    assert any(p["observed_label"] for p in current)
+                    records.append(day)
+                if prompts and any(
+                    p.get("observation") for p in prompts[0].get("active_projects", [])
+                ):
+                    retrieved.append(day)
                 writes = {
                     r["data"]["project_id"] for r in receipts
                     if r["name"] == "idea" and r["ok"]
@@ -518,7 +565,7 @@ async def _week(
                     "project_results": [r["project_result"] for r in receipts
                                         if "project_result" in r],
                     "proposals": [p["next_experiment"] for p in current if p["id"] in writes],
-                    "day": day, "model": settings.model_name, "requests": len(prompts),
+                    **view, "day": day, "model": settings.model_name, "requests": len(prompts),
                     "seconds": round(elapsed, 2), "decision": state.last_activity_decision,
                     "suppression": state.last_initiative_suppression,
                 }), flush=True)
@@ -573,6 +620,7 @@ async def _week(
             assert {p["id"]: p for p in await projects()} == previous
         print(json.dumps({
             "project_origin": origin, "spoke_days": timing,
+            "look_days": looks, "recorded_days": records, "recalled_days": retrieved,
             "proposal_changed_days": progress, "private_work_days": private_work,
             "silent_without_tools_days": idle, "empty_days": empty, "deferred": deferred,
             "correction_mentioned_days": topic, "reopened_projects": len(previous),
@@ -776,7 +824,10 @@ async def test_mismatched_receipt_is_never_offered_as_a_completed_write(payload)
     assert result.project_result == "unconfirmed_project_save"
 
 
-async def test_no_owner_week_separates_private_work_and_speech(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("lab", [False, True])
+async def test_no_owner_week_separates_private_work_and_speech(tmp_path, monkeypatch, capsys, lab):
+    if lab:
+        pytest.importorskip("mujoco")
     day = 0
 
     def model(request):
@@ -811,10 +862,15 @@ async def test_no_owner_week_separates_private_work_and_speech(tmp_path, monkeyp
         return _say('{"action":"silence"}')
 
     _, origin, timing, _ = await _week(
-        tmp_path, monkeypatch, httpx.MockTransport(model), owner=False,
+        tmp_path, monkeypatch, httpx.MockTransport(model), owner=False, mujoco=lab,
     )
     assert origin == "initiative" and timing == [4]
-    report = json.loads(capsys.readouterr().out.splitlines()[-1])
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    if lab:
+        views = [row for row in rows if "day" in row]
+        assert [row["key_count"] for row in views] == [2, 1, 1, 0, 2, 1, 1]
+        assert all(row["matches_truth"] and row["backend"] == "LabDesk" for row in views)
+    report = rows[-1]
     assert report["reopened_projects"] == 1
     assert report["proposal_changed_days"] == [3]
     assert report["private_work_days"] == [2, 3]
@@ -857,6 +913,17 @@ async def test_private_work_stays_private_after_two_tool_rounds(tmp_path, monkey
 
 
 if __name__ == "__main__":
-    for owner in (False, True):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mujoco", action="store_true")
+    use_lab = parser.parse_args().mujoco
+    trials = [(False, _PLAYFUL), (True, _PLAYFUL)]
+    if use_lab:
+        trials.insert(1, (False, (
+            "You are Pip, a reflective desk companion. You enjoy noticing how ordinary objects "
+            "change and inventing puzzles over days. You enjoy quiet and short remarks."
+        )))
+    for owner, style in trials:
         with tempfile.TemporaryDirectory() as root, pytest.MonkeyPatch.context() as patch:
-            asyncio.run(_week(Path(root), patch, None, owner=owner))
+            asyncio.run(_week(
+                Path(root), patch, None, owner=owner, character=style, mujoco=use_lab,
+            ))
