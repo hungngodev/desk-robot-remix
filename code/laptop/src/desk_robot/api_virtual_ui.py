@@ -561,7 +561,12 @@ def _render_ui_html(
       if (current !== turnId) return;
       addLog(curState.name || robotName,
         out.text || '(' + out.action + ')', out.active_target || '');
-      if (Array.isArray(out.tool_results) && out.tool_results.some(r =>
+      const results = Array.isArray(out.tool_results) ? out.tool_results : [];
+      const lastIdea = results.filter(r => r?.name === 'idea').at(-1);
+      if (!out.text?.trim() && lastIdea?.ok === false) {{
+        addLog('System', 'The requested idea or project action did not complete.', '');
+      }}
+      if (results.some(r =>
         r?.name === 'look' && r.ok === false && r.status === 'failed'
       )) {{
         addLog('System',

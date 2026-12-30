@@ -766,6 +766,28 @@ async def test_undo_zero_validates_configured_defaults_before_storing(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("profile", [
+    {}, {"name": None}, {"name": 1}, {"name": ""}, {"name": "robot"},
+])
+async def test_rename_checks_old_name_before_preview_or_save(profile):
+    def handle(request):
+        assert request.method == "GET"
+        return httpx.Response(200, json={
+            "robot_id": "robot-01", "character": "You are Pip, a pet.",
+            "preferences": [], **profile,
+        })
+
+    transport = httpx.MockTransport(handle)
+    async with httpx.AsyncClient(base_url="http://test", transport=transport) as c:
+        for options in (["--dry-run"], []):
+            args = cli._build_parser().parse_args([
+                "pet", "edit", "robot-01", "--expected-revision", "1", "--name", "Mochi", *options,
+            ])
+            with pytest.raises(ValueError, match="pet profile"):
+                await cli._request_pet(c, args)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile", [
     {"robot_id": "robot-01"}, {"robot_id": "robot-01", "preferences": "brief"},
     {"robot_id": "robot-01", "preferences": [1]}, {"robot_id": "other", "preferences": []},
 ])

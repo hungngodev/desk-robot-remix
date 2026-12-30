@@ -530,6 +530,22 @@ async function resolve(turn,payload) {
     console.log('readiness checks completed');
     return;
   }
+  const declined = {name:'idea', ok:false, status:'failed', error:'internal detail'};
+  const saved = {name:'idea', ok:true, status:'observed'};
+  const notice = 'The requested idea or project action did not complete.';
+  for (const [results,text,expected] of [
+    [[declined],'',true], [[{...declined,status:'refused'}],'',true],
+    [[declined,saved],'',false], [[saved,declined],'',true],
+    [[saved],'',false], [[], '', false], [[declined],'I could not save that.',false]
+  ]) {
+    logs.length=0;
+    const payload = {action:'silence',text,tool_results:results};
+    await resolve(run('submitTurn("Update the game")'),payload);
+    assert.equal(logs.some(row=>row[1]===notice),expected);
+    if (text) assert.ok(logs.some(row=>row[1]===text));
+    assert.ok(!JSON.stringify(logs).includes('internal detail'));
+  }
+  logs.length=0;
   const a=run('submitTurn("What is visible?")');
   await resolve(a,failed);
   assert.equal(logs.filter(row=>row[1]===warning).length,1);

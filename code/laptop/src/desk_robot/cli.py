@@ -37,7 +37,7 @@ from .conversation import conversation_turns
 from .memory import clean_behavior_character, validate_pet_identity
 from .operations import OperationError
 from .private_files import parse_private_env
-from .realtime_omni_protocol import PICKUP_COLORS
+from .realtime_omni_protocol import PICKUP_COLORS, pet_name_key
 from .runtime import Runtime
 from .serial_device import require_local_serial_device
 from .startup import (
@@ -377,6 +377,8 @@ async def _request_pet(client: httpx.AsyncClient, args: argparse.Namespace) -> o
                 profile = profile_resp.json()
                 if not isinstance(profile, dict) or profile.get("robot_id") != robot:
                     raise ValueError("Invalid pet profile response")
+                if args.name is not None and pet_name_key(profile.get("name")) in (None, "robot"):
+                    raise ValueError("Invalid name in pet profile response")
                 if character is None:
                     character = profile.get("character")
                     if not isinstance(character, str):
