@@ -204,7 +204,7 @@ async def test_exact_forget_retires_target_origin_not_independent_context(
                     pending = asyncio.create_task(ask(client, B, requested_b, target=explicit))
                     await asyncio.wait_for(held.wait(), 4)
                     duplicate = asyncio.create_task(ask(client, B, requested_b, target=explicit))
-                    await until(lambda: rt.pet._inflight_turns[(RID, B)].waiter_count == 1)
+                    await until(lambda: rt.pet._turn_replies[RID].pending[B].waiter_count == 1)
                     if case not in {"pending_inherited", "inherited_prior_write"}:
                         release.set()
                         origin, joined = await asyncio.gather(pending, duplicate)

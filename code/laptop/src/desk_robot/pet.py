@@ -741,6 +741,7 @@ class PetController:
         self.turn_states: dict[str, TurnState] = {
             robot.id: TurnState() for robot in settings.robots
         }
+        self._turn_replies = {rid: _pet_brain.TurnReplies() for rid in self.turn_states}
         self.mac_attention: dict[str, MacAttentionSignal] = {}
         self._manual_mac_attention_until: dict[str, float] = {}
         self._last_mac_attention_poll_at: float = -math.inf
@@ -811,8 +812,6 @@ class PetController:
         self._cooldown_latest_seq: int = 0
         self._cooldown_written_seq: int = 0
         self._stored_change_event_ids: OrderedDict[tuple[str, int], str] = OrderedDict()
-        self._completed_turns: dict[str, dict[str, Any]] = {}
-        self._inflight_turns: dict[tuple[str, str], _pet_brain._TurnSettlement] = {}
         self._closed = False
         self._cooldown_persisted_known = False
         self._restore_fleet_cooldowns()
@@ -4520,7 +4519,9 @@ class PetController:
         )
 
     def retire_forgotten_turns(self, robot_id: str, event_ids: Sequence[str]) -> None:
-        _pet_brain.retire_forgotten_turns(self, robot_id, event_ids)
+        if robot_id in self.turn_states:
+            self.turn_states[robot_id].retire_forgotten_targets(event_ids)
+            self._turn_replies[robot_id].forget(event_ids)
 
     async def run_brain_turn(
         self,
@@ -5446,7 +5447,8 @@ class PetController:
 
     async def close(self) -> None:
         self._closed = True
-        self._inflight_turns.clear()
+        for replies in self._turn_replies.values():
+            replies.close()
         for robot_id, state in self.states.items():
             self._cancel_pending_bids(robot_id, reason="closed")
             state.recent_optional_transmissions.clear()

@@ -216,7 +216,6 @@ async def test_model_selected_local_recall_preserves_safe_sibling_results(
                     assert origin.action == "silence" and not origin.text
                     assert playback == stopped
                 else:
-                    assert not pet._completed_turns
                     origin = await invoke()
                     duplicate = await invoke()
                     assert origin.action == "speak" and _NOTE in origin.text
@@ -233,7 +232,7 @@ async def test_model_selected_local_recall_preserves_safe_sibling_results(
                 assert playback == stopped
             assert duplicate.action == "silence" and not duplicate.text
             assert not conversation.histories.get(robot)
-            assert _NOTE not in repr(pet._completed_turns)
+            assert _NOTE not in repr(pet._turn_replies[robot].completed)
             assert not duplicate.tool_results
             if origin.action == "speak":
                 assert [result["call_id"] for result in origin.tool_results] == [

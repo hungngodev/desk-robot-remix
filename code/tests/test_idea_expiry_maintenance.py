@@ -509,7 +509,7 @@ async def test_actual_due_commit_pending_receipt_and_linked_forget(
             assert not contexts and _idea_state(rt.memory, RID, due["id"]) == "expired"
             waiter = asyncio.create_task(ask(a))
             await _until(
-                lambda: getattr(rt.pet._inflight_turns.get((RID, a)), "waiter_count", 0) > 0
+                lambda: getattr(rt.pet._turn_replies[RID].pending.get(a), "waiter_count", 0) > 0
             )
             source = a if matching else d
             other = d if matching else a

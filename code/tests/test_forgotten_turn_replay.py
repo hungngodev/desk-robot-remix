@@ -287,8 +287,7 @@ async def test_forget_retires_only_the_exact_completed_or_pending_source(
                     forgotten_id = project["id"]
                 counts = (len(calls), len(syntheses), len(clips))
                 if delay_completed_waiter:
-                    tracked = runtime.pet._inflight_turns[(_ROBOT, _EVENT)]
-                    future = getattr(tracked, "future", tracked)
+                    future = runtime.pet._turn_replies[_ROBOT].pending[_EVENT].future
 
                     class DelayedWaiterSchedule:
                         """Delay only the actual existing joined caller's await resumption."""
@@ -329,7 +328,7 @@ async def test_forget_retires_only_the_exact_completed_or_pending_source(
                         assert duplicate["tool_results"] == original["tool_results"]
                         assert await ask(_ROBOT, _EVENT, _TEXT) == original
                         assert (len(calls), len(syntheses), len(clips)) == counts
-                        assert (_ROBOT, _EVENT) not in runtime.pet._inflight_turns
+                        assert _EVENT not in runtime.pet._turn_replies[_ROBOT].pending
                         return
 
             if case in {"detached", "failed"}:
@@ -377,7 +376,7 @@ async def test_forget_retires_only_the_exact_completed_or_pending_source(
                 # user turns while the retired source owner is still awaiting.
                 for event_id in ("new-turn-a", "new-turn-b"):
                     await ask(_ROBOT, event_id, _FRESH_TEXT)
-                assert _EVENT not in runtime.pet._completed_turns[_ROBOT]
+                assert _EVENT not in runtime.pet._turn_replies[_ROBOT].completed
                 counts = (len(calls), len(syntheses), len(clips))
                 _assert_blank(await ask(_ROBOT, _EVENT, _TEXT), forgotten_id)
                 assert (len(calls), len(syntheses), len(clips)) == counts
@@ -386,7 +385,7 @@ async def test_forget_retires_only_the_exact_completed_or_pending_source(
                 # exact retirement identity after the bounded cache evicts it.
                 for event_id in ("new-turn-a", "new-turn-b"):
                     await ask(_ROBOT, event_id, _FRESH_TEXT)
-                assert _EVENT not in runtime.pet._completed_turns[_ROBOT]
+                assert _EVENT not in runtime.pet._turn_replies[_ROBOT].completed
                 counts = (len(calls), len(syntheses), len(clips))
                 extra_retry = asyncio.create_task(ask(_ROBOT, _EVENT, _TEXT))
                 await asyncio.sleep(0.02)
@@ -396,7 +395,7 @@ async def test_forget_retires_only_the_exact_completed_or_pending_source(
                 _assert_blank(await asyncio.wait_for(retry, 3), forgotten_id)
                 if extra_retry is not None:
                     _assert_blank(await asyncio.wait_for(extra_retry, 3), forgotten_id)
-                assert (_ROBOT, _EVENT) not in runtime.pet._inflight_turns
+                assert _EVENT not in runtime.pet._turn_replies[_ROBOT].pending
             elif owner is not None:
                 release.set()
                 late_owner, late_retry = await asyncio.wait_for(
@@ -858,7 +857,7 @@ async def test_durable_admission_owns_read_before_priority_and_forget(tmp_path, 
                             await rt.conversation.drain_memory_reads()
                             _assert_blank((await ask(event, text)).raise_for_status().json())
                             assert not calls and not syntheses and turn_state.generation == 0
-                            assert (_ROBOT, event) not in rt.pet._inflight_turns
+                            assert event not in rt.pet._turn_replies[_ROBOT].pending
                             return
             before = turn_state.generation
             release.set()
@@ -887,7 +886,7 @@ async def test_durable_admission_owns_read_before_priority_and_forget(tmp_path, 
                     joined = (await asyncio.wait_for(duplicate, 2)).raise_for_status().json()
                     assert joined["action"] == result["action"] and joined["text"] == result["text"]
                     assert read_ids == [event]
-            assert (_ROBOT, event) not in rt.pet._inflight_turns
+            assert event not in rt.pet._turn_replies[_ROBOT].pending
             assert not rt.coordinator.jobs and not rt.coordinator.has_motion_authority(_ROBOT)
         finally:
             release.set()

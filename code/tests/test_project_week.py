@@ -782,7 +782,7 @@ async def test_joined_idea_reply_rechecks_consent_on_resumption(tmp_path, monkey
     shield = asyncio.shield
 
     async def model(request):
-        future = rt.pet._inflight_turns[_ROBOT, "again"].future
+        future = rt.pet._turn_replies[_ROBOT].pending["again"].future
 
         def join(task):
             if task is future:

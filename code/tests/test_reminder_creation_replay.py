@@ -411,7 +411,7 @@ async def test_reminder_turn_provider_failure_retires_only_completed_effect(
                     **new_request, "event_id": "another-fresh-turn",
                 })
                 assert fresh.status_code == 200 and len(trace) == prior_calls + 2
-                assert set(rt.pet._completed_turns[_ROBOT]) == {
+                assert set(rt.pet._turn_replies[_ROBOT].completed) == {
                     new_request["event_id"], "another-fresh-turn",
                 }
             elif stage == "before_effect":

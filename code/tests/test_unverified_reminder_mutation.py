@@ -390,12 +390,12 @@ async def test_actual_signed_reminder_unverified_later_mutation(
                             assert result["event_id"] == signed[-1][0]["event_id"]
                             return result
 
+                        if case == "evicted-retry":
+                            monkeypatch.setattr(pet_brain, "_MAX_COMPLETED_TURNS_PER_ROBOT", 0)
                         original = await voice(first_words, 1)
                         if case in ("warm-retry", "evicted-retry"):
                             before = await rows()
                             _advance_clocks(monkeypatch)
-                            if case == "evicted-retry":
-                                rt.pet._completed_turns[RID].clear()
                             retry = await forward(first_words, 1)
                             assert retry["event_id"] == original["event_id"]
                             assert await rows() == before

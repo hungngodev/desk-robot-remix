@@ -154,7 +154,7 @@ async def test_actual_terminal_owner_after_completed_effect(
             duplicate = asyncio.create_task(post("/turn", body))
             async with asyncio.timeout(1):
                 while True:
-                    settlement = rt.pet._inflight_turns.get((RID, EVENT))
+                    settlement = rt.pet._turn_replies[RID].pending.get(EVENT)
                     if settlement is not None and settlement.waiter_count == 1:
                         break
                     await asyncio.sleep(0.005)
