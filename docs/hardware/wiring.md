@@ -541,21 +541,61 @@ these physical facts. The machine receipt keeps
 `sense_sd_j3_isolation_verified` and
 `sense_vbus_power_path_verified` false until reviewed evidence exists.
 
+## DC cutoff fixture
+
+Only for the optional DRV8833. The [stock DC build](../../code/firmware/body/platformio.ini)
+holds GPIO23 LOW and refuses wheel drive. On Pip's stepper build GPIO23
+drives the right motor's fourth input. Keep the two harnesses separate.
+
+1. Disconnect the battery, dock, motors, servos and haptic load. With power
+   off, separate the WROOM GPIO23 lead from the timer input. Verify isolation.
+   Use current-limited fixture supplies and the carrier's specified levels.
+   Hold all four bridge inputs LOW. Keep the WROOM off the pulse source.
+2. Scope the controller side of GPIO23 separately during DC boot and disarm.
+   Verify there are no rising edges or active motor outputs. Power down and
+   disconnect the controller before connecting the independent generator.
+   There is no network or arm command in this test.
+3. Confirm [CD74HC123 channel 2](https://www.ti.com/lit/ds/symlink/cd74hc123.pdf#page=2)
+   is wired for positive edges on B with A LOW. Hold B LOW when releasing
+   reset. Check the exact carrier for an enable pull-up or strap. Probe B,
+   noninverted Q and [DRV8833 nSLEEP](https://www.ti.com/lit/ds/symlink/drv8833.pdf#page=11)
+   at the driver. Q alone controls nSLEEP. Require both LOW at idle.
+4. Set a local stop and finite burst deadline on the generator before enabling
+   its output. Apply one edge at B, then a bounded train with 15 ms between
+   transitions. Check Q and nSLEEP rise, retrigger and return LOW after the
+   last rising edge. Stop locally and separately test burst expiry. Repeat
+   with the trigger frozen HIGH, frozen LOW and disconnected. Verify the
+   driver returns to high impedance without a controller action.
+5. Record the longest and shortest cutoffs from the last rising edge, supply,
+   timing parts and scope traces. [MotorHeartbeat](../../code/firmware/body/lib/BodyControl/MotorHeartbeat.h)
+   trips at 45 ms per **transition**. Two 44 ms intervals can put rising
+   edges 88 ms apart. Check that case and compare the worst cutoff to the
+   independently established stopping budget. Never infer a hardware timeout
+   from the software timer or reuse the haptic timing network by assumption.
+
+Keep motion disabled if the timing window is unknown, reset produces a pulse,
+the driver stays awake or the source keeps running after stop. This fixture
+can qualify the isolated interface only. CPU stall, loaded stopping and the
+stepper rail cutoff remain separate [physical checks](https://github.com/hungngodev/desk-robot-remix/issues/171).
+
 ## Bring-up and stopping
 
 1. Keep tracks off the surface; remove servo horns/loads. Verify supplies,
    grounds and driver mapping before enabling any output.
-2. Only after the new stepper build passes host/firmware checks, test one coil
-   sequence slowly, both directions, ramping and bounded stop on the stand.
-3. Center unloaded positional servos, then fit horns and test small movements
-   near center. Preserve the communication watchdog; do not disable it to test.
+2. Keep the stock stepper image disarmed. Before any powered coil test, require
+   a verified independent stepper rail cutoff, local guards and an approved
+   restrained test setup. Only then check both directions, ramp and bounded stop.
+3. Center unloaded positional servos one at a time with the USB-only
+   `esp32_servo_center_bench` and motor harness disconnected. Power off before
+   fitting horns. Keep the communication watchdog active for later travel tests.
 4. Connect/calibrate sensors on a supported flat surface. Missing/invalid/stale
    readings, bus faults and cliffs must latch a local motor stop in every mode.
 5. Measure stopping/latency and full sensor coverage with a tether/catch tray;
    recover explicitly after faults. Ordinary arm does not clear a latch; only
    local USB rearm with healthy fresh readings does, and it leaves motion disarmed. Never blindly reverse away from an edge.
 6. Test Sense screen/camera/PDM/audio separately, then UART, then the integrated
-   load. Only then try contained low-speed movement and pickups.
+   load. Require independent cutoff and verified stopping margins before
+   contained low-speed movement or pickup trials.
 
 Existing 500 ms watchdog and 250 ms pulse bounds remain independent protections;
 cliff checks must meet measured clearance deadlines locally. Stop should hold
