@@ -373,17 +373,19 @@ def _look_call():
 def _activity_prompt(request):
     messages = json.loads(request.content)["messages"]
     context = json.loads(messages[1]["content"])
-    if messages[-1]["role"] == "tool":
-        call, = messages[-2]["tool_calls"]
-        assert messages[-2]["role"] == "assistant"
-        assert call["function"]["name"] == messages[-1]["tool_name"] == "look"
+    if len(messages) > 2:
         assert "tool_results" not in context
-        result = json.loads(messages[-1]["content"])
-        assert call["id"] == messages[-1]["tool_call_id"] == result["call_id"]
+        context["tool_results"] = []
+    for request_msg, response in zip(messages[2::2], messages[3::2], strict=True):
+        call, = request_msg["tool_calls"]
+        assert (request_msg["role"], response["role"]) == ("assistant", "tool")
+        assert call["function"]["name"] == response["tool_name"] == "look"
+        result = json.loads(response["content"])
+        assert call["id"] == response["tool_call_id"] == result["call_id"]
         result["target"] = call["function"]["arguments"].get("focus")
-        context["tool_results"] = [{
+        context["tool_results"].append({
             "name": "look", "ok": True, "call_id": result["call_id"], "data": result,
-        }]
+        })
     return context
 
 
@@ -487,14 +489,15 @@ async def test_desk_claims_are_independent_of_tool_batching(
         message = json.loads(request.content)["messages"][-1]
         if message["role"] == "tool":
             assert message["tool_name"] == "look"
+            prior = ["look"]
             if not owner:
-                observed = _activity_prompt(request)["tool_results"][0]["data"]["visible_matches"]
-                assert "blue key" in observed
+                rows = _activity_prompt(request)["tool_results"]
+                assert "blue key" in rows[0]["data"]["visible_matches"]
+                prior = [r["name"] for r in rows]
             elif batches[0] == ["survey"]:
                 assert "blue key" in message["content"] and "red tape" in message["content"]
             else:
                 assert message["content"].startswith("blue key.")
-            prior = ["look"]
         else:
             rows = json.loads(message["content"]).get("tool_results", [])
             prior = [r["name"] for r in rows if r["ok"]]
@@ -644,6 +647,52 @@ async def test_unspecified_look_surveys_pixels_before_choosing_a_subject(
         await _opportunity(rt)
         assert seen == [[name.removesuffix("s") for name in visible]]
         assert not rt.conversation.speaker.spoken
+
+
+@pytest.mark.parametrize("case", ["focused", "parallel", "ambiguous", "empty"])
+async def test_project_survey_then_focus_preserves_only_the_latest_offer(
+    tmp_path, monkeypatch, case,
+):
+    token, _ = _set_env_tokens(monkeypatch)
+    seen = []
+
+    def model(request):
+        context = _activity_prompt(request)
+        rows = context.get("tool_results", [])
+        if not rows:
+            survey = _look_call()
+            survey["id"] = "survey"
+            del survey["function"]["arguments"]["focus"]
+            calls = [survey, _look_call()] if case == "parallel" else [survey]
+            return httpx.Response(200, json={"message": {"tool_calls": calls}})
+        if len(rows) == 1:
+            return httpx.Response(200, json={"message": {"tool_calls": [_look_call()]}})
+        if len(rows) == 2:
+            assert [r["call_id"] for r in rows] == ["survey", "desk_view"]
+            if case != "parallel":
+                assert len(json.loads(request.content)["messages"]) == 6
+            assert "optional_idea_arguments_to_record_this_observation" not in rows[0]["data"]
+            offer = rows[-1]["data"].get("optional_idea_arguments_to_record_this_observation")
+            seen.append(offer)
+            if case == "focused":
+                assert offer == _record_view(context["active_projects"][0], "desk_view")
+                return _native_project_calls([offer])
+            assert not offer and "record_for_project" not in rows[-1]
+        return _say('{"action":"silence"}')
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, projects):
+        rt.memory.create_project(_ROBOT, "Desk discoveries")
+        hidden = {"ambiguous": (), "empty": ("red keys", "blue keys")}.get(case, ("blue keys",))
+        await _set_scene(post, hide=hidden)
+        before, = await projects()
+        await _opportunity(rt)
+        after, = await projects()
+        assert len(seen) == 1
+        if case == "focused":
+            assert after["observed_label"] == "red key"
+            assert after["revision"] == before["revision"] + 1
+        else:
+            assert after == before
 
 
 @pytest.mark.parametrize("first", ["question", "unsupported", "repeat"])

@@ -1289,9 +1289,11 @@ def _offer_project_observation(
     rows = context.get("tool_results")
     if not isinstance(projects, list) or not isinstance(rows, list):
         return
-    if len(projects) != 1 or len(rows) != 1:
+    if len(projects) != 1 or not rows or len(looks) != 1:
         return
-    row, project = rows[0], projects[0]
+    row, project = rows[-1], projects[0]
+    if row.get("batch_size", 1) != 1 or row.get("name") != "look" or not row.get("ok"):
+        return
     look = looks.get(row["call_id"])
     if look and look.projects == {(project["id"], project["revision"])}:
         row["record_for_project"] = {
@@ -3390,6 +3392,9 @@ async def run_brain_turn(
                     "pickup_authorized": False,
                     "verified_motion": False,
                 }
+                if (proactive is not None and proactive.scheduled_activity
+                        and res.name == "look" and len(round_calls) > 1):
+                    entry["batch_size"] = len(round_calls)
                 hide_data = res.local_only or (
                     not local_model
                     and res.name in {"recall", "remind", "idea", "look"}

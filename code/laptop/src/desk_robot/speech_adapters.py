@@ -214,11 +214,20 @@ class ModelDecisionError(RuntimeError):
 
 def _desk_look_exchange(
     results: object, *, private_activity: bool = False,
-) -> tuple[dict, dict] | None:
-    """Represent a local pixel lookup as a tool reply, separate from the user's hint."""
-    if not isinstance(results, list) or len(results) != 1:
+) -> list[dict] | None:
+    """Preserve sequential reads without inventing an order for parallel calls."""
+    if not isinstance(results, list) or (not private_activity and len(results) != 1):
         return None
-    row = results[0]
+    messages = []
+    for row in results:
+        pair = _desk_look_pair(row, private_activity)
+        if not pair:
+            return None
+        messages.extend(pair)
+    return messages
+
+
+def _desk_look_pair(row: object, private_activity: bool) -> tuple[dict, dict] | None:
     if not isinstance(row, Mapping) or row.get("name") != "look" or not row.get("ok"):
         return None
     data = row.get("data")
@@ -226,7 +235,8 @@ def _desk_look_exchange(
         return None
     matches = data.get("visible_matches")
     if private_activity:
-        if data.get("source") != "virtual_desk" or not isinstance(matches, list):
+        if (data.get("source") != "virtual_desk" or not isinstance(matches, list)
+                or row.get("batch_size", 1) != 1 or row.get("advisory")):
             return None
         call_id = row["call_id"]
         arguments = {"view": "virtual_desk"}
