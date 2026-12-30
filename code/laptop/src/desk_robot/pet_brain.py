@@ -458,9 +458,9 @@ def _load_local_active_projects(
             "id": p.id,
             "revision": p.revision,
             "title": p.title,
-            "summary": p.summary[:160],
-            "last_verified_step": p.last_verified_step[:160],
-            "next_experiment": p.next_experiment[:160],
+            "summary": p.summary,
+            "last_verified_step": p.last_verified_step,
+            "next_experiment": p.next_experiment,
             "evidence_source": p.evidence_source,
             "state": p.state,
             "reconsider_at": p.reconsider_at,
@@ -1767,7 +1767,9 @@ def build_active_tool_registry(
             existing = host.memory.get_project(robot_id, project_id)
             if existing is None:
                 raise RuntimeError("project_not_found_for_robot")
-            if existing.state == "paused" and (op != "pause_project" or not turn.is_directed):
+            if existing.state == "paused" and (
+                turn.role != "human" or not turn.is_directed or op == "update_project"
+            ):
                 raise RuntimeError("project_paused")
             exp_rev_raw = call.arguments.get("expected_revision")
             exp_rev = (

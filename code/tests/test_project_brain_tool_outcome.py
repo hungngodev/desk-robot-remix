@@ -171,6 +171,72 @@ def _native_project_calls(arguments):
     ]}})
 
 
+async def test_corrected_project_reaches_next_planner_in_full_after_restart(tmp_path, monkeypatch):
+    token, _ = _set_env_tokens(monkeypatch)
+    contexts = []
+
+    def model(request):
+        contexts.append(json.loads(json.loads(request.content)["messages"][-1]["content"]))
+        return httpx.Response(200, json={"message": {"content": '{"action":"silence"}'}})
+
+    robot = "robot-01"
+    changes = {
+        "summary": "Corrected card. " + "blue " * 40 + "violet",
+        "last_verified_step": "Tried " + "paper " * 37 + "successfully",
+        "next_experiment": "Test " + "shades " * 31 + "with green",
+    }
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, _):
+        original = rt.memory.create_project(robot, "Origami", "Old")
+        saved = rt.memory.update_project(robot, original.id, original.revision, **changes)
+        for n in range(6):
+            rt.memory.create_project(robot, f"Other {n}", "Unrelated")
+    async with _authorized_project_session(tmp_path, token, model) as (_, _, ask, _):
+        await ask("check-tail", "Tell me about origami.")
+    active = contexts[0]["active_projects"]
+    assert len(active) == 5
+    picked, = [item for item in active if item["id"] == saved.id]
+    assert picked["revision"] == saved.revision
+    assert {key: picked[key] for key in changes} == changes
+
+
+@pytest.mark.parametrize("case", ["active", "paused", "stale", "undirected", "repeat-pause"])
+async def test_project_retirement_respects_paused_state_and_revision(tmp_path, monkeypatch, case):
+    token, _ = _set_env_tokens(monkeypatch)
+    robot = "robot-01"
+    receipts = []
+
+    def model(request):
+        context = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        if rows := context.get("tool_results"):
+            receipts.extend(rows)
+            return httpx.Response(200, json={"message": {"content": '{"action":"silence"}'}})
+        return _native_project_calls([{
+            "op": "pause_project" if case == "repeat-pause" else "retire_project",
+            "project_id": game.id,
+            "expected_revision": game.revision - int(case == "stale"),
+        }])
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, _):
+        game = rt.memory.create_project(robot, "Guess the block")
+        other = rt.memory.create_project(robot, "Keep playing")
+        if case != "active":
+            game = rt.memory.update_project(robot, game.id, game.revision, state="paused")
+        turn = InteractionTurn(
+            robot, 0, "human", "Pause it." if case == "repeat-pause" else "Retire my block game.",
+            is_directed=case != "undirected",
+        )
+        await rt.pet.run_brain_turn(robot, turn)
+        after = rt.memory.get_project(robot, game.id)
+        assert rt.memory.get_project(robot, other.id) == other
+        if case in ("undirected", "stale"):
+            assert after == game and not any(r["ok"] for r in receipts)
+        else:
+            receipt, = receipts
+            assert receipt["ok"]
+            assert after.state == ("paused" if case == "repeat-pause" else "retired")
+            assert after.revision == game.revision + 1
+
+
 async def test_distinct_saved_project_roots_survive_reopen_and_forget_together(
     tmp_path, monkeypatch,
 ):

@@ -275,7 +275,7 @@ uv run --no-sync desk-robot --config config/virtual-pet.toml pet reminders <robo
 uv run --no-sync desk-robot --config config/virtual-pet.toml pet turn <robot> <text> [--target <target>] [--role human|observation|initiative] [--undirected]
 uv run --no-sync desk-robot --config config/virtual-pet.toml pet context <robot>
 uv run --no-sync desk-robot --config config/virtual-pet.toml pet ideas <robot>
-uv run --no-sync desk-robot --config config/virtual-pet.toml pet habits <robot>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet habits <robot> [--key <key> --value <json-or-text>]
 uv run --no-sync desk-robot --config config/virtual-pet.toml pet forget <robot> <event_id> [<event_id> ...]
 uv run --no-sync desk-robot --config config/virtual-pet.toml pet attention <robot> [--idle-seconds <s>] [--app-switch-count <n>] [--focus-active]
 uv run --no-sync desk-robot --config config/virtual-pet.toml pet constraints <robot>

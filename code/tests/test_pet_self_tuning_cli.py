@@ -205,6 +205,33 @@ def test_pet_ideas_rejects_adding_and_dismissing_together():
 
 
 @pytest.mark.asyncio
+async def test_habit_edits_require_a_complete_pair_before_contacting_the_pet():
+    parser = cli._build_parser()
+    calls = []
+
+    def handle(request):
+        calls.append((request.method, json.loads(request.content) if request.content else {}))
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1", transport=httpx.MockTransport(handle),
+    ) as client:
+        async def habits(*options):
+            args = parser.parse_args(["pet", "habits", "robot-01", *options])
+            return await cli._request_pet(client, args)
+
+        for incomplete in [("--key", "tone"), ("--value", "true")]:
+            with pytest.raises(ValueError, match="--key and --value"):
+                await habits(*incomplete)
+        assert not calls
+        await habits()
+        assert calls == [("GET", {})]
+        for value in ("false", "0", "null", '""'):
+            await habits("--key", "tone", "--value", value)
+            method, payload = calls[-1]
+            assert method == "POST" and json.dumps(payload["value"]) == value
+
+
 async def test_pet_cli_edit_preserves_character_path_traversal_and_json():
     seen: list[tuple[str, str, dict | None]] = []
 

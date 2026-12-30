@@ -487,12 +487,13 @@ async def _request_pet(client: httpx.AsyncClient, args: argparse.Namespace) -> o
             else:
                 result = await client.get(f"/v1/pet/{robot}/ideas", timeout=8)
         elif cmd == "habits":
+            if (args.key is None) != (args.value is None):
+                raise ValueError("Supply --key and --value together to edit a habit")
             if args.key is not None:
-                raw_val = args.value
                 try:
-                    parsed_val: object = json.loads(raw_val) if raw_val is not None else None
-                except ValueError:
-                    parsed_val = raw_val
+                    parsed_val: object = json.loads(args.value)
+                except json.JSONDecodeError:
+                    parsed_val = args.value
                 result = await client.post(
                     f"/v1/pet/{robot}/habits",
                     json={"key": args.key, "value": parsed_val, "source": args.source},
