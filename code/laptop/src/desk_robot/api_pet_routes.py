@@ -632,6 +632,7 @@ def register_pet_routes(
                 else active_runtime,
                 robot_id,
                 event_id=request.event_id,
+                outcome_id=selected_id,
                 feedback=request.feedback,
             )
         return {

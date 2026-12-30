@@ -11,6 +11,7 @@ their existing ordered ownership.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -172,7 +173,7 @@ _FEEDBACK_NEGATED_POS_RE = re.compile(
     re.I,
 )
 _FEEDBACK_TIMING_NEG_RE = re.compile(
-    r"\b(?:badly timed|bad timing|wrong time|terrible timing|poor timing|"
+    r"\b(?:badly timed|bad timing|wrong (?:time|moment)|terrible timing|poor timing|"
     r"busy right now|not right now|wait until|too early|too late|interrupted)\b",
     re.I,
 )
@@ -186,23 +187,28 @@ _FEEDBACK_NEG_RE = re.compile(
 )
 
 
-def _classify_feedback_signal(feedback: str) -> str:
+_WITHDRAW_RATING = re.compile(
+    r"^(?:please\s+)?(?:disregard|withdraw|retract|remove|ignore|undo)\s+"
+    r"(?:(?:my|the|that|previous|last|earlier)\s+)*(?:rating|feedback)\b",
+    re.I,
+)
+
+
+def _classify_feedback_signal(feedback: str) -> dict[str, str]:
     lowered = unicodedata.normalize("NFC", feedback).casefold().replace("\u2019", "'")
     if _FEEDBACK_STOP_RE.search(lowered):
-        return "stop"
-    if _FEEDBACK_NEGATED_POS_RE.search(lowered):
-        return "negative"
-    if _FEEDBACK_TIMING_NEG_RE.search(lowered):
-        return "timing_negative"
-    has_pos = _FEEDBACK_POS_RE.search(lowered) is not None
-    has_neg = _FEEDBACK_NEG_RE.search(lowered) is not None
-    if has_pos and has_neg:
-        return "uncertain"
-    if has_neg:
-        return "negative"
-    if has_pos:
-        return "positive"
-    return "uncertain"
+        return {"signal": "stop"}
+    words, timing = _FEEDBACK_TIMING_NEG_RE.subn(" ", lowered)
+    words, negated = _FEEDBACK_NEGATED_POS_RE.subn(" ", words)
+    positive = _FEEDBACK_POS_RE.search(words) is not None
+    negative = bool(negated or _FEEDBACK_NEG_RE.search(words))
+    topic = None if positive == negative else ("positive" if positive else "negative")
+    if timing:
+        signal = {"signal": "timing_negative"}
+        if topic:
+            signal["topic"] = topic
+        return signal
+    return {"signal": topic} if topic else {}
 
 
 SENT_HISTORY_WINDOW_S = 3600
@@ -1184,6 +1190,10 @@ class MemoryStore:
             self._initialize_deletion_fence(db)
             self._initialize_mutation_tables(db)
             self._initialize_pet_behavior_tables(db)
+            for table in ("learned_habits", "semantic_fact_sources"):
+                columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+                if "source_outcome_id" not in columns:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN source_outcome_id TEXT")
             self._seal_episode_mutation_budget(db)
             self._initialize_search_index(db)
             # Operator settings are neither recallable memories nor motion permissions.
@@ -4512,6 +4522,73 @@ class MemoryStore:
                 return None
         return self._outcome_from_row(row)
 
+    @staticmethod
+    def _retire_feedback(db: sqlite3.Connection, robot_id: str, event: str, selected: str) -> None:
+        # Older rows only identify the event. Infer ownership only for an unambiguous event.
+        legacy = not db.execute(
+            "SELECT 1 FROM interaction_outcomes WHERE robot_id=? AND event_id=? AND id<>?",
+            (robot_id, event, selected),
+        ).fetchone()
+        db.execute(
+            """DELETE FROM learned_habits
+                WHERE robot_id=? AND key='feedback_signal' AND source_event_id=?
+                  AND (source_outcome_id=? OR (source_outcome_id IS NULL AND ?))""",
+            (robot_id, event, selected, legacy),
+        )
+        removed = db.execute(
+            """DELETE FROM semantic_fact_sources
+                WHERE event_id=? AND (source_outcome_id=? OR (source_outcome_id IS NULL AND ?))
+                  AND fact_key IN (SELECT fact_key FROM semantic_facts
+                                  WHERE predicate='operator_feedback' AND status='active')
+                RETURNING fact_key""",
+            (event, selected, legacy),
+        ).fetchall()
+        for (key,) in removed:
+            remaining, = db.execute(
+                "SELECT COUNT(*) FROM semantic_fact_sources WHERE fact_key=?", (key,),
+            ).fetchone()
+            if remaining:
+                db.execute(
+                    "UPDATE semantic_facts SET observation_count=? WHERE fact_key=?",
+                    (remaining, key),
+                )
+            else:
+                db.execute("DELETE FROM semantic_facts WHERE fact_key=?", (key,))
+
+    def save_feedback_fact(
+        self, robot_id: str, event_id: str, outcome_id: str, feedback: str, consent_epoch: int,
+    ) -> None:
+        """Recheck the selected annotation inside the delayed writer's transaction."""
+        with self._connect(robot_id) as db:
+            db.execute("BEGIN IMMEDIATE")
+            current = db.execute(
+                """SELECT feedback, outcome FROM interaction_outcomes
+                    WHERE robot_id=? AND event_id=? AND id=? AND created_at>=?""",
+                (robot_id, event_id, outcome_id, time.time() - _OUTCOME_RETENTION_S),
+            ).fetchone()
+            if not current or current[0] != feedback.strip():
+                return
+            if current[1] != "displayed" and current[1] not in CONFIRMED_SPEECH_OUTCOMES.values():
+                return
+            key = f"feedback_{event_id[:24]}".lower().replace("-", "_")
+            if db.execute(
+                """SELECT 1 FROM semantic_fact_sources
+                    WHERE fact_key=? AND event_id=? AND source_outcome_id<>?""",
+                (key, event_id, outcome_id),
+            ).fetchone():
+                key = "feedback." + hashlib.sha256(outcome_id.encode()).hexdigest()[:40]
+            fact = self._consolidate_semantic_fact_tx(
+                db, robot_id, fact_key=key, predicate="operator_feedback", value=current[0][:160],
+                source_event_ids=[event_id], confidence=0.9, consent_epoch=consent_epoch,
+                verified_at=time.time(),
+            )
+            if fact is not None:
+                db.execute(
+                    """UPDATE semantic_fact_sources SET source_outcome_id=?
+                        WHERE fact_key=? AND event_id=?""",
+                    (outcome_id, key, event_id),
+                )
+
     def attach_outcome_feedback(
         self,
         robot_id: str,
@@ -4557,15 +4634,17 @@ class MemoryStore:
             # Explicit annotation is independent of automatic generalization.
             # Submitted/unknown playback and ambiguous wording cannot teach
             # either a habit or a derived semantic fact.
-            signal = _classify_feedback_signal(clean_feedback)
-            can_teach = signal != "uncertain" and (
-                outcome == "displayed" or outcome in CONFIRMED_SPEECH_OUTCOMES.values()
-            )
+            confirmed = outcome == "displayed" or outcome in CONFIRMED_SPEECH_OUTCOMES.values()
+            withdraw = bool(_WITHDRAW_RATING.match(clean_feedback))
+            signal = _classify_feedback_signal(clean_feedback) if confirmed and not withdraw else {}
+            can_teach = bool(signal)
+            if confirmed and (withdraw or can_teach):
+                self._retire_feedback(db, robot_id, event_id, selected_id)
             if can_teach:
                 self._write_habit(
                     db, robot_id, "feedback_signal",
-                    json.dumps({"signal": signal, "event_id": event_id[:64]}),
-                    "operator_feedback", ts, event_id,
+                    json.dumps({**signal, "event_id": event_id[:64]}),
+                    "operator_feedback", ts, event_id, selected_id,
                 )
         return str(selected_id), can_teach
 
@@ -4640,16 +4719,18 @@ class MemoryStore:
     @staticmethod
     def _write_habit(
         db: sqlite3.Connection, robot_id: str, key: str, value_json: str,
-        source: str, ts: float, source_event_id: str | None,
+        source: str, ts: float, source_event_id: str | None, source_outcome_id: str | None = None,
     ) -> None:
         db.execute(
             """INSERT INTO learned_habits
-                   (robot_id, key, value_json, source, updated_at, source_event_id)
-               VALUES (?, ?, ?, ?, ?, ?)
+                   (robot_id, key, value_json, source, updated_at,
+                    source_event_id, source_outcome_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(robot_id, key) DO UPDATE SET
                    value_json=excluded.value_json, source=excluded.source,
-                   updated_at=excluded.updated_at, source_event_id=excluded.source_event_id""",
-            (robot_id, key, value_json, source, ts, source_event_id),
+                   updated_at=excluded.updated_at, source_event_id=excluded.source_event_id,
+                   source_outcome_id=excluded.source_outcome_id""",
+            (robot_id, key, value_json, source, ts, source_event_id, source_outcome_id),
         )
 
     def list_habits(self, robot_id: str) -> list[LearnedHabit]:

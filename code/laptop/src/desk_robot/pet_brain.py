@@ -1964,28 +1964,13 @@ def record_feedback_fact(
     robot_id: str,
     *,
     event_id: str,
+    outcome_id: str,
     feedback: str,
 ) -> None:
     """Consolidate the retained outcome’s operator feedback into semantic memory."""
-    memory = getattr(host, "memory", None)
-    if memory is None:
-        return
-    consolidate = getattr(memory, "consolidate_semantic_fact", None)
-    if callable(consolidate):
-        consent_epoch = int(getattr(host.settings, "voice_memory_consent_generation", 0))
-        try:
-            consolidate(
-                robot_id,
-                fact_key=f"feedback_{event_id[:24]}".lower().replace("-", "_"),
-                predicate="operator_feedback",
-                value=feedback[:160],
-                source_event_ids=[event_id],
-                confidence=0.9,
-                consent_epoch=consent_epoch,
-                verified_at=time.time(),
-            )
-        except Exception:
-            pass
+    host.memory.save_feedback_fact(
+        robot_id, event_id, outcome_id, feedback, host.settings.voice_memory_consent_generation,
+    )
 
 
 def _claim_quantity_current(receipt: Mapping[str, object], field: int) -> bool:

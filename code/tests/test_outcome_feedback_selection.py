@@ -157,6 +157,72 @@ async def test_feedback_requires_selected_effect_but_keeps_operator_annotation(f
         assert _signal(mem) == {"signal": "negative", "event_id": ev}
 
 
+@pytest.mark.parametrize(("text", "topic"), [
+    ("Not right now", None), ("Wrong moment", None),
+    ("Great suggestion, wrong moment", "positive"),
+    ("Helpful, but badly timed", "positive"), ("Not helpful, bad timing", "negative"),
+])
+def test_timing_is_distinct_from_usefulness(tmp_path, text, topic):
+    store = MemoryStore(tmp_path, [_RID])
+    store.record_outcome(
+        _RID, event_id="art", cue="art", chosen_action="speak", outcome="spoken_confirmed",
+    )
+    store.attach_outcome_feedback(_RID, "art", text)
+    learned = _signal(MemoryStore(tmp_path, [_RID]))
+    assert learned["signal"] == "timing_negative"
+    assert learned.get("topic") == topic
+
+
+@pytest.mark.parametrize("newer", ["none", "sibling", "other", "manual"])
+async def test_withdraw_rating_only_revokes_its_own_evidence(feedback_app, newer):
+    app, auth = feedback_app
+    event = "same-reply"
+    async with _open_app(app) as (rt, client):
+        store = rt.memory
+        store.remember(
+            _RID, event, "Game", source_robot=_RID, witnessed=True, kind="user_statement",
+        )
+
+        def record(source, outcome_id=None):
+            return store.record_outcome(
+                _RID, event_id=source, outcome_id=outcome_id,
+                cue="face", chosen_action="express", outcome="displayed",
+            )
+
+        async def rate(row, text):
+            response = await client.post(f"{_PET}/feedback", headers=auth, json={
+                "event_id": row.event_id, "outcome_id": row.id, "feedback": text,
+            })
+            assert response.raise_for_status().json()["updated"] == 1
+
+        first = record(event)
+        await rate(first, "Helpful")
+        await rate(first, "Not helpful")
+        assert [f.value for f in store.active_semantic_facts(
+            _RID, predicate="operator_feedback",
+        )] == ["Not helpful"]
+        if newer in ("sibling", "other"):
+            await rate(record(event if newer == "sibling" else "other", "B" * 96), "Helpful")
+        if newer == "manual":
+            store.set_habit(_RID, "feedback_signal", _signal(store), source="operator_feedback")
+        expected = None if newer == "none" else _signal(store)
+        withdrawal = "Please disregard my rating; I have no opinion."
+        await rate(first, withdrawal)
+        # A delayed writer from the previous rating must not restore the withdrawn advice.
+        store.save_feedback_fact(_RID, event, first.id, "Not helpful", 0)
+        assert store.get_outcome(_RID, first.id).feedback == withdrawal
+        habits = load_effective_behavior(rt.pet, _RID)[2]
+        assert next((h["value"] for h in habits if h["key"] == "feedback_signal"), None) == expected
+        assert _signal(store) == expected
+        root = store.root
+
+    reopened = MemoryStore(root, [_RID])
+    assert _signal(reopened) == expected
+    assert [f.value for f in reopened.active_semantic_facts(
+        _RID, predicate="operator_feedback",
+    )] == (["Helpful"] if newer == "sibling" else [])
+
+
 @pytest.mark.parametrize("retired", ["expired", "forgotten"])
 @pytest.mark.parametrize("select_outcome", [False, True])
 async def test_retired_outcome_is_neither_annotated_nor_learned(

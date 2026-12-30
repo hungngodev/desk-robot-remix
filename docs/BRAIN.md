@@ -282,6 +282,8 @@ uv run --no-sync desk-robot --config config/virtual-pet.toml pet constraints <ro
 uv run --no-sync desk-robot --config config/virtual-pet.toml pet constraints <robot> --expected-revision <revision> [--backoff-enabled true|false] [--dedup-window-s <s>] [--max-utterance-chars <n>] [--activity-interval-s <s>] [--note <text>]
 ```
 
+Use `pet feedback` to rate a specific response. If an event has several outcomes, select one with `--outcome-id`. “Helpful, but badly timed” records both judgments. “Not right now” only affects timing. “Withdraw my rating” keeps the annotation and removes the selected outcome’s contribution to advice and recall. Other ratings and operator overrides survive.
+
 Read the current revision before editing constraints. The update replaces the full constraint set; omitted options reset to their defaults.
 
 ### Mac Operator, Review, Virtual UI & Tool API routes (`api_pet_routes.py`, `api_virtual_ui.py`)
