@@ -425,6 +425,107 @@ async def test_only_the_next_direct_timer_answer_completes_the_request(settings,
         await pet.close()
 
 
+@pytest.mark.parametrize(("arguments", "saved"), [
+    ({"op": "create", "trigger_kind": "timer", "message": "Stir the tea."}, True),
+    ({"trigger_query": " ", "message": None}, True),
+    ({"trigger_query": None}, True),
+    ({"trigger_query": 77, "message": "Wrong type."}, False),
+    ({"trigger_query": "x" * 241}, False),
+    ({"unexpected": True}, False),
+    ({"op": "update"}, False),
+    ({"op": "cancel", "intent_id": "other"}, False),
+    ({"op": "invented"}, False),
+    ({"op": "create", "identity_uncertain": True}, False),
+    ({"op": "create", "bystander_present": True}, False),
+])
+async def test_timer_reply_fills_only_missing_create_details(settings, arguments, saved):
+    rid = settings.robots[0].id
+    store = MemoryStore(settings.memory_dir, [r.id for r in settings.robots])
+    speaker = SimulatedSpeaker(confirm_playback=True)
+    claim = "Okay, I'll remind you in five minutes."
+    model = SimulatedChat(decisions=[
+        BrainDecision(action="speak", text="How long?"),
+        BrainDecision(action="tool", tool_calls=(ToolCall("r", "remind", arguments),)),
+        BrainDecision(action="speak", text=claim),
+    ])
+    pet = PetController(
+        settings, heads={r.id: SimulatedHead(r.id) for r in settings.robots}, scene=None,
+        conversation=Conversation(settings, model, speaker, memory=store), memory=store,
+    )
+    try:
+        for event, text in (
+            ("request", "Hey Pip, remind me in a bit to stir the tea."),
+            ("answer", "In five minutes."),
+        ):
+            generation = pet.turn_states[rid].on_human_speech_onset().value
+            result = await pet.run_brain_turn(
+                rid, InteractionTurn(rid, generation, "human", text, is_directed=True,
+                                     source_event_id=event), session_valid=lambda: True,
+            )
+        receipt, = result.tool_results
+        assert bool(receipt.get("data", {}).get("created")) is saved
+        assert (result.text == claim) is saved
+        assert speaker.spoken[-1] == (rid, result.text)
+        if saved:
+            timer, = store.list_standing_intents(rid)
+            assert timer.due_at - timer.created_at == 300 and timer.scope == "private"
+            assert timer.message == "Remind you to stir the tea"
+            assert timer.source_event_id == "request"
+        else:
+            assert not store.list_standing_intents(rid)
+    finally:
+        await pet.close()
+
+
+@pytest.mark.parametrize("case", ["unconfirmed", "unrelated", "no-call", "unrelated-speech"])
+async def test_duration_alone_cannot_promise_a_reminder(settings, case):
+    rid = settings.robots[0].id
+    store = MemoryStore(settings.memory_dir, [r.id for r in settings.robots])
+    speaker = SimulatedSpeaker(confirm_playback=case != "unconfirmed")
+    claim = "Okay, I'll remind you in five minutes."
+    other = "Five minutes sounds like a good break."
+    sequence = [BrainDecision(action="speak", text="How long?")]
+    words = ["Hey Pip, remind me in a bit to stir the tea."]
+    if case != "unconfirmed":
+        sequence.append(BrainDecision(action="speak", text="The sky is usually blue."))
+        words.append("What color is the sky on a clear day?")
+    if case in ("unconfirmed", "unrelated"):
+        sequence.append(BrainDecision(action="tool", tool_calls=(
+            ToolCall("bad", "remind", {"op": "create", "message": "Tea."}),
+            ToolCall("guess", "remind", {"trigger_query": "tea", "message": "Tea."}),
+        )))
+    words.append("In five minutes.")
+    sequence.append(BrainDecision(
+        action="speak", text=other if case == "unrelated-speech" else claim,
+    ))
+    pet = PetController(
+        settings, heads={r.id: SimulatedHead(r.id) for r in settings.robots}, scene=None,
+        conversation=Conversation(
+            settings, SimulatedChat(decisions=sequence), speaker, memory=store,
+        ), memory=store,
+    )
+    try:
+        for i, text in enumerate(words):
+            gen = pet.turn_states[rid].on_human_speech_onset().value
+            result = await pet.run_brain_turn(
+                rid, InteractionTurn(rid, gen, "human", text, is_directed=True,
+                                     source_event_id=f"turn{i}"), session_valid=lambda: True,
+            )
+        assert not store.list_standing_intents(rid)
+        if case in ("unconfirmed", "unrelated"):
+            invalid, denied = result.tool_results
+            assert not invalid["ok"] and "trigger_query" in invalid["error"]
+            assert denied["data"]["created"] is False
+        if case == "unrelated-speech":
+            assert result.text == other
+        else:
+            assert result.text != claim and "five minutes" in result.text.casefold()
+            assert "tea" not in result.text.casefold()
+        assert (rid, claim) not in speaker.spoken
+    finally:
+        await pet.close()
+
+
 async def test_directed_timer_tool_uses_spoken_delay_and_supports_an_explicit_edit(settings):
     rid = settings.robots[0].id
     ids = [r.id for r in settings.robots]

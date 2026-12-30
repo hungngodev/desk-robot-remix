@@ -2026,6 +2026,28 @@ def _project_current_aux_summaries(
 
 
 _TIMER_ANSWER_WINDOW_S = 60.0
+_TIMER_PROMISE = re.compile(
+    r"\b(?:i(?:['’]ll| will|['’]m going to) (?:remind|notify|alert|ping) you"
+    r"|(?:i(?:['’]ve| have)? |i(?:['’]ll| will) )(?:set|save[ds]?|schedule[ds]?|create[ds]?) "
+    r"(?:a |the |your )?(?:timer|reminder|alarm)"
+    r"|(?:timer|reminder|alarm)(?: is| has been| was|['’]s)? (?:set|saved|scheduled|created))\b",
+    re.I,
+)
+
+
+def _bind_timer_create(call: ToolCall, timer: SpokenTimer) -> ToolCall:
+    """Complete missing text only on a selected create. Schema and ownership still apply."""
+    if (
+        call.name != "remind" or not isinstance(call.arguments, Mapping)
+        or call.arguments.get("op", "create") != "create"
+    ):
+        return call
+    args = dict(call.arguments)
+    for key, text in (("trigger_query", timer.query), ("message", timer.message)):
+        value = args.get(key)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            args[key] = text
+    return replace(call, arguments=args)
 
 
 def _timer_owner(host: Any, robot_id: str):
@@ -2825,6 +2847,12 @@ async def run_brain_turn(
                 if name != "inspect" or has_inspect
             )
 
+        def timer_created() -> bool:
+            return any(
+                row["name"] == "remind" and row["ok"] and row.get("data", {}).get("created") is True
+                for row in tool_summaries
+            )
+
         def _build_context() -> dict[str, object]:
             nonlocal sighting_current
             spatial_grant = sighting_current
@@ -2843,6 +2871,12 @@ async def run_brain_turn(
                 local_time_override=turn_local_time,
                 effective_behavior=(_character, _prefs, _habits, behavior_rev),
             )
+            if local_model and duration:
+                # Prior dialogue is not a live request after a canceled or superseded question.
+                context["timer_answer"] = {
+                    "delay": duration, "has_current_task": timer_reply is not None,
+                    "created": timer_created(),
+                }
             observations = context["observations"]
             if observations.get("recent_sightings") and sighting_current is None:
                 sighting_current = spatial_grant
@@ -3031,6 +3065,8 @@ async def run_brain_turn(
                 planning_target = decision.active_target
                 turn_state.set_pending_target(start_gen, planning_target_ref)
             round_calls = decision.tool_calls
+            if timer_reply is not None:
+                round_calls = tuple(_bind_timer_create(c, timer_reply[1]) for c in round_calls)
             if planning_target != active_turn.active_target:
                 # Apply the corrected target only as a default for the relevant reads.
                 bound_calls = []
@@ -3259,6 +3295,15 @@ async def run_brain_turn(
         speak_text = desk_sighting_reply(decision.text.strip(), tool_summaries)
         if clarification and decision.action == "speak":
             speak_text = clarification
+        if (
+            local_model and duration and decision.action == "speak" and not timer_created()
+            and _TIMER_PROMISE.search(speak_text)
+        ):
+            # A bare delay never proves a save. Do not repeat a retired task in the question.
+            speak_text = (
+                f"What should I remind you about in {duration}?" if timer_reply is None
+                else f"I couldn't confirm a reminder for {duration} from now."
+            )
         if project_saves and decision.action == "speak":
             created = {
                 r.data["project_id"] for r in project_saves.values()
