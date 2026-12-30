@@ -16,8 +16,9 @@ from desk_robot.api import create_app
 from desk_robot.mac_voice import MacVoice
 from desk_robot.memory import MemoryDatabaseMissing
 from desk_robot.runtime import Runtime
-from desk_robot.simulator import SimulatedHead, SimulatedScene, SimulatedSpeaker, SimulationVision
+from desk_robot.simulator import SimulatedHead, SimulatedScene, SimulationVision
 from desk_robot.speech_adapters import OllamaChat
+from test_pet import PassiveBudgetSimulatedSpeaker
 from test_phase7_virtual_sessions import _csrf_from_ui, _make_settings, _open_app, _set_env_tokens
 
 _ROBOT = "robot-01"
@@ -447,9 +448,10 @@ _NATIVE_MARKER = "Synthetic private native outcome."
 _NATIVE_ACK = "Synthetic native acknowledgment."
 
 
+@pytest.mark.parametrize("action", ["speak", "silence"])
 @pytest.mark.parametrize("case", ["success", "partial", "detached"])
 async def test_native_explicit_forget_retires_only_committed_exact_events(
-    tmp_path, monkeypatch, case
+    tmp_path, monkeypatch, case, action
 ):
     op, tool = _set_env_tokens(monkeypatch)
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
@@ -475,21 +477,9 @@ async def test_native_explicit_forget_retires_only_committed_exact_events(
         if context["text"] == _REVOCATION_TEXT:
             # A concurrent explicit acknowledgement may be completed before
             # native privacy admission finishes; no invented new project.
-            return httpx.Response(
-                200,
-                json={
-                    "message": {"content": json.dumps({"action": "silence", "text": _NATIVE_ACK})}
-                },
-            )
+            return _decision(action, _NATIVE_ACK)
         if context.get("tool_results") is not None:
-            return httpx.Response(
-                200,
-                json={
-                    "message": {
-                        "content": json.dumps({"action": "silence", "text": _NATIVE_MARKER})
-                    }
-                },
-            )
+            return _decision(action, _NATIVE_MARKER)
         return httpx.Response(
             200,
             json={
@@ -514,11 +504,12 @@ async def test_native_explicit_forget_retires_only_committed_exact_events(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(provider), trust_env=False) as mock:
         heads = {r.id: SimulatedHead(r.id) for r in settings.robots}
+        speaker = PassiveBudgetSimulatedSpeaker(confirm_playback=True)
         rt = Runtime(
             settings,
             heads=heads,
             chat=OllamaChat(settings, mock),
-            speaker=SimulatedSpeaker(confirm_playback=True),
+            speaker=speaker,
             scene=SimulatedScene(),
             vision=SimulationVision(),
         )
@@ -552,12 +543,14 @@ async def test_native_explicit_forget_retires_only_committed_exact_events(
             assert normal.status_code == 200, normal.text
             assert normal.json()["ephemeral_context_added"], normal.json()
             earlier = await ask(_ROBOT, _NATIVE_EARLIER, _NATIVE_TEXT)
-            assert earlier["text"] == _NATIVE_MARKER, earlier
+            assert earlier["action"] == action
+            assert earlier["text"] == (_NATIVE_MARKER if action == "speak" else ""), earlier
             older_id = earlier["tool_results"][0]["data"]["project_id"]
             # Native privacy's own exact event can have a pending/returned local
             # acknowledgment before the separate authoritative heard operation.
             own_ack = await ask(_ROBOT, _NATIVE_REVOCATION, _REVOCATION_TEXT)
-            assert own_ack["text"] == _NATIVE_ACK, own_ack
+            assert own_ack["action"] == action
+            assert own_ack["text"] == (_NATIVE_ACK if action == "speak" else ""), own_ack
             peer = await ask(_PEER, _NATIVE_EARLIER, _NATIVE_TEXT)
             before = len(calls)
             stale = await heard(_REVOCATION_TEXT, _NATIVE_REVOCATION, 2, 6)
@@ -620,6 +613,11 @@ async def test_native_explicit_forget_retires_only_committed_exact_events(
                     assert runtime.memory.get_project(_ROBOT, older_id) is None
                 assert await ask(_PEER, _NATIVE_EARLIER, _NATIVE_TEXT) == peer
                 assert len(calls) == before
+                expected = [
+                    (_ROBOT, _NATIVE_MARKER), (_ROBOT, _NATIVE_ACK), (_PEER, _NATIVE_MARKER),
+                ] if action == "speak" else []
+                assert speaker.spoken == expected
+                assert speaker.session_modes == [False] * len(expected)
             finally:
                 permit.set()
                 await asyncio.gather(task, return_exceptions=True)

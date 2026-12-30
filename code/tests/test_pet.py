@@ -159,8 +159,8 @@ class PassiveBudgetSimulatedSpeaker(SimulatedSpeaker):
     """
     supports_passive_speech_budget = True
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, *, confirm_playback=False):
+        super().__init__(confirm_playback=confirm_playback)
         self.session_modes = []
 
     @asynccontextmanager
