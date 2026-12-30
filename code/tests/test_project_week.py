@@ -684,25 +684,72 @@ async def test_forget_plain_project_while_considering_it(tmp_path, monkeypatch, 
         assert not await projects()
 
 
-@pytest.mark.parametrize("source", ["game", "unrelated"])
-async def test_retry_retires_only_the_project_context_used(tmp_path, monkeypatch, source):
+@pytest.mark.parametrize("kind", ["ideas", "active_projects"])
+@pytest.mark.parametrize("change", ["game", "unrelated", "revoke", "regrant"])
+async def test_retry_retires_only_the_project_context_used(tmp_path, monkeypatch, kind, change):
     token, _ = _set_env_tokens(monkeypatch)
     calls = []
 
     def model(request):
         ctx = json.loads(json.loads(request.content)["messages"][-1]["content"])
-        game, = ctx["active_projects"]
-        calls.append(game["id"])
-        return _say(game["summary"])
+        item, = ctx[kind]
+        calls.append(item["id"])
+        return _say(item["summary"])
 
     async with _authorized_project_session(tmp_path, token, model) as (rt, post, ask, _):
-        game = rt.memory.create_project(_ROBOT, "Quiz", "Scarlet episode", source_event_id="game")
+        rt.pet.settings.voice_memory_tools_enabled = True
+        if kind == "ideas":
+            item = rt.memory.save_idea(_ROBOT, "Scarlet episode", source_event_id="game")
+        else:
+            item = rt.memory.create_project(
+                _ROBOT, "Quiz", "Scarlet episode", source_event_id="game",
+            )
         first = await ask("revisit", "Another round?")
         assert first["text"] == "Scarlet episode"
-        await post(f"{_API}/forget", {"event_ids": [source]})
+        if change in ("game", "unrelated"):
+            await post(f"{_API}/forget", {"event_ids": [change]})
+        else:
+            rt.pet.settings.voice_memory_tools_enabled = False
+            if change == "regrant":
+                rt.pet.settings.voice_memory_tools_enabled = True
         replay = await ask("revisit", "Another round?")
-        assert replay["text"] == ("" if source == "game" else first["text"])
-        assert calls == [game.id]
+        assert replay["text"] == (first["text"] if change == "unrelated" else "")
+        assert calls == [item.id]
+        assert len(rt.conversation.speaker.spoken) == 1
+
+
+async def test_joined_idea_reply_rechecks_consent_on_resumption(tmp_path, monkeypatch):
+    token, _ = _set_env_tokens(monkeypatch)
+    joined = asyncio.Event()
+    model_started = asyncio.Event()
+    shield = asyncio.shield
+
+    async def model(request):
+        future = rt.pet._inflight_turns[_ROBOT, "again"].future
+
+        def join(task):
+            if task is future:
+                joined.set()
+            return shield(task)
+
+        def revoke(_):
+            rt.pet.settings.voice_memory_tools_enabled = False
+
+        future.add_done_callback(revoke)
+        monkeypatch.setattr(asyncio, "shield", join)
+        model_started.set()
+        await asyncio.wait_for(joined.wait(), 2)
+        ctx = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        return _say(ctx["ideas"][0]["summary"])
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, ask, _):
+        rt.pet.settings.voice_memory_tools_enabled = True
+        rt.memory.save_idea(_ROBOT, "Scarlet episode", source_event_id="game")
+        owner = asyncio.create_task(ask("again", "Another round?"))
+        await asyncio.wait_for(model_started.wait(), 2)
+        original, retry = await asyncio.gather(owner, ask("again", "Another round?"))
+        assert original["text"] == "Scarlet episode"
+        assert not retry["text"] and len(rt.conversation.speaker.spoken) == 1
 
 
 @pytest.mark.parametrize("directed", [False, True])

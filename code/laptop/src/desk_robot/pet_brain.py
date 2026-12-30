@@ -444,6 +444,10 @@ class _PlanningProjects:
     revisions: dict[str, int] = field(default_factory=dict)
     sources: set[str] = field(default_factory=set)
     observation_sources: set[str] = field(default_factory=set)
+    permission: Callable[[], bool] | None = None
+
+    def permitted(self) -> bool:
+        return self.permission is None or self.permission()
 
 
 def _load_local_active_projects(
@@ -2122,6 +2126,15 @@ class _TurnSettlement:
 class _CachedTurn:
     decision: BrainDecision
     project_sources: frozenset[str]
+    permission: Callable[[], bool] | None
+
+
+def _replay_turn(
+    decision: BrainDecision, permission: Callable[[], bool] | None,
+) -> BrainDecision:
+    if permission is not None and not permission():
+        return BrainDecision(action="silence", turn_generation=decision.turn_generation)
+    return decision
 
 
 def _release_turn_settlement(
@@ -2142,9 +2155,12 @@ def _store_completed_turn(
     event_id: str,
     decision: BrainDecision | None,
     project_sources: frozenset[str] = frozenset(),
+    permission: Callable[[], bool] | None = None,
 ) -> None:
     robot_cache = completed.setdefault(robot_id, {})
-    robot_cache[event_id] = _CachedTurn(decision, project_sources) if decision is not None else None
+    robot_cache[event_id] = (
+        _CachedTurn(decision, project_sources, permission) if decision is not None else None
+    )
     while len(robot_cache) > _MAX_COMPLETED_TURNS_PER_ROBOT:
         robot_cache.pop(next(iter(robot_cache)))
 
@@ -2316,7 +2332,7 @@ async def run_brain_turn(
             cached = robot_cache[explicit_event_id]
             if cached is None:
                 raise RuntimeError("Previous turn applied a tool effect before its reply failed")
-            return cached.decision
+            return _replay_turn(cached.decision, cached.permission)
         existing = inflight_map.get(inflight_key) if inflight_key is not None else None
         if existing is not None:
             existing.waiter_count += 1
@@ -2325,7 +2341,7 @@ async def run_brain_turn(
                 # A normal result may have resolved before an exact forget,
                 # while this caller was still waiting to resume. Retain the
                 # same owner until all joined waiters have left.
-                return existing.retired or result
+                return existing.retired or _replay_turn(result, existing.projects.permission)
             finally:
                 existing.waiter_count -= 1
                 _release_turn_settlement(inflight_map, inflight_key, existing)
@@ -2366,10 +2382,9 @@ async def run_brain_turn(
         return owned_settlement.retired if owned_settlement is not None else None
 
     planning = owned_settlement.projects if owned_settlement else _PlanningProjects()
-    project_current: Callable[[], bool] | None = None
 
     def _source_current() -> bool:
-        if proactive is not None and project_current is not None and not project_current():
+        if proactive is not None and not planning.permitted():
             return False
         return _retired_reply() is None and all(
             target is None or target.text is not None
@@ -2556,7 +2571,9 @@ async def run_brain_turn(
                 or resolved.active_target != turn.active_target
             ):
                 sources = frozenset(planning.sources)
-            _store_completed_turn(completed_map, robot_id, explicit_event_id, resolved, sources)
+            _store_completed_turn(
+                completed_map, robot_id, explicit_event_id, resolved, sources, planning.permission,
+            )
 
         def _settle(resolved: BrainDecision) -> BrainDecision:
             resolved = _retired_reply() or (
@@ -2882,7 +2899,7 @@ async def run_brain_turn(
         def _recall_current() -> bool:
             # A directed turn can still acknowledge completed effects after losing
             # access to the private planning context that informed its reply.
-            if proactive is None and project_current is not None and not project_current():
+            if proactive is None and not planning.permitted():
                 return False
             return not local_model or all(check() for check in local_recall_permissions.values())
 
@@ -2914,7 +2931,7 @@ async def run_brain_turn(
             )
 
         def _build_context() -> dict[str, object]:
-            nonlocal sighting_current, project_current
+            nonlocal sighting_current
             spatial_grant = sighting_current
             if spatial_grant is None and local_model and getattr(host, "spatial", None) is not None:
                 spatial_grant = host._extended_tool_permission(robot_id, "spatial_recall")
@@ -2938,8 +2955,10 @@ async def run_brain_turn(
             state_bag["planning_projects"] = frozenset((p["id"], p["revision"]) for p in projects)
             if projects or context.get("ideas"):
                 turn_state.bind_project_sources(start_gen, planning.sources)
-                if project_current is None:
-                    project_current = host._extended_tool_permission(robot_id, "project_context")
+                if planning.permission is None:
+                    planning.permission = host._extended_tool_permission(
+                        robot_id, "project_context",
+                    )
             if local_model and duration:
                 # Prior dialogue is not a live request after a canceled or superseded question.
                 context["timer_answer"] = {
@@ -3038,7 +3057,7 @@ async def run_brain_turn(
                 available_tools = _round_available_tools(allow_tools)
                 # Working context can spend the remaining Look lifetime in SQLite.
                 if (
-                    (has_visual_evidence() or local_recall_permissions or project_current)
+                    (has_visual_evidence() or local_recall_permissions or planning.permission)
                     and not _turn_permitted()
                 ):
                     return None
@@ -3059,7 +3078,7 @@ async def run_brain_turn(
                 model_context = _build_context()
                 if projects := model_context.get("active_projects"):
                     turn_state.bind_initiative_projects(start_gen, [p["id"] for p in projects])
-                if (sighting_current or project_current) and not _turn_permitted():
+                if (sighting_current or planning.permission) and not _turn_permitted():
                     declined_turn = True
                     return None
                 if evidence is not None and not evidence.permitted():
