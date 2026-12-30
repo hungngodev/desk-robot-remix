@@ -600,9 +600,13 @@ def _render_ui_html(
       video.style.display = 'block';
       await video.play();
       if (id !== cameraRequest) return;
+      const {{videoWidth: width, videoHeight: height}} = video;
+      if (!width || !height) throw new Error('No webcam frame available. Try again.');
+      const scale = Math.min(1, 320 / width, 240 / height);
       const canvas = document.createElement('canvas');
-      canvas.width = 320; canvas.height = 240;
-      canvas.getContext('2d').drawImage(video, 0, 0, 320, 240);
+      canvas.width = Math.max(1, Math.round(width * scale));
+      canvas.height = Math.max(1, Math.round(height * scale));
+      canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
       const jpeg = canvas.toDataURL('image/jpeg', 0.8).split(',')[1];
       stopCamera();
       await postJson('/media/frame', {{

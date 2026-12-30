@@ -34,12 +34,23 @@ let advancePreview, refreshFace;
 const tick = () => new Promise(setImmediate);
 let enabled = true;
 const hardware = scenario === 'hardware';
+const webcam = scenario === 'webcam';
+const pictures = [], frames = [];
+const track = {readyState:'live', stop(){ this.readyState='ended'; }};
+const canvas = {
+  getContext: () => ({drawImage(video,x,y,w,h) {
+    pictures.push([x,y,w,h,canvas.width,canvas.height]);
+  }}),
+  toDataURL: () => 'data:image/jpeg;base64,cGlw',
+};
 const bodyResume = scenario === 'body_resume';
 let petEnabled = true, petGeneration = 1, stateReads = 0, swaps = 0, starts = 0;
 const audioField = hardware ? 'host_audio_cues_enabled' : 'mic_enabled';
 const media = () => hardware
   ? {mic_enabled: null, mic_available: null, host_audio_cues_enabled: enabled, camera_enabled: true}
-  : {mic_enabled: enabled, camera_enabled: true};
+  : {mic_enabled: enabled, camera_enabled: true, ...(webcam && {
+      source:'webcam', source_epoch:15, camera_available:true,
+    })};
 const response = (body, status = 200) => ({ok: status === 200, status, json: async () => body});
 function element(id) {
   if (!elements.has(id)) {
@@ -59,7 +70,9 @@ function element(id) {
 vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
   document: {
     getElementById: element,
-    createElement: () => ({children: [], append(...items) { this.children.push(...items); }}),
+    createElement: tag => tag === 'canvas' ? canvas : ({
+      children: [], append(...items) { this.children.push(...items); }
+    }),
     querySelector: s => ({
       content: html.match(new RegExp(s.slice(5, -1) + ' content="([^"]+)"'))[1],
     }),
@@ -70,12 +83,20 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
     return 1;
   },
   clearInterval() { advancePreview = undefined; },
-  navigator: {language: 'en-US'},
+  navigator: {language: 'en-US', mediaDevices: {async getUserMedia(request){
+    assert.equal(request.audio,false);
+    track.readyState='live';
+    return {getTracks:()=>[track]};
+  }}},
   window: {
     setTimeout(fn, ms) { if (ms === 300) refreshFace = fn; }, addEventListener() {},
   },
   crypto: {randomUUID: () => 'fixture'},
   async fetch(url, options) {
+    if (url.endsWith('/media/frame')) {
+      frames.push(JSON.parse(options.body));
+      return response({});
+    }
     if (url.endsWith('/state')) {
       if (scenario.startsWith('status_')) {
         if (++stateReads === 1) return new Promise(() => {});
@@ -136,6 +157,25 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
 const click = id => element(id).onclick({currentTarget: element(id)});
 (async () => {
   await tick();  // First server state reached the page.
+  if (webcam) {
+    const video=element('webcamPreview');
+    video.play=async()=>{};
+    for (const [w,h,x,y] of [[1280,720,320,180],[720,1280,135,240],
+                              [640,480,320,240],[160,90,160,90]]) {
+      Object.assign(video,{videoWidth:w,videoHeight:h});
+      await element('browserCamBtn').onclick();
+      assert.deepEqual(pictures.shift(),[0,0,x,y,x,y]);
+      assert.deepEqual(frames.shift(),{source:'webcam',expected_epoch:15,jpeg_base64:'cGlw'});
+      assert.equal(track.readyState,'ended');
+    }
+    video.videoWidth=0;
+    await element('browserCamBtn').onclick();
+    assert.equal(track.readyState,'ended');
+    assert.equal(frames.length,0);
+    assert.equal(pictures.length,0);
+    console.log('dashboard checks completed');
+    return;
+  }
   if (turn) {
     element('turnInput').value = 'Change both projects';
     element('turnForm').onsubmit({preventDefault() {}});
@@ -307,6 +347,10 @@ def test_retry_keeps_the_same_camera_or_microphone_choice():
 
 def test_virtual_browser_reports_only_the_known_model_outage():
     _run_browser_scenario("backend_unavailable")
+
+
+def test_webcam_preserves_source_shape_and_stops_on_missing_dimensions():
+    _run_browser_scenario("webcam")
 
 
 def test_committed_body_swap_remains_visible_during_status_outage_and_resume_retry():
