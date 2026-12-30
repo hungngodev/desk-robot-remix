@@ -1,9 +1,11 @@
 """Real virtual pet profile, no injected pose, map, envelope or safe cells."""
 
 import asyncio
+import json
 import time
 from pathlib import Path
 
+import httpx
 import pytest
 from desk_robot import controller, runtime, spatial_runtime, virtual_desk, virtual_spatial
 from desk_robot.config import load_settings
@@ -43,17 +45,20 @@ def clock(monkeypatch):
     return clock
 
 
-async def launch(tmp_path, backend):
+def virtual_settings(tmp_path, backend):
     if backend == "mujoco":
         pytest.importorskip("mujoco")
-    settings = load_settings(
+    return load_settings(
         Path(__file__).resolve().parents[1] / "config" / "virtual-pet.toml",
         overrides={
             "memory_dir": tmp_path / "memory", "trials_file": tmp_path / "trials.csv",
             "virtual_world": backend, "pet_autostart_enabled": False,
         },
     )
-    return await Runtime.create(settings)
+
+
+async def launch(tmp_path, backend):
+    return await Runtime.create(virtual_settings(tmp_path, backend))
 
 
 @pytest.mark.parametrize("backend", ["desk", "mujoco"])
@@ -413,3 +418,59 @@ async def test_quiet_approach_refusal_is_not_completed_work(tmp_path, mixed):
         assert not rt.coordinator.jobs and not rt.coordinator.heads[ROBOT].commands
     finally:
         await rt.close()
+
+
+@pytest.mark.parametrize(("busy", "action", "draft", "expected"), [
+    (True, "speak", "I have picked up the key.", "couldn’t start"),
+    (False, "speak", "I’ve just placed the key.", "sent an approach request"),
+    (True, "silence", "I have picked up the key.", ""),
+    (True, "speak", "Which mug did you mean?", "Which mug did you mean?"),
+])
+async def test_directed_approach_reply_matches_dispatch(
+    tmp_path, monkeypatch, busy, action, draft, expected,
+):
+    from test_phase7_virtual_sessions import _set_env_tokens
+    from test_project_brain_tool_outcome import _project_app
+
+    decisions = iter([
+        {"action": "tool", "text": "", "tool_calls": [{
+            "name": "approach", "arguments": {"target": "red key", "max_steps": 1},
+        }]},
+        {"action": action, "text": draft, "tool_calls": []},
+    ])
+
+    def planner(request):
+        return httpx.Response(200, json={"message": {"content": json.dumps(next(decisions))}})
+
+    token, _ = _set_env_tokens(monkeypatch)
+    settings = virtual_settings(tmp_path, "desk")
+    turn = ("place", "Put the red key beside the mug.")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(planner)) as client:
+        async with _project_app(settings, token, client) as (rt, post, ask, _):
+            rt.pet.states[ROBOT].enabled = True
+            await post(f"/ui/api/pet/{ROBOT}/permissions", {
+                "camera_enabled": True, "motion_enabled": True,
+            })
+            await rt.pet._touch_from_body(ROBOT, rt.pet.states[ROBOT].generation)
+            if busy:
+                async with rt.coordinator.locks[ROBOT]:
+                    reply = await ask(*turn)
+            else:
+                reply = await ask(*turn)
+            row, = reply["tool_results"]
+            assert row["ok"] and row["status"] == ("refused" if busy else "queued")
+            assert row["data"]["dispatched"] is not busy
+            assert not row["verified_motion"] and not row["pickup_authorized"]
+            assert reply["action"] == action
+            if action == "silence":
+                assert not reply["text"]
+            else:
+                assert expected in reply["text"]
+            retry = await ask(*turn)
+            spoken = rt.conversation.speaker.spoken
+            assert spoken == ([(ROBOT, reply["text"])] if action == "speak" else [])
+            assert len(rt.coordinator.jobs) == (0 if busy else 1)
+            if draft != expected:
+                assert draft not in reply["text"] and draft not in retry["text"]
+                history = rt.conversation.histories.get(ROBOT, ())
+                assert all(draft not in entry["content"] for entry in history)

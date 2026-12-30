@@ -930,7 +930,8 @@ _UNVERIFIED_ACTION_PROGRESSIVE_RE = re.compile(
     re.IGNORECASE,
 )
 _UNVERIFIED_ACTION_COMPLETED_RE = re.compile(
-    r"(?:\b(?:i|we)\s+(?:just|already|successfully)?\s*|^\s*just\s+)"
+    r"(?:\b(?:i|we)(?:['’]ve|\s+have)?\s+(?:(?:just|already|successfully)\s+)?"
+    r"|^\s*just\s+)"
     r"(?:stepped|walked|rolled|drove|backed|turned|rotated|moved|navigated"
     r"|arrived|reached|docked|undocked|grabbed|gripped|grasped|picked\s+up"
     r"|lifted|lowered|put\s+down|set\s+down|placed|dropped|carried)\b",
@@ -1289,3 +1290,13 @@ def proactive_unverified_action_claim(
             continue
         return True
     return False
+
+
+def approach_status_reply(receipts: Sequence[Mapping[str, object]]) -> str:
+    """Dispatch can confirm a request, never arrival or a grasp."""
+    statuses = {row["status"] for row in receipts if row["name"] == "approach"}
+    if "queued" in statuses:
+        return "I sent an approach request. I can’t confirm movement or pickup."
+    if statuses == {"refused"}:
+        return "I couldn’t start that approach."
+    return "I can’t confirm that the approach started."

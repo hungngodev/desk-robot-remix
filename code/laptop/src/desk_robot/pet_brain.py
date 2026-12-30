@@ -26,6 +26,7 @@ from .brain_arbiter import (
     PRIORITY_HUMAN_SPEECH,
     PRIORITY_INITIATIVE,
     PRIORITY_STOP,
+    approach_status_reply,
     desk_sighting_reply,
     missing_battery_reading,
     power_claim_receipts,
@@ -3446,10 +3447,9 @@ async def run_brain_turn(
             return await _silence(state.last_initiative_suppression or "model_context_superseded")
 
         desk_label = turn_looks[0].label if len(turn_looks) == 1 and turn_looks[0] else None
-        speak_text = desk_sighting_reply(
-            decision.text.strip(), tool_summaries, desk_label=desk_label,
-        )
-        if proactive is not None and speak_text != decision.text.strip():
+        proposed = decision.text.strip() if decision.action == "speak" else ""
+        speak_text = desk_sighting_reply(proposed, tool_summaries, desk_label=desk_label)
+        if proactive is not None and speak_text != proposed:
             state.suppress_initiative("unverified_visual_claim")
             if proactive.scheduled_activity:
                 state.last_activity_decision = "defer"
@@ -3472,6 +3472,15 @@ async def run_brain_turn(
                 state.suppress_initiative(reason)
                 return await _silence(reason, action="tool")
             speak_text = project_summary
+        if proactive_unverified_action_claim(speak_text):
+            if proactive is not None:
+                state.suppress_initiative("unverified_physical_action_claim")
+                if proactive.scheduled_activity:
+                    state.last_activity_decision = "defer"
+                return await _silence("unverified_physical_action_claim")
+            if not active_turn.is_directed or "approach" not in executed_tools:
+                return await _silence("unverified_physical_action_claim")
+            speak_text = approach_status_reply(tool_summaries)
         max_chars = getattr(constraints, "max_utterance_chars", None)
         if speak_text and type(max_chars) is int and max_chars > 0:
             speak_text = speak_text[:max_chars]
@@ -3514,7 +3523,6 @@ async def run_brain_turn(
             claim_receipts = power_claim_receipts(speak_text, head_receipts)
             if claim_receipts is not None:
                 required_claims, _ = claim_receipts
-            proposed_text = speak_text
             missing = (
                 proactive is None and not required_claims
                 and missing_battery_reading(active_turn.text, speak_text, head_receipts)
@@ -3527,12 +3535,6 @@ async def run_brain_turn(
                     if proactive.scheduled_activity:
                         state.last_activity_decision = "defer"
                 return await _silence("unverified_or_contradictory_battery_claim")
-            if proactive_unverified_action_claim(proposed_text, has_verified_motion_receipt=False):
-                if proactive is not None:
-                    state.suppress_initiative("unverified_physical_action_claim")
-                    if proactive.scheduled_activity:
-                        state.last_activity_decision = "defer"
-                return await _silence("unverified_physical_action_claim")
 
         if proactive is not None:
             if not (
