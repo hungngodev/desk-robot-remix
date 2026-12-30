@@ -2537,10 +2537,10 @@ def test_location_requires_more_than_pixel_labels(text, unsupported):
 
     data = {"source": "virtual_desk", "visible_matches": ["red key"]}
     result = {"name": "look", "ok": True, "data": data}
-    reply = desk_sighting_reply(text, [result])
+    reply = desk_sighting_reply(text, [result], desk_label="red key")
     if unsupported:
         assert "red key" in reply and "can't verify" in reply
     else:
         assert reply == text
     data["source"] = "webcam"
-    assert desk_sighting_reply(text, [result]) == text
+    assert desk_sighting_reply(text, [result], desk_label="red key") == text

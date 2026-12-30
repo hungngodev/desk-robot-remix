@@ -1195,40 +1195,70 @@ def visual_search_label(focus: str) -> str:
     return _LANDMARK.split(focus, maxsplit=1)[0]
 
 
+_DESK_SIGHT = re.compile(
+    _PRESENT_SIGHT_RE.pattern + r"|\bi(?:['’]ve| have)? (?:just )?found\b", re.I,
+)
+_DESK_POSITION = re.compile(
+    rf"(?P<subject>.+?) (?:is|are)(?: visible[.!]?|(?: right)?{_LANDMARK.pattern}.+)", re.I,
+)
+_LOCATION_UNCERTAINTY = re.compile(
+    r"[.,] (?:but )?I (?:can't|cannot|can’t) (?:tell|verify|confirm) "
+    r"(?:where (?:it is|they are)|(?:its|their) (?:location|position))[.!]?$", re.I,
+)
+
+
 def _reports_desk_label(text: str, label: str) -> bool:
-    """One virtual detection can support a direct report of that object alone."""
-    sight = _PRESENT_SIGHT_RE.match(text)
-    return sight is not None and re.fullmatch(
-        rf" (?:a |an |the )?{re.escape(label)}(?: on the virtual desk)?[.!]?",
-        text[sight.end():], re.IGNORECASE,
-    ) is not None
+    """One detection supports a sighting without a relative position."""
+    report = _LOCATION_UNCERTAINTY.sub("", text)
+    subject = rf"(?:a |an |the )?{re.escape(label)}s?"
+    if sight := _DESK_SIGHT.match(report):
+        return bool(re.fullmatch(
+            rf" {subject}(?: on the virtual desk)?[.!]?", report[sight.end():], re.I,
+        ))
+    return bool(re.fullmatch(
+        rf"{subject} (?:is|are) (?:visible|on the virtual desk)[.!]?", report, re.I,
+    ))
 
 
 def desk_sighting_reply(
-    text: str, results: Sequence[Mapping[str, object]], *, desk_label: str | None = None,
+    text: str, results: Sequence[Mapping[str, object]], *, desk_label: str | None,
 ) -> str:
-    """Pixel labels alone cannot substantiate a spoken location."""
-    if desk_label and _reports_desk_label(text, desk_label):
+    """Check pixel-only statements against the turn's one verified detection."""
+    views = [
+        data for row in results if row.get("name") == "look" and row.get("ok")
+        and isinstance(data := row.get("data"), Mapping)
+        and data.get("source") == "virtual_desk" and not data.get("description")
+    ]
+    if not views:
         return text
-    if len(results) != 1 or results[0].get("name") != "look" or not results[0].get("ok"):
-        return text
-    data = results[0].get("data")
-    if (not isinstance(data, Mapping) or data.get("source") != "virtual_desk"
-            or data.get("description") or data.get("vision_model_configured")):
-        return text
-    matches = data.get("visible_matches")
-    if not isinstance(matches, list) or not matches:
-        return text
-    for label in matches:
-        # Match a direct assertion, leaving questions and reports in the pet's own words.
-        subject = rf"(?:a |an |the )?{re.escape(label)}s?"
-        assertion = (
-            rf"(?:I (?:can see|see|found|spotted) {subject}|{subject} (?:is|are))"
-            rf"(?: right)?{_LANDMARK.pattern}.+"
-        )
-        for sentence in re.split(r"(?<=[.!?])\s+", text):
-            if not sentence.endswith("?") and re.fullmatch(assertion, sentence, re.I):
-                return f"I can see a {label}. I can't verify its location relative to the landmark."
+    nouns = {
+        label.split()[-1].casefold().removesuffix("s")
+        for view in views for label in [view.get("target"), *view.get("visible_matches", [])]
+        if isinstance(label, str) and label.strip()
+    }
+    for sentence in re.split(r"(?<=[.!?])\s+", " ".join(text.split())):
+        if sentence.endswith("?") or _SOCIAL_METAPHOR_RE.match(sentence):
+            continue
+        if desk_label and _reports_desk_label(sentence, desk_label):
+            continue
+        if sight := _DESK_SIGHT.match(sentence):
+            subject = visual_search_label(sentence[sight.end():].strip())
+        elif position := _DESK_POSITION.fullmatch(sentence):
+            subject = position["subject"]
+            if subject.split()[-1].casefold().removesuffix("s") not in nouns:
+                continue
+            if not re.fullmatch(r"(?:(?:a|an|the) )?(?:[\w-]+ )?[\w-]+", subject, re.I):
+                continue
+        else:
+            continue
+        if desk_label and re.fullmatch(
+            rf"(?:a |an |the )?{re.escape(desk_label)}s?", subject, re.I,
+        ):
+            return (
+                f"I can see a {desk_label}. "
+                "I can't verify its location relative to the landmark."
+            )
+        return "I can't confirm that from this view of the virtual desk."
     return text
 
 

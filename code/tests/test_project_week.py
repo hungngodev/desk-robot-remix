@@ -231,18 +231,27 @@ async def test_idle_look_supports_only_its_observed_object(
             assert rt.conversation.speaker.spoken == expected
 
 
-@pytest.mark.parametrize(("batches", "spoken"), [
-    ([["look", "idea"]], True),
-    ([["idea", "look"]], True),
-    ([["look"], ["idea"]], True),
-    ([["idea"], ["look"]], True),
-    ([["look", "look"]], False),
-    ([["look"], ["look"]], False),
+@pytest.mark.parametrize("owner", [False, True])
+@pytest.mark.parametrize(("batches", "claim", "supported"), [
+    ([["look", "idea"]], "I see a blue key.", True),
+    ([["idea", "look"]], "I found a blue key on the virtual desk.", True),
+    ([["look"], ["idea"]], "I see a blue key.", True),
+    ([["idea"], ["look"]], "I see a blue key.", True),
+    ([["look", "look"]], "I see a blue key.", False),
+    ([["look"], ["look"]], "I see a blue key.", False),
+    ([["idea", "look"]], "I see a red key.", False),
+    ([["look", "idea"]], "The blue key is by the laptop.", False),
+    ([["look"], ["idea"]], "I found a red key on the virtual desk.", False),
+    ([["idea"], ["look"]], "I found the blue key by the lamp.", False),
+    ([["look", "idea"]], "The game is on hold.", True),
+    ([["look", "idea"]], "The blue key is on the virtual desk.", True),
+    ([["look"]], "I see a blue key, but I can't tell where it is.", True),
 ])
-async def test_idle_look_is_independent_of_tool_batching(tmp_path, monkeypatch, batches, spoken):
+async def test_desk_claims_are_independent_of_tool_batching(
+    tmp_path, monkeypatch, owner, batches, claim, supported,
+):
     token, _ = _set_env_tokens(monkeypatch)
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
-    claim = "I see a blue key."
     pending = iter(batches)
     expected = [name for batch in batches for name in batch]
     settings = load_settings(Path(__file__).parents[1] / "config/virtual-pet.toml", overrides={
@@ -250,8 +259,14 @@ async def test_idle_look_is_independent_of_tool_batching(tmp_path, monkeypatch, 
     })
 
     def model(request):
-        ctx = json.loads(json.loads(request.content)["messages"][-1]["content"])
-        prior = ctx.get("tool_results", [])
+        message = json.loads(request.content)["messages"][-1]
+        if message["role"] == "tool":
+            assert owner and message["tool_name"] == "look"
+            assert message["content"].startswith("blue key.")
+            prior = ["look"]
+        else:
+            rows = json.loads(message["content"]).get("tool_results", [])
+            prior = [r["name"] for r in rows if r["ok"]]
         if batch := next(pending, None):
             calls = []
             for name in batch:
@@ -261,14 +276,19 @@ async def test_idle_look_is_independent_of_tool_batching(tmp_path, monkeypatch, 
                 calls.append({"id": f"call_{len(prior) + len(calls)}", "function": fn})
             return httpx.Response(200, json={"message": {"tool_calls": calls}})
         # The executor groups reads before writes within a batch.
-        assert sorted(r["name"] for r in prior if r["ok"]) == sorted(expected)
-        return _invite(claim)
+        assert sorted(prior) == sorted(expected)
+        return _say(json.dumps({"action": "speak", "text": claim})) if owner else _invite(claim)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as provider:
-        async with _project_app(settings, token, provider) as (rt, post, _, _):
+        async with _project_app(settings, token, provider) as (rt, post, ask, _):
             await _set_scene(post, "red_tape_blue_keys")
-            await _opportunity(rt)
-            assert rt.conversation.speaker.spoken == ([(_ROBOT, claim)] if spoken else [])
+            if owner:
+                reply = await ask("check-view", "What do you see on the virtual desk?")
+                assert (reply["text"] == claim) is supported
+                assert rt.conversation.speaker.spoken == [(_ROBOT, reply["text"])]
+            else:
+                await _opportunity(rt)
+                assert rt.conversation.speaker.spoken == ([(_ROBOT, claim)] if supported else [])
 
 
 @pytest.mark.parametrize("backend", ["desk", "mujoco"])

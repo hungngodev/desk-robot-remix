@@ -1379,10 +1379,7 @@ def build_active_tool_registry(
                     result["boxes"] = [list(d.box) for d in detections[:8]]
                     if all(isinstance(d, Detection) and d.observed_label for d in detections[:8]):
                         result["visible_matches"] = [d.observed_label for d in detections[:8]]
-                    if state_bag and (
-                        state_bag.get("planning_projects")
-                        or (proactive is not None and proactive.scheduled_activity)
-                    ):
+                    if state_bag:
                         _, hit = select_unique_detection(
                             detections, label, vframe.width, vframe.height, 0.85,
                         )
@@ -2766,7 +2763,7 @@ async def run_brain_turn(
             )
         pending_looks: dict[str, tuple[Callable[..., bool], Callable[..., bool]]] = {}
         look_summaries: dict[int, tuple[Callable[..., bool], Callable[..., bool]]] = {}
-        idle_looks: list[_ProjectLook | None] = []
+        turn_looks: list[_ProjectLook | None] = []
         state_bag: dict[str, Any] = {
             "local_recall_permissions": local_recall_permissions,
             "visual_checks": pending_looks,
@@ -3269,10 +3266,9 @@ async def run_brain_turn(
             }
             # Speech uses one look across the turn. Project writes still require
             # the preceding batch. Count failed and ambiguous reads as attempts.
-            if proactive is not None and proactive.scheduled_activity:
-                idle_looks.extend(
-                    state_bag["completed_looks"].get(r.call_id) for r in results if r.name == "look"
-                )
+            turn_looks.extend(
+                state_bag["completed_looks"].get(r.call_id) for r in results if r.name == "look"
+            )
             candidates.clear()
             pending_looks.clear()
             if local_reply_grant is not None:
@@ -3334,10 +3330,15 @@ async def run_brain_turn(
                 state.last_activity_decision = "defer"
             return await _silence(state.last_initiative_suppression or "model_context_superseded")
 
-        desk_label = idle_looks[0].label if len(idle_looks) == 1 and idle_looks[0] else None
+        desk_label = turn_looks[0].label if len(turn_looks) == 1 and turn_looks[0] else None
         speak_text = desk_sighting_reply(
             decision.text.strip(), tool_summaries, desk_label=desk_label,
         )
+        if proactive is not None and speak_text != decision.text.strip():
+            state.suppress_initiative("unverified_visual_claim")
+            if proactive.scheduled_activity:
+                state.last_activity_decision = "defer"
+            return await _silence("unverified_visual_claim")
         if clarification and decision.action == "speak":
             speak_text = clarification
         if (
