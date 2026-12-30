@@ -243,7 +243,8 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
             "For a continuing project use op=promote_project with title, summary and "
             "next_experiment (idea_id optional). Use update_project, pause_project or "
             "retire_project with project_id for an existing one. "
-            "Only temporary ideas use save, revisit or retire."
+            "To record a virtual sighting, update_project with project_id, expected_revision "
+            "and look_call_id from an earlier look result. Only temporary ideas use save."
         ),
         "parameters": {
             "type": "object",
@@ -251,15 +252,14 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
                 "op": {
                     "type": "string",
                     "enum": [
-                        "save",
-                        "revisit",
-                        "retire",
                         "promote_project",
                         "update_project",
                         "pause_project",
                         "retire_project",
+                        "save",
+                        "revisit",
+                        "retire",
                     ],
-                    "default": "save",
                 },
                 "idea_id": {"type": ["string", "null"], "maxLength": 96},
                 "summary": {"type": ["string", "null"], "maxLength": 240},
@@ -274,6 +274,7 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
                 "project_id": {"type": ["string", "null"], "maxLength": 96},
                 "title": {"type": ["string", "null"], "maxLength": 120},
                 "last_verified_step": {"type": ["string", "null"], "maxLength": 240},
+                "look_call_id": {"type": ["string", "null"], "maxLength": 64},
                 "next_experiment": {"type": ["string", "null"], "maxLength": 240},
                 "expected_revision": {"type": ["integer", "null"], "minimum": 0},
             },
@@ -524,6 +525,10 @@ def validate_tool_arguments(
             _require_nonblank(cleaned, "intent_id", f"remind op='{op}'")
     elif name == "idea":
         op = str(cleaned.get("op") if cleaned.get("op") is not None else "save")
+        if cleaned.get("look_call_id") is not None:
+            _require_nonblank(cleaned, "look_call_id", "idea")
+            if op != "update_project" or type(cleaned.get("expected_revision")) is not int:
+                raise ValueError("A sighting requires update_project and expected_revision")
         if op == "save":
             if requests_project_creation(cleaned):
                 raise ValueError(

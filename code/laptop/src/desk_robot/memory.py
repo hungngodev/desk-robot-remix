@@ -638,6 +638,10 @@ class PetProject:
     reconsider_at: float | None
     created_at: float
     updated_at: float
+    observed_label: str | None = None
+    observed_at: float | None = None
+    observation_event_id: str | None = None
+    observation_source: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1527,6 +1531,13 @@ class MemoryStore:
                          updated_at REAL NOT NULL
                        )"""
         )
+        columns = {row[1] for row in db.execute("PRAGMA table_info(pet_projects)")}
+        for column, kind in (
+            ("observed_label", "TEXT"), ("observed_at", "REAL"),
+            ("observation_event_id", "TEXT"), ("observation_source", "TEXT"),
+        ):
+            if column not in columns:
+                db.execute(f"ALTER TABLE pet_projects ADD COLUMN {column} {kind}")
         db.execute(
             """CREATE INDEX IF NOT EXISTS pet_projects_robot_state
                        ON pet_projects(robot_id, state, updated_at DESC)"""
@@ -3854,7 +3865,11 @@ class MemoryStore:
     _PROJECT_COLUMNS = (
         "id, robot_id, revision, title, summary, last_verified_step, "
         "next_experiment, evidence_source, state, origin_idea_id, "
-        "source_event_id, reconsider_at, created_at, updated_at"
+        "source_event_id, reconsider_at, created_at, updated_at, "
+        "observed_label, observed_at, observation_event_id, observation_source"
+    )
+    _CLEAR_OBSERVATION = (
+        "observed_label=NULL, observed_at=NULL, observation_event_id=NULL, observation_source=NULL"
     )
 
     @staticmethod
@@ -3897,6 +3912,10 @@ class MemoryStore:
             reconsider_at=float(row[11]) if row[11] is not None else None,
             created_at=float(row[12]),
             updated_at=float(row[13]),
+            observed_label=row[14],
+            observed_at=row[15],
+            observation_event_id=row[16],
+            observation_source=row[17],
         )
 
     @staticmethod
@@ -4272,6 +4291,7 @@ class MemoryStore:
         state: ProjectState | None = None,
         reconsider_at: object = ...,
         source_event_id: str | None = None,
+        desk_observation: Callable[[], tuple[str, float]] | None = None,
         now: float | None = None,
     ) -> PetProject:
         self._require_robot(robot_id)
@@ -4318,7 +4338,6 @@ class MemoryStore:
         if reconsider_at is not ...:
             updates.append("reconsider_at=?")
             params.append(self._validate_optional_ts(reconsider_at, "project reconsider_at"))
-        params.extend((project_id, robot_id, expected_revision))
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
             self._require_event_write(db, source_event_id)
@@ -4334,6 +4353,22 @@ class MemoryStore:
                 raise ProjectRevisionConflict(
                     f"Project revision conflict: expected {expected_revision}, got {exists[0]}"
                 )
+            if desk_observation is not None:
+                if (not source_event_id or exists[1] != "active" or reconsider_at is not ...
+                        or any(value is not None for value in (
+                            title, summary, last_verified_step, next_experiment,
+                            evidence_source, state,
+                        ))):
+                    raise RuntimeError("project_observation_unavailable")
+                # Waiting for the writer lock may have retired the camera view or turn.
+                label, at = desk_observation()
+                updates.extend(("observed_label=?", "observed_at=?", "observation_event_id=?",
+                                "observation_source='virtual_desk'"))
+                params.extend((self._validate_brief_text(label, 96, "observed label"),
+                               self._coerce_now(at), source_event_id))
+            elif last_verified_step is not None:
+                updates.append(self._CLEAR_OBSERVATION)
+            params.extend((project_id, robot_id, expected_revision))
             cursor = db.execute(
                 f"UPDATE pet_projects SET {', '.join(updates)} "
                 "WHERE id=? AND robot_id=? AND revision=? AND state <> 'retired'",
@@ -5107,6 +5142,11 @@ class MemoryStore:
             f"DELETE FROM pet_projects WHERE robot_id=? AND source_event_id IN ({marks})",
             (robot_id, *clean_ids),
         ).rowcount
+        db.execute(
+            f"UPDATE pet_projects SET {cls._CLEAR_OBSERVATION}, revision=revision+1 "
+            f"WHERE robot_id=? AND observation_event_id IN ({marks})",
+            (robot_id, *clean_ids),
+        )
         db.execute(
             f"DELETE FROM learned_habits WHERE robot_id=? AND source_event_id IN ({marks})",
             (robot_id, *clean_ids),

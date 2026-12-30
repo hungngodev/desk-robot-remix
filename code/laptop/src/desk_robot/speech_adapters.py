@@ -598,8 +598,11 @@ class OllamaChat:
             )
             if "idea" in allowed:
                 public_policy += (
-                    " Use idea to keep a continuing project. To develop an existing one "
-                    "use update_project with its project_id and expected_revision."
+                    ' For a continuing project use idea(op="promote_project", title, summary, '
+                    'next_experiment). For a temporary thought use idea(op="save", summary) '
+                    'without a title. To revise a project use update_project with its project_id '
+                    'and expected_revision. To remember a virtual sighting, first look, then '
+                    'update_project using its look_call_id. Previous observations are history.'
                 )
             if private_activity and payload.get("tool_results"):
                 public_policy += " Use the results already obtained."
@@ -620,7 +623,7 @@ class OllamaChat:
             user_payload["observations"] = observations
         # Keep the live request and observations together after background context.
         exchange = None
-        if local and ep.api_format == "ollama":
+        if local and ep.api_format == "ollama" and not private_activity:
             exchange = _desk_look_exchange(user_payload.get("tool_results"))
             if exchange:
                 del user_payload["tool_results"]

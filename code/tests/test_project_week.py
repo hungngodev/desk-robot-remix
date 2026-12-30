@@ -136,6 +136,198 @@ def test_initiative_respects_paused_title_without_merging_distinct_requests(tmp_
     assert store.create_project(_ROBOT, "Block game").id != first.id
 
 
+async def _set_scene(post, scene="default", hide=()):
+    path = f"/ui/api/pet/{_ROBOT}/desk/action"
+    await post(path, {"action": "reset", "scene": scene})
+    for name in hide:
+        await post(path, {"action": "set_occluded", "name": name, "occluded": True})
+
+
+def _look_call():
+    return {"id": "desk_view", "function": {
+        "name": "look", "arguments": {"view": "virtual_desk", "focus": "keys"},
+    }}
+
+
+def _record_view(game, call_id):
+    return {
+        "op": "update_project", "project_id": game["id"],
+        "expected_revision": game["revision"], "look_call_id": call_id,
+    }
+
+
+@pytest.mark.parametrize("backend", ["desk", "mujoco"])
+@pytest.mark.parametrize(("scene", "hide", "expected"), [
+    ("default", ("blue keys",), "red key"),
+    ("red_tape_blue_keys", (), "blue key"),
+    ("default", (), None),
+    ("red_tape_blue_keys", ("blue keys",), None),
+])
+async def test_game_uses_only_a_unique_past_sighting_after_restart(
+    tmp_path, monkeypatch, backend, scene, hide, expected,
+):
+    if backend == "mujoco":
+        pytest.importorskip("mujoco")
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = load_settings(Path(__file__).parents[1] / "config/virtual-pet.toml", overrides={
+        "memory_dir": tmp_path / "memory", "trials_file": tmp_path / "trials.csv",
+        "virtual_world": backend,
+    })
+    receipts = []
+    prediction = {"op": "promote_project", "title": "Guessing game",
+                  "next_experiment": "I predict the next key I see will be red."}
+
+    def model(request):
+        context = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        if results := context.get("tool_results"):
+            result = results[-1]
+            receipts.append(result)
+            if result["name"] == "look":
+                game, = context["active_projects"]
+                return _native_project_calls([_record_view(game, result["call_id"])])
+            return _say('{"action":"silence"}')
+        if day == 1:
+            return _native_project_calls([prediction])
+        if day == 2:
+            assert scene == "default" or scene not in str(context)
+            return httpx.Response(200, json={"message": {"tool_calls": [_look_call()]}})
+        game, = context["active_projects"]
+        past = game.get("observation")
+        if not past:
+            return _say('{"action":"silence"}')
+        assert past["source"] == "virtual_desk" and past["historical_not_current"]
+        return _invite("I guessed right!" if past["label"] == "red key" else "Why blue?")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as client:
+        for day in (1, 2, 3):
+            async with _project_app(settings, token, client) as (rt, post, _, projects):
+                if day == 2:
+                    await _set_scene(post, scene, hide)
+                await _opportunity(rt)
+                game, = await projects()
+                assert not rt.coordinator.has_motion_authority(_ROBOT)
+                if day == 1:
+                    first = game
+                elif day == 2:
+                    assert [r["name"] for r in receipts] == ["idea", "look", "idea"]
+                    assert receipts[-1]["ok"] == bool(expected)
+                    assert game["id"] == first["id"]
+                    assert game["source_event_id"] == first["source_event_id"]
+                    assert game["next_experiment"] == prediction["next_experiment"]
+                    assert game["last_verified_step"] == ""
+                    assert game["revision"] == first["revision"] + bool(expected)
+                    assert game["observed_label"] == expected
+                else:
+                    words = {"red key": "I guessed right!", "blue key": "Why blue?"}
+                    assert rt.conversation.speaker.spoken == (
+                        [(_ROBOT, words[expected])] if expected else []
+                    )
+
+
+@pytest.mark.parametrize("change", [
+    "wrong_id", "same_batch", "correction", "pause", "forget", "view", "before_commit",
+])
+async def test_observation_never_crosses_a_changed_project_or_view(tmp_path, monkeypatch, change):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = load_settings(Path(__file__).parents[1] / "config/virtual-pet.toml", overrides={
+        "memory_dir": tmp_path / "memory", "trials_file": tmp_path / "trials.csv",
+    })
+    attempts = []
+
+    async def model(request):
+        ctx = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        if not (results := ctx.get("tool_results")):
+            game, = ctx["active_projects"]
+            batch = [_look_call()]
+            if change == "same_batch":
+                batch.append({"id": "write", "function": {
+                    "name": "idea", "arguments": _record_view(game, "desk_view"),
+                }})
+            return httpx.Response(200, json={"message": {"tool_calls": batch}})
+        if results[-1]["name"] == "idea":
+            attempts.append(results[-1]["project_result"])
+            return _say('{"action":"silence"}')
+        game, = ctx["active_projects"]
+        assert results[-1]["data"]["visible_matches"] == ["red key"]
+        if change == "view":
+            rt.virtual_media.retire_desk_view(_ROBOT)
+        elif change == "forget":
+            await post(f"{_API}/forget", {"event_ids": ["game-source"]})
+        elif change in ("pause", "correction"):
+            edit = {"state": "paused"} if change == "pause" else {"last_verified_step": "Green"}
+            await post(f"{_API}/projects/{game['id']}", {
+                "expected_revision": game["revision"], **edit,
+            })
+        return _native_project_calls([_record_view(
+            game, "unrelated" if change == "wrong_id" else results[-1]["call_id"],
+        )])
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as client,
+        _project_app(settings, token, client) as (rt, post, _, projects),
+    ):
+        rt.memory.create_project(_ROBOT, "Guessing game", source_event_id="game-source")
+        await _set_scene(post, hide=("blue keys",))
+        if change == "before_commit":
+            update = rt.memory.update_project
+
+            def revoke(*args, **kwargs):
+                attempts.append("retired_at_write")
+                rt.virtual_media.retire_desk_view(_ROBOT)
+                return update(*args, **kwargs)
+
+            monkeypatch.setattr(rt.memory, "update_project", revoke)
+        await _opportunity(rt)
+        assert not rt.conversation.speaker.spoken
+        if change == "forget":
+            assert not await projects()
+            return
+        game, = await projects()
+        assert game["observed_label"] is None
+        assert game["revision"] == (2 if change in ("pause", "correction") else 1)
+        assert game["state"] == ("paused" if change == "pause" else "active")
+        assert game["last_verified_step"] == ("Green" if change == "correction" else "")
+        if change in ("wrong_id", "same_batch"):
+            assert attempts == ["project_observation_unavailable"]
+        if change == "before_commit":
+            assert attempts[0] == "retired_at_write"
+
+
+def test_forget_observation_keeps_original_project_and_fences_delayed_write(tmp_path):
+    from desk_robot.memory import MemoryStore
+
+    store = MemoryStore(tmp_path, [_ROBOT])
+    game = store.create_project(
+        _ROBOT, "Colors", source_event_id="start", last_verified_step="Owner note",
+    )
+    seen = store.update_project(
+        _ROBOT, game.id, game.revision, source_event_id="look",
+        desk_observation=lambda: ("red key", 100.0),
+    )
+    assert seen.observation_source == "virtual_desk" and seen.observed_at == 100.0
+    assert seen.source_event_id == "start" and seen.observation_event_id == "look"
+    store.forget_linked_context(_ROBOT, event_ids=("look",))
+    store = MemoryStore(tmp_path, [_ROBOT])
+    kept = store.get_project(_ROBOT, game.id)
+    assert kept.revision == seen.revision + 1 and kept.last_verified_step == "Owner note"
+    assert kept.observed_label is kept.observed_at is kept.observation_event_id is None
+    with pytest.raises(ValueError, match="forgotten"):
+        store.update_project(
+            _ROBOT, game.id, kept.revision, source_event_id="look",
+            desk_observation=lambda: ("red key", 100.0),
+        )
+    new = store.update_project(
+        _ROBOT, game.id, kept.revision, source_event_id="fresh",
+        desk_observation=lambda: ("blue key", 101.0),
+    )
+    corrected = store.update_project(_ROBOT, game.id, new.revision, last_verified_step="Green")
+    assert corrected.observed_label is corrected.observation_event_id is None
+    store.forget_linked_context(_ROBOT, event_ids=("start",))
+    assert MemoryStore(tmp_path, [_ROBOT]).get_project(_ROBOT, game.id) is None
+
+
 def _response_kind(message):
     if message.get("tool_calls"):
         return "native_call"

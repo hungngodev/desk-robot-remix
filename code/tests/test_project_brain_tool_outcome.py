@@ -157,7 +157,9 @@ async def _project_app(settings, token, provider):
         page = (await client.get("/ui")).raise_for_status()
         csrf = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui(page.text)}
 
-        async def post(path, data, headers=auth):
+        async def post(path, data, headers=None):
+            if headers is None:
+                headers = csrf if path.startswith("/ui/") else auth
             return (await client.post(path, json=data, headers=headers)).raise_for_status().json()
 
         async def ask(event, text):

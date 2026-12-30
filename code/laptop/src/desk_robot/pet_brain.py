@@ -41,6 +41,7 @@ from .memory import (
     StandingIntent,
 )
 from .memory_worker import DIRECTED_TERMINAL_SOURCE, MemoryWriteBackpressure
+from .object_detector import select_unique_detection
 from .operations import OperationError
 from .pet_proactive import (
     NoFreshProactiveEvidence,
@@ -465,6 +466,10 @@ def _load_local_active_projects(
             "evidence_source": p.evidence_source,
             "state": p.state,
             "reconsider_at": p.reconsider_at,
+            **({"observation": {
+                "label": p.observed_label, "source": p.observation_source,
+                "observed_at": p.observed_at, "historical_not_current": True,
+            }} if p.observed_label else {}),
         }
         for p in projects[:5]
     ]
@@ -1212,6 +1217,19 @@ async def _handle_remind(
         "bystander_cue": "A reminder is saved." if saved and bystander_present else None,
     }
 
+@dataclass(frozen=True, slots=True)
+class _ProjectLook:
+    projects: frozenset[tuple[str, int]]
+    label: str
+    at: float
+    permitted: Callable[[], bool]
+
+    def read(self) -> tuple[str, float]:
+        if not self.permitted():
+            raise RuntimeError("project_observation_unavailable")
+        return self.label, self.at
+
+
 def build_active_tool_registry(
     host: Any,
     robot_id: str,
@@ -1377,6 +1395,16 @@ def build_active_tool_registry(
                     result["boxes"] = [list(d.box) for d in detections[:8]]
                     if all(isinstance(d, Detection) and d.observed_label for d in detections[:8]):
                         result["visible_matches"] = [d.observed_label for d in detections[:8]]
+                    if state_bag and state_bag.get("planning_projects"):
+                        _, hit = select_unique_detection(
+                            detections, label, vframe.width, vframe.height, 0.85,
+                        )
+                        if hit and hit.observed_label:
+                            state_bag["candidate_looks"][call.call_id] = _ProjectLook(
+                                state_bag["planning_projects"], hit.observed_label,
+                                time.time() - (time.monotonic() - vframe.received_at),
+                                state_bag["turn_permitted"],
+                            )
                 scene = host.scene
 
                 def current_image() -> bool:
@@ -1786,6 +1814,18 @@ def build_active_tool_registry(
                     source_event_id=_valid_event_id(turn.source_event_id),
                 )
                 return {"retired": True, "project_id": project_id, "state": retired.state}
+            if look_id := call.arguments.get("look_call_id"):
+                look = (state_bag or {}).get("completed_looks", {}).get(look_id)
+                if not look or (project_id, exp_rev) not in look.projects:
+                    raise RuntimeError("project_observation_unavailable")
+                observed = host.memory.update_project(
+                    robot_id, project_id, exp_rev, desk_observation=look.read,
+                    source_event_id=_valid_event_id(turn.source_event_id),
+                )
+                return {
+                    "updated": True, "project_id": observed.id, "revision": observed.revision,
+                    "state": observed.state, "observation_recorded": True,
+                }
             updated = host.memory.update_project(
                 robot_id,
                 project_id,
@@ -2742,6 +2782,7 @@ async def run_brain_turn(
         state_bag: dict[str, Any] = {
             "local_recall_permissions": local_recall_permissions,
             "visual_checks": pending_looks,
+            "candidate_looks": {},
             "session_valid": session_valid,
             "reminder_correction": correction if local_model and not evaluate_only else None,
             "correction_owner": turn_state if local_model and session_valid else None,
@@ -2856,6 +2897,9 @@ async def run_brain_turn(
                 proactive=proactive,
                 local_time_override=turn_local_time,
                 effective_behavior=(_character, _prefs, _habits, behavior_rev),
+            )
+            state_bag["planning_projects"] = frozenset(
+                (p["id"], p["revision"]) for p in context.get("active_projects", ())
             )
             if local_model and duration:
                 # Prior dialogue is not a live request after a canceled or superseded question.
@@ -3220,6 +3264,13 @@ async def run_brain_turn(
                 tool_summaries.append(entry)
             # Failed reads supplied no visual evidence. Their cancellation
             # receipts may still inform an honest answer in the next round.
+            # Only a successful read from a completed batch can support the next write.
+            candidates = state_bag["candidate_looks"]
+            state_bag["completed_looks"] = {
+                r.call_id: candidates[r.call_id] for r in results
+                if r.name == "look" and r.ok and r.call_id in candidates
+            }
+            candidates.clear()
             pending_looks.clear()
             if local_reply_grant is not None:
                 break
