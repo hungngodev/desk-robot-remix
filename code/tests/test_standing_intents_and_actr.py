@@ -949,3 +949,26 @@ def test_delayed_reminder_mutation_cannot_replace_a_newer_owner_edit(tmp_path, o
     result = action(rid, saved.id, now=103, expected_revision=newer.revision, **fields)
     assert result.revision == newer.revision + 1
     assert result.state == ("canceled" if op == "cancel" else "armed")
+
+
+@pytest.mark.parametrize("source,kind", [("virtual", "virtual"), (None, "visual")])
+def test_discovery_vocabulary_stays_with_its_camera_on_reopen(tmp_path, source, kind):
+    rid = "robot-01"
+    caption = "Visible shapes changed by the blue mug. Newly visible red key."
+    store = MemoryStore(tmp_path, [rid])
+    items = {
+        query: store.create_standing_intent(rid, kind, query, "Pack it.")
+        for query in ("red key", "red keys", "red shapes", "shapes changed", "blue key", "mug")
+    }
+    event = store.remember_observation(
+        rid, "sighting", caption, kind="object", observed_at=123, cue_source=source,
+        camera_provenance=CameraProvenance(123, 124), discovery_subject="red key",
+    )
+    expected = {"red key"}
+    if source == "virtual":
+        expected.update({"red keys", "red shapes", "shapes changed"})
+    assert {item.trigger_query for item in event.matched_intents} == expected
+    reopened = MemoryStore(tmp_path, [rid])
+    for query, item in items.items():
+        claim = reopened.claim_standing_intent(item, "attempt", source=("sighting", caption))
+        assert (claim is not None) == (query in expected), query

@@ -44,6 +44,7 @@ from .sensor_event_contract import (
     PHYSICAL_INITIATIVE_KINDS,
     SOUND_EVENT_KINDS,
     VISUAL_EVENT_KINDS,
+    visual_discovery_terms,
 )
 
 _EVENT_ID = re.compile(r"[A-Za-z0-9_-]{1,96}\Z")
@@ -141,17 +142,13 @@ def _reminder_evidence(
             kind in ("hand", "person") or _POSSESSIVE_RE.search(normalized)
             or type(discovery_subject) is not str or not discovery_subject
             or discovery_subject not in summary
-            or not intent_tokens(discovery_subject).issubset(intent_tokens(summary))
         ):
             return None
-        terms = intent_tokens(discovery_subject)
-        if source == "virtual":
-            # The simulator renders one key for its “keys” object. Keep
-            # shape-change queries while excluding unrelated caption terms.
-            terms |= intent_tokens(summary) & {"shapes", "changed"}
-            if "key" in terms:
-                terms |= {"keys"}
-        return _ReminderEvidence(frozenset(kinds), terms)
+        subject = intent_tokens(discovery_subject)
+        caption = intent_tokens(summary)
+        if not subject.issubset(caption):
+            return None
+        return _ReminderEvidence(frozenset(kinds), visual_discovery_terms(source, subject, caption))
     return _ReminderEvidence(frozenset(kinds), intent_tokens(summary))
 
 

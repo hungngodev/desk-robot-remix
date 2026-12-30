@@ -65,6 +65,16 @@ def sensor_provenance_matches(frame: object, *, virtual: bool) -> bool:
     return not isinstance(frame, dict) or (frame.get("provenance_source") == "virtual") == virtual
 
 
+def visual_discovery_terms(
+    source: str | None, subject: frozenset[str], caption: frozenset[str],
+) -> frozenset[str]:
+    """The virtual desk renders the keys object as one key and reports shape changes."""
+    if source != "virtual":
+        return subject
+    terms = subject | (caption & {"shapes", "changed"})
+    return terms | {"keys"} if "key" in subject else terms
+
+
 def is_independent_nonvisual_observation(item: dict) -> bool:
     """Classify timeline observations independent of live media consent."""
     return (
