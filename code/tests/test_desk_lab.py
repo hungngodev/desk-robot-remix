@@ -341,6 +341,91 @@ def test_floor_rays_clear_offset_payloads_during_lift(label, forward, left, yaw)
     assert not all(desk.measure_floor_safe())
 
 
+@pytest.mark.parametrize("target,label,interrupt", [
+    ("key", "red keys", False),
+    ("candy", "wrapped candy", False),
+    ("key", "red keys", True),
+])
+async def test_s11_pickup_http_retains_world_and_reports_outcome(
+    tmp_path, monkeypatch, target, label, interrupt,
+):
+    import asyncio
+
+    import httpx
+    from desk_robot.simulator import SimulatedChat, SimulatedSpeaker
+
+    pytest.importorskip("mujoco")
+    operator, tool = "o" * 40, "t" * 40
+    monkeypatch.setenv("DESK_ROBOT_API_TOKEN", operator)
+    monkeypatch.setenv("DESK_ROBOT_TOOL_TOKEN", tool)
+    settings = cli.load_settings(cli.ROOT / "config/virtual-pet.toml", overrides={
+        "memory_dir": tmp_path / "memory", "trials_file": tmp_path / "empty.csv",
+        "virtual_world": "mujoco", "pet_autostart_enabled": False,
+    })
+    robot, = settings.robots
+    owner = Runtime(settings, chat=SimulatedChat(), speaker=SimulatedSpeaker(confirm_playback=True))
+    app = create_app(settings, runtime=owner)
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1",
+    ) as client:
+        head = owner.coordinator.heads[robot.id]
+        world = head.world
+        item = world.objects[label]
+        world.objects = {label: item}
+        world.move_object(label, 380, 300)
+        start = item.x_mm, item.y_mm
+        capture = head.snapshot
+        raised = asyncio.Event()
+        samples = []
+
+        async def observe():
+            jpeg = await capture()
+            if world.held_object == label and world.jaw_lift_mm >= 10:
+                samples.append(world.clock.now_ms)
+                raised.set()
+                if interrupt:
+                    await asyncio.Event().wait()
+            return jpeg
+
+        monkeypatch.setattr(head, "snapshot", observe)
+        robot.motion_enabled = True
+        api = f"/v1/robots/{robot.id}"
+        op = {"Authorization": f"Bearer {operator}"}
+        headers = {"Authorization": f"Bearer {tool}"}
+        assert (await client.post(api + "/enable", headers=op)).status_code == 200
+        request = {"target": target}
+        if target == "key":
+            request["color"] = "red"
+        response = await client.post(api + "/pickup", headers=headers, json=request)
+        assert response.status_code == 202 and response.json()["result"] is None
+        job_id = response.json()["id"]
+        async with asyncio.timeout(20):
+            if interrupt:
+                await raised.wait()
+                at_stop = len(head.commands)
+                assert (await client.post(api + "/stop", headers=op)).status_code == 200
+            task = owner.coordinator.tasks[job_id]
+            if not task.cancelled():
+                await task
+        job = (await client.get(api + "/jobs/latest-pickup", headers=headers)).json()
+        assert job["id"] == job_id
+        assert head.world is world and world.objects[label] is item
+        assert not world.armed
+        if interrupt:
+            assert job["state"] == "cancelled" and job["result"] is None
+            assert not any(cmd.startswith(("drive ", "lift ", "grip "))
+                           for cmd in head.commands[at_stop:])
+            assert world.held_object == label
+        else:
+            assert job["state"] == "succeeded", job["error"]
+            assert job["result"]["placed_visually_verified"]
+            assert not job["result"]["physical_acceptance_pass"]
+            assert len(samples) >= 2 and samples[-1] - samples[0] >= 3000
+            assert world.held_object is None
+            # The pickup contract verifies a return in place, never a delivery.
+            assert (item.x_mm, item.y_mm) == start
+
+
 def _interactive_pickup(tmp_path, monkeypatch, backend):
     import asyncio
     from types import SimpleNamespace
