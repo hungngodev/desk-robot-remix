@@ -413,18 +413,23 @@ async def test_interactive_profile_observes_lift_and_replacement(
         await app.close()
 
 
-@pytest.mark.parametrize(("x_mm", "yaw_mrad"), [(381, -3012), (380, -408)])
-async def test_pickup_keeps_rotated_key_in_view_through_lift(tmp_path, monkeypatch, x_mm, yaw_mrad):
+@pytest.mark.parametrize("target,label,x,y,yaw", [
+    ("key", "red keys", 381, 300, -3012),
+    ("key", "red keys", 380, 300, -408),
+    ("candy", "wrapped candy", 380.300, 301.491, -2040),
+])
+async def test_pickup_keeps_rotated_target_in_view_through_lift(
+    tmp_path, monkeypatch, target, label, x, y, yaw,
+):
     pet, head, app = _interactive_pickup(tmp_path, monkeypatch, "mujoco")
     try:
         world = head.world
-        key = world.objects["red keys"]
-        world.objects = {"red keys": key}
-        world.move_object(key.name, x_mm, 300)
-        key.yaw_mrad = yaw_mrad
+        world.objects = {label: world.objects[label]}
+        world.move_object(label, x, y)
+        world.objects[label].yaw_mrad = yaw
         pet.motion_enabled = True
         await app.operator_arm(pet.id)
-        job = app.pickup(pet.id, "key")
+        job = app.pickup(pet.id, target)
         await app.tasks[job.id]
         assert "lift 110" in head.commands
         assert job.state == "succeeded", job.error
@@ -684,7 +689,9 @@ async def test_mujoco_blue_block_is_not_candy_even_with_a_partly_hidden_edge(for
 
 @pytest.mark.parametrize("target,shape,color,rgb,forward,left,yaw", [
     ("key", "block", "blue", (25, 55, 235), 80, 0, 0),
+    ("candy", "tape", "yellow", (240, 210, 25), 72, -2, 2097),
     ("candy", "block", "blue", (25, 55, 235), 80, 0, 0),
+    ("candy", "key", "red", (235, 25, 25), 79.664, 0.069, 2034),
     ("candy", "key", "blue", (25, 55, 235), 77, 8, 1191),
     ("candy", "key", "green", (25, 185, 30), 78, -14, -736),
     ("key", "candy", "yellow", (240, 210, 25), 77, 6, 2940),
@@ -710,7 +717,7 @@ async def test_mujoco_occluded_distractor_cannot_start_pickup(
 
 
 @pytest.mark.parametrize("yaw,forward,left", [
-    (785, 150, 35), (1450, 145, 0), (-1571, 165, -28), (1720, 175, 42),
+    (9, 79.617, 1.781), (785, 150, 35), (1450, 145, 0), (-1571, 165, -28), (1720, 175, 42),
 ])
 async def test_mujoco_off_axis_key_has_one_unambiguous_label(yaw, forward, left):
     pytest.importorskip("mujoco")

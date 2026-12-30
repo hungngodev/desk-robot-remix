@@ -1177,22 +1177,24 @@ def _taper(profile: np.ndarray) -> float:
     return float(profile[quarter:-quarter].mean() - ends)
 
 
+def _spans_body(rows: np.ndarray, columns: np.ndarray) -> bool:
+    return rows.max() >= columns.size - 2 or columns.max() >= rows.size - 2
+
+
 def _classify_blob(
-    mask: np.ndarray, x0: int, y0: int, x1: int, y1: int, area: int,
+    blob: np.ndarray, area: int, left: float, top: float, height: int,
 ) -> ObjectShape | None:
-    bw, bh = x1 - x0, y1 - y0
+    bh, bw = blob.shape
     if min(bw, bh) < 4:
         return None  # Too narrow to resolve a middle and two ends.
     aspect = bw / bh
-    blob = mask[y0:y1, x0:x1]
 
     # Project the center ray using the fixed onboard camera. The flat
     # diamond has radius 15 mm (20 * .75), the lab octahedron 14 mm.
     # Bracket their apparent diameters using the inscribed sphere at
     # desk height and the larger outer radius at full lift.
-    height = mask.shape[0]
     focal = height / (2 * math.tan(math.radians(PET_CAMERA_FOV_Y / 2)))
-    center_y = (y0 + y1 - height) / 2
+    center_y = top + bh / 2
     down = focal * math.sin(PET_CAMERA_PITCH) + center_y * math.cos(PET_CAMERA_PITCH)
     if down <= 0:
         return None
@@ -1212,12 +1214,14 @@ def _classify_blob(
     if min(row_support, column_support) > max_wrapper_px:
         return "block"
 
-    # A roll has a central void with a rim on both sides. An occluded
-    # key can leave one end of this row completely empty.
-    interior = blob[bh // 3:bh - bh // 3, bw // 3:bw - bw // 3]
+    # A gap between teeth is open on one side. A roll has a rim
+    # above and below the void as well as to its left and right.
+    middle = blob[:, bw // 3:bw - bw // 3]
+    interior = middle[bh // 3:bh - bh // 3]
     center_row = blob[bh // 2]
     if (not center_row[bw // 2] and interior.mean() < 0.5
-            and center_row[:bw // 2].any() and center_row[bw // 2:].any()):
+            and center_row[:bw // 2].any() and center_row[bw // 2:].any()
+            and (middle[:bh // 2].any(axis=0) & middle[bh // 2:].any(axis=0)).any()):
         return "tape"
 
     # A diamond widens in the middle. A shaft between a ring and teeth
@@ -1230,12 +1234,11 @@ def _classify_blob(
         return "key"
     # A tilted key can taper like a wrapper but has its widest section
     # off center. A tape roll can lose its visible hole when seen edge-on.
-    spans_body = row_support >= bw - 2 or column_support >= bh - 2
-    if (not elongated and spans_body and interior.all() and taper > 1
+    if (not elongated and _spans_body(rows, columns) and interior.all() and taper > 1
             and min(bw, bh) + 2 >= min_wrapper_px and max(bw, bh) <= max_wrapper_px):
         # A convex wrapper has no narrow neck between two wider ends.
         neck = np.minimum(np.maximum.accumulate(rows), np.maximum.accumulate(rows[::-1])[::-1])
-        if (bw + 2 < min_width_px or _taper(rows) <= 1
+        if (row_support + 2 < min_width_px or _taper(rows) <= 1
                 or max(bw, bh) > math.sqrt(3) * min(bw, bh)
                 or (neck - rows).max() > max(2, row_support / 4)
                 or center_row.sum() < 0.8 * row_support
@@ -1244,7 +1247,7 @@ def _classify_blob(
         return "candy"
     if area / (bw * bh) >= 0.78 and 0.75 <= aspect <= 1.33:
         return "block"
-    if _has_key_profile(blob, x0 - mask.shape[1] / 2, y0 - height / 2, focal):
+    if _has_key_profile(blob, left, top, focal):
         return "key"
     return None
 
@@ -1327,7 +1330,18 @@ class HonestDeskVision:
             for i, (x0, y0, x1, y1, area) in enumerate(blobs):
                 if x0 == 0 or y0 == 0 or x1 == mask.shape[1] or y1 == mask.shape[0]:
                     continue  # A clipped block can look like a key.
-                detected_shape = _classify_blob(mask, x0, y0, x1, y1, area)
+                blob = mask[y0:y1, x0:x1]
+                height, width = mask.shape
+                origin = x0 - width / 2, y0 - height / 2
+                detected_shape = _classify_blob(blob, area, *origin, height)
+                if (detected_shape is None and cname == "yellow"
+                        and _spans_body(blob.sum(axis=1), blob.sum(axis=0))):
+                    # A dark facet can split the wrapper. Recover its hue only
+                    # inside the measured outline, keeping the aiming point fixed.
+                    red, green, blue = np.moveaxis(pixels[y0:y1, x0:x1].astype(np.int16), 2, 0)
+                    shaded = (blue <= bhi) & (red - blue >= rlo - bhi) & (green - blue >= glo - bhi)
+                    if _classify_blob(shaded, int(shaded.sum()), *origin, height) == "candy":
+                        detected_shape = "candy"
                 if detected_shape is None or _touches_vertical_edge(pixels, x0, y0, x1, y1):
                     continue
                 # A jaw or post can split a key. Its bow alone resembles
