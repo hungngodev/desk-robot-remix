@@ -15,7 +15,6 @@ import tempfile
 from pathlib import Path
 
 from pytest import MonkeyPatch
-from test_desk_lab import _interactive_pickup
 
 OBJECTS = {"key": "red keys", "candy": "wrapped candy"}
 FIELDS = (
@@ -25,6 +24,8 @@ FIELDS = (
 
 
 async def attempt(kind, request, dx, dy, yaw):
+    from test_desk_lab import _interactive_pickup
+
     with tempfile.TemporaryDirectory() as tmp, MonkeyPatch.context() as patch:
         pet, head, app = _interactive_pickup(Path(tmp), patch, "mujoco")
         try:
@@ -62,6 +63,8 @@ async def attempt(kind, request, dx, dy, yaw):
             drift = math.dist(start, (obj.x_mm, obj.y_mm))
             assert commands[-1] == "halt" and not any(world.motor) and not world.armed
             assert first is not None and not world.held_object
+            if kind != request:
+                assert not any(c.startswith(("drive ", "grip ", "lift ")) for c in commands)
             if job.state == "succeeded":
                 assert kind == request and closed and gap >= 3000
                 assert result["placed_visually_verified"] and not result["physical_acceptance_pass"]
@@ -84,16 +87,21 @@ async def attempt(kind, request, dx, dy, yaw):
             await app.close()
 
 
-async def main():
-    output = csv.writer(sys.stdout, lineterminator="\n")
-    output.writerow(FIELDS)
+async def replay():
     for seed in range(1822701, 1822717):
         rng = random.Random(seed)
         pose = rng.uniform(79, 81), rng.uniform(-6, 6), rng.randint(-3141, 3141)
         for kind in OBJECTS:
             for request in OBJECTS:
                 values = await attempt(kind, request, *pose)
-                output.writerow((seed, kind, request, *pose, *values))
+                yield (seed, kind, request, *pose, *values)
+
+
+async def main():
+    output = csv.writer(sys.stdout, lineterminator="\n")
+    output.writerow(FIELDS)
+    async for row in replay():
+        output.writerow(row)
 
 
 if __name__ == "__main__":

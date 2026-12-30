@@ -149,6 +149,7 @@ def test_runtime_only_ci_imports_exact_source_inventory(tmp_path, fault):
 
 # These standalone commands explicitly use an extra, not the wheel's base runtime.
 _SCRIPT_EXTRAS = {
+    "train_lab_pickup.py": ("lab", "opencv-python"),
     "calibrate_dock_camera.py": ("vision", "opencv-python"),
     "generate_dock_tag.py": ("vision", "opencv-python"),
     "serial_bench.py": ("room", "pyserial"),

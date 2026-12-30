@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import math
+from functools import cache
+from importlib.resources import files
 from io import BytesIO
 from threading import local
 from xml.etree.ElementTree import Element, SubElement, tostring
 
+import numpy as np
 from PIL import Image
 
 from .virtual_desk import (
@@ -278,3 +282,33 @@ class LabDesk(VirtualDeskWorld):
         out = BytesIO()
         Image.fromarray(frame).save(out, "JPEG", quality=95)
         return out.getvalue()
+
+
+def pickup_features(jpeg: bytes, box: tuple[float, float, float, float]) -> np.ndarray:
+    """Preserve aspect and include the occluding edges around a proposed grasp."""
+    import cv2
+
+    x0, y0, x1, y1 = box
+    side = round(max(x1 - x0, y1 - y0) * 4 / 3)
+    center = ((x0 + x1 - 1) / 2, (y0 + y1 - 1) / 2)
+    with Image.open(BytesIO(jpeg)) as frame:
+        chip = cv2.getRectSubPix(np.asarray(frame.convert("RGB")), (side, side), center)
+    gray = cv2.cvtColor(chip, cv2.COLOR_RGB2GRAY)
+    patch = cv2.resize(gray, (32, 32), interpolation=cv2.INTER_AREA)
+    hog = cv2.HOGDescriptor((32, 32), (16, 16), (8, 8), (8, 8), 9)
+    features = hog.compute(patch).ravel()
+    return features / max(np.linalg.norm(features), 1e-12)
+
+
+@cache
+def _pickup_models() -> dict[str, list[float]]:
+    return json.loads(files(__package__).joinpath("lab_pickup.json").read_text(encoding="utf-8"))
+
+
+def confirm_lab_pickup(jpeg: bytes, box: tuple[float, float, float, float], query: str) -> bool:
+    """Score the first grounded view only. A raised target has different geometry."""
+    model = _pickup_models().get(query.split()[-1])
+    if model is None:
+        return False
+    bias, *weights = model
+    return bool(pickup_features(jpeg, box) @ np.asarray(weights, dtype=np.float32) + bias > 0)

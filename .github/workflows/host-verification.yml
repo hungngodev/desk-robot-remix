@@ -258,8 +258,7 @@ jobs:
         working-directory: code
         run: uv run --no-sync ruff check laptop/src laptop/server/overlay laptop/server/*.py tests scripts firmware/head/*.py firmware/head/tests
 
-      - &install_opencv
-        name: Install pinned headless OpenCV for dock geometry tests
+      - name: Install pinned headless OpenCV for dock geometry tests
         working-directory: code
         shell: bash
         run: |
@@ -316,11 +315,10 @@ jobs:
       - name: Install headless renderer and circuit simulator
         run: |
           sudo apt-get update -o Acquire::Retries=3
-          sudo apt-get install -y --no-install-recommends ngspice libegl1 libegl-mesa0 libgl1-mesa-dri
+          sudo apt-get install -y --no-install-recommends ngspice libegl1 libegl-mesa0 libgl1-mesa-dri libgl1
       - name: Install locked lab dependencies
         working-directory: code
         run: uv sync --extra dev --extra lab --python 3.11 --locked
-      - *install_opencv
       - name: Verify rendered observations, coordinator jobs and power models
         working-directory: code
         env:

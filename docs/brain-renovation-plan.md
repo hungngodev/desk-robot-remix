@@ -220,16 +220,25 @@ Only promote a library after confirming weight and code terms, compatibility, me
 |---|---:|---:|---|
 | Earlier 20 poses per target | 6/20 | 13/20 | Used during development. Compare to 6/20 and 9/20 at `214bbcf28` with the old half-second hold and visible debug rays. |
 | Second 16 per target | 3/16 | 11/16 | The first failure exposed a key tip that caused steering on a candy request. This case is now a regression test. |
-| New 16 per target | 3/16 | 7/16 | One key received an incorrect candy label. Its projected position was outside the work area. No wrong-category drive or closure. |
+| New 16 per target | 3/16 | 7/16 | All 32 opposite requests stopped before any drive, grip or lift command. |
 
 [Per-case results](records/rotated-pickup.csv) cover seeds 1822701–1822716.
 Each seed sets the forward distance, lateral offset and yaw for both objects.
 Each pose is replayed with the matching request and the opposite request.
-None of the 32 wrong requests caused a drive or jaw closure. In one of them
-(seed 1822711), the detector mistook a key for candy. The work area check
-stopped that attempt. The other 31 lost or rejected the target.
-Thirteen keys went missing
-before alignment. Three candies were lost initially and six during alignment.
+The lab test checks each previously successful object and seed. The first
+detector still labels a key as candy at seed 1822711. Independent image
+evidence now rejects it before positioning the jaws. Thirteen keys went
+missing before alignment. Three candies were lost initially and six during
+alignment.
+
+The MuJoCo precheck uses OpenCV gradients from a square crop including the
+edges around the object. Two linear SVMs corroborate initial key and candy
+proposals. Tracking during lift still requires fresh views and consistent
+appearance. The [trainer](../code/scripts/train_lab_pickup.py) renders 4,096
+synthetic views from two separate seeds, including occluding posts. It
+writes the [coefficients](../code/laptop/src/desk_robot/lab_pickup.json)
+to stdout. No scene coordinates or ground-truth labels enter the prediction.
+These classifiers have no real-camera qualification and run only in the lab.
 
 At [87eb251eb](https://github.com/hungngodev/desk-robot-remix/commit/87eb251eb94cde53578ff50e404c4c29874ef92b)
 the original 128-job archive included extra clear and occluded trials.
@@ -522,10 +531,12 @@ When resuming the local candidate, use the saved 45-head comparison. The followi
 
 Work in an isolated checkout. Fetch the parent and each selected PR head. Compare the full object ID to the reviewed revision before using it. For a stack, merge in parent-first order and retain the result's tree ID. The all-head trial used ascending PR number. The 16-head and 18-head trials used the exact order above. The shared skip was the reboot case for a legacy side-range source without a boot ID. It does not cover a modern reboot. Verify that path with the current hardware-format fixture. If a head moved, label a new run. Each failure row should identify the command, inputs and clocks, first divergent result, owner, fix commit and remaining qualification.
 
-From `code/`, with the pinned upstream copies available, run the following in the selected checkout.
+From `code/`, install ngspice and a C++17 compiler for the lab. Run these checks with the pinned upstream copies available. The lab receipt requires a clean tracked tree and no skipped cases. A matching circuit simulation can still show insufficient voltage margin.
 
 ```sh
 uv sync --extra dev --extra lab --python 3.11 --locked
+lab_dir=$(mktemp -d)
+uv run --no-sync python scripts/verify_system.py --suite lab --report "$(cd "$lab_dir" && pwd -P)/lab.json"
 uv run --no-sync ruff check laptop/src laptop/server/overlay laptop/server/*.py tests scripts firmware/head/*.py firmware/head/tests
 uv run --no-sync pytest -q -ra tests firmware/head/tests
 uv run --no-sync python scripts/pip_cart.py | diff -u ../docs/hardware/pip-cart.md -

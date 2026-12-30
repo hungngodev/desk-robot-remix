@@ -136,7 +136,7 @@ class Runtime:
 
         from .desk_lab import LabDesk
 
-        if find_spec("mujoco") is None:
+        if find_spec("mujoco") is None or find_spec("cv2") is None:
             raise ValueError(
                 "For the 3D desk run uv sync --extra dev --extra lab --python 3.11 --locked"
             )

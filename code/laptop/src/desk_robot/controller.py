@@ -2554,6 +2554,13 @@ class Coordinator:
         _, detection = select_unique_detection(
             results, target, c.image_width, c.image_height, c.min_confidence,
         )
+        if (detection is not None and after == float("-inf")
+                and self.settings.mode == "simulation" and self.settings.virtual_interactive
+                and self.settings.virtual_world == "mujoco"):
+            from .desk_lab import confirm_lab_pickup
+
+            if not confirm_lab_pickup(jpeg, detection.box, target):
+                detection = None
         if detection is None:
             raise OperationError("Lost or ambiguous target; stop and request operator intervention")
         return detection, jpeg_received_at
@@ -2641,7 +2648,7 @@ class Coordinator:
         body = await self._health_for_job(job)
         self._require_camera_motion_grant(camera_grant)
         guarded = not self._directional_clearance_ready(job.robot_id, body)
-        if guarded or color is not None:
+        if interactive or guarded or color is not None:
             precheck, _ = await observe()
             pre_point = tracked_ground(precheck)
             if not c.within(pre_point):

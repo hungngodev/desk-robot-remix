@@ -1,6 +1,7 @@
 """A sensor should observe the same geometry as Pip's on-board camera."""
 
 import base64
+import csv
 import math
 import sys
 from io import BytesIO
@@ -179,8 +180,9 @@ def test_camera_preview_is_local_and_does_not_change_capture(tmp_path, monkeypat
         assert not settings.camera_enabled
 
 
-def test_launch_reports_missing_lab_before_creating_credentials(tmp_path, monkeypatch):
-    monkeypatch.setitem(sys.modules, "mujoco", None)
+@pytest.mark.parametrize("missing", ["mujoco", "cv2"])
+def test_launch_reports_missing_lab_before_creating_credentials(tmp_path, monkeypatch, missing):
+    monkeypatch.setitem(sys.modules, missing, None)
     args = cli._build_parser().parse_args(["launch", "--world", "mujoco", "--check-only"])
     profile = cli.load_settings(cli.ROOT / "config/virtual-pet.toml")
     with pytest.raises(ValueError, match="--extra lab"):
@@ -747,6 +749,7 @@ async def test_mujoco_blue_block_is_not_candy_even_with_a_partly_hidden_edge(for
         assert not await vision.detect(jpeg, "candy")
 
 
+@pytest.mark.parametrize("use_color", [False, True])
 @pytest.mark.parametrize("target,shape,color,rgb,forward,left,yaw", [
     ("key", "block", "blue", (25, 55, 235), 80, 0, 0),
     ("candy", "tape", "yellow", (240, 210, 25), 72, -2, 2097),
@@ -755,9 +758,18 @@ async def test_mujoco_blue_block_is_not_candy_even_with_a_partly_hidden_edge(for
     ("candy", "key", "blue", (25, 55, 235), 77, 8, 1191),
     ("candy", "key", "green", (25, 185, 30), 78, -14, -736),
     ("key", "candy", "yellow", (240, 210, 25), 77, 6, 2940),
+    ("candy", "key", "red", (235, 25, 25), 70, -9, -1263),
+    ("key", "tape", "red", (235, 25, 25), 69, 1, 2952),
+    ("key", "tape", "red", (235, 25, 25), 74, -6, -2922),
+    ("key", "tape", "red", (235, 25, 25), 73, 4, 523),
+    ("candy", "key", "red", (235, 25, 25), 70, -7, -1106),
+    ("candy", "key", "red", (235, 25, 25), 71, 10, -2127),
+    ("candy", "key", "green", (25, 185, 30), 71, -8, -1407),
+    ("candy", "tape", "yellow", (240, 210, 25), 67, 3, -918),
+    ("key", "tape", "green", (25, 185, 30), 69, -5, -2891),
 ])
 async def test_mujoco_occluded_distractor_cannot_start_pickup(
-    tmp_path, monkeypatch, target, shape, color, rgb, forward, left, yaw,
+    tmp_path, monkeypatch, target, shape, color, rgb, forward, left, yaw, use_color,
 ):
     pet, head, app = _interactive_pickup(tmp_path, monkeypatch, "mujoco")
     world = head.world
@@ -767,7 +779,7 @@ async def test_mujoco_occluded_distractor_cannot_start_pickup(
     try:
         pet.motion_enabled = True
         await app.operator_arm(pet.id)
-        job = app.pickup(pet.id, target, color=color)
+        job = app.pickup(pet.id, target, color=color if use_color else None)
         await app.tasks[job.id]
         assert job.state == "failed" and "ambiguous" in job.error
         assert not any(cmd.startswith(("drive ", "grip ", "lift ")) for cmd in head.commands)
@@ -877,3 +889,17 @@ async def test_shadow_or_split_silhouette_cannot_start_wrong_grip(
             assert not any(cmd.startswith(("drive ", "grip ", "lift ")) for cmd in head.commands)
     finally:
         await app.close()
+
+
+async def test_rotated_pickup_replay_preserves_successful_returns():
+    pytest.importorskip("mujoco")
+    from replay_rotated_pickup import FIELDS, replay
+
+    rows = [dict(zip(FIELDS, row, strict=True)) async for row in replay()]
+    assert len(rows) == 64
+    placed = {(str(r["seed"]), r["object"]) for r in rows if r["outcome"] == "placed"}
+    with (cli.ROOT.parent / "docs/records/rotated-pickup.csv").open(newline="") as archive:
+        baseline = {(r["seed"], r["object"]) for r in csv.DictReader(archive)
+                    if r["outcome"] == "placed"}
+    assert {kind for _, kind in baseline} == {"key", "candy"}
+    assert baseline <= placed, baseline - placed
