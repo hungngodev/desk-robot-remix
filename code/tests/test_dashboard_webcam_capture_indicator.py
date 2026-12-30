@@ -60,6 +60,7 @@ function rpc(url, opts={}, owner="primary") {
       textContent:'', innerHTML:'',value:'',style:{},disabled:false,hidden:false,
       setAttribute(){},addEventListener(n,h){this['on'+n]=h},
       prepend(div){if(id==='log') logs.push(div.children[1])},
+      videoWidth:40,videoHeight:30,
       play(){return new Promise(resolve=>releaseVideo=resolve)},
     });
     return elements.get(id);
@@ -123,6 +124,7 @@ function rpc(url, opts={}, owner="primary") {
     return {whileLive,afterClose};
   };
   const first=await capture();
+  assert.equal(uploads,1,'initial permitted capture must upload');
   assert.equal(tracks[0].readyState,'ended');
   // A second real owner changes permission out and back while this page
   // still has an old capture. The next actual state poll must retire it.

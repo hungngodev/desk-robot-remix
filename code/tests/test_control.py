@@ -817,7 +817,7 @@ async def test_authenticated_human_preempts_running_exploration_without_rearming
     ],
 )
 async def test_exploration_rechecks_motion_authority_after_health_io(
-    settings, pulse, fence, message,
+    settings, pulse, fence, message, simulated_motion_clock,
 ):
     c, head = make(settings)
     started, resume = asyncio.Event(), asyncio.Event()
@@ -2889,7 +2889,7 @@ async def test_motion_disabled_before_manual_dispatch(settings, stage):
 
 
 @pytest.fixture
-async def tactile_pickup_clock(monkeypatch):
+async def simulated_motion_clock(monkeypatch):
     """Keep the controller, tactile ADC and simulated WROOM on one replay clock."""
     from desk_robot import controller, grasp_feedback, operations, simulator
     from desk_robot.virtual_desk import VirtualDeskClock
@@ -2928,7 +2928,7 @@ async def tactile_pickup_clock(monkeypatch):
 
 @pytest.mark.parametrize("release_frozen,dropped", [(False, False), (True, False), (False, True)])
 async def test_tactile_pickup_fleet_owner_covers_contact_release_and_halt(
-    settings, tmp_path, release_frozen, dropped, tactile_pickup_clock,
+    settings, tmp_path, release_frozen, dropped, simulated_motion_clock,
 ):
     """Replay real Mac grasp code with synthetic WROOM and live-frame receipts."""
     import json
@@ -2951,7 +2951,7 @@ async def test_tactile_pickup_fleet_owner_covers_contact_release_and_halt(
     head.position = [100.0, 120.0]
     peer = HardwareStatusHead("robot-02")
     c.heads.update({"robot-01": head, "robot-02": peer})
-    clock = tactile_pickup_clock
+    clock = simulated_motion_clock
     loop = asyncio.get_running_loop()
     contact_pending = loop.create_future()
     allow_contact = asyncio.Event()

@@ -31,6 +31,7 @@ function element(id) {
     textContent: id === 'micBtn' ? 'Mac mic' : '', innerHTML:'', value:'', style:{}, disabled:false,
     setAttribute(){}, addEventListener(n,h){this['on'+n]=h},
     prepend(div){if(id==='log')logs.push(div.children[1])},
+    videoWidth:640,videoHeight:480,
     play(){return new Promise(resolve=>finishVideo=resolve)},
   });
   return elements.get(id);
