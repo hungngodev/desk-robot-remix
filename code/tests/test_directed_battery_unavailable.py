@@ -25,6 +25,23 @@ from test_aux_quantity_freshness import API, RID, answer, clock_ages, tool_call
 from test_phase7_virtual_sessions import _csrf_from_ui, _make_settings, _open_app, _set_env_tokens
 
 
+@pytest.fixture
+def advance_sample_time(monkeypatch):
+    """Keep the real instrument ages. Advance only receipt time at explicit boundaries."""
+    clock = SimpleNamespace(awake=time.monotonic(), continuous=pet_module.continuous_monotonic())
+    test_time = SimpleNamespace(monotonic=lambda: clock.awake, time=time.time)
+    for module in (pet_module, brain_module, media_module):
+        monkeypatch.setattr(module, "time", test_time)
+    for module in (pet_module, brain_module):
+        monkeypatch.setattr(module, "continuous_monotonic", lambda: clock.continuous)
+
+    def advance(seconds):
+        clock.awake += seconds
+        clock.continuous += seconds
+
+    return advance
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -45,7 +62,9 @@ from test_phase7_virtual_sessions import _csrf_from_ui, _make_settings, _open_ap
         "replacement-current",
     ],
 )
-async def test_actual_directed_battery_expiry_reply(tmp_path, monkeypatch, case):
+async def test_actual_directed_battery_expiry_reply(
+    tmp_path, monkeypatch, case, advance_sample_time,
+):
     op, _ = _set_env_tokens(monkeypatch)
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
     cfg = _make_settings(tmp_path)
@@ -62,17 +81,6 @@ async def test_actual_directed_battery_expiry_reply(tmp_path, monkeypatch, case)
     }.get(case, "The battery is at 82 percent.")
     new_text, new_reply = "Tell me about the window.", "The window lets light in."
     entered, release = asyncio.Event(), asyncio.Event()
-    clock = SimpleNamespace(awake=time.monotonic(), continuous=pet_module.continuous_monotonic())
-    test_time = SimpleNamespace(monotonic=lambda: clock.awake, time=time.time)
-    for module in (pet_module, brain_module, media_module):
-        monkeypatch.setattr(module, "time", test_time)
-    for module in (pet_module, brain_module):
-        monkeypatch.setattr(module, "continuous_monotonic", lambda: clock.continuous)
-
-    def advance():
-        clock.awake += 0.56
-        clock.continuous += 0.56
-
     replacements = case in {"source-replaced", "replacement-current"}
     raw, receipts, calls, synths, clips, acks = [], [], [], [], [], []
     emitted_at = []
@@ -182,7 +190,7 @@ async def test_actual_directed_battery_expiry_reply(tmp_path, monkeypatch, case)
             async def held_face(event):
                 result = await real_face(event)
                 if event == "mood:thinking":
-                    advance()
+                    advance_sample_time(0.56)
                 return result
 
             monkeypatch.setattr(head, "face_event", held_face)
@@ -240,7 +248,7 @@ async def test_actual_directed_battery_expiry_reply(tmp_path, monkeypatch, case)
                 assert newer["text"] == new_reply
             current = case in {"current-number", "face-expired", "replacement-current"}
             if not current:
-                advance()
+                advance_sample_time(0.56)
             release.set()
             result = (await asyncio.wait_for(pending, 3)).raise_for_status().json()
             assert len(raw) == (2 if replacements else 1)
@@ -420,7 +428,9 @@ async def test_battery_limitation_reprojects_independent_original_aux_after_term
         "stop-during-limitation",
     ],
 )
-async def test_directed_battery_expiry_at_native_wav_boundary(tmp_path, monkeypatch, case):
+async def test_directed_battery_expiry_at_native_wav_boundary(
+    tmp_path, monkeypatch, case, advance_sample_time,
+):
     """One truthful local replacement only after proof that no original PCM was taken."""
     op, _ = _set_env_tokens(monkeypatch)
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
@@ -429,8 +439,9 @@ async def test_directed_battery_expiry_at_native_wav_boundary(tmp_path, monkeypa
     cfg.camera_enabled = False
     number = "The battery is at 82 percent."
     limitation = "No current battery reading."
-    entered, release = asyncio.Event(), asyncio.Event()
-    limitation_entered, limitation_release = asyncio.Event(), asyncio.Event()
+    loop = asyncio.get_running_loop()
+    first_synthesis, limitation_synthesis = loop.create_future(), loop.create_future()
+    release, limitation_release = asyncio.Event(), asyncio.Event()
     clip_events = asyncio.Queue()
     reads, receipts, model_calls, synths, transfers = [], [], [], [], []
     # Distinct inert WAV markers prove which actual PCM was handed to MacVoice,
@@ -454,14 +465,15 @@ async def test_directed_battery_expiry_at_native_wav_boundary(tmp_path, monkeypa
             assert wording in wav_by_text
             utterance = rt.conversation.speaker.last_playback_receipt_for(RID).utterance_id
             synths.append((wording, ages()[0], utterance))
+            if not first_synthesis.done():
+                first_synthesis.set_result(wording)
             if wording == number:
-                entered.set()
                 if case not in {"fast", "already-taken-negative", "generic-tts404-fast"}:
                     await release.wait()
                 if case in {"generic-tts404-late", "generic-tts404-fast"}:
                     return httpx.Response(404)
             else:
-                limitation_entered.set()
+                limitation_synthesis.set_result(wording)
                 if case == "stop-during-limitation":
                     await limitation_release.wait()
                 if case == "fallback-tts404":
@@ -520,10 +532,21 @@ async def test_directed_battery_expiry_at_native_wav_boundary(tmp_path, monkeypa
         owner = asyncio.create_task(user.post(API + "/turn", json={
             "event_id": "battery-wav-boundary", "text": "What is the current battery percentage?",
         }))
+
+        async def expect_synthesis(signal, expected):
+            done, _ = await asyncio.wait(
+                {owner, signal}, timeout=3, return_when=asyncio.FIRST_COMPLETED,
+            )
+            if owner in done and signal not in done:
+                reply = owner.result().raise_for_status().json()
+                pytest.fail(f"Turn ended before {expected!r}: {reply['action']}, {synths=}")
+            assert signal in done, f"Still waiting for {expected!r}: {synths=}"
+            assert signal.result() == expected
+
         pending_clip = None
         try:
-            await asyncio.wait_for(entered.wait(), 3)
-            assert len(synths) == 1 and synths[0][0] == number and synths[0][1] < 0.5
+            await expect_synthesis(first_synthesis, number)
+            assert len(synths) == 1 and synths[0][1] < 0.5
             if case not in {"fast", "already-taken-negative", "generic-tts404-fast"}:
                 assert not transfers and not owner.done()
                 if case == "stop-before-take":
@@ -531,11 +554,11 @@ async def test_directed_battery_expiry_at_native_wav_boundary(tmp_path, monkeypa
                 elif case == "quiet-before-take":
                     (await user.post(API + "/quiet", json={"quiet": True})).raise_for_status()
                     (await user.post(API + "/quiet", json={"quiet": False})).raise_for_status()
-                await asyncio.sleep(1.04 if case == "both-expired" else 0.56)
+                advance_sample_time(1.04 if case == "both-expired" else 0.56)
                 assert ages()[0] >= 0.5 and not transfers
                 release.set()
             if case == "stop-during-limitation":
-                await asyncio.wait_for(limitation_entered.wait(), 3)
+                await expect_synthesis(limitation_synthesis, limitation)
                 assert not transfers
                 (await user.post(f"/v1/robots/{RID}/stop")).raise_for_status()
                 limitation_release.set()
@@ -548,7 +571,7 @@ async def test_directed_battery_expiry_at_native_wav_boundary(tmp_path, monkeypa
                 command = pending_clip.result()
                 assert rt.conversation.speaker.playback_key(RID) == command["id"]
                 if case == "already-taken-negative":
-                    await asyncio.sleep(0.56)
+                    advance_sample_time(0.56)
                     assert ages()[0] >= 0.5
                 await voice.event({
                     "event": "ended", "id": command["id"],
