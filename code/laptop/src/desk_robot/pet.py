@@ -4593,16 +4593,25 @@ class PetController:
     def _extended_tool_permission(
         self, robot_id: str, tool: str,
     ) -> Callable[[], bool] | None:
-        if tool == "memory_recall":
+        if tool in ("memory_recall", "project_context"):
             grants = self._capture_proactive_grants(robot_id, camera_consent_generation=None)
+            conversation = self.conversation
 
             def memory_current() -> bool:
-                revisions = getattr(self.conversation, "_private_memory_generation", {})
-                return (
+                if not (
                     (self.settings.mode != "hardware" or self.settings.voice_memory_tools_enabled)
                     and self.settings.voice_memory_consent_generation == grants.memory_grant
                     and self.settings.fleet_sharing_consent_generation == grants.sharing_grant
-                    and isinstance(revisions, dict)
+                    and self.conversation is conversation
+                ):
+                    return False
+                if tool == "project_context":
+                    # TurnState retires the specific project sources after a committed edit.
+                    pending = conversation._has_pending_memory_mutations
+                    return pending is None or not pending(robot_id)
+                revisions = getattr(conversation, "_private_memory_generation", {})
+                return (
+                    isinstance(revisions, dict)
                     and revisions.get(robot_id, 0) == grants.memory_revision
                 )
 

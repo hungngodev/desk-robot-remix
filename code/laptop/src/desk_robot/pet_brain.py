@@ -440,6 +440,7 @@ class _PlanningProjects:
     # Revisions belong to one decision. Sources span all decisions in a turn.
     revisions: dict[str, int] = field(default_factory=dict)
     sources: set[str] = field(default_factory=set)
+    observation_sources: set[str] = field(default_factory=set)
 
 
 def _load_local_active_projects(
@@ -470,10 +471,11 @@ def _load_local_active_projects(
 
     projects.sort(key=rank)
     if planning is not None:
-        planning.sources.update(
-            source for p in projects[:5]
-            for source in (p.source_event_id, p.observation_event_id) if source
+        planning.observation_sources.update(
+            p.observation_event_id for p in projects[:5] if p.observation_event_id
         )
+        planning.sources.update(p.source_event_id for p in projects[:5] if p.source_event_id)
+        planning.sources.update(planning.observation_sources)
     return [
         {
             "id": p.id,
@@ -2537,7 +2539,7 @@ async def run_brain_turn(
                 return
             # A retry cannot renew access to private evidence.
             if resolved and (
-                has_visual_context() or inherited_private_target
+                has_visual_context() or inherited_private_target or planning.observation_sources
                 or executed_tools & READ_ONLY_ACTIVE_TOOLS
             ):
                 resolved = BrainDecision(action="silence", turn_generation=resolved.turn_generation)
@@ -2560,7 +2562,8 @@ async def run_brain_turn(
                 owned_future.set_result(
                     BrainDecision(action="silence", turn_generation=resolved.turn_generation)
                     if has_visual_context() or "look" in executed_tools
-                    or inherited_private_target or (local_model and local_recall_permissions)
+                    or planning.observation_sources or inherited_private_target
+                    or (local_model and local_recall_permissions)
                     else resolved
                 )
             return resolved
@@ -2922,10 +2925,10 @@ async def run_brain_turn(
             projects = context.get("active_projects", ())
             state_bag["project_revisions"] = planning.revisions
             state_bag["planning_projects"] = frozenset((p["id"], p["revision"]) for p in projects)
-            if project_current is None and projects:
-                project_current = partial(
-                    _recall_reply_permission(host, robot_id, memory=True), False,
-                )
+            if projects:
+                turn_state.bind_project_sources(start_gen, planning.sources)
+                if project_current is None:
+                    project_current = host._extended_tool_permission(robot_id, "project_context")
             if local_model and duration:
                 # Prior dialogue is not a live request after a canceled or superseded question.
                 context["timer_answer"] = {

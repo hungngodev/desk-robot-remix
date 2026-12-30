@@ -535,6 +535,56 @@ async def test_retry_retires_only_the_project_context_used(tmp_path, monkeypatch
         assert calls == [game.id]
 
 
+@pytest.mark.parametrize("directed", [False, True])
+@pytest.mark.parametrize("observed", [False, True])
+async def test_unrelated_forget_keeps_current_project_turn(
+    tmp_path, monkeypatch, directed, observed,
+):
+    token, _ = _set_env_tokens(monkeypatch)
+    invitation = "Fancy another round?"
+
+    async def model(request):
+        ctx = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        assert ctx["active_projects"][0]["id"] == game.id
+        await post(f"{_API}/forget", {"event_ids": ["unrelated"]})
+        return (_say if directed else _invite)(invitation)
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, ask, _):
+        game = rt.memory.create_project(_ROBOT, "Quiz", "Original", source_event_id="game")
+        if observed:
+            rt.memory.update_project(
+                _ROBOT, game.id, game.revision, source_event_id="look",
+                desk_observation=lambda: ("blue key", 100.0),
+            )
+        if directed:
+            assert (await ask("round", "Another round?"))["text"] == invitation
+        else:
+            await _opportunity(rt)
+        assert rt.conversation.speaker.spoken == [(_ROBOT, invitation)]
+
+
+async def test_owner_correction_does_not_replay_observation_reply(tmp_path, monkeypatch):
+    token, _ = _set_env_tokens(monkeypatch)
+
+    def model(request):
+        ctx = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        return _say(ctx["active_projects"][0]["summary"])
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, ask, _):
+        game = rt.memory.create_project(_ROBOT, "Quiz", "Original", source_event_id="game")
+        seen = rt.memory.update_project(
+            _ROBOT, game.id, game.revision, source_event_id="look", summary="Blue again",
+            desk_observation=lambda: ("blue key", 100.0),
+        )
+        first = await ask("round", "Another round?")
+        assert first["text"] == "Blue again"
+        await post(f"{_API}/projects/{game.id}", {
+            "expected_revision": seen.revision, "last_verified_step": "Red",
+        })
+        assert not (await ask("round", "Another round?"))["text"]
+        assert (await ask("new", "Another round?"))["text"] == "Original"
+
+
 @pytest.mark.parametrize("expected", [None, 2])
 async def test_project_edit_uses_the_revision_shown_to_the_planner(
     tmp_path, monkeypatch, expected,

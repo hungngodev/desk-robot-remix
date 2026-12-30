@@ -105,7 +105,11 @@ def _retract_live_episode(app: FastAPI, robot_id: str, event_id: str) -> None:
     discard_attention = getattr(attention, "discard_heard", None)
     if callable(discard_attention):
         discard_attention(robot_id, event_id)
-    discard_camera = getattr(getattr(runtime, "pet", None), "discard_camera_episode", None)
+    pet = getattr(runtime, "pet", None)
+    turns = getattr(pet, "turn_states", {}).get(robot_id)
+    if turns is not None:
+        turns.retire_project_sources((event_id,))
+    discard_camera = getattr(pet, "discard_camera_episode", None)
     if callable(discard_camera):
         discard_camera(robot_id, event_id)
     # Keep an already-composed group prompt from quoting deleted text.

@@ -733,6 +733,7 @@ class TurnState:
         self.timer_question: TimerQuestion | None = None
         self.reminder_correction: ReminderCorrection | None = None
         self._initiative_projects: set[str] = set()
+        self._project_sources: set[str] = set()
         self._priority: int = PRIORITY_INITIATIVE
         self._active_turn_priority: int | None = None
         self._active_turn_gen: int = 0
@@ -791,6 +792,7 @@ class TurnState:
             self._pending_target = None
         self._admitted_target = None
         self._initiative_projects.clear()
+        self._project_sources.clear()
         self._generation += 1
         if PRIORITY_STOP <= priority <= PRIORITY_INITIATIVE:
             self._last_accepted_generation[priority] = self._generation
@@ -829,6 +831,7 @@ class TurnState:
                 self._pending_target = None
             self._admitted_target = None
             self._initiative_projects.clear()
+            self._project_sources.clear()
             self._active_turn_priority = None
 
     def bind_initiative_projects(self, generation: int, project_ids: Sequence[str]) -> None:
@@ -838,6 +841,14 @@ class TurnState:
     def retire_project_context(self, project_id: str) -> None:
         """An owner edit supersedes initiative planned from the old revision."""
         if project_id in self._initiative_projects:
+            self.interrupt_for_human()
+
+    def bind_project_sources(self, generation: int, sources: set[str]) -> None:
+        if self._generation == generation:
+            self._project_sources.update(sources)
+
+    def retire_project_sources(self, event_ids: Sequence[str]) -> None:
+        if not self._project_sources.isdisjoint(event_ids):
             self.interrupt_for_human()
 
     def set_active_target(self, generation: int, target: TargetReference | None) -> None:
@@ -879,6 +890,7 @@ class TurnState:
             self._pending_target = None
         if self._admitted_target is not None and self._admitted_target.text is None:
             self._admitted_target = None
+        self.retire_project_sources(event_ids)
 
     def on_stop(self) -> TurnGeneration:
         """PRIORITY_STOP (0): cancel all in-flight work immediately."""
