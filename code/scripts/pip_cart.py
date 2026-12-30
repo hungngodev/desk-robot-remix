@@ -104,23 +104,27 @@ def _line(item, scope, need, offer):
     return _listing(Line(role, name, scope, need, 0, None, paid), offer, missing)
 
 
-def _check_wiring(plan, by_role):
+def _check_wiring(plan, by_role, owners):
     """Check installed quantities before crediting stock, packs or bundled parts."""
     remaining = set(by_role)
 
-    def require(quantity, *roles):
+    def require(quantity, *roles, scope="Pip", parent=None):
         for role in roles:
             if role not in by_role or by_role[role].need != quantity:
-                raise ValueError(f"{role}: selected wiring requires {quantity} per unit")
+                raise ValueError(f"{role}: selected scope requires {quantity} per unit")
+            if by_role[role].scope != scope or owners.get(role) != parent:
+                raise ValueError(f"{role}: expected {scope} assembly, owner {parent or role}")
             remaining.remove(role)
 
     bus = plan["bus"]
     require(1, "xiao_sense", "wroom", "oled", "imu", "head_touch", "max30102", "amp", "speaker",
-            "cap1188", "touch_foil", "touch_insulation", "ads1115",
-            "fsr_divider_belly_ain0", "fsr_divider_jaw_ain1", "rgb", "logic_level", "rgb_adapter",
-            "rgb_carrier", "apds9960", "reed", "pir", "bmp280", "sht41", "pn532", "mcp23017")
-    require(1, "haptic_motor", "haptic_driver", "timer_ic", "timer_r", "timer_c",
-            "gate_pd", "gate_r", "flyback")
+            "cap1188", "ads1115", "rgb", "logic_level", "apds9960", "reed", "pir", "bmp280",
+            "sht41", "pn532", "mcp23017", "haptic_motor", "haptic_driver", "assembly")
+    require(1, "touch_foil", "touch_insulation", parent="touch_electrodes")
+    require(1, "fsr_divider_belly_ain0", "fsr_divider_jaw_ain1", parent="fsr")
+    require(1, "rgb_adapter", "rgb_carrier", parent="logic_level")
+    require(1, "timer_ic", "timer_r", "timer_c", "gate_pd", "gate_r", "flyback",
+            parent="haptic_driver")
     require(2, "i2c_mux", "stepper", "uln2003", "mg90s", "fsr")
     require(3, "as5600", "encoder_magnets")
     require(8, "touch_electrodes")  # One lead per CAP1188 input, CS1 through CS8.
@@ -131,26 +135,35 @@ def _check_wiring(plan, by_role):
     require(8, "cliff_obstacle")
     # The NC bumper loop and independent dock seat inputs use the same switch
     # SKU, but each requires its own pair. Both emitter branches need drivers.
-    require(2, "bumper", "dock_seat_switches", "dock_spring_contacts", "dock_contact_targets",
-            "dock_ir_receivers", "dock_ir_emitter_channels", "dock_ir_transistor_channels",
-            "emitter_carrier")
-    require(1, "dock_ir_beacon_controller", "dock_contacts", "dock_fixture", "dock_5v_adapter",
-            "dock_c13_mains_cord", "dock_p1j_dc_harness", "dc_jack", "assembly")
-    require(1, "scd40", "bme688", "ld2410c", "room_controller", "room_ext_3v3_regulator",
-            "room_power_branch_parts", "room_usb_c_data_cable", "room_ventilated_enclosure")
-    require(1, "ina226", "pack_shunt", "max17048", "cap_power", "sensor_3v3", "switch_power",
-            "servo_bulk", "head_block", "amp_10uf", "bq24075_charger_candidate",
-            "protected_ntc_pack", "boost_5v_candidate", "amp_vin_branch_leads_connector",
-            "amp_vin_branch_protection", "amp_local_decoupling")
+    require(2, "bumper", "dock_ir_receivers")
+    require(2, "dock_seat_switches", "dock_spring_contacts", "dock_contact_targets",
+            scope="Dock", parent="dock_contacts")
+    require(2, "dock_ir_emitter_channels", scope="Dock")
+    require(2, "dock_ir_transistor_channels", scope="Dock", parent="dock_ir_emitter_channels")
+    require(2, "emitter_carrier", scope="Dock", parent="dock_ir_transistor_channels")
+    require(1, "dock_ir_beacon_controller", "dock_contacts", "dock_fixture", scope="Dock")
+    require(1, "dock_5v_adapter", scope="Dock", parent="dock_fixture")
+    require(1, "dock_c13_mains_cord", "dock_p1j_dc_harness", "dc_jack",
+            scope="Dock", parent="dock_5v_adapter")
+    require(1, "scd40", "bme688", "ld2410c", "room_controller", scope="Station")
+    require(1, "room_ext_3v3_regulator", "room_power_branch_parts", "room_usb_c_data_cable",
+            "room_ventilated_enclosure", scope="Station", parent="room_controller")
+    require(1, "ina226", "max17048", "cap_power", "sensor_3v3", "switch_power")
+    require(1, "pack_shunt", parent="ina226")
+    require(1, "bq24075_charger_candidate", "protected_ntc_pack", "boost_5v_candidate",
+            parent="cap_power")
+    require(1, "servo_bulk", "head_block", "amp_10uf", "amp_vin_branch_leads_connector",
+            "amp_vin_branch_protection", "amp_local_decoupling", parent="switch_power")
     paths = plan["actuator_reset_bias_profiles"]["stepper"]["paths"]
     # Separate GPIO35 pull-up and haptic trigger pulldown in addition to the actuators.
     if (len(paths) != 10 or len({path["net"] for path in paths}) != 10
             or any(_count("bias_10k", path["per_robot_qty"]) != 1 for path in paths)):
         raise ValueError("bias_10k: require eight distinct stepper and two servo inputs")
-    require(12, "bias_10k")
-    require(3, "bypass_100nf")  # amplifier, one-shot and RGB buffer
-    require(0, "soil_probe", "nfc_game_props", "amg8833", "n20_motor_candidate",
-            "drv8833_driver_candidate")
+    require(12, "bias_10k", parent="switch_power")
+    require(3, "bypass_100nf", parent="switch_power")  # amplifier, one-shot and RGB buffer
+    require(0, "soil_probe", "nfc_game_props", "amg8833", scope="Deferred")
+    require(0, "n20_motor_candidate", scope="Alternate", parent="stepper")
+    require(0, "drv8833_driver_candidate", scope="Alternate", parent="uln2003")
     if remaining:
         raise ValueError(f"Unexpected cart roles: {sorted(remaining)}")
 
@@ -163,12 +176,11 @@ def project(plan) -> list[Line]:
     links = {d["id"]: d for d in plan["linked_subassemblies"]}
     policy = plan["order_review"]
     if (
-        (len(parts), len(modules), len(links)) != (42, 7, 14)
-        or policy["scope"] != "one_robot_one_dock_one_shared_station"
+        policy["scope"] != "one_robot_one_dock_one_shared_station"
         or policy["selected_motor_variant"] != "stepper"
         or _count("fuel_gauge_count", policy["fuel_gauge_count"]) != 1
     ):
-        raise ValueError("Reconcile the one-unit scope before changing the component count")
+        raise ValueError("Reconcile the selected one-unit scope")
     all_items = parts + modules + plan["linked_subassemblies"]
     if len({item["id"] for item in all_items}) != len(all_items):
         raise ValueError("Duplicate role or linked decision")
@@ -215,6 +227,7 @@ def project(plan) -> list[Line]:
     for decision in links.values():
         key = decision["id"]
         offer = decision["order_review"]
+        owners[key] = decision["parent_role"]
         if decision["parent_role"] not in scopes:
             raise ValueError(f"{key}: missing parent")
         if offer["cost_binding"] == "none" and offer["disposition"] == "rejected_alternative":
@@ -230,7 +243,7 @@ def project(plan) -> list[Line]:
     if len({row.role for row in rows}) != len(rows):
         raise ValueError("Duplicate subcomponent charge")
     by_role = {row.role: row for row in rows}
-    _check_wiring(plan, by_role)
+    _check_wiring(plan, by_role, owners)
     # A kit price includes the advertised magnet only for a newly ordered kit.
     # Reused boards provide no assurance that the magnet was retained.
     kits = next(p for p in parts if p["id"] == "encoder_magnets")["kit_bundled_candidates"]

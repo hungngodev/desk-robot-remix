@@ -693,3 +693,32 @@ def test_power_model_rejects_unmodeled_loads(plan, kwargs):
 
     with pytest.raises(ValueError, match="modeled"):
         pip_power.sweep(plan, **kwargs)
+
+
+def test_regrouping_a_supply_keeps_cost_quantity_and_owner(plan):
+    def by_role():
+        return {line.role: line for line in pip_cart.project(plan)}
+
+    before = by_role()
+    checkout = pip_cart.checkout_template(plan)
+    touch = next(p for p in plan["parts"] if p["id"] == "touch_electrodes")
+    supplies = touch["order_review"]["required_subcomponents"]
+    foil = next(x for x in supplies if x["id"] == "touch_foil")
+    supplies.remove(foil)
+    link = {**foil, "parent_role": touch["id"],
+            "order_review": {**foil, "cost_binding": "additional_component"}}
+    plan["linked_subassemblies"].append(link)
+    assert by_role() == before
+    assert pip_cart.checkout_template(plan) == checkout
+    link["parent_role"] = "speaker"
+    with pytest.raises(ValueError, match="touch_foil"):
+        pip_cart.project(plan)
+
+
+@pytest.mark.parametrize("role,other", [
+    ("xiao_sense", "dock"), ("dock_ir_beacon_controller", "pet"),
+])
+def test_wrong_assembly_cannot_pass_by_keeping_the_same_counts(plan, role, other):
+    next(item for item in plan["parts"] if item["id"] == role)["group"] = other
+    with pytest.raises(ValueError, match=role):
+        pip_cart.project(plan)
