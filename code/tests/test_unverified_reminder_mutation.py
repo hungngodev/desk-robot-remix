@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sqlite3
 import time
 import wave
 from io import BytesIO
@@ -68,6 +69,14 @@ def _advance_clocks(monkeypatch):
         ))
 
 
+def synthetic_clip():
+    pcm = BytesIO()
+    with wave.open(pcm, "wb") as stream:
+        stream.setparams((1, 2, 16000, 0, "NONE", ""))
+        stream.writeframes(bytes(320))
+    return httpx.Response(200, content=pcm.getvalue())
+
+
 def silence():
     return httpx.Response(200, json={"message": {"content": json.dumps({"action": "silence"})}})
 
@@ -75,7 +84,7 @@ def silence():
 @pytest.mark.parametrize(
     "case",
     ["later-update-omitted", "later-cancel-false", "later-explicit-true", "operator-confirmed",
-     "adjacent", "adjacent-cancel", "warm-retry", "evicted-retry"],
+     "adjacent", "adjacent-cancel", "warm-retry", "evicted-retry", "forget-retry"],
 )
 async def test_actual_signed_reminder_unverified_later_mutation(
     tmp_path, monkeypatch, bridge, case
@@ -124,7 +133,9 @@ async def test_actual_signed_reminder_unverified_later_mutation(
         pet_quiet_hours=None,
     )
     created_id = None
-    adjacent = case in ("adjacent", "adjacent-cancel", "warm-retry", "evicted-retry")
+    sent = []
+    adjacent = case in ("adjacent", "adjacent-cancel", "warm-retry", "evicted-retry",
+                        "forget-retry")
     first_words = ORIGINAL_WORDS
     if adjacent:
         first_words = "Remind me when you see the blue cloth to pack it."
@@ -185,6 +196,10 @@ async def test_actual_signed_reminder_unverified_later_mutation(
                 "unverified-later-edit", op="update", intent_id=item["id"], message=LATER, **extras
             )
         assert len(rows) == 1
+        if case == "forget-retry":
+            return httpx.Response(200, json={"message": {"content": json.dumps({
+                "action": "speak", "text": CORRECTED,
+            })}})
         return silence()
 
     async def head_http(req):
@@ -214,6 +229,13 @@ async def test_actual_signed_reminder_unverified_later_mutation(
             settings.speech_bridge_url = str(server.make_url("/")).rstrip("/")
 
             async def voice_http(req):
+                if req.url.path == "/v1/audio/speech":
+                    return synthetic_clip()
+                if req.url.path == "/speak":
+                    sent.append(json.loads(req.content)["text"])
+                    return httpx.Response(200, json={
+                        "device_id": DEV, "transmitted": True, "physical_playback_verified": False,
+                    })
                 assert req.headers.get("Authorization") == "Bearer " + "s" * 40
                 if req.url.path == "/events":
                     result = await actual_http.get(
@@ -395,6 +417,16 @@ async def test_actual_signed_reminder_unverified_later_mutation(
                             assert item["revision"] == 2
                             assert item["state"] == ("canceled" if cancel else "armed")
                             assert item["message"] == (INITIAL if cancel else CORRECTED)
+                            if case == "forget-retry":
+                                (await mac.post(API + "/forget", json={
+                                    "event_ids": [original["event_id"]],
+                                })).raise_for_status()
+                                calls = len(model_calls)
+                                replay = await forward(words, 2)
+                                assert replay["event_id"] == response["event_id"]
+                                assert sent == [CORRECTED] and response["text"] == CORRECTED
+                                assert not replay["text"] and not replay["tool_results"]
+                                assert len(model_calls) == calls and created_id not in await rows()
                             assert (await rows())[independent["id"]] == independent
                             assert not rt.coordinator.has_motion_authority(RID)
                             return
@@ -490,9 +522,11 @@ FOLLOW = "Actually, make that the red ones."
 @pytest.mark.parametrize("case", [
     "immediate", "retry", "delayed", "competing", "late_result", "uncertain", "reconnected",
     "scope", "bystander", "skipped", "interrupt",
+    "forget_before", "forget_after", "cancel_after", "edit_after", "other_after", "edit_tts",
+    "readback_error",
 ])
 async def test_mac_reminder_correction(tmp_path, monkeypatch, case):
-    _set_env_tokens(monkeypatch)
+    token, _ = _set_env_tokens(monkeypatch)
     settings = _make_settings(tmp_path)
     settings.pet_autostart_enabled = False
     settings = settings.model_copy(update={"pet_quiet_hours": None})
@@ -500,16 +534,16 @@ async def test_mac_reminder_correction(tmp_path, monkeypatch, case):
     app = create_app(settings)
     histories, results, spoken = [], [], []
     lookup, resume, playing = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    pcm = BytesIO()
-    with wave.open(pcm, "wb") as stream:
-        stream.setparams((1, 2, 16000, 0, "NONE", ""))
-        stream.writeframes(bytes(320))
+    played = []
 
     async def model(req):
         data = json.loads(req.content)
         if req.url.path == "/v1/audio/speech":
             spoken.append(data["input"])
-            return httpx.Response(200, content=pcm.getvalue())
+            if case == "edit_tts" and len(spoken) == 2:
+                lookup.set()
+                await resume.wait()
+            return synthetic_clip()
         assert req.url.path == "/api/chat"
         ctx = json.loads(data["messages"][-1]["content"])
         rows = ctx.get("tool_results")
@@ -521,7 +555,7 @@ async def test_mac_reminder_correction(tmp_path, monkeypatch, case):
             assert ctx["text"] == FOLLOW
             item, = ctx["standing_intents"]
             assert item["id"] == results[0]["intent_id"]
-            if case == "late_result":
+            if case in ("late_result", "forget_before"):
                 lookup.set()
                 await resume.wait()
             return tool("edit", op="update", intent_id=item["id"], trigger_query="red keys",
@@ -532,6 +566,9 @@ async def test_mac_reminder_correction(tmp_path, monkeypatch, case):
         assert row["ok"]
         receipt = row["data"]
         results.append(receipt)
+        if receipt.get("updated") and case.endswith("_after"):
+            lookup.set()
+            await resume.wait()
         words = ("Saved." if receipt.get("created") else
                  "Updated." if receipt.get("updated") else "Please confirm on the Mac.")
         return httpx.Response(200, json={"message": {"content": json.dumps({
@@ -554,6 +591,7 @@ async def test_mac_reminder_correction(tmp_path, monkeypatch, case):
 
         def send(command):
             if command["op"] == "play":
+                played.append(spoken[-1])
                 if case == "interrupt" and not playing.is_set():
                     playing.set()
                     return
@@ -577,12 +615,42 @@ async def test_mac_reminder_correction(tmp_path, monkeypatch, case):
                 assert replay == before and histories == [FIRST]
                 assert spoken == ["Saved."]
                 return
+            if case == "readback_error":
+                read = rt.memory.get_standing_intent
+
+                def unavailable(key):
+                    item = read(key)
+                    if item.revision == 2:
+                        raise sqlite3.OperationalError("read unavailable after commit")
+                    return item
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(rt.memory, "get_standing_intent", unavailable)
+                    await say(2, FOLLOW)
+                    await say(2, FOLLOW)
+                assert read(before.id).revision == 2
+                assert histories == [FIRST, FOLLOW] and played == spoken == ["Saved."]
+                return
             if case == "delayed":
                 _advance_clocks(monkeypatch)
             pending = None
-            if case == "late_result":
+            if case in ("late_result", "forget_before", "edit_tts") or case.endswith("_after"):
                 pending = asyncio.create_task(say(2, FOLLOW))
                 await asyncio.wait_for(lookup.wait(), 6)
+            if case.startswith("forget_"):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app), base_url="http://127.0.0.1",
+                    headers={"Authorization": "Bearer " + token},
+                ) as api:
+                    (await api.post(f"/v1/pet/{rid}/forget", json={
+                        "event_ids": [before.source_event_id],
+                    })).raise_for_status()
+            if case == "cancel_after":
+                rt.memory.cancel_standing_intent(rid, before.id)
+            if case == "other_after":
+                rt.memory.create_standing_intent(rid, "visual", "pen", "Pack the pen.")
+            if case in ("edit_after", "edit_tts"):
+                rt.memory.update_standing_intent(rid, before.id, message="Owner change.")
             if case in ("competing", "late_result"):
                 before = rt.memory.update_standing_intent(
                     rid, before.id, message="Pack the green keys.", source_event_id="other-edit",
@@ -597,13 +665,25 @@ async def test_mac_reminder_correction(tmp_path, monkeypatch, case):
             else:
                 resume.set()
                 await pending
-            after, = rt.memory.list_standing_intents(rid)
+            after = rt.memory.get_standing_intent(before.id)
+            if case.startswith("forget_") or case in ("edit_after", "cancel_after", "edit_tts"):
+                assert played == ["Saved."]
+                assert spoken == (["Saved.", "Updated."] if case == "edit_tts" else ["Saved."])
+                if case.startswith("forget_"):
+                    assert after is None
+                else:
+                    assert after.revision == 3
+                    if case == "cancel_after":
+                        assert after.state == "canceled"
+                    else:
+                        assert after.message == "Owner change."
+                return
             assert histories == [FIRST, FOLLOW] and len(results) == 2
             assert after.id == before.id == results[1]["intent_id"]
             assert after.scope == before.scope == "private"
             if case == "interrupt":
                 await asyncio.gather(creation, return_exceptions=True)
-            if case in ("immediate", "interrupt"):
+            if case in ("immediate", "interrupt", "other_after"):
                 assert results[1]["updated"] and after.revision == 2
                 assert after.message == "Pack the red keys." and after.trigger_query == "red keys"
                 assert spoken == ["Saved.", "Updated."]

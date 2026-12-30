@@ -695,6 +695,13 @@ def test_omni_heard_privacy_revocation_and_spoken_reminders(tmp_path, monkeypatc
     monkeypatch.setenv("DESK_ROBOT_TOOL_TOKEN", "t" * 40)
     monkeypatch.setenv("DESK_ROBOT_SPEECH_TOKEN", sp_token)
     settings = _make_settings(tmp_path, mode="hardware")
+
+    async def simulated_session(listener):
+        listener.on_voice_generations({"robot-01": 5, "robot-02": 5})
+        await asyncio.Event().wait()
+
+    # A real bridge disconnect would rightly revoke the test session mid-request.
+    monkeypatch.setattr("desk_robot.runtime.VoiceEventListener.run", simulated_session)
     app = create_app(settings)
     with TestClient(app, raise_server_exceptions=False) as client:
         rt = app.state.runtime
@@ -724,7 +731,6 @@ def test_omni_heard_privacy_revocation_and_spoken_reminders(tmp_path, monkeypatc
         )
         hub = CameraFrameHub(["robot-01", "robot-02"])
         rt.visual = SimpleNamespace(_turn_epoch={"robot-01": 5, "robot-02": 5}, hub=hub)
-        rt._voice_turn_generations = {"robot-01": 5, "robot-02": 5}
         app.state._last_heard_event_ids = {"robot-01": evt_live}
 
         import time as _time
@@ -761,7 +767,7 @@ def test_omni_heard_privacy_revocation_and_spoken_reminders(tmp_path, monkeypatc
                 "audio_committed_at_us": now_us,
             },
         )
-        assert current.status_code == 200
+        assert current.status_code == 200, current.text
         assert current.json()["privacy_revoked"] is True
         assert rt.memory.get_episode("robot-01", evt_live) is None
         assert rt.memory.get_standing_intent(target.id) is None

@@ -397,7 +397,7 @@ def _load_local_active_ideas(
     *,
     query_text: str = "",
     now: float | None = None,
-    planning: _PlanningProjects | None = None,
+    planning: _TurnEvidence | None = None,
 ) -> list[dict[str, object]]:
     memory = getattr(host, "memory", None)
     if memory is None:
@@ -439,12 +439,29 @@ def _load_local_active_ideas(
 
 
 @dataclass(slots=True)
-class _PlanningProjects:
+class _TurnEvidence:
     # Revisions belong to one decision. Sources span all decisions in a turn.
     revisions: dict[str, int] = field(default_factory=dict)
     sources: set[str] = field(default_factory=set)
     observation_sources: set[str] = field(default_factory=set)
+    reminders: dict[str, _memory.StandingLease] = field(default_factory=dict)
     permission: Callable[[], bool] | None = None
+
+    def bind_reminder(self, memory: _memory.MemoryStore, receipt: StandingIntent) -> None:
+        if receipt.source_event_id:
+            self.sources.add(receipt.source_event_id)
+        lease = self.reminders.get(receipt.id)
+        if lease is None:
+            lease = memory.open_standing_lease(receipt.robot_id, receipt.source_event_id)
+            self.reminders[receipt.id] = lease
+        memory.bind_standing_target(lease, receipt, "")
+        # A concurrent edit may have finished between commit and binding.
+        try:
+            current = memory.get_standing_intent(receipt.id)
+        except (sqlite3.Error, OSError):
+            current = None
+        if current != receipt:
+            memory.close_standing_lease(lease)
 
     def permitted(self) -> bool:
         return self.permission is None or self.permission()
@@ -452,7 +469,7 @@ class _PlanningProjects:
 
 def _load_local_active_projects(
     host: Any, robot_id: str, *, query_text: str,
-    planning: _PlanningProjects | None = None,
+    planning: _TurnEvidence | None = None,
 ) -> list[dict[str, object]]:
     memory = getattr(host, "memory", None)
     list_projects = getattr(memory, "list_projects", None) if memory is not None else None
@@ -555,7 +572,7 @@ def build_working_context(
     include_private: bool | None = None,
     proactive: ProactiveTurnContext | None = None,
     local_time_override: Any = _UNSET,
-    planning: _PlanningProjects | None = None,
+    planning: _TurnEvidence | None = None,
     effective_behavior: tuple[str, tuple[str, ...], tuple[dict[str, object], ...], int]
     | None = None,
 ) -> dict[str, object]:
@@ -1054,6 +1071,7 @@ async def _handle_remind(
 ) -> Mapping[str, object]:
     if not turn.is_directed:
         raise RuntimeError("remind_requires_directed_user_request")
+    evidence = state_bag.get("evidence") if state_bag else None
     op = str(call.arguments.get("op") or "create").strip().casefold()
     if op != "create" and (state_bag or {}).get("timer_duration"):
         return {"created": False}
@@ -1106,6 +1124,8 @@ async def _handle_remind(
                 robot_id, intent_id, source_event_id=source_event_id,
                 expected_revision=existing.revision,
             )
+            if evidence and canceled is not None:
+                evidence.bind_reminder(host.memory, canceled)
             return {
                 "canceled": canceled is not None, "intent_id": intent_id,
                 "state": canceled.state if canceled is not None else None,
@@ -1139,6 +1159,8 @@ async def _handle_remind(
             scope=update_scope, expected_revision=existing.revision,
             source_event_id=source_event_id,
         )
+        if evidence and updated is not None:
+            evidence.bind_reminder(host.memory, updated)
         return {
             "updated": updated is not None,
             "intent_id": intent_id,
@@ -1203,6 +1225,8 @@ async def _handle_remind(
         source_event_id=source_event_id,
     )
     saved = intent.state not in ("canceled", "delivered", "expired")
+    if evidence and saved:
+        evidence.bind_reminder(host.memory, intent)
     owner = state_bag.get("correction_owner") if state_bag else None
     if (
         inserted and owner is not None and turn.voice is not None and saved
@@ -2137,13 +2161,13 @@ class _TurnSettlement:
     retired: BrainDecision | None = None
     owner_finished: bool = False
     waiter_count: int = 0
-    projects: _PlanningProjects = field(default_factory=_PlanningProjects)
+    evidence: _TurnEvidence = field(default_factory=_TurnEvidence)
 
 
 @dataclass(frozen=True, slots=True)
 class _CachedTurn:
     decision: BrainDecision
-    project_sources: frozenset[str]
+    sources: frozenset[str]
     permission: Callable[[], bool] | None
 
 
@@ -2172,12 +2196,12 @@ def _store_completed_turn(
     robot_id: str,
     event_id: str,
     decision: BrainDecision | None,
-    project_sources: frozenset[str] = frozenset(),
+    sources: frozenset[str] = frozenset(),
     permission: Callable[[], bool] | None = None,
 ) -> None:
     robot_cache = completed.setdefault(robot_id, {})
     robot_cache[event_id] = (
-        _CachedTurn(decision, project_sources, permission) if decision is not None else None
+        _CachedTurn(decision, sources, permission) if decision is not None else None
     )
     while len(robot_cache) > _MAX_COMPLETED_TURNS_PER_ROBOT:
         robot_cache.pop(next(iter(robot_cache)))
@@ -2194,11 +2218,11 @@ def retire_forgotten_turns(host: Any, robot_id: str, event_ids: Sequence[str]) -
     retired_ids = forgotten.copy()
     retired_ids.update(
         key for key, item in completed.get(robot_id, {}).items()
-        if item is not None and not item.project_sources.isdisjoint(forgotten)
+        if item is not None and not item.sources.isdisjoint(forgotten)
     )
     retired_ids.update(
         key for (rid, key), owner in inflight.items()
-        if rid == robot_id and not owner.projects.sources.isdisjoint(forgotten)
+        if rid == robot_id and not owner.evidence.sources.isdisjoint(forgotten)
     )
     for event_id in retired_ids:
         cached = completed.get(robot_id, {}).get(event_id)
@@ -2359,7 +2383,7 @@ async def run_brain_turn(
                 # A normal result may have resolved before an exact forget,
                 # while this caller was still waiting to resume. Retain the
                 # same owner until all joined waiters have left.
-                return existing.retired or _replay_turn(result, existing.projects.permission)
+                return existing.retired or _replay_turn(result, existing.evidence.permission)
             finally:
                 existing.waiter_count -= 1
                 _release_turn_settlement(inflight_map, inflight_key, existing)
@@ -2399,9 +2423,14 @@ async def run_brain_turn(
     def _retired_reply() -> BrainDecision | None:
         return owned_settlement.retired if owned_settlement is not None else None
 
-    planning = owned_settlement.projects if owned_settlement else _PlanningProjects()
+    planning = owned_settlement.evidence if owned_settlement else _TurnEvidence()
 
     def _source_current() -> bool:
+        for lease in planning.reminders.values():
+            if lease.target is None or not host.memory.standing_target_current(
+                lease, lease.target, first_transfer=True,
+            ):
+                return False
         if proactive is not None and not planning.permitted():
             return False
         if admitted_target is not None and not admitted_target.permitted():
@@ -2850,6 +2879,7 @@ async def run_brain_turn(
             "visual_checks": pending_looks,
             "candidate_looks": {},
             "session_valid": session_valid,
+            "evidence": planning,
             "reminder_correction": correction if local_model and not evaluate_only else None,
             "correction_owner": turn_state if local_model and session_valid else None,
             "timer_reply": timer_reply,
@@ -2982,12 +3012,16 @@ async def run_brain_turn(
             projects = context.get("active_projects", ())
             state_bag["project_revisions"] = planning.revisions
             state_bag["planning_projects"] = frozenset((p["id"], p["revision"]) for p in projects)
-            if projects or context.get("ideas"):
+            if (
+                correction and correction.next_voice == turn.voice
+                and any(i["id"] == correction.intent_id
+                        for i in context.get("standing_intents", ()))
+            ):
+                planning.sources.add(correction.source_event_id)
+            if planning.sources:
                 turn_state.bind_project_sources(start_gen, planning.sources)
-                if planning.permission is None:
-                    planning.permission = host._extended_tool_permission(
-                        robot_id, "project_context",
-                    )
+            if (projects or context.get("ideas")) and planning.permission is None:
+                planning.permission = host._extended_tool_permission(robot_id, "project_context")
             if local_model and duration:
                 # Prior dialogue is not a live request after a canceled or superseded question.
                 context["timer_answer"] = {
@@ -3916,6 +3950,8 @@ async def run_brain_turn(
             owned_future.set_exception(exc)
         raise
     finally:
+        for lease in planning.reminders.values():
+            host.memory.close_standing_lease(lease)
         if inflight_key is not None and owned_settlement is not None:
             if not owned_settlement.future.done():
                 owned_settlement.future.cancel()
