@@ -113,3 +113,59 @@ async def test_first_save_survives_final_reply_loss(tmp_path, monkeypatch, reads
                 assert receipt["data"]["created"] is False
                 assert await projects() == snapshot
             assert not rt.conversation.speaker.spoken
+
+
+@pytest.mark.parametrize("locked", [False, True])
+async def test_first_save_leaves_the_voice_loop_responsive(tmp_path, monkeypatch, locked):
+    import sys
+    import time
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    loop = asyncio.get_running_loop()
+    heartbeat = loop.create_future()
+    finished = []
+    child = None
+
+    async def model(request):
+        nonlocal child
+        if _activity_prompt(request).get("tool_results"):
+            return _say('{"action":"silence"}')
+        child = await asyncio.create_subprocess_exec(
+            sys.executable, "-c",
+            "import sqlite3,sys,time; db=sqlite3.connect(sys.argv[1]); "
+            "db.execute(sys.argv[2]); print('ready',flush=True); "
+            "time.sleep(.65); print(time.monotonic(),flush=True); db.rollback()",
+            str(rt.settings.memory_dir / "robot-01.sqlite3"),
+            "BEGIN IMMEDIATE" if locked else "BEGIN",
+            stdout=asyncio.subprocess.PIPE,
+        )
+        assert (await asyncio.wait_for(child.stdout.readline(), 2)).strip() == b"ready"
+        return _native_project_calls([{"op": "promote_project", "title": "Kites"}])
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
+        create = rt.memory.create_project
+
+        def observed(*args, **kwargs):
+            start = time.monotonic()
+            loop.call_soon_threadsafe(lambda: heartbeat.set_result((start, time.monotonic())))
+            result = create(*args, **kwargs)
+            finished.append(time.monotonic())
+            return result
+
+        monkeypatch.setattr(rt.memory, "create_project", observed)
+        try:
+            await _opportunity(rt)
+            start, tick = await asyncio.wait_for(heartbeat, 2)
+            released = float(await asyncio.wait_for(child.stdout.readline(), 2))
+            project, = await projects()
+            assert project["title"] == "Kites" and project["revision"] == 1
+            assert not rt.conversation.speaker.spoken
+            assert start < released, "Writer finished before the save started"
+            end, = finished
+            if locked:
+                assert released <= end, "Save did not wait for the writer"
+            assert tick < released, (tick - start, released - start, end - start)
+        finally:
+            if child is not None:
+                await child.wait()
