@@ -766,9 +766,9 @@ async def test_caller_cancel_at_tool_result_boundary_keeps_only_completed_effect
                     assert mem.get_standing_intent(intent_id).message == "Pack laptop."
 
 
-@pytest.mark.parametrize("answer_id", ["tea-delay", "bread-delay"], ids=["retry", "fresh"])
+@pytest.mark.parametrize("retry", [True, False], ids=["retry", "fresh"])
 async def test_reopened_duration_retry_cannot_answer_a_different_question(
-    tmp_path, monkeypatch, answer_id,
+    tmp_path, monkeypatch, retry,
 ):
     from test_forgotten_turn_replay import _call, _decision, _durable_turn_session, _tools
     from test_phase7_virtual_sessions import _set_env_tokens
@@ -790,17 +790,18 @@ async def test_reopened_duration_retry_cannot_answer_a_different_question(
         assert "How long" in question.raise_for_status().json()["text"]
         (await ask("tea-delay", delay)).raise_for_status()
         tea, = rt.memory.list_standing_intents(_ROBOT)
+        assert tea.trigger_kind == "timer" and tea.message == "Remind you to stir the tea"
         assert tea.source_event_id == "tea" and tea.due_at == tea.created_at + 300
 
     async with _durable_turn_session(tmp_path, auth, planner) as (rt, _, ask, *_):
         question = await ask("bread", "Remind me in a bit to check the bread.")
         assert "How long" in question.raise_for_status().json()["text"]
-        answer = await ask(answer_id, delay)
+        if retry:
+            (await ask("tea-delay", delay)).raise_for_status()
+            assert list(rt.memory.list_standing_intents(_ROBOT)) == [tea]
+        (await ask("bread-delay", delay)).raise_for_status()
         rows = rt.memory.list_standing_intents(_ROBOT)
         assert tea in rows
-        if answer_id == "tea-delay":
-            assert [r.source_event_id for r in rows] == ["tea"]
-        else:
-            answer.raise_for_status()
-            bread, = [r for r in rows if r != tea]
-            assert bread.source_event_id == "bread" and bread.due_at == bread.created_at + 300
+        bread, = [r for r in rows if r != tea]
+        assert bread.trigger_kind == "timer" and bread.message == "Remind you to check the bread"
+        assert bread.source_event_id == "bread" and bread.due_at == bread.created_at + 300
