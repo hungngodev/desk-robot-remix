@@ -1415,10 +1415,11 @@ async def test_resume_saved_thought_and_advance_from_its_receipts(
     now = time.time()
     monkeypatch.setattr(time, "time", lambda: now)
     thought = "Try a different clue for each desk puzzle. " * 4 + "Start with the violet key."
-    contexts = []
+    contexts, systems = [], []
 
     def model(request):
         body = json.loads(request.content)
+        systems.append(body["messages"][0]["content"])
         ctx = json.loads(body["messages"][-1]["content"])
         tools = {t["function"]["name"]: t["function"] for t in body["tools"]}
         if idea_tool := tools.get("idea"):
@@ -1460,8 +1461,14 @@ async def test_resume_saved_thought_and_advance_from_its_receipts(
             }], prefix="advance")
         return _say('{"action":"silence"}')
 
-    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, projects):
+        old = "A playful garden explorer."
+        preference = "Use short sentences."
+        profile = await post(f"{_API}/behavior", {
+            "expected_revision": 0, "character": old, "preferences": [preference],
+        })
         await _opportunity(rt)
+        assert old in systems[0] and preference in systems[0]
         assert not await projects()
         original, = rt.memory.list_active_ideas(_ROBOT)
     now += elapsed
@@ -1469,10 +1476,35 @@ async def test_resume_saved_thought_and_advance_from_its_receipts(
         await _opportunity(rt)
         assert contexts[2]["ideas"][0]["summary"] == thought
         assert not rt.conversation.speaker.spoken
-    async with _authorized_project_session(tmp_path, token, model) as (_, _, _, projects):
+    async with _authorized_project_session(tmp_path, token, model) as (_, post, _, projects):
         game, = await projects()
         assert game["origin_idea_id"] == original.id and game["revision"] == 2
         assert game["next_experiment"] == "Compare shapes." and not game["last_verified_step"]
+
+        progress = "Finished the violet puzzle."
+        await post(f"{_API}/projects/{game['id']}", {
+            "expected_revision": game["revision"], "last_verified_step": progress,
+            "evidence_source": "owner",
+        })
+        saved, = await projects()
+        character = "A thoughtful cloud watcher."
+        assert character not in systems[-1]
+        await post(f"{_API}/behavior", {
+            "character": character, "expected_revision": profile["revision"],
+            "preferences": profile["preferences"],
+        })
+
+    now += 86400
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
+        assert await projects() == [saved]
+        before = len(contexts)
+        await _opportunity(rt)
+        assert character in systems[before] and old not in systems[before]
+        assert preference in systems[before]
+        offered, = contexts[before]["active_projects"]
+        assert offered["id"] == saved["id"] and offered["revision"] == saved["revision"]
+        assert offered["last_verified_step"] == progress
+        assert offered["next_experiment"] == "Compare shapes."
 
 
 @pytest.mark.parametrize("forget", ["thought", "unrelated"])
