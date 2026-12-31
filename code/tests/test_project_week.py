@@ -1802,6 +1802,7 @@ async def _week(
     monkeypatch.setattr(time, "time", lambda: now)
     monkeypatch.setattr(time, "localtime", lambda t=None: localtime(t if t is not None else now))
     prompts, responses, offered, requests = [], [], [], []
+    edits = []
 
     async def observe(request):
         if request.method != "POST":
@@ -1825,13 +1826,16 @@ async def _week(
             raise ValueError("Unexpected model in the local replay")
         message = reply.get("message", {})
         responses.append(_response_kind(message))
+        calls = []
+        for call in message.get("tool_calls", []):
+            fn = call["function"]
+            args = fn["arguments"] if isinstance(fn.get("arguments"), dict) else {}
+            calls.append((fn.get("name"), args.get("op"), sorted(args)))
+            if fn.get("name") == "idea" and args.get("op") == "update_project":
+                edits.append(args)
         print(json.dumps({
             "response": responses[-1],
-            "model_calls": [
-                (f.get("name"), args.get("op"), sorted(args))
-                for call in message.get("tool_calls", []) for f in [call["function"]]
-                for args in [f["arguments"] if isinstance(f.get("arguments"), dict) else {}]
-            ],
+            "model_calls": calls,
             "input_tokens": reply.get("prompt_eval_count"),
             "output_tokens": reply.get("eval_count"),
             "finish": reply.get("done_reason"),
@@ -1841,7 +1845,8 @@ async def _week(
     saved = None
     origin = "no_project"
     timing, topic = [], []
-    progress, private_work, idle, deferred, empty = [], [], [], [], []
+    changes = {"summary": [], "next_experiment": []}
+    private_work, idle, deferred, empty = [], [], [], []
     quiet_after_tools, empty_after_tools = [], []
     pairs = {}
     history_probe = None
@@ -1854,6 +1859,7 @@ async def _week(
         prompts.clear()
         responses.clear()
         offered.clear()
+        edits.clear()
         requests.clear()
         if mujoco:
             await _set_scene(post, *(_SCENES[day - 1] if day <= 7 else _SCENES[0]))
@@ -1945,11 +1951,19 @@ async def _week(
                     if old is None:
                         assert p["evidence_source"] == "initiative"
                         origin = "initiative"
-                    elif p["revision"] > old["revision"] and any(
-                        p[field].strip() and p[field].strip() != old[field].strip()
-                        for field in ("summary", "next_experiment")
-                    ):
-                        progress.append(day)
+                        continue
+                    if p["revision"] <= old["revision"]:
+                        continue
+                    # A new sighting can restore the underlying text without a planner edit.
+                    for field, changed_days in changes.items():
+                        value = p[field].strip()
+                        if value and value != old[field].strip() and any(
+                            edit.get("project_id") == p["id"]
+                            and edit.get("expected_revision", old["revision"]) == p["revision"] - 1
+                            and isinstance(edit.get(field), str) and edit[field].strip() == value
+                            for edit in edits
+                        ):
+                            changed_days.append(day)
                 if not text and writes and state.last_activity_decision in (
                     "tool_only", "tool_partial",
                 ):
@@ -2069,7 +2083,9 @@ async def _week(
             "cohort": cohort, "project_origin": origin, "spoke_days": timing,
             "look_days": looks, "recorded_days": records, "recalled_days": retrieved,
             "confirmed_recheck_days": rechecks,
-            "proposal_changed_days": sorted(set(progress)), "proposal_changes": len(progress),
+            "summary_changed_days": sorted(set(changes["summary"])),
+            "proposal_changed_days": sorted(set(changes["next_experiment"])),
+            "proposal_changes": len(changes["next_experiment"]),
             "private_work_days": private_work,
             "silent_without_tools_days": idle, "empty_days": empty, "deferred": deferred,
             "quiet_after_tools_days": quiet_after_tools,
@@ -2403,13 +2419,14 @@ async def test_matched_sighting_replay_keeps_original_week_independent(
     assert [row["other_context_changes"] for row in rows if "probe_day" in row] == [[], []]
 
 
-@pytest.mark.parametrize("lab,second", [
-    pytest.param(False, False, id="False"),
-    pytest.param(True, False, id="True"),
-    pytest.param(False, True, id="two-projects"),
+@pytest.mark.parametrize("lab,second,reset", [
+    pytest.param(False, False, False, id="False"),
+    pytest.param(True, False, False, id="True"),
+    pytest.param(False, True, False, id="two-projects"),
+    pytest.param(True, False, True, id="observation-replaces-proposal"),
 ])
 async def test_no_owner_week_separates_private_work_and_speech(
-    tmp_path, monkeypatch, capsys, lab, second,
+    tmp_path, monkeypatch, capsys, lab, second, reset,
 ):
     if lab:
         pytest.importorskip("mujoco")
@@ -2424,6 +2441,8 @@ async def test_no_owner_week_separates_private_work_and_speech(
             if day in (3, 8) and receipts[-1]["name"] == "look":
                 data = receipts[-1]["data"]
                 update = data["optional_idea_arguments_to_record_this_observation"]
+                if reset and day == 8:
+                    return _native_project_calls([update])
                 return _native_project_calls([{**update, "next_experiment": "Alternate colors."}])
             if day == 5:
                 assert receipts[0]["ok"] and not receipts[0]["data"]["created"]
@@ -2447,6 +2466,12 @@ async def test_no_owner_week_separates_private_work_and_speech(
                 "op": "update_project", "project_id": game["id"],
                 "expected_revision": game["revision"], "next_experiment": "Alternate colors.",
             } for game in context["active_projects"]])
+        if day == 4 and reset:
+            game, = context["active_projects"]
+            return _native_project_calls([{
+                "op": "update_project", "project_id": game["id"],
+                "expected_revision": game["revision"], "summary": "Spotted a new pattern.",
+            }])
         if day == 4:
             assert "speak" in {f["function"]["name"] for f in body["tools"]}
             return _invite("Want to try a pattern puzzle?")
@@ -2464,7 +2489,7 @@ async def test_no_owner_week_separates_private_work_and_speech(
     _, origin, timing, _ = await _week(
         tmp_path, monkeypatch, httpx.MockTransport(model), owner=False, mujoco=lab,
     )
-    assert origin == "initiative" and timing == [4]
+    assert origin == "initiative" and timing == ([] if reset else [4])
     rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     if lab:
         views = [row for row in rows if "day" in row]
@@ -2480,9 +2505,10 @@ async def test_no_owner_week_separates_private_work_and_speech(
     assert report["cohort"] == "autonomous"
     assert report["reopened_projects"] == (2 if second else 1)
     assert report["proposal_changed_days"] == [3]
+    assert report["summary_changed_days"] == ([4] if reset else [])
     assert report["proposal_changes"] == (2 if second else 1)
     assert report["confirmed_recheck_days"] == ([15] if lab else [])
-    work_days = ([1] if second else []) + [2, 3] + ([15] if lab else [])
+    work_days = ([1] if second else []) + [2, 3] + ([4] if reset else []) + ([15] if lab else [])
     assert report["private_work_days"] == work_days
     assert report["silent_without_tools_days"] == [7]
     assert report["empty_days"] == [6]
