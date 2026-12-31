@@ -169,7 +169,12 @@ _FEEDBACK_NEGATED_POS_RE = re.compile(
     r"(?:good|nice|helpful|great|useful|right|accurate)\b|\bno\s+thanks\b",
     re.I,
 )
+_FEEDBACK_TIMING_POS_RE = re.compile(
+    r"\b(?:(?:good|great|nice|perfect) timing|well[- ]timed|right (?:time|moment))\b",
+    re.I,
+)
 _FEEDBACK_TIMING_NEG_RE = re.compile(
+    r"\bnot (?:good timing|well[- ]timed|the right (?:time|moment))\b|"
     r"\b(?:badly timed|bad timing|wrong (?:time|moment)|terrible timing|poor timing|"
     r"busy right now|not right now|wait until|too early|too late|interrupted|"
     r"sai thời điểm|không đúng lúc)\b"
@@ -211,7 +216,8 @@ def _classify_feedback_signal(feedback: str) -> dict[str, str]:
     if _FEEDBACK_STOP_RE.search(lowered):
         return {"signal": "stop"}
     lowered = re.sub(r"\bnot (?:a )?bad (?:time|timing|moment)\b", " ", lowered)
-    words, timing = _FEEDBACK_TIMING_NEG_RE.subn(" ", lowered)
+    words, bad_timing = _FEEDBACK_TIMING_NEG_RE.subn(" ", lowered)
+    words, good_timing = _FEEDBACK_TIMING_POS_RE.subn(" ", words)
     opinion = words.strip()
     words, negated = _FEEDBACK_NEGATED_POS_RE.subn(" ", words)
     positive = _FEEDBACK_POS_RE.search(words) is not None
@@ -225,8 +231,8 @@ def _classify_feedback_signal(feedback: str) -> dict[str, str]:
         negative = bool(rating["negative"])
         positive = not negative
     topic = None if positive == negative else ("positive" if positive else "negative")
-    if timing:
-        signal = {"signal": "timing_negative"}
+    if bool(bad_timing) != bool(good_timing):
+        signal = {"signal": "timing_negative" if bad_timing else "timing_positive"}
         if topic:
             signal["topic"] = topic
         return signal
@@ -1017,6 +1023,16 @@ def _numbered_locations(text: str) -> frozenset[tuple[str, str]]:
     return frozenset(locations)
 
 
+def _same_report(left: str, right: str) -> bool:
+    if left == right:
+        return True
+    if SequenceMatcher(None, left, right).ratio() < 0.88:
+        return False
+    # A short substitution can reverse the evidence in an otherwise identical report.
+    return (all(word in right for word in _informative_tokens(left))
+            or all(word in left for word in _informative_tokens(right)))
+
+
 def _diversify_ranked_memories(
     ranked: list[tuple[tuple[float, float, float, str], Memory]],
     limit: int,
@@ -1032,7 +1048,7 @@ def _diversify_ranked_memories(
         # Negation or a different numbered location can distinguish otherwise similar reports.
         evidence = len(_NEGATION.findall(norm)), _numbered_locations(memory.summary)
         comparable = by_evidence.setdefault(evidence, [])
-        if any(SequenceMatcher(None, norm, prior).ratio() >= 0.88 for prior in comparable):
+        if any(_same_report(norm, prior) for prior in comparable):
             deferred.append(memory)
             continue
         selected.append(memory)
@@ -4446,6 +4462,12 @@ class MemoryStore:
                 raise ProjectRevisionConflict(
                     f"Project revision conflict: expected {expected_revision}, got {exists[0]}"
                 )
+            if (
+                not proposal and reconsider_at is ...
+                and last_verified_step is None and evidence_source is None
+                and state is None and desk_observation is None
+            ):
+                raise ValueError("project_empty_update")
             if desk_observation is not None:
                 if (exists[1] != "active" or reconsider_at is not ...
                         or any(value is not None for value in (

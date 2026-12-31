@@ -838,3 +838,61 @@ async def test_project_retry_matches_the_requested_fields_and_values(
         assert saved["id"] == chart.id and saved["revision"] == 3
         assert saved["summary"] == second_edit.get("summary", "Owner correction")
         assert saved["next_experiment"] == second_edit.get("next_experiment", "")
+
+
+@pytest.mark.parametrize("intervening_edit", [{}, {"summary": "Revised"}], ids=["empty", "real"])
+async def test_pending_project_edit_only_conflicts_with_a_real_change(
+    tmp_path, monkeypatch, intervening_edit,
+):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    submitted = []
+
+    def model(request):
+        context = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        if context.get("tool_results"):
+            return httpx.Response(200, json={"message": {"content": '{"action":"silence"}'}})
+        edit = {"summary": "Pending"} if submitted else intervening_edit
+        submitted.append(edit)
+        return _native_project_calls([{**original, **edit}], prefix=f"edit{len(submitted)}")
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, ask, projects):
+        chart = rt.memory.create_project("robot-01", "Moon chart", "Old")
+        original = {
+            "op": "update_project", "project_id": chart.id, "expected_revision": chart.revision,
+        }
+        intervening = await ask("intervening", "Review the chart.")
+        if not intervening_edit:
+            refused, = intervening["tool_results"]
+            assert not refused["ok"] and refused["project_result"] == "project_empty_update"
+        between, = await projects()
+        result = await ask("pending", "Set the chart summary to Pending.")
+        receipt, = result["tool_results"]
+        assert submitted == [intervening_edit, {"summary": "Pending"}]
+        expected = "project_revision_conflict" if intervening_edit else "project_updated"
+
+    async with _authorized_project_session(tmp_path, token, model) as (_, _, _, projects):
+        saved, = await projects()
+        assert receipt["project_result"] == expected, (
+            between["revision"], between["summary"], saved["summary"],
+        )
+        assert between["revision"] == chart.revision + int(bool(intervening_edit))
+        assert saved["id"] == chart.id and saved["revision"] == chart.revision + 1
+        assert saved["summary"] == intervening_edit.get("summary", "Pending")
+
+
+async def test_fieldless_project_request_preserves_explicit_clear(tmp_path, monkeypatch):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+
+    async with _authorized_project_session(tmp_path, token, None) as (rt, post, _, projects):
+        game = rt.memory.create_project("robot-01", "Puzzle", reconsider_at=1234.0)
+        route = f"/v1/pet/robot-01/projects/{game.id}"
+        edit = {"expected_revision": game.revision}
+        with pytest.raises(httpx.HTTPStatusError) as exc:
+            await post(route, edit)
+        assert exc.value.response.status_code == 422
+        saved, = await projects()
+        assert saved["revision"] == game.revision and saved["reconsider_at"] == 1234.0
+        cleared = await post(route, {**edit, "reconsider_at": None})
+        assert cleared["reconsider_at"] is None and cleared["revision"] == game.revision + 1

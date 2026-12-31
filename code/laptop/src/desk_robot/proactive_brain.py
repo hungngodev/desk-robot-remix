@@ -1103,7 +1103,7 @@ class ActiveToolRegistry:
                 if isinstance(exc, ProjectRevisionConflict):
                     reason = exc.reason
                 elif err_msg in {"project_paused", "project_not_found_for_robot",
-                                 "project_observation_unavailable"}:
+                                 "project_empty_update", "project_observation_unavailable"}:
                     reason = err_msg
                 else:
                     reason = "project_write_failed"
