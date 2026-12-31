@@ -1771,6 +1771,25 @@ async def _compare_history(settings, token, provider, prompts, seed, set_day, st
         print(json.dumps({"probe_day": day, "other_context_changes": sorted(differing)}))
 
 
+def _model_timing(start_ns, end_ns, reply):
+    row = {"elapsed_ms": round((end_ns - start_ns) / 1_000_000, 1)}
+    if reply is None:
+        return {**row, "completed": False}
+    for phase in ("load", "prompt_eval", "eval", "total"):
+        ns = reply.get(phase + "_duration")
+        if type(ns) is int and 0 <= ns < 2**63:
+            row[phase + "_ms"] = round(ns / 1_000_000, 1)
+    return {**row, "completed": True}
+
+
+def test_week_timing_separates_partial_requests_and_unreported_phases():
+    assert _model_timing(100, 2_500_100, None) == {"elapsed_ms": 2.5, "completed": False}
+    assert _model_timing(100, 2_500_100, {
+        "message": {"content": "private"}, "load_duration": 0, "prompt_eval_duration": 1_410_000,
+        "eval_duration": True, "total_duration": -1,
+    }) == {"elapsed_ms": 2.5, "completed": True, "load_ms": 0, "prompt_eval_ms": 1.4}
+
+
 async def _week(
     directory: Path, monkeypatch: pytest.MonkeyPatch, transport, *, owner=True, character=_PLAYFUL,
     mujoco=False, model=None, port=11434, compare_history=False,
@@ -1802,6 +1821,7 @@ async def _week(
     monkeypatch.setattr(time, "time", lambda: now)
     monkeypatch.setattr(time, "localtime", lambda t=None: localtime(t if t is not None else now))
     prompts, responses, offered, requests = [], [], [], []
+    model_calls = {}
     edits = []
 
     async def observe(request):
@@ -1809,13 +1829,14 @@ async def _week(
             return
         payload = json.loads(request.content)
         messages = payload["messages"]
+        model_calls[request] = (time.monotonic_ns(), None)
         requests.append(payload)
         offered.append([t["function"]["name"] for t in payload.get("tools", [])])
         assert character in messages[0]["content"]
         prompts.append(_activity_prompt(request))
 
     async def observe_result(response):
-        if response.request.method != "POST":
+        if response.request not in model_calls:
             return
         if not response.is_success:
             print(json.dumps({"provider_error": response.status_code}), flush=True)
@@ -1824,6 +1845,8 @@ async def _week(
         reply = response.json()
         if transport is None and reply.get("model") != settings.model_name:
             raise ValueError("Unexpected model in the local replay")
+        start, _ = model_calls[response.request]
+        model_calls[response.request] = (start, _model_timing(start, time.monotonic_ns(), reply))
         message = reply.get("message", {})
         responses.append(_response_kind(message))
         calls = []
@@ -1861,6 +1884,7 @@ async def _week(
         offered.clear()
         edits.clear()
         requests.clear()
+        model_calls.clear()
         if mujoco:
             await _set_scene(post, *(_SCENES[day - 1] if day <= 7 else _SCENES[0]))
             state, elapsed, view, _ = await _desk_opportunity(rt)
@@ -1873,6 +1897,10 @@ async def _week(
         else:
             final = responses[-1] if responses else "no_request"
         view["project_update_offered"] = [_offers_project_update(req) for req in requests]
+        end = time.monotonic_ns()
+        view["model_timing"] = [
+            result or _model_timing(start, end, None) for start, result in model_calls.values()
+        ]
         return state, elapsed, dict(view, final_response=final)
 
     looks, records, retrieved, rechecks = [], [], [], []
@@ -2059,6 +2087,7 @@ async def _week(
                 )
                 print(json.dumps({
                     "same_desk_day": day, "same_request": first_request == requests[0],
+                    "model_timing": view["model_timing"],
                     "same_frame": baseline["frame_sha256"] == view["frame_sha256"],
                     "same_tools": (
                         tools == offered
@@ -2395,6 +2424,8 @@ async def test_matched_sighting_replay_keeps_original_week_independent(
                 owner=False, mujoco=True, compare_history=True)
     rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     revisit = next(row for row in rows if row.get("day") == 5)
+    assert len(revisit["model_timing"]) == revisit["requests"]
+    assert all(r["completed"] and r["elapsed_ms"] >= 0 for r in revisit["model_timing"])
     assert len(revisit["project_update_offered"]) == revisit["requests"]
     assert revisit["project_update_offered"][:2] == [True, True]
     cases = {row["history_case"]: row for row in rows if "history_case" in row}
