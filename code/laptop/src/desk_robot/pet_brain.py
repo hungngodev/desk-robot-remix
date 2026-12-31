@@ -536,12 +536,16 @@ def _load_local_active_projects(
 
 def _load_local_active_intents(
     host: Any, robot_id: str, *, include_timers: bool,
-) -> list[dict[str, object]]:
+) -> tuple[list[dict[str, object]], int]:
     memory = getattr(host, "memory", None)
     list_intents = getattr(memory, "list_standing_intents", None) if memory is not None else None
     if not callable(list_intents):
-        return []
+        return [], 0
     try:
+        active = [
+            it for it in list_intents(robot_id, states=("armed", "claimed", "ambiguous"))
+            if include_timers or it.trigger_kind != "timer"
+        ]
         return [
             {
                 "id": it.id,
@@ -553,11 +557,10 @@ def _load_local_active_intents(
                 "due_at": it.due_at,
                 "deadline_at": it.deadline_at,
             }
-            for it in list_intents(robot_id, states=("armed", "claimed", "ambiguous"))[:8]
-            if include_timers or it.trigger_kind != "timer"
-        ]
+            for it in active[:8]
+        ], len(active)
     except Exception:
-        return []
+        return [], 0
 
 
 def _available_inspect_targets(host: Any, robot_id: str) -> tuple[str, ...]:
@@ -753,7 +756,7 @@ def build_working_context(
             if projects:
                 raw["active_projects"] = projects
             # Only a due wake can initiate a timer announcement.
-            intents = _load_local_active_intents(
+            intents, intent_count = _load_local_active_intents(
                 host, robot_id,
                 include_timers=proactive is None and role == "human" and is_directed,
             )
@@ -765,6 +768,8 @@ def build_working_context(
                         item.pop("message")
             if intents:
                 raw["standing_intents"] = intents
+                if intent_count > len(intents):
+                    raw["standing_intent_count"] = intent_count
         hub = getattr(host.multimodal, "hub", None)
         if hub is not None and callable(getattr(hub, "recent_events", None)):
             events = [
@@ -924,6 +929,7 @@ async def _execute_local_recall(
     memories: list[dict[str, object]] = []
     memory_recall_payload: dict[str, object] | None = None
     intents: list[dict[str, object]] = []
+    intent_count = 0
     if include_memory:
         mem_receipt = await proactive_memory_recall_receipt(
             host,
@@ -944,7 +950,7 @@ async def _execute_local_recall(
                         "witnessed": bool(ep.get("witnessed", False)),
                         "snippet": str(ep.get("summary", ""))[:160],
                     })
-        intents = _load_local_active_intents(
+        intents, intent_count = _load_local_active_intents(
             host, robot_id, include_timers=turn.role == "human" and turn.is_directed,
         )
 
@@ -1009,6 +1015,8 @@ async def _execute_local_recall(
         "verified_motion": False,
         "verified_charging": False,
     }
+    if intent_count > len(intents):
+        out["standing_intent_count"] = intent_count
     if memory_recall_payload is not None:
         out["memory_recall"] = memory_recall_payload
     if spatial_recall_payload is not None:
@@ -1035,7 +1043,7 @@ def _synthesize_local_recall_reply(data: Mapping[str, object]) -> str:
         if snippet:
             parts.append(f"From local memory: {snippet}")
     if isinstance(intents, list) and intents:
-        parts.append(f"Active reminders: {len(intents)}.")
+        parts.append(f"Active reminders: {data.get('standing_intent_count', len(intents))}.")
     if isinstance(sightings, list):
         for source, heading in (
             ("camera_seen", "Recent sightings"), ("user_reported", "User-reported"),
@@ -1118,7 +1126,7 @@ async def _handle_remind(
     else:
         raise ValueError("Invalid standing intent scope")
     if op == "list":
-        items = _load_local_active_intents(host, robot_id, include_timers=True)
+        items, total = _load_local_active_intents(host, robot_id, include_timers=True)
         if bystander_present:
             items = [
                 {
@@ -1130,7 +1138,7 @@ async def _handle_remind(
                 }
                 for it in items
             ]
-        return {"op": "list", "reminders": items, "scope": scope}
+        return {"op": "list", "reminders": items, "scope": scope, "total": total}
     if op in ("cancel", "update"):
         intent_id = str(call.arguments.get("intent_id") or "").strip()
         existing = host.memory.get_standing_intent(intent_id)
@@ -1190,10 +1198,11 @@ async def _handle_remind(
             scope=update_scope, expected_revision=existing.revision,
             source_event_id=source_event_id,
         )
-        if evidence and updated is not None:
+        changed = updated is not None and updated.revision != existing.revision
+        if evidence and changed:
             evidence.bind_reminder(host.memory, updated)
         return {
-            "updated": updated is not None,
+            "updated": changed,
             "intent_id": intent_id,
             "state": updated.state if updated is not None else None,
             "scope": updated.scope if updated is not None else existing.scope,
@@ -1751,9 +1760,10 @@ def build_active_tool_registry(
             retain[call.call_id] = lambda: grant(has_spatial_data)
             if local_endpoint:
                 rows = local_data["episodes" if op == "read" else "memories"]
-                state_bag["evidence"].current_recall.update(
-                    row["event_id"] for row in rows if row["event_id"]
-                )
+                sources = state_bag["evidence"].current_recall
+                sources.update(row["event_id"] for row in rows if row["event_id"])
+                if selected := local_data.get("memory_recall", {}).get("selected_core_fact"):
+                    sources.add(_memory.core_fact_source(selected["slot"]))
         if not local_endpoint:
             # Q21: Never forward recalled local memory text to a remote endpoint.
             return {

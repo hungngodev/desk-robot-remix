@@ -76,6 +76,7 @@ PRIVATE_CONTEXT_KEYS: frozenset[str] = frozenset({
     "prior_dialogue",
     "habits",
     "standing_intents",
+    "standing_intent_count",
     "reminders",
     "ideas",
     "preferences",

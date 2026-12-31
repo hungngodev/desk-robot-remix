@@ -132,6 +132,29 @@ def test_active_tool_inventory_matches_registry_and_validates_examples():
         assert isinstance(cleaned, dict)
 
 
+@pytest.mark.parametrize("count", [8, 9])
+async def test_local_recall_counts_all_active_reminders(tmp_path, count):
+    rid = "robot-01"
+    _, memory, _, speaker, _, pet = _make_pet(tmp_path, endpoint_url="https://api.example.invalid")
+    try:
+        for i in range(count):
+            memory.create_standing_intent(rid, "observation", f"folder {i}", f"File note {i}.")
+        context = pet.build_working_context(rid, include_private=True)
+        assert len(context["standing_intents"]) == 8
+        if count > 8:
+            assert context["standing_intent_count"] == count
+        remote = redact_context_for_endpoint(context, endpoint_url="https://api.example.invalid")
+        assert not {"standing_intents", "standing_intent_count"} & remote.keys()
+        reply = await pet.run_brain_turn(rid, InteractionTurn(
+            rid, 0, "human", "How many of my reminders are active?", is_directed=True,
+            source_event_id="count-reminders",
+        ))
+        assert speaker.spoken == [(rid, reply.text)]
+        assert str(count) in reply.text
+    finally:
+        await pet.close()
+
+
 async def test_recall_search_uses_current_bounded_schema(tmp_path):
     from desk_robot.api_pet_routes import register_pet_routes
     from desk_robot.speech_adapters import OllamaChat

@@ -896,3 +896,40 @@ async def test_fieldless_project_request_preserves_explicit_clear(tmp_path, monk
         assert saved["revision"] == game.revision and saved["reconsider_at"] == 1234.0
         cleared = await post(route, {**edit, "reconsider_at": None})
         assert cleared["reconsider_at"] is None and cleared["revision"] == game.revision + 1
+
+
+@pytest.mark.parametrize("retry", [True, False])
+async def test_project_edit_replay_after_owner_correction(tmp_path, monkeypatch, retry):
+    token, _ = _set_env_tokens(monkeypatch)
+    robot = "robot-01"
+    request_text = "Set the Moon chart's next experiment to Sketch the craters."
+
+    def model(request):
+        context = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        if context.get("tool_results"):
+            return httpx.Response(200, json={"message": {"content": '{"action":"silence"}'}})
+        chart, = context["active_projects"]
+        return _native_project_calls([{
+            "op": "update_project", "project_id": chart["id"],
+            "expected_revision": chart["revision"], "next_experiment": "Sketch the craters.",
+        }])
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, ask, projects):
+        chart = rt.memory.create_project(robot, "Moon chart", "Observe the moon.")
+        await ask("craters", request_text)
+        edited, = await projects()
+        assert edited["next_experiment"] == "Sketch the craters."
+        corrected = rt.memory.update_project(
+            robot, chart.id, edited["revision"], next_experiment="Track the phases.",
+        )
+
+    async with _authorized_project_session(tmp_path, token, model) as (_, _, ask, projects):
+        before, = await projects()
+        assert before["next_experiment"] == "Track the phases."
+        await ask("craters" if retry else "new-request", request_text)
+        after, = await projects()
+        assert after["id"] == chart.id
+        assert (after["next_experiment"], after["revision"]) == (
+            ("Track the phases.", corrected.revision) if retry
+            else ("Sketch the craters.", corrected.revision + 1)
+        )

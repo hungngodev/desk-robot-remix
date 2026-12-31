@@ -1107,6 +1107,11 @@ def _informative_tokens(text: str) -> set[str]:
     }
 
 
+def core_fact_source(slot: str) -> str:
+    # A slash cannot occur in an episode ID.
+    return f"core/{slot}"
+
+
 def match_curated_fact(core: list[CoreFact], query: str | None) -> CoreFact | None:
     """Match an operator-curated fact via slot phrase or unambiguous semantic tokens."""
     if not core:
@@ -1560,9 +1565,9 @@ class MemoryStore:
                        )"""
         )
         db.execute(
-            """CREATE TABLE IF NOT EXISTS standing_edit_receipts (
-                   event_id TEXT NOT NULL, intent_id TEXT NOT NULL,
-                   PRIMARY KEY (event_id, intent_id)
+            """CREATE TABLE IF NOT EXISTS turn_edit_receipts (
+                   event_id TEXT NOT NULL, target TEXT NOT NULL,
+                   PRIMARY KEY (event_id, target)
                ) WITHOUT ROWID"""
         )
         # Existing timer rows only have an expiry. Never infer a due time from it.
@@ -2341,14 +2346,24 @@ class MemoryStore:
         return Memory(robot_id, event, source, bool(witnessed) and kind not in PEER_MEMORY_KINDS,
                       kind, summary, at, score, bool(op_edited))
 
+    @staticmethod
+    def _edit_applied(db: sqlite3.Connection, event_id: str, target: str) -> bool:
+        return db.execute(
+            "SELECT 1 FROM turn_edit_receipts WHERE event_id=? AND target=?", (event_id, target),
+        ).fetchone() is not None
+
+    @staticmethod
+    def _record_edit(db: sqlite3.Connection, event_id: str, target: str) -> None:
+        db.execute("INSERT INTO turn_edit_receipts VALUES (?, ?)", (event_id, target))
+
     def event_replay_fenced(self, robot_id: str, event_id: str) -> bool:
-        """Skip a forgotten event or a reminder change committed before a lost reply."""
+        """Skip a forgotten event or an edit committed before a lost reply."""
         if type(event_id) is not str or not _EVENT_ID.fullmatch(event_id):
             raise ValueError("Invalid memory event ID")
         with self._connect(robot_id) as db:
             return db.execute(
                 """SELECT 1 FROM deleted_episode_ids WHERE event_id=?
-                   UNION ALL SELECT 1 FROM standing_edit_receipts WHERE event_id=? LIMIT 1""",
+                   UNION ALL SELECT 1 FROM turn_edit_receipts WHERE event_id=? LIMIT 1""",
                 (event_id, event_id),
             ).fetchone() is not None
 
@@ -3659,10 +3674,9 @@ class MemoryStore:
             db.execute("BEGIN IMMEDIATE")
             self._require_event_write(db, source_event_id)
             if retire_target:
-                if source_event_id is not None and db.execute(
-                    "SELECT 1 FROM standing_edit_receipts WHERE event_id=? AND intent_id=?",
-                    (source_event_id, intent_id),
-                ).fetchone():
+                if source_event_id and self._edit_applied(
+                    db, source_event_id, f"reminder/{intent_id}",
+                ):
                     return None
                 prior = db.execute(
                     f"SELECT {self._INTENT_COLUMNS} FROM standing_intents "
@@ -3710,10 +3724,7 @@ class MemoryStore:
                     result.trigger_kind, result.due_at, result.deadline_at, result.max_deliveries,
                 )
             if retire_target and source_event_id is not None:
-                db.execute(
-                    "INSERT INTO standing_edit_receipts(event_id, intent_id) VALUES (?, ?)",
-                    (source_event_id, intent_id),
-                )
+                self._record_edit(db, source_event_id, f"reminder/{intent_id}")
         if prior is not None:
             self._retire_standing_targets((self._intent_from_row(prior),))
         return result
@@ -4470,6 +4481,8 @@ class MemoryStore:
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
             self._require_event_write(db, source_event_id)
+            if source_event_id and self._edit_applied(db, source_event_id, f"project/{project_id}"):
+                raise ProjectRevisionConflict("Project edit already applied")
             exists = db.execute(
                 "SELECT revision, state, observation_event_id FROM pet_projects "
                 "WHERE id=? AND robot_id=?",
@@ -4521,6 +4534,8 @@ class MemoryStore:
             )
             if cursor.rowcount != 1:
                 raise ProjectRevisionConflict("Project revision conflict")
+            if source_event_id:
+                self._record_edit(db, source_event_id, f"project/{project_id}")
             row = db.execute(
                 f"SELECT {self._PROJECT_COLUMNS} FROM pet_projects WHERE id=?",
                 (project_id,),

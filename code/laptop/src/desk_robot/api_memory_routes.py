@@ -31,6 +31,7 @@ from .memory import (
     CoreMemoryMutationSuperseded,
     EpisodeMemoryMutationSuperseded,
     Memory,
+    core_fact_source,
     match_curated_fact,
     voice_recall_local_window,
     voice_recall_scope,
@@ -69,8 +70,13 @@ def _episode_provenance_metadata(entry: Memory) -> dict[str, object]:
     }
 
 
-def _invalidate_private_prompt(app: FastAPI, robot_id: str) -> None:
-    """Revoke group prompts that may contain a changed private fact."""
+def _invalidate_private_prompt(app: FastAPI, robot_id: str, source: str | None = None) -> None:
+    """Retire answers that used the edited source, then discard volatile copies."""
+    if source:
+        pet = getattr(app.state.runtime, "pet", None)
+        turns = getattr(pet, "turn_states", {}).get(robot_id)
+        if turns is not None:
+            turns.retire_project_sources((source,))
     conversation = getattr(app.state.runtime, "conversation", None)
     invalidate = getattr(conversation, "invalidate_private_memory", None)
     if callable(invalidate):
@@ -106,14 +112,10 @@ def _retract_live_episode(app: FastAPI, robot_id: str, event_id: str) -> None:
     if callable(discard_attention):
         discard_attention(robot_id, event_id)
     pet = getattr(runtime, "pet", None)
-    turns = getattr(pet, "turn_states", {}).get(robot_id)
-    if turns is not None:
-        turns.retire_project_sources((event_id,))
     discard_camera = getattr(pet, "discard_camera_episode", None)
     if callable(discard_camera):
         discard_camera(robot_id, event_id)
-    # Keep an already-composed group prompt from quoting deleted text.
-    _invalidate_private_prompt(app, robot_id)
+    _invalidate_private_prompt(app, robot_id, event_id)
 
 
 _PUBLIC_MEMORY_VALIDATION_DETAILS = frozenset({
@@ -203,7 +205,9 @@ def _register_core_memory_routes(app: FastAPI, settings: Settings, operator, app
                 app.state.runtime.memory.reserve_core_fact_mutation,
                 app.state.runtime.memory.set_core_fact,
                 robot_id, slot, request.value,
-                invalidate=lambda: _invalidate_private_prompt(app, robot_id),
+                invalidate=partial(
+                    _invalidate_private_prompt, app, robot_id, core_fact_source(slot),
+                ),
             )
         return {"robot_id": robot_id, "slot": slot, "changed": changed,
                 "operator_curated": True, "motor_authorized": False}
@@ -216,7 +220,9 @@ def _register_core_memory_routes(app: FastAPI, settings: Settings, operator, app
             removed = await apply_mutation(
                 app.state.runtime.memory.reserve_core_fact_mutation,
                 app.state.runtime.memory.forget_core_fact, robot_id, slot,
-                invalidate=lambda: _invalidate_private_prompt(app, robot_id),
+                invalidate=partial(
+                    _invalidate_private_prompt, app, robot_id, core_fact_source(slot),
+                ),
             )
         return {"robot_id": robot_id, "slot": slot, "removed": removed}
 

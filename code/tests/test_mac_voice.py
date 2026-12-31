@@ -1520,6 +1520,8 @@ async def test_mac_correction_outlives_earlier_audio_and_visual_results(
 ):
     captured, release, returned = asyncio.Event(), asyncio.Event(), asyncio.Event()
     turns, answers, views = [], [], []
+    followup = "Can you see them now?"
+    histories = []
 
     def planner(request):
         messages = json.loads(request.content)["messages"]
@@ -1528,9 +1530,14 @@ async def test_mac_correction_outlives_earlier_audio_and_visual_results(
             turn = json.loads(last["content"])
             turns.append((turn["text"], turn.get("active_target")))
             if turn["text"] != "Hello Pip":
-                focus = "keys" if turn["text"] == "Where are my keys?" else "red keys"
+                if turn["text"] == followup:
+                    histories.append(turn["prior_dialogue"])
+                    args = {}
+                else:
+                    focus = "keys" if turn["text"] == "Where are my keys?" else "red keys"
+                    args = {"focus": focus}
                 return httpx.Response(200, json={"message": {"content": "", "tool_calls": [{
-                    "function": {"name": "look", "arguments": {"focus": focus}},
+                    "function": {"name": "look", "arguments": args},
                 }]}})
             text = "Hello, how are you?"
         else:
@@ -1596,11 +1603,24 @@ async def test_mac_correction_outlives_earlier_audio_and_visual_results(
         assert not rt.memory.list_standing_intents(rid)
         assert not rt.memory.core_facts(rid)
         assert not rt.coordinator.jobs
-        assert rt.conversation.histories[rid] == [
+        corrected = [
             {"role": "user", "content": correction},
             {"role": "assistant", "content": expected},
         ]
+        assert rt.conversation.histories[rid] == corrected
         assert rt.pet.turn_states[rid].active_target == "red keys"
+
+        rt.world_for(rid).set_occluded("red keys", not hidden)
+        await emit("onset", 4, text="Can you")
+        await emit("words", 4, text=followup)
+        fresh = await asyncio.wait_for(clips.get(), 3)
+        await emit("ended", 4, id=fresh, played=True)
+        await asyncio.wait_for(voice.turn, 3)
+        assert histories == [corrected]
+        assert turns[-1] == (followup, "red keys")
+        assert len(views) == 3 and views[-1][0] == "red keys"
+        updated = "Red key in view." if hidden else "No red key in view."
+        assert [row["text"] for row in speaker.spoken] == [expected, updated]
 
 
 @pytest.mark.parametrize("case", [
