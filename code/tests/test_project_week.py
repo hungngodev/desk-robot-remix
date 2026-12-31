@@ -542,9 +542,7 @@ def _offers_project_update(request):
         spec = tool["function"]
         if spec["name"] == "idea":
             props = spec["parameters"]["properties"]
-            return "update_project" in props["op"]["enum"] and {
-                "project_id", "expected_revision",
-            } <= props.keys()
+            return "update_project" in props["op"]["enum"] and "project_id" in props
     return False
 
 
@@ -570,7 +568,7 @@ def _activity_prompt(request):
 def _record_view(game, call_id):
     return {
         "op": "update_project", "project_id": game["id"],
-        "expected_revision": game["revision"], "look_call_id": call_id,
+        "look_call_id": call_id,
     }
 
 
@@ -840,6 +838,112 @@ async def test_unspecified_look_surveys_pixels_before_choosing_a_subject(
         await _opportunity(rt)
         assert seen == [[name.removesuffix("s") for name in visible]]
         assert not rt.conversation.speaker.spoken
+
+
+@pytest.mark.parametrize("stale", [False, True])
+async def test_expression_then_look_can_inform_one_project_edit(tmp_path, monkeypatch, stale):
+    token, _ = _set_env_tokens(monkeypatch)
+    offers = []
+
+    def model(request):
+        tools = {t["function"]["name"] for t in json.loads(request.content)["tools"]}
+        offers.append(tools)
+        if len(offers) == 1:
+            call = {"function": {"name": "express", "arguments": {"mood": "thinking"}}}
+        elif len(offers) == 2:
+            call = _look_call()
+            call["function"]["arguments"]["focus"] = "red key"
+        elif len(offers) == 3:
+            if "idea" not in tools:
+                return _say('{"action":"silence"}')
+            context = _activity_prompt(request)
+            project, = context["active_projects"]
+            look = context["tool_results"][-1]
+            if stale:
+                rt.memory.update_project(_ROBOT, project["id"], project["revision"],
+                                         next_experiment="Owner correction")
+            return _native_project_calls([{
+                "op": "update_project", "project_id": project["id"],
+                "look_call_id": look["call_id"], "next_experiment": "Compare with yesterday",
+            }])
+        else:
+            return _say('{"action":"silence"}')
+        return httpx.Response(200, json={"message": {"tool_calls": [call]}})
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
+        rt.memory.create_project(_ROBOT, "Find changes")
+        await _opportunity(rt)
+        game, = await projects()
+        assert "idea" in offers[2] and len(offers) == 4
+        assert offers[-1] == {"speak", "stay_silent"}
+        assert game["revision"] == 2
+        expected = "Owner correction" if stale else "Compare with yesterday"
+        assert game["next_experiment"] == expected
+        assert game["observed_label"] == (None if stale else "red key")
+        assert not rt.conversation.speaker.spoken
+
+
+@pytest.mark.parametrize("visible", [True, False])
+async def test_final_private_decision_keeps_evidence_and_effects(tmp_path, monkeypatch, visible):
+    token, _ = _set_env_tokens(monkeypatch)
+    decisions = []
+
+    def model(request):
+        payload = json.loads(request.content)
+        choices = {t["function"]["name"] for t in payload["tools"]}
+        if not decisions:
+            call = _look_call()
+            call["function"]["arguments"]["focus"] = "red key"
+        elif len(decisions) == 1:
+            call = {"function": {"name": "express", "arguments": {"mood": "happy"}}}
+        else:
+            assert choices == {"speak", "stay_silent"}
+            decisions.append(_activity_prompt(request))
+            return _say('{"action":"silence"}')
+        decisions.append(_activity_prompt(request))
+        return httpx.Response(200, json={"message": {"tool_calls": [call]}})
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, _):
+        await _set_scene(post, hide=[] if visible else ["red keys"])
+        state = await _opportunity(rt)
+        assert state.last_initiative_suppression == "model_chose_silence"
+        assert not rt.conversation.speaker.spoken
+    final = decisions[-1]
+    look, expression = final["tool_results"]
+    assert look["ok"] and look["data"]["target"] == "red key"
+    assert look["data"]["source"] == "virtual_desk"
+    assert look["data"]["visible_matches"] == (["red key"] if visible else [])
+    if not visible:
+        assert "blue key" in look["data"]["scene_labels"]
+    assert expression["ok"] and expression["data"]["mood"] == "happy"
+    assert "available_inspect_targets" not in final
+    assert not {"boxes", "bytes", "received_at", "height", "width"} & look["data"].keys()
+
+
+@pytest.mark.parametrize("initial_motion_ready", [False, True])
+async def test_private_turn_offers_only_usable_tools_each_round(
+    tmp_path, monkeypatch, initial_motion_ready,
+):
+    token, _ = _set_env_tokens(monkeypatch)
+    offers = []
+
+    def model(request):
+        offers.append({tool["function"]["name"] for tool in json.loads(request.content)["tools"]})
+        if len(offers) == 1:
+            return httpx.Response(200, json={"message": {"tool_calls": [_look_call()]}})
+        return _say('{"action":"silence"}')
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, ask, _):
+        with patch("desk_robot.pet_brain.approach_motion_ready",
+                   side_effect=lambda *a, **kw: initial_motion_ready and not offers):
+            await _opportunity(rt)
+        before, after = offers
+        assert "remind" not in before | after
+        assert ("approach" in before) == initial_motion_ready
+        assert "approach" not in after
+        assert {"look", "recall", "idea", "express", "stay_silent", "speak"} <= before & after
+        await ask("directed", "Which reminders are active?")
+        assert "remind" in offers[2]
 
 
 @pytest.mark.parametrize("alternate_camera", [False, True])
@@ -1289,7 +1393,7 @@ async def test_resume_saved_thought_and_advance_from_its_receipts(
             if ctx.get("active_projects"):
                 assert _offers_project_update(body)
                 assert edits <= operations
-                assert {"project_id", "expected_revision"} <= props.keys()
+                assert "project_id" in props and "expected_revision" not in props
             elif ctx.get("ideas"):
                 assert not _offers_project_update(body)
                 assert not edits & operations
@@ -1895,6 +1999,49 @@ async def _desk_opportunity(rt):
     return state, end - start, view, pixels
 
 
+async def _check_project_controls(settings, token, provider, prompts, project, set_day):
+    """Exercise the actual operator routes on a disposable branch of the finished week."""
+    branch = _copy_store(settings, settings.memory_dir.parent / "controls")
+    key = project["id"]
+    for day, action in enumerate(("paused", "active", "forgotten"), 16):
+        set_day(day)
+        async with _project_app(branch, token, provider) as (_, post, _, projects):
+            saved = next(p for p in await projects() if p["id"] == key)
+            assert saved["source_event_id"] == project["source_event_id"]
+            if action == "forgotten":
+                await post(_API + "/forget", {"event_ids": [saved["source_event_id"]]})
+            else:
+                await post(f"{_API}/projects/{key}", {
+                    "state": action, "expected_revision": saved["revision"],
+                })
+
+        async with _project_app(branch, token, provider) as (rt, post, _, projects):
+            reopened = {p["id"]: p for p in await projects()}
+            if action == "forgotten":
+                assert key not in reopened
+            else:
+                assert reopened[key]["state"] == action
+                assert reopened[key]["revision"] == saved["revision"] + 1
+                assert reopened[key]["next_experiment"] == saved["next_experiment"]
+            await _set_scene(post, hide=list(rt.world_for(_ROBOT).objects))
+            prompts.clear()
+            state, _, _, _, receipts = await _measure_activity(rt, desk=True)
+            assert prompts
+            presented = [p for ctx in prompts for p in ctx.get("active_projects", [])
+                         if p["id"] == key]
+            if action == "active":
+                assert presented and presented[0]["revision"] == reopened[key]["revision"]
+            else:
+                assert not presented
+                after = {p["id"]: p for p in await projects()}
+                assert after.get(key) == reopened.get(key)
+            print(json.dumps({
+                "control": action, "presented": bool(presented), "tools": len(receipts),
+                "decision": state.last_activity_decision,
+                "reason": state.last_initiative_suppression,
+            }), flush=True)
+
+
 async def _compare_history(settings, token, provider, prompts, seed, set_day, start_day):
     """Fork a closed test store. Only rendered pixels and remembered evidence can reach Pip."""
     names = {"blue block", "red keys", "blue keys", "red tape", "wrapped candy"}
@@ -2294,6 +2441,15 @@ async def _week(
             print(json.dumps({"ordinary_history_skipped": "no isolated prior sighting"}))
         if compare_history and not owner:
             print(json.dumps({"history_skipped": "no eligible independent project"}))
+        if compare_desk:
+            project = next((
+                p for p in previous.values() if p["state"] == "active"
+                and p["evidence_source"] == "initiative" and p["source_event_id"]
+            ), None)
+            if project:
+                await _check_project_controls(settings, token, provider, prompts, project, set_day)
+            else:
+                print(json.dumps({"controls_skipped": "no active self-started project"}))
         set_day(previous_day)
         async with _project_app(settings, token, provider) as (_, _, _, projects):
             assert {p["id"]: p for p in await projects()} == previous
@@ -2669,6 +2825,9 @@ async def test_matched_sighting_replay_keeps_original_week_independent(
         "original", "alternate", None, None, "alternate", "original",
     ]
     assert probe["follows_history"]
+    assert [(r["control"], r["presented"]) for r in rows if "control" in r] == [
+        ("paused", False), ("active", True), ("forgotten", False),
+    ]
     assert rows[-1]["cohort"] == "autonomous"
     assert cases["block-3"]["confirmed_rechecks"] == ["blue block"]
     assert cases["key-15"]["confirmed_rechecks"] == ["red key"]

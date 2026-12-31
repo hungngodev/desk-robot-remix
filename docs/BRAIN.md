@@ -238,12 +238,15 @@ Run [the tool regressions](../code/tests/test_phase4_tools_and_memory.py) to rep
 
 ### Private initiative and speech
 
-A scheduled opportunity with no incoming event gives the local Ollama adapter a
-private workspace. Pip can use the existing seven tools, stay quiet, or offer
-a line through the native `speak` response. The adapter turns that line into a
-normal speech decision. Only the regular speech path can play it. Even after
-the last tool round, private drafts and empty completions stay off the speaker.
-Directed messages and sensor events keep their existing response format.
+When no one has spoken and no event is pending, Pip can explore, stay
+quiet immediately or offer a line through the local Ollama adapter’s
+`speak` response. Only the regular speech path can play that line. Private
+drafts and empty completions stay off the speaker. Directed messages and
+sensor events keep their existing response format.
+
+A reminder needs a directed request. During initiative the planner sees
+`approach` only while the existing motion and pose checks pass. The handler
+checks again before dispatch.
 
 For a single project creation or update, Pip can include an optional
 `on_success` choice of `silence` or `speak` with text. The runtime consumes
@@ -255,13 +258,17 @@ before deciding. The original deadline covers all these steps.
 A recurring self-started proposal with the same normalized title reuses the
 active project. Pausing it also prevents recreation under that title.
 Only an owner request can supply a verified step through the idea tool.
-During a scheduled check, Pip can survey the desk, inspect a candidate and
-decide what to do within the same deadline. A repeated unsupported query
-with an unchanged scene ends further reads. The decision stays with Pip.
+A facial expression at the start of a scheduled check spends one of the
+three research slots. Pip can still look, investigate and save within the
+same ten seconds. A repeated unsupported query with an unchanged scene
+ends further camera reads. A final choice between speech and silence keeps
+the observed labels and actual effects, omitting image dimensions and boxes.
 
 To keep one unambiguous virtual sighting, Pip may supply the preceding
 `look_call_id` with `idea.promote_project` or a revisioned `idea.update_project`.
-When a survey finds several objects, Pip can also pass one exact
+During free time the runtime supplies the revision that the model saw.
+A concurrent edit still rejects the stale write. When a survey finds
+several objects, Pip can also pass one exact
 `observed_label` from that look’s `selectable_labels`. Only an unambiguous
 detection from the same frame qualifies. Omitting the choice leaves a
 multi-object survey unrecorded. The writer rechecks the view under the database lock. A new project and its
@@ -302,8 +309,13 @@ can match a remembered object. `follows_history` requires both searches for
 each label to follow that label and both control searches to choose neither.
 The proposals execute no tools. Advancing a project still requires an actual
 later decision and a verified result during the autonomous week.
-The owner control stays separate even if Pip started a project before
-anyone asked.
+
+After the ordinary week, the replay makes a disposable copy for pause,
+resume and Forget. Each action uses the operator API and a fresh restart.
+The project must disappear from planning while paused, return on resume
+and stay gone after Forget. These checks run on an empty virtual desk and
+cannot change the scores for the ordinary week. The owner-requested week
+also stays separate.
 
 The replay uses a simulated speaker. For file-based speech input and output on
 a supported Mac, use `python scripts/bench_mac_voice.py`.

@@ -268,7 +268,7 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
             "next_experiment (idea_id optional). Use update_project, pause_project or "
             "retire_project with project_id for an existing one. "
             "To keep a unique virtual sighting, pass the preceding look_call_id on creation "
-            "or on update_project with project_id and expected_revision. From a survey, "
+            "or on update_project with project_id. From a survey, "
             "choose one exact selectable_labels entry as observed_label. Use save for ideas."
         ),
         "parameters": {
@@ -553,8 +553,12 @@ class InvestigationBudget:
     ) -> bool:
         if self.reads_left is None:
             return count < self.limit
+        # An opening expression spends one research slot, leaving room to
+        # observe and save. The next effect still ends the investigation.
+        if count == 1 and len(calls) == 1 and calls[0].name == "express" and receipts[-1]["ok"]:
+            self.reads_left -= 1
+            return True
         if any(call.name not in READ_ONLY_ACTIVE_TOOLS for call in calls):
-            # Extra research must never extend an existing chain of effects.
             self.reads_left = None
             self.limit = 2
             return count < self.limit

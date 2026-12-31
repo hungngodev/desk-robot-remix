@@ -50,6 +50,7 @@ from .pet_proactive import (
     unavailable_proactive_aux,
 )
 from .proactive_brain import (
+    PROJECT_EDITS,
     READ_ONLY_ACTIVE_TOOLS,
     TURN_TEXT_LIMIT,
     ActiveToolRegistry,
@@ -1307,6 +1308,16 @@ def _desk_speech_label(looks: list[tuple[ToolResult, _ProjectLook | None]]) -> s
     return None
 
 
+def _bind_project_revision(call: ToolCall, shown: Mapping[str, int]) -> ToolCall:
+    args = call.arguments
+    if call.name != "idea" or args.get("op") not in PROJECT_EDITS or "expected_revision" in args:
+        return call
+    project = args.get("project_id")
+    if not isinstance(project, str) or project not in shown:
+        return call
+    return replace(call, arguments={**args, "expected_revision": shown[project]})
+
+
 def _offer_project_observation(
     context: dict[str, object], looks: Mapping[str, _ProjectLook],
 ) -> None:
@@ -1323,7 +1334,7 @@ def _offer_project_observation(
     if look and look.label and look.projects == {(project["id"], project["revision"])}:
         row["record_for_project"] = {
             "op": "update_project", "project_id": project["id"],
-            "expected_revision": project["revision"], "look_call_id": row["call_id"],
+            "look_call_id": row["call_id"],
         }
 
 
@@ -3030,11 +3041,16 @@ async def run_brain_turn(
         def _round_available_tools(allow_tools: bool) -> tuple[str, ...]:
             if not allow_tools:
                 return ()
-            has_inspect = bool(_available_inspect_targets(host, robot_id))
-            return tuple(
-                name for name in registry.available
-                if (name != "inspect" or has_inspect) and budget.allows(name)
-            )
+            available = [name for name in registry.available if budget.allows(name)]
+            if "inspect" in available and not _available_inspect_targets(host, robot_id):
+                available.remove("inspect")
+            if "remind" in available and not active_turn.is_directed:
+                available.remove("remind")
+            if "approach" in available and proactive is not None and not approach_motion_ready(
+                host, robot_id, motion_generation=motion_generation,
+            ):
+                available.remove("approach")
+            return tuple(available)
 
         def timer_created() -> bool:
             return any(
@@ -3273,6 +3289,9 @@ async def run_brain_turn(
                 planning_target_ref = _target_reference(planning_target)
                 turn_state.set_pending_target(start_gen, planning_target_ref)
             round_calls = decision.tool_calls
+            if proactive is not None and proactive.scheduled_activity:
+                shown = dict(state_bag["planning_projects"])
+                round_calls = tuple(_bind_project_revision(c, shown) for c in round_calls)
             if project_writes.uncertain and any(c.name == "idea" for c in round_calls):
                 return await _silence("unconfirmed_project_save", action="tool")
             if timer_reply is not None:
