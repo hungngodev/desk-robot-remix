@@ -1892,6 +1892,14 @@ async def test_touch_burst_starts_over_only_on_accepted_boot(
         assert f"{next_kind} burst" in pet.attention.timeline(robot, now)[0]["content"]
         assert stops == [robot] * 3 and state.quiet
         assert [m.kind for m in memory.recent(robot)] == ["touch_tap", next_kind, "touch_hold"]
+
+        await poll(904)
+        await poll(904, taps=2)
+        batch = hub.recent_events(robot, now)[-1]
+        await poll(904, taps=2)  # replay the same two counted single taps
+        assert stops == [robot] * 4
+        assert batch["kind"] == "touch_tap"
+        assert batch.get("count", 1) == hub.recent_events(robot, now)[-1].get("count", 1) == 2
     finally:
         state.enabled = False
         await pet.close()
