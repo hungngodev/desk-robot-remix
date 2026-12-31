@@ -676,7 +676,9 @@ async def _durable_turn_session(tmp_path, auth, planner):
             await voice.close()
 
 
-@pytest.mark.parametrize("edit", ["unchanged", "other", "correct", "read", "delete", "after"])
+@pytest.mark.parametrize("edit", [
+    "unchanged", "other", "correct", "read", "delete", "after", "core", "other_core",
+])
 async def test_restated_location_tracks_recalled_episode(tmp_path, monkeypatch, edit):
     token, _ = _set_env_tokens(monkeypatch)
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
@@ -685,6 +687,7 @@ async def test_restated_location_tracks_recalled_episode(tmp_path, monkeypatch, 
     question, repeat = "Where did I leave the lantern?", "Which shelf should I check now?"
     stale = "Check the east shelf."
     later = []
+    curated = edit in {"core", "other_core"}
 
     async def correct(event_id):
         result = await client.patch(
@@ -702,12 +705,23 @@ async def test_restated_location_tracks_recalled_episode(tmp_path, monkeypatch, 
                 return _tools(_call(
                     "notes", "recall", op="search", scope="memory", query="lantern",
                 ))
+            if curated:
+                recall = context["tool_results"][0]["data"]["memory_recall"]
+                assert not recall["episodes"]
+                assert recall["selected_core_fact"] == {"slot": "lantern", "value": old}
             assert old in json.dumps(context["tool_results"])
             return _decision("speak", old)
         if context["text"] == repeat:
             assert not context.get("active_target") and not context.get("tool_results")
             assert context["prior_dialogue"][-1] == {"role": "assistant", "content": old}
-            if edit == "delete":
+            if curated:
+                slot = "lantern" if edit == "core" else "umbrella"
+                value = new if edit == "core" else "The umbrella is on the hook."
+                result = await client.put(
+                    f"/v1/pet/{_ROBOT}/core-memory/{slot}", headers=auth, json={"value": value},
+                )
+                assert result.raise_for_status().json()["changed"]
+            elif edit == "delete":
                 (await client.delete(
                     f"/v1/pet/{_ROBOT}/memories/lantern-note", headers=auth,
                 )).raise_for_status()
@@ -719,9 +733,13 @@ async def test_restated_location_tracks_recalled_episode(tmp_path, monkeypatch, 
 
     async with _durable_turn_session(tmp_path, auth, planner) as session:
         rt, client, ask, _calls, audio, *_rest = session
-        assert rt.memory.remember(
-            _ROBOT, "lantern-note", old, kind="object", source_robot=_ROBOT, witnessed=True,
-        )
+        if curated:
+            rt.memory.set_core_fact(_ROBOT, "lantern", old)
+            rt.memory.set_core_fact(_ROBOT, "umbrella", "The umbrella is by the door.")
+        else:
+            assert rt.memory.remember(
+                _ROBOT, "lantern-note", old, kind="object", source_robot=_ROBOT, witnessed=True,
+            )
         assert rt.memory.remember(
             _ROBOT, "unrelated", "The cap is in a drawer.", kind="object",
             source_robot=_ROBOT, witnessed=True,
@@ -733,15 +751,18 @@ async def test_restated_location_tracks_recalled_episode(tmp_path, monkeypatch, 
         retry = (await ask("again", repeat)).raise_for_status().json()
         (await ask("next", "Thanks.")).raise_for_status()
         note = rt.memory.get_episode(_ROBOT, "lantern-note")
-        if edit == "delete":
+        if curated:
+            facts = {f.slot: f.value for f in rt.memory.core_facts(_ROBOT)}
+            assert facts["lantern"] == (new if edit == "core" else old)
+        elif edit == "delete":
             assert note is None
         else:
             assert note.summary == (new if edit in {"correct", "read", "after"} else old)
         assert len(later) == 1 and _calls.count(repeat) == 1
         assert (answer["text"] == stale, audio.count(stale)) == (
-            (False, 0) if edit in {"correct", "read", "delete"} else (True, 1)
+            (False, 0) if edit in {"correct", "read", "delete", "core"} else (True, 1)
         )
-        if edit in {"correct", "read", "delete", "after"}:
+        if edit in {"correct", "read", "delete", "after", "core"}:
             assert stale not in json.dumps([retry, later])
         else:
             assert stale in json.dumps(later)
