@@ -764,3 +764,43 @@ async def test_caller_cancel_at_tool_result_boundary_keeps_only_completed_effect
                     fresh = await asyncio.create_task(fresh_after_caught_cancel())
                     assert fresh.status_code == 200, fresh.text
                     assert mem.get_standing_intent(intent_id).message == "Pack laptop."
+
+
+@pytest.mark.parametrize("answer_id", ["tea-delay", "bread-delay"], ids=["retry", "fresh"])
+async def test_reopened_duration_retry_cannot_answer_a_different_question(
+    tmp_path, monkeypatch, answer_id,
+):
+    from test_forgotten_turn_replay import _call, _decision, _durable_turn_session, _tools
+    from test_phase7_virtual_sessions import _set_env_tokens
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    auth = {"Authorization": f"Bearer {token}"}
+    delay = "In five minutes."
+
+    async def planner(context):
+        if context.get("tool_results"):
+            return _decision("silence")
+        if context.get("timer_answer", {}).get("has_current_task"):
+            return _tools(_call("timer", "remind", op="create"))
+        return _decision("speak", "How long?")
+
+    async with _durable_turn_session(tmp_path, auth, planner) as (rt, _, ask, *_):
+        question = await ask("tea", "Remind me in a bit to stir the tea.")
+        assert "How long" in question.raise_for_status().json()["text"]
+        (await ask("tea-delay", delay)).raise_for_status()
+        tea, = rt.memory.list_standing_intents(_ROBOT)
+        assert tea.source_event_id == "tea" and tea.due_at == tea.created_at + 300
+
+    async with _durable_turn_session(tmp_path, auth, planner) as (rt, _, ask, *_):
+        question = await ask("bread", "Remind me in a bit to check the bread.")
+        assert "How long" in question.raise_for_status().json()["text"]
+        answer = await ask(answer_id, delay)
+        rows = rt.memory.list_standing_intents(_ROBOT)
+        assert tea in rows
+        if answer_id == "tea-delay":
+            assert [r.source_event_id for r in rows] == ["tea"]
+        else:
+            answer.raise_for_status()
+            bread, = [r for r in rows if r != tea]
+            assert bread.source_event_id == "bread" and bread.due_at == bread.created_at + 300
