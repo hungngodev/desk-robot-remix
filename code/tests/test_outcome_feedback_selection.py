@@ -198,6 +198,22 @@ def test_timing_is_distinct_from_usefulness(tmp_path, text, topic):
     assert learned.get("topic") == topic
 
 
+@pytest.mark.parametrize("correction", ["Not helpful", "Good timing, but not helpful"])
+def test_timing_praise_does_not_mask_a_reversed_rating(tmp_path, correction):
+    store = MemoryStore(tmp_path, [_RID])
+    row = store.record_outcome(
+        _RID, event_id="sketch", cue="art", chosen_action="express", outcome="displayed",
+    )
+    store.attach_outcome_feedback(_RID, row.event_id, "Helpful", outcome_id=row.id)
+    assert _signal(store)["signal"] == "positive"
+    store.attach_outcome_feedback(_RID, row.event_id, correction, outcome_id=row.id)
+
+    reopened = MemoryStore(tmp_path, [_RID])
+    assert reopened.get_outcome(_RID, row.id).feedback == correction
+    advice = _signal(reopened)
+    assert advice and advice.get("topic", advice["signal"]) == "negative"
+
+
 @pytest.mark.parametrize("change", ["withdraw", "reverse", "sibling"])
 def test_upgrade_identifies_a_single_rated_sibling(tmp_path, change):
     store = MemoryStore(tmp_path, [_RID])
