@@ -4038,27 +4038,12 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
 
 @pytest.mark.parametrize("slip_phase", ["lift_up", "hold_interval"])
 async def test_hardware_pickup_fails_promptly_on_slip_during_lift_and_hold(
-    settings, tmp_path, slip_phase, monkeypatch,
+    settings, tmp_path, slip_phase, simulated_motion_clock,
 ):
     """Tactile loss during lift_up or hold_seconds aborts promptly without jaw re-close."""
     import json
 
-    from desk_robot import grasp_feedback
-    from desk_robot.virtual_desk import VirtualDeskClock
-
-    # Keep servo dwell and ADC age on one clock regardless of runner scheduling.
-    clock = VirtualDeskClock()
-
-    async def advance(seconds):
-        clock.advance_us(max(1, round(seconds * 1_000_000)))
-        await asyncio.sleep(0)
-
-    monkeypatch.setattr(grasp_feedback, "time", SimpleNamespace(monotonic=lambda: clock.now_s))
-    monkeypatch.setattr(grasp_feedback, "continuous_monotonic", lambda: clock.now_s)
-    monkeypatch.setattr(grasp_feedback, "asyncio", SimpleNamespace(
-        sleep=advance, timeout=asyncio.timeout, CancelledError=asyncio.CancelledError,
-    ))
-
+    clock = simulated_motion_clock
     calibration = json.loads(settings.robots[0].calibration.read_text())
     calibration.update(
         simulation_only=False, hold_seconds=3, robot_id="robot-01",
@@ -4093,7 +4078,7 @@ async def test_hardware_pickup_fails_promptly_on_slip_during_lift_and_hold(
     async def status():
         nonlocal lift_polls
         body = await orig_status()
-        head._watchdog(round(time.monotonic() * 1000))
+        head._watchdog(clock.now_ms)
         settled = True
         lift_now = commanded_lift
         if f"lift {up_angle}" in head.commands and head.commands.count(f"lift {up_angle}") >= 1:
@@ -4144,7 +4129,7 @@ async def test_hardware_pickup_fails_promptly_on_slip_during_lift_and_hold(
 
     async def wait_for_frame(robot_id, after, *, sources, timeout_s):
         frames[:] = [SimpleNamespace(
-            source="proactive", jpeg=await head.snapshot(), received_at=time.monotonic(),
+            source="proactive", jpeg=await head.snapshot(), received_at=clock.now_s,
         )]
         return frames[0]
 
