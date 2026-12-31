@@ -22,7 +22,9 @@ NEW = "Remember to bring the revised notebook."
 REQUEST = "Update my reminder to the revised notebook when red shapes change."
 
 
-@pytest.mark.parametrize("case", ["query-edit", "message-edit", "late-create", "unchanged"])
+@pytest.mark.parametrize("case", [
+    "query-edit", "message-edit", "late-create", "before-insert", "unchanged",
+])
 async def test_revised_target_not_eligible_from_old_camera_source(tmp_path, monkeypatch, case):
     monkeypatch.setenv("DESK_ROBOT_API_TOKEN", "o" * 40)
     monkeypatch.setenv("DESK_ROBOT_TOOL_TOKEN", "t" * 40)
@@ -78,7 +80,12 @@ async def test_revised_target_not_eligible_from_old_camera_source(tmp_path, monk
     actual_store = rt.pet._store_observation
     stored = []
 
+    captured, allow_store = asyncio.Event(), asyncio.Event()
+
     async def held_store(robot_id, change, **kwargs):
+        if case == "before-insert" and not stored and kwargs.get("camera_derived"):
+            captured.set()
+            await asyncio.wait_for(allow_store.wait(), 5)
         ret = await actual_store(robot_id, change, **kwargs)
         if ret is not None and kwargs.get("camera_derived") and "red" in change.description:
             stored.append((ret, change.description))
@@ -150,7 +157,7 @@ async def test_revised_target_not_eligible_from_old_camera_source(tmp_path, monk
                     )
                 ).raise_for_status().json()["id"]
 
-            if case != "late-create":
+            if case not in ("late-create", "before-insert"):
                 target_id = await create_target(
                     "blue shapes" if case == "query-edit" else "red shapes", OLD
                 )
@@ -167,6 +174,10 @@ async def test_revised_target_not_eligible_from_old_camera_source(tmp_path, monk
             assert await rt.coordinator.vision.detect(
                 await rt.coordinator.heads[RID].snapshot(), "red keys"
             )
+            if case == "before-insert":
+                await asyncio.wait_for(captured.wait(), 8)
+                target_id = await create_target("red shapes", NEW)
+                allow_store.set()
             await asyncio.wait_for(entered.wait(), 8)
             original, summary = stored[0]
             retained_id = original.event_id
@@ -177,9 +188,12 @@ async def test_revised_target_not_eligible_from_old_camera_source(tmp_path, monk
                 and rt.memory.witnessed_episode_revision(RID, retained_id) == (summary, 0)
             )
             assert state.last_change is None or state.last_change.kind != "object"
-            assert [(item.id, item.revision) for item in original.matched_intents] == (
-                [] if case in ("query-edit", "late-create") else [(target_id, 1)]
-            )
+            if case == "before-insert":
+                assert first["observed_at"] < current().created_at
+            else:
+                assert [(item.id, item.revision) for item in original.matched_intents] == (
+                    [] if case in ("query-edit", "late-create") else [(target_id, 1)]
+                )
             if case == "late-create":
                 assert not rt.memory.list_standing_intents(RID)
                 target_id = await create_target("red shapes", NEW)
@@ -273,6 +287,9 @@ async def test_revised_target_not_eligible_from_old_camera_source(tmp_path, monk
                 "SPOKEN",
                 speaker.spoken,
             )
+            if case == "before-insert":
+                later, = [r for r in await rows() if r["event_id"] == stored[1][0].event_id]
+                assert later["observed_at"] > second.created_at == after.created_at
             if case == "unchanged":
                 assert (
                     first_speaks == ((RID, OLD),)
@@ -287,4 +304,5 @@ async def test_revised_target_not_eligible_from_old_camera_source(tmp_path, monk
                     and speaker.spoken == [(RID, NEW)]
                 )
         finally:
+            allow_store.set()
             release.set()
