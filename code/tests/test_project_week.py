@@ -1640,7 +1640,7 @@ async def test_owner_correction_does_not_replay_observation_reply(tmp_path, monk
 
 
 @pytest.mark.parametrize("case", ["visible", "visible-corrected", "hidden-corrected"])
-async def test_rediscovered_project_cannot_borrow_an_unseen_owner_revision(tmp_path, monkeypatch, case):
+async def test_rediscovered_project_keeps_owner_revision(tmp_path, monkeypatch, case):
     token, _ = _set_env_tokens(monkeypatch)
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
     title = "Moon puzzle"
