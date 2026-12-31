@@ -446,7 +446,7 @@ async def test_operator_cli_disables_ambient_proxy_for_device_bearer(
     assert '"calibration_approved": false' in capsys.readouterr().out
 
 
-def _run_operator_cli_with_fake_head():
+def _run_operator_cli_with_fake_head(*, cancel_on_ready=False):
     import asyncio
     import os
     import sys
@@ -482,11 +482,42 @@ def _run_operator_cli_with_fake_head():
     sys.modules["desk_robot.config"] = SimpleNamespace(load_settings=lambda _: settings)
     sys.modules["desk_robot.transport"] = SimpleNamespace(HttpHead=lambda *a, **kw: Head())
     sys.modules["httpx"] = SimpleNamespace(AsyncClient=lambda **kw: nullcontext())
-    asyncio.run(capture_module().main())
+
+    async def run():
+        if cancel_on_ready:
+            # Cancel the task as its awaited result is delivered, as asyncio.run does
+            # on SIGINT. A shield would make the last future its outer waiter.
+            loop = asyncio.get_running_loop()
+            operator = asyncio.current_task()
+
+            class Interruptible(asyncio.Future):
+                def set_result(self, value):
+                    if self is latest and armed:
+                        operator.cancel()
+                    super().set_result(value)
+
+            def future():
+                nonlocal latest
+                latest = Interruptible(loop=loop)
+                return latest
+
+            def readable(fd, callback, *args):
+                nonlocal armed
+                assert fd == sys.stdin.fileno()
+                armed = True
+                loop.call_soon(callback, *args)
+
+            latest, armed = None, False
+            loop.create_future = future
+            loop.add_reader = readable
+        await capture_module().main()
+
+    asyncio.run(run())
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("action", "view"), [
+    ("cancel_on_ready", 1),
     ("complete", 12), ("interrupt", 1), ("interrupt", 2), ("eof", 2), ("partial_eof", 2),
 ])
 async def test_operator_cli_waits_for_enter_without_holding_shutdown(tmp_path, action, view):
@@ -499,7 +530,8 @@ async def test_operator_cli_waits_for_enter_without_holding_shutdown(tmp_path, a
     folder = tmp_path.resolve() / "images"
     child = await asyncio.create_subprocess_exec(
         sys.executable, "-c",
-        "import test_capture_dock_checkerboard as t; t._run_operator_cli_with_fake_head()",
+        "import test_capture_dock_checkerboard as t; "
+        f"t._run_operator_cli_with_fake_head(cancel_on_ready={action == 'cancel_on_ready'})",
         "--config", "unused", "--robot", "robot-01", "--images", str(folder),
         "--count", "12", "--consent-to-save-private-jpegs",
         cwd=Path(__file__).parent, stdin=PIPE, stdout=PIPE, stderr=PIPE,
@@ -534,6 +566,8 @@ async def test_operator_cli_waits_for_enter_without_holding_shutdown(tmp_path, a
     captures = view if action == "complete" else view - 1
     assert err.startswith(f"retired:{captures}\n".encode())
     assert (b"revoked\n" in err) == (captures > 0)
+    if action == "cancel_on_ready":
+        assert b"CancelledError" in err
     if action == "complete":
         assert code == 0 and json.loads(out)["images"] == 12
     else:

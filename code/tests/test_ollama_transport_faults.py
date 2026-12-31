@@ -115,3 +115,34 @@ async def test_model_transport_fault_releases_floor_for_next_turn(settings, faul
         assert events[-3:] == ["grant", (ids[0], "Recovered."), "release"]
         assert len(requests) == 2
         assert conversation.active is None
+
+
+@pytest.mark.parametrize("backend,partial", [
+    ("ollama", {"done": False}),
+    ("ollama", {"done": True, "done_reason": "length"}),
+    ("openai", {"finish_reason": "length"}),
+    ("openai", {"finish_reason": "content_filter"}),
+    ("openai", {"finish_reason": None}),
+])
+async def test_incomplete_decision_never_dispatches_a_parseable_tool(backend, partial):
+    from desk_robot.speech_adapters import ModelDecisionError, OllamaChat
+
+    settings = SimpleNamespace(model_endpoint=ModelEndpointConfig(api_format=backend))
+    complete = (
+        {"done": True, "done_reason": "stop"} if backend == "ollama"
+        else {"finish_reason": "tool_calls"}
+    )
+    replies = iter((partial, complete))
+
+    def respond(request):
+        call = {"function": {"name": "idea", "arguments": {"op": "save", "summary": "Puzzle"}}}
+        reply = {**next(replies), "message": {"role": "assistant", "tool_calls": [call]}}
+        body = reply if backend == "ollama" else {"choices": [reply]}
+        return httpx.Response(200, json=body)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        chat = OllamaChat(settings, client)
+        with pytest.raises(ModelDecisionError):
+            await chat.decide({}, ("idea",))
+        decision = await chat.decide({}, ("idea",))
+        assert decision.action == "tool" and decision.tool_calls[0].name == "idea"

@@ -158,23 +158,23 @@ def test_case_aliased_database_introduced_after_start_is_rejected(tmp_path):
         store.recent("pet_a")
 
 
-def test_failed_fts_rebuild_rolls_back_entire_schema_migration(tmp_path, monkeypatch):
+def test_failed_fts_rebuild_rolls_back_current_schema_transaction(tmp_path, monkeypatch):
     import sqlite3
 
-    database = tmp_path / "robot-1.sqlite3"
+    original = MemoryStore(tmp_path, ["robot-1"])
+    assert original.remember(
+        "robot-1", "old", "Retained private note", kind="touch",
+        source_robot="robot-1", witnessed=True, observed_at=1,
+    )
+    # Startup would repair the missing trigger before rebuilding the index.
+    # If rebuild fails, that repair and all other DDL must roll back together.
+    with original._connect("robot-1") as raw:
+        raw.execute("DROP TRIGGER memories_fts_insert")
+        expected_schema = raw.execute(
+            "SELECT type,name,sql FROM sqlite_master ORDER BY type,name"
+        ).fetchall()
+        expected_row = raw.execute("SELECT * FROM memories").fetchone()
     connect = sqlite3.connect
-    with connect(database) as raw:
-        raw.execute(
-            """CREATE TABLE memories (
-               event_id TEXT PRIMARY KEY, source_robot TEXT NOT NULL,
-               witnessed INTEGER NOT NULL, kind TEXT NOT NULL,
-               summary TEXT NOT NULL, observed_at REAL NOT NULL,
-               confidence REAL NOT NULL)"""
-        )
-        raw.execute(
-            "INSERT INTO memories VALUES (?,?,?,?,?,?,?)",
-            ("old", "robot-1", 1, "touch", "Legacy private note", 1, 1),
-        )
 
     class FailingConnection(sqlite3.Connection):
         def execute(self, sql, parameters=()):
@@ -190,21 +190,22 @@ def test_failed_fts_rebuild_rolls_back_entire_schema_migration(tmp_path, monkeyp
         with pytest.raises(sqlite3.OperationalError, match="injected FTS rebuild failure"):
             MemoryStore(tmp_path, ["robot-1"])
 
-    with connect(database) as raw:
-        assert "relay_token" not in {
-            row[1] for row in raw.execute("PRAGMA table_info(memories)")
-        }
+    with original._connect("robot-1") as raw:
         assert raw.execute(
-            "SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
-        ).fetchall() == [("memories",)]
-        assert raw.execute("SELECT summary FROM memories").fetchone() == (
-            "Legacy private note",
-        )
+            "SELECT type,name,sql FROM sqlite_master ORDER BY type,name"
+        ).fetchall() == expected_schema
+        assert raw.execute("SELECT * FROM memories").fetchone() == expected_row
+        assert raw.execute("SELECT robot_id FROM memory_identity").fetchone() == ("robot-1",)
         assert raw.execute("PRAGMA integrity_check").fetchone() == ("ok",)
 
     reopened = MemoryStore(tmp_path, ["robot-1", "robot-10"])
-    assert reopened.search("robot-1", "legacy")[0].event_id == "old"
-    assert reopened.search("robot-10", "legacy") == []
+    assert reopened.search("robot-1", "retained")[0].event_id == "old"
+    assert reopened.search("robot-10", "retained") == []
+    assert reopened.remember(
+        "robot-1", "fresh", "A fresh observation", kind="touch",
+        source_robot="robot-1", witnessed=True,
+    )
+    assert [item.event_id for item in reopened.search("robot-1", "fresh")] == ["fresh"]
 
 
 @pytest.mark.parametrize("suffix", ["-journal", "-wal", "-shm"])
@@ -282,8 +283,10 @@ def test_five_pet_database_rename_cannot_relabel_private_memory(tmp_path):
         assert reopened.core_facts(robot)[0].value == f"Private game of {robot}"
 
 
-def test_legacy_firsthand_provenance_cannot_be_adopted_by_wrong_pet(tmp_path):
+def test_existing_witnessed_schema_without_identity_cannot_be_adopted(tmp_path):
+    import hashlib
     import sqlite3
+    from contextlib import closing
 
     store = MemoryStore(tmp_path, ["pet_3"])
     assert store.remember(
@@ -291,17 +294,22 @@ def test_legacy_firsthand_provenance_cannot_be_adopted_by_wrong_pet(tmp_path):
         kind="scene", source_robot="pet_3", witnessed=True,
     )
     original = tmp_path / "pet_3.sqlite3"
-    with sqlite3.connect(original) as db:
+    with closing(sqlite3.connect(original)) as db, db:
         db.execute("DROP TABLE memory_identity")
-    original.rename(tmp_path / "pet_4.sqlite3")
+    wrong = tmp_path / "pet_4.sqlite3"
+    original.rename(wrong)
+    before = hashlib.sha256(wrong.read_bytes()).hexdigest()
 
-    with pytest.raises(ValueError, match="Legacy memory provenance"):
+    with pytest.raises(ValueError, match="^Private memory database identity unavailable$"):
         MemoryStore(tmp_path, ["pet_4"])
-    # The failing migration must not persist a newly assigned identity.
-    with sqlite3.connect(tmp_path / "pet_4.sqlite3") as db:
+    assert hashlib.sha256(wrong.read_bytes()).hexdigest() == before
+    with closing(sqlite3.connect(wrong)) as db:
         assert db.execute(
             "SELECT name FROM sqlite_master WHERE name='memory_identity'"
         ).fetchone() is None
+        assert db.execute("SELECT source_robot,summary FROM memories").fetchall() == [
+            ("pet_3", "Private observation"),
+        ]
 
 
 def test_relative_memory_root_is_anchored_to_original_working_directory(

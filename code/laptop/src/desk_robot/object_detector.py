@@ -16,11 +16,13 @@ from .object_targets import (
     ObjectOwner,
     ObjectQuery,
     _identity,
+    _label,
     _valid_request_identity,
 )
 from .vision import Detection, Vision, YoloWorldVision, validated_camera_sizes
 
 DEFAULT_FRAME_FRESH_US = 250_000
+DEFAULT_MIN_CONFIDENCE = 0.85
 
 
 @dataclass(frozen=True)
@@ -101,15 +103,17 @@ def _frame_valid(frame: DetectorFrame, query: ObjectQuery, owner: ObjectOwner,
     return None
 
 
-def _checked_detection(results: object, label: str, width: int, height: int,
-                       threshold: float) -> tuple[str, Detection | None]:
+def select_unique_detection(
+    results: object, label: str, width: int, height: int, threshold: float,
+) -> tuple[str, Detection | None]:
     """A low score is uncertain, not a trustworthy negative observation."""
     if type(results) is not list or len(results) > 128:
         return "invalid_detector_result", None
     checked: list[Detection] = []
     for item in results:
         if (type(item) is not Detection or type(item.label) is not str
-                or item.label != label):
+                or item.label != label
+                or (item.observed_label is not None and not _label(item.observed_label))):
             return "invalid_detector_result", None
         box = item.box
         if (type(item.confidence) not in (int, float)
@@ -127,14 +131,14 @@ def _checked_detection(results: object, label: str, width: int, height: int,
     if best.confidence < threshold:
         return "inconclusive_low_confidence", None
     # A weaker distinct candidate still prevents a unique object association.
-    # Only exact duplicate boxes can coalesce without that association.
-    if len({d.box for d in checked}) > 1:
+    # Equal boxes can coalesce only when their appearance cues agree.
+    if len({(d.box, d.observed_label) for d in checked}) > 1:
         return "inconclusive_multiple_candidates", None
     # Normalize only after validation and unique candidate selection. Equal
     # numeric boxes must not produce order-dependent types or signed zero.
     x0, y0, x1, y1 = best.box
     box = (float(x0) + 0.0, float(y0) + 0.0, float(x1), float(y1))
-    return "camera_seen", Detection(best.label, float(best.confidence), box)
+    return "camera_seen", Detection(best.label, float(best.confidence), box, best.observed_label)
 
 
 def _valid_sha256_hex(value: object) -> bool:
@@ -160,7 +164,7 @@ async def detect_object_frame(
     safety_clear: Callable[[], bool],
     fresh_us: int = DEFAULT_FRAME_FRESH_US,
     timeout_s: float = 2.0,
-    min_confidence: float = 0.85,
+    min_confidence: float = DEFAULT_MIN_CONFIDENCE,
 ) -> DetectorReceipt:
     """Inspect one frame, fail closed on stale completion or human/STOP priority.
 
@@ -339,8 +343,7 @@ async def detect_object_frame(
         reason = live()
         if reason:
             return reject(reason)
-        outcome, best = _checked_detection(results, query.label, width, height,
-                                           min_confidence)
+        outcome, best = select_unique_detection(results, query.label, width, height, min_confidence)
         if outcome == "invalid_detector_result":
             return reject(outcome)
         if outcome in ("inconclusive_low_confidence", "inconclusive_multiple_candidates"):

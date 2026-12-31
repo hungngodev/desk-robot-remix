@@ -12,9 +12,9 @@ from .sensor_event_contract import is_uint
 
 # Wire diagnostic limits, checked against the compiled WROOM helpers.
 # Critical lanes can have stricter per-robot local clearance calibration.
-_CRITICAL_EXPIRY_MS = 200
-_SIDE_EXPIRY_MS = 351
-_MIN_SIGNAL_97 = 32
+CRITICAL_EXPIRY_MS = 200
+SIDE_EXPIRY_MS = 351
+MIN_SIGNAL_97 = 32
 
 
 def validate_optics(data: object, robot_id: str, *, elapsed_ms: float | None = None) -> dict:
@@ -58,11 +58,11 @@ def validate_optics(data: object, robot_id: str, *, elapsed_ms: float | None = N
         if not (present & (1 << channel)) and any(
                 raw[field][channel] for field in raw):
             raise ValueError("Absent optical lane contains sample data")
-        expiry_ms = _CRITICAL_EXPIRY_MS if channel < 5 else _SIDE_EXPIRY_MS
+        expiry_ms = CRITICAL_EXPIRY_MS if channel < 5 else SIDE_EXPIRY_MS
         if valid & (1 << channel) and age >= expiry_ms:
             raise ValueError("Stale optical sample marked valid")
         # Match the pinned WROOM driver minimum: 0.25 Mcps in Q9.7.
-        if valid & (1 << channel) and raw["signal_97"][channel] < _MIN_SIGNAL_97:
+        if valid & (1 << channel) and raw["signal_97"][channel] < MIN_SIGNAL_97:
             raise ValueError("Weak optical sample marked valid")
     extra: dict[str, object] = {}
     if elapsed_ms is not None:
@@ -74,7 +74,7 @@ def validate_optics(data: object, robot_id: str, *, elapsed_ms: float | None = N
         host_valid = 0
         host_ages: list[int] = []
         for channel, age in enumerate(raw["age_ms"]):
-            expiry_ms = _CRITICAL_EXPIRY_MS if channel < 5 else _SIDE_EXPIRY_MS
+            expiry_ms = CRITICAL_EXPIRY_MS if channel < 5 else SIDE_EXPIRY_MS
             if clock_valid:
                 bounded = min(4294967295, age + math.ceil(elapsed_ms))
                 host_ages.append(bounded)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -12,8 +13,9 @@ import pytest
 from desk_robot import cli
 from desk_robot.api import create_app
 from desk_robot.config import RobotConfig, Settings, load_settings
+from desk_robot.memory import MemoryStore
 from desk_robot.runtime import Runtime
-from desk_robot.simulator import SimulatedChat, SimulatedSpeaker
+from desk_robot.simulator import LocalVirtualSpeaker, SimulatedChat, SimulatedSpeaker
 from desk_robot.speech_adapters import OllamaChat
 from fastapi.testclient import TestClient
 
@@ -173,14 +175,17 @@ def _exercise_pet_routes(client, store, robot_id, headers):
     created = client.post(
         f"/v1/pet/{robot_id}/reminders",
         headers=headers,
-        json={"trigger_kind": "timer", "trigger_query": "tea", "message": "Drink tea"},
+        json={"trigger_kind": "timer", "trigger_query": "tea", "message": "Drink tea",
+              "due_at": 4_100_000_000},
     )
     assert created.status_code == 200
+    assert created.json()["due_at"] == 4_100_000_000
     intent_id = created.json()["id"]
 
     listed = client.get(f"/v1/pet/{robot_id}/reminders", headers=headers)
     assert listed.status_code == 200
     assert [r["id"] for r in listed.json()["reminders"]] == [intent_id]
+    assert listed.json()["reminders"][0]["due_at"] == 4_100_000_000
 
     deleted = client.delete(f"/v1/pet/{robot_id}/reminders/{intent_id}", headers=headers)
     assert deleted.status_code == 200
@@ -191,7 +196,42 @@ def _exercise_pet_routes(client, store, robot_id, headers):
     assert repeat_del.status_code == 409
 
 
+def test_pet_ideas_rejects_adding_and_dismissing_together():
+    with pytest.raises(SystemExit) as error:
+        cli._build_parser().parse_args([
+            "pet", "ideas", "robot-01", "--add", "Try painting", "--dismiss", "idea-1",
+        ])
+    assert error.value.code == 2
+
+
 @pytest.mark.asyncio
+async def test_habit_edits_require_a_complete_pair_before_contacting_the_pet():
+    parser = cli._build_parser()
+    calls = []
+
+    def handle(request):
+        calls.append((request.method, json.loads(request.content) if request.content else {}))
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1", transport=httpx.MockTransport(handle),
+    ) as client:
+        async def habits(*options):
+            args = parser.parse_args(["pet", "habits", "robot-01", *options])
+            return await cli._request_pet(client, args)
+
+        for incomplete in [("--key", "tone"), ("--value", "true")]:
+            with pytest.raises(ValueError, match="--key and --value"):
+                await habits(*incomplete)
+        assert not calls
+        await habits()
+        assert calls == [("GET", {})]
+        for value in ("false", "0", "null", '""'):
+            await habits("--key", "tone", "--value", value)
+            method, payload = calls[-1]
+            assert method == "POST" and json.dumps(payload["value"]) == value
+
+
 async def test_pet_cli_edit_preserves_character_path_traversal_and_json():
     seen: list[tuple[str, str, dict | None]] = []
 
@@ -204,6 +244,8 @@ async def test_pet_cli_edit_preserves_character_path_traversal_and_json():
             )
         if request.method == "POST" and request.url.path == "/v1/pet/robot-01/behavior":
             return httpx.Response(200, json={"robot_id": "robot-01", "revision": 2, **body})
+        if request.method == "POST" and request.url.path == "/v1/pet/robot-01/reminders":
+            return httpx.Response(200, json=body)
         return httpx.Response(404, json={"detail": "not found"})
 
     parser = cli._build_parser()
@@ -237,6 +279,13 @@ async def test_pet_cli_edit_preserves_character_path_traversal_and_json():
         assert live_result["revision"] == 2
         assert seen[-1][0] == "POST"
         assert seen[-1][2]["character"] == "Existing warm persona"
+
+        timer = await cli._request_pet(client, parser.parse_args([
+            "pet", "reminders", "robot-01", "--add", "--trigger-kind", "timer",
+            "--trigger-query", "tea", "--message", "Tea", "--due-at", "100",
+            "--deadline-at", "120",
+        ]))
+        assert (timer["due_at"], timer["deadline_at"]) == (100, 120)
 
         # Path traversal rejected on robot ID and --cancel reminder ID.
         for bad_robot in ("../admin", "robot/01", ".."):
@@ -404,7 +453,7 @@ async def _open_configured_behavior(tmp_path, monkeypatch, character, prefs, mod
             },
             trust_env=False,
         ) as client:
-            yield client
+            yield client, cfg
 
 
 @pytest.mark.parametrize("options", [
@@ -477,6 +526,121 @@ async def test_pet_constraints_read_and_revisioned_full_replacement(tmp_path, mo
         assert await command() == cleared
 
 
+def test_existing_profile_migrates_without_replacing_user_settings(tmp_path):
+    robot = "robot-01"
+    root = tmp_path / "memory"
+    store = MemoryStore(root, [robot])
+    saved = store.save_behavior_revision(
+        robot, 0, character="Curious.", preferences=["Likes puzzles."],
+    )
+    db = sqlite3.connect(root / f"{robot}.sqlite3")
+    try:
+        db.execute("ALTER TABLE pet_behavior_revisions DROP COLUMN name")
+        db.execute("ALTER TABLE pet_behavior_revisions DROP COLUMN voice")
+        db.commit()
+    finally:
+        db.close()
+    reopened = MemoryStore(root, [robot])
+    assert reopened.get_behavior_revision(robot, 1) == saved
+    updated = reopened.save_behavior_revision(
+        robot, 1, character=saved.character, preferences=saved.preferences,
+        name="Mochi", voice="af_bella",
+    )
+    assert (updated.revision, updated.name, updated.voice) == (2, "Mochi", "af_bella")
+    restored = reopened.undo_behavior_revision(robot, 1)
+    assert restored.name is restored.voice is None
+    assert restored.preferences == saved.preferences
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("You are Pip, a thoughtful companion.", "You are Mochi, a thoughtful companion."),
+    ("You are Mochi, a thoughtful companion.", "You are Mochi, a thoughtful companion."),
+    ("A friend of Pip, fond of tea.", "A friend of Pip, fond of tea."),
+    (" You are Pip, a pal.", "You are Mochi, a pal."),
+    ("You are Pip, a pal.  ", "You are Mochi, a pal."),
+])
+async def test_explicit_character_preview_matches_save(tmp_path, monkeypatch, text, expected):
+    parser = cli._build_parser()
+    async with _open_configured_behavior(tmp_path, monkeypatch, "Pip", [], None) as (client, _):
+        args = ["pet", "edit", "robot-01", "--expected-revision", "0", "--name", "Mochi",
+                "--character", text, "--preference", "Be kind."]
+        preview = await cli._request_pet(client, parser.parse_args([*args, "--dry-run"]))
+        assert (await client.get("/v1/pet/robot-01/profile")).json()["revision"] == 0
+        saved = await cli._request_pet(client, parser.parse_args(args))
+        for key in ("name", "character", "preferences"):
+            assert preview["proposal"][key] == saved[key]
+        assert saved["character"] == expected
+
+
+async def test_first_run_identity_preview_save_restart_and_undo(tmp_path, monkeypatch):
+    parser = cli._build_parser()
+    robot = "robot-01"
+    prompts, voices = [], []
+    original = "You are Pip, a curious companion."
+    prefs = ["Enjoys puzzles."]
+
+    async def model(request):
+        prompts.append(json.loads(request.content)["messages"][0]["content"])
+        return httpx.Response(200, json={"message": {"content": '{"action":"silence"}'}})
+
+    async def command(client, verb, *args):
+        return await cli._request_pet(client, parser.parse_args(["pet", verb, robot, *args]))
+
+    def open_pet():
+        return _open_configured_behavior(tmp_path, monkeypatch, original, prefs, model)
+
+    async with open_pet() as (client, settings):
+        edit = ["--expected-revision", "0", "--name", "Mochi", "--voice", "af_bella"]
+        before = await command(client, "show")
+        proposal = (await command(client, "edit", *edit, "--dry-run"))["proposal"]
+        assert proposal["character"] == "You are Mochi, a curious companion."
+        assert proposal["voice"] == "af_bella" and proposal["preferences"] == prefs
+        assert await command(client, "show") == before
+        for invalid in [{"name": "robot"}, {"voice": ""}, {"voice": "../bad"}]:
+            bad = await client.post(f"/v1/pet/{robot}/behavior", json=proposal | invalid)
+            assert bad.status_code == 422
+        saved = await command(client, "edit", *edit)
+        assert saved["revision"] == 1 and saved["name"] == "Mochi"
+        with pytest.raises(httpx.HTTPStatusError) as stale:
+            await command(client, "edit", *edit)
+        assert stale.value.response.status_code == 409
+        assert (await command(client, "show"))["name"] == "Mochi"
+        await command(client, "constraints", "--expected-revision", "1", "--dedup-window-s", "7")
+
+    async with open_pet() as (client, settings):
+        current = await command(client, "show")
+        assert (current["revision"], current["voice"], current["name"]) == (2, "af_bella", "Mochi")
+        assert current["robot_id"] == robot and current["preferences"] == prefs
+        assert "Mochi" in (await client.get("/ui")).text
+        await command(client, "turn", "Hello Mochi", "--event-id", "reopened_identity")
+        assert proposal["character"] in prompts[-1] and original not in prompts[-1]
+
+        async def speech(request):
+            voices.append(json.loads(request.content)["voice"])
+            return httpx.Response(503)
+
+        assert not settings.robot(robot).motion_enabled
+        async with httpx.AsyncClient(transport=httpx.MockTransport(speech)) as synth:
+            await LocalVirtualSpeaker(settings, synth).synthesize(settings.robot(robot), "Hello.")
+        assert voices == ["af_bella"]
+        await command(client, "undo", "0")
+        restored = await command(client, "show")
+        assert (restored["name"], restored["voice"], restored["character"]) == (
+            "Pip", "af_heart", original,
+        )
+    async with open_pet() as (client, settings):
+        assert (await command(client, "show"))["name"] == "Pip"
+        await command(client, "undo", "1")
+        assert (await command(client, "show"))["voice"] == "af_bella"
+        combined = await client.post(f"/v1/pet/{robot}/behavior", json={
+            "name": "Bean", "voice": "af_heart", "expected_revision": 4,
+            "character": "An enthusiastic explorer.",
+        })
+        assert combined.raise_for_status().json()["preferences"] == prefs
+        await command(client, "turn", "Hello Bean", "--event-id", "custom_character")
+        assert "Bean" in prompts[-1] and "An enthusiastic explorer." in prompts[-1]
+
+
 @pytest.mark.parametrize("first_change", ["character", "constraints"])
 async def test_configured_behavior_survives_first_edit_and_undo_zero(
     tmp_path, monkeypatch, first_change,
@@ -511,7 +675,9 @@ async def test_configured_behavior_survives_first_edit_and_undo_zero(
         return profile
 
     expected_character = edited if first_change == "character" else original
-    async with _open_configured_behavior(tmp_path, monkeypatch, original, prefs, model) as client:
+    async with _open_configured_behavior(
+        tmp_path, monkeypatch, original, prefs, model,
+    ) as (client, _):
         initial = await profile_and_prompt(client, "initial", original, prefs)
         assert initial["revision"] == 0
         assert (await command(client, "list"))["pets"][0]["preferences_count"] == len(prefs)
@@ -535,7 +701,9 @@ async def test_configured_behavior_survives_first_edit_and_undo_zero(
         changed = await profile_and_prompt(client, "first_edit", expected_character, prefs)
         assert changed["revision"] == 1
 
-    async with _open_configured_behavior(tmp_path, monkeypatch, original, prefs, model) as client:
+    async with _open_configured_behavior(
+        tmp_path, monkeypatch, original, prefs, model,
+    ) as (client, _):
         await profile_and_prompt(client, "reopened_edit", expected_character, prefs)
         await command(
             client, "edit", robot, "--expected-revision", "1", "--preference", replacement,
@@ -551,7 +719,9 @@ async def test_configured_behavior_survives_first_edit_and_undo_zero(
         assert restored["expression_style"] == initial["expression_style"]
         assert restored["learned_habits"][0]["key"] == "favorite_desk_item"
 
-    async with _open_configured_behavior(tmp_path, monkeypatch, original, prefs, model) as client:
+    async with _open_configured_behavior(
+        tmp_path, monkeypatch, original, prefs, model,
+    ) as (client, _):
         restored = await profile_and_prompt(client, "reopened_undo", original, prefs)
         assert restored["revision"] == 3
         proposal = tmp_path / "clear.json"
@@ -578,7 +748,9 @@ async def test_undo_zero_validates_configured_defaults_before_storing(
     def model(request):
         pytest.fail("Behavior editing must not call a model")
 
-    async with _open_configured_behavior(tmp_path, monkeypatch, character, prefs, model) as client:
+    async with _open_configured_behavior(
+        tmp_path, monkeypatch, character, prefs, model,
+    ) as (client, _):
         path = "/v1/pet/robot-01/behavior"
         safe = await client.post(path, json={
             "expected_revision": 0, "character": "Safe Pip", "preferences": ["Be concise."],
@@ -590,6 +762,28 @@ async def test_undo_zero_validates_configured_defaults_before_storing(
         assert (profile["revision"], profile["character"], profile["preferences"]) == (
             1, "Safe Pip", ["Be concise."],
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile", [
+    {}, {"name": None}, {"name": 1}, {"name": ""}, {"name": "robot"},
+])
+async def test_rename_checks_old_name_before_preview_or_save(profile):
+    def handle(request):
+        assert request.method == "GET"
+        return httpx.Response(200, json={
+            "robot_id": "robot-01", "character": "You are Pip, a pet.",
+            "preferences": [], **profile,
+        })
+
+    transport = httpx.MockTransport(handle)
+    async with httpx.AsyncClient(base_url="http://test", transport=transport) as c:
+        for options in (["--dry-run"], []):
+            args = cli._build_parser().parse_args([
+                "pet", "edit", "robot-01", "--expected-revision", "1", "--name", "Mochi", *options,
+            ])
+            with pytest.raises(ValueError, match="pet profile"):
+                await cli._request_pet(c, args)
 
 
 @pytest.mark.asyncio

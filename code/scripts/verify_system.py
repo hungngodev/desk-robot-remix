@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,14 +26,28 @@ ROOT = Path(__file__).resolve().parents[2]
 CODE = ROOT / "code"
 
 
+SUITES = ("python", "body", "wroom", "sense", "room", "dock", "virtual", "lab", "all")
+LAB_FILES = (
+    "tests/test_desk_lab.py",
+    "tests/test_phase5_virtual_desk_and_handoff.py",
+    "tests/test_project_week.py",
+    "tests/test_spatial_projection.py",
+    "tests/test_spatial_runtime_integration.py",
+    "tests/test_virtual_desk_turn_cadence.py",
+    "tests/test_virtual_sensor_parity.py",
+    "tests/test_virtual_spatial_startup.py",
+    "tests/test_pip_cart.py",
+)
+
+
 def steps(suite: str, build: Path) -> list[tuple[str, list[str], Path, int]]:
-    if suite not in ("python", "body", "wroom", "sense", "room", "dock", "virtual", "all"):
+    if suite not in SUITES:
         raise ValueError("Unknown verification suite")
     jobs: list[tuple[str, list[str], Path, int]] = []
     if suite in ("python", "all"):
         jobs += [
             ("python-tests", [sys.executable, "-m", "pytest", "-q", "-ra",
-                              "tests", "firmware/head/tests"], CODE, 900),
+                              "tests", "firmware/head/tests"], CODE, 2400),
             ("python-lint", [sys.executable, "-m", "ruff", "check",
                              "laptop/src", "laptop/server/overlay",
                              "laptop/server", "tests", "scripts",
@@ -92,6 +107,9 @@ def steps(suite: str, build: Path) -> list[tuple[str, list[str], Path, int]]:
                                 f"bench_nano_dock_{num:02d}"], ROOT, 600)
             for num in range(1, 6)
         ]
+    if suite == "lab":
+        jobs.append(("lab", [sys.executable, "-m", "pytest", "-q", "-ra", *LAB_FILES,
+                             "--junitxml", str(build / "lab.xml")], CODE, 900))
     if suite == "virtual":
         phases = [
             "tests/test_phase1_brain_reconciliation.py",
@@ -215,6 +233,22 @@ def required_upstream_fixture_errors() -> list[str]:
     return missing
 
 
+def _check_lab_report(path: Path) -> dict[str, int]:
+    cases = list(ET.parse(path).iter("testcase"))
+    counts = {file: 0 for file in LAB_FILES}
+    for case in cases:
+        if case.find("skipped") is not None:
+            raise ValueError(f"skipped required lab case {case.get('name')}")
+        module = case.get("classname", "").split(".")
+        file = "/".join(module[:2]) + ".py"
+        if file in counts:
+            counts[file] += 1
+    missing = [file for file, count in counts.items() if not count]
+    if missing:
+        raise ValueError("missing lab results for " + ", ".join(missing))
+    return counts
+
+
 def run(name: str, argv: list[str], cwd: Path, timeout: int) -> dict:
     started = time.monotonic()
     result = {
@@ -223,7 +257,7 @@ def run(name: str, argv: list[str], cwd: Path, timeout: int) -> dict:
         "elapsed_s": None, "output_tail": "",
     }
     env = {**_verification_git_env(), "PYTHONUNBUFFERED": "1"}
-    if name in ("python-tests", "virtual-sessions"):
+    if name in ("python-tests", "virtual-sessions", "lab"):
         env.pop("PYTEST_ADDOPTS", None)
     if name == "python-tests":
         try:
@@ -246,6 +280,12 @@ def run(name: str, argv: list[str], cwd: Path, timeout: int) -> dict:
         )
         result["exit_code"] = response.returncode
         result["pass"] = response.returncode == 0
+        if name == "lab" and result["pass"]:
+            try:
+                result["executed"] = _check_lab_report(Path(argv[-1]))
+            except (ET.ParseError, OSError, ValueError) as exc:
+                result["pass"] = False
+                result["error"] = f"INCOMPLETE: {exc}"
         result["output_tail"] = (response.stdout + "\n" + response.stderr)[-12000:]
     except subprocess.TimeoutExpired as exc:
         # subprocess may supply partial output as BYTES even with text=True.
@@ -452,7 +492,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--suite",
-        choices=["python", "body", "wroom", "sense", "room", "dock", "virtual", "all"],
+        choices=SUITES,
         default="body",
     )
     parser.add_argument("--report", type=Path,
@@ -478,6 +518,8 @@ def main() -> int:
     # Body stages run from ROOT; resolve the CLI path before changing their cwd.
     with ExitStack() as stack:
         build = args.build_dir
+        if args.suite == "lab":
+            build = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="desk-robot-lab-")))
         if build is None and args.suite in ("body", "all"):
             try:
                 build = Path(stack.enter_context(

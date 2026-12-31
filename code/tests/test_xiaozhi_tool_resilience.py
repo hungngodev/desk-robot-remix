@@ -15,16 +15,10 @@ from types import ModuleType, SimpleNamespace
 
 import httpx
 import pytest
+from xiaozhi_overlay import installed_bridge
 
 
-@pytest.fixture
-def bridge_tools(monkeypatch):
-    bridge = ModuleType("desk_robot_bridge")
-    bridge.robot_for_device = (
-        lambda device: "robot-01" if device == "mac-head-01" else None
-    )
-    registered = SimpleNamespace(device_id="mac-head-01")
-    bridge.connections = {"mac-head-01": registered}
+def _load_tools(monkeypatch, path):
     registry = ModuleType("plugins_func.register")
     registry.Action = SimpleNamespace(REQLLM=3, NONE=1)
     registry.ToolType = SimpleNamespace(IOT_CTL=5)
@@ -32,18 +26,32 @@ def bridge_tools(monkeypatch):
         action=action, result=result, response=response
     )
     registry.register_function = lambda *args, **kwargs: lambda fn: fn
-    monkeypatch.setitem(sys.modules, "desk_robot_bridge", bridge)
     monkeypatch.setitem(sys.modules, "plugins_func", ModuleType("plugins_func"))
     monkeypatch.setitem(sys.modules, "plugins_func.register", registry)
-    path = (
-        Path(__file__).resolve().parents[1]
-        / "laptop/server/overlay/desk_robot_tools.py"
-    )
     spec = importlib.util.spec_from_file_location("desk_tools_test", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     monkeypatch.setenv("DESK_ROBOT_TOOL_TOKEN", "s" * 40)
     monkeypatch.setenv("DESK_ROBOT_SPEECH_TOKEN", "r" * 40)
+    return module
+
+
+@pytest.fixture
+def bridge_tools(monkeypatch):
+    bridge = ModuleType("desk_robot_bridge")
+    bridge.BRIDGE_SESSION_ID = "fixture-bridge-session"
+    bridge.robot_for_device = (
+        lambda device: "robot-01" if device == "mac-head-01" else None
+    )
+    registered = SimpleNamespace(device_id="mac-head-01")
+    bridge.connections = {"mac-head-01": registered}
+    bridge.voice_turn_generation = {registered.device_id: 0}
+    monkeypatch.setitem(sys.modules, "desk_robot_bridge", bridge)
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "laptop/server/overlay/desk_robot_tools.py"
+    )
+    module = _load_tools(monkeypatch, path)
     module.registered_head = registered
     module.bridge = bridge
     return module
@@ -106,10 +114,13 @@ async def test_real_xiaozhi_tool_failure_returns_bounded_no_retry_error(
         assert len(receipt_id) == 32
         issued_us = int(request.headers["x-desk-robot-tool-receipt-at-us"])
         assert issued_us > 0
+        assert (request.headers["x-desk-robot-bridge-session"]
+                == bridge_tools.bridge.BRIDGE_SESSION_ID)
         signed_fields = [
-            2,
+            3,
             "robot-01",
             "mac-head-01",
+            bridge_tools.bridge.BRIDGE_SESSION_ID,
             0,
             request.method,
             request.url.path,
@@ -212,6 +223,14 @@ async def test_legacy_and_native_shared_tool_bridge_rejects_wrong_pet_receipt(
     },
     {
         "robot_id": "robot-01",
+        "answer": "A key is visible",
+        "source": "authenticated_xiao_camera_and_local_vlm",
+        "frames_used": 4,
+        "motor_authorized": False,
+        "charging_authorized": False,
+    },
+    {
+        "robot_id": "robot-01",
         "answer": "",
         "source": "authenticated_xiao_camera_and_local_vlm",
         "frames_used": 1,
@@ -243,15 +262,16 @@ async def test_readonly_visual_tool_requires_real_mac_camera_and_vlm_contract(
     assert "answer" not in outcome
 
 
+@pytest.mark.parametrize("frames", [2, 3])
 async def test_readonly_visual_tool_accepts_only_real_source_labeled_vlm_reply(
-    bridge_tools, monkeypatch,
+    bridge_tools, monkeypatch, frames,
 ):
     original = httpx.AsyncClient
     confirmed = {
         "robot_id": "robot-01",
         "answer": "A small red object might be a key",
         "source": "authenticated_xiao_camera_and_local_vlm",
-        "frames_used": 2,
+        "frames_used": frames,
         "motor_authorized": False,
         "charging_authorized": False,
     }
@@ -336,6 +356,7 @@ async def test_five_registered_heads_get_only_their_own_raw_power_gauge(
         )
     bridge.robot_for_device = resolve
     bridge_tools.robot_for_device = resolve
+    bridge.voice_turn_generation = dict.fromkeys(heads, 0)
     original = httpx.AsyncClient
     requests = []
 
@@ -367,20 +388,18 @@ async def test_five_registered_heads_get_only_their_own_raw_power_gauge(
     assert all(item["charging_verified"] is False for item in results)
 
 
+@pytest.mark.parametrize("change", ["speech", "reconnect"])
 async def test_human_speech_cancels_own_look_without_aborting_four_peer_status_reads(
-    bridge_tools, monkeypatch,
+    monkeypatch, tmp_path, change,
 ):
     import asyncio
 
-    # Use the real connection registry and speech edge; only HTTP is simulated.
-    monkeypatch.syspath_prepend(str(Path(bridge_tools.__file__).parent))
-    monkeypatch.delitem(sys.modules, "desk_robot_bridge")
+    # Use the installed plugin, connection registry and speech edge.
     monkeypatch.setitem(sys.modules, "desk_robot_native_omni", None)
-    import desk_robot_bridge as bridge
-
-    bridge_tools.bridge = bridge
-    bridge_tools.connections = bridge.connections
-    bridge_tools.robot_for_device = bridge.robot_for_device
+    bridge = installed_bridge(monkeypatch, tmp_path)
+    path = Path(bridge.__file__).parent / "plugins_func/functions/desk_robot_tools.py"
+    bridge_tools = _load_tools(monkeypatch, path)
+    assert bridge_tools.tool_receipt_headers is bridge.tool_receipt_headers
     devices = {f"robot-{i:02d}": f"mac-head-{i:02d}" for i in range(1, 6)}
     monkeypatch.setenv("DESK_ROBOT_DEVICE_MAP", json.dumps(devices))
     heads = {robot: SimpleNamespace(device_id=device) for robot, device in devices.items()}
@@ -396,11 +415,13 @@ async def test_human_speech_cancels_own_look_without_aborting_four_peer_status_r
     async def handler(request):
         robot = request.url.path.split("/")[3]
         assert request.headers["x-desk-robot-tool-receipt-device"] == devices[robot]
-        assert robot not in requested  # No duplicate or retry.
-        requested.add(robot)
+        assert request.headers["x-desk-robot-bridge-session"] == bridge.BRIDGE_SESSION_ID
+        generation = int(request.headers["x-desk-robot-tool-receipt-generation"])
+        assert (robot, generation) not in requested  # No duplicate or retry.
+        requested.add((robot, generation))
         if len(requested) == len(heads):
             all_entered.set()
-        if robot == "robot-01":
+        if robot == "robot-01" and generation == 0:
             assert (request.method, request.url.path) == ("POST", "/v1/pet/robot-01/look")
             assert json.loads(request.content) == {"question": "What moved?"}
             try:
@@ -423,8 +444,13 @@ async def test_human_speech_cancels_own_look_without_aborting_four_peer_status_r
     ]
     try:
         await asyncio.wait_for(all_entered.wait(), timeout=2)
-        assert requested == set(heads)
-        assert bridge.record_human_voice(heads[first], "speech_start")
+        assert requested == {(robot, 0) for robot in heads}
+        if change == "speech":
+            assert bridge.record_human_voice(heads[first], "speech_start")
+        else:
+            bridge.unregister(heads[first])
+            heads[first] = SimpleNamespace(device_id=devices[first])
+            bridge.register(heads[first])
         retired = await asyncio.wait_for(own, timeout=2)
         assert look_cancelled.is_set()
         assert retired.action == bridge_tools.Action.NONE
@@ -435,6 +461,10 @@ async def test_human_speech_cancels_own_look_without_aborting_four_peer_status_r
         release_status.set()
         completed = await asyncio.wait_for(asyncio.gather(*statuses), timeout=2)
         assert completed == [{"robot_id": robot, "armed": False} for robot in peers]
+        assert await bridge_tools.call(heads[first], "status") == {
+            "robot_id": first, "armed": False,
+        }
+        assert (first, 1) in requested
     finally:
         for task in [own, *statuses]:
             if not task.done():
@@ -696,7 +726,9 @@ async def test_pinned_plugin_executor_keeps_live_loop_responsive_under_sync_tool
         ns["_PLUGIN_POOL"].shutdown(wait=True, cancel_futures=True)
 
 
-@pytest.mark.parametrize("superseded_by", ["new_speech", "head_reconnect"])
+@pytest.mark.parametrize("superseded_by", [
+    "new_speech", "head_reconnect", "bridge_restart", "lost_generation", "boolean_generation",
+])
 async def test_inflight_xiaozhi_tool_cannot_publish_late_other_turn_result(
     bridge_tools, monkeypatch, superseded_by,
 ):
@@ -705,7 +737,7 @@ async def test_inflight_xiaozhi_tool_cannot_publish_late_other_turn_result(
 
     ready, release = asyncio.Event(), asyncio.Event()
     bridge = bridge_tools.bridge
-    bridge.voice_turn_generation = {"mac-head-01": 3}
+    calls = []
 
     class DelayedMac:
         def __init__(self, *args, **kwargs):
@@ -718,6 +750,7 @@ async def test_inflight_xiaozhi_tool_cannot_publish_late_other_turn_result(
             return False
 
         async def post(self, *args, **kwargs):
+            calls.append(kwargs["headers"])
             ready.set()
             await release.wait()
             return httpx.Response(200, json={
@@ -734,6 +767,12 @@ async def test_inflight_xiaozhi_tool_cannot_publish_late_other_turn_result(
         await asyncio.wait_for(ready.wait(), timeout=1)
         if superseded_by == "new_speech":
             bridge.voice_turn_generation["mac-head-01"] += 1
+        elif superseded_by == "bridge_restart":
+            bridge.BRIDGE_SESSION_ID = "replacement-bridge"
+        elif superseded_by == "lost_generation":
+            del bridge.voice_turn_generation["mac-head-01"]
+        elif superseded_by == "boolean_generation":
+            bridge.voice_turn_generation["mac-head-01"] = False
         else:
             bridge.connections["mac-head-01"] = SimpleNamespace(
                 device_id="mac-head-01"
@@ -743,6 +782,7 @@ async def test_inflight_xiaozhi_tool_cannot_publish_late_other_turn_result(
         assert result["retried"] is False
         assert "superseded" in result["error"]
         assert "OLD CAMERA ANSWER" not in str(result)
+        assert len(calls) == 1 and bridge_tools.voice_turn_response(result).action == 1
     finally:
         release.set()
         await asyncio.gather(task, return_exceptions=True)
@@ -1132,8 +1172,10 @@ async def test_native_pickup_job_failure_is_not_a_lookup_failure(
     monkeypatch.setattr(bridge_tools.httpx, "AsyncClient", lambda **kwargs:
                         original(transport=httpx.MockTransport(handler), **kwargs))
     question = "Is the pickup job done" + (", and what just happened?" if compound else "?")
+    batch = native.native_readonly_requests_with_capacity(question)
+    assert not batch.over_capacity and batch.replacement is None
     facts = await session._run_readonly_batch([
-        (route, payload, 0, 0) for route, payload in native.native_readonly_requests(question)
+        (route, payload, 0, 0) for route, payload in batch.requests
     ])
     assert calls.count(("GET", "/v1/robots/robot-01/jobs/latest-pickup")) == 1
     assert len(calls) == (2 if compound else 1)
@@ -1292,7 +1334,26 @@ async def test_already_cancelled_voice_turn_does_not_start_mac_tool_http(
     assert bridge_tools.voice_turn_response(result).action == 1
 
 
-@pytest.mark.parametrize("change", ["signal", "generation", "reconnect"])
+@pytest.mark.parametrize("missing", ["generation", "session"])
+async def test_missing_tool_identity_cannot_issue_first_turn_request(
+    bridge_tools, monkeypatch, missing,
+):
+    bridge = bridge_tools.bridge
+    if missing == "generation":
+        bridge.voice_turn_generation.clear()
+    else:
+        del bridge.BRIDGE_SESSION_ID
+
+    class ForbiddenHTTP:
+        def __init__(self, **kwargs):
+            raise AssertionError("No signed read without a current turn and session")
+
+    monkeypatch.setattr(bridge_tools.httpx, "AsyncClient", ForbiddenHTTP)
+    result = await bridge_tools.call(bridge_tools.registered_head, "status")
+    assert result == {"error": "Robot tool turn identity invalid", "retried": False}
+
+
+@pytest.mark.parametrize("change", ["signal", "generation", "reconnect", "session"])
 @pytest.mark.parametrize("queued", [True, False])
 async def test_readonly_tool_rechecks_turn_before_open_and_dispatch(
     bridge_tools, monkeypatch, change, queued,
@@ -1312,11 +1373,14 @@ async def test_readonly_tool_rechecks_turn_before_open_and_dispatch(
             signal.set()
         elif change == "generation":
             bridge.voice_turn_generation[device] += 1
+        elif change == "session":
+            bridge.BRIDGE_SESSION_ID = "new-session"
         else:
             bridge.connections[device] = SimpleNamespace(device_id=device)
 
     def reply(request):
         sent.append(request.method)
+        assert request.headers["x-desk-robot-bridge-session"] == bridge.BRIDGE_SESSION_ID
         return httpx.Response(200, json={"robot_id": "robot-01"})
 
     class Client(httpx.AsyncClient):
@@ -1592,7 +1656,7 @@ async def test_obsolete_http_teardown_failure_is_observed(
 
 
 @pytest.mark.parametrize("route", ["look", "status", "pickup", "stop"])
-@pytest.mark.parametrize("invalidation", ["current", "generation", "reconnect", "remap"])
+@pytest.mark.parametrize("invalidation", ["current", "generation", "reconnect", "remap", "session"])
 @pytest.mark.parametrize("failure", [httpx.ReadTimeout, httpx.ConnectError])
 async def test_tool_transport_failure_cannot_request_speech_for_obsolete_turn(
     bridge_tools, monkeypatch, route, invalidation, failure,
@@ -1613,6 +1677,8 @@ async def test_tool_transport_failure_cannot_request_speech_for_obsolete_turn(
             bridge.voice_turn_generation[device] += 1
         elif invalidation == "reconnect":
             bridge.connections[device] = SimpleNamespace(device_id=device)
+        elif invalidation == "session":
+            bridge.BRIDGE_SESSION_ID = "replacement-bridge"
         elif invalidation == "remap":
             monkeypatch.setattr(bridge_tools, "robot_for_device", lambda _: "robot-02")
         raise failure("unavailable", request=request)

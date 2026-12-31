@@ -149,6 +149,7 @@ def test_runtime_only_ci_imports_exact_source_inventory(tmp_path, fault):
 
 # These standalone commands explicitly use an extra, not the wheel's base runtime.
 _SCRIPT_EXTRAS = {
+    "train_lab_pickup.py": ("lab", "opencv-python"),
     "calibrate_dock_camera.py": ("vision", "opencv-python"),
     "generate_dock_tag.py": ("vision", "opencv-python"),
     "serial_bench.py": ("room", "pyserial"),
@@ -160,10 +161,11 @@ _SCRIPT_EXTRAS = {
 # the wire and personality modules. audioop is part of the server's Python 3.11 runtime.
 _EXTERNAL_MODULES = {
     "scripts/render_product_concept.py": {"bpy", "mathutils"},
-    "laptop/server/overlay/desk_robot_bridge.py": {"core", "plugins_func"},
+    "laptop/server/overlay/desk_robot_bridge.py": {"core", "desk_robot_omni_wire", "plugins_func"},
     "laptop/server/overlay/desk_robot_omni_mac.py": {"desk_robot_omni_wire"},
     "laptop/server/overlay/desk_robot_native_omni.py": {
-        "audioop", "desk_robot_omni_wire", "opuslib_next", "plugins_func",
+        "audioop", "desk_robot_omni_wire", "desk_robot_spoken_requests",
+        "opuslib_next", "plugins_func",
     },
     "laptop/server/overlay/desk_robot_tools.py": {"desk_robot_omni_wire", "plugins_func"},
     "laptop/server/overlay/desk_robot_voice_intents.py": {

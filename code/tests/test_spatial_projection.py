@@ -186,3 +186,122 @@ def test_non_ascii_calibration_identity_rejected(identity):
 def test_ascii_calibration_identity_preserved(identity):
     cal = replace(calibration(), calibration_id=identity)
     assert project(cal, 320, 240).calibration_id == identity
+
+
+def test_lab_dwell_projects_the_same_seconds_across_camera_rates():
+    pytest.importorskip("mujoco")
+    from evaluate_desk_view import evaluate
+
+    slow = evaluate(hz=2)
+    fast = evaluate(hz=37)
+    assert slow["dwell_s"] == fast["dwell_s"]
+    for result in (slow, fast):
+        # Table coordinates (450, 340) and (550, 160) in 100 mm cells.
+        grid = result["dwell_s"]
+        assert grid[3][4] == 1.75 and grid[1][5] == 1.25
+        assert sum(map(sum, grid)) == 3
+        assert result["unknown_s"] == 4
+        assert result["unknown_by_reason_s"] == {
+            "out_of_frame": 1, "occluded": 1, "off_desk": 1, "gap": 1,
+        }
+        assert result["coverage"] == pytest.approx(3 / 7)
+        assert result["max_projection_error_mm"] < 1e-6
+        reasons = {tuple(t["target_mm"]): t["visibility"] for t in result["trace"]
+                   if t["target_mm"] is not None}
+        assert reasons[55, 0] == "out_of_frame"
+        assert reasons[220, 0] == "occluded"  # desk under the red key
+        assert reasons[790, 0] == "off_desk"
+
+
+def test_lab_dwell_abstains_when_only_the_target_is_in_view():
+    pytest.importorskip("mujoco")
+    from evaluate_desk_view import evaluate
+
+    near = evaluate(eye_height_mm=450, eye_distance_mm=800)
+    assert near["eye"]["visibility"] == "out_of_frame"
+    assert near["trace"][0]["visibility"] == "visible"
+    assert near["max_projection_error_mm"] is None
+    assert near["coverage"] == 0
+    assert near["unknown_s"] == near["elapsed_s"]
+    assert sum(map(sum, near["dwell_s"])) == 0
+    farther = evaluate(eye_height_mm=450, eye_distance_mm=900)
+    assert farther["eye"]["visibility"] == "visible"
+    assert 0 < farther["eye"]["row_px"] < 2
+    assert 68 < farther["camera"]["desk_start_x_mm"] < 69
+    assert farther["coverage"] > 0
+
+
+def test_uncertain_desk_replay_conserves_seconds_and_reports_unknown():
+    pytest.importorskip("mujoco")
+    from evaluate_desk_view import evaluate
+
+    slow = evaluate(hz=2, sigma_mm=90)
+    fast = evaluate(hz=37, sigma_mm=90)
+    for a, b in zip(slow["dwell_s"], fast["dwell_s"], strict=True):
+        assert a == pytest.approx(b)
+    for result in (slow, fast):
+        assert 0 < result["dwell_s"][3][4] < 1.75
+        assert result["dwell_s"][3][3] > 0
+        assert result["unknown_s"] > 4
+        assert sum(map(sum, result["dwell_s"])) + result["unknown_s"] == pytest.approx(7)
+        first, _, gap, *_ = result["trace"]
+        prob = first["instantaneous"]["probability"]
+        assert sum(map(sum, prob)) + first["instantaneous"]["unknown_mass"] == pytest.approx(1)
+        assert first["summary"]["ambiguous"]
+        assert gap["summary"] is None
+        assert gap["instantaneous"]["unknown_mass"] == 1
+
+
+@pytest.mark.parametrize("reason", ["blink", "absent", "occluded", "unsynchronized"])
+def test_gaze_requires_contiguous_observed_intervals_and_keeps_ties_ambiguous(reason):
+    from desk_robot.gaze import GazeDwell, GazeFrame, GazeView
+
+    view = GazeView("head", "desk", 2, 7)
+    dwell = GazeDwell(1, 2)
+    a = GazeFrame(view, 1, 0, 100_000, ((0.4, 0.4),), track_id=1)
+    assert not dwell.observe(a, now_us=100_000)
+    dwell.bind(view)
+    assert dwell.observe(a, now_us=100_000)
+    summary = dwell.summary(view, now_us=100_000)
+    assert summary["ambiguous"] and len(summary["hotspots"]) == 2
+    assert summary["unknown_mass"] == pytest.approx(0.2)
+    assert not dwell.observe(a, now_us=100_001)
+    missing = GazeFrame(view, 2, 100_000, 300_000, reason=reason)
+    assert dwell.observe(missing, now_us=300_000)
+    assert dwell.summary(view, now_us=300_000) is None
+    b = replace(a, seq=3, start_us=500_000, end_us=600_000, mass=((1.0, 0.0),))
+    assert dwell.observe(b, now_us=600_000)
+    report = dwell.report(view, now_us=600_000)
+    assert report["dwell_s"][0] == pytest.approx([0.14, 0.04])
+    assert report["coverage"] == pytest.approx(0.3)
+    assert report["unknown_s"] == pytest.approx(0.42)
+    assert report["unknown_by_reason_s"]["gap"] == pytest.approx(0.2)
+    assert report["unknown_by_reason_s"][reason] == pytest.approx(0.2)
+    assert dwell.summary(view, now_us=1_100_001) is None
+
+
+def test_gaze_revision_consent_and_track_changes_clear_and_reject_late_results():
+    from desk_robot.gaze import GazeDwell, GazeFrame, GazeView
+
+    dwell = GazeDwell(1, 1)
+    old = GazeView("virtual", "game", 1, 1)
+    frame = GazeFrame(old, 1, 0, 10, ((1.0,),), track_id=2)
+    dwell.bind(old)
+    assert dwell.observe(frame, now_us=10)
+    for current in (GazeView("mac", "desk", 1, 1), GazeView("mac", "desk", 2, 1),
+                    GazeView("mac", "desk", 2, 2), GazeView("mac", "viewport", 2, 2)):
+        assert dwell.summary(current, now_us=10) is None
+        dwell.bind(current)
+        assert dwell.report(old, now_us=10) is None
+        assert not dwell.observe(frame, now_us=10)
+        frame = replace(frame, view=current)
+        assert not dwell.observe(frame, now_us=9)
+        assert not dwell.observe(frame, now_us=500_011)
+        assert dwell.observe(frame, now_us=10)
+        assert dwell.summary(current, now_us=10)["hotspots"][0]["dwell_s"] == 0.00001
+        old = current
+    assert dwell.observe(replace(frame, seq=2, start_us=10, end_us=30, track_id=3), now_us=30)
+    assert dwell.report(old, now_us=30)["elapsed_s"] == 0.00002
+    dwell.bind(None)
+    assert dwell.report(old, now_us=30) is None
+    assert not dwell.observe(frame, now_us=30)

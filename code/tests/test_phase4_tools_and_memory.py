@@ -119,7 +119,7 @@ def test_active_tool_inventory_matches_registry_and_validates_examples():
     examples: dict[str, dict[str, object]] = {
         "look": {"focus": "red keys"},
         "inspect": {"target": "status"},
-        "recall": {"op": "search", "query": "keys", "limit": 3},
+        "recall": {"op": "search", "query": "keys"},
         "express": {"mood": "happy"},
         "remind": {
             "op": "create", "trigger_query": "keys", "message": "Grab keys", "scope": "private",
@@ -130,6 +130,130 @@ def test_active_tool_inventory_matches_registry_and_validates_examples():
     for name, args in examples.items():
         cleaned = validate_tool_arguments(name, args)  # type: ignore[arg-type]
         assert isinstance(cleaned, dict)
+
+
+@pytest.mark.parametrize("count", [8, 9])
+async def test_local_recall_counts_all_active_reminders(tmp_path, count):
+    rid = "robot-01"
+    _, memory, _, speaker, _, pet = _make_pet(tmp_path, endpoint_url="https://api.example.invalid")
+    try:
+        for i in range(count):
+            memory.create_standing_intent(rid, "observation", f"folder {i}", f"File note {i}.")
+        context = pet.build_working_context(rid, include_private=True)
+        assert len(context["standing_intents"]) == 8
+        if count > 8:
+            assert context["standing_intent_count"] == count
+        remote = redact_context_for_endpoint(context, endpoint_url="https://api.example.invalid")
+        assert not {"standing_intents", "standing_intent_count"} & remote.keys()
+        reply = await pet.run_brain_turn(rid, InteractionTurn(
+            rid, 0, "human", "How many of my reminders are active?", is_directed=True,
+            source_event_id="count-reminders",
+        ))
+        assert speaker.spoken == [(rid, reply.text)]
+        assert str(count) in reply.text
+    finally:
+        await pet.close()
+
+
+async def test_recall_search_uses_current_bounded_schema(tmp_path):
+    from desk_robot.api_pet_routes import register_pet_routes
+    from desk_robot.speech_adapters import OllamaChat
+    from fastapi import FastAPI
+
+    settings, memory, _, _, conversation, pet = _make_pet(tmp_path)
+    rid = "robot-01"
+    contexts = []
+    schemas = []
+
+    def model(request):
+        body = json.loads(request.content)
+        context = json.loads(body["messages"][-1]["content"])
+        contexts.append(context)
+        if len(contexts) < 3:
+            arguments = {"op": "search", "scope": "memory", "query": "ceramic mug"}
+            if len(contexts) == 1:
+                schema = next(item["function"] for item in body["tools"]
+                              if item["function"]["name"] == "recall")
+                schemas.append(schema["parameters"]["properties"])
+                arguments["limit"] = 1
+            call = {
+                "id": f"recall-{len(contexts)}",
+                "function": {"name": "recall", "arguments": arguments},
+            }
+            return httpx.Response(200, json={"message": {"content": "", "tool_calls": [call]}})
+        return httpx.Response(200, json={"message": {"content": json.dumps({
+            "action": "silence", "text": "", "mood": "none", "tool_calls": [],
+        })}})
+
+    try:
+        for label in ("red", "blue", "green"):
+            assert memory.remember(
+                rid, label, f"A {label} ceramic mug.", kind="heard_human",
+                source_robot=rid, witnessed=True,
+            )
+        assert memory.remember(
+            rid, "peer-mug", "Another ceramic mug.", kind="peer_utterance",
+            source_robot="robot-02", witnessed=False,
+        )
+        app = FastAPI()
+        token = "o" * 40
+        app.state.operator_token = token
+        register_pet_routes(
+            app, SimpleNamespace(settings=settings, memory=memory, pet=pet),
+            None, settings=settings, apply_mutation=create_memory_mutation_owner(app, settings),
+        )
+        async with (
+            httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as local,
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app), base_url="http://127.0.0.1", trust_env=False,
+                headers={"Authorization": f"Bearer {token}"},
+            ) as client,
+        ):
+            conversation.chat = OllamaChat(settings, local)
+            response = await client.post(
+                f"/v1/pet/{rid}/turn",
+                json={"event_id": "mugs", "text": "Recall our ceramic mugs."},
+            )
+            assert response.status_code == 200, response.text
+            refused, current = response.json()["tool_results"]
+            assert not refused["ok"] and refused["data"] == {}
+            assert refused["error"] == "invalid_arguments:Unexpected properties: ['limit']"
+            assert "limit" not in schemas[0]
+            assert current["ok"] and current["call_id"] != refused["call_id"]
+            rows = current["data"]["memory_recall"]["episodes"]
+            assert {row["event_id"] for row in rows} == {"red", "blue", "green"}
+            assert contexts[-1]["tool_results"] == [refused, current]
+    finally:
+        await pet.close()
+
+
+async def test_default_simulated_recall_uses_current_schema(settings, tokens):
+    for robot in settings.robots:
+        robot.motion_enabled = False
+    rid = settings.robots[0].id
+    app = create_app(settings)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://127.0.0.1", trust_env=False,
+            headers={"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"},
+        ) as client,
+    ):
+        runtime = app.state.runtime
+        assert isinstance(runtime.conversation.chat, SimulatedChat)
+        for label in ("red", "green", "blue"):
+            assert runtime.memory.remember(
+                rid, label, f"A {label} ceramic mug.", kind="heard_human",
+                source_robot=rid, witnessed=True,
+            )
+        response = await client.post(
+            f"/v1/pet/{rid}/turn", json={"event_id": "sim-recall", "text": "Recall ceramic mug."},
+        )
+        assert response.status_code == 200, response.text
+        receipt, = response.json()["tool_results"]
+        assert receipt["ok"], receipt
+        rows = receipt["data"]["memory_recall"]["episodes"]
+        assert {row["event_id"] for row in rows} == {"red", "green", "blue"}
 
 
 async def test_episode_read_distinguishes_an_operator_edit_from_an_uncertain_transcript(tmp_path):
@@ -607,7 +731,7 @@ async def test_reminder_idempotent_across_restart_and_cancel_never_resurrects(tm
 
 
 async def test_due_exam_idea_survives_competing_ideas_and_project_outlives_expiry(tmp_path):
-    now = 1_700_000_000.0
+    now = time.time()
     settings, memory, _, _, _, pet = _make_pet(tmp_path)
     try:
         exam = memory.save_idea(
@@ -673,12 +797,41 @@ async def test_due_exam_idea_survives_competing_ideas_and_project_outlives_expir
         pid = str(p1[0].data["project_id"])
         assert len(memory.list_projects("robot-01")) == 1
 
+        game = memory.get_project("robot-01", pid)
+        assert game.last_verified_step == "played round 1"
+        assert game.next_experiment == "hide blue block"
+        for i in range(6):
+            memory.create_project("robot-01", f"Plant {i}", now=game.updated_at + i + 1)
+        memory.prune_old_outcomes("robot-01", now=game.updated_at + 15 * 86400)
+        await pet.close()
+        _, memory, _, _, _, pet = _make_pet(tmp_path)
+        rid = "robot-01"
+
+        def context_ids():
+            ctx = build_working_context(pet, rid, role="human", text="Try that block game?")
+            return [p["id"] for p in ctx.get("active_projects", ())]
+
+        assert len(context_ids()) == 5 and context_ids()[0] == game.id
+        paused = memory.update_project(rid, pid, game.revision, state="paused")
+        assert pid not in context_ids()
+        assert paused in memory.list_projects(rid)
+        registry = pet._build_active_tool_registry(rid)
+        for op in ("update_project", "retire_project"):
+            await registry.execute_batch(
+                [ToolCall(op, "idea", {
+                    "op": op, "project_id": pid, "next_experiment": "Move it",
+                }, 0)], InteractionTurn(rid, 0, "initiative", "desk"), pet.turn_states[rid],
+            )
+            assert memory.get_project(rid, pid) == paused
+        resumed = memory.update_project(rid, pid, paused.revision, state="active")
+        assert context_ids()[0] == pid
+
         # Optimistic CAS conflict rejected; retire prevents resurrection.
         with pytest.raises(ProjectRevisionConflict):
             memory.update_project("robot-01", pid, expected_revision=99, summary="stale")
-        assert memory.retire_project("robot-01", pid) is not None
+        retired = memory.update_project(rid, pid, resumed.revision, state="retired")
         with pytest.raises(ProjectRevisionConflict):
-            memory.update_project("robot-01", pid, expected_revision=2, summary="revive")
+            memory.update_project(rid, pid, retired.revision, summary="revive")
 
         # Surviving project appears in local working context, redacted for remote endpoints.
         active_p = memory.create_project(
@@ -831,17 +984,23 @@ async def test_approach_max_steps_bounds_and_unavailable_planner(tmp_path):
     try:
         nav_calls: list[dict] = []
         pet.settings.robot("robot-01").motion_enabled = True
+        state = pet.states["robot-01"]
+        state.enabled = True
+        await pet._touch_from_body("robot-01", state.generation)
         pet.spatial = SimpleNamespace(
-            states={"robot-01": SimpleNamespace(grid=object(), envelope=object())},
+            states={
+                "robot-01": SimpleNamespace(grid=SimpleNamespace(anchored=True), envelope=object()),
+            },
             plan_navigation=lambda rid, **kw: (
                 SimpleNamespace(status="planned", reason=None), None, None,
             ),
         )
-        pet.coordinator = SimpleNamespace(
-            navigate=lambda rid, **kw: (
-                nav_calls.append(kw) or SimpleNamespace(id="job-1", state="queued")
-            ),
-        )
+
+        async def approach(rid, **kw):
+            nav_calls.append(kw)
+            return SimpleNamespace(id="job-1", state="queued")
+
+        pet.coordinator = SimpleNamespace(approach=approach)
         pet.turn_states["robot-01"].on_human_speech_onset()
         robot = pet.settings.robot("robot-01")
         reg = pet._build_active_tool_registry(
@@ -1015,7 +1174,7 @@ async def test_physical_look_bridges_trigger_and_camera_owner_across_tool_rounds
     ],
 )
 async def test_live_look_ages_out_without_aborting_the_speaker(
-    settings, tokens, monkeypatch, expiry,
+    settings, tokens, monkeypatch, expiry, mock_http_network,
 ):
     from io import BytesIO
     from wave import open as open_wave
@@ -1078,8 +1237,11 @@ async def test_live_look_ages_out_without_aborting_the_speaker(
 
     def model(request):
         nonlocal offset, clock_error
-        payload = json.loads(request.content)
         path = request.url.path
+        if path == "/api/status":
+            assert request.method == "GET" and not request.content
+            return httpx.Response(200, json={"cloud": {"disabled": True}})
+        payload = json.loads(request.content)
         if path == "/api/chat":
             if payload["model"] == settings.vision_model:
                 assert len(payload["messages"][0]["images"]) == 1
@@ -1140,8 +1302,7 @@ async def test_live_look_ages_out_without_aborting_the_speaker(
             })
         pytest.fail(f"Unexpected mocked request: {path}")
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(model)) as provider:
-        monkeypatch.setattr(runtime, "httpx", SimpleNamespace(AsyncClient=lambda **_: provider))
+    async with mock_http_network(model):
         owner = runtime.Runtime(settings, heads={rid: head}, vision=object())
         assert owner.memory.remember(
             rid, "fixture-note", private_note, kind="user_fact", source_robot=rid, witnessed=True,
@@ -1251,4 +1412,137 @@ async def test_direct_inspect_rechecks_battery_after_reasoning(tmp_path, delay, 
         reply = await pet.run_brain_turn(rid, turn, chat=Brain(), evaluate_only=True)
         assert reply.action == ("silence" if delay else "speak")
     finally:
+        await pet.close()
+
+
+@pytest.mark.parametrize('boundary', ['read', 'peer_read'])
+async def test_preseal_motion_generation_survives_only_original_grant(
+    tmp_path, monkeypatch, boundary,
+):
+    from desk_robot.speech_adapters import OllamaChat
+    RID, PEER, QUERY = 'robot-01', 'robot-02', 'blue mug'
+    settings, memory, heads, speaker, conv, pet = _make_pet(tmp_path)
+    entered, release = asyncio.Event(), asyncio.Event()
+    nav, plan, received = [], [], []
+    old_event, new_event = 'held-approach-batch', 'fresh-approach-batch'
+    old_text = 'Recall the blue mug and approach if permitted.'
+    new_text = 'Check the blue mug and approach in this new turn.'
+    robot, peer = settings.robot(RID), settings.robot(PEER)
+    pet.states[RID].enabled = True
+    await pet._touch_from_body(RID, pet.states[RID].generation)
+    robot.motion_enabled = peer.motion_enabled = True
+    old_motion_generation = robot.motion_toggle_generation
+    peer_motion_generation = peer.motion_toggle_generation
+    assert memory.remember(RID, 'mug-source', 'Blue mug on my desk near the lamp.',
+                           kind='heard_human', source_robot=RID, witnessed=True)
+
+    def planned(rid, **kw):
+        plan.append((rid, kw))
+        return SimpleNamespace(status='planned', reason=None), None, None
+
+    async def approach(rid, **kw):
+        nav.append((rid, kw))
+        return SimpleNamespace(id=f'fixture-job-{len(nav)}', state='queued')
+
+    pet.spatial = SimpleNamespace(
+        states={RID: SimpleNamespace(grid=SimpleNamespace(anchored=True), envelope=object())},
+        plan_navigation=planned,
+    )
+    pet.coordinator = SimpleNamespace(approach=approach)
+    actual_read = conv._run_tracked_memory_read
+
+    async def tracked_read(fn, *args, **kwargs):
+        result = await actual_read(fn, *args, **kwargs)
+        if not entered.is_set() and fn == memory.event_replay_fenced and args == (RID, old_event):
+            assert result is False
+            entered.set()
+            await release.wait()
+        return result
+
+    monkeypatch.setattr(conv, '_run_tracked_memory_read', tracked_read)
+
+    async def backend(request):
+        assert request.url.path == '/api/chat'
+        messages = json.loads(request.content)['messages']
+        context = json.loads(next(m['content'] for m in reversed(messages) if m['role'] == 'user'))
+        rows = context.get('tool_results') or []
+        assert context['text'] in (old_text, new_text)
+        if rows:
+            received.append((context['text'], rows))
+            return httpx.Response(
+                200, json={'message': {'content': json.dumps({'action': 'silence'})}},
+            )
+        return httpx.Response(200, json={'message': {'content': '', 'tool_calls': [
+            {'id': 'owned-recall', 'function': {'name': 'recall', 'arguments': {
+                'op': 'search', 'scope': 'memory', 'query': QUERY,
+            }}},
+            {'id': 'motion-request', 'function': {'name': 'approach', 'arguments': {
+                'target': QUERY, 'max_steps': 1,
+            }}},
+        ]}})
+
+    task = None
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(backend), trust_env=False,
+        ) as provider:
+            chat = OllamaChat(settings, provider)
+            conv.chat = chat
+            task = asyncio.create_task(pet.run_brain_turn(RID, InteractionTurn(
+                RID, 0, 'human', old_text, priority=PRIORITY_HUMAN_SPEECH,
+                is_directed=True, source_event_id=old_event,
+            )))
+            await asyncio.wait_for(entered.wait(), 2)
+            assert not nav and not plan
+            generation = pet.turn_states[RID].generation
+            assert generation == 0
+            # Use real per-pet RobotConfig property generation as existing Phase4
+            # fixture does. This is NOT a physical HALT or map calibration test.
+            selected = peer if boundary == 'peer_read' else robot
+            selected.motion_enabled = False
+            selected.motion_enabled = True
+            assert (robot.motion_toggle_generation, peer.motion_toggle_generation) == (
+                (old_motion_generation, peer_motion_generation + 2)
+                if boundary == 'peer_read' else (old_motion_generation + 2, peer_motion_generation)
+            )
+            assert pet.turn_states[RID].generation == generation
+            release.set()
+            result = await asyncio.wait_for(task, 3)
+            first = tuple(result.tool_results)
+            assert list(first) == received[0][1]
+            assert [r['name'] for r in first] == ['recall', 'approach']
+            assert first[0]['ok'] and any(
+                m['event_id'] == 'mug-source' for m in first[0]['data']['memories']
+            )
+            old_receipt = first[1]
+            old_nav = tuple(nav)
+            old_plans = tuple(plan)
+            # Distinct genuine new accepted turn captures current grant and can
+            # queue only the inert route fixture, preserving source-read receipt.
+            fresh = await pet.run_brain_turn(RID, InteractionTurn(
+                RID, 0, 'human', new_text, priority=PRIORITY_HUMAN_SPEECH,
+                is_directed=True, source_event_id=new_event,
+            ))
+            assert list(fresh.tool_results) == received[1][1]
+            assert fresh.tool_results[0]['ok'] and fresh.tool_results[1]['status'] == 'queued'
+            assert fresh.tool_results[1]['data']['job_id'] == f'fixture-job-{len(nav)}'
+            assert not fresh.tool_results[1]['verified_motion']
+            assert not fresh.tool_results[1]['pickup_authorized']
+            assert all(rid == RID and kw['max_steps'] == 1 for rid, kw in nav)
+            if boundary == 'peer_read':
+                assert old_receipt['ok'] and old_receipt['status'] == 'queued'
+                assert len(old_nav) == 1 and len(nav) == 2
+                assert not old_plans and not plan
+            else:
+                assert not old_receipt['ok']
+                assert (
+                    old_receipt['error'] == 'approach_requires_active_motion_and_pose'
+                ), old_receipt
+                assert not old_receipt['verified_motion'] and not old_receipt['pickup_authorized']
+                assert old_nav == old_plans == () and len(nav) == 1
+    finally:
+        release.set()
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         await pet.close()

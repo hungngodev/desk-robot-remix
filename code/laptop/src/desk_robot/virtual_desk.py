@@ -12,6 +12,7 @@ import asyncio
 import math
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from io import BytesIO
@@ -26,27 +27,49 @@ from .command_framing import drive_arguments, expected_ack, validate_command
 from .dock_ir import dock_beacon_code, validate_ir
 from .dock_timing import DOCK_OBSERVATION_MAX_AGE_MS
 from .expression_policy import simulated_face_state
-from .object_detector import DetectorFrame
+from .object_detector import DEFAULT_MIN_CONFIDENCE, DetectorFrame, select_unique_detection
 from .private_files import read_private_text, replace_private_text
+from .sensor_event_contract import is_uint
 from .spatial_capture import VerifiedStationaryCapture, capture_stationary_frame
 from .spatial_pose import PoseError, PoseFence, PoseReceipt
+from .tof_optics import CRITICAL_EXPIRY_MS, MIN_SIGNAL_97, SIDE_EXPIRY_MS, validate_optics
 from .transport import HeadError
-from .vision import Detection, SceneChange
+from .virtual_media import VirtualFrame
+from .vision import Detection, SceneChange, Vision
 
 ObjectShape = Literal["key", "tape", "block", "candy"]
 BODY_IDLE_WATCHDOG_MS = 500
 BODY_ACTIVE_WHEEL_WATCHDOG_MS = 200
-_WHEEL_MM_PER_PWM_MS = 0.0025
-_TURN_MRAD_PER_PWM_MS = 0.025
+# Nominal 28BYJ-48 gearing, CAD wheel envelope and host odometry test track.
+# These predict commanded travel without slip, not measured wheel output.
+_HALF_STEP_MM = math.pi * 32.5 / 4075.7728
+_TRACK_MM = 100.0
 _DESK_EDGE_MARGIN_MM = 30.0
+PET_CAMERA_WIDTH = 320
+PET_CAMERA_HEIGHT = 240
+PET_CAMERA_X_MM = 38
+PET_CAMERA_Z_MM = 93
+# Synthetic optical center, 5 mm above the wire minimum. Not a PCB rim height.
+FLOOR_TOF_HEIGHT_MM = 35
+# Synthetic underbody range raster. The 20 mm pixels cover the resting
+# footprint and one step ahead. These are not physical VL53L0X capabilities.
+DEPTH_PITCH_MM = 20
+DEPTH_PIXELS = tuple((x, y) for x in range(-4, 6) for y in range(-4, 5))
+PET_CAMERA_FOV_Y = 94
+PET_CAMERA_PITCH = math.atan2(.423, .906)
 _MAX_TOF_MM = 1300
 _MIN_TOF_MM = 30
 _FUEL_CONVERSION_MS = 250  # AccessorySensors::power, MAX17048
 _DOCK_SAMPLE_MS = 100
+CRITICAL_SAMPLE_MS = 33  # TofBus.cpp timing budget, idealized without bus contention.
 _SIDE_SAMPLE_MS = 60  # Minimum distinct acquisition interval in SideRangeEvents.
 _NEC_BURST_MS = 150  # Approximate classic NEC frame and the station 1 quiet gap.
-_GRIP_REACH_MM = 85.0
-_GRIP_MAX_YAW_RAD = 0.65
+# Shared with the MuJoCo jaw boxes. Stroke is a synthetic fixture until measured.
+JAW_CENTER_MM = 66.0
+JAW_HALF_LENGTH_MM = 16.0
+JAW_SIDE_MM = 22.0
+JAW_HALF_WIDTH_MM = 3.0
+_LIFT_STROKE_MM = 20.0
 
 _COLOR_RANGES: dict[str, tuple[tuple[int, int], tuple[int, int], tuple[int, int]]] = {
     "red": ((160, 255), (0, 90), (0, 90)),
@@ -59,9 +82,13 @@ _SHAPE_ALIASES: dict[str, ObjectShape] = {
     "keys": "key",
     "tape": "tape",
     "block": "block",
+    "blocks": "block",
     "cube": "block",
+    "cubes": "block",
     "candy": "candy",
+    "candies": "candy",
 }
+DESK_OBJECT_NOUNS = frozenset(_SHAPE_ALIASES)
 
 
 class VirtualDeskClock:
@@ -107,6 +134,7 @@ class DeskObject:
     occluded: bool = False
     weight_g: float = 15.0
     liftable: bool = True
+    yaw_mrad: float = 0.0  # World orientation, including while carried.
 
 
 @dataclass(frozen=True)
@@ -171,20 +199,46 @@ class DockStation:
         )
 
 
-def _wrap_mrad(yaw_mrad: float) -> float:
-    # Integer PWM differences and milliseconds yield 0.0125 mrad increments.
-    # Preserve that resolution without accumulating floating point error.
-    return round((yaw_mrad + 3141.5) % 6283 - 3141.5, 4)
+@dataclass(slots=True)
+class _Stepper:
+    """StepperDrive.cpp at 1 ms service with immediate phase commits."""
+
+    rate_milli: int = 0  # thousandths of a half-step per second
+    phase_age_ms: int = 0
+
+    def stop(self) -> None:
+        self.rate_milli = self.phase_age_ms = 0
+
+    def tick(self, percent: int) -> int:
+        # At acceptance the retained phase energizes without advancing. Each
+        # subsequent ms ramps by 320 half-steps/s² toward 400/s at full scale.
+        if not percent:
+            return 0
+        target = percent * 4000  # command_framing already bounds this to ±40%.
+        if self.rate_milli * target < 0:
+            target = 0
+        self.rate_milli += max(-320, min(320, target - self.rate_milli))
+        if not self.rate_milli:
+            self.phase_age_ms = 0
+            return 0
+        self.phase_age_ms += 1
+        # Compare against the current period, discarding any timing overshoot.
+        if self.phase_age_ms * abs(self.rate_milli) < 1_000_000:
+            return 0
+        self.phase_age_ms = 0
+        return 1 if self.rate_milli > 0 else -1
 
 
 def _segment_intersects_aabb(
-    x0: float, y0: float, x1: float, y1: float, obs: DeskObstacle,
+    x0: float, y0: float, x1: float, y1: float, obs: DeskObstacle, *, pad: float = 0.0,
+    pad_y: float | None = None,
 ) -> bool:
+    pad_y = pad if pad_y is None else pad_y
     dx, dy = x1 - x0, y1 - y0
     tmin, tmax = 0.0, 1.0
     for p, q_min, q_max in (
-        (dx, obs.x_mm - x0, obs.x_mm + obs.width_mm - x0),
-        (dy, obs.y_mm - y0, obs.y_mm + obs.height_mm - y0),
+        (dx, obs.x_mm - pad - x0, obs.x_mm + obs.width_mm + pad - x0),
+        (dy, obs.y_mm - pad_y - y0, obs.y_mm + obs.height_mm + pad_y - y0),
     ):
         if abs(p) < 1e-9:
             if q_min > 0 or q_max < 0:
@@ -242,6 +296,30 @@ class _Acquisition:
         return count
 
 
+@dataclass(frozen=True, slots=True)
+class _Conversion:
+    at_ms: int
+    mm: int
+    signal_97: int = 64
+    ambient_97: int = 0
+    range_status: int = 11
+
+    def fault(self, lane: int, now: int, *, optical: bool = False) -> str | None:
+        if (self.range_status != 11 or self.signal_97 < MIN_SIGNAL_97
+                or not _MIN_TOF_MM <= self.mm <= _MAX_TOF_MM):
+            return "invalid_sample"
+        # CliffGuard::diagnostic also checks the local geometry. Optical
+        # diagnostics retain chip-valid returns outside this virtual fixture.
+        if not optical:
+            if lane < 4 and abs(self.mm - FLOOR_TOF_HEIGHT_MM) >= 5:
+                return "floor_out_of_range"
+            if lane == 4 and self.mm <= _MIN_TOF_MM:
+                return "front_obstacle"
+        if now - self.at_ms >= (CRITICAL_EXPIRY_MS if lane < 5 else SIDE_EXPIRY_MS):
+            return "stale_sample"
+        return None
+
+
 @dataclass(slots=True)
 class _Instruments:
     boot_id: int
@@ -256,7 +334,20 @@ class _Instruments:
     left_ir: _Acquisition = field(default_factory=_Acquisition)
     right_ir: _Acquisition = field(default_factory=_Acquisition)
     side: _Acquisition = field(default_factory=_Acquisition)
-    sides_mm: list[int] = field(default_factory=list)
+    critical: _Acquisition = field(default_factory=_Acquisition)
+    tof: list[_Conversion | None] = field(default_factory=lambda: [None] * 8)
+    replayed: set[int] = field(default_factory=set)
+    ray_faults: frozenset[int] = frozenset()
+
+    def range_fields(self, now: int, start: int, stop: int, *, optical: bool = False) -> dict:
+        readings = self.tof[start:stop]
+        return {
+            "present_mask": sum(1 << i for i, r in enumerate(readings) if r is not None),
+            "valid_mask": sum(1 << i for i, r in enumerate(readings)
+                              if r and not r.fault(start + i, now, optical=optical)),
+            "mm": [r.mm if r else 0 for r in readings],
+            "age_ms": [min(now - r.at_ms, 0xffffffff) if r else 0 for r in readings],
+        }
 
 
 @dataclass
@@ -267,6 +358,8 @@ class VirtualDeskWorld:
     height_mm: float = 600.0
     clock: VirtualDeskClock = field(default_factory=VirtualDeskClock)
     world_epoch: int = 1
+    survey_revision: int = field(default=0, init=False)
+    retire_survey: Callable[[], None] | None = field(default=None, init=False, repr=False)
     body_boot: int = 1
     head_boot: int = 1
     origin: int = 1
@@ -278,6 +371,8 @@ class VirtualDeskWorld:
     lift_attached: bool = False
     grip_attached: bool = False
     motor: tuple[int, int] = (0, 0)
+    _left: _Stepper = field(default_factory=_Stepper, init=False, repr=False)
+    _right: _Stepper = field(default_factory=_Stepper, init=False, repr=False)
     drive_deadline_ms: int = 0
     last_control_ms: int = 0
     last_motion_ms: int = 0
@@ -285,11 +380,14 @@ class VirtualDeskWorld:
     grip_angle: int = 60
     lift_angle: int = 60
     held_object: str | None = None
+    _held_xy: tuple[float, float] = field(default=(0.0, 0.0), init=False, repr=False)
+    _held_yaw_mrad: float = field(default=0.0, init=False, repr=False)
     jaw_force_raw: int = 120
     force_excess: bool = False
     wheel_stalled: bool = False
     lifted_off_desk: bool = False
     cliff_fault_sensor: int | None = None
+    _cliff_reason: str = field(default="floor_out_of_range", init=False)
     range_fault_lanes: set[int] = field(default_factory=set)
     cell_mv: int = 3950
     soc_centi: int = 8200
@@ -315,8 +413,25 @@ class VirtualDeskWorld:
         samples = self._samples
         if samples.fuel.advance(now, _FUEL_CONVERSION_MS):
             samples.cell_mv, samples.soc_centi = self.cell_mv, self.soc_centi
-        if samples.side.advance(now, _SIDE_SAMPLE_MS):
-            _, samples.sides_mm = self.measure_ranges_mm()
+        critical = samples.critical.advance(now, CRITICAL_SAMPLE_MS)
+        sides = samples.side.advance(now, _SIDE_SAMPLE_MS)
+        changed = samples.ray_faults ^ self.range_fault_lanes
+        if critical or sides or changed:
+            samples.ray_faults = frozenset(self.range_fault_lanes)
+            front, side_mm = self.measure_ranges_mm()
+            if critical:
+                floors = [FLOOR_TOF_HEIGHT_MM if ok else 0 for ok in self.measure_floor_safe()]
+                for i, mm in enumerate(floors):
+                    if i not in samples.replayed:
+                        samples.tof[i] = _Conversion(samples.critical.at_ms, mm)
+            # An injected loss or reconnection affects only that horizontal ray.
+            for ray, mm in enumerate((front, *side_mm)):
+                if ray + 4 in samples.replayed:
+                    continue
+                if ray in changed or (sides if ray else critical):
+                    clock = samples.side if ray else samples.critical
+                    at = now if ray in changed else clock.at_ms
+                    samples.tof[ray + 4] = _Conversion(at, max(mm, 0))
         d = self.dock
         bursts = samples.beacon.advance(now, _NEC_BURST_MS)
         if not d.observing:
@@ -396,9 +511,82 @@ class VirtualDeskWorld:
         scene.objects = {name: replace(obj) for name, obj in self.objects.items()}
         return scene
 
+    def _set_drive(self, left: int, right: int, deadline_ms: int) -> None:
+        self.motor = (left, right)
+        self.drive_deadline_ms = deadline_ms
+        self.last_motion_ms = self.clock.now_ms
+        if not left:
+            self._left.stop()
+        if not right:
+            self._right.stop()
+
     def stop_motion(self) -> None:
-        self.motor = (0, 0)
-        self.drive_deadline_ms = 0
+        self._set_drive(0, 0, 0)
+
+    def force_disarm(self) -> None:
+        """Detach both servos and leave the payload at its last desk position."""
+        self.stop_motion()
+        self.armed = False
+        self.lift_attached = False
+        self.grip_attached = False
+        self.release_object()
+
+    def replay_tof(
+        self, lane: int, *, mm: int | None, signal_97: int = 64,
+        ambient_97: int = 0, range_status: int = 11,
+    ) -> None:
+        """Switch one mux lane to explicit conversions until reset. None disconnects it."""
+        if (not is_uint(lane, 7) or (mm is not None and not is_uint(mm, 65535))
+                or not is_uint(signal_97, 65535) or not is_uint(ambient_97, 65535)
+                or not is_uint(range_status, 15)):
+            raise ValueError("Invalid virtual VL53L0X conversion")
+        self._sample_instruments()
+        # A new healthy sample cannot erase an expired interval.
+        self._enforce_interlocks()
+        self._samples.replayed.add(lane)
+        self._samples.tof[lane] = None if mm is None else _Conversion(
+            self.clock.now_ms, mm, signal_97, ambient_97, range_status,
+        )
+        self._enforce_interlocks()
+
+    def _enforce_interlocks(self) -> tuple[bool, str]:
+        """Check the body independently of Mac polling. Preserve holding servo PWM."""
+        if self.cliff_fault_sensor is None and not self.lifted_off_desk:
+            floor = self.measure_floor_safe()
+            if not all(floor):
+                self.cliff_fault_sensor = floor.index(False)
+            else:
+                for lane in range(5):
+                    # Live floor geometry is checked above. An injected ray
+                    # dropout remains recoverable via range_fault_lanes below.
+                    live_front = lane == 4 and 0 not in self.range_fault_lanes
+                    if not live_front and lane not in self._samples.replayed:
+                        continue
+                    sample = self._samples.tof[lane]
+                    reason = sample.fault(lane, self.clock.now_ms) if sample else "missing_sample"
+                    if reason:
+                        self.cliff_fault_sensor = lane
+                        self._cliff_reason = reason
+                        break
+        if self.cliff_fault_sensor is not None:
+            fault = self._cliff_reason
+        elif 0 in self.range_fault_lanes:
+            fault = "invalid_sample"
+        elif not self.dock.observing:
+            fault = "dock_gpio_missing_or_stale"
+        elif self.dock.left_seated or self.dock.right_seated or self.dock.contact:
+            fault = "dock_power_connected"
+        elif self.command_timeout_latched:
+            fault = "command_timeout_latched"
+        elif self.lifted_off_desk:
+            # The owner lifted the body. Mark it unavailable without inventing
+            # a failed floor sensor or latching a fault after replacement.
+            fault = "none"
+        else:
+            return True, "none"
+        self.armed = False
+        self.stop_motion()
+        return False, fault
 
     def _apply_watchdog(self, now_ms: int) -> int:
         if not self.armed:
@@ -419,67 +607,180 @@ class VirtualDeskWorld:
         limit = BODY_ACTIVE_WHEEL_WATCHDOG_MS if any(self.motor) else BODY_IDLE_WATCHDOG_MS
         return max(0, limit - (now_ms - self.last_control_ms))
 
+    def _jaw_path_blocked(
+        self, nx: float, ny: float, next_yaw_mrad: float,
+        payload: tuple[DeskObject, tuple[float, float]] | None,
+    ) -> bool:
+        """Sweep both jaws separately and any load. Lab obstacles exceed full lift."""
+        if not self.obstacles:
+            return False
+        half_turn = math.remainder((next_yaw_mrad - self.yaw_mrad) / 1000, math.tau) / 2
+        mid = self.yaw_mrad / 1000 + half_turn
+        c, s = math.cos(mid), math.sin(mid)
+        hx = abs(c) * JAW_HALF_LENGTH_MM + abs(s) * JAW_HALF_WIDTH_MM
+        hy = abs(s) * JAW_HALF_LENGTH_MM + abs(c) * JAW_HALF_WIDTH_MM
+        boxes = [(JAW_CENTER_MM, side, hx, hy) for side in (-JAW_SIDE_MM, JAW_SIDE_MM)]
+        if payload is not None:
+            obj, offset = payload
+            # Rotation-independent bounds from LabDesk: wrapper vertices, key
+            # ring and shaft, full block diagonal, or the outer tape radius.
+            radius = obj.radius_mm
+            if obj.shape == "candy":
+                radius = 14.0
+            elif obj.shape == "key":
+                radius = max(17 + 11, math.hypot(4, radius))
+            elif obj.shape == "block":
+                radius *= math.sqrt(2)
+            boxes.append((*offset, radius, radius))
+        for forward, left, half_x, half_y in boxes:
+            dx, dy = c * forward - s * left, s * forward + c * left
+            # Bound rotation away from the midpoint by the longest corner arc.
+            extra = abs(half_turn) * (math.hypot(forward, left) + math.hypot(half_x, half_y))
+            if any(_segment_intersects_aabb(
+                self.x_mm + dx, self.y_mm + dy, nx + dx, ny + dy, obs,
+                pad=half_x + extra, pad_y=half_y + extra,
+            ) for obs in self.obstacles.values()):
+                return True
+        return False
+
+    def _advance_wheels(self, elapsed_ms: int) -> None:
+        payload = None
+        if self.held_object is not None and self.held_object in self.objects:
+            payload = self.objects[self.held_object], self._held_xy
+        for _ in range(elapsed_ms):
+            left = self._left.tick(self.motor[0])
+            right = self._right.tick(self.motor[1])
+            if self.wheel_stalled or not (left or right):
+                continue
+            dist = (left + right) * 0.5 * _HALF_STEP_MM
+            # Keep the virtual camera/calibration convention for positive turns.
+            dyaw = (left - right) * _HALF_STEP_MM * 1000 / _TRACK_MM
+            x, y, yaw = self.x_mm, self.y_mm, self.yaw_mrad
+            direction = (yaw + dyaw / 2) / 1000.0
+            nx = x + dist * math.cos(direction)
+            ny = y + dist * math.sin(direction)
+            nyaw = math.remainder(yaw + dyaw, 1000 * math.tau)
+            if any(
+                _segment_intersects_aabb(x, y, nx, ny, obs, pad=self.radius_mm)
+                for obs in self.obstacles.values()
+            ) or self._jaw_path_blocked(nx, ny, nyaw, payload):
+                self.stop_motion()
+                break
+            self.x_mm, self.y_mm, self.yaw_mrad = nx, ny, nyaw
+            ready, _ = self._enforce_interlocks()
+            if not ready:
+                # Retain the first failing lane and the last supported pose.
+                self.x_mm, self.y_mm, self.yaw_mrad = x, y, yaw
+                break
+        if payload is not None:
+            obj, (forward, left) = payload
+            yaw_rad = self.yaw_mrad / 1000.0
+            obj.x_mm = self.x_mm + forward * math.cos(yaw_rad) - left * math.sin(yaw_rad)
+            obj.y_mm = self.y_mm + forward * math.sin(yaw_rad) + left * math.cos(yaw_rad)
+            obj.yaw_mrad = math.remainder(self.yaw_mrad + self._held_yaw_mrad, 1000 * math.tau)
+
     def step(self, dt_ms: int) -> None:
         """Advance the clock and integrate the current bounded motion command."""
         if type(dt_ms) is not int or dt_ms < 0:
             raise ValueError("dt_ms must be a non-negative integer")
         target_ms = self.clock.now_ms + dt_ms
-        if self.armed and any(self.motor):
-            active_dl = self.last_control_ms + BODY_ACTIVE_WHEEL_WATCHDOG_MS
-            idle_dl = self.last_control_ms + BODY_IDLE_WATCHDOG_MS
-            end_ms = min(target_ms, self.drive_deadline_ms, active_dl, idle_dl)
-            elapsed = max(0, end_ms - self.last_motion_ms)
-            if elapsed > 0 and not self.wheel_stalled and not self.lifted_off_desk:
-                left, right = self.motor
-                dist = ((left + right) / 2.0) * elapsed * _WHEEL_MM_PER_PWM_MS
-                dyaw = ((left - right) / 2.0) * elapsed * _TURN_MRAD_PER_PWM_MS
-                yaw_rad = self.yaw_mrad / 1000.0
-                cand_x = self.x_mm + dist * math.cos(yaw_rad)
-                cand_y = self.y_mm + dist * math.sin(yaw_rad)
-                blocked = any(
-                    obs.contains(cand_x, cand_y, pad=self.radius_mm)
-                    for obs in self.obstacles.values()
+        if self.armed:
+            self._sample_instruments()
+            self._enforce_interlocks()
+        # Integrate to each conversion while moving. A sample must describe
+        # its acquisition pose even if a single replay step spans many ticks.
+        while True:
+            now = self.clock.now_ms
+            boundary = target_ms
+            if self.armed and any(self.motor):
+                samples = self._samples
+                deadline = min(
+                    self.drive_deadline_ms, self.last_control_ms + BODY_ACTIVE_WHEEL_WATCHDOG_MS,
                 )
-                if not blocked:
-                    self.x_mm = cand_x
-                    self.y_mm = cand_y
-                    self.yaw_mrad = _wrap_mrad(self.yaw_mrad + dyaw)
-                    floor = self.measure_floor_safe()
-                    if not all(floor):
-                        self.cliff_fault_sensor = floor.index(False)
-                        self.armed = False
-                        self.stop_motion()
-                else:
-                    self.stop_motion()
-                if self.held_object is not None and self.held_object in self.objects:
-                    obj = self.objects[self.held_object]
-                    nyaw = self.yaw_mrad / 1000.0
-                    obj.x_mm = self.x_mm + 40.0 * math.cos(nyaw)
-                    obj.y_mm = self.y_mm + 40.0 * math.sin(nyaw)
-            self.last_motion_ms = max(self.last_motion_ms, end_ms)
-        self.clock.advance_ms(dt_ms)
-        self._sample_instruments()
-        self._apply_watchdog(self.clock.now_ms)
-        if not self.armed:
-            self.last_motion_ms = self.clock.now_ms
+                for lane in samples.replayed:
+                    sample = samples.tof[lane]
+                    if lane < 5 and sample:
+                        deadline = min(deadline, sample.at_ms + CRITICAL_EXPIRY_MS)
+                boundary = max(now, min(
+                    target_ms, deadline, samples.critical.at_ms + CRITICAL_SAMPLE_MS,
+                    samples.side.at_ms + _SIDE_SAMPLE_MS,
+                ))
+                # BodyControl ticks before the phase service on each deadline.
+                end_ms = min(boundary, deadline - 1)
+                if end_ms > self.last_motion_ms:
+                    self._advance_wheels(end_ms - self.last_motion_ms)
+                    self.last_motion_ms = end_ms
+            self.clock.advance_ms(boundary - now)
+            self._sample_instruments()
+            if self.armed or self._samples.replayed:
+                self._enforce_interlocks()
+            self._apply_watchdog(boundary)
+            if not self.armed:
+                self.last_motion_ms = boundary
+            if boundary == target_ms:
+                return
+
+    def floor_sites_mm(self) -> tuple[tuple[float, float], ...]:
+        # Default payloads can sweep out to ±47.3 mm in this synthetic rig.
+        r = self.radius_mm
+        return ((r, 50.0), (r, -50.0), (-r, r * 0.4), (-r, -r * 0.4))
+
+    def _floor_in_range(self) -> bool:
+        return not self.lifted_off_desk and _MIN_TOF_MM <= FLOOR_TOF_HEIGHT_MM <= _MAX_TOF_MM
 
     def measure_floor_safe(self) -> list[bool]:
-        if self.lifted_off_desk:
+        if not self._floor_in_range():
             return [False, False, False, False]
         m = _DESK_EDGE_MARGIN_MM
         yaw = self.yaw_mrad / 1000.0
-        offsets = (
-            (self.radius_mm, self.radius_mm * 0.4),
-            (self.radius_mm, -self.radius_mm * 0.4),
-            (-self.radius_mm, self.radius_mm * 0.4),
-            (-self.radius_mm, -self.radius_mm * 0.4),
-        )
         safe: list[bool] = []
-        for ox, oy in offsets:
+        for ox, oy in self.floor_sites_mm():
             sx = self.x_mm + ox * math.cos(yaw) - oy * math.sin(yaw)
             sy = self.y_mm + ox * math.sin(yaw) + oy * math.cos(yaw)
             safe.append(m <= sx <= self.width_mm - m and m <= sy <= self.height_mm - m)
         return safe
+
+    def measure_local_depth(self) -> tuple[int | None, ...]:
+        """Conservative first returns of a virtual distributed downward ToF array.
+
+        Each pixel covers its entire square. Partial desk coverage, an intervening
+        object (even one hidden from RGB), or a missing return cannot see floor.
+        Both rigs share this additional simulated instrument and its geometry.
+        """
+        if not self._floor_in_range() or self.held_object is not None:
+            return (None,) * len(DEPTH_PIXELS)
+        yaw = self.yaw_mrad / 1000
+        c, s = math.cos(yaw), math.sin(yaw)
+        pad = DEPTH_PITCH_MM / 2 * (abs(c) + abs(s))
+        margin = _DESK_EDGE_MARGIN_MM + pad
+        dock = DeskObstacle("dock", self.dock.x_mm - 18, self.dock.y_mm - 60, 36, 120)
+        # Use the actual oriented block extents, not its circumscribed
+        # circle. On a cell boundary a box occupies the pixel on its own
+        # side only. The planner separately inflates the robot envelope.
+        blockers = []
+        for obj in self.objects.values():
+            angle = obj.yaw_mrad / 1000
+            extent = obj.radius_mm
+            if obj.shape == "block":
+                extent *= abs(math.cos(angle)) + abs(math.sin(angle))
+            elif obj.shape == "key":
+                extent = max(28.0, math.hypot(4, extent))
+            elif obj.shape == "candy":
+                extent = 14.0
+            blockers.append((obj.x_mm, obj.y_mm, extent + pad))
+        depths = []
+        for col, row in DEPTH_PIXELS:
+            x = self.x_mm + DEPTH_PITCH_MM * (col * c - row * s)
+            y = self.y_mm + DEPTH_PITCH_MM * (col * s + row * c)
+            if (not (margin <= x <= self.width_mm - margin
+                     and margin <= y <= self.height_mm - margin)
+                    or dock.contains(x, y, pad=pad)
+                    or any(obs.contains(x, y, pad=pad) for obs in self.obstacles.values())
+                    or any(abs(x - bx) < r and abs(y - by) < r for bx, by, r in blockers)):
+                depths.append(None)
+            else:
+                depths.append(FLOOR_TOF_HEIGHT_MM)
+        return tuple(depths)
 
     def _raycast(self, rel_angle_rad: float) -> int:
         angle = self.yaw_mrad / 1000.0 + rel_angle_rad
@@ -514,23 +815,35 @@ class VirtualDeskWorld:
             for obs in self.obstacles.values()
         )
 
+    def _scene_changed(self) -> None:
+        # An external edit can veto a survey. It supplies no mapping evidence.
+        self.survey_revision += 1
+        if self.retire_survey is not None:
+            self.retire_survey()
+
     def move_object(self, name: str, x_mm: float, y_mm: float) -> None:
         if name not in self.objects:
             raise KeyError(f"Unknown desk object: {name}")
         obj = self.objects[name]
+        if name == self.held_object:
+            self.release_object()
         obj.x_mm = float(x_mm)
         obj.y_mm = float(y_mm)
+        self._scene_changed()
 
     def set_occluded(self, name: str, occluded: bool) -> None:
         if name not in self.objects:
             raise KeyError(f"Unknown desk object: {name}")
         self.objects[name].occluded = bool(occluded)
+        self._scene_changed()
 
     def add_obstacle(self, obstacle: DeskObstacle) -> None:
         self.obstacles[obstacle.id] = obstacle
+        self._scene_changed()
 
     def remove_obstacle(self, obs_id: str) -> None:
         self.obstacles.pop(obs_id, None)
+        self._scene_changed()
 
     def set_wheel_stall(self, stalled: bool) -> None:
         self.wheel_stalled = bool(stalled)
@@ -540,6 +853,7 @@ class VirtualDeskWorld:
             # Relocation retires the old frame even if no one reads while lifted.
             self.origin += 1
             self.world_epoch += 1
+            self._scene_changed()
         self.lifted_off_desk = bool(lifted)
         if lifted:
             self.armed = False
@@ -548,7 +862,36 @@ class VirtualDeskWorld:
     def set_spectator_yaw(self, yaw_rad: float) -> None:
         self.spectator_yaw_rad = float(yaw_rad)
 
-    def inject_slip(self) -> None:
+    @property
+    def jaw_lift_mm(self) -> float:
+        return _LIFT_STROKE_MM * max(0.0, min(1.0, (self.lift_angle - 60) / 50))
+
+    def close_jaws(self) -> None:
+        if self.held_object is not None:
+            return
+        self.jaw_force_raw = 140
+        if self.jaw_lift_mm > 0:
+            return
+        yaw = self.yaw_mrad / 1000.0
+        cos, sin = math.cos(yaw), math.sin(yaw)
+        candidate = None
+        for obj in self.objects.values():
+            dx, dy = obj.x_mm - self.x_mm, obj.y_mm - self.y_mm
+            forward, left = dx * cos + dy * sin, dy * cos - dx * sin
+            if obj.occluded or not _between_jaws(forward, left):
+                continue
+            if candidate is not None or not obj.liftable or self._ray_blocked(obj.x_mm, obj.y_mm):
+                return
+            candidate = obj, (forward, left)
+        if candidate is not None and not self._jaw_path_blocked(
+            self.x_mm, self.y_mm, self.yaw_mrad, candidate,
+        ):
+            obj, self._held_xy = candidate
+            self._held_yaw_mrad = obj.yaw_mrad - self.yaw_mrad
+            self.held_object = obj.name
+            self.jaw_force_raw = 2400 + round(obj.weight_g * 50)
+
+    def release_object(self) -> None:
         self.held_object = None
         self.jaw_force_raw = 120
 
@@ -585,25 +928,25 @@ class VirtualDeskWorld:
             d.charging_current_ma = charging_current_ma
         if observing is not None:
             d.observing = observing
+        if self.armed:
+            self._enforce_interlocks()
         self._sample_instruments()
 
     def reset(self, scene: str = "default") -> None:
+        self.force_disarm()
         self.world_epoch += 1
+        self._scene_changed()
         self.origin += 1
         self.x_mm = 300.0
         self.y_mm = 300.0
         self.yaw_mrad = 0.0
-        self.armed = False
-        self.lift_attached = False
-        self.grip_attached = False
-        self.stop_motion()
+        self.grip_angle = self.lift_angle = 60
         self.command_timeout_latched = False
-        self.held_object = None
-        self.jaw_force_raw = 120
         self.force_excess = False
         self.wheel_stalled = False
         self.lifted_off_desk = False
         self.cliff_fault_sensor = None
+        self._cliff_reason = "floor_out_of_range"
         self.range_fault_lanes.clear()
         self.obstacles.clear()
         self.dock = DockStation()
@@ -614,6 +957,8 @@ class VirtualDeskWorld:
             }
         else:
             self._seed_default_objects()
+        self._samples = _Instruments(self.body_boot)
+        self._sample_instruments()
 
     def truth_snapshot(self) -> dict[str, object]:
         """Evaluator/owner overhead view — NEVER passed into vision or brain."""
@@ -652,6 +997,7 @@ class VirtualDeskWorld:
                 name: {
                     "x_mm": o.x_mm,
                     "y_mm": o.y_mm,
+                    "yaw_mrad": o.yaw_mrad,
                     "shape": o.shape,
                     "color_rgb": list(o.color_rgb),
                     "occluded": o.occluded,
@@ -669,7 +1015,12 @@ class VirtualDeskWorld:
             },
         }
 
-    def render_pet_camera(self, width: int = 320, height: int = 240) -> bytes:
+    def release_camera(self) -> None:
+        """Release any renderer owned by this world. The flat desk keeps none."""
+
+    def render_pet_camera(
+        self, width: int = PET_CAMERA_WIDTH, height: int = PET_CAMERA_HEIGHT,
+    ) -> bytes:
         """Render fixed body-camera view with pure shape/color silhouettes (no labels)."""
         img = Image.new("RGB", (width, height), (245, 245, 245))
         draw = ImageDraw.Draw(img)
@@ -678,30 +1029,27 @@ class VirtualDeskWorld:
             img.save(out, "JPEG", quality=95)
             return out.getvalue()
         yaw = self.yaw_mrad / 1000.0
-        half_fov = math.radians(38.0)
-        visible: list[tuple[float, DeskObject, float]] = []
+        focal = height / (2 * math.tan(math.radians(PET_CAMERA_FOV_Y / 2)))
+        c, s = math.cos(yaw), math.sin(yaw)
+        cp, sp = math.cos(PET_CAMERA_PITCH), math.sin(PET_CAMERA_PITCH)
+        visible = []
         for obj in self.objects.values():
-            if obj.occluded or obj.name == self.held_object:
+            if obj.occluded:
                 continue
             dx, dy = obj.x_mm - self.x_mm, obj.y_mm - self.y_mm
             dist = math.hypot(dx, dy)
-            if not 35.0 <= dist <= 750.0:
+            forward = dx * c + dy * s - PET_CAMERA_X_MM
+            if forward <= 0 or dist > 750 or self._ray_blocked(obj.x_mm, obj.y_mm):
                 continue
-            rel = math.atan2(dy, dx) - yaw
-            while rel > math.pi:
-                rel -= 2.0 * math.pi
-            while rel < -math.pi:
-                rel += 2.0 * math.pi
-            if abs(rel) > half_fov:
-                continue
-            if self._ray_blocked(obj.x_mm, obj.y_mm):
-                continue
-            visible.append((dist, obj, rel))
+            # Project silhouette centres on the interactive calibration's 10 mm plane.
+            drop = PET_CAMERA_Z_MM - 10 - (self.jaw_lift_mm if obj.name == self.held_object else 0)
+            depth = forward * cp + drop * sp
+            cx = round(width / 2 + focal * (dx * s - dy * c) / depth)
+            cy = round(height / 2 + focal * (drop * cp - forward * sp) / depth)
+            visible.append((depth, obj, cx, cy))
         visible.sort(key=lambda item: item[0], reverse=True)
-        for dist, obj, rel in visible:
-            cx = int(round((width / 2.0) - (rel / half_fov) * (width * 0.42)))
-            cy = int(round(height * 0.52))
-            scale = max(0.55, min(1.35, 240.0 / dist))
+        for depth, obj, cx, cy in visible:
+            scale = 0.75 * focal / depth
             col = obj.color_rgb
             if obj.shape == "key":
                 hw, hh = int(round(26 * scale)), int(round(9 * scale))
@@ -728,11 +1076,40 @@ class VirtualDeskWorld:
         return out.getvalue()
 
 
-def _parse_label(label: str) -> tuple[str | None, ObjectShape | None]:
-    tokens = label.strip().casefold().split()
-    color = next((t for t in tokens if t in _COLOR_RANGES), None)
-    shape = next((_SHAPE_ALIASES[t] for t in tokens if t in _SHAPE_ALIASES), None)
-    return color, shape
+def _parse_label(label: str) -> tuple[str | None, ObjectShape | None] | None:
+    words = set(label.casefold().split()) - {"a", "an", "the", "my", "wrapped"}
+    if not words or words - _SHAPE_ALIASES.keys() - _COLOR_RANGES.keys():
+        return None
+    colors = words & _COLOR_RANGES.keys()
+    shapes = {_SHAPE_ALIASES[w] for w in words if w in _SHAPE_ALIASES}
+    if len(colors) > 1 or len(shapes) > 1:
+        return None
+    return next(iter(colors), None), next(iter(shapes), None)
+
+
+def desk_label_names(label: str) -> set[str]:
+    """Equivalent queries for an observed label, preserving its exact color."""
+    prefix, space, noun = label.casefold().rpartition(" ")
+    shape = _SHAPE_ALIASES.get(noun)
+    if shape is None:
+        return {label.casefold()}
+    return {prefix + space + word for word, kind in _SHAPE_ALIASES.items() if kind == shape}
+
+
+def survey_label(label: str, seen: set[str]) -> str:
+    """Resolve only an unambiguous visual alias, never a relation or unknown word."""
+    parsed = _parse_label(label)
+    if parsed is None or label in seen:
+        return label
+    color, shape = parsed
+    if shape is None:
+        return label
+    candidates = set()
+    for name in seen:
+        match = _parse_label(name)
+        if match and match[1] == shape and color in (None, match[0]):
+            candidates.add(name)
+    return candidates.pop() if len(candidates) == 1 else label
 
 
 def _connected_blobs(mask: np.ndarray) -> list[tuple[int, int, int, int, int]]:
@@ -768,45 +1145,212 @@ def _connected_blobs(mask: np.ndarray) -> list[tuple[int, int, int, int, int]]:
     return blobs
 
 
+def _between_jaws(forward: float, lateral: float) -> bool:
+    return (abs(forward - JAW_CENTER_MM) <= JAW_HALF_LENGTH_MM
+            and abs(lateral) <= JAW_SIDE_MM - JAW_HALF_WIDTH_MM)
+
+
+def _has_key_profile(blob: np.ndarray, left: float, top: float, focal: float) -> bool:
+    """Look for a bow, narrow shaft and teeth along the silhouette's own axis."""
+    y, x = np.nonzero(blob)
+    dy = y + top + 0.5
+    cp, sp = math.cos(PET_CAMERA_PITCH), math.sin(PET_CAMERA_PITCH)
+    down = focal * sp + dy * cp
+    if np.any(down <= 0):
+        return False
+    resting_depth = PET_CAMERA_Z_MM - 4
+    scale = resting_depth / down
+    points = np.column_stack(((x + left + 0.5) * scale, (focal * cp - dy * sp) * scale))
+    center = points.mean(axis=0)
+    points -= center
+    _, axes = np.linalg.eigh(points.T @ points)
+    across, along = (points @ axes).T
+    width, length = np.ptp(across), np.ptp(along)
+    if length < 1.65 * width:
+        return False
+    if not (18 <= width <= 28 and 40 <= length <= 58):
+        # A raised silhouette must project between the jaws. Parallel
+        # planes change only scale, so the same principal axes apply.
+        raised = (resting_depth - _LIFT_STROKE_MM) / resting_depth
+        lateral, forward = center * raised
+        if not _between_jaws(PET_CAMERA_X_MM + forward, lateral):
+            return False
+        if not (18 <= width * raised <= 28 and 40 <= length * raised <= 58):
+            return False
+
+    # A foreshortened roll can fit the same envelope. Require one wide
+    # end and a distinct waist just beyond the bow, before the teeth.
+    u = (along - along.min()) / length
+    bow, teeth = across[u < 1 / 3].std(), across[u > 2 / 3].std()
+    if bow < teeth:
+        u = 1 - u
+        bow, teeth = teeth, bow
+    shaft = across[(u >= 0.5) & (u <= 2 / 3)]
+    return bool(shaft.size and 0.45 * bow <= teeth <= 0.9 * bow and shaft.std() < 0.7 * bow)
+
+
+def _taper(profile: np.ndarray) -> float:
+    quarter = len(profile) // 4
+    ends = max(profile[:quarter].mean(), profile[-quarter:].mean())
+    return float(profile[quarter:-quarter].mean() - ends)
+
+
+def _spans_body(rows: np.ndarray, columns: np.ndarray) -> bool:
+    # A close, rotated wrapper can lose a few pixels at every corner.
+    # Require either a full chord within JPEG tolerance or 90% combined coverage.
+    width, height = columns.size, rows.size
+    horizontal, vertical = rows.max(), columns.max()
+    return (horizontal >= width - 2 or vertical >= height - 2
+            or horizontal + vertical >= 0.9 * (width + height))
+
+
 def _classify_blob(
-    mask: np.ndarray, x0: int, y0: int, x1: int, y1: int, area: int,
-) -> ObjectShape:
-    bw, bh = x1 - x0, y1 - y0
-    aspect = bw / max(1, bh)
-    fill_ratio = area / float(max(1, bw * bh))
-    cy, cx = (y0 + y1) // 2, (x0 + x1) // 2
-    center_empty = not bool(mask[cy, cx])
-    if center_empty and 0.7 <= aspect <= 1.4:
-        return "tape"
-    if aspect >= 1.65:
-        return "key"
-    if fill_ratio >= 0.78 and 0.75 <= aspect <= 1.33:
+    blob: np.ndarray, area: int, left: float, top: float, height: int,
+) -> ObjectShape | None:
+    bh, bw = blob.shape
+    if min(bw, bh) < 4:
+        return None  # Too narrow to resolve a middle and two ends.
+    aspect = bw / bh
+
+    # Project the center ray using the fixed onboard camera. The flat
+    # diamond has radius 15 mm (20 * .75), the lab octahedron 14 mm.
+    # Bracket their apparent diameters using the inscribed sphere at
+    # desk height and the larger outer radius at full lift.
+    focal = height / (2 * math.tan(math.radians(PET_CAMERA_FOV_Y / 2)))
+    center_y = top + bh / 2
+    down = focal * math.sin(PET_CAMERA_PITCH) + center_y * math.cos(PET_CAMERA_PITCH)
+    if down <= 0:
+        return None
+    inner_mm = 14.0 / math.sqrt(3)
+    outer_mm = 15.0
+    min_wrapper_px = 2 * inner_mm * down / PET_CAMERA_Z_MM
+    # At any yaw the wrapper's equatorial square spans at least its
+    # inscribed diameter. The flat diamond spans a full 30 mm.
+    min_width_px = 14 * math.sqrt(2) * down / (PET_CAMERA_Z_MM - 14)
+    max_wrapper_px = 2 * outer_mm * down / (PET_CAMERA_Z_MM - _LIFT_STROKE_MM - outer_mm)
+    # Count actual support on each axis rather than accepting the
+    # bounding box of a thin, tilted key or a hollow roll of tape.
+    rows = blob.sum(axis=1)
+    row_support = rows.max()
+    columns = blob.sum(axis=0)
+    column_support = columns.max()
+    if min(row_support, column_support) > max_wrapper_px:
         return "block"
-    return "candy"
+
+    # A gap between teeth is open on one side. A roll has a rim
+    # above and below the void as well as to its left and right.
+    middle = blob[:, bw // 3:bw - bw // 3]
+    interior = middle[bh // 3:bh - bh // 3]
+    center_row = blob[bh // 2]
+    if (not center_row[bw // 2] and interior.mean() < 0.5
+            and center_row[:bw // 2].any() and center_row[bw // 2:].any()
+            and (middle[:bh // 2].any(axis=0) & middle[bh // 2:].any(axis=0)).any()):
+        return "tape"
+
+    # A diamond widens in the middle. A shaft between a ring and teeth
+    # does not, even when the two silhouettes have the same aspect ratio.
+    # A partly hidden wrapper can look elongated. A tapering silhouette
+    # needs the span of the shorter flat key or a distinct bow and shaft.
+    taper = _taper(columns)
+    elongated = aspect >= 1.65 and taper <= 0.25 * bh
+    if elongated and bw + 2 >= 39 * down / PET_CAMERA_Z_MM:
+        return "key"
+    # A tilted key can taper like a wrapper but has its widest section
+    # off center. A tape roll can lose its visible hole when seen edge-on.
+    if (not elongated and _spans_body(rows, columns) and interior.all() and taper > 1
+            and min(bw, bh) + 2 >= min_wrapper_px and max(bw, bh) <= max_wrapper_px):
+        # A convex wrapper has no narrow neck between two wider ends.
+        neck = np.minimum(np.maximum.accumulate(rows), np.maximum.accumulate(rows[::-1])[::-1])
+        if (row_support + 2 < min_width_px or _taper(rows) <= 1
+                or max(bw, bh) > math.sqrt(3) * min(bw, bh)
+                or (neck - rows).max() > max(2, row_support / 4)
+                or center_row.sum() < 0.8 * row_support
+                or columns[bw // 2] < 0.8 * column_support):
+            return None
+        return "candy"
+    if area / (bw * bh) >= 0.78 and 0.75 <= aspect <= 1.33:
+        return "block"
+    if _has_key_profile(blob, left, top, focal):
+        return "key"
+    return None
 
 
-@dataclass(frozen=True)
-class DeskDetection(Detection):
-    observed_label: str
+def _touches_vertical_edge(pixels: np.ndarray, x0: int, y0: int, x1: int, y1: int) -> bool:
+    """A contrast edge continuing above and below the crop may hide its other half."""
+    margin = max(3, (y1 - y0) // 2)
+    if y0 < margin or y1 + margin > pixels.shape[0]:
+        return False
+    for edge in (x0, x1):
+        if edge < 2 or edge + 2 > pixels.shape[1]:
+            continue
+        strip = pixels[y0 - margin:y1 + margin, edge - 2:edge + 2].mean(axis=2)
+        contrast = strip[:, 0] - strip[:, -1]
+        above, below = np.median(contrast[:margin]), np.median(contrast[-margin:])
+        if min(above, below) > 32 or max(above, below) < -32:
+            return True
+    return False
+
+
+def _closed_ring(blob: np.ndarray) -> bool:
+    """A center connected to the background may be a gap between teeth."""
+    mask = Image.fromarray(np.pad(blob, 1).astype(np.uint8))
+    ImageDraw.floodfill(mask, (0, 0), 2)
+    return mask.getpixel((mask.width // 2, mask.height // 2)) == 0
 
 
 class HonestDeskVision:
     """Pixel-only detector: classifies color + silhouette with zero world label access."""
 
     async def detect(self, jpeg: bytes, label: str) -> list[Detection]:
-        want_color, want_shape = _parse_label(label)
-        words = set(label.lower().split()) - {"a", "an", "the", "my", "wrapped"}
-        if not words or words - _SHAPE_ALIASES.keys() - _COLOR_RANGES.keys():
+        parsed = _parse_label(label)
+        if parsed is None:
             return []
-        if len(words & _COLOR_RANGES.keys()) > 1 or len({
-            _SHAPE_ALIASES[w] for w in words if w in _SHAPE_ALIASES
-        }) > 1:
-            return []
+        return await asyncio.to_thread(self._find, jpeg, label, *parsed)
+
+    async def survey(self, jpeg: bytes) -> list[Detection]:
+        return await asyncio.to_thread(self._find, jpeg, None, None, None)
+
+    @staticmethod
+    def supports(label: str) -> bool:
+        return _parse_label(label) is not None
+
+    def _find(
+        self, jpeg: bytes, label: str | None,
+        want_color: str | None, want_shape: ObjectShape | None,
+    ) -> list[Detection]:
         return [
-            DeskDetection(label, 0.92, box, f"{color} {shape}")
+            Detection(label or f"{color} {shape}", 0.92, box, observed_label=f"{color} {shape}")
             for color, shape, box in self._blobs(jpeg, want_color)
             if want_shape is None or shape == want_shape
         ]
+
+    async def preview_placement(self, jpeg: bytes, target: str, landmark: str, *, lab: bool):
+        async def locate(query):
+            if not self.supports(query):
+                return {"status": "unsupported_label"}
+            status, detection = select_unique_detection(
+                await self.detect(jpeg, query), query, PET_CAMERA_WIDTH, PET_CAMERA_HEIGHT,
+                DEFAULT_MIN_CONFIDENCE,
+            )
+            if detection is None:
+                return {"status": status}
+            if lab and query == target:
+                from .desk_lab import confirm_lab_pickup
+
+                if not confirm_lab_pickup(jpeg, detection.box, query):
+                    return {"status": "unconfirmed_shape"}
+            return {"status": status, "observed_label": detection.observed_label,
+                    "box_px": detection.box}
+
+        item = await locate(target)
+        reference = await locate(landmark)
+        status = "unresolved"
+        if "box_px" in item and "box_px" in reference:
+            x0, y0, x1, y1 = item["box_px"]
+            a, b, c, d = reference["box_px"]
+            separated = x1 <= a or c <= x0 or y1 <= b or d <= y0
+            status = "both_visible" if separated else "overlapping_candidates"
+        return {"status": status, "object": item, "landmark": reference}
 
     async def compare(self, before: bytes, after: bytes) -> SceneChange | None:
         if before == after:
@@ -815,7 +1359,22 @@ class HonestDeskVision:
         changed = sorted({color for color, _, _ in previous ^ current})
         if not changed:
             return None
-        return SceneChange("object", f"Visible shapes changed ({', '.join(changed)})", 0.92)
+        summary = f"Visible shapes changed ({', '.join(changed)})"
+        additions = current - previous
+        if len(additions) == 1 and not previous - current:
+            (color, shape, _), = additions
+            if not any((c, s) == (color, shape) for c, s, _ in previous):
+                subject = f"{color} {shape}"
+                return SceneChange(
+                    "object", f"{summary}. Newly visible {subject}.", 0.92, "discovery", subject,
+                )
+        if len(changed) == 1:
+            # Removal is still a change of shape, never a fresh sighting of the object.
+            subject = f"{changed[0]} shapes"
+            return SceneChange(
+                "object", f"Visible {subject} changed.", 0.92, "shape_change", subject,
+            )
+        return SceneChange("object", summary, 0.92)
 
     @staticmethod
     def _blobs(
@@ -826,16 +1385,112 @@ class HonestDeskVision:
         colors = [want_color] if want_color is not None else list(_COLOR_RANGES.keys())
         for cname in colors:
             (rlo, rhi), (glo, ghi), (blo, bhi) = _COLOR_RANGES[cname]
-            mask = (
-                (pixels[:, :, 0] >= rlo) & (pixels[:, :, 0] <= rhi)
-                & (pixels[:, :, 1] >= glo) & (pixels[:, :, 1] <= ghi)
-                & (pixels[:, :, 2] >= blo) & (pixels[:, :, 2] <= bhi)
-            )
-            for x0, y0, x1, y1, area in _connected_blobs(mask):
+            if cname == "green":
+                # Shading can leave only a block's bright edge above the
+                # absolute green floor. Keep the same channel separation.
+                other = np.maximum(pixels[:, :, 0], pixels[:, :, 2]).astype(np.int16)
+                mask = (other <= rhi) & (pixels[:, :, 1] >= other + (glo - rhi))
+            else:
+                mask = (
+                    (pixels[:, :, 0] >= rlo) & (pixels[:, :, 0] <= rhi)
+                    & (pixels[:, :, 1] >= glo) & (pixels[:, :, 1] <= ghi)
+                    & (pixels[:, :, 2] >= blo) & (pixels[:, :, 2] <= bhi)
+                )
+            blobs = _connected_blobs(mask)
+            shapes: dict[int, ObjectShape] = {}
+            rings: set[int] = set()
+            for i, (x0, y0, x1, y1, area) in enumerate(blobs):
                 if x0 == 0 or y0 == 0 or x1 == mask.shape[1] or y1 == mask.shape[0]:
                     continue  # A clipped block can look like a key.
-                detected_shape = _classify_blob(mask, x0, y0, x1, y1, area)
+                blob = mask[y0:y1, x0:x1]
+                height, width = mask.shape
+                origin = x0 - width / 2, y0 - height / 2
+                detected_shape = _classify_blob(blob, area, *origin, height)
+                if (detected_shape is None and cname == "yellow"
+                        and _spans_body(blob.sum(axis=1), blob.sum(axis=0))):
+                    # A dark facet can split the wrapper. Recover its hue only
+                    # inside the measured outline, keeping the aiming point fixed.
+                    red, green, blue = np.moveaxis(pixels[y0:y1, x0:x1].astype(np.int16), 2, 0)
+                    shaded = (blue <= bhi) & (red - blue >= rlo - bhi) & (green - blue >= glo - bhi)
+                    if _classify_blob(shaded, int(shaded.sum()), *origin, height) == "candy":
+                        detected_shape = "candy"
+                if detected_shape is None or _touches_vertical_edge(pixels, x0, y0, x1, y1):
+                    continue
+                shapes[i] = detected_shape
+                if detected_shape == "tape" and len(blobs) > 1 and _closed_ring(blob):
+                    rings.add(i)
+            for i, detected_shape in shapes.items():
+                x0, y0, x1, y1, area = blobs[i]
+                # A jaw or post can split a key. Its bow alone resembles
+                # a wrapper, even when the visible shaft is much smaller.
+                if any(
+                    min(y1, bottom) - max(y0, top) > max(0, left - x1, x0 - right)
+                    for j, (left, top, right, bottom, size) in enumerate(blobs)
+                    if i != j and (detected_shape == "candy" or 2 * size >= area)
+                    and not (
+                        (right < x0 or left > x1)
+                        and ((i in rings and shapes.get(j) == "key")
+                             or (j in rings and detected_shape == "key"))
+                    )
+                ):
+                    continue
                 yield cname, detected_shape, (float(x0), float(y0), float(x1), float(y1))
+
+
+async def ground_desk_view(
+    vision: Vision, frame: VirtualFrame, label: str,
+) -> tuple[dict[str, object], str | None]:
+    if label:
+        desk = isinstance(vision, HonestDeskVision)
+        unsupported = desk and not vision.supports(label)
+        hits = [] if unsupported else await vision.detect(frame.jpeg_bytes, label)
+        if desk and not hits:
+            scene = await vision.survey(frame.jpeg_bytes)
+            miss = (
+                {"reason": "unsupported_label"} if unsupported else {"detected": False, "boxes": []}
+            )
+            return {
+                "target": label, "visible_matches": [], **miss,
+                "scene_labels": [d.observed_label for d in scene[:8]],
+            }, None
+    elif isinstance(vision, HonestDeskVision):
+        hits = await vision.survey(frame.jpeg_bytes)
+    else:
+        return {}, None
+    info: dict[str, object] = {
+        "target": label or None, "detected": bool(hits), "boxes": [list(d.box) for d in hits[:8]],
+    }
+    if all(isinstance(d, Detection) and d.observed_label for d in hits[:8]):
+        info["visible_matches"] = [d.observed_label for d in hits[:8]]
+    if not label and not hits:
+        info["surveyed_shapes"] = sorted(set(_SHAPE_ALIASES.values()))
+    if not label and len(hits) != 1:
+        # Count duplicates across the whole frame, even outside the displayed results.
+        if "visible_matches" in info and 1 < len(hits) <= 128:
+            counts = Counter(hit.observed_label for hit in hits)
+            choices = []
+            for item in hits[:8]:
+                if counts[item.observed_label] != 1:
+                    continue
+                _, unique = select_unique_detection(
+                    [item], item.label, frame.width, frame.height, DEFAULT_MIN_CONFIDENCE,
+                )
+                if unique:
+                    choices.append(unique.observed_label)
+            if choices:
+                info["selectable_labels"] = choices
+        return info, None
+    _, hit = select_unique_detection(
+        hits, label or hits[0].label, frame.width, frame.height, DEFAULT_MIN_CONFIDENCE,
+    )
+    return info, hit.observed_label if hit else None
+
+
+@dataclass(frozen=True, slots=True)
+class VirtualDepthFrame:
+    sample_us: int
+    received_us: int
+    depth_mm: tuple[int | None, ...]
 
 
 class VirtualDeskHead:
@@ -859,6 +1514,7 @@ class VirtualDeskHead:
         self.pose_fence = PoseFence(robot_id)
         self._pose_lock = asyncio.Lock()
         self._camera_seq = 0
+        self.motion_epoch = 0
         self._aux_seq = 0
         self._last_camera_us = 0
         self._last_camera_jpeg: bytes | None = None
@@ -881,14 +1537,11 @@ class VirtualDeskHead:
         self.sync_world()
         now_ms = self.world.clock.now_ms
         watchdog_ms = self.world._apply_watchdog(now_ms)
-        front_mm, _ = self.world.measure_ranges_mm()
+        ready, fault = self.world._enforce_interlocks()
         samples = self.world._samples
-        valid_mask = 0
-        side_mm_out = [0, 0, 0]
-        for idx, val in enumerate(samples.sides_mm):
-            if val >= _MIN_TOF_MM:
-                valid_mask |= 1 << idx
-                side_mm_out[idx] = val
+        critical = samples.range_fields(now_ms, 0, 5)
+        if (not ready or critical["valid_mask"] != 31) and self.world.retire_survey is not None:
+            self.world.retire_survey()
         return {
             "robot_id": self.id,
             "provenance_source": self.provenance_source,
@@ -904,38 +1557,21 @@ class VirtualDeskHead:
                 "lift_target": self.world.lift_angle,
                 "settled": True,
             },
-            "watchdog_ms": watchdog_ms,
-            "range_front": {
-                "valid": front_mm >= _MIN_TOF_MM,
-                "mm": max(0, front_mm),
-                "age_ms": 10,
-            },
+            "watchdog_ms": watchdog_ms if self.world.armed else 0,
+            "ranges": critical,
             # Share the body epoch without inventing an inertial measurement.
             "imu": {"boot_id": self.world.body_boot, "valid": False},
             "side_ranges": {
                 "provenance_source": self.provenance_source,
                 "boot_id": self.world.body_boot,
-                "present_mask": 7,
-                "valid_mask": valid_mask,
-                "mm": side_mm_out,
-                "age_ms": [now_ms - samples.side.at_ms] * 3,
-                "sample_ms": [samples.side.at_ms & 0xffffffff] * 3,
+                **samples.range_fields(now_ms, 5, 8),
+                "sample_ms": [r.at_ms & 0xffffffff if r else 0 for r in samples.tof[5:]],
                 "motion_certified": False,
             },
             "safety": {
                 "required": True,
-                "ready": (
-                    self.world.cliff_fault_sensor is None
-                    and not self.world.command_timeout_latched
-                    and not self.world.lifted_off_desk
-                ),
-                "fault": (
-                    "floor_out_of_range"
-                    if self.world.cliff_fault_sensor is not None
-                    else "command_timeout"
-                    if self.world.command_timeout_latched
-                    else "none"
-                ),
+                "ready": ready,
+                "fault": fault,
                 "sensor": (
                     255
                     if self.world.cliff_fault_sensor is None
@@ -943,6 +1579,19 @@ class VirtualDeskHead:
                 ),
             },
         }
+
+    async def optics_status(self) -> dict:
+        self.sync_world()
+        samples = self.world._samples
+        fields = samples.range_fields(self.world.clock.now_ms, 0, 8, optical=True)
+        fields.pop("mm")
+        fields.update(
+            signal_97=[r.signal_97 if r else 0 for r in samples.tof],
+            ambient_97=[r.ambient_97 if r else 0 for r in samples.tof],
+            motor_authorized=False, physical_qualified=False,
+        )
+        result = validate_optics({"robot_id": self.id, "optics": fields}, self.id, elapsed_ms=0)
+        return {**result, "provenance_source": self.provenance_source}
 
     async def pose(self) -> dict[str, object]:
         self.sync_world()
@@ -1119,25 +1768,6 @@ class VirtualDeskHead:
             },
         }
 
-    def _find_graspable_object(self) -> DeskObject | None:
-        w = self.world
-        yaw = w.yaw_mrad / 1000.0
-        for obj in w.objects.values():
-            if obj.occluded or not obj.liftable:
-                continue
-            dx, dy = obj.x_mm - w.x_mm, obj.y_mm - w.y_mm
-            dist = math.hypot(dx, dy)
-            if dist > _GRIP_REACH_MM:
-                continue
-            rel = math.atan2(dy, dx) - yaw
-            while rel > math.pi:
-                rel -= 2.0 * math.pi
-            while rel < -math.pi:
-                rel += 2.0 * math.pi
-            if abs(rel) <= _GRIP_MAX_YAW_RAD:
-                return obj
-        return None
-
     async def command(self, command: str) -> dict[str, object]:
         self.sync_world()
         op = validate_command(command)
@@ -1146,56 +1776,71 @@ class VirtualDeskHead:
         w = self.world
         now_ms = w.clock.now_ms
         w._apply_watchdog(now_ms)
-        if op in {"arm", "armdrive", "armlift"}:
-            if w.command_timeout_latched or w.cliff_fault_sensor is not None or w.lifted_off_desk:
+        control = op in {"arm", "armdrive", "armlift", "drive", "lift", "grip", "keepalive"}
+        if control:
+            ready, _ = w._enforce_interlocks()
+            if not ready:
                 raise HeadError("Virtual body safety interlock latched")
+        if op in {"arm", "armdrive", "armlift"}:
+            if (op == "armdrive" and self.servos_attached) or (
+                op == "armlift" and w.grip_attached
+            ):
+                raise HeadError("Body retains actuator PWM; preserve its hold")
+            self.motion_epoch += 1
             w.armed = True
             w.stop_motion()
-            w.last_motion_ms = now_ms
             if op == "arm":
                 w.lift_attached = True
                 w.grip_attached = True
             elif op == "armlift":
                 w.lift_attached = True
-        elif op in {"disarm", "halt"}:
+        elif op == "disarm":
+            w.force_disarm()
+        elif op == "halt":
+            # Terminal wheel stop retains the holding servo PWM.
             w.stop_motion()
             w.armed = False
-            if op == "disarm":
-                w.lift_attached = False
-                w.grip_attached = False
         elif op == "stop":
             w.stop_motion()
         elif op in {"drive", "lift", "grip", "keepalive"} and not w.armed:
             raise HeadError("Body disarmed")
-        if op in {"arm", "armdrive", "armlift", "drive", "lift", "grip", "keepalive"} or (
-            op == "stop" and w.armed
-        ):
-            w.last_control_ms = now_ms
+        if (op == "lift" and not w.lift_attached) or (op == "grip" and not w.grip_attached):
+            raise HeadError("Actuator disarmed")
         if op == "drive":
             left, right, duration = drive_arguments(command)
-            w.last_motion_ms = now_ms
-            w.motor = (left, right)
-            w.drive_deadline_ms = now_ms + duration
+            w._set_drive(left, right, now_ms + duration)
         elif op == "grip":
             angle = int(command.split()[1])
             w.grip_angle = angle
             if angle >= 95:
-                target = self._find_graspable_object()
-                if target is not None:
-                    w.held_object = target.name
-                    w.jaw_force_raw = 2400 + round(target.weight_g * 50)
-                else:
-                    w.held_object = None
-                    w.jaw_force_raw = 140
+                w.close_jaws()
             else:
-                w.held_object = None
-                w.jaw_force_raw = 120
+                w.release_object()
         elif op == "lift":
             angle = int(command.split()[1])
-            w.lift_angle = angle
             if angle >= 95 and w.force_excess:
                 raise HeadError("Excess jaw force prevents lift")
+            w.lift_angle = angle
+        if control or (op == "stop" and w.armed):
+            w.last_control_ms = now_ms
         return {"ok": True, "reply": expected_ack(command), "robot_id": self.id}
+
+    @property
+    def survey_revision(self) -> int:
+        return self.world.survey_revision
+
+    def on_survey_retired(self, callback: Callable[[], None] | None) -> None:
+        self.world.retire_survey = callback
+
+    def depth_frame(self) -> VirtualDepthFrame:
+        self.sync_world()
+        sample_us = self.world.clock.now_us
+        depths = self.world.measure_local_depth()
+        return VirtualDepthFrame(sample_us, int(time.monotonic() * 1_000_000), depths)
+
+    @property
+    def camera_identity(self) -> tuple[int, int, int]:
+        return self.world.head_boot, self._camera_seq, self._last_camera_us
 
     async def snapshot(self) -> bytes:
         self.sync_world()

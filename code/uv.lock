@@ -709,6 +709,7 @@ dev = [
 ]
 lab = [
     { name = "mujoco" },
+    { name = "opencv-python" },
 ]
 room = [
     { name = "pyserial" },
@@ -728,6 +729,7 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.27,<1" },
     { name = "mujoco", marker = "extra == 'lab'", specifier = ">=3.3,<4" },
     { name = "numpy", specifier = ">=1.26,<3" },
+    { name = "opencv-python", marker = "extra == 'lab'", specifier = ">=4.10,<5" },
     { name = "opencv-python", marker = "extra == 'vision'", specifier = ">=4.10,<5" },
     { name = "pillow", specifier = ">=10,<13" },
     { name = "pydantic", specifier = ">=2.10,<3" },

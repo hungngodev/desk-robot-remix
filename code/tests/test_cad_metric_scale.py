@@ -1,11 +1,14 @@
 """Guard native-scale source geometry and the provisional Fusion import contract."""
 
 import ast
+import json
 import math
 import re
+import runpy
 import shutil
 import struct
 import subprocess
+import sys
 from pathlib import Path
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
@@ -172,3 +175,93 @@ def test_gy530_fit_cup_preserves_nominal_board_clearance(tmp_path):
     # Use the pocket corners at the floor, excluding the removal notch.
     corners = [(x, y) for x, y, z in vertices if z == 1.5 and x >= 2]
     _assert_native_dimensions([(x, y, 0) for x, y in corners], (25.7, 12.7, 0))
+
+
+def _bearing_points(mesh, translation, normal_z):
+    # Check actual opposed faces at the center of each foot's 2.4 x 10 mm
+    # nominal seating strip. The original rail heights vary by <0.001 mm.
+    dx, dy, dz = translation
+    samples = {(x, y) for x in (-27.2, 27.2) for y in (-31, 16)}
+    for face in struct.iter_unpack("<12fH", mesh.read_bytes()[84:]):
+        if any(abs(face[i] + dz) > 0.001 for i in (5, 8, 11)):
+            continue
+        points = [(face[i] + dx, face[i + 1] + dy) for i in (3, 6, 9)]
+        edges = list(zip(points, points[1:] + points[:1], strict=True))
+        for x, y in samples.copy():
+            # Signed edge tests check containment and winding together.
+            signs = [normal_z * ((u - a) * (y - b) - (v - b) * (x - a))
+                     for (a, b), (u, v) in edges]
+            if min(signs) >= 0 and max(signs) > 0:
+                samples.remove((x, y))
+    assert not samples, f"Missing support at {samples}"
+
+
+def _check_saddle_trial(output, report):
+    trial = report["source_chassis_battery_footprint"]["saddle_trial"]
+    assert trial["retention_verified"] is False
+    assert trial["saddle_xyz_mm"] == [56.8, 91.6, 16.8]
+    assert trial["y_overhang_minus_plus_mm"] == [2.703, 2.703]
+    assert trial["below_rail_projection_gap_mm"] == pytest.approx(0.6, abs=0.001)
+    entry = next(p for p in report["parts"] if p["part"] == "battery_saddle_gauge")
+    assert entry["installed_quantity_per_robot"] == 0
+    assert entry["temporary_fit_coupon"] is True
+    scaffold = runpy.run_path(str(CAD / "remixes/fusion_one_robot_scaffold.py"))
+    assert entry["location"] in dict(scaffold["FIT_REFERENCES"]).values()
+    chassis = CAD / "originals/smars-stepper/SMARS_2BJY8-Chassis.stl"
+    saddle = output / entry["location"]
+    _bearing_points(chassis, trial["chassis_translation_mm"], 1)
+    _bearing_points(saddle, (0, 0, 0), -1)
+    data = saddle.read_bytes()
+    # Verify the unchanged body pocket at the floor and rim, including
+    # the 0.4 mm allowance each side of the 86 x 35 mm nominal cavity.
+    vertices = {tuple(round(v, 3) for v in xyz) for xyz in _stl_vertices(data)}
+    assert {(x, y, z) for x in (-17.9, 17.9) for y in (-43.4, 43.4) for z in (0, 14)} <= vertices
+
+    # A 1 mm lateral error hits a shoulder. A 1 mm axial error hits the
+    # sloped opening, even though the mesh dimensions remain identical.
+    screen = runpy.run_path(str(ROOT / "code/scripts/export_fit_kit.py"))[
+        "reference_body_footprint_screen"
+    ]
+    for axis in (0, 1):
+        shifted = bytearray(data)
+        for start in range(84, len(data), 50):
+            for corner in range(3):
+                pos = start + 12 + 12 * corner + 4 * axis
+                struct.pack_into("<f", shifted, pos, struct.unpack_from("<f", data, pos)[0] + 1)
+        saddle.write_bytes(shifted)
+        result = screen(ROOT, output)["saddle_trial"]
+        assert result["below_rail_projection_gap_mm"] == 0
+    saddle.write_bytes(data)
+
+
+@pytest.mark.skipif(shutil.which("openscad") is None, reason="Needs OpenSCAD CLI")
+def test_fit_kit_reports_tray_conflict_and_rejects_changed_mesh(tmp_path):
+    script = ROOT / "code/scripts/export_fit_kit.py"
+    command = [sys.executable, str(script), "--output", str(tmp_path)]
+
+    def run(*args):
+        return subprocess.run(command + list(args), capture_output=True, text=True, timeout=180)
+
+    export = run()
+    assert export.returncode == 0, export.stderr
+    verified = run("--verify")
+    assert verified.returncode == 0, verified.stderr
+    report = json.loads(verified.stdout)
+    assert report == json.loads(export.stdout)
+    assert report["hardware_fit_verified"] is False
+    screen = report["source_chassis_battery_footprint"]
+    assert screen["candidate_tray_xy_mm"] == [107.6, 40.6]
+    assert screen["flat_tray_any_yaw_impossible"] is True
+    _check_saddle_trial(tmp_path, report)
+    mesh = tmp_path / "fit_stls/battery_boost_tray.stl"
+    data = bytearray(mesh.read_bytes())
+    mesh.write_bytes(data[:-1])
+    truncated = run("--verify")
+    assert truncated.returncode != 0
+    assert "Invalid binary STL triangles: battery_boost_tray.stl" in truncated.stderr
+
+    data[0] ^= 1  # Change the STL header while leaving every triangle intact.
+    mesh.write_bytes(data)
+    changed = run("--verify")
+    assert changed.returncode != 0
+    assert "STL changed: fit_stls/battery_boost_tray.stl" in changed.stderr

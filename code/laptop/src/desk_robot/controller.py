@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, field
 from types import MappingProxyType
 from typing import Awaitable, Callable, Literal
 
+from .aux import validate_aux
 from .calibration import Calibration
 from .command_framing import (
     drive_duration_ms,
@@ -34,17 +35,21 @@ from .grasp_feedback import (
     await_commanded_jaw_target,
     await_commanded_lift_target,
     await_hold_interval,
+    force_observation,
+    fresh_jaw_sequence,
     guarded_grasp,
     require_fresh_grasp_hold,
     verify_grasp_hold,
 )
 from .motion_authority import HostStopState, StopConfirmationTracker
+from .object_detector import select_unique_detection
 from .object_search import ObjectSearchResult, summarize_search_observation
 from .object_targets import ObjectTarget
 from .operations import OperationError, dispatch_job_command, require_active_operation
 from .operations import bounded_head_reply as _bounded_head_reply
 from .operations import bounded_pulse_stop as _bounded_pulse_stop
 from .operations import require_command_receipt as _require_command_receipt
+from .realtime_omni_protocol import PICKUP_COLORS, PickupColor
 from .sensor_event_contract import (
     fuel_sample_is_fresh,
     is_finite_number,
@@ -94,6 +99,31 @@ def _dock_hold_result(
     result["charging_authorized"] = False
     result["physical_acceptance_pass"] = False
     return result
+
+
+async def _motion_frame(
+    media, robot_id: str, after: float, *, operation: Literal["exploration", "pickup"],
+):
+    """Reuse only a fresh post-action frame, or ask the current stream for one."""
+    sources = ("proactive", "speech") if operation == "pickup" else ("proactive",)
+
+    def eligible(frame) -> bool:
+        return (
+            frame.source in sources and frame.received_at > after
+            and _stamp_age_s(ClockStamp(
+                frame.received_at, getattr(frame, "received_continuous_at", None),
+            )) <= 1.0
+        )
+
+    for frame in reversed(media.hub.frames[robot_id]):
+        if eligible(frame):
+            return frame
+
+    try:
+        frame = await media.wait_for_motion_frame(robot_id, after, sources=sources, timeout_s=2.0)
+    except TimeoutError as exc:
+        raise OperationError(f"Live {operation} camera stalled ({exc})") from exc
+    return frame if frame is not None and eligible(frame) else None
 
 
 async def _motion_image_size(jpeg: bytes, *, max_bytes: int) -> tuple[int, int]:
@@ -227,6 +257,7 @@ class Job:
     _body_boot: int | None = field(default=None, repr=False)
     _motion_toggle_generation: int | None = field(default=None, repr=False)
     _origin: str | None = field(default=None, repr=False)
+    _turn_current: Callable[[], bool] | None = field(default=None, repr=False)
     _terminal_stop: Literal["pending", "acknowledged", "unconfirmed"] | None = field(
         default=None, repr=False,
     )
@@ -237,6 +268,7 @@ class Job:
         data.pop("_body_boot")
         data.pop("_motion_toggle_generation")
         data.pop("_origin")
+        data.pop("_turn_current")
         data.pop("_terminal_stop")
         return data
 
@@ -344,11 +376,13 @@ class Coordinator:
         self._voice_monitor_enforced = False
         self._voice_monitor_ready = True
         self._voice_stop_unconfirmed = False
+        self._voice_block_generation = 0
         self._deferred_voice_queue: deque[DeferredMotionRequest] = deque()
         self._deferred_requests: dict[str, DeferredMotionRequest] = {}
         self._deferred_voice_generation = 0
         self._deferred_robot_generation: dict[str, int] = {}
-        self._deferred_dispatch_lock: asyncio.Lock | None = None
+        self._deferred_autonomous_dock: dict[str, tuple[bool, float, int]] = {}
+        self._deferred_dispatch_lock = asyncio.Lock()
         self._deferred_dispatch_task: asyncio.Task | None = None
         self._last_body_status: dict[str, dict] = {}
         self._pending_stop_acks: dict[str, int] = {}
@@ -553,6 +587,41 @@ class Coordinator:
         return dict(entry) if isinstance(entry, dict) else None
 
     async def operator_arm(self, robot_id: str, *, require_low_battery: bool = False):
+        await self._authorize_one_job(robot_id, require_low_battery=require_low_battery)
+        return {
+            "robot_id": robot_id,
+            "operator_permit": True,
+            "expires_in_seconds": 30,
+            "physical_armed": False,
+            "note": "One bounded job may consume this permit; no idle keepalive",
+        }
+
+    async def approach(
+        self, robot_id: str, *, label: str, session_id: str, turn_id: str,
+        turn_current: Callable[[], bool], max_steps: int | None,
+    ) -> Job:
+        """Admit one pet request under the owner's live Motion choice."""
+        camera = self._camera_motion_grant()
+        memory = self.settings.voice_memory_consent_generation
+        if not turn_current():
+            raise OperationError("Approach superseded before preflight")
+        await self._authorize_one_job(robot_id)
+        # No await between grant, final validation and consumption.
+        try:
+            self._require_camera_motion_grant(camera)
+            if not turn_current() or memory != self.settings.voice_memory_consent_generation:
+                raise OperationError("Approach superseded during preflight")
+            return self.navigate(
+                robot_id, label=label, session_id=session_id, turn_id=turn_id,
+                max_steps=max_steps, turn_current=turn_current,
+            )
+        finally:
+            if robot_id in self.permits:
+                self._retire_permit(robot_id)
+
+    async def _authorize_one_job(
+        self, robot_id: str, *, require_low_battery: bool = False,
+    ) -> None:
         robot = self.robot(robot_id)
         if self.closed:
             raise OperationError("Coordinator closing")
@@ -600,13 +669,6 @@ class Coordinator:
         deadlines = getattr(self, "_permit_continuous_deadlines", None)
         if deadlines is not None:
             deadlines[robot_id] = request_started.continuous_s + 30
-        return {
-            "robot_id": robot_id,
-            "operator_permit": True,
-            "expires_in_seconds": 30,
-            "physical_armed": False,
-            "note": "One bounded job may consume this permit; no idle keepalive",
-        }
 
     async def stop(self, robot_id: str):
         """An explicit requested HALT may recover host motion admission."""
@@ -872,7 +934,7 @@ class Coordinator:
             child for group in self._motion_children.values()
             for child in group if not child.done()
         )
-        dispatch_task = getattr(self, "_deferred_dispatch_task", None)
+        dispatch_task = self._deferred_dispatch_task
         if dispatch_task is not None and not dispatch_task.done():
             wait_targets.append(dispatch_task)
         for task in wait_targets:
@@ -908,36 +970,12 @@ class Coordinator:
             if pending:
                 raise TimeoutError("Coordinator shutdown unconfirmed: tasks still retiring")
 
-    def _ensure_voice_gate(self) -> None:
-        if not hasattr(self, "_voice_active_robots"):
-            self._voice_active_robots = set()
-        if not hasattr(self, "_voice_monitor_enforced"):
-            self._voice_monitor_enforced = False
-        if not hasattr(self, "_voice_monitor_ready"):
-            self._voice_monitor_ready = True
-        if not hasattr(self, "_voice_stop_unconfirmed"):
-            self._voice_stop_unconfirmed = False
-        if not hasattr(self, "_deferred_voice_queue"):
-            self._deferred_voice_queue = deque()
-        if not hasattr(self, "_deferred_requests"):
-            self._deferred_requests = {}
-        if not hasattr(self, "_deferred_voice_generation"):
-            self._deferred_voice_generation = 0
-        if not hasattr(self, "_deferred_robot_generation"):
-            self._deferred_robot_generation = {}
-        if not hasattr(self, "_voice_block_generation"):
-            self._voice_block_generation = 0
-        if getattr(self, "_deferred_dispatch_lock", None) is None:
-            self._deferred_dispatch_lock = asyncio.Lock()
-
     def voice_blocks_motion(self) -> str | None:
-        if getattr(self, "_voice_stop_unconfirmed", False):
+        if self._voice_stop_unconfirmed:
             return "Voice priority: speaker STOP unconfirmed"
-        if getattr(self, "_voice_monitor_enforced", False) and not getattr(
-            self, "_voice_monitor_ready", True
-        ):
+        if self._voice_monitor_enforced and not self._voice_monitor_ready:
             return "Voice priority: voice monitor unavailable"
-        if getattr(self, "_voice_active_robots", ()):
+        if self._voice_active_robots:
             return "Voice priority: human speech active"
         return None
 
@@ -949,7 +987,6 @@ class Coordinator:
         monitor_ready: bool | None = None,
         voice_stop_unconfirmed: bool | None = None,
     ) -> None:
-        self._ensure_voice_gate()
         if active_robots is not None:
             self._voice_active_robots = set(active_robots)
         if monitor_enforced is not None:
@@ -960,7 +997,7 @@ class Coordinator:
             self._voice_stop_unconfirmed = bool(voice_stop_unconfirmed)
         if self.voice_blocks_motion() is not None:
             self._voice_block_generation += 1
-            dispatch_task = getattr(self, "_deferred_dispatch_task", None)
+            dispatch_task = self._deferred_dispatch_task
             if dispatch_task is not None and not dispatch_task.done():
                 dispatch_task.cancel()
         if self._voice_stop_unconfirmed or (
@@ -973,7 +1010,6 @@ class Coordinator:
     def discard_deferred_motion(
         self, *, robot_id: str | None = None, reason: str = "Deferred motion discarded",
     ) -> int:
-        self._ensure_voice_gate()
         if robot_id is None:
             self._deferred_voice_generation += 1
         else:
@@ -994,13 +1030,11 @@ class Coordinator:
             else:
                 kept.append(req)
         self._deferred_voice_queue = kept
-        pending_auto = getattr(self, "_deferred_autonomous_dock", None)
-        if isinstance(pending_auto, dict):
-            if robot_id is None:
-                discarded += len(pending_auto)
-                pending_auto.clear()
-            elif pending_auto.pop(robot_id, None) is not None:
-                discarded += 1
+        if robot_id is None:
+            discarded += len(self._deferred_autonomous_dock)
+            self._deferred_autonomous_dock.clear()
+        elif self._deferred_autonomous_dock.pop(robot_id, None) is not None:
+            discarded += 1
         return discarded
 
     def defer_motion(
@@ -1017,7 +1051,6 @@ class Coordinator:
         Original permits NEVER survive across speech_end or resume canceled
         pre-speech exploration; dispatch requires fresh hardware preflight.
         """
-        self._ensure_voice_gate()
         robot = self.robot(robot_id)
         if self.closed or self._stop_confirmations.blocked(robot_id):
             raise OperationError("Robot unavailable or STOP unconfirmed; cannot defer motion")
@@ -1066,8 +1099,6 @@ class Coordinator:
     def deferred_request(self, robot_id: str, request_id: str) -> DeferredMotionRequest:
         """Look up one retained deferred request without mutating queue state."""
         self.robot(robot_id)
-        if not hasattr(self, "_deferred_requests"):
-            raise KeyError("Deferred motion request not found")
         request = self._deferred_requests.get(request_id)
         if request is None or request.robot_id != robot_id:
             raise KeyError("Deferred motion request not found")
@@ -1075,21 +1106,20 @@ class Coordinator:
 
     def schedule_deferred_dispatch(self) -> asyncio.Task | None:
         """Schedule deferred-motion preflight off synchronous/voice listener callbacks."""
-        self._ensure_voice_gate()
         if (
             self.closed
             or (
                 not self._deferred_voice_queue
-                and not getattr(self, "_deferred_autonomous_dock", None)
+                and not self._deferred_autonomous_dock
             )
             or self._fleet_motion_owner is not None
             or self.voice_blocks_motion() is not None
         ):
             return None
-        existing = getattr(self, "_deferred_dispatch_task", None)
+        existing = self._deferred_dispatch_task
         if existing is not None and not existing.done():
             return existing
-        voice_gen = getattr(self, "_voice_block_generation", 0)
+        voice_gen = self._voice_block_generation
         task = asyncio.create_task(
             self.dispatch_next_deferred(expected_voice_generation=voice_gen)
         )
@@ -1102,8 +1132,6 @@ class Coordinator:
     async def dispatch_next_deferred(
         self, *, expected_voice_generation: int | None = None,
     ) -> Job | None:
-        self._ensure_voice_gate()
-        assert self._deferred_dispatch_lock is not None
         async with self._deferred_dispatch_lock:
             while self._deferred_voice_queue:
                 if (
@@ -1113,11 +1141,11 @@ class Coordinator:
                 ):
                     return None
                 voice_gen = (
-                    getattr(self, "_voice_block_generation", 0)
+                    self._voice_block_generation
                     if expected_voice_generation is None
                     else expected_voice_generation
                 )
-                if getattr(self, "_voice_block_generation", 0) != voice_gen:
+                if self._voice_block_generation != voice_gen:
                     return None
                 req = self._deferred_voice_queue[0]
                 if (
@@ -1179,7 +1207,7 @@ class Coordinator:
                     return None
                 if (
                     self.voice_blocks_motion() is not None
-                    or getattr(self, "_voice_block_generation", 0) != voice_gen
+                    or self._voice_block_generation != voice_gen
                 ):
                     # Human spoke again during preflight: discard instead of replaying.
                     req.state = "discarded"
@@ -1218,16 +1246,15 @@ class Coordinator:
                 req.state = "dispatched"
                 req.job_id = job.id
                 return job
-            pending_auto = getattr(self, "_deferred_autonomous_dock", None)
-            while pending_auto:
+            while self._deferred_autonomous_dock:
                 if (
                     self.closed
                     or self._fleet_motion_owner is not None
                     or self.voice_blocks_motion() is not None
                 ):
                     return None
-                robot_id = next(iter(pending_auto))
-                initial_low, expires_at, camera_grant = pending_auto.pop(robot_id)
+                robot_id = next(iter(self._deferred_autonomous_dock))
+                initial_low, expires_at, camera_grant = self._deferred_autonomous_dock.pop(robot_id)
                 if (
                     time.monotonic() >= expires_at
                     or self._stop_confirmations.blocked(robot_id)
@@ -1245,6 +1272,7 @@ class Coordinator:
     def _submit(
         self, robot_id: str, kind: str, work: Callable[[Job], Awaitable[dict]],
         *, requires_servos: bool = False, origin: str | None = None,
+        turn_current: Callable[[], bool] | None = None,
     ) -> Job:
         self.robot(robot_id)
         self._require_live_permit(robot_id)
@@ -1279,6 +1307,7 @@ class Coordinator:
             _motion_epoch=epoch,
             _motion_toggle_generation=toggle_generation,
             _origin=origin,
+            _turn_current=turn_current,
         )
         if self.settings.mode == "hardware" and kind == "navigate":
             job._body_boot = self.spatial.state(robot_id).body_boot
@@ -1315,6 +1344,9 @@ class Coordinator:
             self._permit_epoch[job.robot_id] != job._motion_epoch
             or self._fleet_motion_owner != job.id
         ):
+            raise asyncio.CancelledError
+        if job._turn_current is not None and not job._turn_current():
+            job.error = "Navigation cancelled by a superseding turn"
             raise asyncio.CancelledError
         # An admitted job must recheck the operator toggle at the actual
         # transport boundary, including ARM and KEEPALIVE queued behind I/O.
@@ -1442,6 +1474,7 @@ class Coordinator:
                 )
             finally:
                 job._terminal_stop = "pending"
+                job._turn_current = None
                 # Fence children before cancellation or any awaited terminal HALT.
                 if (job._motion_epoch is not None
                         and self._permit_epoch[job.robot_id] == job._motion_epoch):
@@ -1531,8 +1564,8 @@ class Coordinator:
                         if (
                             not self.closed
                             and (
-                                getattr(self, "_deferred_voice_queue", None)
-                                or getattr(self, "_deferred_autonomous_dock", None)
+                                self._deferred_voice_queue
+                                or self._deferred_autonomous_dock
                             )
                             and self.voice_blocks_motion() is None
                         ):
@@ -1801,11 +1834,7 @@ class Coordinator:
             return None
 
         if self.voice_blocks_motion() is not None:
-            pending_auto = getattr(self, "_deferred_autonomous_dock", None)
-            if pending_auto is None:
-                pending_auto = {}
-                self._deferred_autonomous_dock = pending_auto
-            pending_auto[robot_id] = (initial_low, expires_at, camera_grant)
+            self._deferred_autonomous_dock[robot_id] = (initial_low, expires_at, camera_grant)
             return None
         try:
             await self.operator_arm(robot_id, require_low_battery=True)
@@ -1829,6 +1858,35 @@ class Coordinator:
             self.permits.pop(robot_id, None)
             return None
 
+    def _motion_camera_guard(
+        self, robot_id: str, grant: int | None, *, operation: Literal["pickup", "exploration"],
+    ) -> Callable[[], None]:
+        """A replacement camera cannot validate the previous owner's observations."""
+        if self.settings.mode != "hardware":
+            return lambda: None
+        media = self.multimodal
+        unavailable = f"Hardware {operation} requires connected live XIAO camera stream"
+        if media is None:
+            raise OperationError(unavailable)
+        current = media.motion_camera_scope(robot_id)
+
+        def require_current() -> None:
+            if operation == "exploration" and (
+                not self.settings.voice_vision_tools_enabled
+                or self.settings.camera_consent_generation != grant
+            ):
+                raise OperationError("Hardware exploration camera consent revoked")
+            self._require_camera_motion_grant(grant)
+            if (not self.settings.voice_vision_tools_enabled
+                    or not media.stream_owns_camera(robot_id)
+                    or not media.status(robot_id)["camera_stream_connected"]):
+                raise OperationError(unavailable)
+            if self.multimodal is not media or not current():
+                raise OperationError(f"Live {operation} camera stalled (source changed)")
+
+        require_current()
+        return require_current
+
     async def _explore(self, job: Job) -> dict:
         head = self.heads[job.robot_id]
         last_live_frame_at = float("-inf")
@@ -1837,13 +1895,9 @@ class Coordinator:
             if self.settings.mode == "hardware" else None
         )
 
-        def require_camera_grant() -> None:
-            # Revoking and immediately regranting consent must not revive
-            # a camera-based motion job started under the old grant.
-            if (camera_grant is not None
-                    and (not self.settings.voice_vision_tools_enabled
-                         or self.settings.camera_consent_generation != camera_grant)):
-                raise OperationError("Hardware exploration camera consent revoked")
+        require_camera = self._motion_camera_guard(
+            job.robot_id, camera_grant, operation="exploration",
+        )
 
         def require_motion_authority() -> None:
             if job.id in self.jobs and job.state != "running":
@@ -1858,59 +1912,19 @@ class Coordinator:
             if self.dock_inhibited(job.robot_id):
                 raise OperationError("Exploration halted: robot seated or powered on dock")
 
-        async def observe_camera() -> None:
+        async def observe_camera() -> Callable[[], None]:
             nonlocal last_live_frame_at
-            require_camera_grant()
+            require_camera()
             if self.settings.mode == "hardware":
                 # Hardware exploration MUST consume a genuinely NEW
                 # authenticated XIAO frame from the one Mac MJPEG owner.
                 # A successful but stale snapshot is not motion evidence.
-                media = self.multimodal
-                if (media is None
-                        or not media.settings.voice_vision_tools_enabled
-                        or not media.stream_owns_camera(job.robot_id)
-                        or not media.status(job.robot_id)["camera_stream_connected"]):
-                    # A reconnecting worker is NOT a live camera socket,
-                    # even if its asyncio task has not exited.
-                    raise OperationError(
-                        "Hardware exploration requires connected live XIAO camera stream"
-                    )
-
-                def newest():
-                    now_stamp = _clock_stamp()
-                    return next((
-                        frame for frame in reversed(media.hub.frames[job.robot_id])
-                        if frame.source == "proactive"
-                        and frame.received_at > last_live_frame_at
-                        and _stamp_age_s(
-                            ClockStamp(
-                                frame.received_at,
-                                getattr(frame, "received_continuous_at", None),
-                            ),
-                            now_stamp,
-                        ) <= 1.0
-                    ), None)
-
-                frame = newest()
+                frame = await _motion_frame(
+                    self.multimodal, job.robot_id, last_live_frame_at, operation="exploration",
+                )
+                require_camera()
                 if frame is None:
-                    received = await _bounded_head_reply(
-                        media.wait_for_proactive_frame(
-                            job.robot_id, last_live_frame_at, timeout_s=2.0
-                        ), seconds=2.5,
-                        timeout_message="Live exploration camera stalled",
-                    )
-                    if not received:
-                        raise OperationError("Live exploration camera stalled")
-                    frame = newest()
-                require_camera_grant()
-                if (frame is None or not media.stream_owns_camera(job.robot_id)
-                        or not media.settings.voice_vision_tools_enabled
-                        or not media.status(job.robot_id)["camera_stream_connected"]):
-                    # Connection can drop during frame preparation. A
-                    # recently cached receipt cannot certify a live stream.
-                    raise OperationError(
-                        "Hardware exploration camera frame expired or disconnected"
-                    )
+                    raise OperationError("Live exploration camera stalled")
                 last_live_frame_at = frame.received_at
                 last_live_frame_cont = getattr(frame, "received_continuous_at", None)
                 jpeg = frame.jpeg
@@ -1933,35 +1947,39 @@ class Coordinator:
                 raise OperationError("Exploration camera returned invalid JPEG") from exc
             if not 80 <= width <= 2048 or not 80 <= height <= 1536:
                 raise OperationError("Exploration camera returned invalid JPEG dimensions")
-            require_camera_grant()
-            if camera_grant is not None and (
-                _stamp_age_s(ClockStamp(last_live_frame_at, last_live_frame_cont)) > 1.0
-                or self.multimodal is not media
-                or not media.stream_owns_camera(job.robot_id)
-                or not media.status(job.robot_id)["camera_stream_connected"]
-            ):
-                raise OperationError("Exploration camera expired during JPEG validation")
+            stamp = ClockStamp(last_live_frame_at, last_live_frame_cont)
+
+            def require_fresh() -> None:
+                require_camera()
+                if camera_grant is not None and _stamp_age_s(stamp) > 1.0:
+                    raise OperationError("Exploration camera observation expired")
+
+            require_fresh()
+            return require_fresh
 
         steps = 0
         # This loop persists until a stop, quiet mode, failure, or disconnect.
         # There is no unbounded drive: every track movement expires after 100ms.
         while True:
             require_motion_authority()
-            require_camera_grant()
+            require_camera()
             await self._health_for_job(job, require_front_clearance=True)
             # The reused Sense camera source must be alive before and after
             # each short pulse; an image does not by itself prove a clear path.
-            await observe_camera()
+            require_fresh = await observe_camera()
             # A camera request can hang while a local cliff, touch or IMU
             # fault disarms WROOM. Never drive from a pre-camera verdict.
             await self._health_for_job(job, require_front_clearance=True)
             # A voice edge or operator revocation may arrive while health IO
             # is suspended, before the separate asynchronous STOP task runs.
             require_motion_authority()
-            require_camera_grant()
-            await self._motion_command(job, "drive 20 20 100")
+            require_fresh()
+            await self._motion_command(job, "drive 20 20 100", dispatch_check=require_fresh)
             await asyncio.sleep(0.12)
             await _bounded_pulse_stop(head, job.robot_id)
+            if camera_grant is not None:
+                # A receipt buffered during the pulse cannot describe its result.
+                last_live_frame_at = max(last_live_frame_at, time.monotonic())
             steps += 1
             if len(job.events) >= 96:
                 job.events.pop(0)
@@ -2364,13 +2382,15 @@ class Coordinator:
 
             try:
                 _verify_before_post()
-                # A fourth forward pulse is not justified when three earlier pulses
-                # failed to establish a new closest marker range. Never back up:
-                # rear clearance is not a qualified movement authority.
+                # Three 100 ms pulses on the nominal stepper advance only
+                # ~0.15 mm. Unresolved travel justifies a hold, not a jam
+                # diagnosis or permission to send a longer pulse.
                 if (decision.phase == "approach" and aligned is not None
                         and progress.observe(aligned.z_mm)):
                     reason = (
-                        "Dock approach blocked: three pulses without closer marker; help needed"
+                        "Dock progress unverified after three pulses. Marker range "
+                        f"did not improve by {progress.min_improvement_mm:g} mm. "
+                        "Operator help needed."
                     )
                     job.events.append(reason)
                     return _dock_hold_result(
@@ -2401,6 +2421,53 @@ class Coordinator:
             terminal_seat_state="approach_complete_unseated",
         )
 
+    async def preview_placement(self, robot_id: str, target: str, landmark: str) -> dict:
+        from .virtual_desk import HonestDeskVision, VirtualDeskHead
+
+        self.robot(robot_id)
+        head = self.heads[robot_id]
+        vision = self.vision
+        if not isinstance(head, VirtualDeskHead) or not isinstance(vision, HonestDeskVision):
+            raise OperationError("Placement preview requires the virtual desk camera")
+
+        def scope():
+            return (self._permit_epoch[robot_id], head.motion_epoch, head.survey_revision,
+                    head.world.world_epoch, head.camera_identity[0])
+
+        if self._robot_busy(robot_id) or head.world.armed:
+            raise OperationError("Wait for the current movement to end")
+        started = _clock_stamp()
+        original = scope()
+
+        def require_current(frame):
+            if (self.closed or self.heads.get(robot_id) is not head or self.vision is not vision
+                    or head.camera_identity != frame or scope() != original
+                    or _stamp_age_s(started) > 2.0):
+                raise OperationError("Placement view changed or expired")
+
+        async def inspect_view():
+            jpeg = await head.snapshot()
+            frame = head.camera_identity
+            require_current(frame)
+            pair = await vision.preview_placement(
+                jpeg, target, landmark, lab=self.settings.virtual_world == "mujoco",
+            )
+            require_current(frame)
+            return {"frame_sequence": frame[1], **pair}
+
+        return await _bounded_head_reply(
+            inspect_view(), seconds=2.0, timeout_message="Placement preview timed out",
+        )
+
+    def require_pickup_color(self, color: PickupColor | None) -> None:
+        """Reject unsupported selections before admission or voice deferral."""
+        if color is None:
+            return
+        if color not in PICKUP_COLORS:
+            raise OperationError("Unsupported pickup color")
+        if self.settings.mode != "simulation" or not self.settings.virtual_interactive:
+            raise OperationError("Color pickup requires an interactive simulation")
+
     def _load_pickup_calibration(self, robot_id: str, target: str) -> Calibration:
         robot = self.robot(robot_id)
         if target not in {"key", "candy"}:
@@ -2420,8 +2487,11 @@ class Coordinator:
         calibration.verify_ready(robot_id=robot_id)
         return calibration
 
-    def _submit_pickup(self, robot_id: str, target: str, calibration: Calibration) -> Job:
+    def _submit_pickup(
+        self, robot_id: str, target: str, calibration: Calibration, color: PickupColor | None,
+    ) -> Job:
         robot = self.robot(robot_id)
+        self.require_pickup_color(color)
         if not robot.motion_enabled:
             raise OperationError("Pickup requires motion_enabled=true and measured calibration")
         if self.dock_inhibited(robot_id):
@@ -2446,36 +2516,28 @@ class Coordinator:
                 raise OperationError(
                     "Real pickup requires measured calibration bound to this robot and head device"
                 )
-            self._pickup_live_media(robot_id)
         camera_grant = self._camera_motion_grant()
+        self._motion_camera_guard(robot_id, camera_grant, operation="pickup")
         return self._submit(
             robot_id, "pickup",
             lambda job: self._pickup(
-                job, target, calibration, camera_grant=camera_grant,
+                job, target, calibration, color=color, camera_grant=camera_grant,
             ),
             requires_servos=True,
         )
 
-    def pickup(self, robot_id: str, target: str) -> Job:
+    def pickup(
+        self, robot_id: str, target: str, *, color: PickupColor | None = None,
+    ) -> Job:
         calibration = self._load_pickup_calibration(robot_id, target)
-        return self._submit_pickup(robot_id, target, calibration)
+        return self._submit_pickup(robot_id, target, calibration, color)
 
-    async def pickup_async(self, robot_id: str, target: str) -> Job:
+    async def pickup_async(
+        self, robot_id: str, target: str, *, color: PickupColor | None = None,
+    ) -> Job:
         """Load and verify durable calibration off the event loop before pickup admission."""
         calibration = await asyncio.to_thread(self._load_pickup_calibration, robot_id, target)
-        return self._submit_pickup(robot_id, target, calibration)
-
-    def _pickup_live_media(
-        self, robot_id: str, camera_grant: int | None = None,
-    ):
-        """Never let hardware grasp use a stale or privately disabled camera."""
-        self._require_camera_motion_grant(camera_grant)
-        media = self.multimodal
-        if (media is None or not self.settings.voice_vision_tools_enabled
-                or not media.stream_owns_camera(robot_id)
-                or not media.status(robot_id)["camera_stream_connected"]):
-            raise OperationError("Hardware pickup requires connected live XIAO camera stream")
-        return media
+        return self._submit_pickup(robot_id, target, calibration, color)
 
     async def _observe(
         self, robot_id: str, target: str, c: Calibration,
@@ -2485,33 +2547,9 @@ class Coordinator:
         if self.settings.mode == "hardware":
             # Grasp must share the SAME authenticated pushed XIAO MJPEG feed
             # as exploration and voice, never fall back to /api/camera.jpg.
-            media = self._pickup_live_media(robot_id, camera_grant)
-
-            def newest():
-                now_stamp = _clock_stamp()
-                return next((
-                    frame for frame in reversed(media.hub.frames[robot_id])
-                    if frame.source in ("proactive", "speech")
-                    and frame.received_at > after
-                    and _stamp_age_s(
-                        ClockStamp(
-                            frame.received_at,
-                            getattr(frame, "received_continuous_at", None),
-                        ),
-                        now_stamp,
-                    ) <= 1.0
-                ), None)
-
-            frame = newest()
-            if frame is None:
-                await _bounded_head_reply(
-                    media.wait_for_proactive_frame(
-                        robot_id, after, timeout_s=2.0
-                    ), seconds=2.5,
-                    timeout_message="Live pickup camera stalled",
-                )
-                frame = newest()
-            self._pickup_live_media(robot_id, camera_grant)
+            require_camera = self._motion_camera_guard(robot_id, camera_grant, operation="pickup")
+            frame = await _motion_frame(self.multimodal, robot_id, after, operation="pickup")
+            require_camera()
             if frame is None:
                 raise OperationError("Live pickup camera stalled")
             jpeg = frame.jpeg
@@ -2533,52 +2571,71 @@ class Coordinator:
         if size != (c.image_width, c.image_height):
             raise OperationError("Camera resolution differs from measured calibration")
         if self.settings.mode == "hardware":
-            self._pickup_live_media(robot_id, camera_grant)
+            require_camera()
             if _stamp_age_s(ClockStamp(jpeg_received_at, jpeg_received_cont)) > 2.0:
                 raise OperationError("Pickup visual evidence expired during JPEG validation")
         async def detect_current() -> list[Detection]:
             # The queued inference may start after the operator opts out.
             if self.settings.mode == "hardware":
-                self._pickup_live_media(robot_id, camera_grant)
+                require_camera()
             return await self.vision.detect(jpeg, target)
 
-        objects = [
-            d
-            for d in await _bounded_head_reply(
-                detect_current(), seconds=15.0,
-                timeout_message="Pickup vision inference timeout",
-            )
-            if d.label == target
-            and d.confidence >= c.min_confidence
-            and 0 <= d.box[0] < d.box[2] <= c.image_width
-            and 0 <= d.box[1] < d.box[3] <= c.image_height
-        ]
-        if len(objects) != 1:
-            raise OperationError("Lost or ambiguous target; stop and request operator intervention")
+
+        results = await _bounded_head_reply(
+            detect_current(), seconds=15.0,
+            timeout_message="Pickup vision inference timeout",
+        )
         if self.settings.mode == "hardware":
-            self._pickup_live_media(robot_id, camera_grant)
+            require_camera()
             if _stamp_age_s(ClockStamp(jpeg_received_at, jpeg_received_cont)) > 2.0:
                 raise OperationError("Pickup visual evidence expired during inference")
-        return objects[0], jpeg_received_at
+        _, detection = select_unique_detection(
+            results, target, c.image_width, c.image_height, c.min_confidence,
+        )
+        if (detection is not None and after == float("-inf")
+                and self.settings.mode == "simulation" and self.settings.virtual_interactive
+                and self.settings.virtual_world == "mujoco"):
+            from .desk_lab import confirm_lab_pickup
+
+            if not confirm_lab_pickup(jpeg, detection.box, target):
+                detection = None
+        if detection is None:
+            raise OperationError("Lost or ambiguous target; stop and request operator intervention")
+        return detection, jpeg_received_at
 
     async def _pickup(
         self, job: Job, target: str, c: Calibration,
-        *, camera_grant: int | None = None,
+        *, color: PickupColor | None = None, camera_grant: int | None = None,
     ) -> dict:
         head = self.heads[job.robot_id]
-        if self.settings.mode == "hardware":
-            # A missing camera must stop BEFORE jaw or lift preposition.
-            self._pickup_live_media(job.robot_id, camera_grant)
-            if not c.has_pickup_floor_clearance():
-                raise OperationError("Real pickup requires measured positive floor clearance")
+        # The pickup compares multiple views across the grasp, lift and placement.
+        # Bind all of them to the same camera before any jaw preposition.
+        require_camera = self._motion_camera_guard(
+            job.robot_id, camera_grant, operation="pickup",
+        )
+        if self.settings.mode == "hardware" and not c.has_pickup_floor_clearance():
+            raise OperationError("Real pickup requires measured positive floor clearance")
         last_live_frame_at = float("-inf")
 
+        # A requested cue must be independently visible on every frame.
+        # The detector's query label alone is just a copy of the request.
+        query = f"{color} {target}" if color else target
+        observed_label = query if color else None
+
         async def observe() -> tuple[Detection, float]:
-            nonlocal last_live_frame_at
+            nonlocal last_live_frame_at, observed_label
+            require_camera()
             result = await self._observe(
-                job.robot_id, target, c, after=last_live_frame_at,
+                job.robot_id, query, c, after=last_live_frame_at,
                 camera_grant=camera_grant,
             )
+            require_camera()
+            # A visible cue can contradict continuity even when both
+            # predictions match the requested category. It cannot prove identity.
+            if observed_label is None:
+                observed_label = result[0].observed_label
+            elif result[0].observed_label != observed_label:
+                raise OperationError("Pickup unverified: target appearance changed or lost")
             last_live_frame_at = result[1]
             return result
 
@@ -2591,36 +2648,62 @@ class Coordinator:
         async def send_command(
             command: str, *, dispatch_check: Callable[[], None] | None = None,
         ) -> None:
+            def check() -> None:
+                require_camera()
+                if dispatch_check is not None:
+                    dispatch_check()
+
             await _bounded_head_reply(
-                self._motion_command(job, command, dispatch_check=dispatch_check),
+                self._motion_command(job, command, dispatch_check=check),
                 seconds=2.5,
                 timeout_message="Pickup command acknowledgement timed out",
             )
 
         def require_fresh_observation() -> None:
             if self.settings.mode == "hardware":
-                self._pickup_live_media(job.robot_id, camera_grant)
+                require_camera()
                 if not 0 <= time.monotonic() - last_live_frame_at <= 2.0:
                     raise OperationError("Pickup visual evidence expired after health check")
 
+        interactive = self.settings.mode == "simulation" and self.settings.virtual_interactive
+        last_ground: tuple[float, float] | None = None
+
+        def tracked_ground(
+            detection: Detection, tolerance_mm: float = c.alignment_tolerance_mm,
+        ) -> tuple[float, float]:
+            # One virtual pulse moves a fraction of a millimeter. A larger
+            # jump than the calibrated tolerance breaks association, even
+            # if the same color reappears. Compare only table-plane views.
+            nonlocal last_ground
+            point = c.ground(detection.center)
+            if interactive and last_ground is not None and max(
+                abs(point[i] - last_ground[i]) for i in (0, 1)
+            ) > tolerance_mm:
+                raise OperationError("Pickup unverified: target moved between ground observations")
+            last_ground = point
+            return point
+
         body = await self._health_for_job(job)
         self._require_camera_motion_grant(camera_grant)
-        if not self._directional_clearance_ready(job.robot_id, body):
+        guarded = not self._directional_clearance_ready(job.robot_id, body)
+        if interactive or guarded or color is not None:
             precheck, _ = await observe()
-            pre_point = c.ground(precheck.center)
+            pre_point = tracked_ground(precheck)
             if not c.within(pre_point):
                 raise OperationError("Target outside calibrated work area")
             pre_dx = pre_point[0] - c.grip_ground_mm[0]
             pre_dy = pre_point[1] - c.grip_ground_mm[1]
-            if (abs(pre_dx) > c.alignment_tolerance_mm
-                    or (pre_dy < -c.alignment_tolerance_mm and c.forward_sign == 1)
-                    or (pre_dy > c.alignment_tolerance_mm and c.forward_sign == -1)):
+            if guarded and (
+                abs(pre_dx) > c.alignment_tolerance_mm
+                or (pre_dy < -c.alignment_tolerance_mm and c.forward_sign == 1)
+                or (pre_dy > c.alignment_tolerance_mm and c.forward_sign == -1)
+            ):
                 raise OperationError(
                     "Pickup refused: guarded WROOM profile prohibits differential turn or reverse"
                 )
         async def grasp_health() -> dict:
             body = await self._health_for_job(job)
-            self._pickup_live_media(job.robot_id, camera_grant)
+            require_camera()
             servo = body.get("servo")
             if not isinstance(servo, dict) or type(servo.get("settled")) is not bool:
                 raise OperationError("Pickup requires WROOM commanded servo telemetry")
@@ -2633,7 +2716,7 @@ class Coordinator:
             hold_check: Callable[[], Awaitable[None]] | None = None,
         ) -> None:
             body = await self._health_for_job(job)
-            self._pickup_live_media(job.robot_id, camera_grant)
+            require_camera()
             if "servo" not in body and not self._uses_guarded_body_profile(job.robot_id):
                 return
             prefetched = [body]
@@ -2667,58 +2750,94 @@ class Coordinator:
             c.servo_settle_seconds, health=lambda: self._health_for_job(job),
         )
         fence_observation()
+        # At 20% from rest the virtual stepper advances six half-steps in
+        # 180 ms, under the 200 ms moving watchdog even without KEEPALIVE.
+        pulse_ms = 180 if interactive else 100
+        # The rendered key's ring can slip behind a finger, biasing the box
+        # horizontally. Keep the lateral centre within about two pixels.
+        lateral_mm = min(1.4, c.alignment_tolerance_mm) if interactive else c.alignment_tolerance_mm
+        best_error, last_progress = math.inf, 0
+        # Reserve the last observation for verification, never a blind final pulse.
+        observation_limit = 24
         initial = None
-        for attempt in range(24):
+        for attempt in range(observation_limit):
             await self._health_for_job(job)
             detection, visual_received_at = await observe()
-            point = c.ground(detection.center)
+            # Repositioning the jaws can partially uncover the ring. Allow
+            # the same box-center bias as at withdrawal, then tighten again.
+            point = tracked_ground(detection, c.alignment_tolerance_mm * (1 if attempt else 2))
             if not c.within(point):
                 raise OperationError("Target outside calibrated work area")
             dx, dy = point[0] - c.grip_ground_mm[0], point[1] - c.grip_ground_mm[1]
             job.events.append(f"observe {attempt}: error_mm=({dx:.1f},{dy:.1f})")
-            if abs(dx) <= c.alignment_tolerance_mm and abs(dy) <= c.alignment_tolerance_mm:
+            if abs(dx) <= lateral_mm and abs(dy) <= c.alignment_tolerance_mm:
                 initial = detection
                 break
-            if abs(dx) > c.alignment_tolerance_mm:
-                if not self._directional_clearance_ready(job.robot_id, body):
-                    raise OperationError(
-                    (
-                        "Pickup refused: guarded WROOM profile prohibits "
-                        "differential turn or reverse"
-                    ),
-                    )
-                direction = (1 if dx > 0 else -1) * c.turn_sign
-                command = f"drive {direction * 20} {-direction * 20} 100"
-            else:
-                direction = (1 if dy > 0 else -1) * c.forward_sign
-                if not self._directional_clearance_ready(job.robot_id, body) and direction < 0:
-                    raise OperationError(
-                    (
-                        "Pickup refused: guarded WROOM profile prohibits "
-                        "differential turn or reverse"
-                    ),
-                    )
-                command = f"drive {direction * 20} {direction * 20} 100"
-            # Vision and geometry may have taken seconds. Never re-use the
-            # pre-camera WROOM fault/IMU/cliff/bumper verdict for a drive.
+            if attempt + 1 == observation_limit:
+                break
+            if interactive:
+                # One pulse is subpixel. Eight cover 1.2 mm straight or
+                # ~1.9 mm laterally here, enough for a half-pixel gain.
+                error = math.hypot(dx, dy)
+                if error <= best_error - 0.3:
+                    best_error, last_progress = error, attempt
+                elif attempt - last_progress >= 8:
+                    raise OperationError("Pickup alignment made no visible progress")
+            # Vision can take seconds. Require current directional clearance
+            # as well as a current fault/IMU/cliff/bumper verdict.
             body = await self._health_for_job(job)
+            turning = abs(dx) > lateral_mm
+            error_mm, polarity = (dx, c.turn_sign) if turning else (dy, c.forward_sign)
+            speed = (20 if error_mm > 0 else -20) * polarity
+            if (turning or speed < 0) and not self._directional_clearance_ready(job.robot_id, body):
+                raise OperationError(
+                    "Pickup refused: guarded WROOM profile prohibits differential turn or reverse"
+                )
+            command = f"drive {speed} {-speed if turning else speed} {pulse_ms}"
             if (self.settings.mode == "hardware"
                     and time.monotonic() - visual_received_at > 2.0):
                 raise OperationError("Pickup visual evidence expired before movement")
-            self._require_camera_motion_grant(camera_grant)
-            await send_command(command)  # exactly once: an uncertain ACK is a failure
-            await asyncio.sleep(0.12)
+            require_camera()
+            await send_command(command, dispatch_check=require_fresh_observation)
+            await asyncio.sleep((pulse_ms + 20) / 1000)
             await _bounded_pulse_stop(head, job.robot_id)
+            self._require_job_motion(job)
             fence_observation()
             await self._health_for_job(job)
         if initial is None:
             raise OperationError("Alignment attempt limit reached")
-        await self._health_for_job(job)
+        body = await self._health_for_job(job)
         require_fresh_observation()
         tactile = None
         hold_lease = GraspHoldLease()
+        jaw_seq = None
 
         async def check_hold() -> None:
+            nonlocal jaw_seq
+            if interactive:
+                started = _clock_stamp()
+                sample = await _bounded_head_reply(
+                    head.aux_status(), seconds=0.5, timeout_message="Virtual jaw read timed out",
+                )
+                self._require_job_motion(job)
+                try:
+                    sample = validate_aux(sample, job.robot_id)
+                    raw, seq = force_observation(sample)
+                except ValueError as exc:
+                    raise OperationError("Invalid virtual jaw sample") from exc
+                force = sample["force"]
+                if (sample.get("provenance_source") != "virtual"
+                        or force.get("jaw_valid") is not True
+                        or not force.get("boot_id")
+                        or force["boot_id"] != body.get("imu", {}).get("boot_id")
+                        or force.get("jaw_age_ms", 500) + _stamp_age_s(started) * 1000 >= 500
+                        or (jaw_seq is not None and not fresh_jaw_sequence(seq, jaw_seq))):
+                    raise OperationError("Fresh virtual jaw sample required")
+                jaw_seq = seq
+                # Synthetic ADC only: 120 open, 140 closed empty, 2400 + load on contact.
+                if raw < 2400:
+                    raise OperationError("Pickup unverified: virtual jaw contact missing or lost")
+                return
             if tactile is None:
                 return
             try:
@@ -2735,7 +2854,9 @@ class Coordinator:
             self._require_camera_motion_grant(camera_grant)
             tactile = await guarded_grasp(
                 head, c, robot_id=job.robot_id, health=grasp_health,
-                send_command=lambda command: self._motion_command(job, command),
+                send_command=lambda command: self._motion_command(
+                    job, command, dispatch_check=require_camera,
+                ),
                 hold_lease=hold_lease,
             )
             self._require_job_motion(job)
@@ -2746,11 +2867,25 @@ class Coordinator:
         else:
             self._require_camera_motion_grant(camera_grant)
             await send_command(f"grip {c.grip_closed}")
+            if interactive:
+                await check_hold()
             await await_hold_interval(
                 c.servo_settle_seconds, health=lambda: self._health_for_job(job),
             )
         await self._health_for_job(job)
         await check_hold()
+        if observed_label is not None:
+            # Contact can come from a different object while the requested
+            # target is still visible elsewhere in the image.
+            fence_observation()
+            closed, _ = await observe()
+            if interactive:
+                cx, cy = tracked_ground(closed)
+                if (not c.within((cx, cy)) or abs(cx - c.grip_ground_mm[0]) > lateral_mm
+                        or abs(cy - c.grip_ground_mm[1]) > c.alignment_tolerance_mm):
+                    raise OperationError("Pickup unverified: target left calibrated jaw area")
+            await self._health_for_job(job)
+            await check_hold()
         self._require_camera_motion_grant(camera_grant)
         await send_command(
             f"lift {c.lift_up}",
@@ -2783,6 +2918,7 @@ class Coordinator:
             await self._health_for_job(job)
             detection, _ = await observe()
             await check_hold()
+            require_camera()
             px, py = detection.center
             if not (a <= px <= x and b <= py <= y):
                 raise OperationError(
@@ -2826,7 +2962,8 @@ class Coordinator:
         fence_observation()
         lowered, _ = await observe()
         await check_hold()
-        lowered_ground = c.ground(lowered.center)
+        require_camera()
+        lowered_ground = tracked_ground(lowered)
         if (
             not c.within(lowered_ground)
             or max(abs(lowered_ground[i] - c.grip_ground_mm[i]) for i in (0, 1))
@@ -2868,6 +3005,8 @@ class Coordinator:
                 fence_observation()
             await self._health_for_job(job)
             placed, _ = await observe()
+            # With the empty jaws raised, a partly occluded ring can
+            # shift the box center. Compare the two withdrawal views below.
             ground = c.ground(placed.center)
             if (
                 not c.within(ground)
@@ -2894,6 +3033,7 @@ class Coordinator:
             ),
             "physical_acceptance_pass": False,
             "target": target,
+            **({"color": color} if color else {}),
             "note": (
                 "Image evidence is experimental; no physical 10 mm lift "
                 "or loaded object acceptance is claimed"
@@ -2959,6 +3099,13 @@ class Coordinator:
                 )
                 raise OperationError(f"Navigation blocked by body safety: {fault}")
 
+    def _navigation_horizon_us(self) -> int:
+        # A virtual stepper needs several seconds to cross one cell. The planner
+        # caps each route at the original map and query expiration.
+        if self.settings.mode == "simulation" and self.settings.virtual_interactive:
+            return int(self.settings.max_job_seconds * 1_000_000)
+        return 1_500_000
+
     def navigate(
         self,
         robot_id: str,
@@ -2971,6 +3118,7 @@ class Coordinator:
         session_id: str = "operator-session",
         turn_id: str = "operator-turn",
         max_steps: int | None = None,
+        turn_current: Callable[[], bool] | None = None,
     ) -> Job:
         """Execute a bounded, revalidated route proposal through Coordinator."""
         if max_steps is not None and (type(max_steps) is not int or max_steps < 1):
@@ -2988,14 +3136,26 @@ class Coordinator:
                 raise OperationError("Object navigation requires private memory consent")
             memory_grant = self.settings.voice_memory_consent_generation
         st = spatial.state(robot_id)
-        if self.settings.mode == "hardware" and st.map_to_odom is None:
+        if (self.settings.mode == "hardware" or self.settings.virtual_interactive) and (
+            st.map_to_odom is None
+        ):
             raise OperationError("Navigation refused: map-to-odom localization unqualified")
         if label is None and goal is None:
             raise OperationError("Navigation refused: missing_goal_or_target")
 
+        if label and self.settings.mode == "simulation" and self.settings.virtual_interactive:
+            from .virtual_desk import survey_label
+
+            label = survey_label(label, {
+                item.label for item in st.observations
+                if item.source == "camera_seen" and item.epoch == st.epoch
+                and item.origin_id == st.origin_id and item.anchor_id == st.anchor_id
+                and item.camera_grant == self.settings.camera_consent_generation
+            })
         admitted_query = (
             spatial.make_query(
                 robot_id, label=label, session_id=session_id, turn_id=turn_id,
+                horizon_us=self._navigation_horizon_us(),
             )
             if label is not None else None
         )
@@ -3026,6 +3186,7 @@ class Coordinator:
                     admitted_query=admitted_query,
                     max_steps=max_steps,
                 ),
+                turn_current=turn_current,
             )
 
         chosen_start = (0, 0) if start is None else start
@@ -3040,6 +3201,7 @@ class Coordinator:
             session_id=session_id,
             turn_id=turn_id,
             query=admitted_query,
+            horizon_us=self._navigation_horizon_us(),
         )
         if (
             self.settings.mode == "hardware"
@@ -3076,6 +3238,7 @@ class Coordinator:
                 admitted_query=admitted_query,
                 max_steps=max_steps,
             ),
+            turn_current=turn_current,
         )
 
     async def _navigate(
@@ -3112,6 +3275,8 @@ class Coordinator:
         forward_sign = robot.dock_forward_sign if robot.dock_forward_sign in (-1, 1) else 1
         step_vectors = self._STEP_VECTORS
         cur_heading = initial_heading
+        measured_sim = self.settings.mode == "simulation" and self.settings.virtual_interactive
+        receipt = None
 
         async def _observe_live_pose():
             pose_reader = getattr(head, "pose_status", None)
@@ -3193,6 +3358,7 @@ class Coordinator:
                 session_id=session_id,
                 turn_id=turn_id,
                 query=admitted_query,
+                horizon_us=self._navigation_horizon_us(),
                 extra_current=lambda: (
                     self.voice_blocks_motion() is None
                     and not self.dock_inhibited(job.robot_id)
@@ -3262,12 +3428,25 @@ class Coordinator:
             ):
                 raise OperationError("Navigation halted: route clearance or validity lost")
 
+        def _check_dispatch(start_cell, goal_cell):
+            _check_step_authority(start_cell, goal_cell)
+            st = spatial.state(job.robot_id)
+            if (measured_sim or self.settings.mode == "hardware") and (
+                receipt is None or st.pose_fence.current(time.monotonic()) is not receipt
+            ):
+                spatial.invalidate_robot(job.robot_id, reason="pose_receipt_expired")
+                raise OperationError("Navigation halted: pose receipt expired")
+            if self.voice_blocks_motion() is not None:
+                raise OperationError("Navigation halted: voice preempted motion")
+
         async def _verify_step_authority(start_cell: tuple[int, int],
                                          goal_cell: tuple[int, int]) -> None:
+            nonlocal receipt
             _check_step_authority(start_cell, goal_cell)
-            receipt = await _observe_live_pose()
+            if not measured_sim or receipt is None:
+                receipt = await _observe_live_pose()
             st_pose = spatial.state(job.robot_id)
-            if self.settings.mode == "hardware" or st_pose.map_to_odom is not None:
+            if measured_sim or self.settings.mode == "hardware" or st_pose.map_to_odom is not None:
                 if receipt is None:
                     spatial.invalidate_robot(job.robot_id, reason="pose_transport_lost")
                     raise OperationError("Navigation halted: live pose unavailable")
@@ -3286,14 +3465,73 @@ class Coordinator:
             await self._health_for_job(
                 job, require_front_clearance=start_cell != goal_cell,
             )
-            _check_step_authority(start_cell, goal_cell)
-            if self.settings.mode == "hardware" and (
-                st_pose.pose_fence.current(time.monotonic()) is not receipt
-            ):
-                spatial.invalidate_robot(job.robot_id, reason="pose_receipt_expired")
-                raise OperationError("Navigation halted: pose receipt expired")
-            if self.voice_blocks_motion() is not None:
-                raise OperationError("Navigation halted: voice preempted motion")
+            _check_dispatch(start_cell, goal_cell)
+
+        async def _move_edge(command, start, end, *, turn_to=None):
+            from .spatial_frames import odom_base_transform, wrap_yaw_rad
+            from .spatial_grid import CELL_MM
+
+            nonlocal receipt
+
+            def dispatch():
+                _check_dispatch(start, end)
+
+            if not measured_sim:
+                await self._motion_command(job, command, dispatch_check=dispatch)
+                await asyncio.sleep(0.05)
+                await _bounded_pulse_stop(head, job.robot_id)
+                return
+
+            # Pose rounds to mm and mrad. Allow equal samples during ramp-up.
+            last_progress = receipt.sample_us
+            while True:
+                await self._motion_command(job, command, dispatch_check=dispatch)
+                await asyncio.sleep(0.05)
+                before = receipt
+                receipt = await _observe_live_pose()
+                await self._health_for_job(job, require_front_clearance=True)
+                dispatch()
+                if receipt.sample_us - before.sample_us >= 150_000:
+                    raise OperationError("Navigation halted: missed virtual drive renewal")
+                state = spatial.state(job.robot_id)
+                transform = state.map_to_odom
+                if transform is None:
+                    raise OperationError("Navigation halted: localization lost")
+                old = transform.compose(odom_base_transform(before))
+                new = transform.compose(odom_base_transform(receipt))
+                cell = state.grid.cell_at_mm(new.x_mm, new.y_mm)
+                if turn_to is not None:
+                    target = turn_to * math.pi / 2
+                    remaining = abs(wrap_yaw_rad(target - new.yaw_rad))
+                    progress = abs(wrap_yaw_rad(target - old.yaw_rad)) - remaining
+                    if cell != start:
+                        break
+                    arrived = remaining <= 0.025
+                else:
+                    dx, dy = end[0] - start[0], end[1] - start[1]
+                    progress = dx * (new.x_mm - old.x_mm) + dy * (new.y_mm - old.y_mm)
+                    drift = wrap_yaw_rad(new.yaw_rad - cur_heading * math.pi / 2)
+                    if cell not in (start, end) or abs(drift) > math.pi / 6:
+                        break
+                    cx, cy = (end[0] + 0.5) * CELL_MM, (end[1] + 0.5) * CELL_MM
+                    offset = dx * (new.x_mm - cx) + dy * (new.y_mm - cy)
+                    margin = max(1, state.envelope.localization_error_mm)
+                    arrived = cell == end and abs(offset) <= CELL_MM / 2 - margin
+                    if offset > 0 and not arrived:
+                        break
+                if progress < 0 or receipt.sample_us - last_progress > 800_000:
+                    break
+                if progress > 0:
+                    last_progress = receipt.sample_us
+                if arrived:
+                    await _bounded_pulse_stop(head, job.robot_id)
+                    return
+            spatial.invalidate_robot(job.robot_id, reason="pose_odometry_divergence")
+            raise OperationError("Navigation halted: no verified progress along the route")
+
+        def _pulse(left: int, right: int) -> str:
+            speed, duration = (40, 200) if measured_sim else (20, 100)
+            return f"drive {speed * left} {speed * right} {duration}"
 
         def _turn_once(target_heading: int) -> str:
             if not self._directional_clearance_ready(job.robot_id):
@@ -3310,7 +3548,7 @@ class Coordinator:
                 direction = -turn_sign
             else:
                 raise OperationError("Navigation refused uncalibrated 180-degree spin")
-            return f"drive {20 * direction} {-20 * direction} 100"
+            return _pulse(direction, -direction)
 
         try:
             if len(route.cells) <= 1 and (
@@ -3341,9 +3579,7 @@ class Coordinator:
                         raise OperationError("Navigation halted: non-adjacent route cell")
                     if desired_heading != cur_heading:
                         cmd = _turn_once(desired_heading)
-                        await self._motion_command(job, cmd)
-                        await asyncio.sleep(0.05)
-                        await _bounded_pulse_stop(head, job.robot_id)
+                        await _move_edge(cmd, prev_cell, next_cell, turn_to=desired_heading)
                         cur_heading = desired_heading
                         await self._health_for_job(
                             job, require_front_clearance=True
@@ -3358,11 +3594,9 @@ class Coordinator:
                                 "physical_acceptance_pass": False,
                             }
                         await _verify_step_authority(prev_cell, next_cell)
-                    await self._motion_command(
-                        job, f"drive {20 * forward_sign} {20 * forward_sign} 100"
+                    await _move_edge(
+                        _pulse(forward_sign, forward_sign), prev_cell, next_cell,
                     )
-                    await asyncio.sleep(0.05)
-                    await _bounded_pulse_stop(head, job.robot_id)
                     job.events.append(f"nav step {next_cell} heading={cur_heading}")
                     prev_cell = next_cell
                     steps_taken += 1
@@ -3371,6 +3605,7 @@ class Coordinator:
                         and steps_taken >= max_steps
                         and prev_cell != route.cells[-1]
                     ):
+                        await _verify_step_authority(prev_cell, prev_cell)
                         return {
                             "status": "step_budget_reached",
                             "arrived": False,

@@ -4,29 +4,28 @@ The actual UI/sound/visual producer paths have separate integration coverage.
 This fixture never bypasses the same-transaction source claim check.
 """
 
+import asyncio
 import time
 import uuid
 
-from desk_robot.memory import MemoryStore
+from desk_robot.memory import CameraProvenance, MemoryStore
 from desk_robot.pet import PetController
 from desk_robot.pet_brain import (
     StandingCue,
     match_and_deliver_standing_intents,
-    matching_standing_intents,
 )
 from desk_robot.sleep_clock import continuous_monotonic
-from desk_robot.vision import SceneChange
 
 
-def seed_witness(store: MemoryStore, robot_id: str, summary: str) -> tuple[str, str]:
+def seed_witness(
+    store: MemoryStore, robot_id: str, summary: str, *, cue_source: str | None = None,
+) -> tuple[str, str]:
     event_id = f"fixture-{uuid.uuid4().hex}"
-    assert store.remember(
-        robot_id,
-        event_id,
-        summary,
-        kind="scene",
-        source_robot=robot_id,
-        witnessed=True,
+    stamp = time.time()
+    assert store.remember_observation(
+        robot_id, event_id, summary, kind="scene", cue_source=cue_source,
+        discovery_subject=summary,
+        observed_at=stamp, camera_provenance=CameraProvenance(stamp, stamp),
     )
     return event_id, summary.strip()
 
@@ -44,12 +43,15 @@ async def match_stored_standing_cue(
     state = pet.states[robot_id]
     state.enabled = True
     received, continuous = time.monotonic(), continuous_monotonic()
-    event_id = await pet._store_observation(robot_id, SceneChange("scene", summary, 1.0))
-    assert event_id is not None
+    stamp = time.time()
+    observation = await asyncio.to_thread(
+        pet.memory.remember_observation,
+        robot_id, f"fixture-{uuid.uuid4().hex}", summary,
+        kind="scene", cue_source=cue_source, discovery_subject=summary,
+        observed_at=stamp, camera_provenance=CameraProvenance(stamp, stamp),
+    )
+    assert observation is not None
     cue = StandingCue(
-        event_id, summary.strip(), cue_source, received, continuous, state.generation, lambda: True
+        observation, summary.strip(), received, continuous, state.generation, lambda: True
     )
-    matched = matching_standing_intents(
-        cue, pet.memory.list_standing_intents(robot_id, states=("armed",)),
-    )
-    return await match_and_deliver_standing_intents(pet, robot_id, cue, matched, now=now)
+    return await match_and_deliver_standing_intents(pet, robot_id, cue, now=now)

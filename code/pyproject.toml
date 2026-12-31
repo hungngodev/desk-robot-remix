@@ -16,6 +16,7 @@ room = ["pyserial>=3.5,<4"]
 setup = ["pyserial>=3.5,<4"]
 lab = [
     "mujoco>=3.3,<4",
+    "opencv-python>=4.10,<5",
 ]
 
 [project.scripts]

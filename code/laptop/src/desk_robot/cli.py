@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
 import json
 import os
 import re
@@ -33,8 +34,10 @@ from .config import (
     secret,
 )
 from .conversation import conversation_turns
+from .memory import clean_behavior_character, validate_pet_identity
 from .operations import OperationError
 from .private_files import parse_private_env
+from .realtime_omni_protocol import PICKUP_COLORS, pet_name_key
 from .runtime import Runtime
 from .serial_device import require_local_serial_device
 from .startup import (
@@ -312,10 +315,11 @@ def _read_behavior_proposal(path: Path) -> dict[str, object]:
     if not isinstance(data, dict):
         raise ValueError("Proposal JSON must be an object")
     required = {"expected_revision", "character", "preferences"}
-    allowed = required | {"note"}
+    allowed = required | {"note", "name", "voice"}
     if not required.issubset(data.keys()) or set(data.keys()) - allowed:
         raise ValueError(
-            "Proposal JSON must contain expected_revision, character, preferences (optional note)"
+            "Proposal JSON must contain expected_revision, character, preferences"
+            " (optional name, voice and note)"
         )
     return data
 
@@ -364,14 +368,17 @@ async def _request_pet(client: httpx.AsyncClient, args: argparse.Namespace) -> o
         elif cmd == "projects":
             result = await client.get(f"/v1/pet/{robot}/projects", timeout=8)
         elif cmd == "edit":
+            validate_pet_identity(args.name, args.voice)
             character = args.character
             preferences = args.preference
-            if character is None or preferences is None:
+            if character is None or preferences is None or args.name is not None:
                 profile_resp = await client.get(f"/v1/pet/{robot}/profile", timeout=8)
                 profile_resp.raise_for_status()
                 profile = profile_resp.json()
                 if not isinstance(profile, dict) or profile.get("robot_id") != robot:
                     raise ValueError("Invalid pet profile response")
+                if args.name is not None and pet_name_key(profile.get("name")) in (None, "robot"):
+                    raise ValueError("Invalid name in pet profile response")
                 if character is None:
                     character = profile.get("character")
                     if not isinstance(character, str):
@@ -382,12 +389,19 @@ async def _request_pet(client: httpx.AsyncClient, args: argparse.Namespace) -> o
                         isinstance(item, str) for item in preferences
                     ):
                         raise ValueError("Invalid preferences in pet profile response")
+            character = clean_behavior_character(
+                character, profile["name"] if args.name is not None else None, args.name,
+            )
             proposal: dict[str, object] = {
                 "expected_revision": args.expected_revision,
                 "character": character,
                 "preferences": preferences,
                 "note": args.note,
             }
+            if args.name is not None:
+                proposal["name"] = args.name
+            if args.voice is not None:
+                proposal["voice"] = args.voice
             if args.dry_run:
                 return {"robot_id": robot, "dry_run": True, "proposal": proposal}
             result = await client.post(
@@ -442,6 +456,8 @@ async def _request_pet(client: httpx.AsyncClient, args: argparse.Namespace) -> o
                     "message": args.message,
                     "max_deliveries": args.max_deliveries,
                 }
+                if args.due_at is not None:
+                    payload["due_at"] = args.due_at
                 if args.deadline_at is not None:
                     payload["deadline_at"] = args.deadline_at
                 result = await client.post(
@@ -473,12 +489,13 @@ async def _request_pet(client: httpx.AsyncClient, args: argparse.Namespace) -> o
             else:
                 result = await client.get(f"/v1/pet/{robot}/ideas", timeout=8)
         elif cmd == "habits":
+            if (args.key is None) != (args.value is None):
+                raise ValueError("Supply --key and --value together to edit a habit")
             if args.key is not None:
-                raw_val = args.value
                 try:
-                    parsed_val: object = json.loads(raw_val) if raw_val is not None else None
-                except ValueError:
-                    parsed_val = raw_val
+                    parsed_val: object = json.loads(args.value)
+                except json.JSONDecodeError:
+                    parsed_val = args.value
                 result = await client.post(
                     f"/v1/pet/{robot}/habits",
                     json={"key": args.key, "value": parsed_val, "source": args.source},
@@ -560,13 +577,13 @@ async def request(args: argparse.Namespace, settings: Settings) -> object:
                 json={"robot_ids": args.robots, "topic": args.topic, "utterances": turns},
             )
         else:
-            payload = (
-                {"command": args.command}
-                if args.action == "move"
-                else {"target": args.target}
-                if args.action == "pickup"
-                else {}
-            )
+            payload = {}
+            if args.action == "move":
+                payload["command"] = args.command
+            elif args.action == "pickup":
+                payload["target"] = args.target
+                if args.color is not None:
+                    payload["color"] = args.color
             result = await client.post(f"/v1/robots/{args.robot}/{args.action}", json=payload)
         result.raise_for_status()
         return result.json()
@@ -624,6 +641,8 @@ def _add_pet_subparser(sub: argparse._SubParsersAction) -> None:
     )
     edit.add_argument("robot")
     edit.add_argument("--expected-revision", type=int, required=True)
+    edit.add_argument("--name", help="Set the pet's spoken name without changing its ID")
+    edit.add_argument("--voice", help="Select an installed Kokoro voice, e.g. af_heart")
     edit.add_argument("--character", default=None)
     edit.add_argument("--preference", action="append")
     edit.add_argument("--note", default="")
@@ -655,7 +674,8 @@ def _add_pet_subparser(sub: argparse._SubParsersAction) -> None:
     reminders.add_argument("--trigger-kind", default=None)
     reminders.add_argument("--trigger-query", default=None)
     reminders.add_argument("--message", default=None)
-    reminders.add_argument("--deadline-at", type=float, default=None)
+    reminders.add_argument("--due-at", type=float, help="Unix time for a one-shot timer")
+    reminders.add_argument("--deadline-at", type=float, help="Optional expiry in Unix seconds")
     reminders.add_argument("--max-deliveries", type=int, default=1)
     reminders.add_argument("--cancel", default=None)
     turn_cmd = pet_sub.add_parser(
@@ -680,10 +700,11 @@ def _add_pet_subparser(sub: argparse._SubParsersAction) -> None:
         help="List, add, or dismiss short-lived local ideas",
     )
     ideas_cmd.add_argument("robot")
-    ideas_cmd.add_argument("--add", default=None)
+    idea_action = ideas_cmd.add_mutually_exclusive_group()
+    idea_action.add_argument("--add")
+    idea_action.add_argument("--dismiss")
     ideas_cmd.add_argument("--tag", action="append", default=[])
     ideas_cmd.add_argument("--ttl-s", type=float, default=3600.0)
-    ideas_cmd.add_argument("--dismiss", default=None)
     habits_cmd = pet_sub.add_parser(
         "habits", parents=[json_parent],
         help="List or set learned habits for a pet",
@@ -789,6 +810,8 @@ def _build_parser() -> argparse.ArgumentParser:
             part.add_argument("command", help='One bounded command, e.g. "drive 15 15 100"')
         if action == "pickup":
             part.add_argument("target", choices=["key", "candy"])
+            part.add_argument("color", nargs="?", choices=PICKUP_COLORS,
+                              help="Requested color in the interactive simulator")
     for action in ("look", "situation", "vision", "power"):
         part = sub.add_parser(action, help=(
             "Ask the real XIAO camera and local vision model"
@@ -993,6 +1016,8 @@ def _check_port_available(host: str, port: int) -> None:
         try:
             sock.bind((host, port))
         except OSError as exc:
+            if exc.errno != errno.EADDRINUSE:
+                raise ValueError(f"Cannot bind {host} port {port}: {exc}") from exc
             raise ValueError(
                 f"Port {port} on {host} is already in use; "
                 "stop the conflicting app or pass --port <other>"
@@ -1014,10 +1039,10 @@ async def _check_virtual_services(
     settings: Settings, model_http: int | None, speech_http: int | None,
 ) -> dict[str, str]:
     from .simulator import LocalVirtualSpeaker
-    from .speech_adapters import OllamaChat
+    from .speech_adapters import LocalInferenceUnavailable, OllamaChat, runtime_http_client
 
     result = {"model_decision": "unavailable", "voice_synthesis": "unavailable"}
-    async with httpx.AsyncClient(trust_env=False) as client:
+    async with runtime_http_client() as client:
         if model_http == 200 and is_local_endpoint(settings.model_endpoint.url):
             try:
                 async with asyncio.timeout(45):
@@ -1025,6 +1050,8 @@ async def _check_virtual_services(
                         {"text": "Please say hello.", "role": "human"}, tools=(),
                     )
                 result["model_decision"] = answer.action
+            except LocalInferenceUnavailable:
+                result["model_decision"] = "local_execution_unverified"
             except (httpx.HTTPError, TimeoutError, RuntimeError, ValueError):
                 result["model_decision"] = "failed"
         if speech_http == 200 and is_local_endpoint(settings.kokoro_url):
@@ -1109,6 +1136,7 @@ def _launch_virtual_pet(
                     # Adopt the child before allowing SIGTERM to unwind this scope.
                     proc = subprocess.Popen(
                         [ollama_bin, "serve"],
+                        env={**os.environ, "OLLAMA_NO_CLOUD": "1", "OLLAMA_HOST": model_url},
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                     )

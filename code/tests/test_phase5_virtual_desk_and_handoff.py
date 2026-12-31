@@ -13,6 +13,7 @@ import pytest
 from desk_robot.api import create_app
 from desk_robot.aux import validate_aux
 from desk_robot.config import RobotConfig, Settings
+from desk_robot.object_detector import select_unique_detection
 from desk_robot.runtime import Runtime
 from desk_robot.simulator import SimulatedChat, SimulatedSpeaker
 from desk_robot.spatial_bracket import BracketError
@@ -114,6 +115,7 @@ async def test_honest_desk_vision_red_tape_blue_keys_occlusion_and_spectator():
     blue_hits = await vis.detect(jpeg, "blue keys")
     tape_hits = await vis.detect(jpeg, "red tape")
     assert len(blue_hits) == 1
+    assert select_unique_detection(blue_hits, "blue keys", 320, 240, 0.85)[0] == "camera_seen"
     assert len(tape_hits) == 1
 
     # Spectator yaw and face changes NEVER alter the pet's fixed camera pixels.
@@ -135,19 +137,47 @@ async def test_honest_desk_vision_red_tape_blue_keys_occlusion_and_spectator():
     assert await vis.detect(await h.snapshot(), "red keys") == []
 
 
+async def test_same_color_neighbors_with_a_closed_ring_stay_distinct():
+    world = VirtualDeskWorld()
+    world.move_object("red keys", 510, 280)
+    vision = HonestDeskVision()
+    found = await vision.detect(world.render_pet_camera(), "red")
+    assert sorted(d.observed_label for d in found) == ["red key", "red tape"]
+    world.set_occluded("red keys", True)
+    assert not await vision.detect(world.render_pet_camera(), "red key")
+
+
+async def test_discovery_requires_one_new_visible_subject():
+    world = VirtualDeskWorld()
+    vision = HonestDeskVision()
+    world.set_occluded("red keys", True)
+    hidden = world.render_pet_camera()
+    world.set_occluded("red keys", False)
+    seen = world.render_pet_camera()
+    change = await vision.compare(hidden, seen)
+    assert (change.sighting, change.subject) == ("discovery", "red key")
+    removed = await vision.compare(seen, hidden)
+    assert (removed.sighting, removed.subject) == ("shape_change", "red shapes")
+    world.move_object("red keys", 400, 300)
+    moved = world.render_pet_camera()
+    assert (await vision.compare(seen, moved)).subject == "red shapes"
+    world.set_occluded("blue keys", True)
+    assert (await vision.compare(hidden, world.render_pet_camera())).subject is None
+
+
 @pytest.mark.parametrize(
-    ("trigger_kind", "external_report", "typed_request"),
+    ("trigger_kind", "query", "typed_request"),
     [
-        ("observation", False, False),
-        ("virtual", False, False),
-        ("observation", False, True),
-        ("observation", True, False),
+        ("observation", "red shapes", False),
+        ("virtual", "red shapes", False),
+        ("virtual", "red keys", False),
+        ("observation", "red shapes", True),
+        ("observation", "nearby clap", False),
     ],
-    ids=["real-reminder", "virtual-reminder", "typed-real-reminder", "external-report"],
 )
 @pytest.mark.parametrize("backend", ["desk", "mujoco"])
 async def test_actual_virtual_desk_sighting_qualifies_only_virtual_reminder(
-    tmp_path, monkeypatch, trigger_kind, external_report, typed_request, backend,
+    tmp_path, monkeypatch, trigger_kind, query, typed_request, backend,
 ):
     """A real request survives virtual pixels; an explicit external report is independent."""
     import asyncio
@@ -172,7 +202,7 @@ async def test_actual_virtual_desk_sighting_qualifies_only_virtual_reminder(
     rid = cfg.robots[0].id
     path, ui = f"/v1/pet/{rid}", f"/ui/api/pet/{rid}"
     message = "Requested reminder. Pack the bag."
-    query = "nearby clap" if external_report else "red shapes"
+    external_report = query == "nearby clap"
     request = "Remind me to pack the bag when I see the actual red shapes."
     payload = {"trigger_kind": trigger_kind, "trigger_query": query, "message": message}
 
@@ -219,9 +249,8 @@ async def test_actual_virtual_desk_sighting_qualifies_only_virtual_reminder(
         assert desk["session"]["provenance_source"] == "virtual"
         if not external_report:
             await action({"action": "set_occluded", "name": "red keys", "occluded": True})
-            # The 3D camera cannot see the strip directly beneath the gripper.
-            x = 410 if backend == "mujoco" else 355
-            await action({"action": "move_object", "name": "red keys", "x_mm": x, "y_mm": 300})
+            # Put the stimulus above the near blind strip on both cameras.
+            await action({"action": "move_object", "name": "red keys", "x_mm": 410, "y_mm": 300})
         if typed_request:
             turn = (await client.post(
                 ui + "/turn", headers=csrf, json={"text": request, "event_id": "source-request"},
@@ -258,7 +287,7 @@ async def test_actual_virtual_desk_sighting_qualifies_only_virtual_reminder(
                 and "red" in state.last_change.description
             ))
         await wait_until(lambda: all(
-            task.done() or meta[1] != "standing_intent"
+            task.done() or meta[1] not in ("standing_intent", "standing_floor")
             for task, meta in runtime.pet._owned_task_meta.items()
         ))
         reminders = (await client.get(path + "/reminders")).raise_for_status().json()["reminders"]
@@ -308,7 +337,7 @@ async def test_virtual_desk_pose_aux_cliff_and_ranges_validate_cleanly():
     # Faulted range lane returns invalid (-1) and status clears valid_mask bit.
     w.range_fault_lanes.add(0)
     st = await h.status()
-    assert st["range_front"]["valid"] is False
+    assert st["ranges"]["valid_mask"] & 16 == 0
 
     # Lifted off desk invalidates pose (quality=unavailable, origin=0) and disarms.
     w.set_lifted(True)
@@ -320,7 +349,7 @@ async def test_virtual_desk_pose_aux_cliff_and_ranges_validate_cleanly():
 
     # Driving into desk edge triggers cliff fault latch.
     w.reset("default")
-    w.x_mm = w.width_mm - 90.0
+    w.x_mm = w.width_mm - 85.05
     await h.command("arm")
     await h.command("drive 40 40 150")
     w.step(150)
@@ -401,7 +430,7 @@ async def test_virtual_desk_grasp_contact_empty_closure_slip_and_force_excess():
     assert w.jaw_force_raw > 2000
 
     # Slip drops object and resets jaw force.
-    w.inject_slip()
+    w.release_object()
     assert w.held_object is None
     assert w.jaw_force_raw < 500
 
@@ -415,6 +444,78 @@ async def test_virtual_desk_grasp_contact_empty_closure_slip_and_force_excess():
     w.force_excess = True
     with pytest.raises(HeadError, match="Excess jaw force"):
         await h.command("lift 110")
+
+
+@pytest.mark.parametrize("case", ["loaded", "empty", "slip", "replay"])
+async def test_interactive_pickup_requires_live_jaw_contact(tmp_path, monkeypatch, case):
+    import asyncio
+    from types import SimpleNamespace
+
+    from desk_robot import cli, controller, grasp_feedback
+
+    settings = cli.load_settings(cli.ROOT / "config/virtual-pet.toml", overrides={
+        "memory_dir": tmp_path / "memory", "trials_file": tmp_path / "empty.csv",
+    })
+    settings.virtual_world = "desk"
+    pet, = settings.robots
+    pet.motion_enabled = True
+    heads = Runtime._build_heads(settings, None)
+    head = heads[pet.id]
+    world = head.world
+    label = "red keys"
+    world.objects = {label: world.objects[label]}
+    origin = 383 if case == "empty" else 380
+    world.move_object(label, origin, 300)
+    app = controller.Coordinator(settings, heads, Runtime._build_vision(settings))
+    clock = VirtualDeskClock()
+
+    async def advance(seconds):
+        clock.advance_us(max(1, round(seconds * 1_000_000)))
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(grasp_feedback, "time", SimpleNamespace(monotonic=lambda: clock.now_s))
+    monkeypatch.setattr(grasp_feedback, "asyncio", SimpleNamespace(sleep=advance))
+    command = head.command
+    aux = head.aux_status
+    closed = False
+
+    async def move(action):
+        nonlocal closed
+        result = await command(action)
+        if action.startswith("grip "):
+            closed = action == "grip 110"
+        if closed and case in {"empty", "slip"}:
+            # A key sliding on the desk can mimic the expected lift in the image.
+            if action == "lift 110":
+                assert (world.held_object == label) == (case == "slip")
+                world.move_object(label, 396, 300)
+            if action == "lift 60":
+                world.move_object(label, origin, 300)
+        return result
+
+    async def replay():
+        sample = await aux()
+        sample["force"]["jaw_seq"] = 1
+        return sample
+
+    monkeypatch.setattr(head, "command", move)
+    if case == "replay":
+        monkeypatch.setattr(head, "aux_status", replay)
+    try:
+        await app.operator_arm(pet.id)
+        job = app.pickup(pet.id, "key")
+        await app.tasks[job.id]
+        if case == "loaded":
+            assert job.state == "succeeded", job.error
+            assert job.result["placed_visually_verified"]
+            assert not job.result["physical_acceptance_pass"]
+        else:
+            assert job.state == "failed" and "jaw" in job.error, job.error
+            assert not job.result or not job.result.get("placed_visually_verified")
+            assert ("lift 110" in head.commands) == (case == "slip")
+        assert not any(world.motor)
+    finally:
+        await app.close()
 
 
 # --- Step 5.9 & 5.10: Dock charging distinction & stopped observation ---
@@ -602,3 +703,111 @@ async def test_body_swap_twice_preserves_identity_and_virtual_ui_desk_routes(
         assert changed["objects"]["blue block"]["x_mm"] == 420
         assert changed["objects"]["red keys"]["occluded"] is False
         assert changed["obstacles"] == {}
+
+
+@pytest.mark.parametrize("label", ["red keys", "wrapped candy"])
+async def test_held_target_stays_in_the_jaws_until_release(label):
+    world = VirtualDeskWorld()
+    world.objects = {label: world.objects[label]}
+    world.move_object(label, 380, 300)
+    head = VirtualDeskHead("robot-01", world)
+    vision = HonestDeskVision()
+
+    async def center():
+        hit, = await vision.detect(await head.snapshot(), label)
+        return hit.center
+
+    await head.command("arm")
+    ground = await center()
+    await head.command("grip 110")
+    assert await center() == ground
+    await head.command("lift 110")
+    raised = await center()
+    assert raised[1] < ground[1]
+    await head.command("drive 20 20 100")
+    world.step(100)
+    assert await center() == raised
+    await head.command("lift 60")
+    await head.command("grip 60")
+    await head.command("lift 110")
+    assert await center() == ground
+    assert world.held_object is None
+    assert world.objects[label].x_mm - 380 == pytest.approx(0.050101792)
+
+
+@pytest.mark.parametrize("label", ["red keys", "wrapped candy"])
+async def test_disarm_releases_load_before_wheel_only_rearm(label):
+    world = VirtualDeskWorld()
+    world.objects = {label: world.objects[label]}
+    world.move_object(label, 380, 300)
+    head = VirtualDeskHead("robot-01", world)
+    vision = HonestDeskVision()
+
+    async def jaw_force():
+        return validate_aux(await head.aux_status(), head.id)["force"]["adc"][1]
+
+    empty = await jaw_force()
+    ground, = await vision.detect(await head.snapshot(), label)
+    await head.command("arm")
+    await head.command("grip 110")
+    await head.command("lift 110")
+    raised, = await vision.detect(await head.snapshot(), label)
+    assert raised.center[1] < ground.center[1] and await jaw_force() > empty
+
+    await head.command("disarm")
+    assert not world.armed and not head.servos_attached
+    assert world.held_object is None and await jaw_force() == empty
+    dropped, = await vision.detect(await head.snapshot(), label)
+    assert dropped.center == ground.center
+    await head.command("armdrive")
+    await head.command("drive 40 40 100")
+    world.step(100)
+    assert world.x_mm > 300
+    assert (world.objects[label].x_mm, world.objects[label].y_mm) == (380, 300)
+
+
+@pytest.mark.parametrize("interruption", ["stop", "halt", "watchdog", "dock", "lifted"])
+async def test_wheel_inhibition_retains_virtual_grip_until_servos_detach(interruption):
+    world = VirtualDeskWorld()
+    head = VirtualDeskHead("robot-01", world)
+    world.move_object("red keys", 380, 300)
+    await head.command("arm")
+    await head.command("grip 110")
+    await head.command("lift 110")
+    held_force = world.jaw_force_raw
+    await head.command("drive 20 20 250")
+    if interruption == "watchdog":
+        world.step(200)
+    elif interruption == "dock":
+        world.set_dock_state(contact=True)
+    elif interruption == "lifted":
+        world.set_lifted(True)
+    else:
+        await head.command(interruption)
+    assert not any(world.motor) and world.armed == (interruption == "stop")
+    assert world.grip_attached and world.lift_attached
+    assert world.held_object == "red keys" and world.jaw_force_raw == held_force
+    await head.command("disarm")
+    assert not head.servos_attached and world.held_object is None
+    assert world.jaw_force_raw < 500
+
+
+@pytest.mark.parametrize("fault", ["two", "blocked", "raised", "off_axis", "behind_jaws"])
+async def test_virtual_grasp_requires_one_target_inside_clear_lowered_jaws(fault):
+    world = VirtualDeskWorld()
+    head = VirtualDeskHead("robot-01", world)
+    world.move_object("red keys", 366, 300)
+    await head.command("arm")
+    if fault == "two":
+        world.move_object("wrapped candy", 372, 310)
+    elif fault == "blocked":
+        world.add_obstacle(DeskObstacle("wall", 356, 280, 5, 40))
+    elif fault == "raised":
+        await head.command("lift 110")
+    elif fault == "off_axis":
+        world.move_object("red keys", 366, 335)
+    else:
+        world.move_object("red keys", 340, 300)
+    await head.command("grip 110")
+    assert world.held_object is None
+    assert world.jaw_force_raw < 500

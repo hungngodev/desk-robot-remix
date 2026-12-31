@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import math
-import re
 import sqlite3
 import threading
 import time
@@ -15,7 +14,6 @@ from logging import getLogger
 from pathlib import Path
 from typing import Callable, Protocol
 
-from . import memory_worker
 from .brain_context import (
     active_job_timeline,
     compose_brain_context,
@@ -29,7 +27,6 @@ from .json_strict import is_finite_number
 from .memory import Memory, MemoryStore, MemoryWriteSealed
 from .memory_worker import MemoryAdmissionController, MemoryWriteBackpressure
 from .private_files import read_private_text, replace_private_text
-from .realtime_omni_protocol import MAX_PET_NAME_INPUT, pet_name_key
 from .sensor_event_contract import is_independent_nonvisual_observation
 from .simulator import LocalVirtualSpeaker
 from .sleep_clock import (
@@ -53,97 +50,6 @@ _SPEAKER_ABORT_TIMEOUT_S = 2.0
 _CONVERSATION_STOP_TIMEOUT_S = 2.5
 _STREAM_CLOSE_TIMEOUT_S = 0.4
 _GROUP_ACTIVITY_TIMEOUT_S = 300.0
-
-
-_TIMED_QUIET_WORD_ONES = {
-    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
-    "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
-    "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16,
-    "seventeen": 17, "eighteen": 18, "nineteen": 19,
-}
-_TIMED_QUIET_WORD_TENS = {
-    "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60,
-}
-_TIMED_QUIET_NUM_PAT = (
-    r"(?:half\s+an?\s+(?P<half_unit>minute|hour)"
-    r"|(?P<num>(?:\d+(?:\.\d+)?|a|an|zero|one|two|three|four|five|six|seven|eight|nine|"
-    r"ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|"
-    r"(?:twenty|thirty|forty|fifty|sixty)(?:[-\s]+(?:one|two|three|four|five|six|seven|"
-    r"eight|nine))?))\s+(?P<unit>seconds?|secs?|minutes?|mins?|hours?|hrs?))"
-)
-_TIMED_QUIET_RE = re.compile(
-    rf"^(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?|please\s+)?"
-    rf"(?:be\s+quiet|stay\s+quiet|quiet|hush|shush|stop\s+talking|shut\s+up)"
-    rf"\s+for\s+{_TIMED_QUIET_NUM_PAT}(?:[,\s]+please)?$",
-    re.IGNORECASE,
-)
-
-
-def parse_timed_quiet_duration_s(
-    text: str, *, robot_name: str, fleet_names: tuple[str, ...] = (),
-) -> float | None:
-    """Parse an explicit, unquoted, addressed timed-quiet duration in (0, 86400] s."""
-    if not isinstance(text, str) or not text.strip() or "?" in text:
-        return None
-    if any(ch in text for ch in ('"', "“", "”", "‘", "’", "'")):
-        return None
-    collapsed = " ".join(text.split())
-    if not collapsed or len(collapsed) > 240:
-        return None
-    if collapsed[:4].casefold() == "hey ":
-        tail = collapsed[4:]
-        keys = {pet_name_key(name) for name in (robot_name, *fleet_names)}
-        matched = None
-        for end in range(min(len(tail), MAX_PET_NAME_INPUT), 0, -1):
-            if end < len(tail) and tail[end] not in " ,!.?:":
-                continue
-            key = pet_name_key(tail[:end])
-            if key == "robot" or (key is not None and key in keys):
-                matched = (key, tail[end + 1:].strip())
-                break
-        if matched is None:
-            return None
-        key, collapsed = matched
-        if key not in ("robot", pet_name_key(robot_name)):
-            return None
-    body = collapsed.strip(" .,!")
-    match = _TIMED_QUIET_RE.fullmatch(body)
-    if match is None:
-        return None
-    half_unit = match.group("half_unit")
-    if half_unit:
-        return 1800.0 if half_unit.lower() == "hour" else 30.0
-    raw_num = match.group("num").strip().lower()
-    if raw_num in ("a", "an"):
-        value = 1.0
-    elif raw_num[0].isdigit():
-        value = float(raw_num)
-    else:
-        tokens = [t for t in re.split(r"[-\s]+", raw_num) if t]
-        if len(tokens) == 1:
-            if tokens[0] in _TIMED_QUIET_WORD_ONES:
-                value = float(_TIMED_QUIET_WORD_ONES[tokens[0]])
-            elif tokens[0] in _TIMED_QUIET_WORD_TENS:
-                value = float(_TIMED_QUIET_WORD_TENS[tokens[0]])
-            else:
-                return None
-        elif (
-            len(tokens) == 2
-            and tokens[0] in _TIMED_QUIET_WORD_TENS
-            and tokens[1] in _TIMED_QUIET_WORD_ONES
-            and 1 <= _TIMED_QUIET_WORD_ONES[tokens[1]] <= 9
-        ):
-            value = float(_TIMED_QUIET_WORD_TENS[tokens[0]] + _TIMED_QUIET_WORD_ONES[tokens[1]])
-        else:
-            return None
-    unit = match.group("unit").lower()
-    scale = 3600.0 if unit.startswith(("hour", "hr")) else (
-        60.0 if unit.startswith(("minute", "min")) else 1.0
-    )
-    duration_s = value * scale
-    if not math.isfinite(duration_s) or not 0.0 < duration_s <= 86400.0:
-        return None
-    return duration_s
 
 
 async def _bounded_speaker_abort(
@@ -314,7 +220,6 @@ class Conversation:
     ):
         self.settings, self.chat, self.speaker = settings, chat, speaker
         self.memory = memory
-        self._owns_memory_admission = memory_admission is None
         self.memory_admission = (
             memory_admission
             if memory_admission is not None
@@ -797,6 +702,7 @@ class Conversation:
         self, robot: RobotConfig, text: str,
         permission_check: Callable[[], bool] | None,
         *, transmission_started: Callable[[], None] | None = None,
+        on_local_handoff: Callable[[bool], None] | None = None,
         claim_deadline: dict[str, object] | None = None,
         admission_check: Callable[[], bool] | None = None,
         utterance_id: str | None = None,
@@ -823,29 +729,31 @@ class Conversation:
         if transmission_started is not None:
             transmission_started()
         if aware:
-            utt_kwargs = (
+            speaker_kwargs: dict[str, str | Callable[[bool], None]] = (
                 {"utterance_id": utterance_id}
                 if utterance_id is not None
                 and getattr(self.speaker, "supports_utterance_correlation", False) is True
                 else {}
             )
+            if on_local_handoff is not None and isinstance(self.speaker, LocalVirtualSpeaker):
+                speaker_kwargs["on_handoff"] = on_local_handoff
             if admission_check is not None and isinstance(
                 self.speaker, (KokoroHeadSpeaker, LocalVirtualSpeaker),
             ):
                 sent = await self.speaker.say(
                     robot, text, permission_check=permission_check,
                     claim_deadline=claim_deadline, admission_check=admission_check,
-                    **utt_kwargs,
+                    **speaker_kwargs,
                 )
             elif claim_deadline is not None and deadline_aware:
                 sent = await self.speaker.say(
                     robot, text, permission_check=permission_check,
                     claim_deadline=claim_deadline,
-                    **utt_kwargs,
+                    **speaker_kwargs,
                 )
             else:
                 sent = await self.speaker.say(
-                    robot, text, permission_check=permission_check, **utt_kwargs,
+                    robot, text, permission_check=permission_check, **speaker_kwargs,
                 )
             if sent is False:
                 if drain_gen.get(robot.id) == reservation:
@@ -1030,27 +938,21 @@ class Conversation:
                 kind="own_utterance" if peer.id == speaker.id else "peer_utterance",
                 write_fn=persist_with_consent_cleanup,
             ) -> None:
-                if (
-                    memory_worker.optional_memory_writer
-                    is memory_worker._DEFAULT_OPTIONAL_MEMORY_WRITER
-                ):
-                    consent_epoch = (
-                        sharing_grant
-                        if type(sharing_grant) is int and sharing_grant >= 0
-                        else 0
-                    )
-                    await self.memory_admission.submit_optional(
-                        request_id=event_id,
-                        robot_id=peer_id,
-                        source="peer_conversation",
-                        kind=kind,
-                        consent_epoch=consent_epoch,
-                        observed_at=time.monotonic(),
-                        write=write_fn,
-                        coalescable=False,
-                    )
-                    return
-                await memory_worker.optional_memory_writer.run(write_fn)
+                consent_epoch = (
+                    sharing_grant
+                    if type(sharing_grant) is int and sharing_grant >= 0
+                    else 0
+                )
+                await self.memory_admission.submit_optional(
+                    request_id=event_id,
+                    robot_id=peer_id,
+                    source="peer_conversation",
+                    kind=kind,
+                    consent_epoch=consent_epoch,
+                    observed_at=time.monotonic(),
+                    write=write_fn,
+                    coalescable=False,
+                )
 
             worker = asyncio.create_task(persist_optional_turn())
             try:
@@ -1860,6 +1762,7 @@ class Conversation:
         claim_deadline: dict[str, object] | None = None,
         on_transmitted: Callable[[], None] | None = None,
         on_transmission_attempted: Callable[[], None] | None = None,
+        on_local_handoff: Callable[[bool], None] | None = None,
         utterance_id: str | None = None,
     ) -> bool:
         """Reuse exactly one speaker/session owner for optional autonomous remarks.
@@ -1940,6 +1843,7 @@ class Conversation:
                         if not await self._say_with_permission(
                             robot, text, permission_check,
                             transmission_started=mark_transmission,
+                            on_local_handoff=on_local_handoff,
                             claim_deadline=claim_deadline,
                             admission_check=(
                                 may_submit

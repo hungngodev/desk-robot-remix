@@ -8,8 +8,8 @@ import time
 from types import SimpleNamespace
 
 import httpx
+import pytest
 from desk_robot import room_station
-from desk_robot import runtime as runtime_module
 from desk_robot.api import create_app
 from desk_robot.vision import SceneChange
 
@@ -88,7 +88,9 @@ class MockBridge:
         })
 
 
-async def test_real_hardware_runtime_usb_voice_and_stop_lifecycle(settings, tokens, monkeypatch):
+async def test_real_hardware_runtime_usb_voice_and_stop_lifecycle(
+    settings, tokens, monkeypatch, mock_http_network,
+):
     settings.robots = settings.robots[:1]
     robot = settings.robots[0]
     robot.device_id = "smoke-head"
@@ -111,11 +113,7 @@ async def test_real_hardware_runtime_usb_voice_and_stop_lifecycle(settings, toke
 
     monkeypatch.setitem(sys.modules, "serial", SimpleNamespace(Serial=open_serial))
     monkeypatch.setattr(room_station, "require_local_serial_device", lambda _port: None)
-    monkeypatch.setattr(runtime_module, "httpx", SimpleNamespace(
-        AsyncClient=lambda **kwargs: httpx.AsyncClient(
-            transport=httpx.MockTransport(bridge), **kwargs,
-        ),
-    ))
+    mock_http_network(bridge)
     app = create_app(settings)
     tool = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
 
@@ -153,4 +151,85 @@ async def test_real_hardware_runtime_usb_voice_and_stop_lifecycle(settings, toke
     assert voice_task.done() and room_task.done() and serial_closed.is_set()
     assert bridge.commands == ["halt", "halt"]
     assert any(item.get("monitor_unavailable") is True for item in bridge.interrupts)
+    assert not runtime.coordinator.permits
+
+
+@pytest.mark.parametrize("owner", ["operator", "monitor", "shutdown"])
+async def test_native_stop_does_not_substitute_human_barge_for_missing_authority(
+    settings, tokens, monkeypatch, owner, mock_http_network,
+):
+    """Broken adapter contract cannot masquerade as a successful semantic STOP."""
+    settings.robots = settings.robots[:1]
+    robot = settings.robots[0]
+    robot.device_id = "semantic-owner-head"
+    robot.motion_enabled = False
+    settings.mode = "hardware"
+    settings.pet_autostart_enabled = False
+    monkeypatch.setenv(settings.speech_bridge_token_env, "d" * 40)
+    bridge = MockBridge(robot, tokens)
+    mock_http_network(bridge)
+    app = create_app(settings)
+    lifecycle = app.router.lifespan_context(app)
+    await lifecycle.__aenter__()
+    runtime = app.state.runtime
+    speaker = runtime.conversation.speaker
+    exit_started = False
+    try:
+        async with asyncio.timeout(2):
+            while not runtime.pet.voice_monitor_ready:
+                await asyncio.sleep(0.01)
+        semantic = "operator_stop" if owner == "operator" else "monitor_lost"
+        original = getattr(speaker, semantic)
+        assert callable(original) and callable(speaker.interrupt)
+        # Deliberately model a malformed native adapter, not a supported
+        # alternative transport. Real body, pet, Runtime and bridge owners
+        # continue using their existing inert HTTP boundary.
+        if owner == "shutdown":
+            monkeypatch.setattr(speaker, semantic, None)
+            exit_started = True
+            with pytest.raises(RuntimeError, match="Native speaker shutdown STOP unavailable"):
+                await lifecycle.__aexit__(None, None, None)
+            assert not runtime.process_shutdown_confirmed
+            assert runtime.coordinator.closed and runtime.pet._closed and runtime.client.is_closed
+            assert bridge.commands == ["halt"] and not bridge.interrupts
+        else:
+            with monkeypatch.context() as patch:
+                patch.setattr(speaker, semantic, None)
+                if owner == "operator":
+                    auth = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app), base_url="http://test", trust_env=False,
+                    ) as user:
+                        failed = await user.post(f"/v1/robots/{robot.id}/stop", headers=auth)
+                        assert failed.status_code == 503 and "STOP unconfirmed" in failed.text
+                        assert bridge.commands == ["halt"]
+                        assert not runtime.pet.states[robot.id].enabled
+                else:
+                    with pytest.raises(RuntimeError, match="physical speaker stop unconfirmed"):
+                        await runtime._on_voice_global("stream_unavailable")
+                    assert runtime._voice_stop_unconfirmed
+                    assert not runtime.pet.voice_monitor_ready
+                assert not bridge.interrupts
+            # The real supported semantic method still confirms its own intent.
+            if owner == "operator":
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app), base_url="http://test", trust_env=False,
+                ) as user:
+                    healthy = await user.post(f"/v1/robots/{robot.id}/stop", headers=auth)
+                assert healthy.status_code == 200
+                assert bridge.interrupts == [
+                    {"device_id": robot.device_id, "revoke_initiative": True}
+                ]
+            else:
+                await runtime._on_voice_global("stream_unavailable")
+                assert not runtime._voice_stop_unconfirmed
+                assert bridge.interrupts == [
+                    {"device_id": robot.device_id, "monitor_unavailable": True}
+                ]
+    finally:
+        if not exit_started:
+            await lifecycle.__aexit__(None, None, None)
+    if owner != "shutdown":
+        assert runtime.process_shutdown_confirmed
+        assert bridge.interrupts[-1] == {"device_id": robot.device_id, "monitor_unavailable": True}
     assert not runtime.coordinator.permits

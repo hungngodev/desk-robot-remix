@@ -62,6 +62,15 @@ def test_xiao_station_target_pins():
         assert not {'platform', 'board', 'framework', 'platform_packages', 'lib_deps'} & profile_options.keys()
 
 
+def test_builder_guide_only_offers_installed_station_targets():
+    station = CODE / 'firmware/room_station'
+    ini = configparser.ConfigParser(interpolation=None)
+    ini.read(station / 'platformio.ini')
+    targets = {s[4:] for s in ini.sections() if s.startswith('env:')}
+    guide = (station / 'README.md').read_text()
+    assert set(re.findall(r'\b\w+_nrf52840_room_\w+', guide)) == targets
+
+
 def test_dock_source_pins():
     lock = json.loads((CODE / 'toolchain-lock.json').read_text())['dock']
     ini = configparser.ConfigParser(interpolation=None)

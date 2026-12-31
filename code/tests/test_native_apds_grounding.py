@@ -196,7 +196,7 @@ async def test_actual_signed_native_apds_freshness(tmp_path, monkeypatch, native
             polls.append(req.url)
             return httpx.Response(
                 200,
-                headers={"X-Desk-Robot-Bridge-Session": "inert-native-session"},
+                headers={"X-Desk-Robot-Bridge-Session": bridge.BRIDGE_SESSION_ID},
                 json={
                     "cursor": 0,
                     "reset": False,
@@ -433,7 +433,8 @@ async def test_actual_signed_native_apds_freshness(tmp_path, monkeypatch, native
             }
 
             @asynccontextmanager
-            async def client():
+            async def client(*, trace_configs):
+                assert len(trace_configs) == 1 and trace_configs[0].on_request_redirect
                 yield http
 
             monkeypatch.setattr(module.aiohttp, "ClientSession", client)

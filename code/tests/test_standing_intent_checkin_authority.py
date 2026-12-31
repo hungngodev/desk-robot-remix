@@ -1,0 +1,305 @@
+"""Actual natural check-in reservation, target retirement and local handoff."""
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+import time
+import wave
+from io import BytesIO
+
+import httpx
+import pytest
+from desk_robot.api import create_app
+from desk_robot.mac_voice import MacVoice
+from test_phase7_virtual_sessions import _make_settings, _set_env_tokens
+
+RID = "robot-01"
+API = f"/v1/pet/{RID}"
+REMINDER = "Pack the notebook."
+CHECKIN = "Did you catch my earlier reminder?"
+CUE = "Operator reports a nearby whistle by the notebook."
+REQUEST = "test-original-reminder-request"
+
+
+async def until(predicate, timeout=10):
+    async with asyncio.timeout(timeout):
+        while not predicate():
+            await asyncio.sleep(.015)
+
+
+@pytest.mark.parametrize("disposition", [
+    "target-delete", "linked-forget", "unrelated-delete", "target-delete-after-take",
+    "close-before-return", "close-after-take", "quiet-before-wav", "tts-failure",
+])
+async def test_natural_checkin_authority(tmp_path, monkeypatch, disposition):
+    token, _ = _set_env_tokens(monkeypatch)
+    cfg = _make_settings(tmp_path)
+    cfg = type(cfg).model_validate({
+        **cfg.model_dump(), "pet_autostart_enabled": False, "camera_enabled": False,
+        "pet_quiet_hours": None, "pet_activity_min_interval_seconds": 5.0,
+        "pet_activity_max_interval_seconds": 5.0,
+    })
+    monkeypatch.delenv(cfg.speech_bridge_token_env, raising=False)
+    app = create_app(cfg)
+    wav = BytesIO()
+    with wave.open(wav, "wb") as stream:
+        stream.setparams((1, 2, 16000, 0, "NONE", ""))
+        stream.writeframes(bytes(640))
+
+    syntheses, native = [], []
+    committed, release, returned = threading.Event(), threading.Event(), threading.Event()
+    synth_entered, synth_release = asyncio.Event(), asyncio.Event()
+    hold_result = disposition in {
+        "target-delete", "linked-forget", "unrelated-delete", "close-before-return",
+        "quiet-before-wav", "tts-failure",
+    }
+
+    async def provider(request):
+        assert request.url.host == "127.0.0.1"
+        if request.url.path == "/api/chat":
+            return httpx.Response(200, json={"message": {"content": '{"action":"silence"}'}})
+        assert request.url.path == "/v1/audio/speech"
+        text = json.loads(request.content)["input"]
+        assert text in (REMINDER, CHECKIN)
+        syntheses.append(text)
+        if text == CHECKIN:
+            if disposition == "tts-failure":
+                return httpx.Response(404)
+            if disposition == "quiet-before-wav" and syntheses.count(CHECKIN) == 1:
+                synth_entered.set()
+                await synth_release.wait()
+        return httpx.Response(200, content=wav.getvalue())
+
+    def plays(commands):
+        return [cmd for cmd in commands if cmd.get("op") == "play"]
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(provider), trust_env=False) as backend,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app, raise_app_exceptions=False),
+            base_url="http://127.0.0.1", trust_env=False,
+            headers={"Authorization": "Bearer " + token},
+        ) as user,
+    ):
+        async def post(route, body=None):
+            return (await user.post(API + route, json=body)).raise_for_status().json()
+
+        async def start_voice(rt, commands):
+            rt.conversation.chat.client = rt.conversation.speaker.client = backend
+            voice = MacVoice(rt, commands.append)
+            voice.attach()
+            await voice.event({
+                "event": "mic", "status": "listening",
+                "epoch": rt.virtual_media.status(RID)["mic_epoch"],
+            })
+            assert (await post("/start"))["enabled"]
+            await until(lambda: rt.pet.states[RID].last_safety_ready is True)
+            assert rt.pet.voice_monitor_ready
+            return voice
+
+        async def add(query, message, source):
+            return await post("/reminders", {
+                "trigger_kind": "observation", "trigger_query": query,
+                "message": message, "max_deliveries": 2, "source_event_id": source,
+            })
+
+        async def rows():
+            response = (await user.get(API + "/reminders")).raise_for_status().json()
+            return {row["id"]: row for row in response["reminders"]}
+
+        async def witness():
+            response = (await user.get(API + "/memories?limit=50")).raise_for_status().json()
+            return next(record for record in response["records"] if record["summary"] == CUE)
+
+        async def ack(voice, clip, played):
+            await voice.event({"event": "ended", "id": clip["id"], "played": played})
+
+        life = app.router.lifespan_context(app)
+        await life.__aenter__()
+        rt = app.state.runtime
+        voice = close_task = checkin_owner = None
+        exit_started = False
+        try:
+            target = await add("nearby whistle", REMINDER, REQUEST)
+            unrelated = await add("blue triangle", "Independent reminder.", "other-request")
+            original_reserve = rt.memory.reserve_standing_intent_checkin
+            actual = {}
+
+            def hold_native_result(item, *args, **kwargs):
+                reservation = original_reserve(item, *args, **kwargs)
+                if item.id == target["id"] and reservation is not None:
+                    actual["attempt"] = item.attempt_id
+                    actual["commit"] = time.monotonic()
+                    committed.set()
+                    try:
+                        if hold_result:
+                            assert release.wait(15)
+                    finally:
+                        returned.set()
+                return reservation
+
+            monkeypatch.setattr(rt.memory, "reserve_standing_intent_checkin", hold_native_result)
+            started = time.monotonic()
+            voice = await start_voice(rt, native)
+            await post("/sound-event", {"kind": "whistle", "description": CUE})
+            await until(lambda: len(plays(native)) == 1)
+            assert syntheses == [REMINDER] and plays(native)[0]["pcm"]
+            await ack(voice, plays(native)[0], False)
+            await until(lambda: rt.memory.get_standing_intent(target["id"]).state == "ambiguous")
+            prior = (await rows())[target["id"]]
+            source = await witness()
+            assert prior["checkin_count"] == 0 and prior["attempt_id"]
+            assert source["event_id"] != REQUEST
+
+            # The actual scheduler owns this legal five-second wake, not a
+            # direct extra check-in call or fabricated registration.
+            await until(committed.is_set)
+            assert actual["commit"] - started >= 4.0
+            checkin_owner = next(
+                task for task, owner in rt.pet._owned_task_meta.items()
+                if owner == (RID, "standing_intent_checkin") and not task.done()
+            )
+            reserved = (await rows())[target["id"]]
+            assert reserved["checkin_count"] == 1
+            assert reserved["attempt_id"] == actual["attempt"] == prior["attempt_id"]
+            if hold_result:
+                assert not returned.is_set()
+                assert rt.memory_admission.has_pending()
+                assert syntheses == [REMINDER] and len(plays(native)) == 1
+
+            if disposition in ("target-delete", "linked-forget", "unrelated-delete"):
+                if disposition == "linked-forget":
+                    await post("/forget", {"event_ids": [REQUEST]})
+                    assert target["id"] not in await rows()
+                else:
+                    selected = unrelated if disposition == "unrelated-delete" else target
+                    (await user.delete(API + "/reminders/" + selected["id"])).raise_for_status()
+                    assert (await rows())[selected["id"]]["state"] == "canceled"
+                assert await witness() == source
+                assert not returned.is_set() and not checkin_owner.done()
+                release.set()
+                if disposition == "unrelated-delete":
+                    await until(lambda: len(plays(native)) == 2)
+                    assert plays(native)[1]["pcm"]
+                    await ack(voice, plays(native)[1], True)
+                    assert await asyncio.wait_for(checkin_owner, 5) == [target["id"]]
+                    assert (await rows())[target["id"]] == reserved
+                    assert syntheses == [REMINDER, CHECKIN]
+                else:
+                    assert await asyncio.wait_for(checkin_owner, 5) == []
+                    assert syntheses == [REMINDER] and len(plays(native)) == 1
+                    assert (await rows())[unrelated["id"]] == unrelated
+                    if disposition == "linked-forget":
+                        assert target["id"] not in await rows()
+                    else:
+                        assert (await rows())[target["id"]]["state"] == "canceled"
+
+            elif disposition == "target-delete-after-take":
+                await until(lambda: len(plays(native)) == 2)
+                handed = plays(native)[1]
+                assert handed["pcm"] and syntheses == [REMINDER, CHECKIN]
+                (await user.delete(API + "/reminders/" + target["id"])).raise_for_status()
+                await ack(voice, handed, True)
+                assert await asyncio.wait_for(checkin_owner, 5) == []
+                canceled = (await rows())[target["id"]]
+                assert canceled["state"] == "canceled" and canceled["checkin_count"] == 1
+                assert canceled["delivery_count"] == 0
+                assert (await rows())[unrelated["id"]] == unrelated
+
+            elif disposition in ("close-before-return", "close-after-take"):
+                if disposition == "close-after-take":
+                    await until(lambda: len(plays(native)) == 2)
+                    assert plays(native)[1]["pcm"] and syntheses == [REMINDER, CHECKIN]
+                exit_started = True
+                close_task = asyncio.create_task(life.__aexit__(None, None, None))
+                if hold_result:
+                    await until(lambda: checkin_owner.cancelling() > 0)
+                    assert not close_task.done() and not returned.is_set()
+                    assert syntheses == [REMINDER] and len(plays(native)) == 1
+                    release.set()
+                await asyncio.wait_for(close_task, 8)
+                assert rt.process_shutdown_confirmed and not rt.memory_admission.has_pending()
+                assert returned.is_set() and checkin_owner.done()
+                saved = rt.memory.get_standing_intent(target["id"])
+                initial_count = saved.checkin_count
+                assert saved.state == "ambiguous" and saved.attempt_id == prior["attempt_id"]
+                assert initial_count == int(disposition == "close-after-take")
+                assert rt.memory.get_standing_intent(unrelated["id"]).state == "armed"
+
+            else:
+                release.set()
+                if disposition == "quiet-before-wav":
+                    await asyncio.wait_for(synth_entered.wait(), 5)
+                    assert len(plays(native)) == 1
+                    assert (await post("/quiet", {"quiet": True}))["quiet"]
+                    assert not (await post("/quiet", {"quiet": False}))["quiet"]
+                    synth_release.set()
+                assert await asyncio.wait_for(checkin_owner, 5) == []
+                assert syntheses == [REMINDER, CHECKIN] and len(plays(native)) == 1
+                assert (await rows())[target["id"]]["checkin_count"] == int(
+                    disposition == "tts-failure",
+                )
+                previous_wake = rt.pet._last_housekeeping_at[RID]
+                await until(lambda: rt.pet._last_housekeeping_at.get(RID, 0) > previous_wake)
+                if disposition == "quiet-before-wav":
+                    await until(lambda: len(plays(native)) == 2)
+                    await ack(voice, plays(native)[1], True)
+                    assert syntheses == [REMINDER, CHECKIN, CHECKIN]
+                else:
+                    await until(lambda: all(
+                        task.done() or owner[1] != "standing_intent_checkin"
+                        for task, owner in rt.pet._owned_task_meta.items()
+                    ))
+                    assert syntheses == [REMINDER, CHECKIN] and len(plays(native)) == 1
+                assert (await rows())[target["id"]]["checkin_count"] == 1
+
+            if not exit_started:
+                assert returned.is_set()
+                assert await witness() == source
+        finally:
+            release.set()
+            synth_release.set()
+            if close_task is not None and not close_task.done():
+                await asyncio.gather(close_task, return_exceptions=True)
+            if not exit_started:
+                if checkin_owner is not None and not checkin_owner.done():
+                    checkin_owner.cancel()
+                    await asyncio.gather(checkin_owner, return_exceptions=True)
+                await life.__aexit__(None, None, None)
+            if voice is not None:
+                await voice.close()
+
+        if disposition not in ("close-before-return", "close-after-take"):
+            return
+
+        # True same-db reopen: known-unsent can offer once on a fresh genuine
+        # tick, whereas a possible native handoff remains spent after shutdown.
+        fresh_native = []
+        async with app.router.lifespan_context(app):
+            fresh = app.state.runtime
+            assert fresh is not rt and fresh.memory is not rt.memory
+            restored = (await rows())[target["id"]]
+            assert restored["checkin_count"] == initial_count
+            assert restored["attempt_id"] == prior["attempt_id"]
+            assert (await rows())[unrelated["id"]] == unrelated
+            assert await witness() == source
+            fresh_voice = await start_voice(fresh, fresh_native)
+            try:
+                await until(lambda: RID in fresh.pet._last_housekeeping_at)
+                if initial_count == 0:
+                    await until(lambda: len(plays(fresh_native)) == 1)
+                    await ack(fresh_voice, plays(fresh_native)[0], True)
+                else:
+                    await until(lambda: all(
+                        task.done() or owner[1] != "standing_intent_checkin"
+                        for task, owner in fresh.pet._owned_task_meta.items()
+                    ))
+                    assert not plays(fresh_native)
+                assert syntheses == [REMINDER, CHECKIN]
+                final = (await rows())[target["id"]]
+                assert final["state"] == "ambiguous" and final["checkin_count"] == 1
+                assert final["attempt_id"] == prior["attempt_id"] and final["delivery_count"] == 0
+                assert not fresh.coordinator.has_motion_authority(RID)
+            finally:
+                await fresh_voice.close()

@@ -79,6 +79,14 @@ async def test_actual_interruption_can_be_annotated_without_learning(feedback_ap
 
 @pytest.mark.parametrize(("select_outcome", "feedback", "signal"), [
     (False, "Helpful", "positive"), (True, "Not helpful", "negative"),
+    (True, "Rất hữu ích.", "positive"), (False, "Không hữu ích.", "negative"),
+    (True, "Tôi chưa có ý kiến.", None), (True, "Cái này hay xảy ra.", None),
+    (False, "Hữu ích không?", None), (True, "Không hay lắm.", "negative"),
+    (False, "Bad time.", "timing_negative"), (True, "Not now", "timing_negative"),
+    (True, "I don't like this timing", "timing_negative"), (False, "I liked it less", "negative"),
+    (False, "Not a bad time.", None), (True, "I did not like the joke.", "negative"),
+    (True, "I don’t like that game.", "negative"), (False, "I liked that idea.", "positive"),
+    (True, "I don't like when you interrupt", None), (False, "Would I like it?", None),
 ])
 async def test_completed_simulated_reply_preserves_feedback_learning(
     feedback_app, select_outcome, feedback, signal,
@@ -86,8 +94,11 @@ async def test_completed_simulated_reply_preserves_feedback_learning(
     app, auth = feedback_app
     event_id = "completed-turn"
 
+    prompts = []
+
     class Planner:
         async def decide(self, context, tools, *, turn_generation=0):
+            prompts.append(context)
             return BrainDecision(
                 action="speak", text="I can help with that.", turn_generation=turn_generation,
             )
@@ -108,7 +119,17 @@ async def test_completed_simulated_reply_preserves_feedback_learning(
             payload["outcome_id"] = row.id
         result = await client.post(f"{_PET}/feedback", headers=auth, json=payload)
         assert result.status_code == 200 and result.json()["updated"] == 1
-        assert _signal(rt.memory) == {"signal": signal, "event_id": event_id}
+        assert rt.memory.get_outcome(_RID, row.id).feedback == feedback
+        expected = {"signal": signal, "event_id": event_id} if signal else None
+        assert _signal(rt.memory) == expected
+
+        followup = await client.post(
+            f"{_PET}/turn", headers=auth, json={"text": "Any ideas?", "event_id": "followup"},
+        )
+        assert followup.status_code == 200 and len(prompts) == 2
+        habits = prompts[-1].get("habits", ())
+        learned = [h["value"] for h in habits if h["key"] == "feedback_signal"]
+        assert learned == ([expected] if expected else [])
 
 
 async def test_feedback_requires_selected_effect_but_keeps_operator_annotation(feedback_app):
@@ -155,6 +176,198 @@ async def test_feedback_requires_selected_effect_but_keeps_operator_annotation(f
         assert mem.get_outcome(_RID, muted.id).feedback == "Helpful"
         assert mem.get_outcome(_RID, displayed.id).feedback == "Not helpful"
         assert _signal(mem) == {"signal": "negative", "event_id": ev}
+
+
+@pytest.mark.parametrize(("text", "topic"), [
+    ("Not right now", None), ("Wrong moment", None),
+    ("Great suggestion, wrong moment", "positive"),
+    ("Helpful, but badly timed", "positive"), ("Not helpful, bad timing", "negative"),
+    ("Hay lắm, nhưng sai thời điểm.", "positive"),
+    ("I like it, but not now.", "positive"), ("I didn't like this, bad time.", "negative"),
+    ("Helpful, nhưng không đúng lúc.", "positive"),
+    ("Không hữu ích, bad timing.", "negative"), ("Sai thời điểm.", None),
+])
+def test_timing_is_distinct_from_usefulness(tmp_path, text, topic):
+    store = MemoryStore(tmp_path, [_RID])
+    store.record_outcome(
+        _RID, event_id="art", cue="art", chosen_action="speak", outcome="spoken_confirmed",
+    )
+    store.attach_outcome_feedback(_RID, "art", text)
+    learned = _signal(MemoryStore(tmp_path, [_RID]))
+    assert learned["signal"] == "timing_negative"
+    assert learned.get("topic") == topic
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("Perfect timing", {"signal": "timing_positive"}),
+    ("Helpful, and it was the right time.", {"signal": "timing_positive", "topic": "positive"}),
+    ("Helpful, but it was not the right time.", {"signal": "timing_negative", "topic": "positive"}),
+    ("Helpful, but it wasn't the right time.", {"signal": "timing_negative", "topic": "positive"}),
+    ("Helpful, wasn’t the right moment.", {"signal": "timing_negative", "topic": "positive"}),
+    ("That isn’t good timing.", {"signal": "timing_negative"}),
+    ("Helpful, but it wasn’t a bad time.", {"signal": "positive"}),
+    ("Well-timed, but not useful.", {"signal": "timing_positive", "topic": "negative"}),
+    ("Not the right moment, great idea.", {"signal": "timing_negative", "topic": "positive"}),
+    ("Not good timing", {"signal": "timing_negative"}),
+])
+def test_timing_feedback_is_independent_of_the_topic(tmp_path, text, expected):
+    store = MemoryStore(tmp_path, [_RID])
+    store.record_outcome(
+        _RID, event_id="art", cue="art", chosen_action="speak", outcome="spoken_confirmed",
+    )
+    store.attach_outcome_feedback(_RID, "art", text)
+    assert _signal(MemoryStore(tmp_path, [_RID])) == {**expected, "event_id": "art"}
+
+
+@pytest.mark.parametrize("correction", ["Not helpful", "Good timing, but not helpful"])
+async def test_timing_praise_does_not_mask_a_reversed_rating(feedback_app, correction):
+    app, auth = feedback_app
+    prompts = []
+
+    class Planner:
+        async def decide(self, context, tools, *, turn_generation=0):
+            prompts.append(context)
+            return BrainDecision(action="silence", turn_generation=turn_generation)
+
+    async with _open_app(app) as (rt, client):
+        row = rt.memory.record_outcome(
+            _RID, event_id="sketch", cue="art", chosen_action="express", outcome="displayed",
+        )
+        for text in ("Helpful", correction):
+            result = await client.post(f"{_PET}/feedback", headers=auth, json={
+                "event_id": row.event_id, "outcome_id": row.id, "feedback": text,
+            })
+            assert result.raise_for_status().json()["updated"] == 1
+            if text == "Helpful":
+                assert _signal(rt.memory)["signal"] == "positive"
+
+        rt.conversation.chat = Planner()
+        followup = await client.post(
+            f"{_PET}/turn", headers=auth, json={"text": "Any ideas?", "event_id": "followup"},
+        )
+        assert followup.status_code == 200
+        root = rt.memory.root
+
+    reopened = MemoryStore(root, [_RID])
+    assert reopened.get_outcome(_RID, row.id).feedback == correction
+    prompt, = prompts
+    advice, = [h["value"] for h in prompt["habits"] if h["key"] == "feedback_signal"]
+    assert advice == _signal(reopened)
+    assert advice.get("topic", advice["signal"]) == "negative"
+
+
+@pytest.mark.parametrize("change", ["withdraw", "reverse", "sibling"])
+def test_upgrade_identifies_a_single_rated_sibling(tmp_path, change):
+    store = MemoryStore(tmp_path, [_RID])
+    event = "legacy-reply"
+    store.remember(_RID, event, "Game", source_robot=_RID, witnessed=True, kind="user_statement")
+
+    def record():
+        return store.record_outcome(
+            _RID, event_id=event, cue="face", chosen_action="express", outcome="displayed",
+        )
+
+    def rate(row, text):
+        _, teach = store.attach_outcome_feedback(_RID, event, text, outcome_id=row.id)
+        if teach:
+            store.save_feedback_fact(_RID, event, row.id, text, 0)
+
+    first, sibling = record(), record()
+    rate(first, "Helpful")
+    with store._connect(_RID) as db:
+        db.execute("ALTER TABLE learned_habits DROP COLUMN source_outcome_id")
+        db.execute("ALTER TABLE semantic_fact_sources DROP COLUMN source_outcome_id")
+    store = MemoryStore(tmp_path, [_RID])
+    if change == "sibling":
+        rate(sibling, "Helpful")
+        rate(sibling, "Withdraw my rating")
+    else:
+        rate(first, "Not helpful" if change == "reverse" else "Withdraw my rating")
+    reopened = MemoryStore(tmp_path, [_RID])
+    actual = [f.value for f in reopened.active_semantic_facts(_RID, predicate="operator_feedback")]
+    assert actual == {"withdraw": [], "reverse": ["Not helpful"], "sibling": ["Helpful"]}[change]
+    if change == "withdraw":
+        assert _signal(reopened) is None
+
+
+@pytest.mark.parametrize("other", ["Helpful", "Not helpful"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_legacy_advice_survives_only_with_a_supporting_rating(tmp_path, other, reverse):
+    store = MemoryStore(tmp_path, [_RID])
+    event = "legacy-two"
+    store.remember(_RID, event, "Game", source_robot=_RID, witnessed=True, kind="user_statement")
+    replies = [
+        store.record_outcome(
+            _RID, event_id=event, cue="face", chosen_action="express", outcome="displayed",
+        ).id for _ in range(2)
+    ]
+    # The previous schema kept the first fact but the last habit for an event.
+    store.attach_outcome_feedback(_RID, event, "Helpful", outcome_id=replies[0])
+    store.save_feedback_fact(_RID, event, replies[0], "Helpful", 0)
+    store.attach_outcome_feedback(_RID, event, other, outcome_id=replies[1])
+    with store._connect(_RID) as db:
+        db.execute("ALTER TABLE learned_habits DROP COLUMN source_outcome_id")
+        db.execute("ALTER TABLE semantic_fact_sources DROP COLUMN source_outcome_id")
+    if reverse:
+        replies.reverse()
+    for i, reply in enumerate(replies):
+        store = MemoryStore(tmp_path, [_RID])
+        store.attach_outcome_feedback(_RID, event, "Withdraw my rating", outcome_id=reply)
+        facts = store.active_semantic_facts(_RID, predicate="operator_feedback")
+        assert [f.value for f in facts] == (
+            ["Helpful"] if i == 0 and (reverse or other == "Helpful") else []
+        )
+        assert bool(_signal(store)) == (i == 0 and (not reverse or other == "Helpful"))
+
+
+@pytest.mark.parametrize("newer", ["none", "sibling", "other", "manual"])
+async def test_withdraw_rating_only_revokes_its_own_evidence(feedback_app, newer):
+    app, auth = feedback_app
+    event = "same-reply"
+    async with _open_app(app) as (rt, client):
+        store = rt.memory
+        store.remember(
+            _RID, event, "Game", source_robot=_RID, witnessed=True, kind="user_statement",
+        )
+
+        def record(source, outcome_id=None):
+            return store.record_outcome(
+                _RID, event_id=source, outcome_id=outcome_id,
+                cue="face", chosen_action="express", outcome="displayed",
+            )
+
+        async def rate(row, text):
+            response = await client.post(f"{_PET}/feedback", headers=auth, json={
+                "event_id": row.event_id, "outcome_id": row.id, "feedback": text,
+            })
+            assert response.raise_for_status().json()["updated"] == 1
+
+        first = record(event)
+        await rate(first, "Helpful")
+        await rate(first, "Not helpful")
+        assert [f.value for f in store.active_semantic_facts(
+            _RID, predicate="operator_feedback",
+        )] == ["Not helpful"]
+        if newer in ("sibling", "other"):
+            await rate(record(event if newer == "sibling" else "other", "B" * 96), "Helpful")
+        if newer == "manual":
+            store.set_habit(_RID, "feedback_signal", _signal(store), source="operator_feedback")
+        expected = None if newer == "none" else _signal(store)
+        withdrawal = "Please disregard my rating; I have no opinion."
+        await rate(first, withdrawal)
+        # A delayed writer from the previous rating must not restore the withdrawn advice.
+        store.save_feedback_fact(_RID, event, first.id, "Not helpful", 0)
+        assert store.get_outcome(_RID, first.id).feedback == withdrawal
+        habits = load_effective_behavior(rt.pet, _RID)[2]
+        assert next((h["value"] for h in habits if h["key"] == "feedback_signal"), None) == expected
+        assert _signal(store) == expected
+        root = store.root
+
+    reopened = MemoryStore(root, [_RID])
+    assert _signal(reopened) == expected
+    assert [f.value for f in reopened.active_semantic_facts(
+        _RID, predicate="operator_feedback",
+    )] == (["Helpful"] if newer == "sibling" else [])
 
 
 @pytest.mark.parametrize("retired", ["expired", "forgotten"])
@@ -473,25 +686,16 @@ def test_response_style_order_uses_durable_floor_not_wall_time(tmp_path):
     assert style(reopened, peer) == peer_before
 
 
-def test_old_habit_database_can_learn_and_forget_after_upgrade(tmp_path):
+def test_current_habit_database_can_learn_and_forget_after_reopen(tmp_path):
     root = tmp_path / "memory"
     store = MemoryStore(root, [_RID])
-    with store._connect(_RID) as db:
-        db.execute("DROP TABLE learned_habits")
-        db.execute("""CREATE TABLE learned_habits (
-            robot_id TEXT NOT NULL, key TEXT NOT NULL, value_json TEXT NOT NULL,
-            source TEXT NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY (robot_id, key)
-        )""")
-        db.execute(
-            "INSERT INTO learned_habits VALUES (?, 'tempo', '3', 'manual', 10)",
-            (_RID,),
-        )
-    upgraded = MemoryStore(root, [_RID])
-    upgraded.record_outcome(
+    store.set_habit(_RID, "tempo", 3, source="manual", now=10)
+    reopened = MemoryStore(root, [_RID])
+    reopened.record_outcome(
         _RID, event_id="note", chosen_action="speak", outcome="spoken_confirmed", cue="hi",
     )
-    upgraded.attach_outcome_feedback(_RID, event_id="note", feedback="helpful")
-    assert _signal(upgraded) == {"signal": "positive", "event_id": "note"}
+    reopened.attach_outcome_feedback(_RID, event_id="note", feedback="helpful")
+    assert _signal(reopened) == {"signal": "positive", "event_id": "note"}
     reopened = MemoryStore(root, [_RID])
     reopened.forget_linked_context(_RID, event_ids=("note",))
     assert {h.key: h.value for h in reopened.list_habits(_RID)} == {"tempo": 3}

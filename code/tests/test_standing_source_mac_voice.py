@@ -19,6 +19,7 @@ from desk_robot.config import load_settings
 from desk_robot.mac_voice import MacVoice
 from desk_robot.runtime import Runtime
 from desk_robot.speech_adapters import OllamaChat
+from desk_robot.vision import SceneChange
 
 CUE = "Operator reports a nearby whistle at the lamp."
 OTHER = "Operator reports a distant clap by the window."
@@ -107,10 +108,57 @@ async def open_mac(tmp_path, tokens, monkeypatch, *, scene=None, expired=False):
                 await voice.close()
 
 
+@pytest.mark.parametrize("trigger", ["visual", "virtual", "sound"])
+async def test_sound_report_cannot_substitute_for_sight(tmp_path, tokens, monkeypatch, trigger):
+    async with open_mac(tmp_path, tokens, monkeypatch) as (rt, user, voice, out, entered, release):
+        api = f"/v1/pet/{voice.rid}"
+        (await user.post(api + "/start")).raise_for_status()
+        await until(lambda: rt.pet.states[voice.rid].last_safety_ready is True)
+        query = "whistle" if trigger == "sound" else "red keys"
+        if trigger == "visual":
+            from desk_robot.spoken_requests import parse_spoken_reminder
+
+            trigger, query, _ = parse_spoken_reminder(
+                "Remind me when you see red keys to pack them"
+            )
+        created = await user.post(api + "/reminders", json={
+            "scope": "private", "trigger_kind": trigger, "trigger_query": query,
+            "message": MESSAGE,
+        })
+        intent_id = created.raise_for_status().json()["id"]
+        report = await user.post(api + "/sound-event", json={
+            "kind": "whistle", "description": "A whistle beside a photo of red keys.",
+        })
+        report.raise_for_status()
+
+        def settled():
+            return all(
+                task.done() or meta[1] not in ("standing_intent", "standing_floor")
+                for task, meta in rt.pet._owned_task_meta.items()
+            )
+
+        release.set()
+        await until(lambda: any(cmd["op"] == "play" for cmd in out) or settled())
+        plays = [cmd for cmd in out if cmd["op"] == "play"]
+        for cmd in plays:
+            await voice.event({"event": "ended", "id": cmd["id"], "played": True})
+        await until(settled)
+        records = (await user.get(api + "/reminders")).raise_for_status().json()["reminders"]
+        row = next(row for row in records if row["id"] == intent_id)
+        if trigger == "sound":
+            assert entered.is_set() and len(plays) == 1
+            assert (row["state"], row["delivery_count"]) == ("delivered", 1)
+        else:
+            assert not entered.is_set() and not plays
+            assert (row["state"], row["delivery_count"]) == ("armed", 0)
+
+
 @pytest.mark.parametrize(
     "change",
     [
         "fresh",
+        "person_private",
+        "person_shared",
         "unrelated",
         "delete",
         "same_text",
@@ -199,6 +247,7 @@ async def test_mac_first_transfer_source_and_existing_target_authority(
                     json={
                         "trigger_kind": "observation",
                         "trigger_query": "nearby whistle",
+                        **({"scope": "shared"} if change == "person_shared" else {}),
                         "message": MESSAGE,
                         "source_event_id": REQUEST_ID,
                     },
@@ -233,6 +282,7 @@ async def test_mac_first_transfer_source_and_existing_target_authority(
         assert speaker.last_playback_receipt_for(rid).utterance_id == claim.attempt_id
         assert not played()
         rejected = change in {
+            "person_private",
             "delete",
             "same_text",
             "aba",
@@ -254,7 +304,15 @@ async def test_mac_first_transfer_source_and_existing_target_authority(
             return original_reserve(*args, **kwargs)
 
         try:
-            if change in {"delete", "unrelated"}:
+            if change in {"person_private", "person_shared"}:
+                state = rt.pet.states[rid]
+                rt.pet._consider_speech(
+                    rid, SceneChange("person", "Someone came into view.", 0.99),
+                    state.generation, camera_derived=True,
+                )
+                assert state.scene_checkpoint.change.kind == "person"
+                assert state.scene_checkpoint.summary(rt.pet, rid) is not None
+            elif change in {"delete", "unrelated"}:
                 target = source if change == "delete" else other
                 result = await user.delete(api + "/memories/" + target)
                 assert result.raise_for_status().json()["removed"] == 1
@@ -398,7 +456,7 @@ async def test_mac_first_transfer_source_and_existing_target_authority(
                     lambda: (
                         bool(played())
                         or all(
-                            task.done() or meta[1] != "standing_intent"
+                            task.done() or meta[1] not in ("standing_intent", "standing_floor")
                             for task, meta in rt.pet._owned_task_meta.items()
                         )
                     )
@@ -406,7 +464,7 @@ async def test_mac_first_transfer_source_and_existing_target_authority(
                 assert not played()
             await until(
                 lambda: all(
-                    task.done() or meta[1] != "standing_intent"
+                    task.done() or meta[1] not in ("standing_intent", "standing_floor")
                     for task, meta in rt.pet._owned_task_meta.items()
                 )
             )
@@ -467,7 +525,7 @@ async def test_mac_virtual_camera_original_grant(tmp_path, tokens, monkeypatch, 
         async def settled():
             await until(
                 lambda: all(
-                    task.done() or meta[1] != "standing_intent"
+                    task.done() or meta[1] not in ("standing_intent", "standing_floor")
                     for task, meta in rt.pet._owned_task_meta.items()
                 )
             )
@@ -543,7 +601,7 @@ async def test_mac_virtual_camera_original_grant(tmp_path, tokens, monkeypatch, 
                 lambda: (
                     bool(played())
                     or all(
-                        task.done() or meta[1] != "standing_intent"
+                        task.done() or meta[1] not in ("standing_intent", "standing_floor")
                         for task, meta in rt.pet._owned_task_meta.items()
                     )
                 )
@@ -696,7 +754,7 @@ async def test_mac_actual_source_insert_and_claim_owner(tmp_path, tokens, monkey
             nonlocal source_id
             value = await original_store(robot, change, **kwargs)
             if change.kind == "whistle" and not source_stored.is_set():
-                source_id = value
+                source_id = value.event_id if value is not None else None
                 source_stored.set()
                 await release_source.wait()
             return value
@@ -792,7 +850,7 @@ async def test_mac_actual_source_insert_and_claim_owner(tmp_path, tokens, monkey
                     lambda: (
                         entered.is_set()
                         or all(
-                            task.done() or meta[1] != "standing_intent"
+                            task.done() or meta[1] not in ("standing_intent", "standing_floor")
                             for task, meta in rt.pet._owned_task_meta.items()
                         )
                     )
@@ -800,7 +858,7 @@ async def test_mac_actual_source_insert_and_claim_owner(tmp_path, tokens, monkey
                 assert not entered.is_set(), "Quiet cycle retired the old source before synthesis"
             await until(
                 lambda: all(
-                    task.done() or meta[1] != "standing_intent"
+                    task.done() or meta[1] not in ("standing_intent", "standing_floor")
                     for task, meta in rt.pet._owned_task_meta.items()
                 )
             )

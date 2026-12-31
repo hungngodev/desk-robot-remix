@@ -705,8 +705,7 @@ async def _assert_synthetic_input_admission(client, headers, state):
     )
     assert media["camera_available"] is media["camera_enabled"]
     assert media["mic_available"] is media["mic_enabled"]
-    if not media["camera_enabled"]:
-        assert media["camera_capture_active"] is False
+    assert "camera_capture_active" not in media
     assert frame.status_code == (200 if media["camera_enabled"] else 403)
     assert listen.status_code == 404
     assert audio.status_code == (200 if media["mic_enabled"] else 403)
@@ -881,16 +880,9 @@ async def test_input_permission_commit_failure_is_redacted_and_preserves_quiet(
 ):
     memory = await asyncio.to_thread(MemoryStore, tmp_path / "virtual-memory", ["robot-01"])
 
-    def old_quiet_row():
-        with memory._connect("robot-01") as db:
-            db.execute("DROP TABLE pet_settings")
-            db.execute(
-                "CREATE TABLE pet_settings(singleton INTEGER PRIMARY KEY CHECK(singleton=1), "
-                "manual_quiet INTEGER NOT NULL CHECK(manual_quiet IN (0,1)))"
-            )
-            db.execute("INSERT INTO pet_settings VALUES(1,1)")
-
-    await asyncio.to_thread(old_quiet_row)
+    await asyncio.to_thread(
+        memory.save_manual_quiet, "robot-01", True, can_commit=lambda: True,
+    )
 
     def fail_saves():
         with memory._connect("robot-01") as db:
@@ -1000,10 +992,10 @@ def test_virtual_media_hub_validation_fault_isolation_and_source_fencing():
     dframe = hub.ingest_frame("robot-01", _make_jpeg(), source="virtual_desk")
     assert hub.can_locate_on_virtual_desk("robot-01", dframe) is True
 
-    # Camera fault clears capture while keeping mic/typed chat/face healthy.
+    # Camera fault retires the cached frame while keeping other abilities healthy.
     hub.report_fault("robot-01", "camera", "unplugged")
     fst = hub.status("robot-01")
-    assert fst["camera_capture_active"] is False
+    assert not fst["camera_available"] and fst["latest_frame_source"] is None
     assert fst["mic_available"] is True
     assert fst["typed_chat_available"] is True
     assert fst["face_available"] is True
@@ -1489,7 +1481,7 @@ async def test_virtual_desk_reset_preserves_disabled_camera(tmp_path, monkeypatc
         assert reset.status_code == 200
         after = (await client.get(api + "/state")).json()["media"]
         assert after["source_epoch"] == before["source_epoch"] + 1
-        assert not after["camera_enabled"] and not after["camera_capture_active"]
+        assert not after["camera_enabled"] and after["latest_frame_source"] is None
         assert rt.virtual_media.latest_frame(rid) is None
         assert after["mic_epoch"] == before["mic_epoch"]
         assert after["mic_enabled"] == before["mic_enabled"]
@@ -1500,7 +1492,7 @@ async def test_virtual_desk_reset_preserves_disabled_camera(tmp_path, monkeypatc
     [
         ("planner", "steady"), ("planner", "nonvisual"), ("planner", "no_op"),
         ("planner", "hide"), ("planner", "move"), ("planner", "hide_reveal"),
-        ("planner", "historical"), ("planner", "webcam"),
+        ("planner", "historical"), ("planner", "webcam"), ("planner", "unverified"),
         ("synthesis", "hide"), ("after_take", "hide"),
     ],
 )
@@ -1518,6 +1510,8 @@ async def test_virtual_desk_edit_retires_only_current_view_before_handoff(
     ready, release = asyncio.Event(), asyncio.Event()
     visible = "The red keys are visible."
     sentence = visible if webcam else visible + " I cannot locate them relative to the laptop."
+    if change == "unverified":
+        sentence = "I can see a red key. I can't verify its location relative to the landmark."
     absent = "I cannot see the red keys now."
     historical = "You reported seeing the keys earlier."
     first = (
@@ -1555,6 +1549,8 @@ async def test_virtual_desk_edit_retires_only_current_view_before_handoff(
             assert "tool_results" not in context
             admitted_results.append(hit)
             reply = sentence if hit else absent
+            if change == "unverified":
+                reply = "I see a red key by the laptop. Let me check if there's another one."
         else:
             context = json.loads(msg["content"])
             if context["text"] == first and change == "historical":
@@ -1656,7 +1652,7 @@ async def test_virtual_desk_edit_retires_only_current_view_before_handoff(
             changed = change in {"hide", "move", "historical"}
             if webcam:
                 assert after is before
-            elif change != "steady":
+            elif change not in {"steady", "unverified"}:
                 assert after is not before
                 assert (after.jpeg_bytes != before.jpeg_bytes) is changed
                 hits = await rt.coordinator.vision.detect(after.jpeg_bytes, "red keys")
@@ -1689,6 +1685,8 @@ async def test_virtual_desk_edit_retires_only_current_view_before_handoff(
             current = await post("/turn", {"text": fresh, "event_id": "fresh-view"})
             assert current["text"] == (absent if changed else sentence)
             assert admitted_results[-1] is not changed
+            if change == "unverified":
+                assert synthesized == [sentence, sentence]
             if not webcam:
                 row, = current["tool_results"]
                 assert row["data"]["target"] == "red keys"
@@ -1807,7 +1805,7 @@ async def test_desk_look_does_not_consume_or_replace_webcam(tmp_path, enabled):
         assert result.data["source"] == "virtual_desk"
         assert result.data["can_locate_on_virtual_desk"]
         assert hub.latest_frame(rid) is webcam
-        assert hub.status(rid)["camera_capture_active"] is enabled
+        assert hub.status(rid)["latest_frame_source"] == ("webcam" if enabled else None)
         if webcam is not None:
             assert not hub.can_locate_on_virtual_desk(rid, webcam)
         hub.set_camera_enabled(rid, False)

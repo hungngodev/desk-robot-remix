@@ -27,14 +27,18 @@ These blank fields are **intentional** and are not permission to guess a fit.
 | Installed grille clear area (exclude M2 bores), microphone inlet center/diameter, separate sealed gasket path and speaker-active double talk | | grille_clear_mm2 / mic_port_xy_d / mic_gasket_seal / acoustic_trial |
 | WROOM dev board assembled envelope and USB service clearance | | wroom_w / l / usb_clearance |
 | Protected 1S pack complete body including PCM and NTC exit width / length / height | | pack_body_w / pack_body_l / pack_body_h |
+| [Saddle trial](FUSION_ONE_ROBOT_ASSEMBLY.md#trial-saddle-on-the-unmodified-stepper-chassis) with inert dummy. Record four rail gaps, sideways and fore/aft play, end overhangs and removal clearance with head, lift, motors and cables in place. | | saddle_rail_gaps / saddle_play_xy / saddle_overhangs / saddle_service_clearance |
 | Pack connector housing width / length / height, free lead length, wire gauge and minimum safe bend radius | | pack_connector_w / pack_connector_l / pack_connector_h / pack_lead_free_l / pack_lead_awg / pack_lead_bend_r |
 | Charger board complete envelope including TS parts, USB or terminal overhang and required insulated clearance | | charger_w / charger_l / charger_h / charger_service_clearance |
 | Boost regulator complete envelope including tallest component, connector overhang and thermal clearance | | boost_w / boost_l / boost_h / boost_thermal_clearance |
 | Fuse, power switch, strain relief and battery removal/service path envelopes | | fuse_envelope / switch_envelope / power_strain_relief / battery_service_clearance |
 | TCA9548A and ULN2003 board physical widths | | mux_w, driver_w |
-| Generic VL53L0X GY-530 I2C carrier length, width, lens center and 3.3 V pullup verification | | tof_l / w / lens_offset |
-| Sensor lens to floor nominal measured standoff | | tof_floor_height |
-| Each downward mux lane 0 through 3: installed lens height, tilt from downward vertical (degrees), measured minimum/maximum calibrated floor interval (mm) | | floor_mount_records[4] |
+| TENSTAR CJVL53L0XV2 (GY-530 VL53L0X) candidate length, width, lens center and 3.3 V pullup verification | | tof_l / w / lens_offset |
+| Installed lens-to-desk height, excluding any added adapter offset | | tof_floor_height |
+| Each downward mux lane 0 through 3: mount datum, installed lens height, tilt from downward vertical (degrees), measured minimum/maximum calibrated floor interval (mm) | | floor_mount_records[4] |
+| Per command and load, drive midpoint, track center spacing, signed L/R speeds, support XY, peak speed, lateral coverage, worst latency, p95 and worst loaded coast/braking distance, reserve and limiting lane/contact margin | | stopping_records |
+| Dock ID, robot and CAD revision, source/mesh hashes, X/Z center and body bounds per seat switch, positive travel reserve and actual stop displacement extrema | | dock_seat_records |
+| Dummy contact gauge center Y, rail/entry/brace/backstop gaps, base and carrier heights, underside Z at stop and required top clearance | | dock_floor_record |
 | Dock track guide clear width | | dock_clear_width |
 | Two independent terminal IR emitter carriers, their lateral separation, lens height, aim and optical overlap | | dock_ir_spacing / ir_left_z / ir_right_z / ir_yaw |
 | Exact two independent seat switch bodies, mount pitch / hole diameter, free and operating positions, normally closed polarity, overtravel and wire clearance | | dock_seat_left / dock_seat_right / dock_seat_body / dock_seat_mount_pitch / dock_seat_hole_d / dock_seat_fp / dock_seat_op / dock_seat_overtravel / dock_seat_wire_clearance |
@@ -91,8 +95,8 @@ unpowered and retain all existing physical safety and release gates.
 
 ## MAX98357A-BGA amplifier carrier fit record
 
-Use the selected TENSTAR MAX98357A-BGA carrier in the
-[order review](../hardware/first-robot-order-review.md). Record seller SKU,
+Use the TENSTAR MAX98357A-BGA candidate in the
+[Pip cart](../hardware/pip-cart.md). Record seller SKU,
 received PCB revision, board markings, sample ID and photo reference with the
 measurements below. The amplifier IC package and the speaker dimensions do not
 establish the carrier's installed size. Each field is **unmeasured**.
@@ -140,11 +144,13 @@ blank. Use these numbers to prepare reversible CAD fit coupons, then inspect
 the physical revision before releasing printed parts.
 
 1. [TENSTAR GY-530 VL53L0X carrier CJVL53L0XV2](https://www.aliexpress.com/item/1005008660297436.html) uses a double-hole
-   **24.6 by 12.0 mm** purple carrier outline ([pinout reference](https://www.espboards.dev/sensors/vl53l0xv2/)), housed in a **25.0 by 12.0 mm** CAD candidate envelope, with a firmware minimum ranging distance of
-   **30 mm**. The actual optical center, lens-to-surface standoff, mounting
-   angle, M3 ear pitch, and pad-side 3.3 V SDA/SCL pullups are still unmeasured. A nominal
-   10.5 mm bracket optical center height cannot be declared a working floor read
-   against a 30 mm published minimum. *(Historical note: compact ElectroPeak SEN-19-006 at 10.5 by 13.3 mm was previously prototyped before switching to the double-hole CJVL53L0XV2 carrier.)*
+   **24.6 by 12.0 mm** purple carrier outline ([pinout reference](https://www.espboards.dev/sensors/vl53l0xv2/)), housed in a **25.0 by 12.0 mm** CAD candidate envelope, with a
+   [firmware acceptance interval](../../code/firmware/body/include/TofWireLimits.h)
+   of **30–1300 mm**. Verify actual holes, pin order, pullups at 3.3 V,
+   lens offset and aim. The [adapter aperture](remixes/one_robot_adapter_kit.scad)
+   center is 10.5 mm above its base in the upright reference. The retired
+   10.5 mm pilot board width is a separate dimension. Neither gives the
+   installed lens height. The 35/45/55 mm trials specify PCB rim height.
 2. Selected mux: [SparkFun Qwiic Mux Breakout - 8 Channel (TCA9548A) BOB-16784](https://www.sparkfun.com/sparkfun-qwiic-mux-breakout-8-channel-tca9548a.html)
    (two per robot: range mux `0x70` and accessory mux `0x71`, per [full-feature-plan.json](../hardware/full-feature-plan.json)),
    has a **bare PCB outline of 54.61 by 35.56 mm** (**2.15 by 1.40 in**) in the
@@ -176,15 +182,15 @@ minimum is 1.5 mm. These are screening floors, not material strength or
 printer qualification. Measure the printed coupon and actual screw shank,
 head, washer and insertion depth before approving a mounting interface.
 
-For each GY530 lane and the XIAO camera, record the exact optical center,
+For each GY-530 lane and the XIAO camera, record the exact optical center,
 recess depth, clear aperture in both axes, supplier field of view and
 worst-case assembly offset and aim. Inspect the complete ray envelope
 against the enclosure, bracket, fasteners and moving gripper in all
 permitted poses. A nominal circular opening and watertight STL cannot
 establish optical clearance. Verify floor returns and cliff detection
 at the calibrated installed heights on the actual desk surfaces before
-permitting movement. Transfer the four individual floor records to the
-`--floor-mount-template` JSON described in the [assembly guide](FUSION_ONE_ROBOT_ASSEMBLY.md).
+permitting movement. Use all four lane records in the
+[floor and stopping checks](FUSION_ONE_ROBOT_ASSEMBLY.md#floor-and-stopping-checks).
 A successful paper screen does not replace calibration or loaded stopping tests.
 
 ## Repeatable unpowered coupon trial record
@@ -195,7 +201,7 @@ using the table below and reject any print with unmeasured clearance or fit erro
 
 | Record field | Required entry before moving to next coupon or assembly |
 | --- | --- |
-| Trial role & source part / SHA-256 | e.g. `mg90s_pocket`, `gy530_carrier`, `speaker_pocket`, or `dock_rail_entry` + `fit_kit_manifest.json` `source_sha256` / `mesh_sha256` |
+| Trial role & source part / SHA-256 | e.g. `mg90s_fit_030`, `vl53l0x_gy530_fit_gauge`, `speaker_rect_fit_gauge`, or `dock_rail_entry_coupon` + `fit_kit_manifest.json` `source_sha256` / `mesh_sha256` |
 | Printer build XYZ (mm), process & material | Actual measured usable printer X/Y/Z, FDM or MSLA/SLA process, exact filament/resin |
 | Slicer profile & print orientation in source XYZ | Exact profile name/version + exported STL axis orientation on build plate |
 | Layer settings & critical-face support exclusion | Layer height, wall count/exposure, support placement (excluded from bore/datum/pocket faces) |

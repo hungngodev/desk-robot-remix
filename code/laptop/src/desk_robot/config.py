@@ -199,7 +199,7 @@ class RobotConfig(BaseModel):
     squeeze_raw_commissioning: BellySqueezeCommissioning | None = None
     proximity_near_raw_threshold: int | None = Field(default=None, strict=True, ge=25, le=245)
     battery_low_percent: int = Field(default=20, strict=True, ge=5, le=40)
-    # An actual measured optical contact threshold, NOT a heart-rate model.
+    # Calibrate against raw paw IR readings. Reflectance cannot establish touch.
     paw_contact_ir_raw_threshold: int | None = Field(default=None, strict=True, ge=1000, le=250000)
     # Ambient change thresholds use actual SHT41 readings, never guessed room conditions.
     ambient_temp_change_centi: int | None = Field(default=None, strict=True, ge=100, le=2000)
@@ -220,6 +220,19 @@ class RobotConfig(BaseModel):
     dock_turn_sign: int | None = Field(default=None, strict=True, ge=-1, le=1)
     dock_forward_sign: int | None = Field(default=None, strict=True, ge=-1, le=1)
     voice: str = "af_heart"
+    _configured_identity: tuple[str, str] | None = PrivateAttr(default=None)
+
+    @property
+    def configured_name(self) -> str:
+        return self._configured_identity[0] if self._configured_identity else self.name
+
+    def apply_identity(self, name: str | None, voice: str | None) -> None:
+        if self._configured_identity is None:
+            if name is None and voice is None:
+                return
+            self._configured_identity = self.name, self.voice
+        self.name = name or self.configured_name
+        self.voice = voice or self._configured_identity[1]
 
     @property
     def motion_toggle_generation(self) -> int:
@@ -398,6 +411,10 @@ class Settings(BaseModel):
         ):
             raise ValueError("MuJoCo requires an interactive simulation profile")
         _require_service_url(self.model_endpoint_url, "model_endpoint_url")
+        if is_local_endpoint(self.model_endpoint_url):
+            for name in (self.model_name, self.vision_model):
+                if name.strip().casefold().endswith((":cloud", "-cloud")):
+                    raise ValueError("Remote cloud tags are unavailable for local inference")
         if self.mode == "hardware":
             if (
                 self.virtual_interactive
@@ -451,8 +468,7 @@ class Settings(BaseModel):
         # volume. Reject case variants before initializing any fleet services.
         if not valid_unique_robot_ids(ids):
             raise ValueError("At least one robot and unique robot IDs are required")
-        if len({pet_name_key(r.name) for r in self.robots}) != len(ids):
-            raise ValueError("Fleet requires unique pet names after Unicode and case comparison")
+        self.validate_pet_names()
         credential_names = self.credential_env_names()
         if len(set(credential_names)) != len(credential_names):
             raise ValueError("Fleet requires unique credential environment names")
@@ -527,6 +543,10 @@ class Settings(BaseModel):
     def local_vision_model(self) -> str:
         """The named vision model is usable only at a local endpoint."""
         return self.vision_model if self.model_endpoint.is_local else ""
+
+    def validate_pet_names(self) -> None:
+        if len({pet_name_key(r.name) for r in self.robots}) != len(self.robots):
+            raise ValueError("Fleet requires unique pet names after Unicode and case comparison")
 
     def credential_env_names(self) -> tuple[str, ...]:
         extra = (self.model_api_key_env,) if self.model_api_key_env is not None else ()

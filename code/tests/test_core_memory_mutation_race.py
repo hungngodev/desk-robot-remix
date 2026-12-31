@@ -163,9 +163,11 @@ def test_cancelled_dispatched_memory_edit_still_retracts_prompt(
             discard_heard=lambda rid, eid: discarded_heard.append((rid, eid)),
         )
         app = FastAPI()
+        admission = MemoryAdmissionController()
         app.state.runtime = SimpleNamespace(
             memory=store, multimodal=SimpleNamespace(hub=hub),
             conversation=SimpleNamespace(invalidate_private_memory=invalidate),
+            memory_admission=admission,
         )
         register_memory_routes(
             app, settings, operator=lambda: None,
@@ -216,7 +218,10 @@ def test_cancelled_dispatched_memory_edit_still_retracts_prompt(
             assert pending(robot_id)
         finally:
             release.set()
-            await asyncio.wait_for(app.state._drain_operator_memory_mutations(), timeout=8)
+            await asyncio.wait_for(admission.seal_and_drain(
+                extra_drain=app.state._drain_operator_memory_mutations,
+            ), timeout=8)
+            admission.close()
         assert not pending()
         await asyncio.wait_for(invalidated.wait(), timeout=8)
         assert revisions == discarded_tools == [robot_id]
@@ -292,7 +297,9 @@ async def test_rejected_edit_cannot_supersede_an_admitted_write(settings, tmp_pa
 
 @pytest.mark.parametrize("creation_fails", [True, False])
 async def test_edit_retired_when_worker_never_starts(settings, monkeypatch, creation_fails):
-    edit = _create_memory_mutation_runner(settings)
+    edit = _create_memory_mutation_runner(
+        settings, admission_getter=lambda: pytest.fail("Worker must not resolve admission"),
+    )
     submitted = []
 
     def dispatch(coro):

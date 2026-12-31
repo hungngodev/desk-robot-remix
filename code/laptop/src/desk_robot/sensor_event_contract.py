@@ -13,6 +13,7 @@ from typing import Literal, NamedTuple, NotRequired, TypedDict, TypeGuard
 from .json_strict import is_finite_number as is_finite_number
 from .sleep_clock import is_valid_clock_sample, validate_elapsed_with_sleep
 
+VISUAL_EVENT_KINDS = frozenset({"person", "hand", "key", "candy", "object", "scene"})
 SOUND_EVENT_KINDS = frozenset({"sound_clap", "whistle"})
 EXTERNAL_SOUND_REPORT = "external_sound_report"
 SENSOR_CURRENT_MAX_AGE_S = 8.0
@@ -29,13 +30,13 @@ PHYSICAL_INITIATIVE_KINDS = frozenset({
     "touch", "touch_tap", "touch_double", "touch_hold", "petting_zone",
     "squeeze", "hand_wave", "nose_twist", "nearby_object", "battery_low",
     "magnet", "pir", "bumper", "handling_tilt", "handling_shake",
-    "side_object", "paw_contact", "ambient_shift", "nfc_tag",
+    "side_object", "paw_reflectance", "ambient_shift", "nfc_tag",
     "sound_clap", "whistle",
 })
 
 DIRECT_INTERACTION_KINDS = frozenset({
     "touch", "touch_tap", "touch_double", "petting_zone", "squeeze",
-    "hand_wave", "nose_twist", "paw_contact", "nfc_tag", "magnet",
+    "hand_wave", "nose_twist", "nfc_tag", "magnet",
 })
 
 # Human VAD and a safety fault can schedule a corroborating camera look,
@@ -57,6 +58,21 @@ def is_external_sound_report(item: dict) -> bool:
     kind = item.get("kind")
     return (item.get("source") == EXTERNAL_SOUND_REPORT
             and type(kind) is str and kind in SOUND_EVENT_KINDS)
+
+
+def sensor_provenance_matches(frame: object, *, virtual: bool) -> bool:
+    """Check a supplied sensor frame's explicit virtual-source marker."""
+    return not isinstance(frame, dict) or (frame.get("provenance_source") == "virtual") == virtual
+
+
+def visual_discovery_terms(
+    source: str | None, subject: frozenset[str], caption: frozenset[str],
+) -> frozenset[str]:
+    """The virtual desk renders the keys object as one key and reports shape changes."""
+    if source != "virtual":
+        return subject
+    terms = subject | (caption & {"shapes", "changed"})
+    return terms | {"keys"} if "key" in subject else terms
 
 
 def is_independent_nonvisual_observation(item: dict) -> bool:

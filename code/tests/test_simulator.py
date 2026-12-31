@@ -389,7 +389,7 @@ async def test_simulated_control_lease_random_transitions(monkeypatch, seed):
             assert (await head.command(command))["ok"] is True
         status = await head.status()
         assert status["safety"]["ready"] is not timeout_latched
-        assert status["safety"]["fault"] == ("command_timeout" if timeout_latched else "none")
+        assert status["safety"]["fault"] == ("command_timeout_latched" if timeout_latched else "none")
         expected_watchdog = (200 if any(motor) else 500) - (now - last) if armed else 0
         assert (
             status["armed"],

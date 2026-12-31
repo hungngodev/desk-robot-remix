@@ -171,6 +171,7 @@ class NativeHeardChunk:
     audio_committed_at_us: int
     voice_turn_generation: int
     native_turn: int
+    fragment: bool
 
     def payload(self) -> dict[str, object]:
         return {
@@ -180,6 +181,7 @@ class NativeHeardChunk:
             "audio_committed_at_us": self.audio_committed_at_us,
             "voice_turn_generation": self.voice_turn_generation,
             "native_turn": self.native_turn,
+            "fragment": self.fragment,
         }
 
 
@@ -216,6 +218,20 @@ def classify_heard_response(
     if live:
         return "live"
     return "ok"
+
+
+def reminder_receipt_fact(data: dict, *, expected: str) -> dict | None:
+    """Only speak the Mac outcome for the admitted request. Never forward its stored ID."""
+    receipt = data.get("reminder_created")
+    if expected not in {"timer", "visual", "spoken_reminder"}:
+        if receipt is None and data.get("reminder_clarification") == expected:
+            return {"reminder_created": False, "clarification": expected}
+    elif (isinstance(receipt, dict) and receipt.get("state") == "armed"
+            and receipt.get("trigger_kind") == expected
+            and isinstance(receipt.get("intent_id"), str) and receipt["intent_id"].strip()
+            and "reminder_clarification" not in data):
+        return {"reminder_created": True, "trigger_kind": expected}
+    return None
 
 
 def build_spoken_payload(
@@ -443,26 +459,6 @@ def camera_frame_is_fresh(
         or 0 <= (cont_now * 1_000_000 - frame.cont_receipt_us) / 1000 <= 1000
     )
     return 0 <= live_age_ms <= 1000 and cont_age_ok and frame.receipt_us > video_turn_started_us
-
-
-def parse_camera_frame_headers(
-    headers: Mapping[str, str], raw: bytes,
-) -> tuple[int, int, int] | None:
-    """Validate `/omni-frame` headers and JPEG payload, returning (age_ms, receipt_us, motion)."""
-    age = headers.get("X-Desk-Camera-Age-Ms", "")
-    receipt = headers.get("X-Desk-Camera-Receipt-Us", "")
-    motion = headers.get("X-Desk-Frame-Motion-Ppm", "")
-    if (
-        age.isascii() and age.isdecimal()
-        and receipt.isascii() and receipt.isdecimal()
-        and motion.isascii() and motion.isdecimal()
-        and 0 <= int(age) <= 1000
-        and 0 < int(receipt) < MAX_FRAME_RECEIPT_US
-        and 0 <= int(motion) <= 1_000_000
-        and is_bounded_jpeg(raw)
-    ):
-        return int(age), int(receipt), int(motion)
-    return None
 
 
 def clean_asr_transcript(raw_heard: object) -> tuple[str, bool]:

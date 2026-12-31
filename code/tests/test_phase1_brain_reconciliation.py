@@ -18,6 +18,7 @@ from desk_robot.brain_context import memory_provenance_label
 from desk_robot.config import RobotConfig, Settings
 from desk_robot.conversation import Conversation
 from desk_robot.memory import Memory, MemoryStore
+from desk_robot.operations import OperationError
 from desk_robot.pet import PetController
 from desk_robot.pet_brain import (
     build_active_tool_registry,
@@ -25,16 +26,18 @@ from desk_robot.pet_brain import (
 from desk_robot.proactive_brain import (
     BrainDecision,
     InteractionTurn,
+    TargetReference,
     ToolCall,
     TurnState,
 )
 from desk_robot.runtime import Runtime
 from desk_robot.simulator import SimulatedChat, SimulatedHead, SimulatedScene, SimulatedSpeaker
+from desk_robot.spatial_runtime import SpatialRuntime
 from desk_robot.speech_adapters import KokoroHeadSpeaker, ModelDecisionError
 from desk_robot.vision import SceneChange
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from standing_cue_fixture import match_stored_standing_cue
+from standing_cue_fixture import match_stored_standing_cue, seed_witness
 from test_spatial_runtime_integration import SpatialHead, _seed_safe_grid
 
 
@@ -178,7 +181,9 @@ async def test_turn_state_finishes_on_q21_local_recall_early_return(tmp_path):
 
 async def test_turn_state_finishes_on_model_exception():
     ts = TurnState()
-    snap = ts.try_advance(priority=PRIORITY_HUMAN_SPEECH, active_target="mug")
+    snap = ts.try_advance(
+        priority=PRIORITY_HUMAN_SPEECH, active_target=TargetReference("mug", "fixture-target"),
+    )
     assert snap is not None
     assert ts.try_advance(priority=PRIORITY_INITIATIVE) is None
     ts.finish(snap.value)
@@ -363,59 +368,42 @@ async def test_reminder_scope_persists_migrates_and_cascades_on_forget(tmp_path)
         await pet.close()
 
 
-@pytest.mark.parametrize("has_scope", [False, True])
-def test_existing_standing_intents_table_migrates_scope_and_revision(tmp_path, has_scope):
-    mem_dir = tmp_path / "legacy_mem"
-    mem_dir.mkdir(parents=True)
-    db_path = mem_dir / "robot-01.sqlite3"
-    conn = sqlite3.connect(db_path)
-    scope_column = ", scope TEXT NOT NULL DEFAULT 'private'" if has_scope else ""
-    conn.execute(
-        f"""CREATE TABLE standing_intents (
-               id TEXT PRIMARY KEY,
-               robot_id TEXT NOT NULL,
-               trigger_kind TEXT NOT NULL,
-               trigger_query TEXT NOT NULL,
-               message TEXT NOT NULL,
-               state TEXT NOT NULL,
-               deadline_at REAL,
-               attempt_id TEXT,
-               delivery_count INTEGER NOT NULL DEFAULT 0,
-               max_deliveries INTEGER NOT NULL DEFAULT 1,
-               checkin_count INTEGER NOT NULL DEFAULT 0,
-               source_event_id TEXT,
-               created_at REAL NOT NULL,
-               updated_at REAL NOT NULL
-               {scope_column}
-           )"""
-    )
-    values = (
-        "si_legacy1", "robot-01", "observation", "keys", "Grab keys",
-        "armed", None, None, 0, 1, 0, None, 100.0, 100.0,
-    )
-    if has_scope:
-        values = (
-            "si_legacy1", "robot-01", "observation", "keys", "Grab keys",
-            "ambiguous", None, "existing-attempt", 1, 2, 1, None, 100.0, 101.0, "shared",
-        )
-    marks = ",".join("?" for _ in values)
-    conn.execute(f"INSERT INTO standing_intents VALUES ({marks})", values)
-    conn.commit()
-    conn.close()
-
+@pytest.mark.parametrize("scope", ["private", "shared"])
+def test_current_standing_scope_and_revision_survive_reopen(tmp_path, scope):
+    mem_dir = tmp_path / "memory"
     store = MemoryStore(mem_dir, ["robot-01"])
-    migrated = store.get_standing_intent("si_legacy1")
-    assert migrated is not None and migrated.revision == 1
-    if has_scope:
-        assert (
-            migrated.scope, migrated.state, migrated.attempt_id,
-            migrated.delivery_count, migrated.max_deliveries, migrated.checkin_count,
-            migrated.updated_at,
-        ) == ("shared", "ambiguous", "existing-attempt", 1, 2, 1, 101.0)
+    rid = "robot-01"
+    if scope == "private":
+        intent = store.create_standing_intent(
+            rid, "observation", "keys", "Grab keys", now=100.0,
+        )
+        assert intent.scope == "private" and intent.state == "armed" and intent.revision == 1
     else:
-        assert migrated.scope == "private" and migrated.state == "armed"
-    reopened = MemoryStore(mem_dir, ["robot-01"])
-    assert reopened.get_standing_intent(migrated.id) == migrated
+        intent = store.create_standing_intent(
+            rid, "observation", "keys", "Grab keys",
+            now=100.0, max_deliveries=2, scope=scope,
+        )
+        first = store.claim_standing_intent(
+            intent, "first-attempt", source=seed_witness(store, rid, "keys"), now=101.0,
+        )
+        assert first is not None
+        delivered = store.mark_standing_intent_delivered(first, now=102.0)
+        assert delivered is not None
+        second = store.claim_standing_intent(
+            delivered, "second-attempt", source=seed_witness(store, rid, "keys"), now=103.0,
+        )
+        assert second is not None
+        ambiguous = store.mark_standing_intent_ambiguous(second, now=104.0)
+        assert ambiguous is not None
+        assert store.reserve_standing_intent_checkin(ambiguous, now=105.0) is not None
+        intent = store.get_standing_intent(intent.id)
+        assert intent is not None
+        assert (
+            intent.scope, intent.state, intent.attempt_id, intent.delivery_count,
+            intent.max_deliveries, intent.checkin_count, intent.updated_at, intent.revision,
+        ) == ("shared", "ambiguous", "second-attempt", 1, 2, 1, 105.0, 6)
+    reopened = MemoryStore(mem_dir, [rid])
+    assert reopened.get_standing_intent(intent.id) == intent
 
 
 # --- 4. Outcome event_id + POST /feedback + mixed feedback classification ---
@@ -513,22 +501,69 @@ async def test_standing_intent_rejects_negated_and_virtual_cues(tmp_path):
 # --- 6. approach max_steps validation & Coordinator.navigate budget enforcement ---
 
 
+async def test_approach_requires_current_healthy_body_poll(tmp_path, monkeypatch):
+    cfg, memory, heads, _, _, pet = _make_pet(tmp_path)
+    rid = "robot-01"
+    cfg.robot(rid).motion_enabled = True
+    state = pet.states[rid]
+    state.enabled = True
+    pet.spatial = SpatialRuntime(cfg, memory)
+    _seed_safe_grid(pet.spatial, rid, SpatialHead(rid))
+    try:
+        assert not pet._approach_motion_ready(rid)
+        await pet._touch_from_body(rid, state.generation)
+        assert state.last_safety_fault == "none"
+        assert pet._approach_motion_ready(rid)
+        with monkeypatch.context() as clock:
+            clock.setattr("desk_robot.pet.continuous_monotonic",
+                          lambda: state.last_social_ready_continuous_at + 301)
+            assert not pet._approach_motion_ready(rid)
+        await pet._observe_body_safety(rid, state.generation, {"safety": {}})
+        assert not pet._approach_motion_ready(rid)
+        await pet._touch_from_body(rid, state.generation)
+        assert pet._approach_motion_ready(rid)
+        heads[rid].inject_cliff_sample(0, safe=False)
+        await pet._touch_from_body(rid, state.generation)
+        assert not pet._approach_motion_ready(rid)
+        heads[rid].inject_cliff_sample(0, safe=True)
+        heads[rid].local_rearm()
+        await pet._touch_from_body(rid, state.generation)
+        assert not pet._approach_motion_ready(rid)
+        _seed_safe_grid(pet.spatial, rid, SpatialHead(rid))
+        assert pet._approach_motion_ready(rid)
+        pet.host_stop_state = lambda _: {"blocked": True}
+        assert not pet._approach_motion_ready(rid)
+        pet.host_stop_state = None
+        state.enabled = False
+        assert not pet._approach_motion_ready(rid)
+    finally:
+        await pet.close()
+
+
 async def test_approach_validates_max_steps_strictly(tmp_path):
     nav_calls: list[int | None] = []
 
     class FakeSpatial:
         def __init__(self):
-            self.states = {"robot-01": SimpleNamespace(grid=object(), envelope=object())}
+            self.states = {
+                "robot-01": SimpleNamespace(grid=SimpleNamespace(anchored=True), envelope=object()),
+            }
 
         def plan_navigation(self, robot_id, *, label, session_id, turn_id):
             return (SimpleNamespace(status="planned", reason=None), None, None)
 
     class FakeCoord:
-        def navigate(self, robot_id, *, label, session_id, turn_id, max_steps=None):
+        async def approach(
+            self, robot_id, *, label, session_id, turn_id, turn_current, max_steps=None,
+        ):
+            assert turn_current()
             nav_calls.append(max_steps)
             return SimpleNamespace(id="job-1", state="queued")
 
     settings, _, _, _, _, pet = _make_pet(tmp_path)
+    state = pet.states["robot-01"]
+    state.enabled = True
+    await pet._touch_from_body("robot-01", state.generation)
     pet.spatial = FakeSpatial()
     pet.coordinator = FakeCoord()
     settings.robot("robot-01").motion_enabled = True
@@ -755,3 +790,125 @@ def test_memory_provenance_label_uses_strict_bool_for_operator_edited():
         operator_edited="yes",  # type: ignore[arg-type]
     )
     assert memory_provenance_label(entry) == "I sent for speech (playback unverified)"
+
+
+@pytest.mark.parametrize("edge", ["correction", "stop", "initiative"])
+async def test_brain_route_ownership_follows_directed_turn(tmp_path, edge, monkeypatch):
+    cfg = _make_settings(tmp_path)
+    rt = Runtime(cfg)
+    rid = "robot-01"
+    head = SpatialHead(rid)
+    rt.coordinator.heads[rid] = rt.pet.heads[rid] = head
+    _seed_safe_grid(rt.spatial, rid, head)
+    jobs = []
+    navigate = rt.coordinator.navigate
+
+    def route(robot_id, *, label, session_id, turn_id, max_steps, **kwargs):
+        assert label == "red keys"
+        x = 2 + head.x_mm // 20
+        job = navigate(robot_id, goal=(x + 2, 2), start=(x, 2), heading=0,
+                       max_steps=max_steps, **kwargs)
+        jobs.append(job)
+        return job
+
+    rt.coordinator.navigate = route
+    ts = rt.pet.turn_states[rid]
+    gen = ts.advance(priority=PRIORITY_HUMAN_SPEECH).value
+    turn = InteractionTurn(rid, gen, "human", "Look closer", is_directed=True)
+    original = head.command
+
+    async def command(cmd):
+        result = await original(cmd)
+        if cmd.startswith("drive ") and head.x_mm == 20:
+            if edge == "correction":
+                ts.interrupt_for_human()
+            elif edge == "stop":
+                ts.on_stop()
+            else:
+                ts.advance(priority=PRIORITY_INITIATIVE)
+        return result
+
+    head.command = command
+    try:
+        now = time.monotonic()
+        head.monotonic = lambda: now
+        monkeypatch.setattr("desk_robot.controller.time", SimpleNamespace(monotonic=lambda: now))
+        monkeypatch.setattr("desk_robot.controller.continuous_monotonic", lambda: now)
+        await rt.apply_owner_permissions(rid, motion_enabled=True)
+        now += 301.0
+        rt.pet.states[rid].enabled = True
+        await rt.pet._touch_from_body(rid, rt.pet.states[rid].generation)
+        registry = build_active_tool_registry(rt.pet, rid)
+        await registry.execute_batch(
+            [ToolCall("go", "approach", {"target": "red keys", "max_steps": 2}, gen)],
+            turn, ts, motion_ready=True,
+        )
+        job, = jobs
+        assert rid not in rt.coordinator.permits
+        await rt.coordinator.tasks[job.id]
+        assert head.commands[-1] == "halt"
+        assert not head.armed
+        if edge == "initiative":
+            assert job.state == "succeeded" and head.x_mm == 40
+            now += 301.0
+            gen = ts.advance(priority=PRIORITY_HUMAN_SPEECH).value
+            await rt.pet._touch_from_body(rid, rt.pet.states[rid].generation)
+            await registry.execute_batch(
+                [ToolCall("again", "approach", {"target": "red keys", "max_steps": 1}, gen)],
+                InteractionTurn(rid, gen, "human", "Closer", is_directed=True),
+                ts, motion_ready=True,
+            )
+            assert len(jobs) == 2
+            await rt.coordinator.tasks[jobs[1].id]
+            assert jobs[1].state == "succeeded" and head.x_mm == 60, jobs[1].error
+            assert rid not in rt.coordinator.permits
+        else:
+            assert head.x_mm == 20
+            assert job.state == "cancelled" and job.result is None
+            assert "turn" in job.error
+        assert not any(k.startswith("_") for k in job.data())
+    finally:
+        await rt.close()
+
+
+@pytest.mark.parametrize("retire", ["turn", "off_on", "fault", "planner"])
+async def test_pet_approach_never_leaves_manual_authority(tmp_path, retire):
+    rt = Runtime(_make_settings(tmp_path))
+    rid = "robot-01"
+    coord = rt.coordinator
+    head = SpatialHead(rid)
+    coord.heads[rid] = rt.pet.heads[rid] = head
+    ts = rt.pet.turn_states[rid]
+    gen = ts.advance(priority=PRIORITY_HUMAN_SPEECH).value
+
+    async def preflight(robot_id):
+        if retire == "turn":
+            ts.on_stop()
+        elif retire == "off_on":
+            await rt.apply_owner_permissions(robot_id, motion_enabled=False)
+            await rt.apply_owner_permissions(robot_id, motion_enabled=True)
+        elif retire == "fault":
+            head.safety_ready = False
+            await rt.pet._touch_from_body(rid, rt.pet.states[rid].generation)
+
+    try:
+        await rt.apply_owner_permissions(rid, motion_enabled=True)
+        _seed_safe_grid(rt.spatial, rid, head)
+        rt.pet.states[rid].enabled = True
+        await rt.pet._touch_from_body(rid, rt.pet.states[rid].generation)
+        coord._hardware_preflight = preflight
+        results = await build_active_tool_registry(rt.pet, rid).execute_batch(
+            [ToolCall("go", "approach", {"target": "unseen"}, gen)],
+            InteractionTurn(rid, gen, "human", "Go there", is_directed=True),
+            ts, motion_ready=True,
+        )
+        if retire == "turn":
+            assert not results
+        else:
+            assert not results[0].data.get("dispatched")
+        assert not coord.jobs and rid not in coord.permits
+        assert set(head.commands) <= {"halt"}
+        with pytest.raises(OperationError, match="permit"):
+            coord.navigate(rid, goal=(4, 2), start=(2, 2), heading=0)
+    finally:
+        await rt.close()

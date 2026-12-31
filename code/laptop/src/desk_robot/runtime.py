@@ -36,6 +36,7 @@ from .simulator import (
 from .sleep_clock import continuous_monotonic, validate_elapsed_with_sleep
 from .soil_calibration import SoilCalibration
 from .spatial_runtime import SpatialRuntime
+from .speech_adapters import runtime_http_client
 from .transport import HttpHead
 from .virtual_desk import DeviceSessionManager, HonestDeskVision, VirtualDeskHead, VirtualDeskWorld
 from .virtual_media import VirtualMediaHub
@@ -60,6 +61,13 @@ async def _bounded_monitor_stop(coro, *, on_task=None) -> None:
 
 class InputPermissionSaveError(RuntimeError):
     """A requested input choice could not be saved."""
+
+
+def audio_permission_fields(settings: Settings) -> dict[str, bool | None]:
+    """Report the configured host context policy separately from physical microphone state."""
+    if settings.mode == "hardware":
+        return {"mic_enabled": None, "host_audio_cues_enabled": bool(settings.mic_enabled)}
+    return {"mic_enabled": bool(settings.mic_enabled)}
 
 
 class Runtime:
@@ -128,7 +136,7 @@ class Runtime:
 
         from .desk_lab import LabDesk
 
-        if find_spec("mujoco") is None:
+        if find_spec("mujoco") is None or find_spec("cv2") is None:
             raise ValueError(
                 "For the 3D desk run uv sync --extra dev --extra lab --python 3.11 --locked"
             )
@@ -267,7 +275,7 @@ class Runtime:
                 settings.mic_enabled = mic
         # This shared client carries head, voice and model credentials.
         # Ambient system proxies must not intercept private Mac/LAN traffic.
-        self.client = httpx.AsyncClient(trust_env=False)
+        self.client = runtime_http_client()
         self._camera_permission_tasks: set[asyncio.Task] = set()
         self._camera_revoke_unconfirmed: set[str] = set()
         self._save_games = heads is None and settings.virtual_interactive
@@ -331,6 +339,8 @@ class Runtime:
             )
             self.pet.virtual_media = self.virtual_media
             if settings.virtual_interactive:
+                self.spatial.virtual_stream = self._virtual_survey_stream
+                self.spatial.virtual_busy = self.coordinator._robot_busy
                 self.device_sessions = DeviceSessionManager(
                     {
                         r.id: (r.device_id or r.id, "virtual", heads[r.id])
@@ -563,6 +573,15 @@ class Runtime:
         if callable(setter):
             setter(robot_id, inhibited)
 
+    def _virtual_survey_stream(self, robot_id: str, head: object) -> int | None:
+        if (self._closed or self.virtual_media is None
+                or self.coordinator.heads.get(robot_id) is not head):
+            return None
+        media = self.virtual_media.status(robot_id)
+        if not media["camera_available"] or media["source"] != "virtual_desk":
+            return None
+        return self.virtual_media.desk_epoch(robot_id)
+
     def _apply_input_permissions(
         self, robot_id: str, camera_enabled: bool | None, mic_enabled: bool | None,
     ) -> None:
@@ -579,10 +598,32 @@ class Runtime:
     async def apply_owner_permissions(
         self, robot_id: str, *, camera_enabled: bool | None = None,
         mic_enabled: bool | None = None, motion_enabled: bool | None = None,
+        host_audio_cues_enabled: bool | None = None,
     ) -> None:
         if self._closed:
             raise OperationError("Runtime no longer active")
         robot = self.settings.robot(robot_id)
+        unsupported = None
+        if self.settings.mode == "hardware":
+            if mic_enabled is not None:
+                unsupported = (
+                    "Hardware microphone uses the physical BOOT mute; "
+                    "use host_audio_cues_enabled for host context"
+                )
+                mic_enabled = None
+            else:
+                mic_enabled = host_audio_cues_enabled
+        elif host_audio_cues_enabled is not None:
+            unsupported = (
+                "Host audio cues control is only available for hardware; "
+                "use mic_enabled in simulation"
+            )
+            mic_enabled = False if mic_enabled is False else None
+        if unsupported:
+            # An unsupported field must never grant a new permission. Preserve
+            # supported explicit denials, including urgent motion retirement.
+            camera_enabled = False if camera_enabled is False else None
+            motion_enabled = False if motion_enabled is False else None
         requested = tuple(
             field for field, value in (
                 ("camera_enabled", camera_enabled), ("mic_enabled", mic_enabled),
@@ -609,7 +650,19 @@ class Runtime:
             robot.motion_enabled = motion_enabled
             if not motion_enabled:
                 await self.coordinator.stop_motion_only(robot_id)
+        if (self.settings.virtual_interactive and self.spatial is not None
+                and (motion_enabled is False or camera_enabled is False)):
+            self.spatial.invalidate_robot(robot_id, reason="virtual_permission_revoked")
+
+        async def survey_on_grant() -> None:
+            if (self.settings.virtual_interactive and self.spatial is not None
+                    and (motion_enabled or camera_enabled)):
+                await self.spatial.observe_virtual_desk(robot_id, self.coordinator.heads[robot_id])
+
         if request_id is None:
+            if unsupported:
+                raise OperationError(unsupported)
+            await survey_on_grant()
             return
 
         def current(field: str) -> bool:
@@ -651,6 +704,9 @@ class Runtime:
             raise OperationError("Input permission request superseded")
         if not receipt.committed:
             raise InputPermissionSaveError("Input permissions could not be saved")
+        if unsupported:
+            raise OperationError(unsupported)
+        await survey_on_grant()
 
     def _camera_permission_revoked(self, _settings) -> None:
         if self._closed:
@@ -686,6 +742,8 @@ class Runtime:
             await asyncio.gather(*pending, return_exceptions=True)
         calls = []
         for head in getattr(self.coordinator, "heads", {}).values():
+            if isinstance(head, VirtualDeskHead):
+                head.world.release_camera()
             retire = getattr(head, "retire_camera_permission", None)
             if callable(retire):
                 retire()
@@ -748,6 +806,7 @@ class Runtime:
             new_head=VirtualDeskHead(robot_id, world, clock=time.monotonic),
             runtime=self,
         )
+        active.release_camera()
         if suspended is not None:
             self._suspended_virtual_games[robot_id] = suspended
         else:
@@ -787,6 +846,8 @@ class Runtime:
                 self.pet.start(robot.id)
 
     def _preempt_robot_turn(self, robot_id: str) -> None:
+        if self.settings.virtual_interactive and self.spatial is not None:
+            self.spatial.invalidate_robot(robot_id, reason="virtual_stop")
         try:
             self.tool_scheduler.p0_preempt_robot(robot_id)
         finally:
@@ -1217,19 +1278,20 @@ class Runtime:
                 failures.append(exc)
         # The Mac's pet/group task cancellation does not itself flush an
         # autonomous native MiniCPM response already on the Xiaozhi head.
-        # Reuse the bridge's existing ordinary interrupt, never the operator
-        # quiet/revoke endpoint. Bound these independent physical STOP
-        # requests to the listener's urgent half-second abort window.
-        speaker = getattr(self.conversation, "speaker", None)
-        stop = getattr(speaker, "monitor_lost", None)
-        if not callable(stop):
-            stop = getattr(speaker, "interrupt", None)
-        native_stops = (
-            [self._start_native_monitor_stop(stop, robot)
-             for robot in self.settings.robots if getattr(robot, "device_id", None)]
-            if getattr(self.settings, "mode", None) == "hardware"
-            and callable(stop) else []
-        )
+        # Use the monitor-loss operation, not ordinary human barge or the
+        # operator's persistent revoke. Keep other cleanup independent.
+        native_stops = []
+        if getattr(self.settings, "mode", None) == "hardware":
+            robots = [r for r in self.settings.robots if getattr(r, "device_id", None)]
+            if robots:
+                speaker = getattr(self.conversation, "speaker", None)
+                monitor_stop = getattr(speaker, "monitor_lost", None)
+                if not callable(monitor_stop):
+                    failures.append(RuntimeError("Native speaker monitor STOP unavailable"))
+                else:
+                    native_stops = [
+                        self._start_native_monitor_stop(monitor_stop, robot) for robot in robots
+                    ]
         outcomes = await asyncio.gather(
             self._preempt_audio_floor(),
             self._stop_autonomous_roaming_for_voice(),
@@ -1652,14 +1714,12 @@ class Runtime:
             robots = [r for r in self.settings.robots if r.device_id]
             if robots:
                 speaker = getattr(self.conversation, "speaker", None)
-                stop = getattr(speaker, "monitor_lost", None)
-                if not callable(stop):
-                    stop = getattr(speaker, "interrupt", None)
-                if not callable(stop):
+                monitor_stop = getattr(speaker, "monitor_lost", None)
+                if not callable(monitor_stop):
                     errors.append(RuntimeError("Native speaker shutdown STOP unavailable"))
                 else:
                     outcomes = await asyncio.gather(
-                        *(self._start_native_monitor_stop(stop, robot) for robot in robots),
+                        *(self._start_native_monitor_stop(monitor_stop, robot) for robot in robots),
                         return_exceptions=True,
                     )
                     for robot, result in zip(robots, outcomes, strict=True):
@@ -1746,13 +1806,11 @@ class Runtime:
             await step("Spatial planner", spatial.close, 2.0)
         # Audio STOP must never wait on SQLite. Drain only at runtime
         # shutdown, after speech and the optional memory producers stop.
-        from .memory_worker import optional_memory_writer
         mem_admission = self.memory_admission
         op_drain = self._drain_operator_memory_mutations
         has_op_pending = self._has_pending_memory_mutations
 
         async def _drain_all_memory_writes() -> None:
-            await optional_memory_writer.drain()
             drain_reads = getattr(self.conversation, "drain_memory_reads", None)
             if callable(drain_reads):
                 await drain_reads()
@@ -1771,8 +1829,7 @@ class Runtime:
                 self.conversation, "has_pending_memory_reads", None,
             )
             return (
-                optional_memory_writer.has_pending()
-                or (callable(has_pending_reads) and bool(has_pending_reads()))
+                (callable(has_pending_reads) and bool(has_pending_reads()))
                 or (mem_admission is not None and mem_admission.has_pending())
                 or (callable(has_op_pending) and bool(has_op_pending()))
             )

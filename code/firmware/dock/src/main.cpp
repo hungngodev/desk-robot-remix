@@ -2,7 +2,7 @@
 // Reuse Arduino-IRremote v4.7.1 MIT NEC sender. A classic NEC frame is
 // required by the WROOM's existing NecBurst.h decoder.
 //
-// Reference host: Arduino Nano ATmega328P, not the selected production dock.
+// Nano V3.0, ATmega328P at 16 MHz. Disconnect dock power for USB programming.
 // Digital pin D3 is a LOGIC signal for separate transistor / current-limited
 // 940nm IR emitter channels. NEVER connect IR LEDs directly to the output.
 // Both physically aimed channels must send the SAME frame simultaneously:

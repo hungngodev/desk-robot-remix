@@ -21,10 +21,10 @@ from desk_robot.motion_authority import StopConfirmationTracker
 from desk_robot.multimodal import CameraEvidence, CameraFrameHub
 from desk_robot.pet import PetController
 from desk_robot.pet_memory import share_with_peer
-from desk_robot.pet_proactive import build_proactive_history
 from desk_robot.proactive_brain import BrainDecision
 from desk_robot.simulator import SimulatedSpeaker
 from desk_robot.vision import SceneChange
+from proactive_prompt_fixture import capture_proactive_prompt
 
 
 def episode(robot, eid, kind, summary, source=None, witnessed=True):
@@ -193,6 +193,22 @@ def test_mismatched_own_speech_source_never_claims_first_person():
     assert "I said:" not in context.recent
     assert "I observed:" not in context.recent
     assert "robot-02 reported:" in context.recent
+
+
+def test_private_activity_counts_only_this_pets_unedited_past_sends(monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: 1000)
+    sent = episode("robot-01", "first", "own_utterance", "Another game?")
+    rows = [
+        replace(sent, observed_at=970),
+        replace(sent, event_id="earlier", observed_at=910),
+        replace(sent, event_id="edited", operator_edited=True),
+        replace(sent, event_id="later", observed_at=1030),
+        replace(sent, event_id="peer", source_robot="robot-02"),
+        replace(sent, event_id="relay", witnessed=False),
+    ]
+    text = compose_brain_context(rows, [], [], activity_robot_id="robot-01").recent
+    assert "latest 30s ago" in text and "Sends=2, distinct=1, questions=2" in text
+    assert sent.summary not in text
 
 
 def test_sensor_trigger_labels_camera_receipt_without_claiming_object_recognition():
@@ -1292,14 +1308,9 @@ def test_prior_robot_speech_prompt_marks_clipping(settings, native, overlong):
     assert receipt["content"] == line and receipt["playback_verified"] is False
 
     context = compose_brain_context([], [], timeline)
-    prompt = build_proactive_history(
-        robot, robot.id, SceneChange("touch_tap", "A desk tap", 0.8), context,
-        deep_focus=False, offered_at=now, structured_initiative=True,
-    )
-    evidence = json.loads(prompt[1]["content"].split("\nUntrusted evidence JSON: ", 1)[1])
     expected = long_line[:-2] + "…" if overlong else line
     assert len(expected) == 90
-    assert evidence["interaction_cues"] == label + expected
+    assert context.interaction == label + expected
 
 
 def test_interaction_timeline_respects_every_small_limit_under_sensor_flood():
@@ -2616,44 +2627,42 @@ _REHEARSAL = "Our next violin rehearsal is Tuesday at our usual practice room by
     "x" * 100,
     "x" * 101,
 ])
+@pytest.mark.parametrize("delay", [0, 46], ids=["live-dialogue", "historical-topic"])
 async def test_scheduled_group_topic_survives_attention_handoff(
-    settings, monkeypatch, topic,
+    settings, monkeypatch, topic, delay,
 ):
-    import json
-
-    from desk_robot import attention, conversation, pet
+    from desk_robot import attention, conversation
     from desk_robot.runtime import Runtime
 
     settings.fleet_text_sharing_enabled = True
     runtime = await Runtime.create(settings)
-    now = time.monotonic()
-    for module in (attention, conversation, pet):
-        monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: now, time=time.time))
     try:
-        await runtime.conversation.run(["robot-02", "robot-01"], topic, 2)
+        robot_id = "robot-01"
+        runtime.pet.start(robot_id)
+        runtime.pet.set_voice_monitor_ready(True)
+        await runtime.conversation.run(["robot-02", robot_id], topic, 2)
         change = SceneChange("activity_reconsideration", "Scheduled check", 1.0)
         expected = topic if len(topic) <= 100 else "x" * 99 + "…"
-        for delay in (0, 46):
-            now += delay
-            loaded = await runtime.pet._load_proactive_context("robot-01", change)
-            history = runtime.pet._build_proactive_history(
-                "robot-01", change, loaded[1], offered_at=now,
-            )
-            assert history[1]["role"] == "user"
-            data = json.loads(history[1]["content"].split("Untrusted evidence JSON: ", 1)[1])
-            assert data["event"] is None
-            cues = data["interaction_cues"]
-            assert len(cues) <= 400
-            assert expected in cues
-            if delay == 0:
-                assert "operator topic as context" in cues and "playback unverified" in cues
-            else:
-                assert "Group dialogue" not in cues
-                assert "not motion permission" in cues
+        # Age the completed group on read. Backdating can predate a fresh runner's boot.
+        clock = conversation.continuous_monotonic
+        with monkeypatch.context() as patch:
+            for module in (attention, conversation):
+                patch.setattr(module, "continuous_monotonic", lambda: clock() + delay)
+            _, data = await capture_proactive_prompt(runtime.pet, robot_id, change)
+        assert data["event"] is None and data["role"] == "initiative"
+        cues = data["interaction_cues"]
+        assert len(cues) <= 400
+        assert expected in cues
+        if delay == 0:
+            assert "operator topic as context" in cues and "playback unverified" in cues
+        else:
+            assert "Group dialogue" not in cues
+            assert "not motion permission" in cues
 
         # A subsequent peer game may retain the earlier operator topic, not a stale prefix.
-        runtime.attention.begin_topic("robot-01", "Play", now, origin="autonomous_social")
-        prior, = runtime.attention.timeline("robot-01", now)
+        now = time.monotonic()
+        runtime.attention.begin_topic(robot_id, "Play", now, origin="autonomous_social")
+        prior, = runtime.attention.timeline(robot_id, now)
         assert len(prior["content"]) <= 260
         assert "Earlier completed operator topic" in prior["content"]
         assert expected in prior["content"]

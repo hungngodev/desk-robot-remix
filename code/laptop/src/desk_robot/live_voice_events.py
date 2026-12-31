@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 
 from .json_strict import loads_strict
+from .realtime_omni_protocol import valid_bridge_session_id
 from .sensor_event_contract import is_uint
 
 _MAX_VOICE_EVENT_INT = (1 << 63) - 1
@@ -114,6 +115,10 @@ class VoiceEventListener:
         self._event_task_generation: int | None = None
         self._fallback_abort_tasks: dict[str, asyncio.Task[None]] = {}
         self._cancel_requested: set[asyncio.Task[None]] = set()
+
+    @property
+    def bridge_session_id(self) -> str | None:
+        return self._bridge_session_id
 
     def _cancel_once(self, task: asyncio.Task[None]) -> None:
         # A callback can uncancel() to finish cleanup. Retrying a wait must not cancel it again.
@@ -261,11 +266,7 @@ class VoiceEventListener:
             raise ValueError("Active human VAD lacks source turn generation")
         headers = getattr(response, "headers", None) or {}
         session = headers.get("X-Desk-Robot-Bridge-Session")
-        if (
-            type(session) is not str or not 1 <= len(session) <= 128
-            or not session.isascii()
-            or any(not (ch.isalnum() or ch in "_-") for ch in session)
-        ):
+        if not valid_bridge_session_id(session):
             raise ValueError("Invalid authenticated bridge session")
         timestamps: dict[int, int] = {}
         raw_timestamps = headers.get("X-Desk-Robot-Event-Timestamps")

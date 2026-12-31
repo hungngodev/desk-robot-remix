@@ -12,6 +12,7 @@ import plistlib
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import uuid
 import wave
 from contextlib import asynccontextmanager
@@ -20,8 +21,9 @@ from pathlib import Path
 
 import httpx
 
-from .brain_arbiter import PRIORITY_HUMAN_SPEECH
-from .proactive_brain import InteractionTurn
+from .brain_arbiter import PRIORITY_HUMAN_SPEECH, PRIORITY_STOP
+from .duplex_turn_arbiter import classify_overlap
+from .proactive_brain import InteractionTurn, VoiceSequence
 from .simulator import LocalVirtualSpeaker
 from .speech_adapters import ModelDecisionError
 from .streamed_ollama import OllamaStreamProviderError
@@ -70,6 +72,9 @@ class MacVoice:
         self.connected = False
         self.device = 0
         self.last_phrase = 0
+        self.listener_phrase = None
+        self.preemption = None
+        self.on_disconnect = None
         self._mic_status = "unavailable"
         self._mic_retry: bool | None = None
         self._mic_changed_callback = self.sync_mic
@@ -133,6 +138,7 @@ class MacVoice:
             log.warning("Mac microphone control unavailable.")
 
     def _retire(self):
+        self.listener_phrase = None
         if self.pending:
             self.pet.turn_states[self.rid].finish(self.pending[1])
         self.pending = None
@@ -145,18 +151,53 @@ class MacVoice:
         if rid != self.rid or not self.connected:
             self.speaker.cancel_local_playback(rid)
             return
-        audio = self.speaker.take_audio(rid, key, self.owner)
-        if audio is None:
-            return
-        with wave.open(BytesIO(audio), "rb") as stream:
-            self.send({
-                "op": "play", "id": key, "rate": stream.getframerate(),
-                "pcm": base64.b64encode(stream.readframes(stream.getnframes())).decode("ascii"),
-            })
+
+        def deliver(audio):
+            with wave.open(BytesIO(audio), "rb") as stream:
+                self.send({
+                    "op": "play", "id": key, "rate": stream.getframerate(),
+                    "pcm": base64.b64encode(stream.readframes(stream.getnframes())).decode("ascii"),
+                })
+
+        try:
+            self.speaker.take_audio(rid, key, self.owner, deliver=deliver)
+        except (OSError, RuntimeError):
+            self._disconnected()
 
     def stop(self, key):
         if self.connected:
-            self.send({"op": "stop", "id": key})
+            try:
+                self.send({"op": "stop", "id": key})
+            except (OSError, RuntimeError):
+                self._disconnected()
+
+    def _disconnected(self):
+        self.connected = False
+        self.rt.mac_mic = "unavailable"
+        if self.on_disconnect:
+            self.on_disconnect()
+
+    def _cleanup_done(self, task):
+        if not task.cancelled() and task.exception() is not None:
+            log.warning("Mac voice interruption failed. Restart Pip to reconnect.")
+            if self.connected and self.speaker.output is self:
+                self._disconnected()
+
+    def _interrupt(self, phrase):
+        rid = self.rid
+        generation = self.pet.turn_states[rid].on_human_speech_onset().value
+        self.pending = (phrase, generation)
+        self.rt.coordinator.set_voice_state(active_robots={rid})
+        self.speaker.cancel_local_playback(rid)
+        if self.turn and not self.turn.done() and not self.turn.cancelling():
+            self.turn.cancel()
+        # Keep consuming partials, especially STOP, while old output retires.
+        if self.preemption is None or self.preemption.done():
+            self.preemption = asyncio.gather(
+                self.pet.finish_interruption(rid),
+                self.rt.coordinator.stop_active_exploration(),
+            )
+            self.preemption.add_done_callback(self._cleanup_done)
 
     def _current(self, epoch, device):
         status = self.media.status(self.rid)
@@ -213,53 +254,83 @@ class MacVoice:
         if not self._current(epoch, device) or self._mic_status != "listening":
             return
         phrase = message["phrase"]
+        text = message.get("text", "").strip()
+        name = unicodedata.normalize("NFC", self.rt.settings.robot(rid).name.casefold())
+        command = unicodedata.normalize("NFC", text.casefold()).strip(" .!,?")
+        stop = command in (
+            "stop", "please stop", f"{name} stop", f"{name}, stop",
+            "dừng lại", f"{name} dừng lại", f"{name}, dừng lại",
+        )
+        state = self.pet.turn_states[rid]
+
+        def stop_current(started: int) -> bool:
+            # A project edit can retire the previous output during this
+            # mic phrase. An intervening STOP retires even a late STOP.
+            return stop and self.stop_pet is not None and not state.superseded_since(
+                started, priority=PRIORITY_STOP,
+            )
+
         if kind == "onset" and phrase > self.last_phrase:
             self.last_phrase = phrase
-            generation = self.pet.turn_states[rid].on_human_speech_onset().value
-            self.pending = (phrase, generation)
-            self.rt.coordinator.set_voice_state(active_robots={rid})
-            self.speaker.cancel_local_playback(rid)
-            if self.turn and not self.turn.done() and not self.turn.cancelling():
-                self.turn.cancel()
-            await asyncio.gather(
-                self.pet.finish_interruption(rid),
-                self.rt.coordinator.stop_active_exploration(),
-            )
-        elif kind == "words" and self.pending and phrase == self.pending[0]:
-            _, generation = self.pending
-            self.pending = None
-            self.rt.coordinator.set_voice_state(active_robots=set())
-            text = message["text"].strip()
-            if not 0 < len(text) <= 800 or self.pet.turn_states[rid].generation != generation:
-                self.pet.turn_states[rid].finish(generation)
+            self.listener_phrase = None
+            if self.speaker.playback_key(rid) is not None and (
+                classify_overlap(text, robot_speaking=True) == "backchannel"
+            ):
+                self.listener_phrase = (phrase, state.generation)
                 return
-            command = text.casefold().strip(" .!,")
-            name = self.rt.settings.robot(rid).name.casefold()
-            commands = ("stop", "please stop", f"{name} stop", f"{name}, stop")
-            if self.stop_pet and command in commands:
-                try:
-                    await self.stop_pet(rid, quiet=False, explicit_recovery=False)
-                finally:
-                    self.pet.turn_states[rid].finish(generation)
+            self._interrupt(phrase)
+        elif kind not in ("partial", "words") or phrase != self.last_phrase:
+            return
+        elif self.listener_phrase:
+            _, started = self.listener_phrase
+            if (classify_overlap(text, robot_speaking=True) != "interrupt"
+                    or (started != state.generation and not stop_current(started))):
+                if kind == "words":
+                    self.listener_phrase = None
                 return
-            turn = InteractionTurn(
-                robot_id=rid, turn_generation=generation, role="human", text=text,
-                priority=PRIORITY_HUMAN_SPEECH, is_directed=True,
-                source_event_id=f"mac_{self.owner}_{phrase}",
-            )
-            self.turn = self.pet._register_owned_task(
-                asyncio.create_task(self._respond(turn, epoch, device)),
-                robot_id=rid,
-                kind="mac_voice_turn",
-                generation=self.pet.states[rid].generation,
-                record_errors=False,
-            )
+            self.listener_phrase = None
+            self._interrupt(phrase)
+
+        if not self.pending or phrase != self.pending[0]:
+            return
+        _, generation = self.pending
+        if kind != "words" and not (stop and self.stop_pet):
+            return
+        self.pending = None
+        self.rt.coordinator.set_voice_state(active_robots=set())
+        if stop_current(generation):
+            try:
+                await self.stop_pet(rid, quiet=False, explicit_recovery=False)
+            finally:
+                state.finish(generation)
+            return
+        if not 0 < len(text) <= 800 or state.generation != generation:
+            state.finish(generation)
+            return
+        turn = InteractionTurn(
+            robot_id=rid, turn_generation=generation, role="human", text=text,
+            priority=PRIORITY_HUMAN_SPEECH, is_directed=True,
+            source_event_id=f"mac_{self.owner}_{phrase}",
+            voice=VoiceSequence(f"mac:{self.owner}:{epoch}:{device}", phrase),
+        )
+        self.turn = self.pet._register_owned_task(
+            asyncio.create_task(self._respond(turn, epoch, device)),
+            robot_id=rid,
+            kind="mac_voice_turn",
+            generation=self.pet.states[rid].generation,
+            record_errors=False,
+        )
 
     async def _respond(self, turn, epoch, device):
         rid = self.rid
         if self.pet.turn_states[rid].generation != turn.turn_generation:
             return
         try:
+            if self.preemption is not None:
+                await asyncio.shield(self.preemption)
+            if (not self._current(epoch, device)
+                    or self.pet.turn_states[rid].generation != turn.turn_generation):
+                return
             await self.pet.run_brain_turn(
                 rid, turn, session_valid=lambda: self._current(epoch, device),
             )
@@ -283,6 +354,10 @@ class MacVoice:
             self.turn.cancel()
         if self.turn:
             await asyncio.gather(self.turn, return_exceptions=True)
+        if self.preemption is not None:
+            if not self.preemption.done():
+                self.preemption.cancel()
+            await asyncio.gather(self.preemption, return_exceptions=True)
 
 
 @asynccontextmanager
@@ -310,10 +385,12 @@ async def mac_voice_session(rt, stop_pet):
 @asynccontextmanager
 async def _device_session(rt, proc, stop_pet=None):
     def send(message):
-        if proc.returncode is None and not proc.stdin.is_closing():
-            proc.stdin.write(json.dumps(message).encode() + b"\n")
+        if proc.returncode is not None or proc.stdin.is_closing():
+            raise BrokenPipeError("Mac voice helper is unavailable")
+        proc.stdin.write(json.dumps(message).encode() + b"\n")
 
     voice = MacVoice(rt, send, stop_pet)
+    voice.on_disconnect = proc.stdin.close
 
     async def read():
         try:

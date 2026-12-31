@@ -8,8 +8,8 @@ class DockApproachProgress:
     """Job-local counter owned by one sequential docking coroutine.
 
     The default ``min_improvement_mm`` (1.0 mm) is a conservative software
-    noise floor preventing sub-millimetre / one-ULP jitter from extending the
-    stall budget indefinitely, not a fitted physical camera calibration.
+    noise floor preventing sub-millimetre / one-ULP jitter from extending
+    the pulse budget. This is neither calibrated precision nor a stall test.
     """
 
     def __init__(self, *, min_improvement_mm: float = 1.0) -> None:
@@ -25,7 +25,7 @@ class DockApproachProgress:
         self.failed_attempts = 0
 
     def observe(self, distance_mm: float) -> bool:
-        """Request HOLD for invalid range or three non-improving observations."""
+        """Request HOLD for invalid range or three observations without verified progress."""
         # Match DockPose's numeric contract without accepting bool or custom
         # comparison methods. Huge Python integers can overflow isfinite.
         if type(distance_mm) not in (int, float) or distance_mm <= 0:

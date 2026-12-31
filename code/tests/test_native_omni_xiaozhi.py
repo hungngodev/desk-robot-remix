@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from xiaozhi_overlay import installed_bridge
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -87,6 +88,8 @@ def native(monkeypatch):
 
     fake_bridge = SimpleNamespace(
         connections={},
+        voice_turn_generation={"mac-01": 0},
+        BRIDGE_SESSION_ID="fixture-native-bridge",
         robot_for_device=lambda dev: "robot-01" if dev == "mac-01" else None,
         lease_stopping=False, lease_ids=frozenset(), lease_until=0.0,
         speaker_locks=locks,
@@ -129,7 +132,10 @@ def test_native_voice_intents_are_one_pure_shared_module(native):
     import desk_robot_voice_intents as intents
 
     assert module.native_readonly_request is intents.native_readonly_request
-    assert module.native_readonly_requests is intents.native_readonly_requests
+    assert (
+        module.native_readonly_requests_with_capacity
+        is intents.native_readonly_requests_with_capacity
+    )
     assert module.native_grounded_fact is intents.native_grounded_fact
     assert module._advice_only_request is intents._advice_only_request
     assert module.native_readonly_request("How do I charge a battery?") is None
@@ -137,9 +143,11 @@ def test_native_voice_intents_are_one_pure_shared_module(native):
         "power-status", {},
     )
     assert module.native_readonly_request("What color is this mug?")[0] == "look"
-    assert set(route for route, _ in module.native_readonly_requests(
+    batch = module.native_readonly_requests_with_capacity(
         "Look at my desk, and check your battery"
-    )) == {"look", "power-status"}
+    )
+    assert {route for route, _ in batch.requests} == {"look", "power-status"}
+    assert not batch.over_capacity and batch.replacement is None
 
 
 def healthy_session(model="openbmb/MiniCPM-o-4_5"):
@@ -410,6 +418,216 @@ def test_native_backend_has_explicit_opt_in_and_tls_only_for_remote_audio(native
     assert module.status("mac-01")["native_backend_connected"] is False
     assert sent == []
 
+
+@pytest.mark.parametrize("mode", [
+    "direct", "ws_other_origin", "ws_same_origin", "policy_other_origin",
+    "policy_same_origin", "heard_other_origin",
+])
+async def test_native_selected_endpoints_reject_redirects(
+    native, settings, tokens, monkeypatch, tmp_path, mode,
+):
+    from unittest.mock import AsyncMock
+
+    import httpx
+    from desk_robot.api import create_app
+    from desk_robot.memory import MemoryStore
+
+    module, bridge = native
+    persona = "Synthetic test-only opted-in persona marker."
+    phrase = "Synthetic amber phrase from the selected native model."
+    pcm = b"\x01\x00" * 960
+
+    class FakeOpusEncoder:
+        # Match the existing native loopback fixture; no output audio is played.
+        def __init__(self, rate, channels, mode):
+            assert rate == 16000 and channels == 1 and mode == "audio"
+
+        def encode(self, data, samples):
+            return b"opus::" + data[:4]
+
+    monkeypatch.setitem(sys.modules, "opuslib_next", SimpleNamespace(
+        Encoder=FakeOpusEncoder, APPLICATION_AUDIO="audio",
+    ))
+    # The actual session constructor has no Mac grant until the real policy route responds.
+    monkeypatch.setattr(module, "NativeOmniSession", module.NativeOmniSession.__mro__[1])
+    conn, _ = connection()
+    bridge.connections[conn.device_id] = conn
+    monkeypatch.setattr(bridge, "voice_turn_generation", {conn.device_id: 7}, raising=False)
+    settings.mode = "hardware"
+    settings.voice_vision_tools_enabled = True
+    settings.voice_memory_tools_enabled = False
+    rid = settings.robots[0].id
+    settings.robots[0].persona = persona
+    memory = MemoryStore(tmp_path / "redirect-proof-memory", [rid])
+    runtime = SimpleNamespace(
+        start=AsyncMock(), close=AsyncMock(), coordinator=SimpleNamespace(robot=settings.robot),
+        memory=memory, conversation=SimpleNamespace(_private_memory_generation={rid: 0}),
+    )
+    mac = create_app(settings, runtime=runtime)
+    policy_path = f"/v1/pet/{rid}/omni-context"
+    heard_path = f"/v1/pet/{rid}/omni-heard"
+    token = tokens["DESK_ROBOT_TOOL_TOKEN"]
+    selected_events, alternate_events, policies = [], [], []
+    selected_requests, alternate_requests, selected_heard = [], [], []
+
+    def model_handler(events, requests):
+        async def socket(request):
+            requests.append(str(request.url))
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            async for message in ws:
+                event = json.loads(message.data)
+                events.append(event)
+                if event["type"] == "session.update":
+                    await ws.send_json(healthy_session())
+                if event["type"] == "input_audio_buffer.commit" and mode in {
+                    "direct", "heard_other_origin",
+                }:
+                    await ws.send_json({
+                        "type": "input_audio_buffer.committed", "item_id": "synthetic-heard",
+                        "event": {"turn_id": 0},
+                    })
+                    await ws.send_json({
+                        "type": "conversation.item.input_audio_transcription.completed",
+                        "item_id": "synthetic-heard", "transcript": phrase,
+                    })
+            return ws
+        return socket
+
+    def exact_pcm(events):
+        return any(
+            event["type"] == "input_audio_buffer.append" and base64.b64decode(event["audio"]) == pcm
+            for event in events
+        )
+
+    def heard_result():
+        return web.json_response({
+            "robot_id": rid, "stored": False, "retention_consent_enabled": False,
+            "retained_on_disk": False, "episode_persisted": False,
+            "ephemeral_context_added": True,
+            "source": "model_estimated_xiaozhi_audio_transcription",
+        })
+
+    async def alternate_policy(request):
+        alternate_requests.append(str(request.url))
+        return web.json_response({
+            "robot_id": rid, "instructions": "Foreign synthetic policy", "persona": "Other origin",
+            "model_can_arm_motors": False, "memory_enabled": False,
+            "transcript_memory_enabled": False, "live_transcript_context_enabled": True,
+            "pet_quiet": False, "pet_autonomy_enabled": False, "voice_monitor_ready": True,
+        })
+
+    async def alternate_heard(request):
+        alternate_requests.append((str(request.url), await request.json()))
+        return heard_result()
+
+    alternate = web.Application()
+    alternate.router.add_get("/v1/realtime", model_handler(alternate_events, alternate_requests))
+    alternate.router.add_get(policy_path, alternate_policy)
+    alternate.router.add_post(heard_path, alternate_heard)
+    async with (
+        mac.router.lifespan_context(mac),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=mac), base_url="http://mac-policy",
+                          trust_env=False) as mac_client,
+        TestServer(alternate) as alternate_server,
+    ):
+        selected = web.Application()
+
+        async def policy(request):
+            assert request.headers.get("Authorization") == f"Bearer {token}"
+            if mode in {"policy_other_origin", "policy_same_origin"}:
+                destination = (
+                    str(alternate_server.make_url(policy_path))
+                    if mode == "policy_other_origin" else "/alternate-policy"
+                )
+                raise web.HTTPTemporaryRedirect(location=destination)
+            response = await mac_client.get(policy_path, headers={
+                "Authorization": request.headers["Authorization"],
+                "X-Desk-Robot-Omni-Context": request.headers.get("X-Desk-Robot-Omni-Context", ""),
+            })
+            policies.append(response.status_code)
+            return web.Response(body=response.content, status=response.status_code,
+                                content_type="application/json")
+
+        async def heard(request):
+            assert request.headers.get("Authorization") == f"Bearer {token}"
+            selected_heard.append(await request.json())
+            if mode == "heard_other_origin":
+                raise web.HTTPTemporaryRedirect(location=str(alternate_server.make_url(heard_path)))
+            return heard_result()
+
+        selected.router.add_get(policy_path, policy)
+        selected.router.add_get("/alternate-policy", alternate_policy)
+        selected.router.add_post(heard_path, heard)
+        if mode in {"ws_other_origin", "ws_same_origin"}:
+            async def model_redirect(request):
+                selected_requests.append(str(request.url))
+                destination = (
+                    str(alternate_server.make_url("/v1/realtime?duplex=1"))
+                    if mode == "ws_other_origin" else "/alternate?duplex=1"
+                )
+                raise web.HTTPTemporaryRedirect(location=destination)
+
+            selected.router.add_get("/v1/realtime", model_redirect)
+            selected.router.add_get(
+                "/alternate", model_handler(alternate_events, alternate_requests),
+            )
+        else:
+            selected.router.add_get(
+                "/v1/realtime", model_handler(selected_events, selected_requests),
+            )
+
+        async with TestServer(selected) as selected_server:
+            url = str(selected_server.make_url("/v1/realtime?duplex=1")).replace("http://", "ws://")
+            monkeypatch.setenv(
+                "DESK_ROBOT_COORDINATOR_URL", str(selected_server.make_url("/")).rstrip("/"),
+            )
+            monkeypatch.setenv("DESK_ROBOT_OMNI_ROBOTS", rid)
+            monkeypatch.setenv("DESK_ROBOT_OMNI_URL", url)
+            monkeypatch.setenv("DESK_ROBOT_OMNI_MODEL", "openbmb/MiniCPM-o-4_5")
+            monkeypatch.setenv("DESK_ROBOT_TOOL_TOKEN", token)
+            assert module.route_audio(conn, pcm, True) is True
+            service = module._sessions[conn.device_id]
+            assert not service._mac_context_verified
+            try:
+                async with asyncio.timeout(3):
+                    while (not service.connected and service.last_error is None
+                           and not service.closed):
+                        await asyncio.sleep(.01)
+                if service.connected:
+                    assert module.route_audio(conn, pcm, True) is True
+                    for _ in range(6):
+                        assert module.route_audio(conn, pcm, False) is True
+                    async with asyncio.timeout(2):
+                        while not exact_pcm(selected_events + alternate_events):
+                            await asyncio.sleep(.01)
+                if mode in {"direct", "heard_other_origin"}:
+                    assert service.connected and 200 in policies and selected_requests
+                    assert persona in json.dumps(selected_events) and exact_pcm(selected_events)
+                    async with asyncio.timeout(3):
+                        while not (service.heard_live_delivered or service.heard_memories_dropped):
+                            await asyncio.sleep(.01)
+                    assert len(selected_heard) == 1 and selected_heard[0]["transcript"] == phrase
+                    assert not alternate_requests and not alternate_events, alternate_requests
+                    expected = int(mode == "direct")
+                    assert service.heard_live_delivered == expected
+                    assert service.heard_memories_dropped == 1 - expected
+                else:
+                    assert not alternate_requests and not alternate_events, {
+                        "redirected_requests": alternate_requests,
+                        "redirected_event_types": [event["type"] for event in alternate_events],
+                        "exact_synthetic_pcm_received": exact_pcm(alternate_events),
+                    }
+                    await asyncio.gather(service.started, return_exceptions=True)
+                    assert not service.connected and service.closed
+                    if mode.startswith("ws_"):
+                        assert selected_requests and "Native endpoint redirect refused" in service.last_error
+                    else:
+                        assert not selected_requests and not service._mac_context_verified
+                        assert "Mac permission required" in service.last_error
+            finally:
+                service.fail("Synthetic endpoint proof finished")
+                await asyncio.gather(service.started, return_exceptions=True)
 
 async def test_native_ws_routes_actual_mic_pcm_to_model_and_24k_audio_back_to_head(
     native, monkeypatch,
@@ -1562,6 +1780,9 @@ async def test_earlier_fleet_vad_preserves_newer_peer_reply(native, monkeypatch,
     )
     bridge = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, bridge)
+    from desk_robot import realtime_omni_protocol as wire_protocol
+
+    monkeypatch.setitem(sys.modules, "desk_robot_omni_wire", wire_protocol)
     spec.loader.exec_module(bridge)
     mapping = {f"robot-{i:02}": f"mac-{i:02}" for i in range(1, count + 1)}
     monkeypatch.setenv("DESK_ROBOT_DEVICE_MAP", json.dumps(mapping))
@@ -1996,6 +2217,80 @@ async def test_native_handoff_slow_old_stop_does_not_block_human_fleet_floor(
         await asyncio.gather(handoff, return_exceptions=True)
         module._sessions.clear()
         module._output_owner = None
+
+
+@pytest.mark.parametrize("release", ["silence", "gap", "new_playback", "echo_fault", "mute"])
+async def test_possible_speech_ducks_only_current_native_pcm_until_release(
+    native, monkeypatch, tmp_path, release,
+):
+    """Exercise the actual mic route, native resampler, main frames and padded tail."""
+    from collections import deque
+
+    module, _ = native
+    head, sent = connection()
+    monkeypatch.setenv("DESK_ROBOT_DEVICE_MAP", json.dumps({"robot-01": head.device_id}))
+    monkeypatch.setenv("DESK_ROBOT_OMNI_ROBOTS", "robot-01")
+    bridge = installed_bridge(monkeypatch, tmp_path)
+    bridge.register(head)
+    session = module.NativeOmniSession(
+        head, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+    )
+    module._sessions[head.device_id] = session
+    session.connected = True
+    session.wire.response_id = "r"
+    head.vad = SimpleNamespace(frame_window_threshold=3)
+    head.client_voice_window = deque(maxlen=5)
+    now = [100.]
+    monkeypatch.setattr(module, "continuous_monotonic", lambda: now[0])
+
+    heard, levels = [], []
+    monkeypatch.setitem(sys.modules, "opuslib_next", SimpleNamespace(
+        Encoder=lambda *_: SimpleNamespace(encode=lambda pcm, _: pcm), APPLICATION_AUDIO="audio",
+    ))
+
+    async def state(kind, generation, *, response_id=None):
+        head.client_is_speaking = kind == "start"
+        if kind == "stop":
+            session.closed = True
+        return True
+
+    async def feed(*votes):
+        head.client_voice_window.extend(votes)
+        pcm = bytes([len(heard) + 1]) * 1920
+        assert not await bridge.interrupt_for_normal_voice(head, False)
+        assert module.route_audio(head, pcm, False)
+        heard.append(pcm)
+
+    async def send(packet, generation, *, response_id=None):
+        levels.append(int.from_bytes(packet[:2], "little", signed=True))
+        if len(levels) == 1:
+            await feed(True)
+        elif len(levels) == 2:
+            if release == "silence":
+                await feed(False, False)
+            elif release == "gap":
+                now[0] += 1.0
+            elif release == "new_playback":
+                assert session._begin_head_playback("r", generation)
+            elif release == "echo_fault":
+                head.device_aec_reference_healthy = False
+            else:
+                head.microphone_privacy_muted = True
+        elif len(levels) == 3:
+            head.device_aec_reference_healthy = True
+            head.microphone_privacy_muted = False
+            await feed(False, True)
+        return True
+
+    session._send_device_state = state
+    session._send_device_opus = send
+    session.outgoing.put_nowait(("r", (8000).to_bytes(2, "little") * (1440 * 3 + 480)))
+    session.outgoing.put_nowait(("r", None))
+    await session._play()
+    assert levels == [8000, 2000, 8000, 2000]
+    assert [session.incoming.get_nowait().pcm16k for _ in heard] == heard
+    assert not sent and not head.client_abort and bridge.voice_event_cursor == 0
 
 
 async def test_native_audio_refused_by_mac_speaker_never_sends_stop_or_records_history(
@@ -2495,8 +2790,11 @@ async def test_native_voice_sends_one_video_frame_per_camera_receipt(native):
     service._socket = ModelSocket()
     worker = asyncio.create_task(service._send_mic())
     try:
+        previous_turn_started = service._video_turn_started_us
         service.queue_mic(b"\0" * 3200, True)
-        await asyncio.wait_for(service._camera_wakeup.wait(), timeout=1)
+        async with asyncio.timeout(1):
+            while service._video_turn_started_us <= previous_turn_started:
+                await asyncio.sleep(.001)
         assert service._user_was_talking
         jpeg = b"\xff\xd8" + b"live camera" + b"\xff\xd9"
         service.latest_jpeg = jpeg
@@ -2982,204 +3280,146 @@ async def test_native_proactive_stream_rejects_delayed_and_future_receipts(nativ
 
 
 
-async def test_new_vad_turn_rejects_recent_but_pre_turn_video(native):
-    """A late NDJSON frame from prior silence cannot enter a new human turn."""
+def _native_camera_stream_event(module, jpeg, motion):
+    receipt = module.time.monotonic_ns() // 1000
+    packet = {
+        "robot_id": "robot-01", "source": "proactive", "camera_age_ms": 0,
+        "camera_receipt_us": receipt, "camera_receipt_continuous_us": round(module.continuous_monotonic() * 1_000_000),
+        "motion_ppm": motion, "jpeg_base64": base64.b64encode(jpeg).decode("ascii"),
+        "motor_authorized": False, "charging_authorized": False,
+    }
+    return receipt, (json.dumps(packet) + "\n").encode("ascii")
+
+
+def _native_camera_stream_session(native):
     module, bridge = native
     conn, _ = connection()
     bridge.connections["mac-01"] = conn
-    service = module.NativeOmniSession(
-        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
-        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
-    )
+    service = module.NativeOmniSession(conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+                                        model="openbmb/MiniCPM-o-4_5", token="p" * 32)
+    return module, service
 
-    class ModelSocket:
-        async def send_json(self, packet):
-            assert packet["type"] == "input_audio_buffer.append"
 
-    service._socket = ModelSocket()
-    captured_before_vad = module.time.monotonic_ns() // 1000
-    mic = asyncio.create_task(service._send_mic())
-    video = None
-    try:
-        service.queue_mic(b"\x00" * 3200, True)
-        async with asyncio.timeout(1):
-            while not service._user_was_talking:
-                await asyncio.sleep(.001)
-        assert service._video_turn_started_us > captured_before_vad
-        fresh_receipt = module.time.monotonic_ns() // 1000
-        jpeg = b"\xff\xd8" + b"fresh actual frame" + b"\xff\xd9"
+class _NativeCameraStreamReply:
+    status = 200
+    headers = {"X-Desk-Robot-Id": "robot-01", "Content-Type": "application/x-ndjson"}
+    def __init__(self, chunks):
+        self.content = chunks
+    async def __aenter__(self):
+        return self
+    async def __aexit__(self, *_):
+        return False
 
-        def event(receipt):
-            return (json.dumps({
-                "robot_id": "robot-01", "source": "proactive",
-                "camera_age_ms": 0, "camera_receipt_us": receipt,
-                "motion_ppm": 20000,
-                "jpeg_base64": base64.b64encode(jpeg).decode("ascii"),
-                "motor_authorized": False, "charging_authorized": False,
-            }) + "\n").encode("ascii")
 
-        class Chunks:
-            async def iter_chunked(self, _):
-                payload = event(captured_before_vad) + event(fresh_receipt)
-                yield payload[:17]
-                yield payload[17:]
-                await asyncio.Event().wait()
-
-        class Reply:
-            status = 200
-            headers = {
-                "X-Desk-Robot-Id": "robot-01",
-                "Content-Type": "application/x-ndjson",
-            }
-            content = Chunks()
-            async def __aenter__(self):
-                return self
-            async def __aexit__(self, *_):
-                return False
-
-        class Mac:
-            def get(self, *_args, **_kwargs):
-                return Reply()
-
-        video = asyncio.create_task(service._camera_stream(Mac()))
-        async with asyncio.timeout(1):
-            while service.video_frames_selected < 1:
-                await asyncio.sleep(.001)
-        assert service.video_frames_skipped_stale == 1
-        assert service.latest_jpeg == jpeg
-        assert service._latest_frame_receipt_us == fresh_receipt
-    finally:
-        service.closed = True
-        mic.cancel()
-        if video is not None:
-            video.cancel()
-        await asyncio.gather(
-            *(t for t in (mic, video) if t is not None),
-            return_exceptions=True,
-        )
+class _NativeCameraStreamHttp:
+    def __init__(self, chunks):
+        self.reply = _NativeCameraStreamReply(chunks)
+        self.calls = 0
+    def get(self, address, **kwargs):
+        assert address.endswith("/v1/pet/robot-01/omni-stream")
+        assert kwargs["headers"]["Authorization"] == "Bearer " + "p" * 32
+        self.calls += 1
+        return self.reply
 
 
 async def test_native_camera_selects_keyframe_motion_and_static_refresh(native):
-    """Use the Mac motion estimate; do not decode JPEG again on the server."""
-    module, bridge = native
-    conn, _ = connection()
-    bridge.connections["mac-01"] = conn
-    service = module.NativeOmniSession(
-        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
-        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
-    )
-    service._user_was_talking = True
-    service._video_turn = 1
-    calls = []
+    module, service = _native_camera_stream_session(native)
+    finished = asyncio.Event()
+    receipts = []
+    first = b"\xff\xd8" + b"initial keyframe" + b"\xff\xd9"
+    static = b"\xff\xd8" + b"stationary scene" + b"\xff\xd9"
+    moving = b"\xff\xd8" + b"new moving object" + b"\xff\xd9"
+    refresh = b"\xff\xd8" + b"fresh static scene" + b"\xff\xd9"
 
-    class FrameReply:
-        status = 200
+    class Chunks:
+        async def iter_chunked(self, _):
+            for jpeg, motion in ((first, 0), (static, 0), (moving, 25000)):
+                stamp, payload = _native_camera_stream_event(module, jpeg, motion)
+                receipts.append(stamp)
+                yield payload
+                await asyncio.sleep(.008)
+            yield payload  # Actual identical source receipt; no motion replay.
+            await asyncio.sleep(.97)  # Active stream static refresh threshold is .95s.
+            stamp, payload = _native_camera_stream_event(module, refresh, 0)
+            receipts.append(stamp)
+            yield payload
+            finished.set()
+            await asyncio.Event().wait()
 
-        def __init__(self, index):
-            self.index = index
-            self.headers = {
-                "X-Desk-Robot-Id": "robot-01",
-                "Content-Type": "image/jpeg",
-                "X-Desk-Camera-Age-Ms": "0",
-                "X-Desk-Camera-Receipt-Us": str([501, 502, 503, 503][index]),
-                "X-Desk-Frame-Motion-Ppm": str([0, 0, 25_000, 25_000][index]),
-            }
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_):
-            return False
-
-        async def read(self):
-            return b"\xff\xd8" + bytes([65 + self.index]) * 20 + b"\xff\xd9"
-
-    class MacHTTP:
-        def get(self, *_args, **_kwargs):
-            index = min(len(calls), 3)
-            calls.append(index)
-            return FrameReply(index)
-
-    worker = asyncio.create_task(service._camera(MacHTTP()))
+    mac = _NativeCameraStreamHttp(Chunks())
+    worker = asyncio.create_task(service._camera_stream(mac))
     try:
-        async with asyncio.timeout(2):
-            while service.video_frames_selected < 1:
-                await asyncio.sleep(.001)
-        assert service._latest_frame_receipt_us == 501
-        service._camera_wakeup.set()
-        async with asyncio.timeout(2):
-            while service.video_frames_skipped_static < 1:
-                await asyncio.sleep(.001)
-        assert service._latest_frame_receipt_us == 501
-        service._camera_wakeup.set()
-        async with asyncio.timeout(2):
-            while service.video_frames_selected < 2:
-                await asyncio.sleep(.001)
-        assert service._latest_frame_receipt_us == 503
-        service._camera_wakeup.set()
-        async with asyncio.timeout(2):
-            while service.video_frames_skipped_duplicate < 1:
-                await asyncio.sleep(.001)
-        assert service.video_frames_selected == 2
+        await asyncio.wait_for(finished.wait(), 3)
+        assert service._camera_stream_connected and not service._user_was_talking
+        assert service.video_frames_selected == 3  # initial, motion, static refresh
         assert service.video_frames_skipped_static == 1
         assert service.video_frames_skipped_duplicate == 1
+        assert service.video_frames_skipped_stale == 0
+        assert service.latest_jpeg == refresh
+        assert service._latest_frame_receipt_us == receipts[-1]
+        assert mac.calls == 1
     finally:
         service.closed = True
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
 
 
-async def test_native_camera_rejects_late_jpeg_from_previous_vad_turn(native):
-    module, bridge = native
-    conn, _ = connection()
-    bridge.connections["mac-01"] = conn
-    service = module.NativeOmniSession(
-        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
-        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
-    )
-    service._user_was_talking = True
-    service._video_turn = 10
-    entered, release = asyncio.Event(), asyncio.Event()
+async def test_new_vad_turn_rejects_recent_but_pre_turn_video(native):
+    module, service = _native_camera_stream_session(native)
+    entered, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    observed, captured = [], []
+    old = b"\xff\xd8" + b"old captured receipt" + b"\xff\xd9"
+    fresh = b"\xff\xd8" + b"new current receipt" + b"\xff\xd9"
 
-    class SlowReply:
-        status = 200
-        headers = {
-            "X-Desk-Robot-Id": "robot-01",
-            "Content-Type": "image/jpeg",
-            "X-Desk-Camera-Age-Ms": "0",
-            "X-Desk-Camera-Receipt-Us": "7654321",
-            "X-Desk-Frame-Motion-Ppm": "75000",
-        }
+    class Socket:
+        async def send_json(self, packet):
+            observed.append(packet)
 
-        async def __aenter__(self):
+    class Chunks:
+        async def iter_chunked(self, _):
+            stamp, payload = _native_camera_stream_event(module, old, 25000)
+            captured.append(stamp)
             entered.set()
             await release.wait()
-            return self
+            yield payload
+            stamp, payload = _native_camera_stream_event(module, fresh, 25000)
+            captured.append(stamp)
+            yield payload
+            finished.set()
+            await asyncio.Event().wait()
 
-        async def __aexit__(self, *_):
-            return False
-
-        async def read(self):
-            return b"\xff\xd8" + b"delayed JPEG" + b"\xff\xd9"
-
-    class SlowHTTP:
-        def get(self, *_args, **_kwargs):
-            return SlowReply()
-
-    worker = asyncio.create_task(service._camera(SlowHTTP()))
+    service._socket = Socket()
+    mac = _NativeCameraStreamHttp(Chunks())
+    video = asyncio.create_task(service._camera_stream(mac))
+    mic = asyncio.create_task(service._send_mic())
     try:
-        await asyncio.wait_for(entered.wait(), timeout=1)
-        service._user_was_talking = False
-        service._video_turn += 1
+        await asyncio.wait_for(entered.wait(), 1)
+        assert mac.calls == 1 and not service._user_was_talking
+        service.queue_mic(b"\0" * 3200, True)
+        async with asyncio.timeout(1):
+            while service._video_turn_started_us <= captured[0]:
+                await asyncio.sleep(.001)
+        assert service._user_was_talking and service.latest_jpeg is None
         release.set()
-        await asyncio.sleep(.03)
-        assert service.latest_jpeg is None
-        assert service.video_frames_selected == 0
+        await asyncio.wait_for(finished.wait(), 1)
+        assert service.video_frames_skipped_stale == 1
+        assert service.video_frames_selected == 1
+        assert service.latest_jpeg == fresh
+        assert service._latest_frame_receipt_us == captured[-1]
+        for _ in range(10):
+            service.queue_mic(b"\0" * 3200, True)
+        async with asyncio.timeout(1):
+            while len([e for e in observed if e.get("type") == "input_audio_buffer.append"]) < 11:
+                await asyncio.sleep(.001)
+        frames = [base64.b64decode(e["video_frames"][0]) for e in observed if e.get("video_frames")]
+        assert frames == [fresh]
+        assert service.wire.frames_sent == 1 and mac.calls == 1
     finally:
         release.set()
         service.closed = True
-        worker.cancel()
-        await asyncio.gather(worker, return_exceptions=True)
+        for worker in (video, mic):
+            worker.cancel()
+        await asyncio.gather(video, mic, return_exceptions=True)
 
 
 @pytest.mark.parametrize(("occupied", "parts"), [(10, 2), (11, 2), (12, 2), (0, 13)])
@@ -3849,7 +4089,7 @@ def test_native_compound_speech_dispatches_only_explicit_readonly_tools(
     native, spoken, routes,
 ):
     module, _ = native
-    selected = module.native_readonly_requests(spoken)
+    selected = module.native_readonly_requests_with_capacity(spoken).requests
     assert tuple(route for route, _ in selected) == routes
     assert len(selected) <= 3
     assert all(route not in ("pickup", "stop", "move", "charge") for route in routes)
@@ -3951,7 +4191,7 @@ def test_native_compound_clauses_preserve_multi_object_questions(
     native, spoken, routes, visual_question,
 ):
     module, _ = native
-    requests = module.native_readonly_requests(spoken)
+    requests = module.native_readonly_requests_with_capacity(spoken).requests
     assert tuple(route for route, _ in requests) == routes
     if visual_question is not None:
         assert dict(requests)["look"]["question"] == visual_question
@@ -3961,20 +4201,21 @@ def test_native_long_natural_asr_uses_only_explicit_final_readonly_question(nati
     module, _ = native
     introduction = ("I was working on my robot and noticed some keys. " * 12)
     assert len(introduction) > 280
-    requests = module.native_readonly_requests(
+    batch = module.native_readonly_requests_with_capacity(
         introduction + "Can you look around and check your battery status?"
     )
-    assert [route for route, _ in requests] == ["look", "power-status"]
-    assert requests[0][1]["question"] == "Can you look around"
-    assert module.native_readonly_requests(
+    assert [route for route, _ in batch.requests] == ["look", "power-status"]
+    assert batch.requests[0][1]["question"] == "Can you look around"
+    assert not batch.over_capacity and batch.replacement is None
+    assert module.native_readonly_requests_with_capacity(
         introduction + "Could you drive to the charger?"
-    ) == ()
-    assert module.native_readonly_requests(
+    ).requests == ()
+    assert module.native_readonly_requests_with_capacity(
         "I have been explaining my thoughts without a clear question " * 8
-    ) == ()
-    assert module.native_readonly_requests(
+    ).requests == ()
+    assert module.native_readonly_requests_with_capacity(
         ("A long spoken message. " * 120) + "Look at the desk?"
-    ) == ()  # Over 2400 ASR characters must not enter any tool.
+    ).requests == ()  # Over 2400 ASR characters must not enter any tool.
 
 
 @pytest.mark.parametrize(("spoken", "route"), [
@@ -4255,13 +4496,11 @@ async def test_native_retired_endpoint_cannot_claim_next_turn(endpoint):
 
 
 @pytest.mark.parametrize("endpoint", ["append", "commit"], indirect=True)
-async def test_native_new_onset_while_submitting_audio(endpoint, monkeypatch):
+async def test_native_new_onset_while_submitting_audio(endpoint, monkeypatch, tmp_path):
     session = endpoint.session
-    monkeypatch.delitem(sys.modules, "desk_robot_bridge")
     monkeypatch.setenv("DESK_ROBOT_DEVICE_MAP", json.dumps({"robot-01": session.device}))
-    import desk_robot_bridge as bridge
-
-    bridge.connections[session.device] = session.conn
+    bridge = installed_bridge(monkeypatch, tmp_path)
+    bridge.register(session.conn)
     if endpoint.mode == "commit":
         await endpoint.deliver(endpoint.ack, endpoint.asr)
     for expected in (False, True):
@@ -4281,6 +4520,24 @@ async def test_native_new_onset_while_submitting_audio(endpoint, monkeypatch):
                     dict(endpoint.asr, item_id="b"))
     assert session._heard_queue.qsize() == session._readonly_queue.qsize() == 1
     assert not session.closed and not endpoint.head
+
+
+def test_missing_native_generation_cannot_publish_as_first_turn(native, monkeypatch, tmp_path):
+    module, _ = native
+    conn, _ = connection()
+    monkeypatch.setenv("DESK_ROBOT_DEVICE_MAP", json.dumps({"robot-01": conn.device_id}))
+    bridge = installed_bridge(monkeypatch, tmp_path)
+    bridge.register(conn)
+    session = module.NativeOmniSession(
+        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1", model="fake", token="p" * 32,
+    )
+    session._live_transcript_enabled = True
+    assert session._voice_turn_generation() == 0
+    bridge.voice_turn_generation.clear()
+    session._accept_heard_transcript({"item_id": "lost", "transcript": "A private question"})
+    assert bridge.current_voice_turn_generations() == {}
+    assert session._voice_turn_generation() is None
+    assert session._heard_queue.empty()
 
 
 def test_native_audio_commit_clock_survives_delayed_asr_queue(native):
@@ -4690,6 +4947,20 @@ def test_native_pickup_success_only_answers_for_its_recorded_target(
         "source": "mac_pickup_job", "state": "succeeded", "target": target,
         "unconfirmed_targets": unconfirmed, "physical_grasp_verified": False,
     }]
+
+
+@pytest.mark.parametrize("color", ["red", "blue", "purple", ["red"], None])
+def test_native_pickup_fact_preserves_only_verified_color(native, color):
+    module, _ = native
+    fact = module.native_grounded_fact("latest-pickup", {
+        "kind": "pickup", "available": True, "state": "succeeded",
+        "result": {"target": "key", "color": color},
+    })
+    assert fact["physical_grasp_verified"] is False
+    if color in ("red", "blue"):
+        assert fact["target"] == "key" and fact["color"] == color
+    else:
+        assert fact["target"] == "unknown" and "color" not in fact
 
 
 def test_native_grounded_tool_discards_unbounded_status_and_pickup_strings(native):
@@ -6402,7 +6673,8 @@ async def test_grounded_tool_reply_only_quotes_complete_question(
     request.post = Mock(wraps=request.post)
 
     @asynccontextmanager
-    async def client():
+    async def client(*, trace_configs):
+        assert len(trace_configs) == 1 and trace_configs[0].on_request_redirect
         yield request
         finished.set()
 
@@ -6928,6 +7200,9 @@ async def test_native_asr_camera_and_battery_clauses_are_spoken_together(
             }
 
     class Http:
+        def __init__(self, *, trace_configs):
+            assert len(trace_configs) == 1 and trace_configs[0].on_request_redirect
+
         async def __aenter__(self):
             return self
         async def __aexit__(self, *args):
@@ -6994,6 +7269,9 @@ async def test_new_human_tool_turn_cancels_stalled_old_model_speech_http(
                 raise
 
     class HTTP:
+        def __init__(self, *, trace_configs):
+            assert len(trace_configs) == 1 and trace_configs[0].on_request_redirect
+
         async def __aenter__(self):
             return self
         async def __aexit__(self, *args):
@@ -7165,7 +7443,8 @@ async def test_visual_followup_uses_the_last_sent_grounded_look(
     queued = asyncio.Event()
 
     @asynccontextmanager
-    async def chat():
+    async def chat(*, trace_configs):
+        assert len(trace_configs) == 1 and trace_configs[0].on_request_redirect
         yield make_http("All right.", scene=scene)
         queued.set()
 
@@ -7367,7 +7646,8 @@ async def test_native_worker_freezes_reads_before_preparing_the_only_reply(
             admitted.append(late("scene", "Check your battery"))
 
     @asynccontextmanager
-    async def client():
+    async def client(*, trace_configs):
+        assert len(trace_configs) == 1 and trace_configs[0].on_request_redirect
         admitted.append(late("handoff", "Look at the mug"))
         # A request left in the queue at the collection deadline is also obsolete.
         session._readonly_queue.put_nowait(("power-status", {}, 0, 0))
@@ -7578,6 +7858,9 @@ async def test_native_completed_audio_tool_result_reaches_same_model_audio_queue
             }
 
     class ChatHttp:
+        def __init__(self, *, trace_configs):
+            assert len(trace_configs) == 1 and trace_configs[0].on_request_redirect
+
         async def __aenter__(self):
             return self
         async def __aexit__(self, *args):
@@ -9267,53 +9550,6 @@ async def test_native_asr_live_only_context_does_not_count_as_saved_memory(nativ
         await asyncio.gather(worker, return_exceptions=True)
 
 
-async def test_first_human_camera_wake_does_not_double_fetch_on_esp32(native):
-    """The initial VAD event is consumed before the first Mac camera HTTP."""
-    module, bridge = native
-    conn, _ = connection()
-    bridge.connections["mac-01"] = conn
-    service = module.NativeOmniSession(
-        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
-        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
-    )
-    service._user_was_talking = True
-    service._video_turn = 1
-    service._camera_wakeup.set()
-    calls = []
-    seen = asyncio.Event()
-
-    class CameraReply:
-        status = 503
-        headers = {}
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_):
-            return False
-
-    class CameraHTTP:
-        def get(self, *_args, **_kwargs):
-            calls.append(1)
-            seen.set()
-            return CameraReply()
-
-    worker = asyncio.create_task(service._camera(CameraHTTP()))
-    try:
-        await asyncio.wait_for(seen.wait(), timeout=1)
-        await asyncio.sleep(.04)  # much shorter than the 800ms idle cadence
-        assert len(calls) == 1
-        service._camera_wakeup.set()  # new independent VAD/motion wake
-        async with asyncio.timeout(1):
-            while len(calls) < 2:
-                await asyncio.sleep(.001)
-        assert len(calls) == 2
-    finally:
-        service.closed = True
-        worker.cancel()
-        await asyncio.gather(worker, return_exceptions=True)
-
-
 async def test_fleet_vad_aborts_mac_speaker_before_waiting_on_output_lock(
     native,
 ):
@@ -9628,6 +9864,9 @@ async def test_native_model_crash_reconciles_floor_before_worker_and_socket_clea
             return healthy_session()
 
     class FakeHTTP:
+        def __init__(self, *, trace_configs):
+            assert len(trace_configs) == 1 and trace_configs[0].on_request_redirect
+
         async def __aenter__(self):
             return self
 
@@ -10200,6 +10439,9 @@ async def test_native_model_connection_never_opens_without_current_mac_consent(
     session._load_private_persona = denied
 
     class FakeHTTP:
+        def __init__(self, *, trace_configs):
+            assert len(trace_configs) == 1 and trace_configs[0].on_request_redirect
+
         async def __aenter__(self):
             return self
 
@@ -11897,7 +12139,6 @@ def test_native_four_distinct_readonly_requests_report_cap_without_silent_drop(n
     assert [route for route, _ in selected] == [
         "look", "power-status", "aux-status",
     ]
-    assert module.native_readonly_requests(transcript) == selected
     counted, overflow, _ = module.native_readonly_requests_with_capacity(
         "Check your battery, check the humidity, check your status and count the mugs on my desk"
     )
@@ -11966,8 +12207,6 @@ def test_long_asr_with_prior_distinct_read_does_not_silently_drop_earlier_questi
     )
     assert [route for route, _ in requests] == ["power-status"]
     assert incomplete is True
-    # Older callers still receive the same conservative final-question route.
-    assert module.native_readonly_requests(transcript) == requests
 
     advice = (
         "How do I organize a Python program? " + unrelated_context
@@ -12972,6 +13211,9 @@ async def test_five_pet_interleaved_native_and_legacy_private_turns(native, monk
     )
     bridge = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, bridge)
+    from desk_robot import realtime_omni_protocol as wire_protocol
+
+    monkeypatch.setitem(sys.modules, "desk_robot_omni_wire", wire_protocol)
     spec.loader.exec_module(bridge)
     mapping = {f"robot-{i:02}": f"mac-{i:02}" for i in range(1, 6)}
     monkeypatch.setenv("DESK_ROBOT_DEVICE_MAP", json.dumps(mapping))
@@ -13428,6 +13670,7 @@ def _fleet_read_session(native, identity, device="mac-01"):
     module, bridge = native
     conn, _ = connection()
     conn.session_id, conn.device_id = identity, device
+    bridge.voice_turn_generation.setdefault(device, 0)
     bridge.connections[device] = conn
     session = module.NativeOmniSession(
         conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
@@ -13787,6 +14030,168 @@ def native_sensor_speech(native, monkeypatch):
     return make_session, make_http, clock, prompts
 
 
+async def _play_reminder_receipt(session, native, monkeypatch, outcome):
+    """Advance bridge VAD before the native mic worker learns about the new turn."""
+    module, bridge = native
+    monkeypatch.setitem(sys.modules, "opuslib_next", SimpleNamespace(
+        Encoder=lambda *_: SimpleNamespace(encode=lambda *_: b"opus"), APPLICATION_AUDIO="audio",
+    ))
+    monkeypatch.setattr(module, "remaining_packet_delay", lambda *_: 0)
+    packets = []
+
+    async def send(packet):
+        if isinstance(packet, bytes):
+            kind = "opus"
+        else:
+            message = json.loads(packet)
+            kind = "flush" if message.get("flush") else message["state"]
+        packets.append(kind)
+        if outcome == f"during_{kind}":
+            bridge.voice_turn_generation[session.device] += 1
+
+    monkeypatch.setattr(session.conn.websocket, "send", send)
+    if outcome == "queued_audio":
+        bridge.voice_turn_generation[session.device] += 1
+    drained = _observe_playback_drain(session.outgoing, monkeypatch)
+    player = asyncio.create_task(session._play())
+    try:
+        await asyncio.wait_for(drained.wait(), 3)
+    finally:
+        player.cancel()
+        await asyncio.gather(player, return_exceptions=True)
+    assert module._output_owner is None
+    assert not session._tool_reply_pending and session._tool_speech_turn is None
+    if outcome in ("saved", "clarify"):
+        assert packets == ["start", "opus", "opus", "stop"]
+        assert session.native_tool_audio_sent == 1 and len(session._tool_dialogue) == 1
+    else:
+        assert packets == {
+            "queued_audio": [],
+            "during_start": ["start", "flush"],
+            "during_opus": ["start", "opus", "flush"],
+            "during_stop": ["start", "opus", "opus", "stop", "flush"],
+        }[outcome]
+        assert session.native_tool_audio_sent == 0 and not session._tool_dialogue
+        assert session._tool_audio_response_id is None
+
+
+@pytest.mark.parametrize("outcome", [
+    "clarify", "saved", "false_ack", "late", "mismatch", "invalid", "denied", "queued_turn", "late_model",
+    "dispatch", "queued_audio", "during_start", "during_opus", "during_stop",
+])
+async def test_native_reminder_reply_uses_only_its_own_mac_receipt(
+    native, native_sensor_speech, monkeypatch, outcome,
+):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+
+    module, bridge = native
+    make_session, make_http, _, prompts = native_sensor_speech
+    session = make_session()
+    session._send = AsyncMock()
+    session._live_transcript_enabled = True
+    session._robot_name = "Pip"
+    session._fleet_pet_names = ("Pip", "Bean")
+    session._advance_human_turn()
+    session._last_human_speech_at = module.time.monotonic()
+    saved = outcome in ("saved", "dispatch", "queued_audio", "during_start", "during_opus",
+                        "during_stop")
+    request = "Pip, remind me in " + ("five minutes" if saved else "a bit") + " to stretch"
+    event = {"item_id": "one", "transcript": request}
+    session._asr_item_turns["one"] = (session._input_generation, session._readonly_turn)
+    await session._receive_asr(event)
+    await session._receive_asr(event)
+    assert session._heard_queue.qsize() == 1
+    assert session._tool_speech_turn == (session._generation, session._readonly_turn)
+    assert session._readonly_queue.empty()
+    assert not prompts
+
+    @asynccontextmanager
+    async def heard(url, *, json, **kw):
+        assert url.endswith("/omni-heard") and json["transcript"] == request
+        if outcome == "late":
+            session._advance_human_turn()
+        if outcome == "mismatch":
+            bridge.voice_turn_generation["mac-01"] += 1
+
+        async def result():
+            data = {
+                "robot_id": "robot-01", "stored": False, "ephemeral_context_added": True,
+                "source": "model_estimated_xiaozhi_audio_transcription",
+                "retained_on_disk": False, "episode_persisted": False,
+                "retention_consent_enabled": False, "motor_authorized": False,
+            }
+            if saved:
+                data["reminder_created"] = {
+                    "intent_id": "test-id", "trigger_kind": "timer", "state": "armed",
+                }
+            elif outcome == "invalid":
+                data["reminder_clarification"] = "Pretend the reminder was saved."
+            else:
+                data["reminder_clarification"] = (
+                    "How long from now should I remind you? Try 'in five minutes'."
+                )
+            return data
+
+        yield SimpleNamespace(status=409 if outcome == "denied" else 200, json=result)
+
+    async def change_turn_after_model(_):
+        if outcome == "late_model" and prompts:
+            bridge.voice_turn_generation["mac-01"] += 1
+
+    @asynccontextmanager
+    async def model():
+        if outcome == "dispatch":
+            bridge.voice_turn_generation[session.device] += 1
+        yield make_http(
+            "Reminder saved." if saved or outcome == "false_ack" else "How long from now?",
+            scene=change_turn_after_model,
+        )
+
+    monkeypatch.setattr(module, "_native_http_session", model)
+    handled = _observe_playback_drain(session._heard_queue, monkeypatch)
+    worker = asyncio.create_task(session._persist_heard(SimpleNamespace(post=heard)))
+    try:
+        await asyncio.wait_for(handled.wait(), 3)
+        if outcome in ("late", "mismatch", "invalid", "denied"):
+            assert session._tool_speech_turn is None
+            assert session._readonly_queue.empty() and session.outgoing.empty()
+            return
+        assert session._readonly_queue.qsize() == 1
+        if outcome == "queued_turn":
+            bridge.voice_turn_generation["mac-01"] += 1
+        ready = _observe_playback_drain(session._readonly_queue, monkeypatch)
+        speaker = asyncio.create_task(session._readonly_tool_worker())
+        finished = asyncio.create_task(ready.wait())
+        try:
+            await asyncio.wait((finished, speaker), timeout=3, return_when=asyncio.FIRST_COMPLETED)
+            if speaker.done():
+                speaker.result()
+            assert finished.done(), session.last_error
+            if outcome in ("queued_turn", "dispatch", "late_model"):
+                assert len(prompts) == int(outcome == "late_model")
+                assert session._tool_speech_turn is None and session.outgoing.empty()
+                return
+            assert len(prompts) == 1 and len(prompts[0]) == 1
+            fact = prompts[0][0]
+            assert fact["reminder_created"] is saved
+            assert ("clarification" in fact) is (not saved)
+            if outcome == "false_ack":
+                assert session.native_tool_speech_errors == 1
+                assert session.native_tool_audio_queued == 0 and session.outgoing.empty()
+                assert session._tool_speech_turn is None
+                return
+            assert session.native_tool_audio_queued == 1
+            await _play_reminder_receipt(session, native, monkeypatch, outcome)
+        finally:
+            speaker.cancel()
+            finished.cancel()
+            await asyncio.gather(speaker, finished, return_exceptions=True)
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
 async def test_native_tool_speech_fuel_freshness_and_claim_contract(
     native_sensor_speech, monkeypatch,
 ):
@@ -13937,7 +14342,8 @@ async def test_native_spoken_read_order(
         return {"error": "HTTP 503"}
 
     @asynccontextmanager
-    async def client():
+    async def client(*, trace_configs):
+        assert len(trace_configs) == 1 and trace_configs[0].on_request_redirect
         yield make_http("I cannot verify the reading.")
 
     await _patch_plugins_tools(monkeypatch, read)
@@ -14033,7 +14439,8 @@ async def test_native_battery_at_final_scene_check(
         reply = "The violin was in its case. " + reply
 
     @asynccontextmanager
-    async def client():
+    async def client(*, trace_configs):
+        assert len(trace_configs) == 1 and trace_configs[0].on_request_redirect
         yield make_http(reply, scene=scene)
         finished.set()
 
@@ -14087,7 +14494,7 @@ async def test_native_battery_at_final_scene_check(
     (200, "age_ms", 0, False), (200, "seq", 0, False),
 ])
 async def test_native_pressure_at_prompt(
-    native_sensor_speech, settings, tokens, monkeypatch, age, missing, scene_ms, fresh,
+    native, native_sensor_speech, settings, tokens, monkeypatch, age, missing, scene_ms, fresh,
 ):
     from contextlib import asynccontextmanager
     from unittest.mock import AsyncMock, Mock
@@ -14102,13 +14509,14 @@ async def test_native_pressure_at_prompt(
     from test_multimodal_api import _signed_tool_headers
 
     make_session, make_http, clock, prompts = native_sensor_speech
+    _, bridge = native
+    bridge.voice_turn_generation["mac-01"] = 7
     robot = "robot-01"
     settings.mode = "hardware"
     settings.robots[0].device_id = "mac-01"
     settings.voice_vision_tools_enabled = True
     settings.voice_memory_tools_enabled = settings.voice_transcript_memory_enabled = False
     path = f"/v1/robots/{robot}/aux"
-    signed = _signed_tool_headers(settings, tokens, robot, path, 7, monkeypatch)
     data = sample()
     data["force"]["boot_id"] = data["proximity"]["boot_id"] = 123
     data.update(bmp280=_bmp(seq=0xffffffff, age_ms=age), climate=_climate(seq=0xffffffff))
@@ -14122,7 +14530,9 @@ async def test_native_pressure_at_prompt(
         ),
         multimodal=SimpleNamespace(hub=hub, _turn_epoch={robot: 3}),
         _voice_turn_generations={robot: 7},
-        voice_events=SimpleNamespace(monitor_ready=True, _event_generation=11),
+        voice_events=SimpleNamespace(
+            monitor_ready=True, _event_generation=11, bridge_session_id=bridge.BRIDGE_SESSION_ID,
+        ),
         pet=SimpleNamespace(
             voice_monitor_ready=True, states={robot: SimpleNamespace(enabled=True)},
             is_quiet=lambda _: False,
@@ -14147,7 +14557,11 @@ async def test_native_pressure_at_prompt(
     with TestClient(create_app(settings, runtime=runtime)) as client:
         async def call_aux(_conn, route, _payload):
             assert route == "aux-status"
-            response = client.get(path, headers=signed)
+            response = client.get(path, headers=_signed_tool_headers(
+                settings, tokens, robot, path, session._voice_turn_generation(), monkeypatch,
+                bridge_session_id=runtime.voice_events.bridge_session_id,
+            ))
+            response.raise_for_status()
             assert response.json()["bmp280"] == data["bmp280"]
             clock[:] = [64.010, 64.010]
             return response.json()
@@ -14446,6 +14860,7 @@ async def test_voice_memory_to_model(native, settings, tokens, tmp_path, monkeyp
     module, bridge = native
     conn, _ = connection()
     bridge.connections["mac-01"] = conn
+    bridge.voice_turn_generation["mac-01"] = 7
     session = module.NativeOmniSession(
         conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1", model="fake", token="p" * 32,
     )
@@ -14471,7 +14886,9 @@ async def test_voice_memory_to_model(native, settings, tokens, tmp_path, monkeyp
         coordinator=SimpleNamespace(robot=settings.robot), memory=memory,
         multimodal=SimpleNamespace(hub=CameraFrameHub([rid]), _turn_epoch={rid: 0}),
         _voice_turn_generations={rid: 7},
-        voice_events=SimpleNamespace(monitor_ready=True, _event_generation=0),
+        voice_events=SimpleNamespace(
+            monitor_ready=True, _event_generation=0, bridge_session_id=bridge.BRIDGE_SESSION_ID,
+        ),
         pet=SimpleNamespace(voice_monitor_ready=True),
         conversation=SimpleNamespace(_private_memory_generation={rid: 7}),
         start=AsyncMock(), close=AsyncMock(),
@@ -14484,7 +14901,9 @@ async def test_voice_memory_to_model(native, settings, tokens, tmp_path, monkeyp
             path = f"/v1/pet/{rid}/voice-context"
             params = {"query": payload["question"], "native_recall_turn": native_recall_turn}
             response = client.get(path, params=params, headers=_signed_tool_headers(
-                settings, tokens, rid, path, 7, monkeypatch, params=params,
+                settings, tokens, rid, path, session._voice_turn_generation(), monkeypatch,
+                params=params,
+                bridge_session_id=runtime.voice_events.bridge_session_id,
             ))
             assert old_turn not in response.text and "native_heard_turn" not in response.text
             response.raise_for_status()
@@ -14595,7 +15014,9 @@ async def test_native_recall_excludes_two_late_same_turn_chunks(
         conversation=SimpleNamespace(_private_memory_generation={rid: 0},
                                      _run_tracked_memory_read=read),
         _voice_turn_generations={rid: 7},
-        voice_events=SimpleNamespace(monitor_ready=True, _event_generation=1),
+        voice_events=SimpleNamespace(
+            monitor_ready=True, _event_generation=1, bridge_session_id=bridge.BRIDGE_SESSION_ID,
+        ),
         pet=SimpleNamespace(voice_monitor_ready=True),
         start=noop, close=noop,
     )

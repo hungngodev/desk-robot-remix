@@ -340,7 +340,7 @@ async def test_pickup_body_memory_failure_does_not_strand_touch_or_voice(
         return frame
 
     memory = MemoryStore(tmp_path / "memory", [item.id for item in fleet.robots])
-    original_remember = memory.remember
+    original_remember = memory.remember_observation
     writes = []
 
     def remember(*args, **kwargs):
@@ -350,7 +350,7 @@ async def test_pickup_body_memory_failure_does_not_strand_touch_or_voice(
             raise sqlite3.OperationalError("injected body memory failure")
         return original_remember(*args, **kwargs)
 
-    monkeypatch.setattr(memory, "remember", remember)
+    monkeypatch.setattr(memory, "remember_observation", remember)
     speaker = BlockingSpeaker()
     conversation = Conversation(fleet, SimulatedChat(), speaker, memory=memory)
     stops = []

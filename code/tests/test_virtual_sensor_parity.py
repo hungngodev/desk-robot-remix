@@ -16,6 +16,7 @@ from desk_robot.memory import MemoryStore
 from desk_robot.pet import PetController
 from desk_robot.runtime import Runtime
 from desk_robot.simulator import SimulatedChat, SimulatedSpeaker
+from desk_robot.transport import HeadError
 from desk_robot.virtual_desk import DeskObstacle, VirtualDeskHead, VirtualDeskWorld
 
 PIP = "robot-01"
@@ -334,3 +335,169 @@ async def test_virtual_readings_are_never_physical_motion_or_calibration_evidenc
                 token="t" * 40, side="left", label="near", count=1, interval=0.1,
                 sample_id_start=1, firmware_commit="fixture", mount_id="fixture",
             )
+
+
+@pytest.mark.parametrize("backend", ["desk", "mujoco"])
+async def test_optical_samples_advance_on_conversion_not_read(backend):
+    if backend == "mujoco":
+        pytest.importorskip("mujoco")
+        from desk_robot.desk_lab import LabDesk
+        world = LabDesk()
+    else:
+        world = VirtualDeskWorld()
+    head = VirtualDeskHead(PIP, world)
+    world.step(32)
+    old = await head.optics_status()
+    assert old["provenance_source"] == "virtual"
+    assert old["optics"]["age_ms"] == (32,) * 8
+    assert old["optics"]["valid_mask"] == 255
+    assert await head.optics_status() == old
+    world.step(28)
+    status = await head.status()
+    optics = (await head.optics_status())["optics"]
+    assert optics["age_ms"] == (27,) * 5 + (0,) * 3
+    assert status["ranges"]["age_ms"] == [27] * 5
+    assert status["side_ranges"]["age_ms"] == [0] * 3
+    assert optics["motor_authorized"] is optics["physical_qualified"] is False
+    assert head.commands == []
+
+
+async def test_side_optics_dropouts_are_independent_and_boot_scoped():
+    world = VirtualDeskWorld()
+    head = VirtualDeskHead(PIP, world)
+    world.replay_tof(5, mm=90, signal_97=32, ambient_97=8191)
+    world.replay_tof(6, mm=None)
+    world.replay_tof(7, mm=90, range_status=10)
+    world.step(350)
+    status = await head.status()
+    diag = (await head.optics_status())["optics"]
+    assert diag["present_mask"] == 0xbf and diag["valid_mask"] == 0x3f
+    assert diag["signal_97"][5:7] == (32, 0)
+    assert diag["ambient_97"][5:7] == (8191, 0)
+    assert status["side_ranges"]["valid_mask"] == 1
+    assert status["side_ranges"]["age_ms"] == [350, 0, 350]
+    assert status["safety"]["ready"]
+    world.step(1)
+    assert (await head.status())["side_ranges"]["valid_mask"] == 0
+    assert (await head.optics_status())["optics"]["host_valid_mask"] == 31
+    world.body_boot += 1
+    assert (await head.optics_status())["optics"]["valid_mask"] == 255
+    assert (await head.status())["side_ranges"]["age_ms"] == [0, 0, 0]
+
+
+async def test_stale_floor_stops_at_expiry_even_during_a_long_step():
+    world = VirtualDeskWorld()
+    head = VirtualDeskHead(PIP, world)
+    world.replay_tof(1, mm=35)
+    world.step(150)
+    await head.command("armdrive")
+    await head.command("drive 40 40 180")
+    start = world.x_mm
+    world.step(175)
+    assert not world.armed and not any(world.motor)
+    assert world.x_mm == start  # First step needs more than the remaining 49 ms.
+    status = await head.status()
+    assert status["safety"]["fault"] == "stale_sample"
+    assert status["safety"]["sensor"] == 1
+    assert status["ranges"]["mm"][1] == 35
+    assert status["ranges"]["age_ms"][1] == 325
+    assert status["ranges"]["valid_mask"] == 29
+    world.replay_tof(1, mm=35)
+    assert (await head.optics_status())["optics"]["valid_mask"] == 255
+    with pytest.raises(HeadError, match="safety interlock"):
+        await head.command("armdrive")
+    await head.command("halt")
+    await head.command("disarm")
+    world.reset()
+    await head.command("armdrive")
+
+
+@pytest.mark.parametrize("sample,reason", [
+    ({"mm": None}, "missing_sample"),
+    ({"mm": 125, "range_status": 4}, "invalid_sample"),
+    ({"mm": 125, "signal_97": 31}, "invalid_sample"),
+    ({"mm": 8190}, "invalid_sample"),
+])
+async def test_invalid_front_conversion_denies_an_active_drive(sample, reason):
+    world = VirtualDeskWorld()
+    head = VirtualDeskHead(PIP, world)
+    await head.command("armdrive")
+    await head.command("drive 20 20 100")
+    world.replay_tof(4, **sample)
+    assert not world.armed and not any(world.motor)
+    assert (await head.status())["safety"]["fault"] == reason
+    assert (await head.optics_status())["optics"]["valid_mask"] == 239
+
+
+@pytest.mark.parametrize("lane,mm,reason", [
+    (0, 30, "floor_out_of_range"), (3, 40, "floor_out_of_range"), (4, 30, "front_obstacle"),
+])
+async def test_chip_valid_unsafe_range_stops_and_latches(lane, mm, reason):
+    world = VirtualDeskWorld()
+    head = VirtualDeskHead(PIP, world)
+    await head.command("armdrive")
+    await head.command("drive 40 40 150")
+    world.replay_tof(lane, mm=mm)
+    assert not world.armed and not any(world.motor)
+    status = await head.status()
+    assert status["safety"]["fault"] == reason
+    assert status["safety"]["sensor"] == lane
+    assert status["ranges"]["mm"][lane] == mm
+    assert status["ranges"]["valid_mask"] == 31 ^ (1 << lane)
+    assert (await head.optics_status())["optics"]["valid_mask"] == 255
+    world.step(33)
+    world.replay_tof(lane, mm=35 if lane < 4 else 31)
+    assert (await head.status())["ranges"]["valid_mask"] == 31
+    with pytest.raises(HeadError, match="safety interlock"):
+        await head.command("armdrive")
+
+
+async def test_live_front_obstacle_stops_drive_on_conversion_without_polling():
+    world = VirtualDeskWorld()
+    head = VirtualDeskHead(PIP, world)
+    await head.command("armdrive")
+    await head.command("drive 40 40 150")
+    world.add_obstacle(DeskObstacle("post", world.x_mm + 30, world.y_mm - 5, 10, 10))
+    world.step(32)
+    assert world.armed
+    world.step(1)
+    assert not world.armed and not any(world.motor)
+    status = await head.status()
+    assert status["safety"]["fault"] == "front_obstacle"
+    assert status["ranges"]["valid_mask"] == 15
+    assert (await head.optics_status())["optics"]["valid_mask"] == 255
+
+
+async def test_simple_image_head_reports_no_optical_sensors():
+    from desk_robot.simulator import SimulatedHead
+
+    optics = (await SimulatedHead(PIP).optics_status())["optics"]
+    assert optics["present_mask"] == optics["valid_mask"] == 0
+    assert optics["age_ms"] == (0,) * 8
+
+
+async def test_range_and_age_are_from_same_pose_across_a_wheel_step():
+    world = VirtualDeskWorld(x_mm=300.49)
+    head = VirtualDeskHead(PIP, world)
+    await head.command("armdrive")
+    await head.command("drive 40 40 100")
+    world.step(59)  # Conversion at 33 ms, then first step at 56 ms.
+    assert world.measure_ranges_mm()[0] == 599
+    ranges = (await head.status())["ranges"]
+    assert (ranges["mm"][4], ranges["age_ms"][4]) == (600, 26)
+    world.step(7)
+    assert (await head.status())["ranges"]["mm"][4] == 599
+
+
+async def test_held_conversion_misses_survey_before_it_expires_on_body():
+    from desk_robot.virtual_spatial import _healthy
+
+    world = VirtualDeskWorld()
+    head = VirtualDeskHead(PIP, world)
+    world.replay_tof(4, mm=600)
+    world.step(32)
+    assert _healthy(await head.status(), PIP)
+    world.step(1)
+    body = await head.status()
+    assert body["safety"]["ready"]
+    assert not _healthy(body, PIP)

@@ -33,6 +33,7 @@
       --surface-2: #eef3f9;
       --border: #cfdbe8;
       --text: #102033;
+      --small-label: var(--text);
       --muted: #516478;
       --accent: #0284c7;
       --accent-soft: rgba(2, 132, 199, 0.12);
@@ -53,6 +54,7 @@
     --surface-2: #eef3f9;
     --border: #cfdbe8;
     --text: #102033;
+    --small-label: var(--text);
     --muted: #516478;
     --accent: #0284c7;
     --accent-soft: rgba(2, 132, 199, 0.12);
@@ -114,8 +116,8 @@
     background: var(--surface);
     color: var(--muted);
   }
-  .badge.ok { border-color: var(--ok); color: var(--ok); background: var(--ok-soft); }
-  .badge.warn { border-color: var(--warn); color: var(--warn); background: var(--warn-soft); }
+  .badge.ok { border-color: var(--ok); color: var(--small-label, var(--ok)); background: var(--ok-soft); }
+  .badge.warn { border-color: var(--warn); color: var(--small-label, var(--warn)); background: var(--warn-soft); }
   button.theme-btn {
     cursor: pointer;
     font-family: var(--mono);
@@ -209,7 +211,7 @@
     font-size: 11px;
     text-transform: uppercase;
     letter-spacing: 0.06em;
-    color: var(--accent);
+    color: var(--small-label, var(--accent));
     margin-bottom: 4px;
   }
   .inspector h2 {
@@ -337,7 +339,7 @@
     display: block;
     font-family: var(--mono);
     font-size: 11px;
-    color: var(--accent);
+    color: var(--small-label, var(--accent));
     margin-bottom: 3px;
   }
   .mini-card span { color: var(--muted); }
@@ -534,7 +536,7 @@
 
             <g class="node tone-ok" data-node="tool-recall" tabindex="0" role="button" aria-label="recall tool">
               <rect class="box" x="38" y="278" width="366" height="120"/>
-              <text class="title" x="56" y="302">3. recall(mode=search|read, scope?)</text>
+              <text class="title" x="56" y="302">3. recall(op=search|read, scope?)</text>
               <text class="sub" x="56" y="320">scope: all | memory | spatial (OpenClaw 2-step)</text>
               <text class="sub" x="56" y="336">FTS5 + BM25 + ACT-R Petrov O(1) + spatial map</text>
               <text class="sub" x="56" y="352">search → snippets + intents · read → full records</text>
@@ -967,10 +969,10 @@
     },
     "tool-recall": {
       kicker: "Active Tool 3 / 7 · Read",
-      title: "recall(mode=search|read, scope?)",
+      title: "recall(op=search|read, scope?)",
       body: "OpenClaw 2-step search-then-read retrieval against per-pet SQLite (FTS5 + BM25 + ACT-R Petrov O(1) decay) plus active standing intents and spatial sightings.",
       source: "pet_brain.py::handle_recall · memory.py",
-      contract: "mode='search'|'read' · scope='all'|'memory'|'spatial'",
+      contract: "op='search'|'read' · read requires non-empty event_ids · scope='all'|'memory'|'spatial'",
       safety: "Q21: stays strictly local even on remote endpoints",
       bullets: [
         "Prevents prompt bloat by fetching snippets before full records.",

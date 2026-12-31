@@ -11,7 +11,8 @@ import asyncio
 import json
 import math
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal, TypedDict
 
@@ -19,13 +20,14 @@ from .brain_arbiter import (
     PRIORITY_HUMAN_SPEECH,
     PRIORITY_INITIATIVE,
     PRIORITY_STOP,
-    PRIORITY_TOOL_REPLY,
 )
 from .brain_context import latest_pickup_job, memory_provenance_label
-from .config import is_local_endpoint
+from .config import ModelEndpointConfig, is_local_endpoint
 from .json_strict import is_nonnegative_finite_number
 from .memory import (
     FICTIONAL_MEMORY_KINDS,
+    MemoryStore,
+    ProjectRevisionConflict,
     match_curated_fact,
     voice_recall_local_window,
     voice_recall_scope,
@@ -51,15 +53,6 @@ class ProactiveContextReceipt(TypedDict):
     untrusted_observation_not_instructions: Literal[True]
     data: ProactiveContextData
 
-PROACTIVE_DEFAULT_TOOLS: tuple[str, ...] = ("status", "aux_status")
-PROACTIVE_EXTENDED_TOOLS: tuple[str, ...] = (
-    "status",
-    "aux_status",
-    "memory_recall",
-    "pickup_status",
-    "spatial_recall",
-)
-
 # --- Unified Single-Pet Brain Core Contracts ---
 
 ActiveToolName = Literal[
@@ -83,6 +76,7 @@ PRIVATE_CONTEXT_KEYS: frozenset[str] = frozenset({
     "prior_dialogue",
     "habits",
     "standing_intents",
+    "standing_intent_count",
     "reminders",
     "ideas",
     "preferences",
@@ -100,12 +94,40 @@ PRIVATE_HISTORY_MARKERS: tuple[str, ...] = (
     *sorted(PRIVATE_CONTEXT_KEYS),
 )
 
+TURN_TEXT_LIMIT = 800
+_DIALOGUE_CHAR_BUDGET = 12 * 240
+
+
+def recent_dialogue(
+    history: Sequence[object], *, recalled: set[str] | None = None,
+) -> list[dict[str, str]]:
+    """Keep complete recent messages, evicting the oldest first."""
+    remaining = _DIALOGUE_CHAR_BUDGET
+    entries = []
+    for entry in reversed(history[-12:]):
+        if not isinstance(entry, Mapping) or entry.get("role") not in ("user", "assistant"):
+            continue
+        content = entry.get("content")
+        if not isinstance(content, str) or not content.strip():
+            continue
+        text = content.strip()
+        if len(text) > remaining:
+            break
+        if recalled is not None:
+            recalled.update(entry.get("recalled", ()))
+        entries.append({"role": entry["role"], "content": text})
+        remaining -= len(text)
+    return entries[::-1]
+
+
+PROJECT_EDITS = ("update_project", "pause_project", "retire_project")
+
 TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
     "look": {
         "description": (
             "Find, see or identify an object with a fresh image. "
-            'For example, look for a blue mug with {"focus":"blue mug"}. '
-            "Use view=virtual_desk for simulated objects."
+            "Use view=virtual_desk for simulated objects. Omit focus to survey "
+            "the desk when you have no subject yet."
         ),
         "parameters": {
             "type": "object",
@@ -157,8 +179,8 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
     },
     "recall": {
         "description": (
-            "Two-step local memory lookup: search returns compact snippets, "
-            "standing intents, and sightings; read fetches full episode details."
+            "Two-step local memory lookup: search returns up to three compact episode "
+            "snippets, standing intents, and sightings; read fetches full episode details."
         ),
         "parameters": {
             "type": "object",
@@ -183,7 +205,6 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
                     "maxItems": 10,
                     "description": "Episode IDs to expand for op='read'.",
                 },
-                "limit": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5},
             },
             "additionalProperties": False,
         },
@@ -220,6 +241,9 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
     "remind": {
         "description": (
             "Manage standing reminders (create, update, cancel, or list). "
+            "Use trigger_kind timer for a one-shot reminder. Pass due_at in Unix seconds "
+            "only for timers. Explicit spoken relative delays are resolved locally. "
+            "deadline_at is optional expiry in Unix seconds. "
             "Requires a directed user request."
         ),
         "parameters": {
@@ -232,6 +256,7 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
                 },
                 "intent_id": {"type": ["string", "null"], "maxLength": 96},
                 "trigger_kind": {"type": "string", "maxLength": 64, "default": "observation"},
+                "due_at": {"type": ["number", "null"], "minimum": 0},
                 "trigger_query": {"type": ["string", "null"], "maxLength": 240},
                 "message": {"type": ["string", "null"], "maxLength": 240},
                 "deadline_at": {"type": ["number", "null"], "minimum": 0},
@@ -244,8 +269,12 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
     },
     "idea": {
         "description": (
-            "Save, revisit, or retire a short-lived local idea, or promote/update/"
-            "pause/retire a long-lived project."
+            "Only for a new project use op=promote_project with title, summary and "
+            "next_experiment (idea_id optional). Use update_project, pause_project or "
+            "retire_project with project_id for an existing one. "
+            "To keep a unique virtual sighting, pass the preceding look_call_id on creation "
+            "or on update_project with project_id. From a survey, "
+            "choose one exact selectable_labels entry as observed_label. Use save for ideas."
         ),
         "parameters": {
             "type": "object",
@@ -253,15 +282,12 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
                 "op": {
                     "type": "string",
                     "enum": [
+                        "promote_project",
+                        *PROJECT_EDITS,
                         "save",
                         "revisit",
                         "retire",
-                        "promote_project",
-                        "update_project",
-                        "pause_project",
-                        "retire_project",
                     ],
-                    "default": "save",
                 },
                 "idea_id": {"type": ["string", "null"], "maxLength": 96},
                 "summary": {"type": ["string", "null"], "maxLength": 240},
@@ -276,6 +302,8 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
                 "project_id": {"type": ["string", "null"], "maxLength": 96},
                 "title": {"type": ["string", "null"], "maxLength": 120},
                 "last_verified_step": {"type": ["string", "null"], "maxLength": 240},
+                "look_call_id": {"type": ["string", "null"], "maxLength": 64},
+                "observed_label": {"type": ["string", "null"], "maxLength": 64},
                 "next_experiment": {"type": ["string", "null"], "maxLength": 240},
                 "expected_revision": {"type": ["integer", "null"], "minimum": 0},
             },
@@ -309,6 +337,47 @@ class TurnGeneration:
     priority: int = PRIORITY_INITIATIVE
 
 
+@dataclass(slots=True, eq=False)
+class TargetReference:
+    """One conversational target and the exact event that introduced it."""
+
+    text: str | None
+    source_event_id: str
+    permission: Callable[[], bool] | None = field(default=None, repr=False)
+
+    def permitted(self) -> bool:
+        return self.permission is None or self.permission()
+
+
+@dataclass(frozen=True, slots=True)
+class TimerQuestion:
+    """One local timing question. Only the next generation may answer through remind."""
+
+    task: TargetReference
+    generation: int
+    owner: tuple[int, int, int, ModelEndpointConfig]
+    session_valid: Callable[[], bool] | None
+    asked_at: float
+    asked_continuous_at: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class VoiceSequence:
+    """Producer identity and sequence come from the input adapter, never model arguments."""
+
+    session: str
+    sequence: int
+
+
+@dataclass(frozen=True, slots=True)
+class ReminderCorrection:
+    intent_id: str
+    source_event_id: str
+    next_voice: VoiceSequence
+    offered_at: float
+    continuous_at: float | None
+
+
 @dataclass(frozen=True, slots=True)
 class InteractionTurn:
     """One normalized human, pet, tool, or sensory turn."""
@@ -322,6 +391,7 @@ class InteractionTurn:
     is_directed: bool = False
     source_event_id: str | None = None
     device_session_id: str | None = None
+    voice: VoiceSequence | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -356,6 +426,7 @@ class ToolResult:
     verified_charging: bool = False
     pickup_authorized: bool = False
     status: ToolResultStatus = "observed"
+    project_result: str | None = None
 
 
 def _validate_schema_value(key: str, value: object, spec: Mapping[str, object]) -> None:
@@ -420,6 +491,177 @@ def _require_nonblank(args: Mapping[str, object], key: str, label: str) -> None:
         raise ValueError(f"{label} requires non-empty {key}")
 
 
+def requests_project_creation(arguments: Mapping[str, object]) -> bool:
+    """A project-shaped save needs a project receipt, even when sent as a temporary idea."""
+    op = arguments.get("op", "save")
+    fields = ("project_id", "title", "last_verified_step", "next_experiment", "expected_revision")
+    return op == "promote_project" or (
+        op == "save" and any(arguments.get(key) not in (None, "") for key in fields)
+    )
+
+
+def _project_write(call: ToolCall) -> bool:
+    return call.name == "idea" and (
+        requests_project_creation(call.arguments)
+        or call.arguments.get("op") in PROJECT_EDITS
+    )
+
+
+def _project_effect(call: ToolCall, data: Mapping[str, object]) -> str:
+    args = call.arguments
+    project = data.get("project_id")
+    op = args.get("op")
+    revision = data.get("revision")
+    effects = [k for k in ("created", "updated", "retired") if k in data]
+    if isinstance(project, str) and project.strip() and len(effects) == 1:
+        if op == "promote_project" and type(revision) is int and revision > 0:
+            if data.get("created") is True:
+                if args.get("look_call_id") and (
+                    revision != 1 or data.get("observation_recorded") is not True
+                ):
+                    return "unconfirmed_project_save"
+                return "project_created"
+            if data.get("created") is False:
+                return "project_existing"
+        elif project == args.get("project_id"):
+            if op == "retire_project" and data.get("retired") is True:
+                return "project_retired"
+            expected = args.get("expected_revision")
+            if (op in ("update_project", "pause_project") and data.get("updated") is True
+                    and type(revision) is int and revision > 0
+                    and (expected is None or revision == expected + 1)
+                    and data.get("state") == ("paused" if op == "pause_project" else "active")
+                    and (not args.get("look_call_id") or data.get("observation_recorded") is True)):
+                return "project_updated"
+    return "unconfirmed_project_save"
+
+
+class InvestigationBudget:
+    """Reserve a decision after private research, within the original turn deadline."""
+
+    def __init__(self, rounds: int | None, *, scheduled: bool) -> None:
+        if rounds is not None and (type(rounds) is not int or rounds < 0):
+            raise ValueError("max_tool_rounds must be a non-negative integer")
+        self.read_tools = READ_ONLY_ACTIVE_TOOLS
+        self.reads_left = 3 if scheduled and rounds is None else None
+        self.limit = rounds if rounds is not None else (
+            self.reads_left + 1 if self.reads_left is not None else 2
+        )
+
+    def allows(self, name: str) -> bool:
+        return name not in READ_ONLY_ACTIVE_TOOLS or (
+            self.reads_left != 0 and name in self.read_tools
+        )
+
+    def after_batch(
+        self, count: int, calls: Sequence[ToolCall], receipts: list[dict[str, object]],
+    ) -> bool:
+        if self.reads_left is None:
+            return count < self.limit
+        # An opening expression spends one research slot, leaving room to
+        # observe and save. The next effect still ends the investigation.
+        if count == 1 and len(calls) == 1 and calls[0].name == "express" and receipts[-1]["ok"]:
+            self.reads_left -= 1
+            return True
+        if any(call.name not in READ_ONLY_ACTIVE_TOOLS for call in calls):
+            self.reads_left = None
+            self.limit = 2
+            return count < self.limit
+        self.reads_left = max(0, self.reads_left - len(calls))
+        for row in receipts[-len(calls):]:
+            data = row.get("data")
+            if (row["name"] == "look" and row["ok"] and isinstance(data, Mapping)
+                    and data.get("surveyed_shapes") and data.get("other_views") == []):
+                self.read_tools = self.read_tools - {"look"}
+        if len(calls) == 1 and len(receipts) >= 2:
+            previous, last = receipts[-2:]
+            before, after = previous.get("data"), last.get("data")
+            if (previous["name"] == last["name"] == "look"
+                    and isinstance(before, Mapping) and isinstance(after, Mapping)
+                    and after.get("reason") == "unsupported_label"
+                    and all(before.get(k) == after.get(k) for k in (
+                        "source", "source_epoch", "target", "reason", "scene_labels",
+                    ))):
+                last["advisory"] = "Repeated unsupported query. No new evidence."
+                self.read_tools = self.read_tools - {"look"}
+        return count < self.limit
+
+
+class ProjectWrites:
+    """Keep independent project outcomes until the turn settles."""
+
+    def __init__(self) -> None:
+        self.created: set[str] = set()
+        self.confirmed = 0
+        self.failures: dict[tuple[str, ...], str] = {}
+        self.uncertain = False
+
+    def record(
+        self, calls: Sequence[ToolCall], results: Sequence[ToolResult], generation: int,
+    ) -> None:
+        receipts = {
+            r.call_id: r for r in results
+            if r.name == "idea" and r.error != "duplicate_call_id"
+            and r.turn_generation == generation
+        }
+        previous = set(self.failures)
+        for call in calls:
+            # A refused duplicate cannot borrow the first call's result, even across operations.
+            receipt = receipts.pop(call.call_id, None)
+            if not _project_write(call):
+                continue
+            args = call.arguments
+            if requests_project_creation(args):
+                key = ("create", str(args.get("idea_id") or ""),
+                       str(args.get("title") or "").strip(), repr(args.get("look_call_id")),
+                       repr(args.get("observed_label")))
+            else:
+                # A corrected revision may repair the same edit, never a different field
+                # or value. Keep refused (possibly non-scalar) inputs safe to compare.
+                fields = ("look_call_id", "observed_label", "title", "summary",
+                          "last_verified_step", "next_experiment", "reconsider_at")
+                key = (str(args["op"]), str(args.get("project_id")),
+                       *(repr(args.get(field, ...)) for field in fields))
+            reason = "unconfirmed_project_save"
+            if receipt and receipt.ok:
+                reason = _project_effect(call, receipt.data)
+                if reason == "project_created":
+                    project_id = str(receipt.data["project_id"])
+                    if project_id in self.created:
+                        reason = "project_existing"
+                    self.created.add(project_id)
+            elif receipt and receipt.project_result:
+                reason = receipt.project_result
+            if receipt and receipt.ok and reason in (
+                "project_created", "project_updated", "project_retired",
+            ):
+                self.confirmed += 1
+                if key in previous:
+                    self.failures.pop(key, None)
+            else:
+                self.failures[key] = reason
+                self.uncertain |= reason in ("project_write_failed", "unconfirmed_project_save")
+
+    def verified_summary(self, *, quiet: bool) -> str:
+        if not self.failures:
+            return ""
+        if self.confirmed and any(r != "project_existing" for r in self.failures.values()):
+            if self.confirmed == len(self.failures) == 1:
+                return "I confirmed one project change. I couldn't verify the other."
+            return "I confirmed some project changes, but couldn't verify all of them."
+        if quiet:
+            # Reuse of an existing project needs no interruption.
+            return "" if all(r == "project_existing" for r in self.failures.values()) else (
+                "The requested idea or project action did not complete."
+            )
+        if self.created:
+            return ("One project was created." if len(self.created) == 1
+                    else f"{len(self.created)} projects were created.")
+        if all(reason == "project_existing" for reason in self.failures.values()):
+            return "No new project was created."
+        return "I couldn't verify that the project was saved."
+
+
 def validate_tool_arguments(
     name: ActiveToolName, arguments: Mapping[str, object],
 ) -> dict[str, object]:
@@ -461,13 +703,27 @@ def validate_tool_arguments(
             _require_nonblank(cleaned, "intent_id", f"remind op='{op}'")
     elif name == "idea":
         op = str(cleaned.get("op") if cleaned.get("op") is not None else "save")
+        if cleaned.get("observed_label") is not None:
+            _require_nonblank(cleaned, "observed_label", "idea")
+        if cleaned.get("look_call_id") is not None or cleaned.get("observed_label") is not None:
+            _require_nonblank(cleaned, "look_call_id", "idea")
+            if op == "promote_project":
+                if any(cleaned.get(k) is not None for k in ("project_id", "expected_revision")):
+                    raise ValueError("A new sighting cannot identify an existing project")
+            elif op != "update_project" or type(cleaned.get("expected_revision")) is not int:
+                raise ValueError("A sighting requires creation or a revisioned update")
         if op == "save":
+            if requests_project_creation(cleaned):
+                raise ValueError(
+                    "save is temporary only. Nothing stored. Use promote_project with title "
+                    "for a new project or update_project with project_id."
+                )
             _require_nonblank(cleaned, "summary", "idea op='save'")
         elif op in ("revisit", "retire"):
             _require_nonblank(cleaned, "idea_id", f"idea op='{op}'")
         elif op == "promote_project":
             _require_nonblank(cleaned, "title", "idea op='promote_project'")
-        elif op in ("update_project", "pause_project", "retire_project"):
+        elif op in PROJECT_EDITS:
             _require_nonblank(cleaned, "project_id", f"idea op='{op}'")
     elif name == "approach":
         _require_nonblank(cleaned, "target", "approach")
@@ -508,6 +764,18 @@ class BrainDecision:
     active_target: str | None = None
     turn_generation: int = 0
     tool_results: tuple[dict[str, object], ...] = ()
+    silence_reason: Literal[
+        "model_chose_silence", "private_draft", "empty_model_response", "invalid_speech_response",
+    ] = "model_chose_silence"
+    project_notice: str = ""
+    on_success: Literal["silence", "speak"] | None = None
+
+    def tool_response(self) -> dict[str, object]:
+        """Expose settled feedback separately from speech and original planner receipts."""
+        response: dict[str, object] = {"tool_results": [dict(item) for item in self.tool_results]}
+        if self.project_notice:
+            response["project_notice"] = self.project_notice
+        return response
 
 
 def redact_context_for_endpoint(
@@ -532,11 +800,17 @@ class TurnState:
 
     def __init__(self) -> None:
         self._generation = 0
-        self._active_target: str | None = None
-        self.pending_target: str | None = None
+        self._active_target: TargetReference | None = None
+        self._pending_target: tuple[int, TargetReference] | None = None
+        self._admitted_target: TargetReference | None = None
+        self.timer_question: TimerQuestion | None = None
+        self.reminder_correction: ReminderCorrection | None = None
+        self._initiative_projects: set[str] = set()
+        self._project_sources: set[str] = set()
         self._priority: int = PRIORITY_INITIATIVE
         self._active_turn_priority: int | None = None
         self._active_turn_gen: int = 0
+        self._last_accepted_generation = [0] * (PRIORITY_INITIATIVE + 1)
         self._inflight: dict[str, asyncio.Task[ToolResult]] = {}
 
     @property
@@ -545,7 +819,23 @@ class TurnState:
 
     @property
     def active_target(self) -> str | None:
-        return self._active_target
+        target = self.active_target_reference
+        return target.text if target is not None else None
+
+    @property
+    def active_target_reference(self) -> TargetReference | None:
+        target = self._active_target
+        return target if target is not None and target.permitted() else None
+
+    @property
+    def pending_target(self) -> str | None:
+        target = self.pending_target_reference
+        return target.text if target is not None else None
+
+    @property
+    def pending_target_reference(self) -> TargetReference | None:
+        target = self._pending_target[1] if self._pending_target is not None else None
+        return target if target is not None and target.permitted() else None
 
     @property
     def priority(self) -> int:
@@ -554,29 +844,43 @@ class TurnState:
     def snapshot(self) -> TurnGeneration:
         return TurnGeneration(
             value=self._generation,
-            active_target=self._active_target,
+            active_target=self.active_target,
             priority=self._priority,
+        )
+
+    def superseded_since(self, generation: int, *, priority: int) -> bool:
+        """A later accepted equal/higher-priority edge retires a waiting admission."""
+        return any(
+            accepted > generation
+            for accepted in self._last_accepted_generation[:priority + 1]
         )
 
     def advance(
         self,
         *,
         priority: int,
-        active_target: str | None = None,
+        active_target: TargetReference | None = None,
         preserve_target: bool = True,
     ) -> TurnGeneration:
         """Increment generation, cancel obsolete in-flight calls, optionally keep target."""
         # Initiative cannot spend a human correction left by a signal-only interruption.
         if priority != PRIORITY_INITIATIVE:
-            self.pending_target = None
+            self._pending_target = None
+        self._admitted_target = None
+        self._initiative_projects.clear()
+        self._project_sources.clear()
         self._generation += 1
+        if PRIORITY_STOP <= priority <= PRIORITY_INITIATIVE:
+            self._last_accepted_generation[priority] = self._generation
         self._priority = priority
         self._active_turn_priority = priority
         self._active_turn_gen = self._generation
-        if active_target is not None:
-            self._active_target = active_target
-        elif not preserve_target:
-            self._active_target = None
+        # A lower-priority optional turn must not consume the human context.
+        if priority != PRIORITY_INITIATIVE:
+            if active_target is not None:
+                self._active_target = active_target
+            elif not preserve_target:
+                self._active_target = None
         self.cancel_inflight()
         return self.snapshot()
 
@@ -584,7 +888,7 @@ class TurnState:
         self,
         *,
         priority: int,
-        active_target: str | None = None,
+        active_target: TargetReference | None = None,
         preserve_target: bool = True,
     ) -> TurnGeneration | None:
         """Advance only if no higher-priority turn is currently active."""
@@ -600,36 +904,87 @@ class TurnState:
         """Release the active-turn priority lock once `generation` exits."""
         if self._active_turn_gen == generation:
             if self._priority != PRIORITY_INITIATIVE:
-                self.pending_target = None
+                self._pending_target = None
+            self._admitted_target = None
+            self._initiative_projects.clear()
+            self._project_sources.clear()
             self._active_turn_priority = None
 
-    def set_active_target(self, generation: int, target: str | None) -> None:
-        """Update active target only if `generation` is still current."""
+    def bind_initiative_projects(self, generation: int, project_ids: Sequence[str]) -> None:
+        if self._generation == generation and self._active_turn_priority == PRIORITY_INITIATIVE:
+            self._initiative_projects.update(project_ids)
+
+    def retire_project_context(self, project_id: str) -> None:
+        """An owner edit supersedes initiative planned from the old revision."""
+        if project_id in self._initiative_projects:
+            self.interrupt_for_human()
+
+    def bind_project_sources(self, generation: int, sources: set[str]) -> None:
         if self._generation == generation:
+            self._project_sources.update(sources)
+
+    def retire_project_sources(self, event_ids: Sequence[str]) -> None:
+        if not self._project_sources.isdisjoint(event_ids):
+            self.interrupt_for_human()
+
+    def set_active_target(self, generation: int, target: TargetReference | None) -> None:
+        """Only the current nonoptional turn can commit conversational context."""
+        if self._generation == generation and self._priority != PRIORITY_INITIATIVE:
             self._active_target = target
+            self._pending_target = None
+
+    def set_pending_target(self, generation: int, target: TargetReference) -> None:
+        if self._generation == generation and self._priority != PRIORITY_INITIATIVE:
+            self._pending_target = (generation, target)
+
+    def bind_admitted_target(self, generation: int, target: TargetReference | None) -> None:
+        if self._generation == generation:
+            self._admitted_target = target
+
+    def retire_forgotten_targets(self, event_ids: Sequence[str]) -> None:
+        """Retire the exact target, including a reference held by current planning."""
+        pending = self._pending_target[1] if self._pending_target is not None else None
+        if self.reminder_correction and self.reminder_correction.source_event_id in event_ids:
+            self.reminder_correction = None
+        if self.timer_question and self.timer_question.task.source_event_id in event_ids:
+            self.timer_question = None
+        if (
+            self._admitted_target is not None
+            and self._admitted_target.source_event_id in event_ids
+            and self._pending_target is not None
+            and self._pending_target[0] == self._generation
+        ):
+            # Only the retiring planner's unfinished selection depends on its
+            # admitted target. A parked earlier correction retains its owner.
+            self._pending_target[1].text = None
+        for target in (self._active_target, pending, self._admitted_target):
+            if target is not None and target.source_event_id in event_ids:
+                target.text = None
+        if self._active_target is not None and self._active_target.text is None:
+            self._active_target = None
+        if pending is not None and pending.text is None:
+            self._pending_target = None
+        if self._admitted_target is not None and self._admitted_target.text is None:
+            self._admitted_target = None
+        self.retire_project_sources(event_ids)
 
     def on_stop(self) -> TurnGeneration:
         """PRIORITY_STOP (0): cancel all in-flight work immediately."""
+        self.timer_question = None
+        self.reminder_correction = None
         return self.advance(priority=PRIORITY_STOP, preserve_target=True)
 
     def on_human_speech_onset(self) -> TurnGeneration:
         """PRIORITY_HUMAN_SPEECH (1): cut obsolete audio/tools, preserve active target."""
-        pending = self.pending_target
+        pending = self._pending_target
         onset = self.advance(priority=PRIORITY_HUMAN_SPEECH, preserve_target=True)
-        self.pending_target = pending
+        self._pending_target = pending
         return onset
 
     def interrupt_for_human(self) -> None:
         """Cancel obsolete work without reserving a reply for a signal-only interruption."""
         self.on_human_speech_onset()
         self._active_turn_priority = None
-
-    def on_tool_reply(self, *, active_target: str | None = None) -> TurnGeneration:
-        return self.advance(
-            priority=PRIORITY_TOOL_REPLY,
-            active_target=active_target,
-            preserve_target=True,
-        )
 
     def register_task(self, call_id: str, task: asyncio.Task[ToolResult]) -> None:
         self._inflight[call_id] = task
@@ -724,6 +1079,9 @@ class ActiveToolRegistry:
                 turn_generation=call.turn_generation,
                 ok=False,
                 error=f"invalid_arguments:{exc}"[:160],
+                project_result=(
+                    "project_invalid_arguments" if _project_write(call) else None
+                ),
                 local_only=local_only,
                 status="refused",
             )
@@ -750,6 +1108,15 @@ class ActiveToolRegistry:
             raise
         except Exception as exc:
             err_msg = str(exc)[:160]
+            reason = None
+            if _project_write(call):
+                if isinstance(exc, ProjectRevisionConflict):
+                    reason = exc.reason
+                elif err_msg in {"project_paused", "project_not_found_for_robot",
+                                 "project_empty_update", "project_observation_unavailable"}:
+                    reason = err_msg
+                else:
+                    reason = "project_write_failed"
             err_status: ToolResultStatus = (
                 "canceled" if "superseded" in err_msg else "failed"
             )
@@ -759,10 +1126,17 @@ class ActiveToolRegistry:
                 turn_generation=call.turn_generation,
                 ok=False,
                 error=err_msg,
+                project_result=reason,
                 local_only=local_only,
                 status=err_status,
             )
         data = dict(payload) if isinstance(payload, Mapping) else {}
+        project_result = _project_effect(call, data) if _project_write(call) else None
+        if project_result == "unconfirmed_project_save":
+            return ToolResult(
+                call_id=call.call_id, name=call.name, turn_generation=call.turn_generation,
+                ok=False, error=project_result, project_result=project_result, status="failed",
+            )
         result_status: ToolResultStatus = "observed"
         if call.name == "approach":
             # Navigation proposals NEVER authorize pickup or grasping.
@@ -784,6 +1158,7 @@ class ActiveToolRegistry:
             verified_charging=False,
             pickup_authorized=False,
             status=result_status,
+            project_result=project_result,
         )
 
     async def execute_batch(
@@ -912,26 +1287,6 @@ def _is_hardware(settings: Any) -> bool:
     return getattr(settings, "mode", None) == "hardware"
 
 
-def available_proactive_tools(owner: Any, robot_id: str) -> tuple[str, ...]:
-    """Return currently permitted read-only tools for one proactive pass."""
-    heads = getattr(owner, "heads", None)
-    head = heads.get(robot_id) if isinstance(heads, Mapping) else None
-    tools = [tool for tool in PROACTIVE_DEFAULT_TOOLS if callable(getattr(head, tool, None))]
-    settings = getattr(owner, "settings", None)
-    hw = _is_hardware(settings)
-    if getattr(owner, "memory", None) is not None and (
-        not hw or getattr(settings, "voice_memory_tools_enabled", False) is True
-    ):
-        tools.append("memory_recall")
-    if isinstance(getattr(owner, "coordinator_jobs", None), Mapping):
-        tools.append("pickup_status")
-    if not hw or getattr(settings, "voice_vision_tools_enabled", False) is True:
-        states = getattr(getattr(owner, "spatial", None), "states", None)
-        if isinstance(states, Mapping) and states.get(robot_id) is not None:
-            tools.append("spatial_recall")
-    return tuple(tools)
-
-
 def _bounded_proactive_receipt(
     robot_id: str, source: str, selected: ProactiveContextData,
 ) -> ProactiveContextReceipt:
@@ -1001,10 +1356,11 @@ def _serialize_episode(ep: Any) -> dict[str, object]:
     }
 
 
-async def proactive_memory_recall_receipt(
-    owner: Any, robot_id: str, query_hint: str = "", *, exclude_event_id: str = "",
-) -> ProactiveContextReceipt:
-    """Read curated facts and topical/recent episodes under live consent fences."""
+@asynccontextmanager
+async def recall_memory_read(
+    owner: Any, robot_id: str, *, request_current: Callable[[], bool] | None = None,
+) -> AsyncIterator[tuple[MemoryStore, bool, Callable[..., Awaitable[Any]]]]:
+    """Own one bounded Recall read scope, including exact episode expansion."""
     memory = getattr(owner, "memory", None)
     if memory is None:
         raise RuntimeError("Private memory store unavailable")
@@ -1017,8 +1373,6 @@ async def proactive_memory_recall_receipt(
     share_gen = getattr(settings, "fleet_sharing_consent_generation", 0)
     conversation = owner.conversation
     rev_start = conversation._private_memory_generation.get(robot_id)
-    clean_query = " ".join(query_hint.split())[:240] if isinstance(query_hint, str) else ""
-    clean_exclude = exclude_event_id.strip() if isinstance(exclude_event_id, str) else ""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + 1.5
 
@@ -1027,6 +1381,8 @@ async def proactive_memory_recall_receipt(
     def require_current() -> None:
         if loop.time() >= deadline:
             raise TimeoutError
+        if request_current is not None and not request_current():
+            raise RuntimeError("tool_candidate_superseded")
         if callable(has_pending) and has_pending(robot_id):
             raise RuntimeError("Private memory mutation in progress")
         if (
@@ -1038,30 +1394,47 @@ async def proactive_memory_recall_receipt(
         ):
             raise RuntimeError("Private memory consent or revision changed during read")
 
-    require_current()
+    async def read(fn, *args, **kwargs):
+        require_current()
+        result = await conversation._run_tracked_memory_read(fn, *args, **kwargs)
+        require_current()
+        return result
 
+    require_current()
     # Cancellation retires the caller, not a running SQLite worker. Only the
-    # caller may start the next query, under the original deadline and grants.
-    read = conversation._run_tracked_memory_read
-    speech_scope, time_scope, query = voice_recall_scope(clean_query or None)
-    kwargs = {"own_only": own_only, "limit": 4 if query is None and clean_exclude else 3}
-    if speech_scope is not None:
-        kwargs["speech_scope"] = speech_scope
-    if time_scope is not None:
-        kwargs["since"], kwargs["until"] = voice_recall_local_window(time.time(), time_scope)
+    # current caller may start the next query under the original deadline/grants.
     async with asyncio.timeout_at(deadline):
+        yield memory, own_only, read
+        require_current()
+
+
+async def proactive_memory_recall_receipt(
+    owner: Any, robot_id: str, query_hint: str = "", *, exclude_event_id: str = "",
+    request_current: Callable[[], bool] | None = None,
+) -> ProactiveContextReceipt:
+    """Read curated facts and topical/recent episodes under live consent fences."""
+    settings = getattr(owner, "settings", None)
+    clean_query = " ".join(query_hint.split())[:240] if isinstance(query_hint, str) else ""
+    clean_exclude = exclude_event_id.strip() if isinstance(exclude_event_id, str) else ""
+    async with recall_memory_read(owner, robot_id, request_current=request_current) as (
+        memory, own_only, read,
+    ):
+        speech_scope, time_scope, query = voice_recall_scope(clean_query or None)
+        kwargs = {"own_only": own_only, "limit": 4 if query is None and clean_exclude else 3}
+        if speech_scope is not None:
+            kwargs["speech_scope"] = speech_scope
+        if time_scope is not None:
+            kwargs["since"], kwargs["until"] = voice_recall_local_window(time.time(), time_scope)
         # Curated preferences are not evidence of past speech or a dated event.
         core = []
         if speech_scope is None and time_scope is None:
             core = await read(memory.core_facts, robot_id, limit=24 if query else 6)
-        require_current()
         if query is not None:
             if clean_exclude:
                 kwargs["exclude_event_id"] = clean_exclude
             episodes = await read(memory.search, robot_id, query, **kwargs)
         else:
             episodes = await read(memory.recent, robot_id, **kwargs)
-        require_current()
     if own_only or getattr(settings, "fleet_text_sharing_enabled", False) is not True:
         episodes = [
             ep for ep in episodes
@@ -1206,18 +1579,3 @@ def proactive_spatial_recall_receipt(
     return _bounded_proactive_receipt(
         robot_id, "authenticated_mac_read_only_spatial_recall", {"spatial_recall": payload},
     )
-
-
-async def execute_extended_proactive_tool(
-    owner: Any, robot_id: str, tool: str, *, query_hint: str = "", exclude_event_id: str = "",
-) -> ProactiveContextReceipt:
-    """Execute one non-head proactive read-only context lookup safely."""
-    if tool == "memory_recall":
-        return await proactive_memory_recall_receipt(
-            owner, robot_id, query_hint, exclude_event_id=exclude_event_id,
-        )
-    if tool == "pickup_status":
-        return proactive_pickup_status_receipt(owner, robot_id)
-    if tool == "spatial_recall":
-        return proactive_spatial_recall_receipt(owner, robot_id)
-    raise ValueError("Not an extended proactive read-only tool")

@@ -4,7 +4,7 @@
 
 Hardware records and generated shopping view
 - [First-unit shopping review](hardware/pip-cart.md) with seller links, pack counts, reported stock and missing prices
-- Component allocation & pricing cap: [hardware/full-feature-plan.json](hardware/full-feature-plan.json)
+- Component allocation and delivered target: [hardware/full-feature-plan.json](hardware/full-feature-plan.json)
 - Detailed pin, bus, reset-bias & power wiring: [hardware/wiring.md](hardware/wiring.md)
 - Physical measurement ledger: [records/physical-trials.csv](records/physical-trials.csv)
 - CAD meshes, STL/3MF, renders & topology reviews: `cad/`
@@ -13,7 +13,7 @@ Hardware records and generated shopping view
 
 | Subsystem | Selected hardware | Key interface & constraints |
 | --- | --- | --- |
-| **Head** | Seeed Studio **XIAO ESP32S3 Sense** (8 MB flash / 8 MB PSRAM) | Stock camera; onboard PDM mic (`GPIO42` CLK / `GPIO41` DATA, 16 kHz + ESP-SR AFE/AEC); SSD1306 128×64 OLED (`GPIO5/6` I2C1); MAX98357A I2S (`GPIO4/7/8`, 32 kHz, GAIN provisional floating +9 dB); **Challenge `CS20-02P110-04-1X`** 8 Ω/2 W speaker (differential `SPK+/SPK-`, never GND); UART `TX2/RX1` to body; SD slot empty & **J3 isolated**; isolated external 5 V input. |
+| **Head** | Seeed Studio **XIAO ESP32S3 Sense** (8 MB flash / 8 MB PSRAM) | Stock camera; onboard PDM mic (`GPIO42` CLK / `GPIO41` DATA, 16 kHz + ESP-SR AFE/AEC); SSD1306 128×64 OLED (`GPIO5/6` I2C1); MAX98357A I2S (`GPIO4/7/8`, 32 kHz, GAIN provisional floating +9 dB); **Challenge `CS20-02P110-04-1X`** 8 Ω/2 W speaker (differential `SPK+/SPK-`, never GND); UART `TX2/RX1` to body; SD empty and blocked, verify socket isolation on the actual revision; isolated external 5 V input. |
 | **Body MCU** | **ESP32-WROOM-32** | UART `RX16/TX17` (`115200 8N1`, 3.3 V, `<1904`-byte frames: `kReplyCapacity = 1904`). |
 | **Drivetrain** | 2× **28BYJ-48 + ULN2003** (selected Unit 1) | Left `GPIO13,14,25,26`; Right `GPIO27,32,33,23`. External LOW pulldowns required. `GPIO13/14` overlap JTAG — isolate actuator power during flashing/debug. `DESK_ROBOT_STEPPER_HARDWARE_CUTOFF_QUALIFIED=0` until fail-low rail cutoff is measured. |
 | **Gripper / lift** | 2× **MG90S** positional servos | `GPIO18` lift (LEDC4), `GPIO19` jaw (LEDC5), 50 Hz 16-bit. Fixed head (no neck servo). |
@@ -38,9 +38,9 @@ Hardware records and generated shopping view
 
 - **Battery & protection:** Protected 1S flat LiPo pouch (`<=14 mm`, `>=5 A` continuous PCM; cylindrical `18650` requires `>=22 mm` tray redesign) + **Semitec `103AT-2`** NTC (`10 kΩ @ 25 °C`, `B25/85 = 3435 K`).
 - **Charger:** TI **`BQ24075`** power path with real pack NTC on `TS`. [TI SLUS810N §§8.3, 8.5](https://www.ti.com/lit/ds/symlink/bq24075.pdf) lists 4.5 A maximum recommended discharge, 1.5 A charge and 50 mV typical / 100 mV maximum BAT-to-OUT drop at 1 A, VIN = 0 and VBAT > 3 V. Verify loaded drop and heating on the exact carrier. `MCP73871` and `IP5306` rejected.
-- **5 V rail:** **Pololu `#4082` (`S13V30F5`)** buck-boost (pending low-VIN bench qualification). Generic `XL63070`/`TPS63070` clones rejected.
+- **5 V rail:** **Pololu `#4082` (`S13V30F5`)** buck-boost (pending low-VIN bench qualification). Generic `XL63070`/`TPS63070` clones rejected. The [DC sweep](hardware/wiring.md#mobile-load-and-charge-budget) finds cases above the charger discharge limit and below the converter input minimum. Keep portable power, live charging and actuator release on hold.
 - **Current measurement:** [Body firmware](../code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp) defaults `DESK_ROBOT_PACK_SHUNT_MOHM` to `0` (current conversion disabled). The only enabled value is `5`. [Vishay WSL25125L000FEA18](https://www.lcsc.com/product-detail/C844694.html) is a 5 mΩ resistor candidate. Require a rated INA226 current path, Kelvin sense routing, thermal checks and signed calibration.
-- **Cap & policy:** **$300.00 USD** delivered Unit 1 cap (includes `$13.67` prior Sense spend, dock, and shared station). **No new Adafruit hardware purchases.**
+- **The flexible $300 delivered target** includes the $13.67 Sense payment, dock and shared station. Prefer widely supported parts. Choose the lowest delivered cost among compatible designs and explain any premium. **No new Adafruit hardware purchases.**
 
 ### First-unit shopping
 
@@ -52,17 +52,20 @@ Use the [generated review](hardware/pip-cart.md) for one Pip, its own dock and t
 2. Require a protected pouch drawing, connector rating, real [103AT-2](https://www.semitec-global.com/products/thermistor_at/) pack sensor, BQ24075 carrier schematic, charger interlock, independent fail-low cutoff, fuse and wiring quote. Confirm both independent NC dock seat switches separately from the bumper pair. Check insertion depth, polarity and current on the entire [P1J harness](https://files.trcelectronics.com/datasheets/gst18a.pdf#page=4).
 3. [AOS marks AO3400 obsolete](https://www.aosmd.com/products/mosfets/low-voltage-mosfets-12v-30v/ao3400). Review the suggested AOSS32334C independently before changing the haptic circuit. The dock uses AO3400A. Check the [station LDO](https://7semi.com/7semi-ap7361c-ldo-5v-input-to-fixed-3-3v-output/) at full load. At 5.2 V in, 3.3 V out and 500 mA the nominal loss is 0.95 W.
 4. Verify the included [AS5600 magnets](https://electropeak.com/as5600-12bit-magnetic-encoder-induction-angle-measurement-sensor-module) before pricing replacements. [Radial 8995](https://www.digikey.com/en/products/detail/radial-magnets-inc/8995/5126077) is a 6 × 2.5 mm diametric candidate at $0.40 each if needed. Confirm field, gap, secure retention and mount clearance.
-5. Obtain each seller's delivered total for the local delivery address. As a sensitivity check, applying a 6.25% tax estimate to all new listed goods and adding only [DigiKey's advertised $4.99 ground service](https://www.digikey.com/en/help-support/delivery-information/delivery-time-and-cost) would leave **$0.96** for every other shipment, missing item and unreconciled receipt. Actual taxes, freight, restrictions and fees require checkout evidence.
+5. Compare the [listings](hardware/pip-cart.md#lower-cost-listings-pending-review) against the selected order with freight, tax, battery handling, duties and prior payments counted once. Use the [private quote worksheet](hardware/pip-cart.md). Retain the [SparkFun mux](cad/FUSION_MEASUREMENT_SHEET.md) because the cheaper COM-05-067 listing has conflicting board images and mounting geometry.
+6. Resolve the [battery tray conflict](cad/remixes/one_robot_adapter_kit_README.md#reproducible-prototype-stl-export) before buying the enclosure or printing a chassis. The mounting tabs make the flat tray longer than the reference chassis diagonal. Recheck the complete pack and wiring against the revised assembly.
 
-**Lower-cost listings to compare before changing the build** (2026-12-29, USD before shipping)
+**Assembly details checked 2026-12-29**
 
-| Listing | Potential saving | Check first |
-| --- | ---: | --- |
-| [ElectroPeak ARD-01-052](https://electropeak.com/nano-ch340g-arduino-usb-type-c-interface) at $2.50 | $23.20 | Nano-compatible ATmega328P, 16 MHz and 5 V. Confirm CH340G bootloader, pin mapping, USB-C clearance, backfeed and NEC timing. |
-| [7Semi ES-12170](https://7semi.com/bme688-environmental-sensor-nano-breakout-qwiic/) at $14.86 | $7.13 | Same BME688 sensing role. Confirm I²C address, pull-ups, connector pitch, heater power and mounting. |
-| [RobotShop Interlink 34-00015](https://www.robotshop.com/products/interlink-electronics-circular-fsr-short-34-00015) at $7.30 each | $4.10 per pair | Match both short-tail pads, check termination and compare additional shipping. |
+- Check the reported signal ribbons and scrap first. [DFRobot FIT0030](https://www.dfrobot.com/product-356.html) costs $1.80 for ten 23 cm leads. Reserve eight for [CS1–CS8](https://www.microchip.com/content/dam/mchp/documents/OTH/ProductDocuments/DataSheets/CAP1188.pdf#page=11). Check male pin access on the [0.1-inch breakout](https://electropeak.com/cap1188-capacitive-touch-module). Trim each foil end to fit. One [5 mm strip](https://www.sparkfun.com/copper-tape-conductive-adhesive-5mm-50ft.html) centered on [12 mm polyimide](https://www.lcsc.com/product-detail/C165257.html) leaves 3.5 mm per edge. The [single-roll tier](https://www.lcsc.com/category/1731.html) rounds to $1.06. Quote fabrication and strain relief with the shell. Verify coverage, [untouched capacitance](https://www.microchip.com/content/dam/mchp/documents/OTH/ProductDocuments/DataSheets/CAP1188.pdf#page=14) and adjacent-zone interference after fitting.
+- [Interlink p. 7](https://www.interlinkelectronics.com/downloads/datasheets/fsr-400-series-datasheet.pdf#page=7) lists solder tabs and a 12.7 mm active area for 34-00015. Check both tab assemblies, strain relief and actual force footprints. Choose the [measuring resistors](https://www.interlinkelectronics.com/downloads/integration-guides/fsr-400-series-integration-guide.pdf#page=19) separately for AIN0 and AIN1.
+- [SSH094](https://superstitionhobbies.com/products/ssh094-jst-2pin-male-female-plug-connector) includes both halves at $1.99. It adds a [separate shipment](https://superstitionhobbies.com/pages/shipping-and-billing-policy). Compare one [Pololu #2180](https://www.pololu.com/product/2180) and one [#2181](https://www.pololu.com/product/2181) at $2.95 each. The $3.91 difference can disappear in freight. Use one pair only. Verify contact ratings, polarity, fit and cable run before accepting either.
 
-These three leads could save **$34.43** together before freight. The selected parts remain in the projection until the checks pass. Keep the [Grove PN532](https://www.seeedstudio.com/Grove-NFC.html) for 3.3 V I²C review. [ElectroPeak RFID-01-002](https://electropeak.com/pn532-nfc-rfid-reader-writer) lists 5 V TTL on I²C.
+**Power parts to reject or verify first**
+
+- [BatterySpace's nominal 5 A pouch](https://www.batteryspace.com/custom-polymer-li-ion-battery-3-7v-1050mah-3-9wh-5a-rate-with-thermistor.aspx) lists 24 AWG leads and only 4.5 A for short bursts. Exclude it even if it fits. Require pack and PCM limits, temperature window, contact ratings, lead bend clearance and the complete assembled drawing.
+- For the dock, [0906-3 contacts](https://www.digikey.com/en/products/detail/mill-max-manufacturing-corp/0906-3-15-20-75-14-11-0/1147051) are rated at 2 A per pin. One forward and one return pin carry the same current. The 3 A adapter requires independent limiting before exposed contacts. Check the two 60 gf mid-travel forces together with both [80 gf seat switches](https://www.digikey.com/en/products/detail/aratas-formerly-omron-components/D2F-01L3/368448). Direct simultaneous actuation could require about 2.75 N before friction. Measure leverage, overtravel, worst-case alignment and traction before committing the dock geometry.
+- Keep the [Grove PN532](https://www.seeedstudio.com/Grove-NFC.html) for 3.3 V I²C review. [ElectroPeak RFID-01-002](https://electropeak.com/pn532-nfc-rfid-reader-writer) lists 5 V TTL on I²C.
 
 ## Active PlatformIO environments
 
@@ -76,7 +79,7 @@ These three leads could save **$34.43** together before freight. The selected pa
 
 Goal: replace manual `*_qualified` attestation flags and per-unit C++ constants with one guided setup flow storing versioned installation measurements (while keeping local safety/watchdog enforcement unchanged):
 
-1. **Power & isolation check (actuators disconnected):** verify Sense SD J3 open, isolated 5 V rail, no signal backfeed across head/body UART (`TX/RX/GND` only during dual-USB bench), 3.3 V I2C pullups and bus levels.
+1. **Power & isolation check (actuators disconnected):** check [Sense socket routing and backfeed](hardware/wiring.md#xiao-external-power-and-sense-sd-j3-acceptance) on the actual revision. An open JP3 leaves the v1.0 signal paths connected. Verify isolated 5 V input, UART power sequencing, 3.3 V I2C pullups and bus levels.
 2. **Read-only USB inspect:** run `serial_bench.py --port <PORT> --inspect --samples 10` to verify `MPU6050` `0x68`, all 8 `VL53L0X` presence/validity bits, `MAX17048` SoC/mV, `MCP23017` dock states, bumper continuity, optional-accessory discovery bitmask, and `<1904`-byte status frame.
 3. **Floor/front range calibration (WROOM USB only):** measure real surface limits on matte/black/glossy/transparent desk surfaces with catch tray, then stage & commit NVS (50-byte eFuse-MAC-bound record):
    ```text

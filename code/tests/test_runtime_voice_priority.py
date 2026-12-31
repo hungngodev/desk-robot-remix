@@ -449,7 +449,7 @@ async def test_voice_monitor_outage_reports_native_stop_failure_after_mac_abort(
             events.append(("pet", robot_id))
 
     class Speaker:
-        async def interrupt(self, robot):
+        async def monitor_lost(self, robot):
             raise RuntimeError("XIAO refused STOP")
 
     class Conversation:

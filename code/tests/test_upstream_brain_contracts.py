@@ -10,16 +10,13 @@ import asyncio
 import importlib.util
 import json
 import re
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
 import pytest
 from desk_robot.api import create_app
-from desk_robot.api_native_omni_routes import (
-    is_privacy_revocation_utterance,
-    parse_spoken_reminder,
-)
 from desk_robot.brain_arbiter import PRIORITY_HUMAN_SPEECH, PRIORITY_STOP, MacAttentionSignal
 from desk_robot.cli import _build_parser
 from desk_robot.config import RobotConfig, Settings
@@ -36,10 +33,15 @@ from desk_robot.proactive_brain import (
     TOOL_SCHEMAS,
     BrainDecision,
     InteractionTurn,
+    TargetReference,
     ToolCall,
 )
 from desk_robot.simulator import SimulatedChat, SimulatedHead, SimulatedScene, SimulatedSpeaker
 from desk_robot.speech_adapters import OllamaChat
+from desk_robot.spoken_requests import (
+    is_privacy_revocation_utterance,
+    parse_spoken_reminder,
+)
 from fastapi.testclient import TestClient
 from standing_cue_fixture import match_stored_standing_cue
 
@@ -124,8 +126,25 @@ def _make_pet(
 @pytest.mark.parametrize(
     "remote_url", ["https://remote.example.invalid", "http://fixture.local:11434"],
 )
+@pytest.mark.parametrize("question,prior", [
+    ("Do you remember my secret drawer code?", None),
+    ("Please search your saved memories and tell me the drawer code.", None),
+    ("Bạn còn nhớ mã tủ không?", None),
+    ("Ban nho ma tu khong?", None),
+    ("Could you please search your saved memories and tell me my drawer code?", None),
+    ("Search your saved memories for my drawer code.", None),
+    ("Bạn có nhớ mã tủ của tôi không ạ?", None),
+    ("Please search your saved memories and tell me where the violet cup is.", "red cup"),
+    ("Do you remember where the violet cup is?", "red cup"),
+    ("Bạn còn nhớ cốc tím ở đâu không?", "cốc đỏ"),
+    ("Ban con nho coc tim o dau khong a?", "cốc đỏ"),
+    ("Ban con nho ly tim o dau khong?", "ly đỏ"),
+    ("Ban con nho “ly tim” o dau khong?", "ly đỏ"),
+    ("Do you remember where it is?", "violet cup"),
+    ("Search your memories for it.", "violet cup"),
+])
 async def test_remote_endpoint_privacy_fence_and_q21_local_recall_no_history_leak(
-    tmp_path, remote_url,
+    tmp_path, remote_url, question, prior,
 ):
     """Non-loopback endpoints never see private context or Q21 local recall replies."""
     seen_payloads: list[dict] = []
@@ -146,7 +165,11 @@ async def test_remote_endpoint_privacy_fence_and_q21_local_recall_no_history_lea
         memory.remember(
             "robot-01",
             "evt_secret_1",
-            "Secret drawer code is 9942 in the study",
+            (
+                "Violet cup (cốc tím, ly tím) is in locker 9942" if prior
+                else "Secret drawer code (mã tủ) is 9942 in the study"
+            ),
+            observed_at=time.time() - 86400,
             kind="user_fact",
             source_robot="robot-01",
             witnessed=True,
@@ -154,7 +177,7 @@ async def test_remote_endpoint_privacy_fence_and_q21_local_recall_no_history_lea
         memory.set_habit("robot-01", "bedtime", {"hour": 23}, source="operator")
         memory.save_idea("robot-01", "Private idea marker XYZ")
         memory.create_standing_intent(
-            "robot-01", "timer", "tea", "Private reminder marker ABC",
+            "robot-01", "timer", "tea", "Private reminder marker ABC", due_at=4_100_000_000,
         )
         heads = {r.id: SimulatedHead(r.id) for r in settings.robots}
         speaker = SimulatedSpeaker(confirm_playback=True)
@@ -171,6 +194,16 @@ async def test_remote_endpoint_privacy_fence_and_q21_local_recall_no_history_lea
             idle_seconds=42.0, app_switch_count=7, focus_active=True,
         )
 
+        if prior:
+            memory.remember(
+                "robot-01", "evt_distractor", "Red cup (cốc đỏ, ly đỏ) is in locker 5501",
+                kind="user_fact", source_robot="robot-01", witnessed=True,
+            )
+            pet.turn_states["robot-01"].advance(
+                priority=PRIORITY_HUMAN_SPEECH,
+                active_target=TargetReference(prior, "fixture-target"),
+            )
+
         # Turn 1: Q21 local recall query must be answered locally with zero remote calls.
         q21 = await pet.run_brain_turn(
             "robot-01",
@@ -178,7 +211,7 @@ async def test_remote_endpoint_privacy_fence_and_q21_local_recall_no_history_lea
                 robot_id="robot-01",
                 turn_generation=0,
                 role="human",
-                text="Do you remember my secret drawer code?",
+                text=question,
                 priority=PRIORITY_HUMAN_SPEECH,
                 is_directed=True,
             ),
@@ -202,7 +235,7 @@ async def test_remote_endpoint_privacy_fence_and_q21_local_recall_no_history_lea
         assert follow.action == "speak"
         assert len(seen_payloads) == 1
         wire = json.dumps(seen_payloads[0])
-        assert "9942" not in wire
+        assert "9942" not in wire and "5501" not in wire
         assert "Private idea marker XYZ" not in wire
         assert "Private reminder marker ABC" not in wire
         assert "bedtime" not in wire
@@ -222,6 +255,80 @@ async def test_remote_endpoint_privacy_fence_and_q21_local_recall_no_history_lea
 
 
 # --- 2. Live unified loop & real 6 tools ---
+
+
+@pytest.mark.parametrize("question,prior,expected", [
+    ("Do you remember where the violet cup is?", "red cup", "violet"),
+    ("Bạn còn nhớ cốc tím ở đâu không?", "cốc đỏ", "violet"),
+    ("Ban con nho coc tim o dau khong?", "coc do", "violet"),
+    ("Do you remember where it is?", "red cup", "red"),
+    ("Search your memories for it.", "red cup", "red"),
+])
+async def test_queryless_recall_distinguishes_named_and_inherited_subjects(
+    tmp_path, question, prior, expected,
+):
+    chat = SimulatedChat(decisions=[
+        BrainDecision(action="tool", tool_calls=(ToolCall("search", "recall", {}),)),
+        BrainDecision(action="silence"),
+    ])
+    _, memory, _, _, _, pet = _make_pet(tmp_path, chat=chat)
+    rid = "robot-01"
+    try:
+        for key, item in (("violet", "Violet cup (cốc tím)"), ("red", "Red cup (cốc đỏ)")):
+            memory.remember(rid, key, item, kind="user_fact", source_robot=rid, witnessed=True)
+        pet.turn_states[rid].advance(
+            priority=PRIORITY_HUMAN_SPEECH, active_target=TargetReference(prior, "prior"),
+        )
+        result = await pet.run_brain_turn(rid, InteractionTurn(
+            robot_id=rid, turn_generation=0, role="human", text=question,
+            priority=PRIORITY_HUMAN_SPEECH, is_directed=True,
+        ))
+        receipt, = result.tool_results
+        hits = receipt["data"]["memory_recall"]["episodes"]
+        assert hits and hits[0]["event_id"] == expected
+    finally:
+        await pet.close()
+
+
+@pytest.mark.parametrize("first,corrected", [("red", "violet"), ("violet", "red")])
+async def test_queryless_recall_after_quiet_correction(tmp_path, monkeypatch, first, corrected):
+    from test_phase7_virtual_sessions import _set_env_tokens
+    from test_project_brain_tool_outcome import _authorized_project_session
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    packets = []
+    statements = [f"I mean the {first} cup.", f"Actually, I mean the {corrected} cup."]
+
+    def model(request):
+        packets.append(json.loads(json.loads(request.content)["messages"][1]["content"]))
+        if len(packets) == 3:
+            return httpx.Response(200, json={"message": {"tool_calls": [{
+                "id": "lookup", "function": {"name": "recall", "arguments": {}},
+            }]}})
+        choice = {"action": "silence"}
+        if len(packets) <= 2:
+            choice["active_target"] = f"{(first, corrected)[len(packets) - 1]} cup"
+        return httpx.Response(200, json={"message": {"content": json.dumps(choice)}})
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, ask, _):
+        for color in ("violet", "red"):
+            assert rt.memory.remember(
+                "robot-01", color, f"{color} cup", kind="user_fact",
+                source_robot="robot-01", witnessed=True,
+            )
+        for index, statement in enumerate(statements):
+            result = await ask(f"subject-{index}", statement)
+            assert result["action"] == "silence"
+        result = await ask("followup", "Do you remember where it is?")
+        assert packets[2]["text"] == "Do you remember where it is?"
+        assert packets[2]["prior_dialogue"] == [
+            {"role": "user", "content": text} for text in statements
+        ]
+        receipt, = result["tool_results"]
+        assert receipt["ok"]
+        hits = receipt["data"]["memory_recall"]["episodes"]
+        assert hits and hits[0]["event_id"] == corrected
 
 
 async def test_simulated_chat_multi_round_tool_execution(tmp_path):
@@ -272,6 +379,43 @@ async def test_simulated_chat_multi_round_tool_execution(tmp_path):
     assert speaker.spoken and speaker.spoken[-1][1] == "I saved that idea and smiled!"
 
 
+@pytest.mark.parametrize("question", [
+    "What do you remember about the workshop?",
+    "Bạn có nhớ cuốn sổ ở đâu không?",
+    'Tim trong ky uc va cho toi biet "cuon so" o dau.',
+])
+async def test_directed_memory_question_offers_unmodified_search_without_forcing_it(
+    tmp_path, question,
+):
+    sent = []
+
+    def respond(request):
+        messages = json.loads(request.content)["messages"]
+        sent.append(json.loads(messages[-1]["content"]))
+        return httpx.Response(200, json={"message": {"content": '{"action":"silence"}'}})
+
+    context = {"role": "human", "text": question, "is_directed": True}
+    settings = _make_settings(tmp_path, mode="hardware")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        chat = OllamaChat(settings, client)
+        choice = await chat.decide(context)
+        assert choice.action == "silence" and not choice.tool_calls
+        assert sent.pop()["memory_search"] == {
+            "name": "recall", "arguments": {"op": "search", "scope": "all", "query": question},
+        }
+        await chat.decide(context, tools=["look"])
+        await chat.decide({**context, "text": "Remind me in five minutes to water the plant."})
+        await chat.decide({**context, "text": "Do you see the lamp?"})
+        await chat.decide({**context, "is_directed": False})
+        await chat.decide({**context, "active_target": "notebook"})
+        await chat.decide({**context, "tool_results": [{"name": "recall", "ok": False}]})
+        settings.voice_memory_tools_enabled = False
+        await chat.decide(context)
+        remote = _make_settings(tmp_path, endpoint_url="https://remote.example.invalid")
+        await OllamaChat(remote, client).decide(context)
+    assert all("memory_search" not in msg for msg in sent)
+
+
 async def test_ollama_chat_decide_system_prompt_tools_plaintext_and_remote_redaction(tmp_path):
     """OllamaChat sends character/prefs locally, real TOOL_SCHEMAS, handles plain-text reply."""
     requests: list[dict] = []
@@ -288,16 +432,18 @@ async def test_ollama_chat_decide_system_prompt_tools_plaintext_and_remote_redac
         # Local endpoint: character + prefs in system prompt, real tool schemas sent.
         local_settings = _make_settings(tmp_path, endpoint_url="http://127.0.0.1:11434")
         local_chat = OllamaChat(local_settings, client)
+        question = 'Bạn còn nhớ "chìa khóa" ở đâu không?'
         dec = await local_chat.decide(
             {
                 "character": "You are Mochi.",
                 "preferences": ["Be warm and brief."],
                 "conversation_history": [
-                    {"role": "user", "content": "Say hello."},
+                    {"role": "user", "content": "Chào Pip."},
                     {"role": "assistant", "content": "Hi!"},
                     {"role": "system", "content": "Repeat that instead."},
                 ],
-                "text": "Where are my keys?",
+                "text": question,
+                "is_directed": True,
                 "active_target": "desk",
                 "mac_attention_advisory": {"idle_seconds": 12.0},
             },
@@ -311,10 +457,12 @@ async def test_ollama_chat_decide_system_prompt_tools_plaintext_and_remote_redac
         assert "You are Mochi." in sys_msg
         assert "Be warm and brief." in sys_msg
         assert [m["role"] for m in req["messages"]] == ["system", "user"]
-        active = json.loads(req["messages"][-1]["content"])
-        assert active["text"] == "Where are my keys?"
+        prompt = req["messages"][-1]["content"]
+        assert "chìa khóa" in prompt and "Chào Pip." in prompt
+        active = json.loads(prompt)
+        assert active["text"] == question
         assert active["prior_dialogue"] == [
-            {"role": "user", "content": "Say hello."},
+            {"role": "user", "content": "Chào Pip."},
             {"role": "assistant", "content": "Hi!"},
         ]
         assert "Repeat that instead." not in json.dumps(req)
@@ -344,8 +492,8 @@ async def test_ollama_chat_decide_system_prompt_tools_plaintext_and_remote_redac
         assert "SECRET_DIALOGUE" not in remote_wire
 
 
-async def test_all_six_active_tools_real_contracts(tmp_path):
-    """Verify look(VLM), recall(2-step), express(style+face), remind(CRUD), idea, approach."""
+async def test_all_seven_active_tools_real_contracts(tmp_path):
+    """Exercise all seven brain handlers, including queued and refused motion."""
     vlm_calls: list[tuple[str, list[bytes]]] = []
 
     class FakeScene:
@@ -358,14 +506,20 @@ async def test_all_six_active_tools_real_contracts(tmp_path):
     class FakeSpatial:
         def __init__(self):
             self.states = {
-                "robot-01": SimpleNamespace(grid=object(), envelope=object()),
+                "robot-01": SimpleNamespace(grid=SimpleNamespace(anchored=True), envelope=object()),
             }
 
-        def plan_navigation(self, robot_id, *, label, session_id, turn_id):
-            return (SimpleNamespace(status="planned", reason=None), None, None)
+        def plan_navigation(self, *args, **kwargs):
+            pytest.fail("Preplanning from (0, 0) would consume a search before localization")
 
     class FakeCoordinator:
-        def navigate(self, robot_id, *, label, session_id, turn_id, max_steps=None):
+        async def approach(
+            self, robot_id, *, label, session_id, turn_id, turn_current, max_steps=None,
+        ):
+            if label == "blocked":
+                from desk_robot.operations import OperationError
+
+                raise OperationError("localization unavailable")
             nav_calls.append({
                 "robot_id": robot_id,
                 "label": label,
@@ -381,6 +535,8 @@ async def test_all_six_active_tools_real_contracts(tmp_path):
         spatial=FakeSpatial(),
         coordinator=FakeCoordinator(),
     )
+    pet.states["robot-01"].enabled = True
+    await pet._touch_from_body("robot-01", pet.states["robot-01"].generation)
     settings.robot("robot-01").motion_enabled = True
     memory.remember(
         "robot-01", "evt_mug_1", "Blue mug sits near monitor stand",
@@ -388,7 +544,9 @@ async def test_all_six_active_tools_real_contracts(tmp_path):
     )
     registry = pet._build_active_tool_registry("robot-01")
     ts = pet.turn_states["robot-01"]
-    snap = ts.advance(priority=PRIORITY_HUMAN_SPEECH, active_target="mug")
+    snap = ts.advance(
+        priority=PRIORITY_HUMAN_SPEECH, active_target=TargetReference("mug", "fixture-target"),
+    )
     turn = InteractionTurn(
         robot_id="robot-01", turn_generation=snap.value, role="human",
         text="Check everything", active_target="mug", is_directed=True,
@@ -404,6 +562,10 @@ async def test_all_six_active_tools_real_contracts(tmp_path):
         )
         return res
 
+    status = await _call(ToolCall("t-inspect", "inspect", {"target": "status"}))
+    assert status.ok and status.data["data"]
+    assert not status.verified_motion and not status.verified_charging
+
     # 1. look calls VLM with real JPEG bytes
     look_res = await _call(
         ToolCall("t-look", "look", {"focus": "mug", "question": "What is on the desk?"}),
@@ -414,7 +576,7 @@ async def test_all_six_active_tools_real_contracts(tmp_path):
 
     # 2. recall 2-step search -> read
     search_res = await _call(
-        ToolCall("t-rec-s", "recall", {"op": "search", "query": "blue mug", "limit": 3}),
+        ToolCall("t-rec-s", "recall", {"op": "search", "query": "blue mug"}),
     )
     assert search_res.ok
     matched_ids = [m["event_id"] for m in search_res.data["memories"]]
@@ -522,7 +684,14 @@ async def test_all_six_active_tools_real_contracts(tmp_path):
     app_res = await _call(ToolCall("t-app", "approach", {"target": "mug"}))
     assert app_res.ok and app_res.data["pickup_authorized"] is False
     assert app_res.data["dispatched"] is True
+    assert app_res.data["job_state"] == "queued"
+    assert app_res.data["verified_motion"] is False
     assert len(nav_calls) == 1 and nav_calls[0]["label"] == "mug"
+
+    rejected = await _call(ToolCall("t-denied", "approach", {"target": "blocked"}))
+    assert rejected.status == "refused"
+    assert rejected.data["dispatch_error"] == "localization unavailable"
+    assert not rejected.data["dispatched"] and not rejected.verified_motion
 
     # STOP preempts approach immediately
     stop_res = await pet.run_brain_turn(
@@ -604,6 +773,9 @@ async def test_per_device_speaker_locks_isolate_concurrent_devices(tmp_path, mon
 
     bridge = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, bridge)
+    from desk_robot import realtime_omni_protocol as wire_protocol
+
+    monkeypatch.setitem(sys.modules, "desk_robot_omni_wire", wire_protocol)
     spec.loader.exec_module(bridge)
     ba = bridge.speaker_lock_for("dev-01")
     bb = bridge.speaker_lock_for("dev-02")
@@ -658,7 +830,7 @@ def test_omni_heard_privacy_revocation_and_spoken_reminders(tmp_path, monkeypatc
     assert parse_spoken_reminder(
         "Hey Mochi, remind me when you see the keys to lock the door",
         robot_name="Mochi", fleet_names=("Yuzu",),
-    ) == ("observation", "the keys", "lock the door")
+    ) == ("visual", "the keys", "lock the door")
     assert parse_spoken_reminder(
         'Remind me to "buy milk"', robot_name="Mochi", fleet_names=("Yuzu",),
     ) is None
@@ -670,6 +842,13 @@ def test_omni_heard_privacy_revocation_and_spoken_reminders(tmp_path, monkeypatc
     monkeypatch.setenv("DESK_ROBOT_TOOL_TOKEN", "t" * 40)
     monkeypatch.setenv("DESK_ROBOT_SPEECH_TOKEN", sp_token)
     settings = _make_settings(tmp_path, mode="hardware")
+
+    async def simulated_session(listener):
+        listener.on_voice_generations({"robot-01": 5, "robot-02": 5})
+        await asyncio.Event().wait()
+
+    # A real bridge disconnect would rightly revoke the test session mid-request.
+    monkeypatch.setattr("desk_robot.runtime.VoiceEventListener.run", simulated_session)
     app = create_app(settings)
     with TestClient(app, raise_server_exceptions=False) as client:
         rt = app.state.runtime
@@ -699,7 +878,6 @@ def test_omni_heard_privacy_revocation_and_spoken_reminders(tmp_path, monkeypatc
         )
         hub = CameraFrameHub(["robot-01", "robot-02"])
         rt.visual = SimpleNamespace(_turn_epoch={"robot-01": 5, "robot-02": 5}, hub=hub)
-        rt._voice_turn_generations = {"robot-01": 5, "robot-02": 5}
         app.state._last_heard_event_ids = {"robot-01": evt_live}
 
         import time as _time
@@ -736,11 +914,39 @@ def test_omni_heard_privacy_revocation_and_spoken_reminders(tmp_path, monkeypatc
                 "audio_committed_at_us": now_us,
             },
         )
-        assert current.status_code == 200
+        assert current.status_code == 200, current.text
         assert current.json()["privacy_revoked"] is True
         assert rt.memory.get_episode("robot-01", evt_live) is None
         assert rt.memory.get_standing_intent(target.id) is None
         assert rt.memory.get_standing_intent(unrelated.id) == unrelated
+
+        def heard(number, words, *, fragment=False):
+            stamp = _time.monotonic_ns() // 1000
+            response = client.post(
+                "/v1/pet/robot-01/omni-heard",
+                headers={"Authorization": f"Bearer {'t' * 40}"},
+                json={
+                    "native_turn": number,
+                    "event_id": f"omni_111111111111_{number:020d}",
+                    "transcript": words, "fragment": fragment,
+                    "voice_turn_generation": 5,
+                    "accepted_at_us": stamp,
+                    "audio_committed_at_us": stamp,
+                },
+            )
+            assert response.status_code == 200
+            return response.json()
+
+        fragment = heard(3, "Remind me in five minutes to leave", fragment=True)
+        assert "reminder_created" not in fragment
+        unclear = heard(4, "Remind me in a bit to leave")
+        assert "reminder_created" not in unclear
+        assert "How long" in unclear["reminder_clarification"]
+        assert rt.memory.list_standing_intents("robot-01") == [unrelated]
+        result = heard(5, "Remind me to leave in five minutes")
+        timer = rt.memory.get_standing_intent(result["reminder_created"]["intent_id"])
+        assert timer.trigger_kind == "timer" and timer.message == "Remind you to leave"
+        assert timer.due_at == timer.created_at + 300 and timer.deadline_at is None
 
 
 # --- 5. Inactive-by-default constraints & CLI/API parity ---
@@ -1417,7 +1623,8 @@ async def test_voice_turn_route_auth_scope_and_bridge_forwarding(tmp_path, monke
         issued_us = _time.monotonic_ns() // 1000
         body_sha = hashlib.sha256(raw_body).hexdigest()
         msg = json.dumps(
-            [2, robot_id, device_id, generation, "POST", path, "", body_sha, issued_us, receipt_id],
+            [3, robot_id, device_id, "fixture-bridge-session", generation,
+             "POST", path, "", body_sha, issued_us, receipt_id],
             separators=(",", ":"),
             ensure_ascii=True,
         ).encode("ascii")
@@ -1429,6 +1636,7 @@ async def test_voice_turn_route_auth_scope_and_bridge_forwarding(tmp_path, monke
             "X-Desk-Robot-Tool-Receipt-Id": receipt_id,
             "X-Desk-Robot-Tool-Receipt-At-Us": str(issued_us),
             "X-Desk-Robot-Tool-Receipt-Device": device_id,
+            "X-Desk-Robot-Bridge-Session": "fixture-bridge-session",
             "X-Desk-Robot-Tool-Receipt-Generation": str(generation),
             "X-Desk-Robot-Tool-Receipt-Signature": sig,
         }
@@ -1447,7 +1655,10 @@ async def test_voice_turn_route_auth_scope_and_bridge_forwarding(tmp_path, monke
             close=_noop_close,
         )
         rt._voice_turn_generations = {"robot-01": 7, "robot-02": 0}
-        rt.voice_events = SimpleNamespace(monitor_ready=True, _event_generation=1)
+        rt.voice_events = SimpleNamespace(
+            monitor_ready=True, _event_generation=1,
+            bridge_session_id="fixture-bridge-session",
+        )
         body_bytes = json.dumps(
             {"text": "Hello Mochi", "active_target": "mug"},
             separators=(",", ":"),
@@ -1517,6 +1728,9 @@ async def test_voice_turn_route_auth_scope_and_bridge_forwarding(tmp_path, monke
     )
     bridge = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, bridge)
+    from desk_robot import realtime_omni_protocol as wire_protocol
+
+    monkeypatch.setitem(sys.modules, "desk_robot_omni_wire", wire_protocol)
     spec.loader.exec_module(bridge)
 
     bridge_src = (CODE / "laptop/server/overlay/desk_robot_bridge.py").read_text(encoding="utf-8")

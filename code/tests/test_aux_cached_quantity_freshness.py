@@ -6,6 +6,7 @@ import time
 
 import httpx
 import pytest
+from desk_robot import multimodal
 from desk_robot.api import create_app
 from desk_robot.runtime import Runtime
 from desk_robot.simulator import SimulatedScene, SimulationVision
@@ -113,6 +114,20 @@ async def test_same_admitted_aux_hub_row_reprojects_at_each_real_proactive_round
     cached = []
     cues = []
     voice_polls = []
+    elapsed = 0.0
+    project = multimodal.project_current_aux_quantities
+
+    def project_at_round(receipt, *, now, now_continuous, omit):
+        # Advance only the cached sample's clocks. Leave voice, HTTP and asyncio live.
+        if cached:
+            (rec,) = cached
+            assert receipt["received_at"] == rec["received_at"]
+            assert receipt["received_continuous_at"] == rec["received_continuous_at"]
+            now = rec["received_at"] + elapsed
+            now_continuous = rec["received_continuous_at"] + elapsed
+        return project(receipt, now=now, now_continuous=now_continuous, omit=omit)
+
+    monkeypatch.setattr(multimodal, "project_current_aux_quantities", project_at_round)
 
     def voice_service(request):
         assert request.headers.get("Authorization") == "Bearer " + "s" * 40
@@ -146,6 +161,7 @@ async def test_same_admitted_aux_hub_row_reprojects_at_each_real_proactive_round
         )
 
     async def model(request):
+        nonlocal elapsed
         assert request.url.path == "/api/chat"
         ctx = json.loads(json.loads(request.content)["messages"][-1]["content"])
         rows = ctx.get("tool_results", [])
@@ -158,9 +174,7 @@ async def test_same_admitted_aux_hub_row_reprojects_at_each_real_proactive_round
             return _answer("silence")
         assert ctx["role"] == "observation" and "whistle" in ctx["text"]
         (rec,) = cached
-        elapsed = rt.pet._observation_age_s(rec["received_at"], rec["received_continuous_at"])
-        assert elapsed is not None
-        age = rec.get("climate_age_s", 0.05) + elapsed
+        age = rec["climate_age_s"] + elapsed
         native = (
             (
                 await user.get(
@@ -180,16 +194,14 @@ async def test_same_admitted_aux_hub_row_reprojects_at_each_real_proactive_round
             for row in native["current_interaction_timeline"]
             if row.get("channel") == "tool" and row.get("kind") == "sensor_telemetry"
         ]
+        assert len(current_rows) == (1 if age < 1.0 else 0)
         for row in current_rows:
             assert row["source_at"] == rec["received_at"]
         cues.append((age, ctx.get("interaction_cues", ""), native["model_context"]))
-        if len(cues) == 1:
-            await asyncio.sleep(0.55)
-            return _inspect_response("later-status-1", "status")
-        if len(cues) == 2:
-            assert rows[0]["ok"]
-            await asyncio.sleep(0.55)
-            return _inspect_response("later-status-2", "status")
+        if len(cues) < 3:
+            assert len(rows) == len(cues) - 1 and all(row["ok"] for row in rows)
+            elapsed += 0.55
+            return _inspect_response(f"later-status-{len(cues)}", "status")
         assert len(rows) == 2 and all(row["ok"] for row in rows)
         return _answer("silence")
 

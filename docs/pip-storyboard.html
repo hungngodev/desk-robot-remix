@@ -44,7 +44,7 @@ footer button{padding:6px 14px}
 <button aria-pressed="true">01 &nbsp; The idea</button><button aria-pressed="false">02 &nbsp; The interruption</button><button aria-pressed="false">03 &nbsp; Next morning</button><button aria-pressed="false">04 &nbsp; A week later</button></div>
 <section class="stage">
 <div class="art">
-<svg viewBox="0 0 320 228" aria-label="Pip looking at three colored desk objects" role="img">
+<svg viewBox="0 0 320 228" id="illustration" aria-label="Pip" role="img">
 <ellipse cx="157" cy="186" rx="142" ry="26" fill="#0b1a24"/>
 <rect x="92" y="91" width="133" height="79" rx="34" fill="#c9e2dc"/>
 <rect x="85" y="145" width="46" height="35" rx="12" fill="#466273"/>
@@ -89,7 +89,9 @@ function draw(){
  el('keep').textContent=variants[m][v];el('test').textContent=test;
  el('eyes').setAttribute('transform',['translate(11 9)','translate(-6 -5)','translate(-15 8)','translate(8 4)'][m]);
  el('face').setAttribute('transform','rotate('+[5,0,-6,4][m]+' 158 80)');
- el('objects').setAttribute('opacity',m===1?'0':'1');
+ const putAway=m===1;
+ el('objects').setAttribute('opacity',putAway?'0':'1');
+ el('illustration').setAttribute('aria-label',putAway?'Pip beside an empty desk':'Pip looking at three colored desk objects');
  buttons('time').forEach((b,i)=>b.setAttribute('aria-pressed',i===m));
  buttons('choices').forEach((b,i)=>b.setAttribute('aria-pressed',i===v));
  el('next').textContent=m===3?'First moment ↺':'Next moment →';

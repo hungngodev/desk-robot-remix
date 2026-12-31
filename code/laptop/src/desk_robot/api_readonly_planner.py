@@ -17,6 +17,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from .async_tool_scheduler import validate_readonly_observation_plan
+from .brain_arbiter import BATTERY_CUE, battery_requested, explicitly_requested, request_clauses
 from .brain_context import (
     compose_brain_context,
     host_stop_timeline,
@@ -52,49 +53,6 @@ def _recall_only(utterance: str) -> bool:
             " and can you ", " and could you ", " and look",
             " and what ", " and check", " also ", " then ",
         ))
-    )
-
-
-def _request_clauses(utterance: str) -> tuple[list[str], list[bool]]:
-    clauses = [
-        piece.strip() for piece in re.split(
-            r",|\b(?:and|then|also)\b", utterance
-        ) if piece.strip()
-    ]
-    request_intro = re.compile(
-        r"^(?:(?:hey [a-z]+[, ]+|please )*)"
-        r"(?:what|where|how|can|could|would|do|does|did|is|are|"
-        r"check|show|tell me|report|read|inspect|look|give me)\b"
-    )
-    recall_intro = re.compile(
-        r"^(?:what did (?:i|we|you) (?:say|tell|talk|discuss)|"
-        r"what do you remember|do you remember|can you recall|"
-        r"tell me what (?:i|we|you) (?:said|told)|remind me)\b"
-    )
-    is_request = [
-        bool(request_intro.match(piece) and not recall_intro.match(piece))
-        for piece in clauses
-    ]
-    return clauses, is_request
-
-
-_BATTERY_CUE = re.compile(
-    r"\b(?:battery|charge level|power level|cell voltage)\b"
-)
-
-
-def _battery_requested(clauses: list[str], is_request: list[bool]) -> bool:
-    # A noun in a casual statement is not permission for a model-selected
-    # fuel-gauge read. Permit a question/imperative about a battery, plus
-    # a short coordinated noun phrase ("inspect the desk and battery").
-    # Never turn a historical recall question about a battery into a
-    # request for its CURRENT WROOM battery telemetry.
-    return _explicitly_requested(
-        clauses, is_request, _BATTERY_CUE, re.compile(
-            r"^(?:(?:my|your|the|a|this) )?"
-            r"(?:battery(?: level| status| charge| percentage| percent)?|"
-            r"charge level|power level|cell voltage)\??$"
-        ),
     )
 
 
@@ -199,20 +157,8 @@ def _visual_requested(utterance: str) -> bool:
     return visual_question
 
 
-def _explicitly_requested(
-    clauses: list[str], is_request: list[bool], cue: re.Pattern[str],
-    elliptical: re.Pattern[str],
-) -> bool:
-    return any(
-        bool(is_request[i] and cue.search(piece))
-        or bool(i > 0 and any(is_request[:i])
-                and elliptical.fullmatch(piece))
-        for i, piece in enumerate(clauses)
-    )
-
-
 def _status_requested(clauses: list[str], is_request: list[bool]) -> bool:
-    return _explicitly_requested(
+    return explicitly_requested(
         clauses, is_request,
         re.compile(
             r"\b(?:safety|fault|health|are your sensors working|are you armed|"
@@ -228,13 +174,13 @@ def _status_requested(clauses: list[str], is_request: list[bool]) -> bool:
         # generic word 'status' is not a second body safety request
         # when it modifies battery in the SAME clause.
         is_request[i] and re.search(r"\bstatus\b", piece)
-        and _BATTERY_CUE.search(piece) is None
+        and BATTERY_CUE.search(piece) is None
         for i, piece in enumerate(clauses)
     )
 
 
 def _aux_requested(clauses: list[str], is_request: list[bool]) -> bool:
-    return _explicitly_requested(
+    return explicitly_requested(
         clauses, is_request,
         re.compile(
             r"\b(?:sensors?|temperature|humidity|pressure|climate|proximity|nfc|"
@@ -289,9 +235,9 @@ def _interaction_requested(clauses: list[str]) -> bool:
 def _request_intents(transcript: str) -> tuple[bool, dict[str, bool]]:
     """Classify explicit requests, independently of model output or live authority."""
     utterance = transcript.casefold().strip(" ?!.")
-    clauses, is_request = _request_clauses(utterance)
+    clauses, is_request = request_clauses(utterance)
     return _recall_only(utterance), {
-        "power-status": _battery_requested(clauses, is_request),
+        "power-status": battery_requested(clauses, is_request),
         "voice-context": _memory_requested(utterance),
         "look": _visual_requested(utterance),
         "status": _status_requested(clauses, is_request),

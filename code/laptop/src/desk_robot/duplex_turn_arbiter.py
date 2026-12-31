@@ -22,6 +22,25 @@ _EXPLICIT_STOP_RE = re.compile(
 )
 
 
+def classify_overlap(transcript: str | None, *, robot_speaking: bool) -> OverlapState:
+    """Only standalone acknowledgments during playback can leave the floor unchanged."""
+    cleaned = " ".join((transcript or "").casefold().split())
+    stripped = re.sub(r"[^\w\s-]", "", cleaned).strip()
+    words = stripped.split()
+    if not words or not any(ch.isalnum() for ch in stripped):
+        return "unknown"
+    if (not robot_speaking or cleaned.endswith(("?", "？"))
+            or _EXPLICIT_STOP_RE.search(cleaned)):
+        return "interrupt"
+    if unicodedata.normalize("NFC", cleaned.removesuffix(".")) == "ừ":
+        return "backchannel"
+    if len(words) <= 2 and (
+        stripped in _BACKCHANNEL_TOKENS or all(w in _BACKCHANNEL_TOKENS for w in words)
+    ):
+        return "backchannel"
+    return "interrupt"
+
+
 @dataclass(frozen=True)
 class OverlapKey:
     """Correlation identity for one overlapping human speech candidate."""
@@ -157,30 +176,13 @@ class OverlapDecisionArbiter:
             entry.state = "interrupt"
             entry.committed = True
             return "interrupt", True
-        cleaned = " ".join((transcript or "").casefold().split())
-        stripped = re.sub(r"[^\w\s-]", "", cleaned).strip()
-        words = stripped.split()
-        if not words or not any(ch.isalnum() for ch in stripped):
+        decision = classify_overlap(transcript, robot_speaking=robot_speaking)
+        if decision == "unknown":
             return entry.state, False
-        if (not robot_speaking or cleaned.endswith(("?", "？"))
-                or _EXPLICIT_STOP_RE.search(cleaned)):
-            entry.state = "interrupt"
-            entry.committed = True
-            return "interrupt", True
-        # Accept one standalone Vietnamese acknowledgment, not a question or continuation.
-        vi_ack = unicodedata.normalize("NFC", cleaned.removesuffix(".")) == "ừ"
-        if vi_ack or (
-            len(words) <= 2 and (
-                stripped in _BACKCHANNEL_TOKENS or all(w in _BACKCHANNEL_TOKENS for w in words)
-            )
-        ):
-            entry.state = "backchannel"
-            # ASR may extend an acknowledgment into a correction. Only an
-            # interruption retires this candidate and advances the human turn.
-            return "backchannel", False
-        entry.state = "interrupt"
-        entry.committed = True
-        return "interrupt", True
+        entry.state = decision
+        # ASR may extend an acknowledgment into a correction.
+        entry.committed = decision == "interrupt"
+        return decision, entry.committed
 
     def entry_state(self, key: OverlapKey) -> OverlapState | None:
         """Inspect current state of an overlap candidate without mutating it."""

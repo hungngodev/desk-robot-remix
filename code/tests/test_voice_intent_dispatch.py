@@ -77,8 +77,12 @@ def test_terminal_vietnamese_vocative_respects_read_owner(intents, question, exp
 def test_terminal_vocative_without_verified_owner_does_not_route(intents):
     question = "Could you check your battery, Pip ơi?"
     assert intents.native_readonly_request(question, fleet_names=("Pip", "Dot")) is None
-    assert intents.native_readonly_requests(question, fleet_names=("Pip", "Dot")) == ()
-    assert intents.native_readonly_requests(question, robot_name="Pip", fleet_names=None) == ()
+    assert intents.native_readonly_requests_with_capacity(
+        question, fleet_names=("Pip", "Dot"),
+    ).requests == ()
+    assert intents.native_readonly_requests_with_capacity(
+        question, robot_name="Pip", fleet_names=None,
+    ).requests == ()
     assert intents.native_readonly_request(question) == ("power-status", {})
 
 
@@ -165,10 +169,10 @@ def test_stop_mentions_preserve_explicit_observation_and_memory(intents):
     assert intents.native_readonly_request(memory) == (
         "voice-context", {"question": memory},
     )
-    assert intents.native_readonly_requests("Stop talking and check your battery") == (
-        ("power-status", {}),
-    )
-    assert intents.native_readonly_requests("Come here") == ()
+    assert intents.native_readonly_requests_with_capacity(
+        "Stop talking and check your battery",
+    ).requests == (("power-status", {}),)
+    assert intents.native_readonly_requests_with_capacity("Come here").requests == ()
 
 
 def test_native_grounded_fact_preserves_blocked_host_stop_state_only(intents):
@@ -275,3 +279,22 @@ def test_native_interaction_context_respects_mac_summary_bounds(
         assert fact == {"source": "transient_mac_events", "untrusted_summary": context}
     else:
         assert fact is None
+
+
+@pytest.mark.parametrize(("saved", "text", "reject"), [
+    (True, "Reminder saved.", False),
+    (False, "How long from now?", False),
+    (False, "Reminder saved.", True),
+    (False, "Reminder saved! How long from now?", True),
+    (True, "I couldn't set your reminder.", True),
+    (True, "Reminder saved for Tuesday at noon.", True),
+    (True, "", True),
+    (False, "", True),
+])
+def test_native_reminder_speech_must_match_commit(intents, saved, text, reject):
+    fact = {"reminder_created": saved}
+    if saved:
+        fact["trigger_kind"] = "timer"
+    else:
+        fact["clarification"] = "How long from now should I remind you? Try 'in five minutes'."
+    assert intents.native_tool_speech_violates_facts(text, [fact]) is reject

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -805,7 +805,7 @@ def _distance_claim_violates_grant(distance: re.Match[str], measured: object) ->
     )
 
 
-def qualitative_claim_violates_grant(
+def qualitative_claim_rejection(
     text: str,
     grant: EvidenceClaimGrant | None,
     *,
@@ -813,13 +813,13 @@ def qualitative_claim_violates_grant(
     robot_id: str,
     consent_epoch: int,
     logical_turn_id: int | str,
-) -> bool:
-    """Reject unsupported qualitative charge, exact range, or memory-as-sight claims."""
+) -> str | None:
+    """Return the first unsupported claim category without retaining the proposed words."""
     if not isinstance(text, str):
-        return True
+        return "invalid_claim_text"
     normalized = " ".join(text.split())
     if not normalized:
-        return False
+        return None
     cleaned_for_idiom = _SOCIAL_METAPHOR_RE.sub("", normalized)
     scope = dict(
         robot_id=robot_id, now=now, consent_epoch=consent_epoch, logical_turn_id=logical_turn_id,
@@ -828,26 +828,36 @@ def qualitative_claim_violates_grant(
         if not claim_grant_allows(grant, **scope) or grant.kind not in {
             "battery_low", "status", "aux_status", "fuel_gauge",
         }:
-            return True
+            return "unverified_or_contradictory_battery_claim"
         state = battery_match.group("state").lower()
         if _battery_claim_violates_grant(state, grant.measured_fields):
-            return True
+            return "unverified_or_contradictory_battery_claim"
     for distance in _EXACT_DISTANCE_CLAIM_RE.finditer(normalized):
         if not claim_grant_allows(grant, **scope, required_field="tof_range_mm"):
-            return True
+            return "unverified_distance_claim"
         if _distance_claim_violates_grant(distance, grant.measured_fields["tof_range_mm"]):
-            return True
+            return "unverified_distance_claim"
     if _PRESENT_SIGHT_RE.search(cleaned_for_idiom):
-        if not claim_grant_allows(grant, **scope, required_field="visual_observation"):
-            return True
-        observation = grant.measured_fields["visual_observation"]
-        if not isinstance(observation, str) or not observation.strip():
-            return True
+        if not claim_grant_allows(grant, **scope):
+            return "unverified_visual_claim"
+        label = grant.measured_fields.get("desk_label")
+        observation = grant.measured_fields.get("visual_observation")
+        if isinstance(label, str) and label:
+            # A separate invitation may accompany a single supported observation.
+            claims = [
+                part for part in _DESK_SENTENCE_BREAK.split(normalized)
+                if not part.endswith("?") or _DESK_SIGHT.search(part)
+                or _DESK_POSITION.fullmatch(part.rstrip("?"))
+            ]
+            if len(claims) != 1 or not _reports_desk_label(claims[0], label):
+                return "unverified_visual_claim"
+        elif not isinstance(observation, str) or not observation.strip():
+            return "unverified_visual_claim"
     if _COMPLETED_GRASP_RE.search(normalized):
         if (not claim_grant_allows(grant, **scope, required_field="physical_grasp_verified")
                 or grant.measured_fields["physical_grasp_verified"] is not True):
-            return True
-    return False
+            return "unverified_physical_action_claim"
+    return None
 
 
 # --- Physical receipt truthfulness guards (consolidated from deleted personality_policy) ---
@@ -926,7 +936,8 @@ _UNVERIFIED_ACTION_PROGRESSIVE_RE = re.compile(
     re.IGNORECASE,
 )
 _UNVERIFIED_ACTION_COMPLETED_RE = re.compile(
-    r"(?:\b(?:i|we)\s+(?:just|already|successfully)?\s*|^\s*just\s+)"
+    r"(?:\b(?:i|we)(?:['’]ve|\s+have)?\s+(?:(?:just|already|successfully)\s+)?"
+    r"|^\s*just\s+)"
     r"(?:stepped|walked|rolled|drove|backed|turned|rotated|moved|navigated"
     r"|arrived|reached|docked|undocked|grabbed|gripped|grasped|picked\s+up"
     r"|lifted|lowered|put\s+down|set\s+down|placed|dropped|carried)\b",
@@ -1028,18 +1039,85 @@ def speech_claim_violates_receipt(
     ) is None
 
 
+def explicitly_requested(
+    clauses: list[str], is_request: list[bool], cue: re.Pattern[str],
+    elliptical: re.Pattern[str],
+) -> bool:
+    return any(
+        bool(is_request[i] and cue.search(piece))
+        or bool(i > 0 and any(is_request[:i])
+                and elliptical.fullmatch(piece))
+        for i, piece in enumerate(clauses)
+    )
+
+
+def request_clauses(utterance: str) -> tuple[list[str], list[bool]]:
+    clauses = [
+        piece.strip() for piece in re.split(
+            r",|\b(?:and|then|also)\b", utterance
+        ) if piece.strip()
+    ]
+    request_intro = re.compile(
+        r"^(?:(?:hey [a-z]+[, ]+|please )*)"
+        r"(?:what|where|how|can|could|would|do|does|did|is|are|"
+        r"check|show|tell me|report|read|inspect|look|give me)\b"
+    )
+    recall_intro = re.compile(
+        r"^(?:what did (?:i|we|you) (?:say|tell|talk|discuss)|"
+        r"what do you remember|do you remember|can you recall|"
+        r"tell me what (?:i|we|you) (?:said|told)|remind me)\b"
+    )
+    is_request = [
+        bool(request_intro.match(piece) and not recall_intro.match(piece))
+        for piece in clauses
+    ]
+    return clauses, is_request
+
+
+BATTERY_CUE = re.compile(
+    r"\b(?:battery|charge level|power level|cell voltage)\b"
+)
+
+
+def battery_requested(clauses: list[str], is_request: list[bool]) -> bool:
+    # A noun in a casual statement is not permission for a model-selected
+    # fuel-gauge read. Permit a question/imperative about a battery, plus
+    # a short coordinated noun phrase ("inspect the desk and battery").
+    # Never turn a historical recall question about a battery into a
+    # request for its CURRENT WROOM battery telemetry.
+    return explicitly_requested(
+        clauses, is_request, BATTERY_CUE, re.compile(
+            r"^(?:(?:my|your|the|a|this) )?"
+            r"(?:battery(?: level| status| charge| percentage| percent)?|"
+            r"charge level|power level|cell voltage)\??$"
+        ),
+    )
+
+
+def missing_battery_reading(
+    question: str, answer: str, attempts: Sequence[tuple[str, Mapping[str, object] | None]],
+) -> bool:
+    """Answer a directed battery check without promising another read that will never run."""
+    latest = dict(attempts)
+    if "aux_status" not in latest or not _POWER_TERM_RE.search(answer):
+        return False
+    # Normalize the compound "safety and battery readings" for replies only.
+    text = re.sub(r"\bbattery readings?\b", "battery", question.casefold().strip(" ?!."))
+    return battery_requested(*request_clauses(text)) and all(
+        _validated_receipt_power_bounds(row)[:2] == (None, None) for row in latest.values()
+    )
+
+
 def power_claim_receipts(
     text: str,
     attempts: Sequence[tuple[str, Mapping[str, object] | None]],
-    *,
-    current: Callable[[Mapping[str, object], int], bool],
 ) -> tuple[tuple[tuple[int, Mapping[str, object]], ...], Mapping[str, object] | None] | None:
-    """Resolve spoken measurements to their actual owners, in acquisition order.
+    """Match spoken measurements to their newest validated, unsuperseded owners.
 
-    Find each newest validated field BEFORE checking its latest source attempt
-    and clock. A failed, missing-field or expired superseding reading must not
-    revive an older conflicting value. Return the percentage owner separately
-    for the existing qualitative charge grant.
+    A failed or missing-field superseding reading cannot revive an older value.
+    Callers must independently confirm these matched owners' freshness before
+    speech; matching a number is not authority to present it as current.
+    Return the percentage owner for the existing qualitative charge grant.
     """
     bounds: list[float | None] = [None, None, None]
     owners: list[tuple[str, int, Mapping[str, object]] | None] = [None, None, None]
@@ -1052,9 +1130,7 @@ def power_claim_receipts(
             if value is not None:
                 bounds[i], owners[i] = value, (target, attempt, receipt)
     for i, owner in enumerate(owners):
-        if owner is not None and (
-            latest[owner[0]] != owner[1] or not current(owner[2], i)
-        ):
+        if owner is not None and latest[owner[0]] != owner[1]:
             bounds[i], owners[i] = None, None
     fields = _speech_claim_fields(text, bounds, require_all_percentages=False)
     if fields is None:
@@ -1119,6 +1195,90 @@ def _speech_claim_fields(
     return fields
 
 
+_LANDMARK = re.compile(r"\s+(?:by|near|beside|next to|on|behind|under)\s+", re.I)
+
+
+def visual_search_label(focus: str) -> str:
+    return _LANDMARK.split(focus, maxsplit=1)[0]
+
+
+_DESK_SENTENCE_BREAK = re.compile(r"(?<=[.!?])\s+")
+_DESK_SIGHT = re.compile(
+    _PRESENT_SIGHT_RE.pattern + r"|\bi(?:['’]ve| have)? (?:just )?found\b", re.I,
+)
+_DESK_POSITION = re.compile(
+    r"(?P<subject>(?:(?:a|an|the) )?(?:[\w-]+ )?[\w-]+) (?:is|are)"
+    rf"(?:(?P<sighting> visible| on the virtual desk)[.!]?|(?: right)?{_LANDMARK.pattern}.+)", re.I,
+)
+_LOCATION_UNCERTAINTY = re.compile(
+    r"[.,] (?:but )?I (?:can't|cannot|can’t) (?:tell|verify|confirm) "
+    r"(?:where (?:it is|they are)|(?:its|their) (?:location|position))[.!]?$", re.I,
+)
+
+
+def _reports_desk_label(text: str, label: str) -> bool:
+    """One detection supports a sighting without a relative position."""
+    from .virtual_desk import desk_label_names
+
+    report = _LOCATION_UNCERTAINTY.sub("", text)
+    names = desk_label_names(label)
+    # The desk names a key set "keys". Other plural searches cannot establish a group.
+    singular = (n for n in names if n == label or not n.endswith("s") or n.endswith(" keys"))
+    alternatives = "|".join(map(re.escape, sorted(singular)))
+    subject = rf"(?:a |an |the )?(?:{alternatives})"
+    if sight := _DESK_SIGHT.match(report):
+        return bool(re.fullmatch(
+            rf" {subject}(?: on the virtual desk)?[.!]?", report[sight.end():], re.I,
+        ))
+    return bool(re.fullmatch(
+        rf"{subject} (?:is|are) (?:visible|on the virtual desk)[.!]?", report, re.I,
+    ))
+
+
+def desk_sighting_reply(
+    text: str, results: Sequence[Mapping[str, object]], *, desk_label: str | None,
+) -> str:
+    """Check pixel-only statements against the turn's one verified detection."""
+    views = [
+        data for row in results if row.get("name") == "look" and row.get("ok")
+        and isinstance(data := row.get("data"), Mapping)
+        and data.get("source") == "virtual_desk" and not data.get("description")
+    ]
+    if not views:
+        return text
+    from .virtual_desk import DESK_OBJECT_NOUNS
+
+    nouns = DESK_OBJECT_NOUNS | {
+        label.split()[-1].casefold().removesuffix("s")
+        for view in views for label in [view.get("target"), *view.get("visible_matches", [])]
+        if isinstance(label, str) and label.strip()
+    }
+    for sentence in _DESK_SENTENCE_BREAK.split(" ".join(text.split())):
+        if sentence.endswith("?") or _SOCIAL_METAPHOR_RE.match(sentence):
+            continue
+        if desk_label and _reports_desk_label(sentence, desk_label):
+            continue
+        if sight := _DESK_SIGHT.match(sentence):
+            subject = visual_search_label(sentence[sight.end():].strip())
+        elif position := _DESK_POSITION.fullmatch(sentence):
+            subject = position["subject"]
+            noun = subject.split()[-1].casefold()
+            known = noun in nouns or noun.removesuffix("s") in nouns
+            if not position["sighting"] and not known:
+                continue
+        else:
+            continue
+        if desk_label and re.fullmatch(
+            rf"(?:a |an |the )?{re.escape(desk_label)}s?", subject, re.I,
+        ):
+            return (
+                f"I can see a {desk_label}. "
+                "I can't verify its location relative to the landmark."
+            )
+        return "I can't confirm that from this view of the virtual desk."
+    return text
+
+
 def proactive_unverified_action_claim(
     text: str, *, has_verified_motion_receipt: bool = False,
 ) -> bool:
@@ -1144,3 +1304,13 @@ def proactive_unverified_action_claim(
             continue
         return True
     return False
+
+
+def approach_status_reply(receipts: Sequence[Mapping[str, object]]) -> str:
+    """Dispatch can confirm a request, never arrival or a grasp."""
+    statuses = {row["status"] for row in receipts if row["name"] == "approach"}
+    if "queued" in statuses:
+        return "I sent an approach request. I can’t confirm movement or pickup."
+    if statuses == {"refused"}:
+        return "I couldn’t start that approach."
+    return "I can’t confirm that the approach started."

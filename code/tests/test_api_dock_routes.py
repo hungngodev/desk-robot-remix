@@ -194,9 +194,9 @@ async def test_ir_deadline_includes_head_lock(dock_client, short_ir_deadline):
     assert calls == [("GET", "/api/ir")] * 2
 
 
-@pytest.mark.parametrize("clock_failed", [False, True])
-async def test_ir_tool_rejects_receipt_when_post_reply_clock_is_unavailable(
-    dock_client, monkeypatch, clock_failed,
+@pytest.mark.parametrize("transit", [0.01, 0.19, None], ids=["fresh", "expired", "clock-failed"])
+async def test_ir_tool_checks_transit_and_post_reply_clock(
+    dock_client, monkeypatch, transit,
 ):
     client, coord = dock_client
     reading = evidence()
@@ -206,21 +206,28 @@ async def test_ir_tool_rejects_receipt_when_post_reply_clock_is_unavailable(
         reads.append(request.url.path)
         return httpx.Response(200, json=reading)
 
+    clock = SimpleNamespace(monotonic=lambda: 40.0 + ((transit or 0) if reads else 0))
+    monkeypatch.setattr("desk_robot.transport.time", clock)
+    monkeypatch.setattr("desk_robot.sleep_clock.time", clock)
+
     def continuous():
-        if clock_failed and reads:
+        if transit is None and reads:
             raise OSError("OS clock temporarily unavailable")
-        return 40.0
+        return clock.monotonic()
 
     monkeypatch.setattr("desk_robot.sleep_clock.continuous_monotonic", continuous)
     async with httpx.AsyncClient(transport=httpx.MockTransport(mock_reply)) as mock:
         coord.heads["robot-01"] = HttpHead(coord.robot("robot-01"), mock)
         result = await client.get("/v1/robots/robot-01/dock/ir")
     assert reads == ["/api/ir"]
-    if clock_failed:
+    if transit is None:
         assert result.status_code == 503
         assert result.json() == {
             "error": "robot-01: head request failed; no retry: OS clock temporarily unavailable",
         }
+    elif transit == 0.19:
+        assert result.status_code == 503
+        assert result.json() == {"error": "Fresh NEC left needs a real hardware frame"}
     else:
         assert result.status_code == 200
         assert result.json() == reading

@@ -14,7 +14,7 @@ from .aux import validate_aux
 from .config import RobotConfig, secret
 from .dock_ir import validate_ir
 from .json_strict import make_unique_pairs_hook
-from .sensor_event_contract import is_uint
+from .sensor_event_contract import is_uint, sensor_provenance_matches
 from .spatial_pose import PoseError, PoseFence, PoseReceipt
 from .tof_optics import validate_optics
 
@@ -593,9 +593,12 @@ class HttpHead:
         async with self.lock:
             data = _response_object(await self._request("GET", "/api/aux"))
             try:
-                return validate_aux(data, self.config.id)
+                result = validate_aux(data, self.config.id)
             except ValueError as exc:
                 raise HeadError(str(exc)) from exc
+            if not sensor_provenance_matches(result, virtual=False):
+                raise HeadError("Auxiliary telemetry source mismatch")
+            return result
 
     async def optics_status(self) -> dict:
         """Same conversion VL53L0X ambient/signal diagnostics, read only."""

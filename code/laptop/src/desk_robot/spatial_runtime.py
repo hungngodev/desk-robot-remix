@@ -14,7 +14,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from .config import Settings
 from .memory import MemoryStore
@@ -38,6 +38,9 @@ from .spatial_memory import SpatialEvidence, SpatialMemory, SpatialSighting
 from .spatial_pose import PoseError, PoseFence, PoseReceipt
 from .spatial_projection import FloorProjectionCalibration, ProjectedFloorPoint
 from .vision import Vision
+
+if TYPE_CHECKING:
+    from .virtual_spatial import VirtualSurvey
 
 DEFAULT_MAX_TARGET_SEARCH_ATTEMPTS = 3
 DEFAULT_TARGET_SEARCH_COOLDOWN_US = 30_000_000
@@ -70,6 +73,9 @@ class RobotSpatialState:
     invalidated_reason: str | None = "unanchored"
     sleep_offset_s: float | None = None
     transport_generation: int | None = None
+    virtual_survey: VirtualSurvey | None = None
+    surveying: bool = False
+    virtual_source_current: Callable[[], bool] | None = None
 
 
 def _sync_anchored_cliff_borders(state: RobotSpatialState, grid: SpatialGrid) -> None:
@@ -261,6 +267,8 @@ class SpatialRuntime:
         self.settings = settings
         self.memory = memory
         self.spatial_memory = SpatialMemory(memory)
+        self.virtual_stream: Callable[[str, object], int | None] | None = None
+        self.virtual_busy: Callable[[str], bool] | None = None
         self.max_search_attempts = max_search_attempts
         self.search_cooldown_us = search_cooldown_us
         self.host_boot_id = f"host-{uuid.uuid4().hex[:16]}"
@@ -314,6 +322,7 @@ class SpatialRuntime:
         state = self.states.get(robot_id)
         if state is None:
             return False
+        self.state(robot_id)  # Revoke a changed virtual camera before planning or pose IO.
         if (transport_generation is not None
                 and state.transport_generation is not None
                 and transport_generation != state.transport_generation):
@@ -350,7 +359,78 @@ class SpatialRuntime:
         return False
 
     def state(self, robot_id: str) -> RobotSpatialState:
-        return self.states[robot_id]
+        state = self.states[robot_id]
+        if (survey := state.virtual_survey) is not None:
+            if (state.grid is None
+                    or not 0 <= self.now_us() - survey.received_us < state.grid.ttl_us):
+                self.invalidate_robot(robot_id, reason="virtual_survey_expired")
+            elif state.virtual_source_current is None or not state.virtual_source_current():
+                self.invalidate_robot(robot_id, reason="virtual_source_changed")
+        return state
+
+    async def observe_virtual_desk(self, robot_id: str, head: object) -> None:
+        """Survey a disarmed interactive rig at most once per refresh interval."""
+        stream = self.virtual_stream
+        if (self.settings.mode != "simulation" or not self.settings.virtual_interactive
+                or not self.settings.camera_enabled or stream is None):
+            return
+        from .calibration import Calibration
+        from .virtual_desk import VirtualDeskHead
+        from .virtual_spatial import survey
+
+        state = self.state(robot_id)
+        robot = self.settings.robot(robot_id)
+        if (not isinstance(head, VirtualDeskHead) or head.id != robot_id
+                or not robot.motion_enabled or robot.calibration is None
+                or self.virtual_busy is None or self.virtual_busy(robot_id)
+                or state.surveying or self.check_host_suspend(robot_id)):
+            return
+        generation = stream(robot_id, head)
+        if generation is None:
+            return
+        if state.virtual_survey is not None:
+            if 0 <= self.now_us() - state.virtual_survey.received_us < 1_500_000:
+                return
+            self.invalidate_robot(robot_id, reason="virtual_resurvey")
+        epoch = state.epoch
+        grant = self.settings.camera_consent_generation
+        toggle = robot.motion_toggle_generation
+
+        def source_current() -> bool:
+            return (
+                self.settings.camera_enabled and robot.motion_enabled
+                and self.settings.camera_consent_generation == grant
+                and robot.motion_toggle_generation == toggle
+                and stream(robot_id, head) == generation
+            )
+
+        def current() -> bool:
+            return (state.epoch == epoch and source_current()
+                    and self.virtual_busy is not None and not self.virtual_busy(robot_id))
+
+        state.surveying = True
+        try:
+            calibration = await asyncio.to_thread(Calibration.load, robot.calibration)
+            if not current():
+                return
+            calibration.verify_ready(robot_id=robot_id)
+            result = await survey(self, head, calibration, generation, current)
+            if result is None or state.map_to_odom is None:
+                return
+            state.virtual_survey = result
+            state.virtual_source_current = source_current
+            survey_epoch = state.epoch
+
+            def retire() -> None:
+                if state.epoch == survey_epoch:
+                    self.invalidate_robot(robot_id, reason="virtual_scene_changed")
+
+            head.on_survey_retired(retire)
+        except (OSError, ValueError, RuntimeError):
+            if state.epoch == epoch or state.map_to_odom is not None:
+                self.invalidate_robot(robot_id, reason="virtual_survey_unqualified")
+        finally:
+            state.surveying = False
 
     def invalidate_robot(
         self, robot_id: str, *, reason: str, clear_clock_reference: bool = False,
@@ -365,6 +445,13 @@ class SpatialRuntime:
         state.epoch += 1
         state.invalidated_reason = reason
         state.pose_fence.invalidate(reason)
+        if state.virtual_survey is not None or state.surveying:
+            # The actual head retains its replay fence. Do not revoke its next
+            # qualified bracket when replacing the old, already invalid grid.
+            state.pose_fence = PoseFence(robot_id)
+            state.virtual_survey = None
+            state.virtual_source_current = None
+            state.floor_projection = None
         state.last_navigation_pose = None
         state.map_to_odom = None
         if state.grid is not None:
@@ -428,7 +515,12 @@ class SpatialRuntime:
             ):
                 state.anchored_cliff_borders.pop(previous_grid._anchor_frame_key(), None)
         next_epoch = state.epoch + 1
-        grid = SpatialGrid(
+        grid_type = SpatialGrid
+        if state.surveying and self.settings.mode == "simulation":
+            from .virtual_spatial import VirtualDepthGrid
+
+            grid_type = VirtualDepthGrid
+        grid = grid_type(
             robot_id,
             body_boot,
             origin_id,
@@ -1331,7 +1423,7 @@ class SpatialRuntime:
         )
 
     def grid_summary(self, robot_id: str, *, now_us: int | None = None) -> dict:
-        state = self.states[robot_id]
+        state = self.state(robot_id)
         current_us = self.now_us() if now_us is None else now_us
         base = {
             "robot_id": robot_id,
@@ -1349,6 +1441,16 @@ class SpatialRuntime:
         }
         if state.grid is None:
             return {**base, "initialized": False}
+        if (survey := state.virtual_survey) is not None:
+            base.update(
+                source="virtual_local_depth", dock_localized=False,
+                forward_step_coverage={
+                    "required_cells": survey.required_cells,
+                    "downward_ray_cells": survey.downward_ray_cells,
+                    "synthetic_floor_cells": survey.synthetic_floor_cells,
+                },
+                blocked_reason=None if state.viewpoints else "no_supported_forward_step",
+            )
         snap = state.grid.snapshot(now_us=current_us)
         counts: dict[str, int] = {}
         for cell_state in snap.support:

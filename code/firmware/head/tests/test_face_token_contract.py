@@ -1,14 +1,17 @@
-"""Keep the model prompt, wire decoder and OLED glyph mapping in agreement."""
+"""Keep the model schemas, wire decoder and OLED glyph mapping in agreement."""
 
-import ast
+import json
 import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
+import httpx
 import pytest
+from desk_robot.config import load_settings
 from desk_robot.expression_policy import MODEL_MOODS as MAC_MODEL_MOODS
+from desk_robot.speech_adapters import OllamaChat
 
 HEAD = Path(__file__).resolve().parents[1]
 CODE = HEAD.parents[1]
@@ -24,18 +27,26 @@ HSM_GLYPHS = {
 }
 
 
-def test_prompt_and_mac_allowlist_match():
-    mac = CODE / "laptop/src/desk_robot"
+async def test_model_schemas_and_mac_allowlist_match():
+    requests = []
+
+    def capture(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json={"message": {"content": '{"action":"silence"}'}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(capture)) as client:
+        chat = OllamaChat(load_settings(CODE / "config/virtual-pet.toml"), client)
+        await chat.decide({}, ())
+        await chat.decide({}, ("express",))
+
+    decision_request, tool_request = requests
     assert set(MAC_MODEL_MOODS) == MODEL_MOODS
-    pet_proactive = ast.parse((mac / "pet_proactive.py").read_text())
-    prompts = [
-        node.value for node in ast.walk(pet_proactive)
-        if isinstance(node, ast.Constant) and isinstance(node.value, str)
-        and "An optional OLED mood may be" in node.value
-    ]
-    assert len(prompts) == 1
-    names = prompts[0].split("An optional OLED mood may be ", 1)[1].split(".", 1)[0]
-    assert set(re.findall(r"\b[a-z]+\b", names)) == MODEL_MOODS | {"none", "or"}
+    assert set(decision_request["format"]["properties"]["mood"]["enum"]) == MODEL_MOODS | {"none"}
+    (express,) = tool_request["tools"]
+    assert express["function"]["name"] == "express"
+    fields = express["function"]["parameters"]["properties"]
+    assert set(fields["mood"]["enum"]) == MODEL_MOODS
+    assert set(fields["style_update"]["properties"]["resting_mood"]["enum"]) == MODEL_MOODS
 
 
 def test_native_mood_roundtrip(tmp_path):

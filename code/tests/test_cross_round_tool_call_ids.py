@@ -19,7 +19,7 @@ CALL = "stable-project-update"
 
 
 @pytest.mark.parametrize(
-    "variant", ["repeated", "fresh_id", "invalid_repeated", "invalid_fresh_id"],
+    "variant", ["repeated", "fresh_id", "invalid_repeated", "invalid_fresh_id", "owner_edit"],
 )
 async def test_native_explicit_call_id_does_not_double_execute_in_one_turn(
     tmp_path, tokens, monkeypatch, variant,
@@ -80,6 +80,11 @@ async def test_native_explicit_call_id_does_not_double_execute_in_one_turn(
             else:
                 assert first["ok"] and first["data"]["updated"] and first["data"]["revision"] == 2
                 next_revision = first["data"]["revision"]
+                if variant == "owner_edit":
+                    owner = rt.memory.update_project(
+                        RID, project_id, next_revision, next_experiment="Keep my correction.",
+                    )
+                    next_revision = owner.revision
             return tool(CALL if variant.endswith("repeated") else "fresh-project-update",
                         {"op": "update_project", "project_id": project_id,
                          "expected_revision": next_revision,
@@ -150,6 +155,9 @@ async def test_native_explicit_call_id_does_not_double_execute_in_one_turn(
             else:
                 assert after["revision"] == 2 and after["next_experiment"] == "Try two guesses."
                 assert after["last_verified_step"] == "Round one verified."
+        elif variant == "owner_edit":
+            assert not second["ok"] and second["error"] == "Project revision conflict"
+            assert after["revision"] == 3 and after["next_experiment"] == "Keep my correction."
         else:
             revision = 2 if variant.startswith("invalid") else 3
             assert second["ok"] and second["data"]["revision"] == revision

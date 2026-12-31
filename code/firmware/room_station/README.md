@@ -8,7 +8,9 @@ Firmware: `src/main.cpp`. Mac decoding and opt-in shared context:
 
 ## Selected XIAO station wiring
 
-The 2026-12-04 stock audit established that no Adafruit Feather nRF52840 is physically owned (`0` owned; no new Adafruit hardware purchases). The selected shared room-station controller is now **Seeed Studio XIAO nRF52840 (`102010448`, `$10.99`)** while the historical `feather_nrf52840_room_*` PlatformIO profiles remain pinned for CI regression continuity.
+Use Seeed Studio XIAO nRF52840 (`102010448`). The [build file](platformio.ini)
+defines two targets. Start with `xiao_nrf52840_room_bench`. The full target
+`xiao_nrf52840_room_full` adds only the A0 soil input. Both leave AMG8833 off.
 
 | Function | XIAO nRF52840 (`seeed-xiao-afruitnrf52-nrf52840`) pin | Electrical & power requirement |
 | --- | --- | --- |
@@ -30,10 +32,8 @@ to have Bluetooth disabled.
 
 ## Legacy Feather wiring reference
 
-The four `feather_nrf52840_room_*` targets retain compatibility coverage for the
-historical Feather design. The December 4 stock audit records zero owned
-Feathers. Use the XIAO route above for the selected build. The physical pin
-numbers in this historical table apply only to a verified Feather PCB.
+This table documents an earlier Feather design. Its build targets were removed.
+No Feather is allocated to the first unit. Use the XIAO pin table above.
 
 | Function | Physical Feather connection | Source behavior |
 | --- | --- | --- |
@@ -271,8 +271,7 @@ Run these commands from the repository root.
    (STOP immediately on upload/bootloader error, or on any preinstall, compile, or driver-verification failure). Observe post-boot firmware
    banner and USB CDC enumeration before any sensor reads.
 2. Check the actual I2C carrier rails/pullups and address scan, then validate
-   SCD40 and BME688 one module at a time. The selected XIAO bench/full profiles leave AMG8833 disabled. The thermal
-   profiles below remain legacy Feather references. Add LD2410C configured to
+   SCD40 and BME688 one module at a time. Add LD2410C configured to
    `115200` 8N1 (`ROOM_RADAR_BAUD`, matching pinned Seeed nRF52840 UARTE; factory
    default is `256000` 8N1) on UART1 after confirming board supply and logic levels.
 3. Soil remains **OFF** in the safe default `xiao_nrf52840_room_bench`; the optional soil profile `xiao_nrf52840_room_full` now compiles the actual A0 ADC code with `ROOM_SOIL_FITTED=1`. Select the full build ONLY when the installed probe is fed from the 3.3V rail, its AOUT maximum is under 3.3V across its operating conditions, its ground is common and no 5V output reaches A0, then preinstall (`python3 code/scripts/verify_room_station_dependencies.py --install-transitives xiao_nrf52840_room_full`), compile (`uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e xiao_nrf52840_room_full`), verify adapted drivers (`python3 code/scripts/verify_room_station_dependencies.py --verify-adapted-drivers xiao_nrf52840_room_full`), and explicitly reflash it with `uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e xiao_nrf52840_room_full -t upload --upload-port <CONFIRMED_PORT>` (optional/deferred under Wave 1 `D351`) after stopping on any failed preinstall, compile, verification, port, or upload check.
@@ -305,25 +304,18 @@ five-pet purchasing order.
 
 ### Legacy Feather analog reference (unselected)
 
-The Feather nRF52840 Express [official analog pin reference](https://learn.adafruit.com/introducing-the-adafruit-nrf52840-feather/pinouts) uses a nominal 0 to 3.6 V SAADC measurement span with gain one sixth. **The measurement span is not permission to apply 5V to an I/O pin.** This legacy reference target uses `feather_nrf52840_room_full` rather than the selected XIAO station, only with a 3.3V powered capacitive probe, verified 0 to 3.3V analog output, common ground, and measured dry/wet calibration. No newly purchased Adafruit board is required.
+The Feather nRF52840 Express [official analog pin reference](https://learn.adafruit.com/introducing-the-adafruit-nrf52840-feather/pinouts) uses a nominal 0 to 3.6 V SAADC measurement span with gain one sixth. **The measurement span is not permission to apply 5V to an I/O pin.** The historical reference applies only to the old Feather design.
 
 ## AMG8833 source bounds and failure behavior
 
-The optional thermal array is disabled in both standard bench and full builds
-(`ROOM_AMG_FITTED=0`); a connected array is not probed, recovered or sampled,
-and its JSON field remains `valid:false`. Soil selection is independent.
-Only with explicit operator consent and a verified fitted carrier, select
-`feather_nrf52840_room_bench_thermal` (soil off) or
-`feather_nrf52840_room_full_thermal` (soil on). These opt-in builds enable
-acquisition at the Feather, independent of Mac context-sharing settings.
-They do not implement live consent revocation: to stop acquisition, disconnect
-station power immediately and reflash a standard disabled profile before
-resuming. Mac-side filtering alone does not stop the Feather's I2C reads.
-No physical qualification or purchase release is implied.
+Both supported environments set `ROOM_AMG_FITTED=0`. The station neither
+probes nor samples this array and reports `valid:false`. No supported build
+enables acquisition. The source notes below describe the dormant driver.
+Mac context permissions control sharing independently of acquisition.
 
-The selected **AMG8833 high gain** part has a Panasonic-specified **0 to 80 °C measured-object range**, distinct from the AMG8834 low gain -20 to 100 °C variant. Register/two-frame readiness in `AmgRecovery` (250 ms after final configuration write) is distinct from cold-start output stabilization: `thermal_step()` holds thermal scans off for `kAmgStabilizeMs` (`15000` ms, based on Panasonic's typical 15 s stabilization figure) after `amg_recovery.take_ready()` and after any recovery or consent revocation. That 15 s interval is a typical datasheet value, not a guaranteed accuracy bound; real cold-start and recovery measurements with the fitted carrier, ambient conditions, and supply stability remain required before physical release. The portable `thermal_pixels.h` checks signed two's-complement 0.25 °C pixel values against the selected part's limits. A malformed transfer or any out-of-range pixel rejects that frame; a rejected 16-byte chunk does not partially overwrite the previous chunk. These limits are a conservative validity screen, not a claim of ±0 °C accuracy, successful electrical integration, or physical body-temperature detection. Source: https://industry.panasonic.eu/products/components/sensors/ir-thermophile-array-sensor-grid-eye .
+The **AMG8833 high gain** part has a Panasonic-specified **0 to 80 °C measured-object range**, distinct from the AMG8834 low gain -20 to 100 °C variant. Register/two-frame readiness in `AmgRecovery` (250 ms after final configuration write) is distinct from cold-start output stabilization: `thermal_step()` holds thermal scans off for `kAmgStabilizeMs` (`15000` ms, based on Panasonic's typical 15 s stabilization figure) after `amg_recovery.take_ready()` and after any recovery or consent revocation. That 15 s interval is a typical datasheet value, not a guaranteed accuracy bound; real cold-start and recovery measurements with the fitted carrier, ambient conditions, and supply stability remain required before physical release. The portable `thermal_pixels.h` checks signed two's-complement 0.25 °C pixel values against the selected part's limits. A malformed transfer or any out-of-range pixel rejects that frame; a rejected 16-byte chunk does not partially overwrite the previous chunk. These limits are a conservative validity screen, not a claim of ±0 °C accuracy, successful electrical integration, or physical body-temperature detection. Source: https://industry.panasonic.eu/products/components/sensors/ir-thermophile-array-sensor-grid-eye .
 
-The exact host files `thermal_pixels.h` (blob `b1c38da57be7db1956d4dafe21d7ed9860433fa8`) and `thermal_pixels_tests.cpp` (blob `ccd0f47ae6060ad03bb6e1406a75a7be8b29a5f1`) passed a local standalone `g++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -O1` test on November 17, 2026. The complete Feather PlatformIO build and a real AMG8833 bus trial are **NOT EXECUTED**. Keep the room station and fleet procurement on HOLD pending physical validation.
+The exact host files `thermal_pixels.h` (blob `b1c38da57be7db1956d4dafe21d7ed9860433fa8`) and `thermal_pixels_tests.cpp` (blob `ccd0f47ae6060ad03bb6e1406a75a7be8b29a5f1`) passed a local standalone `g++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -O1` test on November 17, 2026. Those host checks provide no fitted AMG8833 bus evidence. Keep the room station and fleet procurement on HOLD pending physical validation.
 
 
 ## C++11 compatible optional soil ADC source
@@ -336,5 +328,8 @@ capture and calibration remain available, but the Mac does not narrate a
 moisture percentage without explicit qualified continuity evidence. A fitted
 disconnect discriminator and unplug/reconnect trials are still needed.
 
-The pinned Feather nRF52840 Arduino core compiles the optional `ROOM_SOIL_FITTED=1` source under an older C++ language mode. `soil_sample.h` uses explicit member assignment to construct accepted `SoilSample` values. The exact committed header and fake ADC test were independently compiled and executed with C++11, C++14, and C++17 with address/undefined behavior sanitizers; verification details and blob hashes are in `docs/records/verification.md`. The November 17 room full PlatformIO job initially failed compilation due to C++11 aggregate rules, and the subsequent complete PlatformIO rebuild was not yet observed. The source filter cannot establish real probe calibration, analog 3.3 V input safety, soil moisture percent, or electrical suitability.
+The full XIAO profile compiles the optional `ROOM_SOIL_FITTED=1` source.
+The explicit member assignments in `soil_sample.h` keep the code compatible
+with C++11. Host checks cover sample filtering. Verify the actual probe and
+calibrate dry and wet endpoints before interpreting raw values.
 

@@ -68,6 +68,7 @@ def test_mac_default_json_callbacks_preserve_diagnostics(raw, message):
 @pytest.fixture
 def tools(monkeypatch):
     bridge = ModuleType("desk_robot_bridge")
+    bridge.BRIDGE_SESSION_ID = "fixture-bridge-session"
     head = SimpleNamespace(device_id="head-01")
     bridge.connections = {head.device_id: head}
     bridge.robot_for_device = lambda device: "robot-01" if device == head.device_id else None
@@ -79,8 +80,9 @@ def tools(monkeypatch):
         action=action, result=result
     )
     registry.register_function = lambda *args, **kwargs: lambda fn: fn
-    wire = ModuleType("desk_robot_omni_wire")
-    wire.coordinator_base_url = lambda: "http://127.0.0.1:8765"
+    from desk_robot import realtime_omni_protocol as wire
+
+    monkeypatch.setattr(wire, "coordinator_base_url", lambda: "http://127.0.0.1:8765")
     monkeypatch.setitem(sys.modules, "desk_robot_bridge", bridge)
     monkeypatch.setitem(sys.modules, "plugins_func", ModuleType("plugins_func"))
     monkeypatch.setitem(sys.modules, "plugins_func.register", registry)

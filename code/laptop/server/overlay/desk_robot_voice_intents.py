@@ -17,9 +17,9 @@ from types import MappingProxyType
 from typing import NamedTuple
 
 try:
-    from desk_robot.realtime_omni_protocol import MAX_PET_NAME_INPUT, pet_name_key
+    from desk_robot.realtime_omni_protocol import MAX_PET_NAME_INPUT, PICKUP_COLORS, pet_name_key
 except ModuleNotFoundError:
-    from desk_robot_omni_wire import MAX_PET_NAME_INPUT, pet_name_key
+    from desk_robot_omni_wire import MAX_PET_NAME_INPUT, PICKUP_COLORS, pet_name_key
 
 
 # Catch an address before the comma after its name can detach a request.
@@ -734,16 +734,6 @@ def native_readonly_requests_with_capacity(
     )
 
 
-def native_readonly_requests(
-    transcript: str, *, robot_name: str | None = None,
-    fleet_names: tuple[str, ...] = (),
-) -> tuple[tuple[str, dict], ...]:
-    """Compatibility router for callers that only need the first three tools."""
-    return native_readonly_requests_with_capacity(
-        transcript, robot_name=robot_name, fleet_names=fleet_names,
-    )[0]
-
-
 def aux_pressure_only(
     question: str, *, robot_name: str | None, fleet_names: tuple[str, ...],
 ) -> bool:
@@ -1168,6 +1158,11 @@ def _ground_latest_pickup(result: dict) -> dict | None:
         supported = ("key", "candy")
         if target not in supported or result.get("target", target) != target:
             target = "unknown"
+        elif "color" in details:
+            if details["color"] in PICKUP_COLORS:
+                fact["color"] = details["color"]
+            else:
+                target = "unknown"
         fact["target"] = target
         fact["unconfirmed_targets"] = [name for name in supported if name != target]
     return fact
@@ -1484,13 +1479,30 @@ def _synthetic_fuel_receipt(facts: list[dict]) -> dict | None:
     }
 
 
+def reminder_readbacks(facts: list[dict]) -> tuple[str, ...]:
+    """Only the Mac can attest to a write. The voice model chooses how to read it back."""
+    if len(facts) != 1:
+        return ()
+    if facts[0].get("reminder_created") is True:
+        return ("Reminder saved.", "Got it, I'll remind you.", "I've set your reminder.")
+    if facts[0].get("reminder_created") is False:
+        return ("How long from now?", "When should I remind you?", "How long should I wait?")
+    return ()
+
+
 def native_tool_speech_violates_facts(
     text: str, facts: list[dict],
 ) -> bool:
-    """Check native fuel and humidity claims against the corresponding tool facts."""
+    """Check the proposed transcript before transmitting native audio."""
     if not isinstance(text, str):
         return True
     cleaned = " ".join(text.split())
+    readbacks = reminder_readbacks(facts)
+    if readbacks:
+        def words(value: str) -> str:
+            return value.casefold().replace("’", "'").rstrip(".!?")
+
+        return all(words(cleaned) != words(reply) for reply in readbacks)
     if not cleaned:
         return False
     receipt = _synthetic_fuel_receipt(facts)

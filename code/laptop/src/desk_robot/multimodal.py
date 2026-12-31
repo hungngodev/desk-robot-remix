@@ -45,7 +45,8 @@ from .room_station import (
     fresh_room_evidence,
     fresh_room_summary,
 )
-from .scene_motion import change_fraction
+from .scene_motion import change_fraction as change_fraction
+from .scene_motion import propose_keyframe
 from .scene_motion import scene_change_mask as scene_change_mask
 from .sensor_event_contract import (  # public names
     DIRECT_INTERACTION_KINDS,
@@ -64,7 +65,13 @@ from .sleep_clock import (
     is_valid_clock_sample,
     validate_elapsed_with_sleep,
 )
-from .vision import VISION_ABSTENTION, OllamaScene, OllamaVisionReplyError, valid_visual_text
+from .vision import (
+    VISION_ABSTENTION,
+    OllamaScene,
+    OllamaVisionReplyError,
+    is_temporal_question,
+    valid_visual_text,
+)
 from .vision_admission import (
     FrameAdmissionDropped,
     LatestFrameAdmission,
@@ -77,13 +84,6 @@ from .vision_admission import (
 _HEARD_REPLAY_SECONDS = 90.0
 _HEARD_REPLAY_MAX_IDS = 1024
 _VISUAL_FRAME_MAX_AGE_S = 6.0
-
-TEMPORAL_WORDS = re.compile(
-    r"\b(chang(?:e|ed|ing)|mov(?:e|ed|ing)|happen(?:ed|ing)?|"
-    r"before|after|just|appear(?:ed)?|disappear(?:ed)?|"
-    r"pick(?:ed)?|put|drop(?:ped)?)\b", re.I
-)
-
 
 # Shared finite-number admission contract across sensor and host timestamps.
 _finite = is_finite_number
@@ -198,12 +198,6 @@ class CameraEvidence:
     source_identity: tuple[int, int, int] | None = None
     received_continuous_at: float | None = None
     received_wall_at: float | None = None
-
-
-# Keep the stream's cheap motion admission consistent with the pet's
-# two-frame VisualChangeGate minimum. Higher thresholds hide small keys
-# before semantic relevance can be considered.
-_STREAM_VISUAL_CHANGE_MIN_FRACTION = 0.008
 
 
 class CameraFrameHub:
@@ -743,8 +737,9 @@ class CameraFrameHub:
                        source_identity: tuple[int, int, int] | None = None,
                        received_continuous_at: float | None = None,
                        received_wall_at: float | None = None,
+                       publish: bool = True,
                        ) -> CameraEvidence:
-        """Commit preprocessed media on its single event-loop owner.
+        """Validate a prepared frame, optionally publishing it to scene observers.
 
         Image decoding may run in a worker, but no worker can mutate this hub.
         Old captures after pause/reconnect or new capture commit are rejected.
@@ -785,21 +780,25 @@ class CameraFrameHub:
         if wall_stamp is not None and not is_valid_clock_sample(wall_stamp):
             raise ValueError("Invalid wall camera receipt clock")
         prev = self.previous_gray.get(robot_id)
-        motion = change_fraction(prev, gray) if prev is not None else 0.0
-        self.previous_gray[robot_id] = gray
-        self.changed_streak[robot_id] = (
-            min(3, self.changed_streak[robot_id] + 1)
-            if motion >= _STREAM_VISUAL_CHANGE_MIN_FRACTION
-            else 0
-        )
-        self.last_capture[robot_id] = received_at
-        self.urgent[robot_id] = False
+        motion = propose_keyframe(prev, gray).fraction if prev is not None else 0.0
         evidence = CameraEvidence(
             reduced, received_at, motion, source,
             trigger_kind, source_identity,
             received_continuous_at=cont_stamp,
             received_wall_at=wall_stamp,
         )
+        if not publish:
+            # A private motion receipt must not move the scene baseline,
+            # consume a sensor edge, or postpone the idle heartbeat.
+            return evidence
+        self.previous_gray[robot_id] = gray
+        self.changed_streak[robot_id] = (
+            min(3, self.changed_streak[robot_id] + 1)
+            if motion > 0
+            else 0
+        )
+        self.last_capture[robot_id] = received_at
+        self.urgent[robot_id] = False
         self.frames[robot_id].append(evidence)
         return evidence
 
@@ -828,14 +827,25 @@ class CameraFrameHub:
         if not fresh:
             return []
         latest = fresh[-1]
-        if not TEMPORAL_WORDS.search(question) or len(fresh) < 2:
+        if not is_temporal_question(question) or len(fresh) < 2:
             return [latest]
-        # A motion peak marks the AFTER frame, not the BEFORE frame.
-        # Comparing that peak with a subsequent identical latest frame would
-        # make a freshly added object appear unchanged. Use the frame directly
-        # preceding the strongest transition, then the latest observation.
-        # If the strongest transition is the newest frame, choose its
-        # predecessor. All frames must belong to this exact robot identity.
+        # Each score belongs to the frame AFTER a transition. Two substantial
+        # transitions can leave identical endpoints, so keep a view between
+        # them even when the second change (e.g. a sleeve) is much larger.
+        changes = [
+            i for i in range(1, len(fresh))
+            if fresh[i].motion_fraction > 0
+        ]
+        if len(changes) >= 2:
+            # For competing events use speech onset, then a sensor-triggered
+            # observation, otherwise the most recent completed change.
+            onset = self.voice_started_at[robot_id]
+            if fresh[0].received_at <= onset <= now:
+                event = min(changes[:-1], key=lambda i: abs(fresh[i].received_at - onset))
+            else:
+                event = max(changes[:-1], key=lambda i: (fresh[i].trigger_kind is not None, i))
+            return [fresh[event - 1], fresh[event], latest]
+        # A persistent change needs its predecessor and the latest settled view.
         transition = max(
             range(1, len(fresh)),
             key=lambda index: fresh[index].motion_fraction,
@@ -1627,6 +1637,13 @@ class CameraFrameHub:
             self.clear(robot_id)
 
 
+@dataclass(frozen=True, slots=True)
+class _MotionFrameRequest:
+    after: float
+    sources: tuple[str, ...]
+    reply: asyncio.Future[CameraEvidence | None]
+
+
 class MultimodalOrchestrator:
     """Adapt real Xiaozhi audio events and head JPEGs into one Mac VLM owner."""
 
@@ -1667,6 +1684,7 @@ class MultimodalOrchestrator:
         self._model_frame_versions = {r.id: 0 for r in settings.robots}
         self._last_stream_sample = {r.id: -math.inf for r in settings.robots}
         self._camera_boots: dict[str, int] = {}
+        self._motion_requests: dict[str, _MotionFrameRequest] = {}
         self._sensor_tasks: dict[str, asyncio.Task] = {}
         # Own only the optional HTTP snapshot, not its permanent pet loop.
         self._proactive_snapshots: dict[str, asyncio.Task] = {}
@@ -1780,6 +1798,7 @@ class MultimodalOrchestrator:
         if (current != self._camera_grants[robot_id]
                 or (not enabled and self._camera_consent_last_enabled[robot_id])):
             self._camera_grants[robot_id] = current
+            self._end_motion_request(robot_id)
             self.hub.discard_video(robot_id)
         self._camera_consent_last_enabled[robot_id] = enabled
         return ScopeFence(consent_generation=origin).is_current(
@@ -1901,6 +1920,58 @@ class MultimodalOrchestrator:
                 last_delivered = frame.received_at
                 delivered_generation = self.hub._generation[robot_id]
                 yield frame
+
+    def motion_camera_scope(self, robot_id: str) -> Callable[[], bool]:
+        """Bind motion evidence to this stream subscription, independent of speech turns."""
+        self._sync_camera_boot(robot_id)
+        scope = self._camera_scope(
+            robot_id, consent_generation=self._camera_grants[robot_id], include_connection=True,
+        )
+        head = self.heads[robot_id]
+        worker = self._stream_tasks.get(robot_id)
+        subscription = getattr(head, "_stream_generation", None)
+
+        def current() -> bool:
+            if (self.heads.get(robot_id) is not head
+                    or self._stream_tasks.get(robot_id) is not worker
+                    or not self.stream_owns_camera(robot_id)
+                    or not getattr(head, "_stream_connected", False)
+                    or getattr(head, "_stream_generation", None) != subscription):
+                return False
+            self._sync_camera_boot(robot_id)
+            return self._camera_scope_current(robot_id, scope)
+
+        return current
+
+    async def wait_for_motion_frame(
+        self, robot_id: str, after: float, *, sources: tuple[str, ...], timeout_s: float,
+    ) -> CameraEvidence | None:
+        """Wait for one private receipt on the current camera lease."""
+        current = self.motion_camera_scope(robot_id)
+        if not current() or robot_id in self._motion_requests:
+            return None
+
+        metrics = self._metrics[robot_id]
+        before = metrics["stream_frames_received"]
+        request = _MotionFrameRequest(after, sources, asyncio.get_running_loop().create_future())
+        self._motion_requests[robot_id] = request
+        try:
+            frame = await _bounded_head_reply(
+                request.reply, seconds=timeout_s, timeout_message="Motion frame timeout",
+            )
+            # A new boot or consent grant can race a completed future.
+            return frame if current() else None
+        except TimeoutError as exc:
+            no_packets = metrics["stream_frames_received"] == before
+            raise TimeoutError("no packets" if no_packets else "no eligible frame") from exc
+        finally:
+            if self._motion_requests.get(robot_id) is request:
+                self._motion_requests.pop(robot_id)
+
+    def _end_motion_request(self, robot_id: str) -> None:
+        pending = self._motion_requests.pop(robot_id, None)
+        if pending is not None and not pending.reply.done():
+            pending.reply.set_result(None)
 
     async def wait_for_proactive_frame(
         self, robot_id: str, after: float | None, *, timeout_s: float = 1.2
@@ -2026,6 +2097,7 @@ class MultimodalOrchestrator:
             return
         self._camera_boots[robot_id] = boot
         if previous is not None or self.hub.frames[robot_id]:
+            self._end_motion_request(robot_id)
             self.hub.discard_video(robot_id)
             self._last_stream_sample[robot_id] = -math.inf
 
@@ -2108,13 +2180,21 @@ class MultimodalOrchestrator:
                         # Expensive model comparisons remain separately
                         # guarded by PetController.VisualChangeGate and its
                         # salience, freshness and speech priority rules.
-                        if (not recent_sensor_edge
-                                and received - self._last_stream_sample[robot_id]
-                                < sample_gap):
+                        source = "speech" if local_speech else "proactive"
+                        request = self._motion_requests.get(robot_id)
+                        requested = (
+                            request is not None and not request.reply.done()
+                            and received > request.after and source in request.sources
+                        )
+                        publish = (
+                            recent_sensor_edge
+                            or received - self._last_stream_sample[robot_id] >= sample_gap
+                        )
+                        if publish:
+                            self._last_stream_sample[robot_id] = received
+                        elif not requested:
                             metrics["stream_frames_skipped"] += 1
                             continue
-                        self._last_stream_sample[robot_id] = received
-                        source = "speech" if local_speech else "proactive"
                         turn = self._turn_epoch[robot_id]
                         generation = self.hub._generation[robot_id]
                         frame_scope = self._camera_scope(
@@ -2174,27 +2254,33 @@ class MultimodalOrchestrator:
                         # dropping this frame would suppress an appearing key.
                         # The hub clears changed_streak on that confirmation,
                         # so subsequent static frames retain their cheap skip.
-                        if (not recent_sensor_edge
+                        if (publish and not recent_sensor_edge
                                 and len(self.hub.frames[robot_id]) >= 2
                                 and not self.hub.due(robot_id, received)
                                 and self.hub.changed_streak[robot_id] == 0):
                             earlier = self.hub.previous_gray.get(robot_id)
                             if (earlier is not None
-                                    and change_fraction(earlier, prepared[1])
-                                    < _STREAM_VISUAL_CHANGE_MIN_FRACTION):
-                                metrics["stream_frames_skipped"] += 1
-                                continue
+                                    and not propose_keyframe(earlier, prepared[1]).mask):
+                                publish = False
+                        if not publish and not requested:
+                            metrics["stream_frames_skipped"] += 1
+                            continue
                         try:
-                            self.hub.offer_prepared(
+                            evidence = self.hub.offer_prepared(
                                 robot_id, prepared, received, source=source,
                                 generation=generation,
                                 source_identity=source_identity,
                                 received_continuous_at=received_cont,
-                                received_wall_at=received_wall,
+                                received_wall_at=received_wall, publish=publish,
                             )
                         except (RuntimeError, ValueError):
                             metrics["stream_frames_skipped"] += 1
                         else:
+                            if requested and not request.reply.done():
+                                request.reply.set_result(evidence)
+                            if not publish:
+                                metrics["stream_frames_skipped"] += 1
+                                continue
                             metrics["stream_frames_selected"] += 1
                             # An attempted urgent frame that failed JPEG decoding
                             # must never masquerade as successful sensor context.
@@ -2207,8 +2293,10 @@ class MultimodalOrchestrator:
                     break
                 raise RuntimeError("XIAO camera stream ended")
             except asyncio.CancelledError:
+                self._end_motion_request(robot_id)
                 raise
             except Exception:
+                self._end_motion_request(robot_id)
                 failures += 1
                 self._metrics[robot_id]["stream_reconnects"] += 1
                 # Camera loss is not permission to touch the WROOM motor or
@@ -2362,6 +2450,7 @@ class MultimodalOrchestrator:
                 task = tasks.get(robot_id)
                 if task is not None and not task.done():
                     task.cancel()
+            self._end_motion_request(robot_id)
             self.hub.discard_video(robot_id)  # not voice_until
             # A lost authenticated voice session invalidates its tool turn,
             # unlike a camera-only outage that preserves nonvisual readings.
@@ -3084,7 +3173,7 @@ class MultimodalOrchestrator:
         # claim a scene is still current or delay new user turns.
         model_started = time.monotonic()
         model_started_cont = continuous_monotonic()
-        # Both images of a temporal comparison must still be fresh.
+        # Every image of a temporal comparison must still be fresh.
         if not self._look_frames_fresh(
             chosen, model_started, now_continuous=model_started_cont,
         ):
@@ -3389,6 +3478,8 @@ class MultimodalOrchestrator:
 
     async def close(self) -> None:
         self._closed = True
+        for robot_id in tuple(self._motion_requests):
+            self._end_motion_request(robot_id)
         self._frame_admission.close()
         self._camera_revocation_callback = None
         registries = (

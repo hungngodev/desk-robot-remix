@@ -2,6 +2,7 @@ import os
 import sys
 from pathlib import Path
 
+import httpx
 import pytest
 from desk_robot.config import Settings, load_settings
 
@@ -19,6 +20,19 @@ def _isolated_settings(filename: str, tmp_path: Path) -> Settings:
             "trials_file": tmp_path / "physical-trials.csv",
         },
     )
+
+
+@pytest.fixture
+def mock_http_network(monkeypatch):
+    """Replace network I/O while retaining client hooks and in-process app transports."""
+    def install(handler):
+        transport = httpx.MockTransport(handler)
+        monkeypatch.setattr(
+            httpx.AsyncHTTPTransport, "handle_async_request", transport.handle_async_request,
+        )
+        return transport
+
+    return install
 
 
 @pytest.fixture

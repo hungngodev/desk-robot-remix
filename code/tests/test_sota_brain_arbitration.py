@@ -20,7 +20,7 @@ from desk_robot.brain_arbiter import (
     backoff_seconds,
     claim_grant_allows,
     evaluate_receptivity,
-    qualitative_claim_violates_grant,
+    qualitative_claim_rejection,
 )
 from desk_robot.conversation import Conversation
 from desk_robot.conversation_consent import GroupContextConsent
@@ -386,48 +386,48 @@ def test_visual_recurring_region_nuisance():
 
 def test_claim_scoped_evidence_grant_blocks_hallucinations_keeps_metaphor():
     """#235: qualitative charge/distance/memory-as-sight claims fenced without breaking idioms."""
-    assert qualitative_claim_violates_grant(
+    assert qualitative_claim_rejection(
         "My charge is getting low.", None,
         now=10.0, robot_id="robot-01", consent_epoch=1, logical_turn_id=5,
-    ) is True
-    assert qualitative_claim_violates_grant(
+    ) == "unverified_or_contradictory_battery_claim"
+    assert qualitative_claim_rejection(
         "My social battery is getting low today!", None,
         now=10.0, robot_id="robot-01", consent_epoch=1, logical_turn_id=5,
-    ) is False
+    ) is None
     low_grant = EvidenceClaimGrant(
         robot_id="robot-01", evidence_id="ev-1", kind="aux_status",
         source_boot=1, acquisition_id=2, acquired_at=9.0, field_expires_at=12.0,
         consent_epoch=1, logical_turn_id=5, qualified=True,
         measured_fields={"soc_centi": 1200, "battery_low": True},
     )
-    assert qualitative_claim_violates_grant(
+    assert qualitative_claim_rejection(
         "My charge is getting low.", low_grant,
         now=10.0, robot_id="robot-01", consent_epoch=1, logical_turn_id=5,
-    ) is False
+    ) is None
     for state in ("critical", "empty", "dead", "depleted", "completely drained"):
-        assert qualitative_claim_violates_grant(
+        assert qualitative_claim_rejection(
             f"My battery is {state}.", low_grant,
             now=10.0, robot_id="robot-01", consent_epoch=1, logical_turn_id=5,
-        ) is True
-    assert qualitative_claim_violates_grant(
+        ) == "unverified_or_contradictory_battery_claim"
+    assert qualitative_claim_rejection(
         "The cup is 15 cm away from me.", low_grant,
         now=10.0, robot_id="robot-01", consent_epoch=1, logical_turn_id=5,
-    ) is True
+    ) == "unverified_distance_claim"
     mem_grant = EvidenceClaimGrant(
         robot_id="robot-01", evidence_id="mem-1", kind="memory",
         source_boot=None, acquisition_id=1, acquired_at=9.0, field_expires_at=20.0,
         consent_epoch=1, logical_turn_id=5, qualified=True, measured_fields={},
     )
     for opening in ("I can see", "I'm seeing", "I’m seeing", "I am seeing"):
-        assert qualitative_claim_violates_grant(
+        assert qualitative_claim_rejection(
             f"{opening} the red mug right now.", mem_grant,
             now=10.0, robot_id="robot-01", consent_epoch=1, logical_turn_id=5,
-        ) is True
+        ) == "unverified_visual_claim"
     for opening in ("I've grabbed", "I’ve grabbed", "I have grabbed"):
-        assert qualitative_claim_violates_grant(
+        assert qualitative_claim_rejection(
             f"{opening} the red mug.", mem_grant,
             now=10.0, robot_id="robot-01", consent_epoch=1, logical_turn_id=5,
-        ) is True
+        ) == "unverified_physical_action_claim"
     assert claim_grant_allows(
         low_grant, robot_id="robot-01", now=13.0, consent_epoch=1, logical_turn_id=5,
     ) is False
@@ -871,7 +871,7 @@ async def test_b02_pet_controller_live_proactive_bid_lifecycle_and_restart(
         state.last_scene_frame_at = clock[0]
         reply_text[0] = "Would you like a desk update?"
         speaker._confirm_playback = True
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         task = pet._speech_tasks.get("robot-01")
         assert task is not None
         await task
@@ -2435,7 +2435,7 @@ async def test_proactive_recall_fences_a_real_pending_operator_patch(
     from threading import Event
 
     from desk_robot.api import create_app
-    from desk_robot.proactive_brain import execute_extended_proactive_tool
+    from desk_robot.proactive_brain import proactive_memory_recall_receipt
 
     fleet.voice_memory_tools_enabled = True
     app = create_app(fleet)
@@ -2481,8 +2481,8 @@ async def test_proactive_recall_fences_a_real_pending_operator_patch(
         monkeypatch.setattr(store, "search", hold_old_search)
 
         async def recall(rid):
-            return await execute_extended_proactive_tool(
-                pet, rid, "memory_recall", query_hint="metronome",
+            return await proactive_memory_recall_receipt(
+                pet, rid, query_hint="metronome",
             )
 
         tasks = []
@@ -2521,3 +2521,26 @@ async def test_proactive_recall_fences_a_real_pending_operator_patch(
         assert editing.result().json()["corrected"] is True
         fresh = (await recall(robot))["data"]["memory_recall"]
         assert [ep["summary"] for ep in fresh["episodes"]] == [new]
+
+
+@pytest.mark.parametrize(("text", "unsupported"), [
+    ("I see a red key by the laptop.", True),
+    ("The red keys are right next to the cup.", True),
+    ("I spotted a red key behind the bottle.", True),
+    ("I see a red key. Should I check near the laptop?", False),
+    ("The red key is next to the mug?", False),
+    ("I can't tell whether the red key is by the laptop.", False),
+    ("You said the red key is by the laptop.", False),
+])
+def test_location_requires_more_than_pixel_labels(text, unsupported):
+    from desk_robot.brain_arbiter import desk_sighting_reply
+
+    data = {"source": "virtual_desk", "visible_matches": ["red key"]}
+    result = {"name": "look", "ok": True, "data": data}
+    reply = desk_sighting_reply(text, [result], desk_label="red key")
+    if unsupported:
+        assert "red key" in reply and "can't verify" in reply
+    else:
+        assert reply == text
+    data["source"] = "webcam"
+    assert desk_sighting_reply(text, [result], desk_label="red key") == text

@@ -3,7 +3,7 @@
 UART command and motor PWM conventions were adapted from VerdureBuddyRover (MIT),
 copyright 2026 创客社区（Hacker space）. The full required notice is retained at
 [VerdureBuddyRover MIT license](../../../docs/licenses/VerdureBuddyRover-MIT.txt).
-See [project attribution](../../../docs/ATTRIBUTION.md).
+See [project notices and source pins](../../../THIRD_PARTY_NOTICES.md).
 
 The portable parser, lease/watchdog, ramp, tests and hardware adapter add the
 integration behavior described in the project. Arduino/ESP-IDF/platform packages

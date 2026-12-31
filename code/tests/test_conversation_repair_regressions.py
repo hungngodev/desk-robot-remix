@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
-from desk_robot.brain_arbiter import EvidenceClaimGrant, qualitative_claim_violates_grant
+from desk_robot.brain_arbiter import EvidenceClaimGrant, qualitative_claim_rejection
 from desk_robot.conversation import Conversation
 from desk_robot.memory import MemoryStore
 from desk_robot.multimodal import CameraFrameHub
@@ -439,7 +439,7 @@ async def test_pet_close_cancels_pending_proactive_write_bounded_and_blocks_post
     ("I lifted the key.", grant("pickup_status", physical_grasp_verified=False)),
 ])
 def test_claim_requires_matching_evidence(text, receipt):
-    assert qualitative_claim_violates_grant(
+    assert qualitative_claim_rejection(
         text, receipt, now=10.0, robot_id="robot-01", consent_epoch=1, logical_turn_id=1,
     )
 
@@ -456,7 +456,7 @@ def test_claim_requires_matching_evidence(text, receipt):
     ("I lifted the key.", grant("pickup_status", physical_grasp_verified=True)),
 ])
 def test_matching_measurements_and_social_language_remain_usable(text, receipt):
-    assert not qualitative_claim_violates_grant(
+    assert not qualitative_claim_rejection(
         text, receipt, now=10.0, robot_id="robot-01", consent_epoch=1, logical_turn_id=1,
     )
 
@@ -521,6 +521,32 @@ async def test_late_tool_does_not_replace_current_decision_evidence():
     assert new_evidence.receipt is new_receipt
 
 
+def test_virtual_label_is_bound_to_one_idle_turn_and_its_original_deadline():
+    owner = SimpleNamespace(
+        max_observation_age=15.0,
+        settings=SimpleNamespace(camera_consent_generation=1, mode="simulation"),
+    )
+
+    def receipt(kind="activity_reconsideration"):
+        return PetController._build_proactive_claim_grant(
+            owner, "robot-01", PetState(), change=SceneChange(kind, "", 1.0),
+            generation=4, offered_at=9.0, fresh_receipt=None, desk_label="blue key",
+        )
+
+    claim = "I see a blue key."
+    scope = dict(now=10.0, robot_id="robot-01", consent_epoch=1, logical_turn_id=4)
+    current = receipt()
+    assert qualitative_claim_rejection(claim, current, **scope) is None
+    for changed in ({"now": 24.1}, {"robot_id": "robot-02"}, {"consent_epoch": 2},
+                    {"logical_turn_id": 5}):
+        assert qualitative_claim_rejection(
+            claim, current, **(scope | changed),
+        ) == "unverified_visual_claim"
+    assert qualitative_claim_rejection(claim, receipt("key"), **scope) == "unverified_visual_claim"
+    owner.settings.mode = "hardware"
+    assert qualitative_claim_rejection(claim, receipt(), **scope) == "unverified_visual_claim"
+
+
 def test_visual_grant_requires_camera_candidate_and_keeps_capture_expiry():
     owner = SimpleNamespace(
         max_observation_age=15.0, settings=SimpleNamespace(camera_consent_generation=1),
@@ -531,10 +557,10 @@ def test_visual_grant_requires_camera_candidate_and_keeps_capture_expiry():
             owner, "robot-01", PetState(), change=change, generation=1,
             offered_at=9.0, fresh_receipt=None, camera_derived=camera_derived,
         )
-        assert qualitative_claim_violates_grant(
+        assert qualitative_claim_rejection(
             "I see a key.", receipt, now=10.0, robot_id="robot-01",
             consent_epoch=1, logical_turn_id=1,
-        ) is (not camera_derived)
+        ) == (None if camera_derived else "unverified_visual_claim")
         if receipt is not None:
             assert receipt.field_expires_at == 24.0
     low = SceneChange("battery_low", "Battery low", 0.99)
@@ -911,6 +937,9 @@ async def test_b03_end_to_end_pet_to_bridge_decoder_claim_deadline(
     )
     bridge = importlib.util.module_from_spec(bridge_spec)
     monkeypatch.setitem(sys.modules, "desk_robot_bridge", bridge)
+    from desk_robot import realtime_omni_protocol as wire_protocol
+
+    monkeypatch.setitem(sys.modules, "desk_robot_omni_wire", wire_protocol)
     bridge_spec.loader.exec_module(bridge)
 
     omni_spec = importlib.util.spec_from_file_location(

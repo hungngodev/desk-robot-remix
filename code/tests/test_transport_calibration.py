@@ -1,10 +1,11 @@
 import json
-import time
 from pathlib import Path
 from runpy import run_path
+from types import SimpleNamespace
 
 import httpx
 import pytest
+from desk_robot import transport
 from desk_robot.calibration import Calibration
 from desk_robot.transport import (
     HeadError,
@@ -1299,16 +1300,17 @@ def test_pickup_calibration_load_refuses_ambiguous_json_fields(
     ],
 )
 async def test_pose_version_skew_isolated_from_legacy_head_operations(
-    settings, tokens, fault, unsupported,
+    settings, tokens, fault, unsupported, monkeypatch,
 ):
     robot = settings.robots[0]
     calls = []
     pose_reads = 0
-    last_sample_us = 0
+    now = 100.0
+    monkeypatch.setattr(transport, "time", SimpleNamespace(monotonic=lambda: now))
     jpeg = b"\xff\xd8\xff\xd9"
 
     def handler(request):
-        nonlocal pose_reads, last_sample_us
+        nonlocal pose_reads, now
         assert request.headers["Authorization"] == "Bearer " + tokens[robot.token_env]
         path = request.url.path
         calls.append(path)
@@ -1328,11 +1330,11 @@ async def test_pose_version_skew_isolated_from_legacy_head_operations(
             })
         assert path == "/api/pose" and request.method == "GET"
         pose_reads += 1
-        last_sample_us = max(last_sample_us + 1, int(time.monotonic() * 1_000_000))
+        now += 0.01
         packet = {
             "robot_id": robot.id, "v": 2, "heading_quality": "valid", "xy_quality": "valid",
             "body_boot": 4, "origin": 1,
-            "seq": pose_reads, "sample_us": last_sample_us,
+            "seq": pose_reads, "sample_us": round(now * 1_000_000),
             "x_mm": 10, "y_mm": -20, "yaw_mrad": 10, "quality": "valid", "head_boot": 8,
         }
         if pose_reads == 3:
@@ -1366,7 +1368,7 @@ async def test_pose_version_skew_isolated_from_legacy_head_operations(
         assert isinstance(rejected.value, PoseUnsupported) is unsupported
         if unsupported:
             assert head.pose_fence.blocked_reason == "pose_unsupported"
-        assert head.pose_fence.current(time.monotonic()) is None
+        assert head.pose_fence.current(now) is None
         assert head.pose_fence.needs_reanchor
         assert not head.pose_fence.owns_continuous_receipt(continuous)
         assert (await head.status())["armed"] is False

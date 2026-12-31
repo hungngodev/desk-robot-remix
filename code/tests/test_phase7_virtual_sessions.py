@@ -62,6 +62,7 @@ from desk_robot.virtual_desk import (
     VirtualDeskWorld,
 )
 from desk_robot.virtual_mcp_head import VirtualMcpHead
+from desk_robot.vision import SceneChange
 from standing_cue_fixture import match_stored_standing_cue, seed_witness
 from test_memory_tombstone_budget import read_fence
 
@@ -165,6 +166,76 @@ def _set_env_tokens(monkeypatch: pytest.MonkeyPatch) -> tuple[str, str]:
     monkeypatch.setenv("DESK_ROBOT_API_TOKEN", op)
     monkeypatch.setenv("DESK_ROBOT_TOOL_TOKEN", tool)
     return op, tool
+
+
+@pytest.mark.parametrize("target", [0, 1])
+async def test_profile_undo_cannot_reclaim_a_reused_name(tmp_path, monkeypatch, target):
+    token, _ = _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path, two_pets=True)
+    settings.pet_autostart_enabled = False
+    async with _open_app(create_app(settings)) as (_, client):
+        client.headers["Authorization"] = f"Bearer {token}"
+        first, second = "/v1/pet/robot-01", "/v1/pet/robot-02"
+
+        async def edit(pet, revision, name):
+            return await client.post(pet + "/behavior", json={
+                "expected_revision": revision, "name": name, "character": "Likes riddles.",
+            })
+
+        async def profiles():
+            return [(await client.get(pet + "/profile")).json() for pet in (first, second)]
+
+        if target:
+            (await edit(first, 0, "Mèo")).raise_for_status()
+        alias = "ME\u0300O" if target else "pIP"
+        assert (await edit(second, 0, alias)).status_code == 422
+        (await edit(first, target, "Bean")).raise_for_status()
+        (await edit(second, 0, alias)).raise_for_status()
+        before = await profiles()
+        undo = first + "/behavior/undo"
+        assert (await client.post(undo, json={"target_revision": target})).status_code == 422
+        assert await profiles() == before
+        (await edit(second, 1, "Dot")).raise_for_status()
+        (await client.post(undo, json={"target_revision": target})).raise_for_status()
+        assert [p["name"] for p in await profiles()] == ["Mèo" if target else "Pip", "Dot"]
+
+
+async def test_profile_names_after_changed_defaults(tmp_path):
+    settings = _make_settings(tmp_path, two_pets=True)
+    memory = MemoryStore(settings.memory_dir, [robot.id for robot in settings.robots])
+    memory.save_behavior_revision(
+        "robot-01", 0, name="Bean", character="Likes tea.", preferences=(),
+    )
+    settings.robots[1].name = "bean"
+
+    def restart():
+        return PetController(
+            settings, heads={}, scene=SimulatedScene(),
+            conversation=Conversation(settings, SimulatedChat(), SimulatedSpeaker(), memory=memory),
+            memory=memory,
+        )
+
+    with pytest.raises(ValueError, match="unique pet names"):
+        await restart().close()
+    settings.robots[1].name = "Dot"
+    restarted = restart()
+    assert [robot.name for robot in settings.robots] == ["Bean", "Dot"]
+    await restarted.close()
+
+
+async def test_profile_names_are_unique_across_concurrent_edits(tmp_path, monkeypatch):
+    token, _ = _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path, two_pets=True)
+    settings.pet_autostart_enabled = False
+    async with _open_app(create_app(settings)) as (_, client):
+        client.headers["Authorization"] = f"Bearer {token}"
+        replies = await asyncio.gather(*(
+            client.post(f"/v1/pet/{robot.id}/behavior", json={
+                "expected_revision": 0, "name": "Bean", "character": "Likes riddles.",
+            }) for robot in settings.robots
+        ))
+        assert sorted(r.status_code for r in replies) == [200, 422]
+        assert sum(r.name == "Bean" for r in settings.robots) == 1
 
 
 # --- S01: Bootstrap, reopen, restart, single pet, Motion off ---
@@ -495,7 +566,7 @@ async def test_typed_explicit_quiet_survives_restart_without_model_or_peer_effec
     tmp_path, monkeypatch, entry,
 ):
     import desk_robot.conversation as conversation_module
-    from desk_robot.conversation import parse_timed_quiet_duration_s
+    from desk_robot.spoken_requests import parse_timed_quiet_duration_s
 
     op, _ = _set_env_tokens(monkeypatch)
     rid, peer = "robot-01", "robot-02"
@@ -907,11 +978,11 @@ async def test_s06_reminder_eligibility_uses_virtual_autostart_safety_status(
         elif safety == "watchdog":
             await head.command("armdrive")
             head.world.step(BODY_IDLE_WATCHDOG_MS + 1)
-            await wait_for_safety("command_timeout", False)
+            await wait_for_safety("command_timeout_latched", False)
 
         intent = rt.memory.create_standing_intent(rid, "virtual", "blue keys", "Pack the keys.")
         if operation == "checkin":
-            source = seed_witness(rt.memory, rid, "blue keys on the mat")
+            source = seed_witness(rt.memory, rid, "blue keys on the mat", cue_source="virtual")
             claimed = rt.memory.claim_standing_intent(intent, "first_attempt", source=source)
             assert claimed is not None
             assert rt.memory.mark_standing_intent_ambiguous(claimed)
@@ -1495,15 +1566,22 @@ async def test_s11_handling_contact_empty_closure_and_slip(tmp_path):
     _, _, _, _, _, pet = _make_pet(tmp_path)
     try:
         pet.settings.robot("robot-01").motion_enabled = True
+        state = pet.states["robot-01"]
+        state.enabled = True
+        await pet._touch_from_body("robot-01", state.generation)
         pet.spatial = SimpleNamespace(
-            states={"robot-01": SimpleNamespace(grid=object(), envelope=object())},
+            states={"robot-01": SimpleNamespace(
+                grid=SimpleNamespace(anchored=True), envelope=object(),
+            )},
             plan_navigation=lambda rid, **kw: (
                 SimpleNamespace(status="planned", reason=None), None, None,
             ),
         )
-        pet.coordinator = SimpleNamespace(
-            navigate=lambda rid, **kw: SimpleNamespace(id="job-s11", state="queued"),
-        )
+
+        async def approach(rid, **kw):
+            return SimpleNamespace(id="job-s11", state="queued")
+
+        pet.coordinator = SimpleNamespace(approach=approach)
         pet.turn_states["robot-01"].on_human_speech_onset()
         reg = pet._build_active_tool_registry("robot-01")
         turn = InteractionTurn("robot-01", 1, "human", "approach the keys", is_directed=True)
@@ -1511,6 +1589,7 @@ async def test_s11_handling_contact_empty_closure_and_slip(tmp_path):
             [ToolCall("ap1", "approach", {"target": "keys", "max_steps": 4}, 1)],
             turn, pet.turn_states["robot-01"], motion_ready=True,
         )
+        assert res[0].ok and res[0].data["dispatched"] is True
         assert res[0].data["pickup_authorized"] is False
     finally:
         await pet.close()
@@ -1523,7 +1602,7 @@ async def test_s11_handling_contact_empty_closure_and_slip(tmp_path):
         await head.command("grip 110")
         assert world.held_object == obj_name
         assert world.jaw_force_raw > 2000
-        world.inject_slip()
+        world.release_object()
         assert world.held_object is None
         assert world.jaw_force_raw < 500
         world.move_object(obj_name, 750.0, 300.0)
@@ -1625,7 +1704,7 @@ async def test_s13_optional_input_fault_isolation_and_reconnect():
     world.range_fault_lanes.add(0)
     world.set_dock_state(observing=False)
     st = await head.status()
-    assert st["range_front"]["valid"] is False
+    assert st["ranges"]["valid_mask"] & 16 == 0
     # Unrelated face cues remain completely responsive during peripheral faults.
     face = await head.face_event("face_happy")
     assert face["ok"] is True and head.current_face == "happy"
@@ -1633,7 +1712,7 @@ async def test_s13_optional_input_fault_isolation_and_reconnect():
     world.range_fault_lanes.clear()
     world.set_dock_state(observing=True)
     st2 = await head.status()
-    assert st2["range_front"]["valid"] is True
+    assert st2["ranges"]["valid_mask"] & 16 == 16
     aux2 = validate_aux(await head.aux_status(), "robot-01")
     assert aux2["dock"]["valid"] is True
 
@@ -2216,37 +2295,56 @@ async def test_visible_objects_come_from_the_interactive_desks_camera(tmp_path, 
             assert result.ok
             return result.data
 
+        for label in ("blocks", "blue cubes", "wrapped candies"):
+            assert (await look(label))["detected"] is False
+        assert (await look("purple blocks"))["reason"] == "unsupported_label"
         assert (await look())["detected"] is True
         near = await look("blue keys near the laptop")
         assert near["target"] == "blue keys"
         assert near["visible_matches"] == ["blue key"]
-        assert (await look("purple keys near blue keys"))["visible_matches"] == []
+        miss = await look("red keys")
+        assert miss["detected"] is False and not miss["visible_matches"] and not miss["boxes"]
+        assert sorted(miss["scene_labels"]) == ["blue key", "red tape"]
+        unsupported = await look("purple keys near blue keys")
+        assert unsupported["reason"] == "unsupported_label"
+        assert not unsupported["visible_matches"] and "detected" not in unsupported
+        assert sorted((await look(None))["visible_matches"]) == ["blue key", "red tape"]
         response = await client.post(path, headers=hdr, json={
             "action": "set_occluded", "name": "blue keys", "occluded": True,
         })
         assert response.status_code == 200
-        assert (await look())["detected"] is False
+        miss = await look()
+        assert miss["detected"] is False and miss["scene_labels"] == ["red tape"]
         hidden = await head.snapshot()
         assert await vision.detect(hidden, "blue keys") == []
         assert await rt.pet.scene.compare(pixels, pixels) is None
         change = await rt.pet.scene.compare(pixels, hidden)
         assert change and "blue" in change.description and "red" not in change.description
+        await client.post(path, headers=hdr, json={"action": "reset", "scene": "default"})
+        assert (await look("blue cubes"))["visible_matches"] == ["blue block"]
+        assert (await look("blocks"))["visible_matches"] == ["blue block"]
         await client.post("/ui/api/pet/robot-01/media/source", headers=hdr,
                           json={"source": "none"})
         assert (await look())["captured"] is False
 
 
-@pytest.mark.parametrize("case", ["implicit", "comparative", "explicit_question"])
+@pytest.mark.parametrize("case", [
+    "implicit", "comparative", "explicit_question", "corrected_question", "ambiguous_question",
+])
 async def test_ui_look_uses_corrected_target_in_same_turn(tmp_path, monkeypatch, case):
     _set_env_tokens(monkeypatch)
     settings = _make_settings(tmp_path)
     settings.vision_model = "test-local-vision"
     speaker = SimulatedSpeaker(confirm_playback=True)
     explicit_question = "Do you see the red keys by the keyboard?"
+    corrected_question = "Do you see the blue keys?"
+    ambiguous_question = "Can you see both the blue keys and the red keys?"
     prompt = {
         "implicit": "Not the red keys, the blue ones. Do you see them?",
         "comparative": "Check the red keys first, then the blue ones instead.",
         "explicit_question": "I'm interested in the blue keys, but first check the red keys.",
+        "corrected_question": "I meant the blue keys instead of the red keys.",
+        "ambiguous_question": "I want the blue keys. Can you see both sets of keys?",
     }[case]
     contexts: list[dict] = []
     questions: list[str] = []
@@ -2256,6 +2354,8 @@ async def test_ui_look_uses_corrected_target_in_same_turn(tmp_path, monkeypatch,
             questions.append(question)
             return {
                 explicit_question: "I don't see the red keys by the keyboard.",
+                corrected_question: "I see the blue keys.",
+                ambiguous_question: "I can only confirm one set.",
                 "Briefly describe what you see near red keys.": "I don't see the red keys.",
                 "Briefly describe what you see near blue keys.": "I see the blue keys.",
             }[question]
@@ -2277,6 +2377,8 @@ async def test_ui_look_uses_corrected_target_in_same_turn(tmp_path, monkeypatch,
                     "implicit": {},
                     "comparative": {"focus": "red keys"},
                     "explicit_question": {"question": explicit_question},
+                    "corrected_question": {"question": corrected_question},
+                    "ambiguous_question": {"question": ambiguous_question},
                 }[case]
                 calls = [{"name": "look", "arguments": args}]
                 if case == "explicit_question":
@@ -2328,13 +2430,19 @@ async def test_ui_look_uses_corrected_target_in_same_turn(tmp_path, monkeypatch,
             expected = [("blue keys", True)]
             if case == "comparative":
                 expected.insert(0, ("red keys", False))
+            elif case == "corrected_question":
+                assert questions == [corrected_question]
+            elif case == "ambiguous_question":
+                assert questions == [ambiguous_question]
+                expected = [(None, None)]
+                assert "detected" not in reads[0] and "boxes" not in reads[0]
             elif case == "explicit_question":
                 expected = [("red keys", False)]
                 assert questions == [explicit_question]
                 (approach,) = [row for row in result["tool_results"] if row["name"] == "approach"]
                 assert not approach["ok"] and "active_motion_and_pose" in approach["error"]
                 assert result["motor_authorized"] is False
-            observed = [(read["target"], read["detected"]) for read in reads]
+            observed = [(read["target"], read.get("detected")) for read in reads]
             assert observed == expected, observed
             assert all(read["source"] == "virtual_desk" for read in reads)
             targets = [c["active_target"] for c in contexts]
@@ -2344,6 +2452,152 @@ async def test_ui_look_uses_corrected_target_in_same_turn(tmp_path, monkeypatch,
             assert result["active_target"] == "blue keys"
             state = (await client.get(path + "/state")).json()
             assert state["active_target"] == "blue keys" and state["motion_enabled"] is False
+
+
+@pytest.mark.parametrize("stage", [
+    "current", "first_plan", "detector", "pending_look", "second_plan",
+])
+async def test_desk_edit_retires_camera_derived_writes(tmp_path, monkeypatch, stage):
+    rid = "robot-01"
+    settings = _make_settings(tmp_path)
+    speaker = SimulatedSpeaker(confirm_playback=True)
+    requests = []
+
+    def model(request):
+        message = json.loads(request.content)["messages"][-1]
+        requests.append(message)
+        if len(requests) == 1:
+            writes = [{"name": "idea", "arguments": {"summary": "Red keys are here."}}]
+            if stage == "first_plan":
+                context = json.loads(message["content"])
+                assert context["observations"]["latest_change"]["source"] == "virtual_desk"
+                media.retire_desk_view(rid)
+                calls = writes
+            else:
+                calls = [{"name": "look", "arguments": {"focus": "red keys"}}]
+                if stage != "second_plan":
+                    calls += [{"name": "express", "arguments": {"mood": "happy"}}, *writes]
+        elif stage == "second_plan" and len(requests) == 2:
+            assert message["role"] == "tool" and "red key" in message["content"]
+            media.retire_desk_view(rid)
+            calls = [{"name": "idea", "arguments": {"summary": "Red keys are here."}}]
+        elif stage == "detector":
+            (receipt,) = json.loads(message["content"])["tool_results"]
+            assert receipt["status"] == "canceled" and not receipt["data"]
+            return httpx.Response(200, json={"message": {"content": json.dumps({
+                "action": "speak", "text": "I cannot confirm where they are.",
+            })}})
+        else:
+            calls = []
+        return httpx.Response(200, json={"message": {"content": json.dumps({
+            "action": "tool" if calls else "speak", "text": "" if calls else "Saved.",
+            "mood": "none", "active_target": "red keys", "tool_calls": calls,
+        })}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as local:
+        rt = Runtime(settings, chat=OllamaChat(settings, local), speaker=speaker)
+        pet, media = rt.pet, rt.virtual_media
+        head = pet.heads[rid]
+        cue = head.face_event
+        events = []
+        detect = rt.coordinator.vision.detect
+
+        async def detect_then_edit(image, label):
+            hits = await detect(image, label)
+            media.retire_desk_view(rid)
+            return hits
+
+        async def face(event):
+            result = await cue(event)
+            if event == "mood:happy":
+                events.append(event)
+                if stage == "pending_look":
+                    media.retire_desk_view(rid)
+            return result
+
+        monkeypatch.setattr(head, "face_event", face)
+        if stage == "detector":
+            monkeypatch.setattr(rt.coordinator.vision, "detect", detect_then_edit)
+        try:
+            if stage == "first_plan":
+                state = pet.states[rid]
+                state.enabled = True
+                pet.voice_monitor_ready = False
+                pet._consider_speech(
+                    rid, SceneChange("object", "red keys", 0.97), state.generation,
+                    camera_derived=True, camera_generation=media.desk_epoch(rid),
+                )
+            reply = await pet.run_brain_turn(rid, InteractionTurn(
+                rid, 0, "human", "Save where the keys are.", is_directed=True,
+                source_event_id="red-keys",
+            ))
+            assert bool(events) == (stage in {"pending_look", "current"})
+            assert len(requests) == (2 if stage in {"current", "detector", "second_plan"} else 1)
+            ideas = [idea.summary for idea in rt.memory.list_active_ideas(rid)]
+            if stage == "current":
+                assert reply.tool_results[0]["data"]["detected"] and reply.text == "Saved."
+                assert ideas == ["Red keys are here."]
+            elif stage == "detector":
+                assert not ideas and reply.text == "I cannot confirm where they are."
+            else:
+                assert not ideas and not speaker.spoken and reply.action == "silence"
+                assert not reply.text and not reply.tool_results and not reply.active_target
+        finally:
+            await rt.close()
+
+
+@pytest.mark.parametrize("change", ["desk_edit", "regrant"])
+async def test_queued_approach_keeps_look_authority_across_own_motion(tmp_path, change):
+    rid = "robot-01"
+    settings = _make_settings(tmp_path)
+    jobs = []
+
+    class Chat:
+        async def decide(self, context, tools, *, turn_generation):
+            if not context.get("tool_results"):
+                return BrainDecision(action="tool", tool_calls=(
+                    ToolCall("see", "look", {"focus": "red keys"}),
+                    ToolCall("move", "approach", {"target": "red keys"}),
+                ))
+            return BrainDecision(action="silence")
+
+    async def approach(robot_id, *, turn_current, **kwargs):
+        assert turn_current()
+        jobs.append(turn_current)
+        return SimpleNamespace(id="route", state="queued")
+
+    rt = Runtime(settings, chat=Chat(), speaker=SimulatedSpeaker())
+    try:
+        pet = rt.pet
+        state = pet.states[rid]
+        state.enabled = True
+        await pet._touch_from_body(rid, state.generation)
+        settings.robot(rid).motion_enabled = True
+        pet.spatial = SimpleNamespace(states={
+            rid: SimpleNamespace(grid=SimpleNamespace(anchored=True), envelope=object()),
+        })
+        rt.coordinator.approach = approach
+        result = await pet.run_brain_turn(rid, InteractionTurn(
+            rid, 0, "human", "Look for and approach the red keys.", is_directed=True,
+        ))
+        assert result.tool_results[0]["data"]["detected"]
+        assert result.tool_results[1]["data"]["dispatched"]
+        (current,) = jobs
+        head = pet.heads[rid]
+        world = rt.world_for(rid)
+        start = world.x_mm
+        await head.command("arm")
+        await head.command("drive 40 40 120")
+        world.step(120)
+        assert world.x_mm > start and current()
+        if change == "desk_edit":
+            rt.virtual_media.retire_desk_view(rid)
+        else:
+            rt.virtual_media.set_camera_enabled(rid, False)
+            rt.virtual_media.set_camera_enabled(rid, True)
+        assert not current()
+    finally:
+        await rt.close()
 
 
 async def test_camera_switch_retires_old_observations_but_keeps_simulated_vision(
@@ -2390,7 +2644,7 @@ async def test_camera_switch_retires_old_observations_but_keeps_simulated_vision
         await pet._observe(rid, state.generation)
         assert observed == ["webcam", "virtual_desk", "virtual_desk"]
         assert not pet._camera_generation_current(rid, prior)
-        assert not media.status(rid)["camera_capture_active"]
+        assert media.latest_frame(rid) is None
 
 
 async def test_change_virtual_body_retires_pose_turn_audio_and_motion(tmp_path, monkeypatch):

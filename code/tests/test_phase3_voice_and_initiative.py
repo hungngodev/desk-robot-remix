@@ -6,11 +6,10 @@ import asyncio
 import contextlib
 import hashlib
 import hmac
-import importlib.util
 import json
-import sys
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import httpx
@@ -43,9 +42,9 @@ from desk_robot.speech_adapters import KokoroHeadSpeaker
 from desk_robot.streamed_ollama import join_spoken_segments, ollama_speech_segments
 from desk_robot.vision import SceneChange
 from standing_cue_fixture import match_stored_standing_cue
+from xiaozhi_overlay import installed_bridge
 
 ROOT = Path(__file__).resolve().parents[2]
-OVERLAY_DIR = ROOT / "code" / "laptop" / "server" / "overlay"
 
 
 def _make_settings(tmp_path: Path, *, mode: str = "simulation") -> Settings:
@@ -83,12 +82,14 @@ def _signed_voice_headers(
     tool_token: str,
     speech_token: str,
     receipt_id: str,
+    bridge_session_id: str,
 ) -> dict[str, str]:
     path = f"/v1/pet/{robot_id}/voice-turn"
     issued_us = time.monotonic_ns() // 1000
     body_sha = hashlib.sha256(raw_body).hexdigest()
     msg = json.dumps(
-        [2, robot_id, device_id, generation, "POST", path, "", body_sha, issued_us, receipt_id],
+        [3, robot_id, device_id, bridge_session_id, generation,
+         "POST", path, "", body_sha, issued_us, receipt_id],
         separators=(",", ":"),
         ensure_ascii=True,
     ).encode("ascii")
@@ -100,21 +101,15 @@ def _signed_voice_headers(
         "X-Desk-Robot-Tool-Receipt-Id": receipt_id,
         "X-Desk-Robot-Tool-Receipt-At-Us": str(issued_us),
         "X-Desk-Robot-Tool-Receipt-Device": device_id,
+        "X-Desk-Robot-Bridge-Session": bridge_session_id,
         "X-Desk-Robot-Tool-Receipt-Generation": str(generation),
         "X-Desk-Robot-Tool-Receipt-Signature": sig,
     }
 
 
 def _load_bridge():
-    if str(OVERLAY_DIR) not in sys.path:
-        sys.path.insert(0, str(OVERLAY_DIR))
-    path = OVERLAY_DIR / "desk_robot_bridge.py"
-    spec = importlib.util.spec_from_file_location("dr_bridge_p3", path)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
-    return mod
+    with pytest.MonkeyPatch.context() as patch, TemporaryDirectory() as folder:
+        return installed_bridge(patch, Path(folder))
 
 
 def _make_pet(tmp_path: Path, *, chat=None, speaker=None):
@@ -543,7 +538,9 @@ async def test_unseeded_voice_correction_discards_stale_lookup(tmp_path, monkeyp
             close=_noop_close,
         )
         rt._voice_turn_generations = {"robot-01": 1}
-        rt.voice_events = SimpleNamespace(monitor_ready=True, _event_generation=1)
+        rt.voice_events = SimpleNamespace(
+            monitor_ready=True, _event_generation=1, bridge_session_id="fixture-bridge-session",
+        )
 
         body1 = json.dumps(
             {"text": "Where are my keys?", "event_id": "vx_1"},
@@ -551,6 +548,7 @@ async def test_unseeded_voice_correction_discards_stale_lookup(tmp_path, monkeyp
         ).encode("utf-8")
         h1 = _signed_voice_headers(
             "robot-01", "dev-01", 1, body1,
+            bridge_session_id=rt.voice_events.bridge_session_id,
             tool_token=tool, speech_token=speech, receipt_id="11" * 16,
         )
         body2 = json.dumps(
@@ -559,6 +557,7 @@ async def test_unseeded_voice_correction_discards_stale_lookup(tmp_path, monkeyp
         ).encode("utf-8")
         h2 = _signed_voice_headers(
             "robot-01", "dev-01", 2, body2,
+            bridge_session_id=rt.voice_events.bridge_session_id,
             tool_token=tool, speech_token=speech, receipt_id="22" * 16,
         )
         transport = httpx.ASGITransport(app=app)
@@ -579,6 +578,92 @@ async def test_unseeded_voice_correction_discards_stale_lookup(tmp_path, monkeyp
             assert r1.status_code == 409
             assert rt.pet.turn_states["robot-01"].active_target == "red keys"
             assert seen_sessions == ["dev-01:1:1", "dev-01:1:2"]
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+async def test_signed_omitted_target_keeps_original_source_through_forget(
+    tmp_path, monkeypatch, explicit,
+):
+    operator, tool, speech = "o" * 40, "t" * 40, "s" * 40
+    monkeypatch.setenv("DESK_ROBOT_API_TOKEN", operator)
+    monkeypatch.setenv("DESK_ROBOT_TOOL_TOKEN", tool)
+    monkeypatch.setenv("DESK_ROBOT_SPEECH_TOKEN", speech)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    app = create_app(settings)
+    marker = "Source-linked cerulean motif 901"
+    seen = []
+
+    async def provider(request):
+        assert request.url.host == "127.0.0.1" and request.url.path == "/api/chat"
+        messages = json.loads(request.content)["messages"]
+        ctx = json.loads(next(m["content"] for m in reversed(messages) if m["role"] == "user"))
+        seen.append(ctx)
+        decision = {"action": "silence"}
+        if ctx["text"] == "Create the project now.":
+            decision["active_target"] = marker
+            if not ctx.get("tool_results"):
+                decision.update(action="tool", tool_calls=[{"name": "idea", "arguments": {
+                    "op": "promote_project", "title": "Private study", "summary": marker,
+                }}])
+        return httpx.Response(200, json={"message": {"content": json.dumps(decision)}})
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.MockTransport(provider), trust_env=False) as model,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://127.0.0.1",
+                          trust_env=False) as client,
+    ):
+        rt = app.state.runtime
+        voice_task = getattr(rt, "_voice_task", None)
+        if voice_task is not None and not voice_task.done():
+            voice_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await voice_task
+        rt.conversation.chat.client = model
+        rt.pet.voice_monitor_ready = True
+
+        async def _noop_close():
+            return None
+
+        rt.multimodal = SimpleNamespace(
+            _turn_epoch={"robot-01": 1}, hub=CameraFrameHub(["robot-01"]), close=_noop_close,
+        )
+        rt._voice_turn_generations = {"robot-01": 1}
+        rt.voice_events = SimpleNamespace(
+            monitor_ready=True, _event_generation=1, bridge_session_id="signed-target-session",
+        )
+        auth = {"Authorization": f"Bearer {operator}"}
+        url = "/v1/pet/robot-01"
+        a = await client.post(url + "/turn", headers=auth, json={
+            "event_id": "typed-target-a", "text": "Create the project now.",
+        })
+        assert a.status_code == 200, a.text
+        assert a.json()["active_target"] == marker
+        assert rt.memory.list_projects("robot-01")[0].summary == marker
+        payload = {"text": "Please continue silently.", "event_id": "signed-target-b"}
+        if explicit:
+            payload["active_target"] = marker
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        signed = _signed_voice_headers(
+            "robot-01", "dev-01", 1, body,
+            bridge_session_id=rt.voice_events.bridge_session_id,
+            tool_token=tool, speech_token=speech, receipt_id="33" * 16,
+        )
+        b = await client.post(url + "/voice-turn", headers=signed, content=body)
+        assert b.status_code == 200, b.text
+        assert seen[-1]["active_target"] == b.json()["active_target"] == marker
+        forgotten = await client.post(url + "/forget", headers=auth, json={
+            "event_ids": ["typed-target-a"],
+        })
+        assert forgotten.status_code == 200 and forgotten.json()["projects_deleted"] == 1
+        assert not rt.memory.list_projects("robot-01")
+        follow = await client.post(url + "/turn", headers=auth, json={
+            "event_id": "typed-fresh-followup", "text": "Where is it?",
+        })
+        assert follow.status_code == 200, follow.text
+        expected = marker if explicit else None
+        assert seen[-1]["active_target"] == follow.json()["active_target"] == expected
 
 
 @pytest.mark.parametrize("typed_turn_active", [False, True])

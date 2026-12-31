@@ -16,8 +16,9 @@ from desk_robot.api import create_app
 from desk_robot.mac_voice import MacVoice
 from desk_robot.memory import MemoryDatabaseMissing
 from desk_robot.runtime import Runtime
-from desk_robot.simulator import SimulatedHead, SimulatedScene, SimulatedSpeaker, SimulationVision
+from desk_robot.simulator import SimulatedHead, SimulatedScene, SimulationVision
 from desk_robot.speech_adapters import OllamaChat
+from test_pet import PassiveBudgetSimulatedSpeaker
 from test_phase7_virtual_sessions import _csrf_from_ui, _make_settings, _open_app, _set_env_tokens
 
 _ROBOT = "robot-01"
@@ -287,8 +288,7 @@ async def test_forget_retires_only_the_exact_completed_or_pending_source(
                     forgotten_id = project["id"]
                 counts = (len(calls), len(syntheses), len(clips))
                 if delay_completed_waiter:
-                    tracked = runtime.pet._inflight_turns[(_ROBOT, _EVENT)]
-                    future = getattr(tracked, "future", tracked)
+                    future = runtime.pet._turn_replies[_ROBOT].pending[_EVENT].future
 
                     class DelayedWaiterSchedule:
                         """Delay only the actual existing joined caller's await resumption."""
@@ -329,7 +329,7 @@ async def test_forget_retires_only_the_exact_completed_or_pending_source(
                         assert duplicate["tool_results"] == original["tool_results"]
                         assert await ask(_ROBOT, _EVENT, _TEXT) == original
                         assert (len(calls), len(syntheses), len(clips)) == counts
-                        assert (_ROBOT, _EVENT) not in runtime.pet._inflight_turns
+                        assert _EVENT not in runtime.pet._turn_replies[_ROBOT].pending
                         return
 
             if case in {"detached", "failed"}:
@@ -377,7 +377,7 @@ async def test_forget_retires_only_the_exact_completed_or_pending_source(
                 # user turns while the retired source owner is still awaiting.
                 for event_id in ("new-turn-a", "new-turn-b"):
                     await ask(_ROBOT, event_id, _FRESH_TEXT)
-                assert _EVENT not in runtime.pet._completed_turns[_ROBOT]
+                assert _EVENT not in runtime.pet._turn_replies[_ROBOT].completed
                 counts = (len(calls), len(syntheses), len(clips))
                 _assert_blank(await ask(_ROBOT, _EVENT, _TEXT), forgotten_id)
                 assert (len(calls), len(syntheses), len(clips)) == counts
@@ -386,7 +386,7 @@ async def test_forget_retires_only_the_exact_completed_or_pending_source(
                 # exact retirement identity after the bounded cache evicts it.
                 for event_id in ("new-turn-a", "new-turn-b"):
                     await ask(_ROBOT, event_id, _FRESH_TEXT)
-                assert _EVENT not in runtime.pet._completed_turns[_ROBOT]
+                assert _EVENT not in runtime.pet._turn_replies[_ROBOT].completed
                 counts = (len(calls), len(syntheses), len(clips))
                 extra_retry = asyncio.create_task(ask(_ROBOT, _EVENT, _TEXT))
                 await asyncio.sleep(0.02)
@@ -396,7 +396,7 @@ async def test_forget_retires_only_the_exact_completed_or_pending_source(
                 _assert_blank(await asyncio.wait_for(retry, 3), forgotten_id)
                 if extra_retry is not None:
                     _assert_blank(await asyncio.wait_for(extra_retry, 3), forgotten_id)
-                assert (_ROBOT, _EVENT) not in runtime.pet._inflight_turns
+                assert _EVENT not in runtime.pet._turn_replies[_ROBOT].pending
             elif owner is not None:
                 release.set()
                 late_owner, late_retry = await asyncio.wait_for(
@@ -432,10 +432,10 @@ async def test_forget_retires_only_the_exact_completed_or_pending_source(
         # Durable tombstones independently prevent recreation after Runtime restart.
         async with session() as (_, _, ask, projects):
             assert await projects(_ROBOT) == [unrelated_row]
+            counts = (len(calls), len(syntheses), len(clips))
             late = await ask(_ROBOT, _EVENT, _TEXT)
-            assert late["text"] == "A project could not be created."
-            assert all(not row["ok"] for row in late["tool_results"])
-            assert _MARKER not in repr(late) and forgotten_id not in repr(late)
+            _assert_blank(late, forgotten_id)
+            assert (len(calls), len(syntheses), len(clips)) == counts
             assert await projects(_ROBOT) == [unrelated_row]
             assert [row["id"] for row in await projects(_PEER)] == [peer_id]
 
@@ -448,9 +448,10 @@ _NATIVE_MARKER = "Synthetic private native outcome."
 _NATIVE_ACK = "Synthetic native acknowledgment."
 
 
+@pytest.mark.parametrize("action", ["speak", "silence"])
 @pytest.mark.parametrize("case", ["success", "partial", "detached"])
 async def test_native_explicit_forget_retires_only_committed_exact_events(
-    tmp_path, monkeypatch, case
+    tmp_path, monkeypatch, case, action
 ):
     op, tool = _set_env_tokens(monkeypatch)
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
@@ -476,21 +477,9 @@ async def test_native_explicit_forget_retires_only_committed_exact_events(
         if context["text"] == _REVOCATION_TEXT:
             # A concurrent explicit acknowledgement may be completed before
             # native privacy admission finishes; no invented new project.
-            return httpx.Response(
-                200,
-                json={
-                    "message": {"content": json.dumps({"action": "silence", "text": _NATIVE_ACK})}
-                },
-            )
+            return _decision(action, _NATIVE_ACK)
         if context.get("tool_results") is not None:
-            return httpx.Response(
-                200,
-                json={
-                    "message": {
-                        "content": json.dumps({"action": "silence", "text": _NATIVE_MARKER})
-                    }
-                },
-            )
+            return _decision(action, _NATIVE_MARKER)
         return httpx.Response(
             200,
             json={
@@ -515,11 +504,12 @@ async def test_native_explicit_forget_retires_only_committed_exact_events(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(provider), trust_env=False) as mock:
         heads = {r.id: SimulatedHead(r.id) for r in settings.robots}
+        speaker = PassiveBudgetSimulatedSpeaker(confirm_playback=True)
         rt = Runtime(
             settings,
             heads=heads,
             chat=OllamaChat(settings, mock),
-            speaker=SimulatedSpeaker(confirm_playback=True),
+            speaker=speaker,
             scene=SimulatedScene(),
             vision=SimulationVision(),
         )
@@ -553,12 +543,14 @@ async def test_native_explicit_forget_retires_only_committed_exact_events(
             assert normal.status_code == 200, normal.text
             assert normal.json()["ephemeral_context_added"], normal.json()
             earlier = await ask(_ROBOT, _NATIVE_EARLIER, _NATIVE_TEXT)
-            assert earlier["text"] == _NATIVE_MARKER, earlier
+            assert earlier["action"] == action
+            assert earlier["text"] == (_NATIVE_MARKER if action == "speak" else ""), earlier
             older_id = earlier["tool_results"][0]["data"]["project_id"]
             # Native privacy's own exact event can have a pending/returned local
             # acknowledgment before the separate authoritative heard operation.
             own_ack = await ask(_ROBOT, _NATIVE_REVOCATION, _REVOCATION_TEXT)
-            assert own_ack["text"] == _NATIVE_ACK, own_ack
+            assert own_ack["action"] == action
+            assert own_ack["text"] == (_NATIVE_ACK if action == "speak" else ""), own_ack
             peer = await ask(_PEER, _NATIVE_EARLIER, _NATIVE_TEXT)
             before = len(calls)
             stale = await heard(_REVOCATION_TEXT, _NATIVE_REVOCATION, 2, 6)
@@ -621,6 +613,374 @@ async def test_native_explicit_forget_retires_only_committed_exact_events(
                     assert runtime.memory.get_project(_ROBOT, older_id) is None
                 assert await ask(_PEER, _NATIVE_EARLIER, _NATIVE_TEXT) == peer
                 assert len(calls) == before
+                expected = [
+                    (_ROBOT, _NATIVE_MARKER), (_ROBOT, _NATIVE_ACK), (_PEER, _NATIVE_MARKER),
+                ] if action == "speak" else []
+                assert speaker.spoken == expected
+                assert speaker.session_modes == [False] * len(expected)
             finally:
                 permit.set()
                 await asyncio.gather(task, return_exceptions=True)
+
+
+@asynccontextmanager
+async def _durable_turn_session(tmp_path, auth, planner):
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    settings.camera_enabled = False
+    calls, syntheses, commands, acknowledgments = [], [], [], []
+    wav = BytesIO()
+    with wave.open(wav, "wb") as stream:
+        stream.setparams((1, 2, 16000, 0, "NONE", ""))
+        stream.writeframes(bytes(320))
+
+    async def provider(request):
+        body = json.loads(request.content)
+        if request.url.path == "/v1/audio/speech":
+            syntheses.append(body["input"])
+            return httpx.Response(200, content=wav.getvalue())
+        assert request.url.path == "/api/chat"
+        context = json.loads(body["messages"][-1]["content"])
+        calls.append(context["text"])
+        return await planner(context)
+
+    async with (
+        _open_app(create_app(settings)) as (rt, client),
+        httpx.AsyncClient(transport=httpx.MockTransport(provider), trust_env=False) as mock,
+    ):
+        rt.conversation.chat.client = rt.conversation.speaker.client = mock
+
+        def send(command):
+            commands.append(command)
+            if command["op"] == "play":
+                acknowledgments.append(asyncio.create_task(voice.event({
+                    "event": "ended", "id": command["id"], "played": True,
+                })))
+
+        voice = MacVoice(rt, send)
+        voice.attach()
+        csrf = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui((await client.get("/ui")).text)}
+
+        async def ask(event_id, text, *, lower=False):
+            prefix = "v1" if lower else "ui/api"
+            payload = {"event_id": event_id, "text": text}
+            if lower:
+                payload.update(role="initiative", priority=3, is_directed=False)
+            return await client.post(f"/{prefix}/pet/{_ROBOT}/turn",
+                                     headers=auth if lower else csrf, json=payload)
+
+        try:
+            yield rt, client, ask, calls, syntheses, voice, commands
+        finally:
+            await asyncio.gather(*acknowledgments, return_exceptions=True)
+            await voice.close()
+
+
+@pytest.mark.parametrize("edit", [
+    "unchanged", "other", "correct", "read", "delete", "after", "core", "other_core",
+])
+async def test_restated_location_tracks_recalled_episode(tmp_path, monkeypatch, edit):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    auth = {"Authorization": f"Bearer {token}"}
+    old, new = "The lantern is on the east shelf.", "The lantern is on the west shelf."
+    question, repeat = "Where did I leave the lantern?", "Which shelf should I check now?"
+    stale = "Check the east shelf."
+    later = []
+    curated = edit in {"core", "other_core"}
+
+    async def correct(event_id):
+        result = await client.patch(
+            f"/v1/pet/{_ROBOT}/memories/{event_id}", headers=auth, json={"summary": new},
+        )
+        assert result.raise_for_status().json()["corrected"]
+
+    async def planner(context):
+        if context["text"] == question:
+            if not context.get("tool_results"):
+                if edit == "read":
+                    return _tools(_call(
+                        "notes", "recall", op="read", event_ids=["lantern-note"],
+                    ))
+                return _tools(_call(
+                    "notes", "recall", op="search", scope="memory", query="lantern",
+                ))
+            if curated:
+                recall = context["tool_results"][0]["data"]["memory_recall"]
+                assert not recall["episodes"]
+                assert recall["selected_core_fact"] == {"slot": "lantern", "value": old}
+            assert old in json.dumps(context["tool_results"])
+            return _decision("speak", old)
+        if context["text"] == repeat:
+            assert not context.get("active_target") and not context.get("tool_results")
+            assert context["prior_dialogue"][-1] == {"role": "assistant", "content": old}
+            if curated:
+                slot = "lantern" if edit == "core" else "umbrella"
+                value = new if edit == "core" else "The umbrella is on the hook."
+                result = await client.put(
+                    f"/v1/pet/{_ROBOT}/core-memory/{slot}", headers=auth, json={"value": value},
+                )
+                assert result.raise_for_status().json()["changed"]
+            elif edit == "delete":
+                (await client.delete(
+                    f"/v1/pet/{_ROBOT}/memories/lantern-note", headers=auth,
+                )).raise_for_status()
+            elif edit in {"other", "correct", "read"}:
+                await correct("unrelated" if edit == "other" else "lantern-note")
+            return _decision("speak", stale)
+        later.append(context.get("prior_dialogue", []))
+        return _decision("silence")
+
+    async with _durable_turn_session(tmp_path, auth, planner) as session:
+        rt, client, ask, _calls, audio, *_rest = session
+        if curated:
+            rt.memory.set_core_fact(_ROBOT, "lantern", old)
+            rt.memory.set_core_fact(_ROBOT, "umbrella", "The umbrella is by the door.")
+        else:
+            assert rt.memory.remember(
+                _ROBOT, "lantern-note", old, kind="object", source_robot=_ROBOT, witnessed=True,
+            )
+        assert rt.memory.remember(
+            _ROBOT, "unrelated", "The cap is in a drawer.", kind="object",
+            source_robot=_ROBOT, witnessed=True,
+        )
+        assert (await ask("where", question)).raise_for_status().json()["text"] == old
+        answer = (await ask("again", repeat)).raise_for_status().json()
+        if edit == "after":
+            await correct("lantern-note")
+        retry = (await ask("again", repeat)).raise_for_status().json()
+        (await ask("next", "Thanks.")).raise_for_status()
+        note = rt.memory.get_episode(_ROBOT, "lantern-note")
+        if curated:
+            facts = {f.slot: f.value for f in rt.memory.core_facts(_ROBOT)}
+            assert facts["lantern"] == (new if edit == "core" else old)
+        elif edit == "delete":
+            assert note is None
+        else:
+            assert note.summary == (new if edit in {"correct", "read", "after"} else old)
+        assert len(later) == 1 and _calls.count(repeat) == 1
+        assert (answer["text"] == stale, audio.count(stale)) == (
+            (False, 0) if edit in {"correct", "read", "delete", "core"} else (True, 1)
+        )
+        if edit in {"correct", "read", "delete", "after", "core"}:
+            assert stale not in json.dumps([retry, later])
+        else:
+            assert stale in json.dumps(later)
+
+
+@pytest.mark.parametrize("replay_forgotten", [True, False], ids=["forgotten", "genuine-new"])
+async def test_reopened_forgotten_source_cannot_preempt_live_human_or_mutate_other_project(
+    tmp_path, monkeypatch, replay_forgotten,
+):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    auth = {"Authorization": f"Bearer {token}"}
+    old_event, other_event, new_event = "old-request", "independent-source", "fresh-request"
+    old_text = "Organize my desk experiments or update my basil plan, as appropriate."
+    create_text, new_text = "Create a basil project.", "Update my current basil plan."
+    current_text, current_reply = "Tell me about the window.", "The window lets in lovely light."
+    entered, release = asyncio.Event(), asyncio.Event()
+    reopened, project_id = False, None
+
+    async def planner(context):
+        words = context["text"]
+        if words == current_text:
+            entered.set()
+            await release.wait()
+            return _decision("speak", current_reply)
+        if not context.get("tool_results"):
+            if words == create_text or (words == old_text and not reopened):
+                title = "Basil" if words == create_text else "Desk layout"
+                return _tools(_call("create", "idea", op="promote_project", title=title,
+                                    summary="Independent project"))
+            project = next(p for p in context["active_projects"] if p["id"] == project_id)
+            return _tools(_call(
+                "update", "idea", op="update_project", project_id=project["id"],
+                expected_revision=project["revision"], next_experiment="Measure sunset light.",
+            ))
+        return _decision("speak", "The project has changed.")
+
+    api = f"/v1/pet/{_ROBOT}"
+
+    async def projects(client):
+        return {p["id"]: p for p in (await client.get(api + "/projects", headers=auth))
+                .raise_for_status().json()["projects"]}
+
+    async with _durable_turn_session(tmp_path, auth, planner) as (_, client, ask, *_):
+        other = (await ask(other_event, create_text)).raise_for_status().json()
+        old = (await ask(old_event, old_text)).raise_for_status().json()
+        project_id = other["tool_results"][0]["data"]["project_id"]
+        old_id = old["tool_results"][0]["data"]["project_id"]
+        before = await projects(client)
+        assert set(before) == {project_id, old_id}
+        removed = await client.post(api + "/forget", headers=auth, json={"event_ids": [old_event]})
+        assert removed.raise_for_status().json()["projects_deleted"] == 1
+        assert await projects(client) == {project_id: before[project_id]}
+
+    reopened = True
+    async with _durable_turn_session(tmp_path, auth, planner) as (
+        rt, client, ask, calls, syntheses, *_,
+    ):
+        turn_state = rt.pet.turn_states[_ROBOT]
+        current = asyncio.create_task(ask("current-human", current_text))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            generation = turn_state.generation
+            assert not current.done() and calls == [current_text]
+            event, words = (old_event, old_text) if replay_forgotten else (new_event, new_text)
+            result = (await ask(event, words)).raise_for_status().json()
+            if replay_forgotten:
+                _assert_blank(result, old_id)
+                assert turn_state.generation == generation and calls == [current_text]
+                assert await projects(client) == {project_id: before[project_id]}
+            else:
+                assert result["tool_results"][0]["data"]["updated"]
+                assert turn_state.generation > generation
+        finally:
+            release.set()
+            decision = (await asyncio.wait_for(current, 3)).raise_for_status().json()
+        if replay_forgotten:
+            assert decision["text"] == current_reply and syntheses == [current_reply]
+            fresh = (await ask(new_event, new_text)).raise_for_status().json()
+            assert fresh["tool_results"][0]["data"]["updated"]
+        else:
+            _assert_blank(decision)
+            assert syntheses == ["The project has changed."]
+        actual = await projects(client)
+        assert set(actual) == {project_id}
+        assert actual[project_id]["revision"] == before[project_id]["revision"] + 1
+        assert actual[project_id]["next_experiment"] == "Measure sunset light."
+        assert rt.conversation.speaker.last_playback_receipt_for(_ROBOT).confirmed
+
+
+@pytest.mark.parametrize("case", [
+    "lower_only", "lower_twice", "later_human", "human_then_lower", "signal_then_lower",
+    "stop", "same_id", "forget_read_result", "forget_read_error", "forget_read_cancel",
+    "unrelated_forget", "storage_failure",
+])
+async def test_durable_admission_owns_read_before_priority_and_forget(tmp_path, monkeypatch, case):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    auth = {"Authorization": f"Bearer {token}"}
+    event, text = "held-admission", "Tell me about the window."
+    reply = "The original window reply."
+    newer, low = "A newer human question.", "An optional observation."
+    entered, release = asyncio.Event(), threading.Event()
+    read_ids = []
+
+    async def planner(context):
+        words = context["text"]
+        return _decision("silence") if words == low else _decision(
+            "speak", reply if words == text else "The newer human reply.",
+        )
+
+    async with _durable_turn_session(tmp_path, auth, planner) as (
+        rt, client, ask, calls, syntheses, voice, commands,
+    ):
+        real = rt.memory.event_replay_fenced
+        loop = asyncio.get_running_loop()
+
+        def hold_actual_read(robot_id, event_id):
+            result = real(robot_id, event_id)
+            read_ids.append(event_id)
+            if event_id == event and read_ids.count(event) == 1:
+                assert result is False
+                loop.call_soon_threadsafe(entered.set)
+                assert release.wait(5)
+                if case in {"storage_failure", "forget_read_error"}:
+                    raise sqlite3.OperationalError("private storage details must not leak")
+            return result
+
+        monkeypatch.setattr(rt.memory, "event_replay_fenced", hold_actual_read)
+        turn_state = rt.pet.turn_states[_ROBOT]
+        pending = asyncio.create_task(ask(event, text))
+        duplicate = None
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            assert turn_state.generation == 0 and not pending.done() and not calls
+            if case in {"lower_only", "lower_twice"}:
+                count = 2 if case == "lower_twice" else 1
+                for i in range(count):
+                    (await ask(f"low-{i}", low, lower=True)).raise_for_status()
+                assert calls == [low] * count and turn_state.generation == count
+            elif case in {"later_human", "human_then_lower"}:
+                (await ask("new-human", newer)).raise_for_status()
+                assert turn_state.generation == 1 and calls == [newer]
+                if case == "human_then_lower":
+                    (await ask("low", low, lower=True)).raise_for_status()
+                    assert turn_state.generation == 2 and calls == [newer, low]
+            elif case == "signal_then_lower":
+                epoch = commands[0]["epoch"]
+                await voice.event({"event": "mic", "status": "listening", "epoch": epoch})
+                await voice.event({"event": "onset", "epoch": epoch, "phrase": 1})
+                await voice.event({"event": "words", "epoch": epoch, "phrase": 1, "text": ""})
+                assert turn_state.generation == 1 and not calls
+                (await ask("low", low, lower=True)).raise_for_status()
+                assert turn_state.generation == 2 and calls == [low]
+            elif case == "stop":
+                stop = await asyncio.wait_for(
+                    client.post(f"/v1/robots/{_ROBOT}/stop", headers=auth), 2,
+                )
+                assert stop.status_code == 200 and not pending.done() and turn_state.generation > 0
+            elif case in {
+                "same_id", "forget_read_result", "forget_read_error",
+                "forget_read_cancel", "unrelated_forget",
+            }:
+                duplicate = asyncio.create_task(ask(event, text))
+                await asyncio.sleep(0.02)
+                assert not duplicate.done() and read_ids == [event]
+                if case != "same_id":
+                    own = case != "unrelated_forget"
+                    forgotten = event if own else "other-source"
+                    response = await client.post(f"/v1/pet/{_ROBOT}/forget", headers=auth,
+                                                 json={"event_ids": [forgotten]})
+                    assert response.status_code == 200 and turn_state.generation == 0
+                    if own:
+                        joined = await asyncio.wait_for(duplicate, 2)
+                        _assert_blank(joined.raise_for_status().json())
+                        assert not pending.done() and not calls
+                        if case == "forget_read_cancel":
+                            pending.cancel()
+                            with pytest.raises(asyncio.CancelledError):
+                                await pending
+                            release.set()
+                            await rt.conversation.drain_memory_reads()
+                            _assert_blank((await ask(event, text)).raise_for_status().json())
+                            assert not calls and not syntheses and turn_state.generation == 0
+                            assert event not in rt.pet._turn_replies[_ROBOT].pending
+                            return
+            before = turn_state.generation
+            release.set()
+            response = await asyncio.wait_for(pending, 3)
+            if case == "storage_failure":
+                assert response.status_code == 503
+                assert response.json() == {"detail": "Pet brain turn unavailable"}
+                assert not calls and turn_state.generation == 0
+                assert (await ask(event, text)).raise_for_status().json()["text"] == reply
+                assert read_ids == [event, event]
+            else:
+                result = response.raise_for_status().json()
+                if case in {"lower_only", "lower_twice", "same_id", "unrelated_forget"}:
+                    assert result["text"] == reply and calls[-1] == text and syntheses[-1] == reply
+                    assert turn_state.generation == before + 1
+                else:
+                    _assert_blank(result)
+                    assert text not in calls and reply not in syntheses
+                    assert turn_state.generation == before
+                    if case in {"later_human", "human_then_lower", "signal_then_lower"}:
+                        counts = (len(calls), len(syntheses), len(read_ids))
+                        _assert_blank((await ask(event, text)).raise_for_status().json())
+                        assert turn_state.generation == before
+                        assert (len(calls), len(syntheses), len(read_ids)) == counts
+                if duplicate is not None:
+                    joined = (await asyncio.wait_for(duplicate, 2)).raise_for_status().json()
+                    assert joined["action"] == result["action"] and joined["text"] == result["text"]
+                    assert read_ids == [event]
+            assert event not in rt.pet._turn_replies[_ROBOT].pending
+            assert not rt.coordinator.jobs and not rt.coordinator.has_motion_authority(_ROBOT)
+        finally:
+            release.set()
+            for task in (pending, duplicate):
+                if task is not None and not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)

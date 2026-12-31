@@ -6,6 +6,7 @@ import asyncio
 import json
 import time
 import wave
+from dataclasses import replace
 from io import BytesIO
 from threading import Event
 from unittest.mock import Mock
@@ -34,7 +35,9 @@ async def until(probe):
         return result
 
 
-@pytest.mark.parametrize("disposition", ["quiet_before_floor", "delivered", "quiet_after_attempt"])
+@pytest.mark.parametrize("disposition", [
+    "quiet_before_floor", "delivered", "quiet_before_take", "quiet_after_take",
+])
 async def test_authorized_checkin_disposition(tmp_path, monkeypatch, disposition):
     op, _ = _set_env_tokens(monkeypatch)
     settings = _make_settings(tmp_path)
@@ -121,7 +124,7 @@ async def test_authorized_checkin_disposition(tmp_path, monkeypatch, disposition
             assert await asyncio.wait_for(initial, 5) == []
             original = saved()
             assert original.state == "ambiguous" and original.checkin_count == 0
-            if disposition != "quiet_after_attempt":
+            if disposition in ("quiet_before_floor", "delivered"):
                 blocker = start(post("/turn", {
                     "text": "Tell me about the desk.", "event_id": "checkin_wait_turn",
                 }))
@@ -159,14 +162,23 @@ async def test_authorized_checkin_disposition(tmp_path, monkeypatch, disposition
                 if blocker is not None:
                     await asyncio.wait_for(blocker, 5)
             else:
-                # The real speaker has started synthesis and published a clip;
-                # even without a browser claim the conservative marker forbids refund.
-                await until(key)
+                # Key publication is not a transfer; the actual client's
+                # ownership of the bytes is the first possible handoff.
+                clip = await until(key)
                 assert synthesized == [reminder, checkin]
+                if disposition == "quiet_after_take":
+                    assert speaker.take_audio(rid, clip, "mac")
                 await set_quiet(True)
                 assert await asyncio.wait_for(asking, 5) == []
+                assert not speaker.finish_playback(rid, clip, "mac", True)
+                assert saved().checkin_count == (disposition == "quiet_after_take")
                 await set_quiet(False)
                 await until(healthy)
+                if disposition == "quiet_before_take":
+                    later = start(rt.pet.check_ambiguous_standing_intents(rid))
+                    await acknowledge(await until(key), True)
+                    assert await asyncio.wait_for(later, 5) == [intent_id]
+                    assert synthesized == [reminder, checkin, checkin]
             assert saved().state == "ambiguous"
             assert saved().attempt_id == original.attempt_id
             assert saved().checkin_count == 1
@@ -195,8 +207,10 @@ def test_refund_capabilities_are_consumed_even_with_identical_wall_stamps(tmp_pa
     memory = MemoryStore(tmp_path / "memory", ["robot-01", "robot-02"])
     rid = "robot-01"
     intent = ambiguous(memory, rid)
-    take = memory.reserve_standing_intent_checkin(intent, now=123.0)
-    assert take
+    reservation = memory.reserve_standing_intent_checkin(intent, now=123.0)
+    assert reservation
+    assert reservation.intent == memory.get_standing_intent(intent.id)
+    take = reservation.take_refund
     write = take(123.0)
     assert write and write()
     restored = memory.get_standing_intent(intent.id)
@@ -210,7 +224,7 @@ def test_refund_capabilities_are_consumed_even_with_identical_wall_stamps(tmp_pa
     assert take(123.0) is None
     assert write() is False
     assert memory.get_standing_intent(intent.id).checkin_count == 1
-    latest = again(123.0)
+    latest = again.take_refund(123.0)
     assert latest and latest()
     assert memory.get_standing_intent(intent.id).checkin_count == 0
 
@@ -224,8 +238,10 @@ def test_refund_miss_cannot_mutate_another_owner(tmp_path, retirement):
     intent = ambiguous(memory, rid, source_event_id="cue-a")
     peer = ambiguous(memory, "robot-02", attempt_id="peer-attempt")
     assert memory.reserve_standing_intent_checkin(peer, now=123.0)
-    take = memory.reserve_standing_intent_checkin(intent, now=123.0)
-    assert take
+    reservation = memory.reserve_standing_intent_checkin(intent, now=123.0)
+    assert reservation
+    assert reservation.intent == memory.get_standing_intent(intent.id)
+    take = reservation.take_refund
     write = take(123.0)
     assert write
     if retirement in ("edit", "same_clock_edit"):
@@ -263,12 +279,12 @@ async def test_stop_while_checkin_sqlite_writer_is_held(tmp_path, monkeypatch, s
         def track_reservation(*args, **kwargs):
             if stage == "reserve":
                 entered.set()
-            take = original(*args, **kwargs)
-            if not take or stage == "reserve":
-                return take
+            reservation = original(*args, **kwargs)
+            if not reservation or stage == "reserve":
+                return reservation
 
             def track_refund(*a):
-                refund = take(*a)
+                refund = reservation.take_refund(*a)
                 if refund is None:
                     return None
 
@@ -278,7 +294,7 @@ async def test_stop_while_checkin_sqlite_writer_is_held(tmp_path, monkeypatch, s
 
                 return tracked
 
-            return track_refund
+            return replace(reservation, take_refund=track_refund)
 
         def hold_writer():
             with rt.memory._connect(rid) as db:
@@ -331,9 +347,9 @@ async def test_stop_while_checkin_sqlite_writer_is_held(tmp_path, monkeypatch, s
         assert speaker.spoken == []
 
 
-@pytest.mark.parametrize("failure", ["reserve_cancelled", "refund_backpressure"])
-async def test_uncertain_optional_reservation_or_refund_is_not_retried(
-    tmp_path, monkeypatch, failure,
+@pytest.mark.parametrize("cancel_after_commit", [False, True])
+async def test_cancelled_checkin_joins_actual_reservation_before_refund(
+    tmp_path, monkeypatch, cancel_after_commit,
 ):
     _set_env_tokens(monkeypatch)
     settings = _make_settings(tmp_path)
@@ -349,46 +365,103 @@ async def test_uncertain_optional_reservation_or_refund_is_not_retried(
         capabilities = []
 
         def reserve(*args, **kwargs):
-            if failure == "reserve_cancelled":
+            if not cancel_after_commit:
                 entered.set()
                 assert release.wait(5)
-            take = original(*args, **kwargs)
-            capabilities.append(take)
-            return take
+            reservation = original(*args, **kwargs)
+            capabilities.append(reservation)
+            if cancel_after_commit:
+                entered.set()
+                assert release.wait(5)
+            return reservation
 
         monkeypatch.setattr(rt.memory, "reserve_standing_intent_checkin", reserve)
-        if failure == "reserve_cancelled":
-            task = asyncio.create_task(rt.pet.check_ambiguous_standing_intents(rid))
-            try:
-                assert await asyncio.to_thread(entered.wait, 5)
-                task.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await task
-            finally:
-                release.set()
-            await rt.conversation.memory_admission.drain()
-        else:
-            submission = rt.conversation.memory_admission.submit_optional
+        task = asyncio.create_task(rt.pet.check_ambiguous_standing_intents(rid))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            saved = rt.memory.get_standing_intent(intent.id)
+            assert saved.checkin_count == int(cancel_after_commit)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            assert rt.conversation.memory_admission.has_pending()
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 5)
+        assert capabilities[0].take_refund(time.time()) is None
+        assert rt.memory.get_standing_intent(intent.id).checkin_count == 0
+        assert speaker.spoken == []
+        assert await rt.pet.check_ambiguous_standing_intents(rid) == [intent.id]
+        assert rt.memory.get_standing_intent(intent.id).checkin_count == 1
+        assert len(speaker.spoken) == 1
+        assert await rt.pet.check_ambiguous_standing_intents(rid) == []
 
-            async def reject_refund(**kwargs):
-                if kwargs["kind"] == "refund_checkin":
-                    raise MemoryWriteBackpressure("test capacity")
-                return await submission(**kwargs)
 
-            monkeypatch.setattr(rt.conversation.memory_admission, "submit_optional", reject_refund)
+async def test_admitted_checkin_refund_survives_full_optional_lane(tmp_path, monkeypatch):
+    op, _ = _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    rid = settings.robots[0].id
+    speaker = SimulatedSpeaker()
+    owner = Runtime(settings, chat=SimulatedChat(), speaker=speaker)
+    async with _open_app(create_app(settings, runtime=owner)) as (rt, client):
+        rt.pet.voice_monitor_ready = True
+        intent = ambiguous(rt.memory, rid)
+        admission = rt.conversation.memory_admission
+        release = Event()
+        workers = []
+
+        async def reserved():
+            return (
+                rt.memory.get_standing_intent(intent.id).checkin_count == 1
+                and not admission.has_pending()
+            )
+
+        def independent_outcome(index):
+            assert release.wait(8)
+            rt.memory.record_outcome(
+                rid, revision=0, cue=f"independent {index}",
+                chosen_action="silence", outcome="suppressed",
+            )
+
+        try:
             async with rt.conversation.session_lock:
                 task = asyncio.create_task(rt.pet.check_ambiguous_standing_intents(rid))
-
-                async def reserved():
-                    return rt.memory.get_standing_intent(intent.id).checkin_count == 1
-
                 await until(reserved)
-                rt.conversation.stop_generation += 1
+                for index in range(4):
+                    workers.append(asyncio.create_task(admission.submit_optional(
+                        request_id=f"independent-optional-{index}", robot_id=rid,
+                        source="standing_intent", kind="independent_outcome",
+                        consent_epoch=0, observed_at=time.monotonic(),
+                        write=lambda index=index: independent_outcome(index), coalescable=False,
+                    )))
+
+                async def capacity_full():
+                    return admission.metrics()["pending_count"] == 4
+
+                await until(capacity_full)
+                with pytest.raises(MemoryWriteBackpressure):
+                    await admission.submit_optional(
+                        request_id="full", robot_id=rid, source="standing_intent",
+                        kind="independent_outcome", consent_epoch=0, observed_at=time.monotonic(),
+                        write=lambda: pytest.fail("Refused work must not execute"),
+                        coalescable=False,
+                    )
+                response = await client.post(
+                    f"/v1/robots/{rid}/stop", headers={"Authorization": f"Bearer {op}"},
+                )
+                assert response.status_code == 200, response.text
             assert await asyncio.wait_for(task, 5) == []
-            assert capabilities[0](time.time()) is None
-        assert rt.memory.get_standing_intent(intent.id).checkin_count == 1
-        assert speaker.spoken == []
-        assert await rt.pet.check_ambiguous_standing_intents(rid) == []
+            assert admission.metrics()["pending_count"] == 4
+            assert rt.memory.get_standing_intent(intent.id).checkin_count == 0
+            assert speaker.spoken == []
+        finally:
+            release.set()
+            receipts = await asyncio.gather(*workers)
+        assert len(receipts) == 4 and all(receipt.committed for receipt in receipts)
+        assert not admission.has_pending()
+
 
 async def test_quiet_and_resume_retire_pending_reservation_before_speech(tmp_path, monkeypatch):
     op, _ = _set_env_tokens(monkeypatch)
@@ -450,8 +523,10 @@ def test_stale_unspent_snapshot_cannot_reserve_after_operator_edit(tmp_path):
 def test_refund_worker_failure_consumes_both_capabilities(tmp_path, monkeypatch):
     memory = MemoryStore(tmp_path / "memory", ["robot-01"])
     intent = ambiguous(memory, "robot-01")
-    take = memory.reserve_standing_intent_checkin(intent, now=123.0)
-    assert take
+    reservation = memory.reserve_standing_intent_checkin(intent, now=123.0)
+    assert reservation
+    assert reservation.intent == memory.get_standing_intent(intent.id)
+    take = reservation.take_refund
     write = take(123.0)
     assert write
 

@@ -1,7 +1,7 @@
 # Current work
 
 Current assignments and evidence live in [GitHub Issues](https://github.com/hungngodev/desk-robot-remix/issues).
-Read [AGENTS.md](../AGENTS.md) and the [project plan](../docs/PLAN.md). The [requirements coverage](../docs/records/requirements-coverage.md) preserves the original IDs.
+Read [AGENTS.md](../AGENTS.md) and the [project handbook](../docs/README.md). The [archived requirements coverage](https://github.com/hungngodev/desk-robot-remix/blob/7323a2e477a59699e3b51a78c74e65644c2b40bc/docs/records/requirements-coverage.md) preserves the original IDs.
 
 The 192 worker cards and batch launchers are retained in [the source snapshot](https://github.com/hungngodev/desk-robot-remix/tree/c2f33df35d8e65c9e36780b10ea4aeda97039e81/agents). Their launch order and status tables describe that snapshot.
 
@@ -58,7 +58,7 @@ Recorded on December 3, 2026 against `c2f33df3`. Check the issue for its latest 
 
 ## Historical cards without a matching issue title
 
-These nine IDs remain in the [coverage record](../docs/records/requirements-coverage.md).
+These nine IDs remain in the [archived coverage record](https://github.com/hungngodev/desk-robot-remix/blob/7323a2e477a59699e3b51a78c74e65644c2b40bc/docs/records/requirements-coverage.md).
 They do not represent nine additional implementation assignments.
 
 | IDs | Current destination and evidence boundary |
@@ -66,8 +66,8 @@ They do not represent nine additional implementation assignments.
 | DRR-001, DRR-005, DRR-045 | Revision identity and host/Sense builds are checked for each current PR by [CI](../.github/workflows/host-verification.yml). Their historical passes do not certify a later revision. |
 | DRR-009 | Historical visibility reconciliation is preserved in the [catalog snapshot](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/agents/catalog.md). Current publication follows the user's authorization. |
 | DRR-058 | [Echo-only trial validation](../code/tests/test_barge_in_trials.py) remains in code; fitted acoustic acceptance remains in [DRR-142](https://github.com/hungngodev/desk-robot-remix/issues/184). |
-| DRR-131 | [Purchase-release regressions](../code/tests/test_procurement_release_cli_gate.py) cover source identity and job evidence. They do not supply a real checkout receipt. |
+| DRR-131 | [Archived purchase-release regressions](https://github.com/hungngodev/desk-robot-remix/blob/7323a2e477a59699e3b51a78c74e65644c2b40bc/code/tests/test_procurement_release_cli_gate.py) covered source identity and job evidence at that revision. They do not supply a real checkout receipt. |
 | DRR-132 | [Station full-profile regressions](../code/tests/test_room_station_full_profile.py) retain completed-conversion cases. Physical station timing remains in [DRR-164](https://github.com/hungngodev/desk-robot-remix/issues/200). |
 | DRR-189, DRR-190 | NFC game props and AMG8833 remain conditional/deferred in the [machine plan](../docs/hardware/full-feature-plan.json). They are not default purchases; a future selection needs its own qualified role evidence. |
 
-Software evidence requires its exact source revision. Physical measurements belong in [verification](../docs/records/verification.md) and [the trial ledger](../docs/records/physical-trials.csv).
+Software evidence requires its exact source revision. Physical measurements belong in [the trial ledger](../docs/records/physical-trials.csv); see [archived verification](https://github.com/hungngodev/desk-robot-remix/blob/7323a2e477a59699e3b51a78c74e65644c2b40bc/docs/records/verification.md) for historical context.

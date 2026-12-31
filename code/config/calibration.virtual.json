@@ -1,0 +1,21 @@
+{
+  "simulation_only": true,
+  "measured": true,
+  "image_width": 320,
+  "image_height": 240,
+  "pixel_points": [[194.91011, 227.64402], [125.08989, 227.64402], [137.69832, 169.89696], [182.30168, 169.89696]],
+  "ground_points_mm": [[-20, 70], [20, 70], [20, 110], [-20, 110]],
+  "work_area_mm": [-7.5, 77.5, 7.5, 84.25],
+  "grip_ground_mm": [0, 81.25],
+  "lifted_roi_px": [146, 180, 174, 199],
+  "alignment_tolerance_mm": 1.7,
+  "min_lift_displacement_px": 8,
+  "servo_settle_seconds": 0.5,
+  "hold_seconds": 3.0,
+  "grip_open": 60,
+  "grip_closed": 110,
+  "lift_down": 60,
+  "lift_up": 110,
+  "turn_sign": 1,
+  "forward_sign": 1
+}

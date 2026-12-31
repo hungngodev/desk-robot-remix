@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from desk_robot.api import _tool_receipt_message, create_app
+from desk_robot.api import create_app
 from desk_robot.api_memory_mutations import create_memory_mutation_owner
 from desk_robot.api_memory_routes import (
     register_memory_routes,
@@ -33,7 +33,11 @@ from desk_robot.async_tool_scheduler import (
 )
 from desk_robot.config import secret
 from desk_robot.memory import MemoryStore
-from desk_robot.memory_worker import MemoryAdmissionController, MemoryWriteBackpressure
+from desk_robot.memory_worker import (
+    DIRECTED_TERMINAL_SOURCE,
+    MemoryAdmissionController,
+    MemoryWriteBackpressure,
+)
 from desk_robot.runtime import Runtime
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -257,7 +261,10 @@ async def test_forgetting_feedback_retires_only_its_semantic_support(
             )
             assert await feedback(event_id) == 1
         initial = {first_key: ("Helpful", 2 if collision == "same_value" else 1)}
-        if collision == "none":
+        if collision == "different_value":
+            # A shared normalized prefix cannot erase a distinct opinion.
+            second_key, = feedback_facts().keys() - {first_key}
+        if collision != "same_value":
             initial[second_key] = ("Not helpful", 1)
         assert feedback_facts() == initial
         ordinary = memory.consolidate_semantic_fact(
@@ -556,7 +563,10 @@ async def test_look_route_signed_turn_supersession_barrier(settings, monkeypatch
         coordinator=SimpleNamespace(robot=lambda rid: rid),
         multimodal=visual,
         _voice_turn_generations={robot_id: 5},
-        voice_events=SimpleNamespace(monitor_ready=True, _event_generation=1),
+        voice_events=SimpleNamespace(
+            monitor_ready=True, _event_generation=1,
+            bridge_session_id="fixture-bridge-session",
+        ),
         pet=SimpleNamespace(voice_monitor_ready=True),
     )
     tool_token = secret(settings.tools_token_env)
@@ -567,6 +577,8 @@ async def test_look_route_signed_turn_supersession_barrier(settings, monkeypatch
     def _signed_headers(
         generation: int, receipt_hex: str, json_body: dict,
     ) -> dict[str, str]:
+        from desk_robot.realtime_omni_protocol import tool_receipt_message
+
         issued_us = time.monotonic_ns() // 1000
         body_bytes = json.dumps(
             json_body, separators=(",", ":"), ensure_ascii=False,
@@ -574,8 +586,8 @@ async def test_look_route_signed_turn_supersession_barrier(settings, monkeypatch
         body_sha256 = hashlib.sha256(body_bytes).hexdigest()
         sig = hmac.new(
             signing_token.encode("utf-8"),
-            _tool_receipt_message(
-                robot_id, device_id, generation, "POST",
+            tool_receipt_message(
+                robot_id, device_id, "fixture-bridge-session", generation, "POST",
                 f"/v1/pet/{robot_id}/look", "", body_sha256, issued_us, receipt_hex,
             ),
             hashlib.sha256,
@@ -587,6 +599,7 @@ async def test_look_route_signed_turn_supersession_barrier(settings, monkeypatch
             "x-desk-robot-tool-receipt-id": receipt_hex,
             "x-desk-robot-tool-receipt-at-us": str(issued_us),
             "x-desk-robot-tool-receipt-device": device_id,
+            "x-desk-robot-bridge-session": "fixture-bridge-session",
             "x-desk-robot-tool-receipt-generation": str(generation),
             "x-desk-robot-tool-receipt-signature": sig,
         }
@@ -670,9 +683,11 @@ async def test_memory_commit_invalidation_barrier_and_agm_belief_revision(tmp_pa
             priv_gens[rid] += 1
 
     app = FastAPI()
+    admission = MemoryAdmissionController()
     app.state.runtime = SimpleNamespace(
         memory=store,
         conversation=FakeConv(),
+        memory_admission=admission,
         multimodal=SimpleNamespace(hub=SimpleNamespace(
             recent_events=lambda *_a: [],
             recent_tool_context=lambda *_a: [],
@@ -710,20 +725,26 @@ async def test_memory_commit_invalidation_barrier_and_agm_belief_revision(tmp_pa
         put_task = asyncio.create_task(
             client.put("/v1/pet/robot-01/core-memory/favorite_tea", json={"value": "oolong"})
         )
-        # Wait until SQLite COMMIT happened in thread while invalidate() has NOT run yet!
-        while not committed_barrier.is_set():
-            await asyncio.sleep(0.01)
+        try:
+            # Wait until SQLite COMMIT happened in thread while invalidate() has NOT run yet!
+            while not committed_barrier.is_set():
+                await asyncio.sleep(0.01)
 
-        race_read = await client.get("/v1/pet/robot-01/voice-context")
-        assert race_read.status_code == 409
-        allow_return.set()
-        put_res = await put_task
-        assert put_res.status_code == 200
-        assert priv_gens["robot-01"] == 2
+            race_read = await client.get("/v1/pet/robot-01/voice-context")
+            assert race_read.status_code == 409
+            allow_return.set()
+            put_res = await put_task
+            assert put_res.status_code == 200
+            assert priv_gens["robot-01"] == 2
 
-        clean_read = await client.get("/v1/pet/robot-01/voice-context")
-        assert clean_read.status_code == 200
-        assert clean_read.json()["private_memory_generation"] == 2
+            clean_read = await client.get("/v1/pet/robot-01/voice-context")
+            assert clean_read.status_code == 200
+            assert clean_read.json()["private_memory_generation"] == 2
+        finally:
+            allow_return.set()
+            await asyncio.gather(put_task, return_exceptions=True)
+            await admission.seal_and_drain(extra_drain=app.state._drain_operator_memory_mutations)
+            admission.close()
 
     # AGM contraction & supersession retain episode provenance without inventing values.
     store.remember(
@@ -1065,7 +1086,7 @@ async def test_memory_admission_controller_fairness_coalesce_receipt_and_shutdow
     finally:
         ctrl.close()
 
-    # Runtime.close drains _drain_operator_memory_mutations alongside optional_memory_writer.
+    # Runtime.close drains operator mutations alongside its memory admission owner.
     drained_op = asyncio.Event()
 
     async def op_drain():
@@ -1098,7 +1119,119 @@ async def test_memory_admission_controller_fairness_coalesce_receipt_and_shutdow
 
 
 @pytest.mark.asyncio
-async def test_optional_memory_submit_failure_releases_reservation():
+async def test_directed_terminal_has_one_exact_optional_slot_without_stealing_required(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    ctrl = MemoryAdmissionController(optional_workers=8, per_robot_optional_limit=4)
+    rid, peer = "robot-01", "robot-02"
+    db_path = tmp_path / "admitted.sqlite3"
+    releases = {"ordinary": threading.Event(), "direct": threading.Event()}
+    entered: dict[str, threading.Event] = {}
+    tasks: dict[str, asyncio.Task] = {}
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("CREATE TABLE commits(tag TEXT PRIMARY KEY)")
+
+    def commit(tag, gate=None):
+        if gate is not None:
+            entered[tag].set()
+            assert releases[gate].wait(6), "Test did not release admitted native worker"
+        with closing(sqlite3.connect(db_path, timeout=3)) as db, db:
+            db.execute("INSERT INTO commits VALUES (?)", (tag,))
+
+    async def submit(tag, robot, *, directed=False, gate=None, coalescable=False):
+        return await ctrl.submit_optional(
+            request_id=tag, robot_id=robot,
+            source=DIRECTED_TERMINAL_SOURCE if directed else "peer_conversation",
+            kind="outcome" if directed else "own_utterance",
+            consent_epoch=0, observed_at=1.0, coalescable=coalescable,
+            write=lambda: commit(tag, gate),
+        )
+
+    async def start(tag, robot, *, directed=False, gate="ordinary"):
+        entered[tag] = threading.Event()
+        task = asyncio.create_task(submit(tag, robot, directed=directed, gate=gate))
+        tasks[tag] = task
+        assert await asyncio.to_thread(entered[tag].wait, 2), (
+            f"Expected actual admitted {tag}; "
+            + str(task.exception() if task.done() else "pending")
+        )
+        return task
+
+    try:
+        for i in range(4):
+            await start(f"ordinary-{i}", rid)
+        # Genuine directed terminal source is one distinct, noncoalescable
+        # slot in the same optional capacity, not another scheduler.
+        direct = await start("direct-1", rid, directed=True, gate="direct")
+        with pytest.raises(MemoryWriteBackpressure, match="Per-robot optional memory quota busy"):
+            await submit("ordinary-refused", rid)
+        with pytest.raises(MemoryWriteBackpressure, match="Per-robot optional memory quota busy"):
+            await submit("direct-refused", rid, directed=True)
+        with pytest.raises(ValueError, match="cannot be coalesced"):
+            await submit("invalid-coalesce", peer, directed=True, coalescable=True)
+        for i in range(3):
+            await start(f"peer-{i}", peer)
+        assert ctrl.metrics()["pending_count"] == 8
+        with pytest.raises(MemoryWriteBackpressure, match="Global optional memory capacity busy"):
+            await submit("global-refused", peer, directed=True)
+
+        required = await ctrl.submit_required(
+            request_id="required", robot_id=rid, write=lambda: commit("required"),
+        )
+        assert required.committed and required.lane == "required"
+        assert ctrl.metrics()["pending_count"] == 8
+
+        direct.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await direct
+        with pytest.raises(MemoryWriteBackpressure, match="Per-robot optional memory quota busy"):
+            await submit("still-owned-refused", rid, directed=True)
+        assert ctrl.metrics()["pending_count"] == 8
+        releases["direct"].set()
+        async with asyncio.timeout(3):
+            while ctrl._optional_in_flight.get((rid, True), 0):
+                await asyncio.sleep(.005)
+        assert ctrl.metrics()["pending_count"] == 7
+
+        # Actual native retirement, not caller cancellation, restores only
+        # the directed class slot; four ordinary selected-pet slots remain.
+        fresh = await start("direct-2", rid, directed=True)
+        assert ctrl.metrics()["pending_count"] == 8
+        releases["ordinary"].set()
+        receipt = await fresh
+        assert receipt.committed and receipt.lane == "optional" and not receipt.coalesced
+        await ctrl.drain()
+        all_results = await asyncio.gather(*tasks.values(), return_exceptions=True)
+        assert sum(isinstance(item, asyncio.CancelledError) for item in all_results) == 1
+        assert all(
+            isinstance(item, asyncio.CancelledError) or item.committed for item in all_results
+        )
+        with closing(sqlite3.connect(db_path)) as db:
+            actual = {row[0] for row in db.execute("SELECT tag FROM commits")}
+        assert actual == {
+            "required", "direct-1", "direct-2",
+            *(f"ordinary-{i}" for i in range(4)), *(f"peer-{i}" for i in range(3)),
+        }
+        assert ctrl.metrics()["dropped_optional_counts"] == {rid: 3, peer: 1}
+        assert ctrl.metrics()["pending_count"] == 0
+        assert ctrl.metrics()["committed_required_count"] == 1
+        assert not ctrl._optional_in_flight
+        assert await ctrl.seal_and_drain(timeout_s=1)
+        with pytest.raises(MemoryWriteBackpressure, match="Memory admission is sealed"):
+            await submit("sealed-refused", rid, directed=True)
+        assert not ctrl.has_pending()
+    finally:
+        for event in releases.values():
+            event.set()
+        await asyncio.gather(*tasks.values(), return_exceptions=True)
+        await ctrl.drain()
+        ctrl.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("directed", [False, True])
+async def test_optional_memory_submit_failure_releases_reservation(directed):
     ctrl = MemoryAdmissionController(optional_workers=1, clock=lambda: 100.0)
     executed: list[bool] = []
     try:
@@ -1109,14 +1242,15 @@ async def test_optional_memory_submit_failure_releases_reservation():
                 await ctrl.submit_optional(
                     request_id="rejected-write",
                     robot_id=robot_id,
-                    source="touch",
-                    kind="pet_touch",
+                    source=DIRECTED_TERMINAL_SOURCE if directed else "touch",
+                    kind="outcome" if directed else "pet_touch",
                     consent_epoch=1,
                     observed_at=100.0,
                     write=lambda: executed.append(True),
+                    coalescable=not directed,
                 )
         assert not executed
-        assert not ctrl.has_pending()
+        assert not ctrl.has_pending() and not ctrl._optional_in_flight
         assert ctrl.metrics()["admitted_optional_count"] == 0
     finally:
         ctrl.close()

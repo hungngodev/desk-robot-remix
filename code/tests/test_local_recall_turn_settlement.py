@@ -92,7 +92,7 @@ async def test_local_recall_settles_joined_and_sequential_retries(settings, monk
         assert duplicate == await pet.run_brain_turn(turn.robot_id, turn)
         assert queries == ["search"]
         assert not contexts and not pet.conversation.histories.get(turn.robot_id)
-        assert _REPORT not in repr(pet._completed_turns)
+        assert _REPORT not in repr(pet._turn_replies[turn.robot_id].completed)
         fresh = await pet.run_brain_turn(
             turn.robot_id, replace(turn, source_event_id="local-recall-fresh"),
         )
@@ -229,7 +229,7 @@ async def test_evaluate_only_recall_does_not_speak_or_reserve_event(settings):
     try:
         preview = await pet.run_brain_turn(turn.robot_id, turn, evaluate_only=True)
         assert preview.action == "speak" and _REPORT in preview.text
-        assert not speaker.spoken and not pet._completed_turns and not pet._inflight_turns
+        assert not speaker.spoken and not contexts
         actual = await pet.run_brain_turn(turn.robot_id, turn)
         assert actual.action == "speak" and _REPORT in actual.text
         assert speaker.spoken == [(turn.robot_id, actual.text)]
@@ -248,7 +248,8 @@ async def test_current_recall_does_not_hide_a_speaker_error(settings):
     try:
         with pytest.raises(RuntimeError, match="synthetic renderer failed"):
             await pet.run_brain_turn(turn.robot_id, turn, session_valid=lambda: True)
-        assert not pet._completed_turns and not pet._inflight_turns and not contexts
+        replies = pet._turn_replies[turn.robot_id]
+        assert not replies.completed and not replies.pending and not contexts
     finally:
         await pet.close()
 
@@ -273,4 +274,60 @@ async def test_local_recall_without_memory_grant_keeps_unavailable_reply(setting
         assert _REPORT not in result.text and speaker.spoken == [(turn.robot_id, result.text)]
         assert not contexts and not pet.conversation.histories.get(turn.robot_id)
     finally:
+        await pet.close()
+
+
+@pytest.mark.parametrize("case", ["joined", "cancel-waiter", "close-pending", "close-completed"])
+async def test_duplicate_turn_stays_with_its_live_owner(settings, monkeypatch, case):
+    speaker = SimulatedSpeaker(confirm_playback=True)
+    pet, request, contexts = _prepare(settings, speaker)
+    turn = replace(request, text="Tell me a joke.", source_event_id="ordinary")
+    started, joined, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    decide = pet.conversation.chat.decide
+
+    async def delayed(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return await decide(*args, **kwargs)
+
+    def current():
+        joined.set()
+        return True
+
+    monkeypatch.setattr(pet.conversation.chat, "decide", delayed)
+    owner = asyncio.create_task(pet.run_brain_turn(turn.robot_id, turn))
+    tasks = [owner]
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        retry = asyncio.create_task(pet.run_brain_turn(turn.robot_id, turn, session_valid=current))
+        tasks.append(retry)
+        await asyncio.wait_for(joined.wait(), 3)
+        assert not retry.done()
+        if case == "cancel-waiter":
+            retry.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await retry
+            assert not owner.done()
+        if case == "close-pending":
+            await pet.close()
+            assert (await asyncio.wait_for(retry, 3)).action == "silence"
+        release.set()
+        result = await asyncio.wait_for(owner, 3)
+        if case == "close-pending":
+            assert result.action == "silence" and not speaker.spoken
+        else:
+            assert result.action == "speak" and speaker.spoken == [(turn.robot_id, result.text)]
+            if case != "cancel-waiter":
+                assert await retry == result
+            if case == "close-completed":
+                await pet.close()
+        replay = await pet.run_brain_turn(turn.robot_id, turn)
+        if case.startswith("close-"):
+            assert replay.action == "silence" and not replay.text and not replay.tool_results
+        else:
+            assert replay == result
+        assert len(contexts) == 1
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
         await pet.close()

@@ -19,3 +19,7 @@ models/
 /data/private/
 /docs/records/local/
 
+/docs/cad/remixes/adapter_stls/
+/docs/cad/remixes/dock_stls/
+/docs/cad/remixes/fit_stls/
+/docs/cad/remixes/fit_kit_manifest.json

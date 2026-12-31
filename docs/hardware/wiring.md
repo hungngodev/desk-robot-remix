@@ -1,6 +1,6 @@
-> **Canonical full five pet wiring allocation:** [complete feature and electrical plan](full-feature-wiring-and-shopping.md). The current full `esp32_full` build also sets `DESK_ROBOT_REQUIRE_DOCK_MONITOR=1`: a present, responsive, freshly sampled MCP23017 at expansion bus `0x71`, channel 5, is mandatory. A missing, unresponsive or failed module at boot refuses motor arming; this requirement cannot be waived. A missing module, invalid GPIOA transfer, zero sample sequence, or 500 ms stale reading locally refuses motor arming and stops moving tracks; any single seat switch or charger PGOOD indication also locks out motors. The base `esp32_stepper` profile is for staged tests only. Do not apply 5 V to MCP23017 inputs, and do not energize dock contacts from firmware. This is source code, not measured electrical qualification.
+> **Canonical full five pet wiring allocation:** [complete feature and electrical plan](full-feature-plan.json). The current full `esp32_full` build also sets `DESK_ROBOT_REQUIRE_DOCK_MONITOR=1`: a present, responsive, freshly sampled MCP23017 at expansion bus `0x71`, channel 5, is mandatory. A missing, unresponsive or failed module at boot refuses motor arming; this requirement cannot be waived. A missing module, invalid GPIOA transfer, zero sample sequence, or 500 ms stale reading locally refuses motor arming and stops moving tracks; any single seat switch or charger PGOOD indication also locks out motors. The base `esp32_stepper` profile is for staged tests only. Do not apply 5 V to MCP23017 inputs, and do not energize dock contacts from firmware. This is source code, not measured electrical qualification.
 
-> **Full battery power and actual motor permission:** Both `esp32_full` and `esp32_dc_full` also require `DESK_ROBOT_REQUIRE_FUEL_MONITOR=1`. The MAX17048 at accessory mux `0x71`, channel 4, address `0x36` must provide an independently acquired valid, fresh cell voltage and fuel sequence. Missing, invalid, or 500 ms expired gauge evidence stops guarded movement and latches a fault; clearing a missing/stale gauge latch needs a fresh conversion, whereas guarded motion stops below **3,300 mV or 3% SoC** and clearing a low-battery latch requires **at least 3,350 mV and 5% SoC**, a newer accepted reading, and deliberate local WROOM USB recovery ([battery thresholds](one-robot-power-gate.md#local-fuel-cutoff-and-recovery)). An initial arm rejects readings below the stop floor, and the Mac cannot clear either latch with a remote arm. These are software thresholds, not physical qualification.
+> **Full battery power and actual motor permission:** Both `esp32_full` and `esp32_dc_full` also require `DESK_ROBOT_REQUIRE_FUEL_MONITOR=1`. The MAX17048 at accessory mux `0x71`, channel 4, address `0x36` must provide an independently acquired valid, fresh cell voltage and fuel sequence. Missing, invalid, or 500 ms expired gauge evidence stops guarded movement and latches a fault; clearing a missing/stale gauge latch needs a fresh conversion, whereas guarded motion stops below **3,300 mV or 3% SoC** and clearing a low-battery latch requires **at least 3,350 mV and 5% SoC**, a newer accepted reading, and deliberate local WROOM USB recovery ([battery thresholds](../../code/firmware/body/lib/BodyControl/BatterySafety.h)). An initial arm rejects readings below the stop floor, and the Mac cannot clear either latch with a remote arm. These are software thresholds, not physical qualification.
 
 > **Unqualified stepper cutoff stays OFF:** The default `esp32_full` image sets `DESK_ROBOT_STEPPER_HARDWARE_CUTOFF_QUALIFIED=0` because the existing 28BYJ48/ULN2003 rail lacks a measured independent fail-low power cutoff. WROOM status reports `motor_cutoff_unqualified`, `safety.ready=false`, and refuses `arm` even after local rearm. Do not confuse five clear VL53L0X samples with motor authorization. The alternative `esp32_dc_full` source requires an external CD74HC123 motor cutoff and DRV8833 nFAULT evidence, but neither electrical wiring nor loaded cutoff timing is physically qualified. No body drive is approved for desk-edge operation until those measurements exist.
 
@@ -33,7 +33,7 @@ Avoid flash GPIO6–11, strapping GPIO0/2/5/12/15 and programming UART0 GPIO1/3.
 | No GPIO | Mux active-low RESET passively pulled HIGH to 3.3V, not reserved ESP32 GPIO4 |
 | GND | Head, body, sensors and actuator-supply common logic reference |
 |34 | Owned Adafruit #1374 AT42QT1010 OUT, powered at 3.3 V with common GND, momentary active-high. Firmware has debounced tap, double tap, hold and local motion stop (`touch_baseline_pending` requires an initial LOW baseline). Because GPIO34 lacks internal pull resistors and [AT42QT1010 datasheet §3.9](https://www.microchip.com/content/dam/mchp/documents/OTH/ProductDocuments/DataSheets/40001946A.pdf#page=13) specifies brief intentional Hi-Z heartbeat/recalibration intervals, loss of OUT, 3.3 V supply, or GND at the head connector cannot be disambiguated by plain bare-pin software alone and must NOT blindly copy the GPIO35 bumper pullup; assign and verify a repeatable connector-loss inhibit/stop state during isolated commissioning while keeping touch, bumper, cliff, and cutoff boundaries separate and retaining physical HOLD |
-| 35 / 36 / 39 | GPIO35 is the direct normally closed bumper. GPIO36/39 are now reserved **only** for left/right 38 kHz terminal IR demodulated inputs, with bounded read-only RMT decoder source but no measured receiver timing or approved final docking. Slow reed/PIR move to MCP23017 GPIOB0/B1 on mux 0x71 lane 5. See [terminal IR verification](charging-design-and-validation.md#terminal-homing-pin-budget-real-blocker-not-a-fake-finished-dock) before wiring. |
+| 35 / 36 / 39 | GPIO35 is the direct normally closed bumper. GPIO36/39 are now reserved **only** for left/right 38 kHz terminal IR demodulated inputs, with bounded read-only RMT decoder source but no measured receiver timing or approved final docking. Slow reed/PIR move to MCP23017 GPIOB0/B1 on mux 0x71 lane 5. See [dock checks](#dock-and-station) before wiring. |
 
 The conservative output set has 15 pins. Steppers8 + servos2 + UART2 + I²C2
 consume 14, so there are not five spare outputs for sensor XSHUT lines. The mux
@@ -81,8 +81,8 @@ WROOM GPIO21/22 -> selected MPU6050 0x68/0x69 on the UPSTREAM body I2C bus
 XIAO -> independent HEAD-owned OLED GPIO5/6 bus; NOT connected to WROOM SDA/SCL
 ```
 
-The haptic edge drives only the CD74HC123/AO3400 bench candidate described in
-[haptic-one-shot-wiring.md](haptic-one-shot-wiring.md). DRV2605L is not allocated
+The haptic edge drives only the [CD74HC123/AO3400 one-shot bench candidate](full-feature-plan.json).
+The AO3400 is obsolete and a substitute remains unqualified. DRV2605L is not allocated
 in this harness. Haptic motor power and force calibration remain unqualified.
 
 The earlier ST VL6180X proposal has been superseded by the selected
@@ -95,18 +95,106 @@ optical short-range calibration and the mounting geometry are still pending.
 Select only one multiplexer lane at a time for reads and configuration. Confirm channel numbering in firmware, module
 supply, reset behavior, default mux address and **3.3 V signal pullups**. Generic
 boards vary; an IC voltage range does not establish breakout level shifting.
-No 5 V signal may enter a WROOM pin. Check total I²C pullup loading across all sixteen `0x70`/`0x71` mux lanes (`code/scripts/i2c_electrical_preflight.py`; 400 kHz Fast-mode 20–300 ns rise time, <= 3 mA sink, <= 0.4 V low level) and use short
-wires.
+Keep all WROOM signals at 3.3 V. Check SDA and SCL with both muxes off
+and each of the sixteen lanes selected separately. At 400 kHz require 20–300 ns
+rise, ≤3 mA sink and ≤0.4 V LOW. Check the actual IC marking. The
+[SparkFun v1.1 drawing](https://cdn.sparkfun.com/assets/7/2/f/c/6/Qwiic_Mux_Schematic.pdf)
+labels U2 PCA9548A and JP4 affects only the upstream pull-ups. The
+[listing](https://www.sparkfun.com/sparkfun-qwiic-mux-breakout-8-channel-tca9548a.html)
+names TCA9548A. Using [TI's equations](https://www.ti.com/lit/an/slva689/slva689.pdf),
+five parallel 4.7 kΩ sets (two upstream, one lane and two assumed carriers)
+give 940 Ω and 3.085 mA at 0.4 V. Just two sets with 200 pF give 398 ns rise.
+Both cases fail. Inventory fitted resistors, measure each load and verify
+reset and bus waveforms before selecting the harness.
 
-**Stuck-bus service boundary:** The WROOM can clear a transient SDA hold
-only when SCL can release. It cannot assert either mux's RESET on this
-harness. If a line remains held or a fitted mux still cannot be verified
-closed, treat it as a service HOLD: keep motion stopped and actuator power
-isolated. A WROOM reboot is not evidence that the mux reset or the affected
-lane recovered. A fitted reset and lane verification remain physical
-checks. See [Bring-up and stopping](#bring-up-and-stopping) for the existing
-fresh-reading and local rearm requirements. Bus recovery does not clear the
-stop latch or resume motion.
+### How the cart reaches Pip
+
+Follow each path to its current owner. An implementation link identifies the
+interface to exercise. Physical results belong in the [trial record](../records/physical-trials.csv).
+
+| Purpose | Hardware and connection | Software or build evidence |
+| --- | --- | --- |
+| Speak, listen and see | Sense, built-in PDM mic and camera, OLED, MAX98357A, protected VIN branch, bypasses and 8 Ω speaker | [Head](../../code/firmware/head/sense/desk_robot_sense.cc), [Mac voice](../../code/laptop/src/desk_robot/mac_voice.py), [camera](../../code/laptop/src/desk_robot/pet_camera.py). Verify interruption, echo and actual completion separately. |
+| Express and respond to contact | RGB pixel with AHCT buffer, adapter and enable. Head touch is a separate stop input. CAP1188 uses eight leads and insulated foil zones. MAX30102 needs its own opt-in. | [Touch](../../code/firmware/body/lib/ExpansionTouch/ExpansionTouch.cpp), [paw](../../code/firmware/body/lib/PulsePad/PulsePad.cpp), [events](../../code/laptop/src/desk_robot/pet_aux.py). The optical pad reports contact only. |
+| Local reflexes and movement | WROOM, 28BYJ-48 pair, ULN2003 pair, bias resistors, bumpers, MPU6050, two muxes and eight optical lanes | [Wheels](../../code/firmware/body/lib/StepperDrive/StepperDrive.cpp), [range service](../../code/firmware/body/lib/TofBus/TofBus.cpp), [guard](../../code/firmware/body/lib/CliffGuard/CliffGuard.cpp). Independent motor cutoff still required. |
+| Find and handle objects | Wheel encoders and magnets, two MG90S, bulk capacitor, jaw and belly FSR dividers on ADS1115 | [Localization](../../code/laptop/src/desk_robot/spatial_runtime.py), [grasp](../../code/laptop/src/desk_robot/grasp_feedback.py), [controller](../../code/laptop/src/desk_robot/controller.py). Only a request permits pickup. Rotated objects remain unreliable in simulation. |
+| Notice nearby changes | Nose encoder and magnet, APDS9960, SHT41, BMP280, PN532, reed and PIR via expander | [Accessory service](../../code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp) and [brain](../../code/laptop/src/desk_robot/pet_brain.py). Verify each enabled signal from acquisition to a grounded response. |
+| Haptic response | FIT0774, switched 3 V supply, MOSFET, one-shot, timing parts, flyback and gate network | [Interlock](../../code/firmware/body/lib/AccessorySensors/HapticPulse.h). Verify uncertain trigger, LOW recovery and actual pulse width. |
+| Power and dock | Protected pack, charger, TS, switch, fuse, regulators, INA226 and shunt, MAX17048, adapter, cord, inlet, Nano, dual IR, seats and contacts | [Beacon](../../code/firmware/dock/src/main.cpp), [receivers](../../code/firmware/body/lib/TerminalIr/TerminalIr.cpp), [charge evidence](../../code/laptop/src/desk_robot/dock_evidence.py). A seat indication cannot prove net charging. |
+| Understand the room | USB XIAO nRF52840, SCD40, BME688, LD2410C, regulator, power branches and ventilated case | [Station](../../code/firmware/room_station/src/main.cpp) and [Mac](../../code/laptop/src/desk_robot/room_station.py). Reject stale readings. |
+| Assemble one unit | Prints, hardware, harnesses, optical openings and dock geometry | [Assembly](../cad/FUSION_ONE_ROBOT_ASSEMBLY.md), [dock fit](../cad/remixes/dock/README.md). Check mounted outlines including cables. |
+
+### Recovering a stuck bus
+
+[TofBus](../../code/firmware/body/lib/TofBus/TofBus.cpp) can clock a transient
+SDA hold clear if SCL releases. Even when both lines return high it requires
+closed-channel readback on both fitted switches. Recovery supplies no valid
+distance. A persistent LOW, failed isolation or repeat fault needs service.
+
+**Operator fixture only, actuator supply physically disconnected throughout.**
+
+1. Stop, disarm and isolate actuator power. Record the last selected address
+   and channel, both line levels and both control bytes if readable. Keep a
+   stuck SCL or unreadable mux quarantined. Never bypass the stop latch.
+2. Check the fitted IC against the [TI TCA9548A](https://www.ti.com/product/TCA9548A)
+   or [NXP PCA9548A](https://www.nxp.com/docs/en/data-sheet/PCA9548A.pdf)
+   reset specifications. RESET is pulled high and has no WROOM control.
+   Leave GPIO4 reserved. On the fixture, observe the actual reset pulse at
+   the pin or remove all feeds, including USB and pull-up backfeeds, and
+   scope VCC at each mux through its specified power-on reset cycle.
+   Resetting WROOM EN alone proves nothing about either mux.
+3. Before normal polling resumes, verify released lines and read back
+   `0x00` at both `0x70` and `0x71`. If either fails, isolate downstream
+   harnesses with power off and repeat the reset check. A fault with the
+   harnesses removed implicates the upstream bus, supply or mux.
+4. Leave the other mux closed. Select and verify one lane at a time, then
+   close it and require both masks zero. Cover channels 0–7 at both addresses.
+   Log the first address, lane and load that reproduce the hold. Stop there,
+   power down, remove that branch and repeat from reset. Repair the fault.
+5. Repeat the sixteen-lane sweep. Confirm transient SDA, persistent SCL
+   and failed close readback leave actuators off and stale ranges invalid.
+   Require new floor and forward samples, valid calibration, healthy bumper,
+   touch, fuel and dock inputs, and the existing watchdog checks. Only a
+   deliberate local USB `rearm` may clear the fault. It leaves motion disarmed.
+   Keep the independent cutoff and fitted checks in [bring-up](#bring-up-and-stopping).
+
+### Two accessory harnesses
+
+**Lane 3, local ambient change.** The [ES-13522](https://7semi.com/7semi-sht41-temperature-humidity-sensor-tiny-breakout-i2c-qwiic/)
+shares 3.3 V, SDA and SCL with the BMP280. Confirm connector pitch and
+pin order before choosing a mate. Require a CRC-valid reading at `0x44`.
+[The Mac](../../code/laptop/src/desk_robot/pet_aux.py) reports opt-in local
+changes. This signal establishes neither presence nor identity.
+
+Breath interaction remains an expansion on hold. Keep the vent open to
+ambient air away from warm electronics and direct droplets. With the shell
+installed, compare repeated humidity pulses against dry airflow, ordinary
+room changes and self-heating. Record response and return to baseline.
+Require separation from controls and reject wet or stuck readings until
+recovery. [Sensirion §4.9](https://sensirion.com/media/documents/33FD6951/6A7C10A0/HT_DS_Datasheet_SHT4x_V7.3.pdf#page=14)
+describes liquid water interrupting the response.
+
+**Lane 5, anonymous tag events.** The [113020006 kit](https://www.seeedstudio.com/Grove-NFC.html)
+ships in UART mode. Identify the PCB revision with power disconnected and
+follow its [Seeed conversion drawing](https://wiki.seeedstudio.com/Grove_NFC/#hardware-overview).
+For v1.0 verify TP1 selects I²C, TP2 goes to SCL and TP3 to SDA, with UART
+links open. For v1.1 use its own pad drawing. Stop on an unidentified
+revision. Verify continuity before connecting power.
+
+| Grove signal after conversion | Accessory mux `0x71`, channel 5 |
+| --- | --- |
+| VCC / GND | 3.3 V / common ground |
+| SCL / SDA | SC5 / SD5, shared with MCP23017 at `0x20` |
+
+[AccessorySensors](../../code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp)
+polls 7-bit `0x24`. No IRQ or reset lead is required or wired. Check for
+crossed wires, shorts and backfeed. The kit lists a 200 mm four-wire 24 AWG Grove (2.0 mm pitch)
+lead, separate antenna and 120 mm IPX coax. Check the contents once.
+Include the mux termination in the harness. Reserve the antenna outline,
+connector height, coax bends and strain relief with the shell closed.
+The kit dimensions do not determine the installed antenna envelope.
+Verify cold startup, a tag presentation, expander seat changes during
+polling and lane isolation before accepting fit and coexistence.
 
 Qualify four downward optical footprints beyond the relevant track contact
 patch, including pivot sweep, at the final mounting height. One forward beam
@@ -120,19 +208,19 @@ physical breakout, mounting or timing tests. MPU6050 is the preferred first buil
 shared bus until its exact revision and chip IDs are confirmed. BMP280 is wired
 to accessory mux `0x71` lane 3 while any single selected IMU (MPU6050 default,
 or optional historical BerryIMU alternate) sits upstream on GPIO21/22; never
-infer `0x71` for BerryIMU, and verify the real chip ID and breakout address. [Photo identification and checks](photo-inventory-2026-11-04.md).
+infer `0x71` for BerryIMU, and verify the real chip ID and breakout address. [Archived photo identification](https://github.com/hungngodev/desk-robot-remix/blob/7323a2e477a59699e3b51a78c74e65644c2b40bc/docs/hardware/photo-inventory-2026-11-04.md).
 Keep body I2C reads bounded and serialized so floor sensing retains priority.
-[Interaction wiring and acceptance](interaction-sensors.md) also covers optional
+[The electrical plan](full-feature-plan.json) also covers optional
 SenseGPIO9 RGB data with a level buffer; bodyGPIO4 is not spare.
 
 ## Head boundary
 
-The [Sense head](../guides/modular-head.md) has a source-level pinned board map
+The [Sense head](../../code/firmware/head/sense/README.md) has a source-level pinned board map
 whose latest GitHub Actions compile remains unverified:
 OLED5/6, amplifier4/7/8, UARTTX2/RX1, PDM42/41 and stock camera. Old Freenove GPIO1/2 assignments or
 video GPIO1/2 I²C instructions are not a Sense allocation. Preserve native USB,
-internal camera/mic pins and flash/PSRAM; physically isolate the expansion board's
-SD J3 connection as specified for the actual shipped revision before using
+internal camera/mic pins and flash/PSRAM. Check the actual expansion board's
+[SD socket paths](#xiao-external-power-and-sense-sd-j3-acceptance) before using
 overlapping I2S pins. See [firmware source allocation](../../code/firmware/head/sense/README.md); physical
 qualification is still pending, and its SD slot must stay empty/disabled.
 
@@ -164,7 +252,7 @@ speaker temperature, reference delay, AEC echo return loss enhancement (ERLE)
 and self-speech false VAD. **Changing the GAIN strap, speaker or enclosure
 invalidates the previous acoustic tuning**: rerun the 20 audible interruption
 trials (at least 19/20 stops within 500 ms and 18/20 recognized new requests)
-plus the echo-only trial in [audio acceptance](../guides/audio-barge-in.md).
+plus the echo-only trial in [archived audio acceptance](https://github.com/hungngodev/desk-robot-remix/blob/7323a2e477a59699e3b51a78c74e65644c2b40bc/docs/guides/audio-barge-in.md).
 Neither the proposed +9 dB gain nor a compiled I2S path clears the physical
 A1 acoustic gate or authorizes final assembly.
 
@@ -216,6 +304,208 @@ Until approved, physically disconnect portable power for USB programming and
 disconnect laptop USB before energizing robot power. The matched1S kit needs appropriate charging/protection; never treat Sense
 charging or an arbitrary boost board as the complete actuator power system.
 
+### Mobile load and charge budget
+
+**Hold portable power and charging.** Run `python scripts/pip_power.py` from
+`code/`. The [model](../../code/scripts/pip_power.py) solves converter demand
+and cross-checks it with ngspice when installed. At 3.30 V the software can
+still allow motion. The 3.35 V value in [BatterySafety.h](../../code/firmware/body/lib/BodyControl/BatterySafety.h)
+is for recovery. Even an ideal converter drawing 15 W at 3.30 V needs 4.545 A,
+above the [BQ24075 recommended BAT and OUT limit of 4.5 A](https://www.ti.com/lit/ds/symlink/bq24075.pdf#page=10).
+The [Pololu #4082](https://www.pololu.com/product/4082) input range starts at 2.8 V.
+
+Changing one servo target at a time still leaves holding PWM. Screen simultaneous
+capture, audio, stepping and two hypothetical holding currents. The 5 V base
+before servos is 1.581 A using the following inputs.
+
+- [Sense capture](https://wiki.seeedstudio.com/xiao_esp32s3_getting_started/) at 347 mA,
+  [MAX98357A](https://www.analog.com/en/products/max98357a.html) at 217 mA for 1 W
+  into 8 Ω at 92% efficiency, assumed body 200 mA and miscellaneous 50 mA.
+- Four conducting [50 Ω phases](https://cdn.sparkfun.com/assets/8/e/0/8/e/step-motor-5v-28byj48-datasheet.pdf)
+  at nominal resistance and no driver drop draw 400 mA.
+- Eight [40 mA VL53L0X peaks](https://www.st.com/resource/en/datasheet/vl53l0x.pdf#page=20)
+  plus an assumed 180 mA at 3.3 V draw 367 mA from 5 V at 90% conversion.
+  Check sensor inrush against [#2873 startup limiting](https://www.pololu.com/product/2873).
+
+| Pack | Efficiency | Path including shunt | Hold per servo | 5 V load | Converter input | Pack demand |
+| --- | --- | --- | --- | --- | --- | --- |
+| 3.30 V | 90% | 55 mΩ | 0.20 A | 1.981 A | 3.105 V | 3.545 A |
+| 3.30 V | 90% | 55 mΩ | 0.50 A | 2.581 A | 3.041 V | **4.716 A** |
+| 3.30 V | 85% | 105 mΩ | 0.50 A | 2.581 A | **2.712 V** | **5.598 A** |
+
+#### Can load scheduling keep this path?
+
+Each row repeats 144 constant-power DC points with camera capture and both
+servos holding. Idle audio draws 2.4 mA. Coils off requires zero phase current
+and safe stationary support. A stop command alone cannot establish either.
+Failures count each point once if demand exceeds 4.5 A or VIN falls below
+2.8 V. All four low-VIN cases in the first row also exceed 4.5 A.
+
+| Coils | Speech | Failures | Pack A at 0.50 A per servo¹ | Equal hold ceiling¹ | With 1.75 A output cap² |
+| --- | --- | ---: | ---: | ---: | ---: |
+| On | On | 18/144 | 5.598 | 0.291 A | 0.084 A |
+| On | Idle | 6/144 | 5.019 | 0.398 A | 0.192 A |
+| Off | On | 1/144 | 4.545 | 0.491 A | 0.284 A |
+| Off | Idle | 0/144 | 4.018 | 0.598 A | 0.392 A |
+
+1. At 3.30 V, 85% and 105 mΩ total series resistance, the 5 V budget is
+   2.163 A before margin. Use the smaller of 4.5 A and the current that drops
+   VIN to 2.8 V, multiply by loaded VIN and efficiency, then divide by 5 V.
+   Subtract the base for that row and split the remainder between two servos.
+   The ceilings are algebraic estimates, including values above the sweep.
+2. The [#4082 continuous-current curve](https://a.pololu-files.com/picture/0J11559.600.png)
+   shows roughly 1.75 A at 2.8 V in room-temperature still air. Apply this
+   flat cap as a sensitivity check only. The last row still needs **1.966 A
+   at 5 V from 2.878 V** at the highest hold setting. If sustained, this
+   implies 1.70 W lost along the path plus 1.73 W in the converter. At
+   0.30 A per servo the load falls to 1.566 A and clears both screens.
+   Verify sustained output at actual VIN, enclosure temperature and airflow.
+
+**Would a higher cell voltage or lower volume suffice?** No. The extra
+144 points in [pip_power.py](../../code/scripts/pip_power.py) use a
+hypothetical 3.50 V source. The rows below keep capture, all eight rangers
+and the coils on at 85% converter efficiency and 105 mΩ total path resistance.
+The speaker figures are electrical output assumptions. A volume setting
+does not establish a power limit.
+
+| Speaker W | Grip A | Lift A | 5 V load A | Converter VIN | Pack A |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.25 | 0.20 | 0.05 | 1.668 | 3.176 V | 3.08979 |
+| 0.25 | 0.50 | 0.40 | 2.318 | 3.027 V | **4.50455** |
+| Idle | 0.50 | 0.50 | 2.366 | 3.015 V | **4.61573** |
+| 1.00 | 0.50 | 0.50 | 2.581 | 2.962 V | **5.12627** |
+
+The second row exceeds the 4.5 A bound before rounding. The first clears
+the DC screens only. With the separate actuator branch below, 3.50 V at
+full load still draws 5.021 A through 65 mΩ of shared path. Logic VIN
+falls from 2.831 V at 95 mΩ to 2.795 V at 100 mΩ. A higher operating
+threshold alone cannot qualify either circuit.
+
+Closing a mux disconnects its bus lines. Each [ranger](../../code/firmware/body/lib/TofBus/TofBus.cpp)
+continues converting. If conversions used the full 33 ms budget one at a
+time, five critical and three side sensors would require
+`5 × 33/200 + 3 × 33/351 = 1.107` seconds per second to meet their
+[freshness limits](../../code/firmware/body/include/TofWireLimits.h), before
+bus overhead. [Scan order](../../code/firmware/body/lib/TofBus/RangeScanOrder.h)
+already skips side polls after half a critical window. Count every powered
+sensor until a different schedule proves both freshness and current.
+
+**Check the charger separately.** [TI SLUS810N §9.3.4.2](https://www.ti.com/lit/ds/symlink/bq24075.pdf#page=24)
+describes BAT-to-OUT short detection and retries even without an input supply.
+[§8.5](https://www.ti.com/lit/ds/symlink/bq24075.pdf#page=12) lists 200–300 mV
+in supplement mode and a typical 250 µs deglitch time. Screening sustained
+BAT-to-OUT drop below 200 mV requires **under 44.4 mΩ inside the IC at 4.5 A**
+or under 49.77 mΩ at 4.018 A. Measure that pin differential separately from
+the shunt, harness and cell. The published 50 mV typical, 100 mV maximum
+drop at 1 A with BAT above 3 V and IN at 0 V cannot establish the high-current
+drop or battery-only trip margin.
+
+**Full overlap requires a redesign** if 0.50 A per servo is reachable.
+At 3.30 V and 85%, even zero resistance requires 4.60 A. At 90% only
+25.22 mΩ total fits 4.5 A. Hypothetical complete 5 A and 6 A paths at 85%
+allow at most 52.69 and 92.21 mΩ respectively before margin. The latter
+hits the 2.8 V floor first. Both require a converter supporting 2.581 A
+at the loaded input. A 5 A pack protector alone leaves the BQ limit in place.
+Before release, verify the full cell-to-load path, temperatures, inrush,
+stall, reverse paths, brownout and independent cutoff. Any scheduling must
+preserve holding force and remain effective on stalls, crashes and resets.
+
+For the [INA226](https://www.ti.com/lit/ds/symlink/ina226.pdf#page=31), review
+a single Kelvin-sensed 5 mΩ shunt between the protected pack and BAT, IN+
+toward BAT to make charging positive. At 4.5 A the drop is 22.5 mV and loss
+101 mW. Keep current conversion disabled pending a rated carrier, fuse
+coordination, both-polarity calibration and thermal review. Verify the actual
+pack temperature window, 103AT-2 attachment, TS open and short response,
+charge current and termination on a suitable fixture.
+
+### Split supply study
+
+The [cart comparison](pip-cart.md#what-a-split-power-supply-and-the-remaining-electronics-could-cost)
+prices an alternative to the undersized single path. It requires a new layout.
+Do not attach it to the existing harness. After common pack protection and
+current sensing, model BQ24075 and #4082 serving logic and audio, plus
+a separate actuator branch with independent fail-low isolation upstream of
+[Pololu #4012](https://www.pololu.com/product/4012). Its disabled output can
+still pass battery voltage. An enable pin alone cannot isolate motors.
+
+Run `python scripts/pip_power.py` from `code/` with ngspice. The DC model
+uses 3.30 V at the cell, 85% efficiency, 65 mΩ on the logic branch and
+55 mΩ on the actuator branch. The 5 V loads are 1.181 A for logic with
+speech and 1.400 A for coils and two 0.50 A servo holds. Vary the common
+resistance of cell, protection, contacts, shunt and wire together.
+
+| Common mΩ | Logic VIN | Actuator VIN | Total pack current |
+| ---: | ---: | ---: | ---: |
+| 50 | 2.880 V | 2.879 V | 5.273 A |
+| 60 | 2.816 V | 2.816 V | 5.392 A |
+| 65 | 2.783 V | 2.783 V | 5.456 A |
+| 105 | 2.473 V | 2.472 V | 6.141 A |
+
+At 65 mΩ the logic input falls below the [2.8 V minimum](https://www.pololu.com/product/4082).
+Below-limit rows show the demand the model tries to sustain. They cannot
+predict actual converter output. Even at 50 mΩ the shared path exceeds 5 A.
+Check each branch against its actual current curve, startup and stall
+transients, heating, cutoff and reverse paths before choosing a layout.
+
+The [P1830R](https://www.keeppower.com.cn/products_detail.php?id=563)
+comparison requires a deeper tray, holder, protected leads and bonded sensor.
+Check actual cell limits against the [TI temperature window](https://www.ti.com/lit/ds/symlink/bq24075.pdf#page=29).
+The nominal 103AT-2 window spans 0–50 °C. TI's passive network can widen it only.
+A narrower range needs independent inhibition including tolerance, sensor
+fault and loss-of-power handling. The [reference board](https://burariweb.info/electronic-work/bq24075-development-board.html)
+needs a real TS connection, timer and fail-disabled charging review. Its IC
+price omits these changes. Never assume a fixed resistor senses temperature.
+
+### Dock and station
+
+Program the [QRC-0673](https://qualityrcparts.com/product/nano-v3-0-development-board-atmega328p-ch340g-usb-c-5v-16mhz-for-arduino-ide-single/)
+with the [Nano target](../../code/firmware/dock/platformio.ini) and dock input disconnected.
+Use the station USB-C data cable. Check the 5 V, 16 MHz ATmega328P marking,
+header orientation, bootloader and USB power isolation before fitting.
+Nano D3 drives only the two IR driver inputs. The 3 A adapter also supplies
+the beacon. Only the independently limited, normally off dock path may feed
+BQ IN. Leave exposed contacts dead during misalignment, removal, resets and
+wire faults. An open NC seat circuit on MCP23017 GPA0 or GPA1 can be a broken
+wire. Require separate positive seating validation. GPA2 and GPA3 read
+active-low PGOOD and CHG with 3.3 V pull-ups. Neither signal proves positive
+net charge. [TI §9.3.6](https://www.ti.com/lit/ds/symlink/bq24075.pdf#page=29)
+specifies that CHG stays low during a temperature fault. With both seats
+and PGOOD present, a zero-current sample must still reset the
+[charging dwell](../../code/laptop/src/desk_robot/dock_evidence.py).
+
+With actuators off, 4.7 V at OUT and 90% conversion, capture and
+speech draw 1.396 A of a 1.5 A input budget before losses. At a 1.3 A limit
+this leaves a 96 mA deficit. Using 140 mA average camera and 2.4 mA idle
+amplifier gives about 603 mA headroom at 1.5 A.
+
+For a tolerance check only, [TI Eq. 1](https://www.ti.com/lit/ds/symlink/bq24075.pdf#page=21)
+and [§8.5](https://www.ti.com/lit/ds/symlink/bq24075.pdf#page=12) give
+ILIM = K/R in resistor mode. With K = 1500–1720 A·Ω in the 0.5–1.5 A band,
+1.18 kΩ ±1% gives 1.259–1.472 A. At the low limit the following headroom
+remains before charger consumption, wiring, thermal regulation or charging.
+
+| OUT and conversion | Capture + speech | Capture + idle amp | Average camera + idle amp |
+| --- | ---: | ---: | ---: |
+| 4.7 V, 90% | −137 mA | +117 mA | +361 mA |
+| 4.3 V, 85% | −357 mA | −63 mA | +220 mA |
+
+4.3 V is the typical threshold for reducing charge current. Neither OUT
+voltage is assured. Even an exact resistor keeping peak ILIM at 1.5 A gives
+at most 1.308 A at minimum K, short of 1.396 A. Test a reduced-load dock
+mode through capture peaks and measure signed battery current, termination
+and temperature before accepting any setting.
+
+Keep the USB room station separate. Use XIAO nRF52840 D4/D5 for I²C and
+D6 TX / D7 RX crossed to LD2410C RX / TX at 3.3 V. Configure a factory
+256000 baud module to [115200 before use](../../code/firmware/room_station/README.md). Match the
+[firmware](../../code/firmware/room_station/src/main.cpp) default 115200 8N1.
+Provide a separate >200 mA 5 V radar branch. The [station budget](full-feature-plan.json)
+allows 205 mA for SCD40 and 12 mA for BME688. The [ES-12170](https://7semi.com/bme688-environmental-sensor-nano-breakout-qwiic/)
+uses the existing alternate address 0x76 at 3.3 V. Check the Qwiic cable, combined
+line pull-ups and 0x01 variant ID at commissioning. At 5.2 V the external
+3.3 V LDO loses about 0.412 W at 217 mA and 0.95 W at 500 mA. Verify
+simultaneous VBUS capacity, cable drop, enclosure heating and resets.
+
 ## XIAO external power and Sense SD J3 acceptance
 
 Do this with **no Li-ion pack connected, no dock contact energized, tracks
@@ -224,14 +514,18 @@ should select and verify the current-rated XIAO external 5V isolation path
 against the actual shipped Sense revision, rather than soldering a guessed
 diode or tying USB and the robot boost together.
 
-1. With all supplies absent, inspect the expansion board for Seeed's SD
-   J3 connection. If the selected I2S GPIO7/8 map is retained, follow
-   [Seeed's documented SD disconnect procedure](https://wiki.seeedstudio.com/xiao_esp32s3_sense_filesystem/).
-   Confirm the slot is unpopulated, the J3 SD link is open by continuity
-   measurement, and the camera/microphone connectors are intact.
+1. With supplies absent, identify the expansion revision and compare the
+   [Seeed instructions](https://wiki.seeedstudio.com/xiao_esp32s3_sense_filesystem/)
+   with its schematic. On [v1.0, lower right](https://files.seeedstudio.com/wiki/SeeedStudio-XIAO-ESP32S3/res/XIAO_ESP32S3_ExpBoard_v1.0_SCH.pdf)
+   JP3 disconnects only the SD pull-up supply. VDD remains connected and
+   GPIO7/8/9 still reach the socket through R2/R1/R3 (22 Ω each). Record
+   continuity of each socket path and the pull-up supply. Keep SD disabled,
+   physically block insertion and require a reviewed isolation design and
+   waveform checks before using the overlapping signals. Opening J3 alone
+   cannot satisfy the isolation receipt.
 2. With only the isolated and current-limited **bench** supply connected to
    the approved robot 5V input, record XIAO input voltage and polarity under
-   idle, camera, WiFi, OLED and speaker loads. Do not attach a laptop USB
+   idle, camera, WiFi, OLED and a qualified dummy load for the amplifier branch. Do not attach a laptop USB
    cable or a cell. If the output browns out or the chosen diode exceeds
    its continuous/thermal ratings, reject this path.
 3. Remove that supply, attach **USB alone**, and confirm normal programming.
@@ -276,21 +570,61 @@ these physical facts. The machine receipt keeps
 `sense_sd_j3_isolation_verified` and
 `sense_vbus_power_path_verified` false until reviewed evidence exists.
 
+## DC cutoff fixture
+
+Only for the optional DRV8833. The [stock DC build](../../code/firmware/body/platformio.ini)
+holds GPIO23 LOW and refuses wheel drive. On Pip's stepper build GPIO23
+drives the right motor's fourth input. Keep the two harnesses separate.
+
+1. Disconnect the battery, dock, motors, servos and haptic load. With power
+   off, separate the WROOM GPIO23 lead from the timer input. Verify isolation.
+   Use current-limited fixture supplies and the carrier's specified levels.
+   Hold all four bridge inputs LOW. Keep the WROOM off the pulse source.
+2. Scope the controller side of GPIO23 separately during DC boot and disarm.
+   Verify there are no rising edges or active motor outputs. Power down and
+   disconnect the controller before connecting the independent generator.
+   There is no network or arm command in this test.
+3. Confirm [CD74HC123 channel 2](https://www.ti.com/lit/ds/symlink/cd74hc123.pdf#page=2)
+   is wired for positive edges on B with A LOW. Hold B LOW when releasing
+   reset. Check the exact carrier for an enable pull-up or strap. Probe B,
+   noninverted Q and [DRV8833 nSLEEP](https://www.ti.com/lit/ds/symlink/drv8833.pdf#page=11)
+   at the driver. Q alone controls nSLEEP. Require both LOW at idle.
+4. Set a local stop and finite burst deadline on the generator before enabling
+   its output. Apply one edge at B, then a bounded train with 15 ms between
+   transitions. Check Q and nSLEEP rise, retrigger and return LOW after the
+   last rising edge. Stop locally and separately test burst expiry. Repeat
+   with the trigger frozen HIGH, frozen LOW and disconnected. Verify the
+   driver returns to high impedance without a controller action.
+5. Record the longest and shortest cutoffs from the last rising edge, supply,
+   timing parts and scope traces. [MotorHeartbeat](../../code/firmware/body/lib/BodyControl/MotorHeartbeat.h)
+   trips at 45 ms per **transition**. Two 44 ms intervals can put rising
+   edges 88 ms apart. Check that case and compare the worst cutoff to the
+   independently established stopping budget. Never infer a hardware timeout
+   from the software timer or reuse the haptic timing network by assumption.
+
+Keep motion disabled if the timing window is unknown, reset produces a pulse,
+the driver stays awake or the source keeps running after stop. This fixture
+can qualify the isolated interface only. CPU stall, loaded stopping and the
+stepper rail cutoff remain separate [physical checks](https://github.com/hungngodev/desk-robot-remix/issues/171).
+
 ## Bring-up and stopping
 
 1. Keep tracks off the surface; remove servo horns/loads. Verify supplies,
    grounds and driver mapping before enabling any output.
-2. Only after the new stepper build passes host/firmware checks, test one coil
-   sequence slowly, both directions, ramping and bounded stop on the stand.
-3. Center unloaded positional servos, then fit horns and test small movements
-   near center. Preserve the communication watchdog; do not disable it to test.
+2. Keep the stock stepper image disarmed. Before any powered coil test, require
+   a verified independent stepper rail cutoff, local guards and an approved
+   restrained test setup. Only then check both directions, ramp and bounded stop.
+3. Center unloaded positional servos one at a time with the USB-only
+   `esp32_servo_center_bench` and motor harness disconnected. Power off before
+   fitting horns. Keep the communication watchdog active for later travel tests.
 4. Connect/calibrate sensors on a supported flat surface. Missing/invalid/stale
    readings, bus faults and cliffs must latch a local motor stop in every mode.
 5. Measure stopping/latency and full sensor coverage with a tether/catch tray;
    recover explicitly after faults. Ordinary arm does not clear a latch; only
    local USB rearm with healthy fresh readings does, and it leaves motion disarmed. Never blindly reverse away from an edge.
 6. Test Sense screen/camera/PDM/audio separately, then UART, then the integrated
-   load. Only then try contained low-speed movement and pickups.
+   load. Require independent cutoff and verified stopping margins before
+   contained low-speed movement or pickup trials.
 
 Existing 500 ms watchdog and 250 ms pulse bounds remain independent protections;
 cliff checks must meet measured clearance deadlines locally. Stop should hold
@@ -305,7 +639,7 @@ incorrectly directs the optional GY-MAX30102 heartbeat pad to Sense GPIO41/42:
 these are **the onboard PDM microphone data and clock**, not spare I2C pins.
 The optional MAX30102 must instead be reviewed on the WROOM body I2C
 GPIO21 SDA / GPIO22 SCL, as shown in the [sensor topology](#sensor-topology)
-and [generated harness](one-robot-signal-harness.generated.md). Do **not** wire
+and [electrical plan](full-feature-plan.json). Do **not** wire
 it until the actual purple breakout has been identified and its regulator,
 level shifting, pullups and voltage limits are verified. The reported quantity
 of about five remains an unconfirmed inventory claim, not an approved BOM line.
@@ -474,7 +808,7 @@ and temperature *only* if its existing vendor driver is selected and tested on
 the actual hardware. Its address may conflict with an optional Berry pressure
 chip if someone wires both upstream: keep BMP280 on ACCESSORY mux 0x71 channel 3. No extra I2C
 sampling may starve five-channel floor polling. None of this bypasses WROOM
-local guard, MPU heartbeat, one-use operator permit, or the canonical first-unit $300.00 delivered cap ([full-feature-plan.json](full-feature-plan.json), raised from the historical $50 cap on 2026-11-30).
+local guard, MPU heartbeat or one-use operator permit. Use the [first-unit plan](full-feature-plan.json) for the flexible delivered target.
 
 
 ### Inspect extra sensor and MPU wiring without arming motors

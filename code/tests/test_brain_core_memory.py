@@ -419,30 +419,26 @@ def test_corrupt_core_value_cannot_shadow_valid_preference(bad):
     assert compose_brain_context([], [corrupt, good], []).core == "nickname: valid"
 
 
-def _seed_legacy_sqlite_memory(path):
-    import sqlite3
-    from contextlib import closing
-
-    with closing(sqlite3.connect(path)) as db, db:
-        db.execute("""CREATE TABLE memories (
-            event_id TEXT PRIMARY KEY, source_robot TEXT NOT NULL,
-            witnessed INTEGER NOT NULL CHECK(witnessed IN (0,1)),
-            kind TEXT NOT NULL, summary TEXT NOT NULL, observed_at REAL NOT NULL,
-            confidence REAL NOT NULL CHECK(confidence >= 0 AND confidence <= 1)
-        )""")
-        db.execute(
-            "INSERT INTO memories VALUES (?,?,?,?,?,?,?)",
-            ("legacy", "pet1", 1, "key", "silver key", 1.0, 1.0),
-        )
-    path.chmod(0o600)
+def _seed_current_sqlite_memory(root):
+    store = MemoryStore(root, ["pet1"])
+    assert store.remember(
+        "pet1", "retained", "silver key", kind="key", source_robot="pet1",
+        witnessed=True, observed_at=1.0,
+    )
+    return store
 
 
-def test_sqlite_concurrent_initializers_migrate_legacy_once(tmp_path):
+def test_sqlite_concurrent_initializers_reopen_current_schema(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
 
-    _seed_legacy_sqlite_memory(tmp_path / "pet1.sqlite3")
+    original = _seed_current_sqlite_memory(tmp_path)
     ready = Barrier(2)
+    with original._connect("pet1") as db:
+        expected_schema = db.execute(
+            "SELECT type,name,sql FROM sqlite_master ORDER BY type,name"
+        ).fetchall()
+        expected_row = db.execute("SELECT * FROM memories").fetchone()
 
     def open_store():
         ready.wait(timeout=10)
@@ -454,8 +450,10 @@ def test_sqlite_concurrent_initializers_migrate_legacy_once(tmp_path):
 
     for store in stores:
         with store._connect("pet1") as db:
-            columns = [row[1] for row in db.execute("PRAGMA table_info(memories)")]
-            assert columns.count("relay_token") == 1
+            assert db.execute(
+                "SELECT type,name,sql FROM sqlite_master ORDER BY type,name"
+            ).fetchall() == expected_schema
+            assert db.execute("SELECT * FROM memories").fetchone() == expected_row
             assert db.execute("SELECT robot_id FROM memory_identity").fetchone() == ("pet1",)
             assert db.execute(
                 "SELECT summary FROM memories_fts WHERE memories_fts MATCH 'silver'"
@@ -463,30 +461,33 @@ def test_sqlite_concurrent_initializers_migrate_legacy_once(tmp_path):
             assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
 
 
-def test_sqlite_failed_fts_migration_rolls_back_schema(tmp_path):
+def test_sqlite_failed_current_fts_rebuild_rolls_back_schema(tmp_path):
     import sqlite3
-    from contextlib import closing
 
-    path = tmp_path / "pet1.sqlite3"
-    _seed_legacy_sqlite_memory(path)
-    with closing(sqlite3.connect(path)) as db, db:
+    original = _seed_current_sqlite_memory(tmp_path)
+    with original._connect("pet1") as db:
+        expected_row = db.execute("SELECT * FROM memories").fetchone()
+        db.execute("DROP TABLE memories_fts")
         db.execute("CREATE TABLE memories_fts (unrelated TEXT)")
+        expected_schema = db.execute(
+            "SELECT type,name,sql FROM sqlite_master ORDER BY type,name"
+        ).fetchall()
     with pytest.raises(sqlite3.OperationalError):
         MemoryStore(tmp_path, ["pet1"])
-    with closing(sqlite3.connect(path)) as db, db:
-        assert "relay_token" not in {
-            row[1] for row in db.execute("PRAGMA table_info(memories)")
-        }
+    with original._connect("pet1") as db:
         assert db.execute(
-            "SELECT name FROM sqlite_master WHERE name='memory_identity'"
-        ).fetchone() is None
-        assert db.execute("SELECT summary FROM memories").fetchone() == ("silver key",)
+            "SELECT type,name,sql FROM sqlite_master ORDER BY type,name"
+        ).fetchall() == expected_schema
+        assert db.execute("SELECT * FROM memories").fetchone() == expected_row
+        assert db.execute("SELECT robot_id FROM memory_identity").fetchone() == ("pet1",)
         db.execute("DROP TABLE memories_fts")
     store = MemoryStore(tmp_path, ["pet1"])
     with store._connect("pet1") as db:
+        assert db.execute("SELECT * FROM memories").fetchone() == expected_row
         assert db.execute(
             "SELECT summary FROM memories_fts WHERE memories_fts MATCH 'silver'"
         ).fetchall() == [("silver key",)]
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
 
 
 def test_sqlite_writer_timeout_preserves_committed_reads_and_peer(tmp_path):
@@ -558,17 +559,17 @@ def test_sqlite_existing_wal_reader_retains_committed_snapshot(tmp_path):
         assert db.execute("SELECT value FROM core_facts").fetchone() == ("checkers",)
 
 
-def test_initialization_keeps_legacy_write_seal_private_and_durable(tmp_path, monkeypatch):
-    import sqlite3
-    from contextlib import closing
-
+def test_initialization_revalidates_current_write_seal_privately(tmp_path, monkeypatch):
     import desk_robot.memory as memory_module
 
+    monkeypatch.setattr(memory_module, "_MAX_DELETED_EPISODE_IDS", 4)
+    initial = MemoryStore(tmp_path, ["pet1", "pet2"])
+    for event_id in ("one", "two"):
+        initial.forget_episode("pet1", event_id)
+    with initial._connect("pet1") as db:
+        assert db.execute("SELECT writes_sealed FROM deletion_fence_guard").fetchone() == (0,)
+        assert db.execute("SELECT COUNT(*) FROM deleted_episode_ids").fetchone() == (2,)
     monkeypatch.setattr(memory_module, "_MAX_DELETED_EPISODE_IDS", 2)
-    path = tmp_path / "pet1.sqlite3"
-    with closing(sqlite3.connect(path)) as db, db:
-        db.execute("CREATE TABLE deleted_episode_ids (event_id TEXT PRIMARY KEY)")
-        db.executemany("INSERT INTO deleted_episode_ids VALUES (?)", [("one",), ("two",)])
 
     for _ in range(2):
         store = MemoryStore(tmp_path, ["pet1", "pet2"])

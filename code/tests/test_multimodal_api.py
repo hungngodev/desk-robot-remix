@@ -12,9 +12,9 @@ from fastapi.testclient import TestClient
 
 def _signed_tool_headers(
     settings, tokens, robot_id, path, generation, monkeypatch, *,
-    method="GET", params=None, body=b"",
+    method="GET", params=None, body=b"", bridge_session_id="fixture-bridge-session",
 ):
-    """Mint an independent, one-use Xiaozhi HMAC v2 receipt for a real Mac route."""
+    """Mint an independent, one-use Xiaozhi HMAC current session receipt for a real Mac route."""
     import httpx
 
     robot = settings.robot(robot_id)
@@ -30,7 +30,7 @@ def _signed_tool_headers(
     issued_us = time.monotonic_ns() // 1000
     receipt_id = secrets.token_hex(16)
     message = json.dumps(
-        [2, robot_id, robot.device_id, generation, method, parsed.path,
+        [3, robot_id, robot.device_id, bridge_session_id, generation, method, parsed.path,
          raw_query, body_sha256, issued_us, receipt_id],
         separators=(",", ":"),
         ensure_ascii=True,
@@ -44,6 +44,7 @@ def _signed_tool_headers(
         "X-Desk-Robot-Tool-Receipt-Id": receipt_id,
         "X-Desk-Robot-Tool-Receipt-At-Us": str(issued_us),
         "X-Desk-Robot-Tool-Receipt-Device": robot.device_id,
+        "X-Desk-Robot-Bridge-Session": bridge_session_id,
         "X-Desk-Robot-Tool-Receipt-Generation": str(generation),
         "X-Desk-Robot-Tool-Receipt-Signature": signature,
     }
@@ -1222,7 +1223,10 @@ async def test_signed_readonly_plan_distinguishes_provider_failure_from_noop(
         runtime = SimpleNamespace(
             multimodal=visual,
             conversation=SimpleNamespace(chat=OllamaChat(settings, provider)),
-            voice_events=SimpleNamespace(monitor_ready=True, _event_generation=1),
+            voice_events=SimpleNamespace(
+                monitor_ready=True, _event_generation=1,
+                bridge_session_id="fixture-bridge-session",
+            ),
             pet=SimpleNamespace(voice_monitor_ready=True),
             _voice_turn_generations={robot: 7},
         )
@@ -1375,7 +1379,10 @@ def test_power_tool_does_not_write_old_sensor_receipt_into_new_human_turn(
         ),
         multimodal=visual, start=noop, close=noop,
         _voice_turn_generations={robot: 10},
-        voice_events=SimpleNamespace(monitor_ready=True, _event_generation=0),
+        voice_events=SimpleNamespace(
+            monitor_ready=True, _event_generation=0,
+            bridge_session_id="fixture-bridge-session",
+        ),
         pet=SimpleNamespace(voice_monitor_ready=True),
     )
     url = f"/v1/pet/{robot}/power-status"
@@ -1430,7 +1437,10 @@ def test_signed_power_read_does_not_replace_status_with_an_untimed_fuel_cue(
         ),
         multimodal=SimpleNamespace(hub=hub, _turn_epoch={robot: 10}),
         _voice_turn_generations={robot: 10},
-        voice_events=SimpleNamespace(monitor_ready=True, _event_generation=0),
+        voice_events=SimpleNamespace(
+            monitor_ready=True, _event_generation=0,
+            bridge_session_id="fixture-bridge-session",
+        ),
         pet=SimpleNamespace(voice_monitor_ready=True),
         start=noop, close=noop,
     )
@@ -1508,7 +1518,10 @@ def test_xiaozhi_readonly_status_and_job_receipts_share_live_context_only(
         coordinator=coord,
         multimodal=SimpleNamespace(hub=hub, _turn_epoch={rid: 0 for rid in ids}),
         _voice_turn_generations={rid: 0 for rid in ids},
-        voice_events=SimpleNamespace(monitor_ready=True, _event_generation=0),
+        voice_events=SimpleNamespace(
+            monitor_ready=True, _event_generation=0,
+            bridge_session_id="fixture-bridge-session",
+        ),
         pet=SimpleNamespace(voice_monitor_ready=True),
     )
 
@@ -2203,6 +2216,7 @@ def test_native_asr_delete_keeps_live_ordering_fence(settings, tokens, tmp_path)
 
     from desk_robot.attention import AttentionLedger
     from desk_robot.memory import MemoryStore
+    from desk_robot.memory_worker import MemoryAdmissionController
     from desk_robot.multimodal import CameraFrameHub
 
     settings.mode = "hardware"
@@ -2215,13 +2229,20 @@ def test_native_asr_delete_keeps_live_ordering_fence(settings, tokens, tmp_path)
     attention = AttentionLedger(ids)
     memory = MemoryStore(tmp_path / "private", ids)
 
+    admission = MemoryAdmissionController()
+
     async def noop():
         pass
 
+    async def close():
+        await admission.seal_and_drain(extra_drain=runtime._drain_operator_memory_mutations)
+        admission.close()
+
     runtime = SimpleNamespace(
         coordinator=SimpleNamespace(robot=settings.robot), memory=memory,
+        memory_admission=admission,
         multimodal=SimpleNamespace(hub=hub), attention=attention,
-        start=noop, close=noop,
+        start=noop, close=close,
     )
     tool = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
     operator = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
@@ -2671,7 +2692,10 @@ def test_native_memory_tool_receipt_respects_consent_turn_and_pet_isolation(
         ))
         multimodal = SimpleNamespace(hub=hub, _turn_epoch={rid: 0 for rid in ids})
         _voice_turn_generations = {rid: 0 for rid in ids}
-        voice_events = SimpleNamespace(monitor_ready=True, _event_generation=0)
+        voice_events = SimpleNamespace(
+            monitor_ready=True, _event_generation=0,
+            bridge_session_id="fixture-bridge-session",
+        )
         pet = SimpleNamespace(voice_monitor_ready=True)
 
         async def start(self):
@@ -2925,7 +2949,10 @@ def test_sensor_tool_receipt_enters_same_mac_history_only_from_current_voice_too
         ),
         multimodal=visual,
         _voice_turn_generations={robot: 5},
-        voice_events=SimpleNamespace(monitor_ready=True, _event_generation=0),
+        voice_events=SimpleNamespace(
+            monitor_ready=True, _event_generation=0,
+            bridge_session_id="fixture-bridge-session",
+        ),
         pet=SimpleNamespace(voice_monitor_ready=True),
         start=noop, close=noop,
     )
@@ -3027,7 +3054,10 @@ def test_slow_readonly_tool_receipt_cannot_cross_into_new_human_turn(
             ),
             memory=memory, multimodal=visual,
             _voice_turn_generations={robot: 7},
-            voice_events=SimpleNamespace(monitor_ready=True, _event_generation=0),
+            voice_events=SimpleNamespace(
+                monitor_ready=True, _event_generation=0,
+                bridge_session_id="fixture-bridge-session",
+            ),
             pet=SimpleNamespace(voice_monitor_ready=True),
             conversation=SimpleNamespace(
                 _private_memory_generation={rid: 0 for rid in ids},
@@ -3202,7 +3232,7 @@ def test_native_live_policy_respects_real_mac_pet_quiet_and_pause(
         assert fail_closed.json()["pet_quiet"] is True
 
 
-@pytest.mark.parametrize("missing", ["device_identity", "speaker_adapter"])
+@pytest.mark.parametrize("missing", ["device_identity", "speaker_adapter", "operator_stop"])
 @pytest.mark.parametrize("route", ["pause", "quiet"])
 def test_hardware_operator_revoke_reports_missing_xiao_stop_owner(
     settings, tokens, missing, route,
@@ -3233,17 +3263,24 @@ def test_hardware_operator_revoke_reports_missing_xiao_stop_owner(
             events.append("pet_quiet")
             return {"quiet": True}
 
-    class Speaker:
+    class BargeOnly:
         async def interrupt(self, selected):
+            events.append("unexpected_barge")
+            raise AssertionError("Ordinary interruption cannot revoke initiative")
+
+    class Speaker(BargeOnly):
+        async def operator_stop(self, selected):
             events.append("unexpected_speaker_stop")
             raise AssertionError("Missing XIAO owner cannot confirm STOP")
 
     class Runtime:
         coordinator = Coordinator()
         pet = Pet()
-        conversation = SimpleNamespace(
-            speaker=Speaker() if missing == "device_identity" else object()
-        )
+        conversation = SimpleNamespace(speaker={
+            "device_identity": Speaker(),
+            "speaker_adapter": object(),
+            "operator_stop": BargeOnly(),
+        }[missing])
 
         async def start(self):
             pass
@@ -3259,7 +3296,8 @@ def test_hardware_operator_revoke_reports_missing_xiao_stop_owner(
     ) as client:
         response = client.post(target, headers=headers, json=payload)
     assert response.status_code == 503
-    assert "XIAO speech STOP unconfirmed" in response.json()["error"]
+    reason = "no device identity" if missing == "device_identity" else "operator stop unavailable"
+    assert response.json()["error"] == f"XIAO speech STOP unconfirmed: {reason}"
     assert events == ["wroom_stop", "pet_quiet" if route == "quiet"
                       else "pet_pause"]
 
@@ -3291,7 +3329,7 @@ def test_pet_quiet_and_pause_stop_motors_before_unavailable_voice_bridge(
             return {"robot_id": rid, "enabled": False, "quiet": False}
 
     class Speaker:
-        async def interrupt(self, selected):
+        async def operator_stop(self, selected):
             assert selected.id == robot.id
             events.append("voice_bridge_attempt")
             raise RuntimeError("Voice bridge unavailable")
@@ -3359,7 +3397,7 @@ def test_failed_body_stop_still_revokes_native_speech_and_pet_autonomy(
             return {"enabled": False}
 
     class Speaker:
-        async def interrupt(self, selected):
+        async def operator_stop(self, selected):
             assert selected.id == robot.id
             events.append("native_stop")
 
@@ -3396,6 +3434,54 @@ def test_failed_body_stop_still_revokes_native_speech_and_pet_autonomy(
             assert events == [
                 "wroom_stop_attempt", state_change, "native_stop",
             ]
+
+
+@pytest.mark.parametrize("speaker_fails", [False, True])
+async def test_failed_wroom_stop_cancels_queued_pet_speech_and_attempts_native_stop(
+    settings, tokens, monkeypatch, speaker_fails,
+):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    import httpx
+    from desk_robot.runtime import Runtime
+
+    # Exercise the hardware route with real pet task ownership and inert transports.
+    runtime = await Runtime.create(settings)
+    cfg = settings.model_copy(deep=True)
+    cfg.mode = "hardware"
+    robot = cfg.robots[0]
+    robot.device_id = "test-xiao-head-01"
+    app = create_app(cfg, runtime=runtime)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://test", trust_env=False,
+        ) as client,
+    ):
+        body_error = TimeoutError("WROOM STOP transport acknowledgement unconfirmed")
+        body_stop = AsyncMock(side_effect=body_error)
+        native_stop = AsyncMock(side_effect=RuntimeError("Bridge down") if speaker_fails else None)
+        monkeypatch.setattr(runtime.coordinator, "stop", body_stop)
+        monkeypatch.setattr(
+            runtime.conversation.speaker, "operator_stop", native_stop, raising=False,
+        )
+        runtime.pet.states[robot.id].enabled = True
+        queued = asyncio.create_task(asyncio.Event().wait())
+        runtime.pet._speech_tasks[robot.id] = queued
+        response = await client.post(
+            f"/v1/robots/{robot.id}/stop",
+            headers={"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]},
+        )
+        body_stop.assert_awaited_once_with(robot.id)
+        native_stop.assert_awaited_once_with(robot)
+        assert queued.cancelled()
+        assert not runtime.pet.states[robot.id].enabled
+        assert response.status_code == 503
+        assert response.json()["error"] == str(body_error)
+        assert getattr(body_error, "__notes__", []) == (
+            ["Additional XIAO speech STOP failure: RuntimeError"] if speaker_fails else []
+        )
 
 
 def test_native_model_speech_text_enters_shared_mac_context_without_disk_storage(
@@ -4028,7 +4114,10 @@ def test_signed_tool_receipt_requires_current_xiaozhi_generation_not_mac_epoch(
             robot=lambda rid: settings.robot(rid), heads={robot: Head()},
         ),
         multimodal=visual, _voice_turn_generations={robot: 41},
-        voice_events=SimpleNamespace(monitor_ready=True, _event_generation=0),
+        voice_events=SimpleNamespace(
+            monitor_ready=True, _event_generation=0,
+            bridge_session_id="fixture-bridge-session",
+        ),
         pet=SimpleNamespace(voice_monitor_ready=True),
         start=noop, close=noop,
     )
@@ -4082,7 +4171,10 @@ def test_signed_tool_receipt_fails_closed_on_monitor_loss_and_reconnect(
     async def noop():
         pass
 
-    listener = SimpleNamespace(monitor_ready=False, _event_generation=0)
+    listener = SimpleNamespace(
+        monitor_ready=False, _event_generation=0,
+        bridge_session_id="fixture-bridge-session",
+    )
     pet = SimpleNamespace(voice_monitor_ready=True)
     runtime = SimpleNamespace(
         coordinator=SimpleNamespace(
@@ -4142,7 +4234,10 @@ def test_signed_status_result_drops_when_source_changes_during_head_await(
     async def noop():
         pass
 
-    listener = SimpleNamespace(monitor_ready=True, _event_generation=0)
+    listener = SimpleNamespace(
+        monitor_ready=True, _event_generation=0,
+        bridge_session_id="fixture-bridge-session",
+    )
     runtime = SimpleNamespace(
         coordinator=SimpleNamespace(
             robot=lambda rid: settings.robot(rid), heads={robot: Head()},
@@ -4207,7 +4302,10 @@ def test_signed_tool_status_rejects_each_single_epoch_change(
     async def noop():
         pass
 
-    listener = SimpleNamespace(monitor_ready=True, _event_generation=0)
+    listener = SimpleNamespace(
+        monitor_ready=True, _event_generation=0,
+        bridge_session_id="fixture-bridge-session",
+    )
     runtime = SimpleNamespace(
         coordinator=SimpleNamespace(
             robot=lambda rid: settings.robot(rid),
@@ -4273,7 +4371,10 @@ def test_signed_tool_receipt_owner_cannot_be_reused_for_peer(settings, tokens, m
     runtime = SimpleNamespace(
         coordinator=SimpleNamespace(robot=settings.robot, heads={}),
         multimodal=visual, _voice_turn_generations={robot: 41, peer: 41},
-        voice_events=SimpleNamespace(monitor_ready=True, _event_generation=2),
+        voice_events=SimpleNamespace(
+            monitor_ready=True, _event_generation=2,
+            bridge_session_id="fixture-bridge-session",
+        ),
         pet=SimpleNamespace(voice_monitor_ready=True),
         start=noop, close=noop,
     )
@@ -4440,7 +4541,10 @@ async def test_signed_look_barge_in_reask_fences_old_request_and_provider(
     runtime.coordinator = SimpleNamespace(robot=settings.robot)
     runtime.multimodal = service
     runtime.start = runtime.close = noop
-    runtime.voice_events = SimpleNamespace(monitor_ready=True, _event_generation=0)
+    runtime.voice_events = SimpleNamespace(
+        monitor_ready=True, _event_generation=0,
+        bridge_session_id="fixture-bridge-session",
+    )
     runtime.pet = SimpleNamespace(voice_monitor_ready=True)
     runtime._on_voice_generations({robot: 10, peer: 1})
     app = create_app(settings, runtime=runtime)
@@ -4572,7 +4676,10 @@ async def test_pickup_progress_uses_live_job_context_and_not_cached_receipt(
             settings, coord.heads, runtime.pet.scene, runtime.pet._vision_lock,
         )
         runtime.multimodal = runtime.pet.multimodal = visual
-        runtime.voice_events = SimpleNamespace(monitor_ready=True, _event_generation=0)
+        runtime.voice_events = SimpleNamespace(
+            monitor_ready=True, _event_generation=0,
+            bridge_session_id="fixture-bridge-session",
+        )
         runtime._voice_turn_generations = {robot: 0, peer: 0}
 
         async def latest(robot_id):

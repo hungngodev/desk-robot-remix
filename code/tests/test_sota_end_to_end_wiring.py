@@ -37,6 +37,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _load_bridge(monkeypatch):
+    from desk_robot import realtime_omni_protocol as wire_protocol
+
+    monkeypatch.setitem(sys.modules, "desk_robot_omni_wire", wire_protocol)
     monkeypatch.syspath_prepend(str(ROOT / "laptop/server/overlay"))
     spec = importlib.util.spec_from_file_location(
         "test_e2e_bridge", ROOT / "laptop/server/overlay/desk_robot_bridge.py"
@@ -537,7 +540,7 @@ async def test_supplied_receptivity_at_passive_delivery(
         if event == "whistle":
             assert await pet.observe_sound_event(robot_id, event)
         elif event == "scheduled":
-            pet._reconsider_activity()
+            await pet._reconsider_activity()
         else:
             change = SceneChange("touch" if event == "camera_touch" else event, "Hello", 1.0)
             assert pet._consider_speech(robot_id, change, 3, camera_derived=event == "camera_touch")
@@ -977,7 +980,7 @@ def test_ast_zero_unwired_sota_subsystems():
         "claim_grant_allows": ROOT / "laptop/src/desk_robot/brain_arbiter.py",
         "ProactiveBidTracker": ROOT / "laptop/src/desk_robot/brain_arbiter.py",
         "EvidenceClaimGrant": ROOT / "laptop/src/desk_robot/brain_arbiter.py",
-        "qualitative_claim_violates_grant": ROOT / "laptop/src/desk_robot/brain_arbiter.py",
+        "qualitative_claim_rejection": ROOT / "laptop/src/desk_robot/brain_arbiter.py",
         "validate_stationary_bracket": ROOT / "laptop/src/desk_robot/spatial_bracket.py",
         "FloorProjectionCalibration": ROOT / "laptop/src/desk_robot/spatial_projection.py",
     }

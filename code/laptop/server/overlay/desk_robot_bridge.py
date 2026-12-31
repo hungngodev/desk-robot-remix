@@ -11,7 +11,6 @@ import asyncio
 import base64
 import copy
 import hashlib
-import hmac
 import inspect
 import ipaddress
 import json
@@ -35,6 +34,7 @@ from urllib.parse import urlsplit
 import aiohttp
 from aiohttp import web
 from desk_robot_json_strict import loads_strict
+from desk_robot_omni_wire import tool_receipt_headers, valid_voice_turn_generation
 from desk_robot_voice_intents import (
     continuous_clock_supported,
     continuous_monotonic,
@@ -277,9 +277,10 @@ def current_voice_turn_generations() -> dict[str, int]:
     These Xiaozhi source generations are not Mac camera turn counters.
     """
     return {
-        robot_id: voice_turn_generation.get(device, 0)
+        robot_id: generation
         for robot_id, device in device_map().items()
         if device in connections
+        and valid_voice_turn_generation(generation := voice_turn_generation.get(device))
     }
 
 
@@ -660,6 +661,8 @@ def register(conn):
             raise RuntimeError("Duplicate live Xiaozhi device identity")
         if existing is not conn:
             _retire_session_context(conn.device_id)
+            # Reconnects retain the generation advanced when the old socket retired.
+            voice_turn_generation.setdefault(conn.device_id, 0)
         connections[conn.device_id] = conn
 
 
@@ -827,6 +830,38 @@ def _pcm_frame_duration_ms(conn, pcm_frame: object) -> float:
     return len(pcm_frame) * 1000.0 / (2.0 * float(sample_rate))
 
 
+def _silero_votes(conn) -> tuple[bool, ...]:
+    """Xiaozhi already applies hysteresis and a 3-of-5 vote to 32 ms chunks."""
+    window = getattr(conn, "client_voice_window", None)
+    if (getattr(getattr(conn, "vad", None), "frame_window_threshold", None) == 3
+            and isinstance(window, deque) and window.maxlen == 5
+            and all(type(vote) is bool for vote in window)):
+        return tuple(window)
+    return ()
+
+
+def _ordinary_duplex(conn) -> bool:
+    # Existing on-device AEC heads select realtime mode. Honor any reported
+    # fault. Coordinated playback still requires both live flags explicitly.
+    return (
+        getattr(conn, "client_listen_mode", "") == "realtime"
+        and getattr(conn, "client_is_speaking", False)
+        and not getattr(conn, "microphone_privacy_muted", False)
+        and getattr(conn, "device_aec_configured", True) is True
+        and getattr(conn, "device_aec_reference_healthy", True) is True
+    )
+
+
+def possible_barge_in(conn) -> bool:
+    """A recent raw vote can lower pending PCM gain, never authorize STOP."""
+    return (
+        connections.get(conn.device_id) is conn and not lease_stopping
+        and not _echo_isolated(conn.device_id) and _ordinary_duplex(conn)
+        and not getattr(conn, "client_abort", False)
+        and any(_silero_votes(conn)[-2:])
+    )
+
+
 def observe_idle_human_voice(
     conn, have_voice: bool, pcm_frame: bytes | bytearray | memoryview | None = None,
 ) -> bool:
@@ -860,6 +895,7 @@ def observe_idle_human_voice(
         return False
     if (connections.get(device) is not conn
             or _echo_isolated(device) or lease_stopping
+            or getattr(conn, "microphone_privacy_muted", False)
             or getattr(conn, "client_is_speaking", False)
             or getattr(conn, "client_abort", False)
             or getattr(conn, "client_listen_mode", "") not in ("auto", "realtime")):
@@ -879,7 +915,7 @@ def observe_idle_human_voice(
     count = idle_voice_count.get(device, 0) + 1 if 0 <= gap <= 0.3 else 1
     idle_voice_count[device] = min(count, 2)
     idle_voice_last_at[device] = now
-    if count < 2:
+    if count < 2 and _silero_votes(conn).count(True) < 3:
         return False
     if not record_human_voice(conn, "speech_start"):
         return False
@@ -1030,8 +1066,7 @@ async def interrupt_for_normal_voice(conn, have_voice: bool) -> bool:
     device = conn.device_id
     if connections.get(device) is not conn or _echo_isolated(device) or lease_stopping:
         return False  # Stale heads and coordinated sessions cannot interrupt.
-    if (getattr(conn, "client_listen_mode", "") != "realtime"
-            or not getattr(conn, "client_is_speaking", False)):
+    if not _ordinary_duplex(conn):
         voice_frames.pop(device, None)
         voice_last_frame_at.pop(device, None)
         return False
@@ -1040,7 +1075,10 @@ async def interrupt_for_normal_voice(conn, have_voice: bool) -> bool:
     # event but allow another physical STOP attempt without queue loss.
     if not getattr(conn, "client_abort", False):
         _normal_barge_recorded.discard(device)
-    if not sustained_voice(device, have_voice):
+    # Do not debounce an already-windowed Silero decision a second time.
+    # An unwindowed detector must still sustain two real callbacks.
+    confirmed = have_voice is True and _silero_votes(conn).count(True) >= 3
+    if not confirmed and not sustained_voice(device, have_voice):
         return False
     # Mirrored from the pinned upstream handleAbortMessage except the stop
     # includes flush:true to discard old decoder PCM and speaker DMA.
@@ -1226,6 +1264,7 @@ async def interrupt_for_user_voice(conn, have_voice: bool) -> bool:
     if (
         active_device_id != device
         or not duplex_available(conn) or lease_stopping
+        or getattr(conn, "microphone_privacy_muted", False)
     ):
         voice_frames.pop(device, None)
         voice_last_frame_at.pop(device, None)
@@ -2128,49 +2167,6 @@ def _validated_loopback_coordinator_url(base_url: str | None = None) -> str:
     return raw_url
 
 
-def _voice_turn_receipt_headers(
-    signing_token: str,
-    robot_id: str,
-    device_id: str,
-    generation: int,
-    path: str,
-    body_sha256: str,
-) -> dict[str, str]:
-    if type(generation) is not int or not 0 <= generation <= 0x7FFFFFFFFFFFFFFF:
-        raise ValueError("Invalid Xiaozhi voice turn generation")
-    issued_us = time.monotonic_ns() // 1000
-    receipt_id = secrets.token_hex(16)
-    message = json.dumps(
-        [
-            2,
-            robot_id,
-            device_id,
-            generation,
-            "POST",
-            path,
-            "",
-            body_sha256,
-            issued_us,
-            receipt_id,
-        ],
-        separators=(",", ":"),
-        ensure_ascii=True,
-    ).encode("ascii")
-    signature = hmac.new(
-        signing_token.encode("utf-8"),
-        message,
-        hashlib.sha256,
-    ).hexdigest()
-    return {
-        "X-Desk-Robot-Tool-Receipt": "1",
-        "X-Desk-Robot-Tool-Receipt-Id": receipt_id,
-        "X-Desk-Robot-Tool-Receipt-At-Us": str(issued_us),
-        "X-Desk-Robot-Tool-Receipt-Device": device_id,
-        "X-Desk-Robot-Tool-Receipt-Generation": str(generation),
-        "X-Desk-Robot-Tool-Receipt-Signature": signature,
-    }
-
-
 def unified_turn_configured() -> bool:
     """True when loopback Mac coordinator URL and distinct tool/speech tokens are set."""
     try:
@@ -2220,10 +2216,7 @@ async def forward_unified_turn(
         or "\x00" in device_id
     ):
         raise ValueError("Invalid device_id for unified brain turn")
-    if (
-        type(voice_turn_generation) is not int
-        or not 0 <= voice_turn_generation <= 0x7FFFFFFFFFFFFFFF
-    ):
+    if not valid_voice_turn_generation(voice_turn_generation):
         raise ValueError("Invalid voice_turn_generation for unified brain turn")
     raw_url = _validated_loopback_coordinator_url(base_url)
     auth_token = (
@@ -2268,13 +2261,9 @@ async def forward_unified_turn(
     headers = {
         "Authorization": f"Bearer {auth_token}",
         "Content-Type": "application/json",
-        **_voice_turn_receipt_headers(
-            receipt_key,
-            robot_id,
-            device_id.strip(),
-            voice_turn_generation,
-            path,
-            body_sha256,
+        **tool_receipt_headers(
+            receipt_key, robot_id, device_id.strip(), BRIDGE_SESSION_ID,
+            voice_turn_generation, "POST", path, "", body_sha256,
         ),
     }
     timeout = aiohttp.ClientTimeout(total=timeout_s)

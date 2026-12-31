@@ -2,13 +2,31 @@
 
 ## Source provenance gate
 
-Before Fusion imports its twelve original STL references, the canonical
-scaffold now verifies their exact Git blob revisions against a pinned list
-from the original licensed source assets. Missing or substituted meshes
-fail the import before a new Fusion document is created. This protects
-license attribution and reproducible fit analysis, not actual physical
-fit, shipping rights or final assembly acceptance. Update the revisions
-only after inspecting the upstream license and rechecking affected joints.
+Start with the [source register](README.md) and a fresh copy of the
+[measurement sheet](FUSION_MEASUREMENT_SHEET.md) for this robot and assembly
+revision. Record part markings, units, measurement method and uncertainty.
+Keep missing, conflicting or stale inputs on **HOLD**. Keep power disconnected
+during fitting. The tray and floor optics below both need design work.
+
+From a clean checkout with OpenSCAD on PATH and the [locked Python 3.11
+environment](../../code/README.md) prepared, run at the repository root.
+
+```sh
+uv run --project code --no-sync python code/scripts/export_fit_kit.py
+uv run --project code --no-sync python code/scripts/export_fit_kit.py --verify
+```
+
+Stop on any failure. Keep `fit_kit_manifest.json` with the design as described
+in the [adapter guide](remixes/one_robot_adapter_kit_README.md). Use the [A4 overlays](README.md#a4-paper-overlays-for-unpowered-fit-screening)
+at actual size and check both horizontal bars (100 and 50 mm) and the vertical
+25 mm reference on paper. Never drill from these overlays. Exclude temporary
+gauges from the installed parts list.
+
+The [Fusion scaffold](remixes/fusion_one_robot_scaffold.py) checks the twelve
+original STL Git blobs before creating a new design and checks generated
+references against the manifest when present. Preserve the original licenses
+and recheck affected joints before changing any pinned revision. Save and
+align its unplaced meshes in steps 1–2, or import them manually once.
 
 ## Cozmars packaging comparison before Sparky fallback
 
@@ -69,22 +87,22 @@ the original README files, including noncommercial and share alike restrictions.
 
 ## Step-by-step in Fusion
 
-1. Create new design **DeskPet01** in millimeters and Save. Under Modify > Change
+1. Save the scaffold design or a new blank design as **DeskPet01** in millimeters. Under Modify > Change
    Parameters, record measured actual board width, board length, shaft locations,
    screw diameter, servo case length/width and horn center, battery enclosure
    envelope, track outside width, the active Challenge CS20-02P110-04-1X 8-ohm 2 W, 20 × 16 × 4.7 mm rectangular speaker body, solder pads, gasket and cavity, camera assembly
-   width/depth and each selected cheap generic VL53L0X GY-530 carrier PCB/lens offset. Set values from
+   width/depth and each TENSTAR CJVL53L0XV2 (GY-530 VL53L0X) candidate PCB and lens offset. Set values from
    calipers/vendor STEP models of the **actual purchased breakout**, not guessed
    values from the rendered concept.
-2. In the Browser create eight Components: Chassis, Drivetrain, Lift, Gripper,
-   Head, Electronics, Range Sensors, Dock. Ground Chassis. For each existing
+2. In the Browser group the parts into eight components named Chassis, Drivetrain, Lift, Gripper,
+   Head, Electronics, Range Sensors, Dock. Ground Chassis. For any missing
    STL use **Design > Mesh > Create > Insert Mesh** with Unit Type millimeter.
    STL has no unit metadata. Verify the chassis bounding width is roughly
    58 mm before proceeding. Never treat the original coordinate offsets
    as assembled positions. Use Modify > Move/Copy and align using actual
    axle, shaft and mating geometry. Autodesk help:
    https://help.autodesk.com/cloudhelp/ENU/Fusion-Mesh/files/MESH-INSERT-MESH.htm
-3. In the selected **reported-owned 5 V 28BYJ-48 / ULN2003** stepper design (see [first-robot order review](../hardware/first-robot-order-review.md) — distinguish stock inspection from any new purchase), install two **28BYJ48** motor envelope
+3. In the selected **reported-owned 5 V 28BYJ-48 / ULN2003** stepper design (see [stock and cart](../hardware/pip-cart.md) — distinguish stock inspection from any new purchase), install two **28BYJ48** motor envelope
    components and ULN2003 electronics placeholders in the chassis. These are
    reference envelopes, not a released drivetrain qualification, and the firmware
    default (`esp32_full`, `DESK_ROBOT_STEPPER_HARDWARE_CUTOFF_QUALIFIED=0`) keeps
@@ -96,17 +114,18 @@ the original README files, including noncommercial and share alike restrictions.
    Do not reuse the fit result for the guarded DC alternative. Align real shaft centers, verify two wheels,
    rear/slave and repeated track links rotate without intersecting chassis.
    Use the SMARS original instructions for exact track piece count; do not
-   infer track count from one STL file. Verify the slow stepper output torque,
-   wheel axle length and fastener retention with power disconnected before any
-   qualified bench actuation.
-4. Insert the two original forklift pieces and three original gripper meshes.
+   infer track count from one STL file. Check wheel axle length and fastener
+   retention unpowered. Leave output torque for qualified bench testing.
+4. Align the two original forklift pieces and three original gripper meshes.
    Assemble the two **positional MG90S** envelopes as Lift and Jaw only.
    Install a sliding rack and servo-driven pinion; use joints for actual
-   degrees of freedom. Print the four-pocket MG90S gauge first and correct
+   degrees of freedom. Print the four MG90S pocket coupons first and correct
    only the mounting pocket and horn interface. Do not scale either gear.
-   Follow the [first gripper test](../guides/first-gripper-test.md) to center
-   each hornless servo in the isolated fixture, detach PWM and remove servo
-   power before fitting the horn. In Fusion, align the pinion shaft to the
+   During [isolated commissioning](../hardware/wiring.md#bring-up-and-stopping),
+   use [`esp32_servo_center_bench`](../../code/firmware/body/platformio.ini)
+   with the motor driver harness disconnected and both horns removed. Center
+   one unloaded servo at a time in the fixture. Detach PWM and remove servo
+   power before fitting horns. In Fusion, align the pinion shaft to the
    measured rack pitch line and couple a revolute joint to the slider using
    measured travel per degree, not a guessed gear ratio. Use **Inspect >
    Interference** throughout the collision-free measured range for each
@@ -132,54 +151,21 @@ the original README files, including noncommercial and share alike restrictions.
    reinterpret the tiny front LED aperture as a verified camera aperture.
    Leave accessible camera view, PDM microphone sound port, speaker rear
    cavity, BOOT button and connectors. Ensure physical access to the Sense
-   board's J3 microSD isolation operation.
+   board's [socket isolation and backfeed checks](../hardware/wiring.md#xiao-external-power-and-sense-sd-j3-acceptance).
 6. Add an electronics envelope for WROOM, 2 ULN boards, 2 TCA9548A muxes,
    MAX98357A amp, 3.3 V sensor rail, the actual protected charge and boost
    assembly, strain relief and fused main switch. Design cable passages
    and avoid routing motor current through Dupont signal ribbons. Do not
    put a guessed bare 18650 beside unprotected charging contacts.
-7. Add **four downward VL53L0X GY-530 modules** facing the table, **front, left, right,
-   rear VL53L0X GY-530 modules** facing outward. Model the actual carrier PCB, connector
-   stack height and lens field of view. Make eight individually removable
-   brackets so their elevations and optical sweeps can be calibrated.
-   Keep the four downward sensors away from track shadow and lifted jaw.
-   Check the actual tabletop reflection from each bracket position.
-   The current `tof_adjustable` mesh is only an optical angle/aperture
-   reference. Assumed PCB screw holes were removed because they crossed the
-   lens opening with the retired 10.5 mm pilot board, and the switched 25.0 x 12.0 mm CJVL53L0XV2 double-hole candidate still lacks measured mounting-ear pitch relative to the lens center. Design and verify a separate
-   real PCB retainer after measuring the purchased carrier; do not treat
-   eight imported aperture references as mounted cliff sensors.
-   After the [locked Python 3.11 setup](../../code/README.md), return to
-   the repository root. Before screening any motion, record each
-   downward mux lane separately (0 through 3):
-
-   ```sh
-   (set -C; uv run --project code --no-sync python code/scripts/cliff_mount_preflight.py --floor-mount-template > robot01_floor_mounts.json)
-   uv run --project code --no-sync python code/scripts/cliff_mount_preflight.py --floor-mount-measurements robot01_floor_mounts.json
-   ```
-
-   Fill the blank record with the measured lens height, angle from downward
-   vertical and calibrated minimum/maximum floor interval for each lane before
-   running the second command. Require `all_floor_mounts_possible_on_paper`
-   to be true. Stop on missing lanes, failures or malformed evidence. This is
-   not a live sensor qualification. For each intended straight, reverse or
-   pivot command, separately use the planar cliff preflight:
-
-   ```sh
-   (set -C; uv run --project code --no-sync python code/scripts/cliff_mount_preflight.py --planar-template > robot01_cliff_motion.json)
-   uv run --project code --no-sync python code/scripts/cliff_mount_preflight.py --planar-measurements robot01_cliff_motion.json
-   ```
-
-   Save the blank template as a new local JSON record, fill the measured body
-   X-forward/Y-left optical centers and every load-bearing support contact,
-   track width, signed wheel velocities, mount datum, downward tilt, worst
-   loaded stop distance and detection latency. Keep lateral coverage at zero
-   until measured; the 10 mm paper margin is a design input, not a calibration.
-   Repeat for distinct motion commands using new records. Both screens print
-   JSON even when a paper screen fails: require
-   `necessary_planar_coverage_on_paper` to be true, not just exit status zero.
-   A positive paper result neither verifies
-   the real lens-to-desk height and optical orientation nor releases motion.
+7. Place four downward and four outward (front, left, right, rear) VL53L0X
+   carriers on range mux `0x70`. Use individually removable brackets. Model
+   each connector, cover, actual optical center and full field of view.
+   The [adapter](remixes/one_robot_adapter_kit.scad) uses a 25 × 12 mm envelope.
+   Its `tof_adjustable` face is upright and its aperture center is 10.5 mm
+   above the adapter base datum. Reorient for downward viewing and design
+   a retainer from the [measured holes and lens](FUSION_MEASUREMENT_SHEET.md#cjvl53l0xv2-mount-datum-record).
+   The base slots do not secure a PCB. Check track and jaw shadows, then
+   complete the [floor and stopping checks](#floor-and-stopping-checks).
 8. Create small, independent mounting/vent openings for eight capacitive
    touch electrodes, the MAX30102 finger contact pad, APDS9960 gesture sensor,
    two FSR pads (belly and jaw), SHT41 vent, RGB heart, PN532 toy reader,
@@ -196,30 +182,13 @@ the original README files, including noncommercial and share alike restrictions.
    independent WROOM receiver views, left/right field overlap and aim.
    Place two electrically independent fail-closed seat switches with measured
    travel and service access; the AprilTag and decoded IR are not seat
-   evidence. Before final mounting, create a new source-pinned record for
-   the actual dock number. After the [locked Python 3.11 setup](../../code/README.md),
-   run from the repository root (example for dock 01):
-
-   ```sh
-   uv run --project code --no-sync python code/scripts/screen_dock_seat_mechanics.py --template-for-dock 1 --output dock01_seat.json
-   uv run --project code --no-sync python code/scripts/screen_dock_seat_mechanics.py --measurements dock01_seat.json
-   ```
-
-   Fill measured fields before the second command. Require
-   `source_only_layout_possible` to be true; stop on a failed layout or
-   stale CAD hash. Keep contacts unpowered for physical seat, polarity,
-   bounce, fault and clearance verification. The screen always reports
-   `physical_dock_seating_qualified` and `charging_authorized` false.
-   Never connect bare cell contacts to a live 5 V pad. The CAD does not
-   certify charging.
+   evidence. Complete the [unpowered seat checks](#unpowered-seat-checks).
 10. Use **Inspect > Section Analysis** to examine assembly and removable
-    service access. Move tracks through full travel, servos through their
-    complete mechanical range, and look at camera/cliff lens field obstructions.
-    Record top/heavy battery center of mass relative to the track footprint.
-    Also screen ALL load-bearing wheel/track contacts and the weighted
-    assembled center of mass with the source-only `screen_assembly_stability.py`
-    before any loaded grip or moving dock trial. A heavy external protected
-    pack must not be assumed stable merely because it physically mounts.
+    service access. Sweep the track and servo models through all allowed
+    poses and inspect camera and cliff lens obstructions.
+    Record the battery center of mass relative to the track footprint.
+    Check [loaded stability](#loaded-whole-robot-static-stability-screen)
+    before any loaded grip or moving dock trial.
     Use Mesh > Prepare > Generate Face Groups and Mesh > Modify > Convert Mesh
     only on simplified local shapes you need as Fusion solids. For dense
     curved meshes, keep source STL as mesh reference and model your
@@ -230,11 +199,88 @@ the original README files, including noncommercial and share alike restrictions.
     bracket first. Mount against real hardware, remeasure and adjust
     parameter values. Export a final print plate only after you verify
     no missing gear, track, insert, connector or electrical clearance.
+12. Record source revision, material, quantity, orientation, fasteners,
+    critical dimensions and sliced mass, time and cost per plate. Trace each
+    harness end by connector, viewing side, cavity, rail, signal direction,
+    logic level, gauge, termination, protection and length against the
+    [wiring plan](../hardware/wiring.md). Rehearse isolation, programming
+    access, unplugging and teardown before closing the shell.
+
+Use [commissioning and stopping](../hardware/wiring.md#bring-up-and-stopping)
+for independent electrical review, fail-low cutoff and isolated tests. Keep
+motion disabled and charging contacts unpowered. Record actual results in
+[physical trials](../records/physical-trials.csv) under the same assembly ID.
+CAD, paper and simulation checks grant no actuation, charging or print release.
+
+## Floor and stopping checks
+
+Use the [height coupons](remixes/vl53l0x_gy530_fit_gauge.scad) unpowered.
+35, 45 and 55 mm specify **PCB support rim heights**. Measure from the actual
+lens to the desk after installation. Never add an adapter offset to this
+height. A vertical lens 10.5 mm above the desk would fail the 30 mm minimum.
+
+1. Record four distinct lens positions on lanes 0–3, each with height
+   `h > 0`, tilt `t` from downward vertical and calibrated integer floor
+   interval `30 ≤ min ≤ max ≤ 1300` mm. Check both [range limits](../../code/firmware/body/include/TofWireLimits.h)
+   and [floor calibration](../../code/firmware/body/lib/BodyControl/BodyControl.cpp).
+   In degree mode use the nominal 25° full cone, half-angle `b = 12.5°`.
+   Require `0 ≤ t < 90° − b`. Both `h / cos(max(0°, t − b))` and
+   `h / cos(t + b)` must fall inside that lane's interval. Repeat at
+   tolerance extremes. Inspect the full cone through the cover in every pose.
+2. For each forward, reverse, turning and pivot command, plot all loaded
+   contacts and lenses about the drive axle midpoint (X forward, Y left).
+   Use signed wheel speeds `L,R` in mm/s and positive track center spacing
+   `W` in mm. With `v = (L+R)/2` and `w = (R−L)/W`, the velocity at contact
+   `(x,y)` is `(v−w y, w x)`. For each moving contact divide that vector by
+   its speed `s` to get unit tangent `u`. A stationary trial provides no check.
+3. For displacement `d` from contact to lens, count only lanes with
+   `abs(d.x u.y − d.y u.x)` within measured lateral detection coverage.
+   Use zero until demonstrated and cap coverage at `h tan(b)`. For at least
+   one such lane per moving contact, require positive remaining margin
+   `d·u − h tan(t+b) − s × latency_ms / 1000 − stop_mm − reserve_mm > 0`.
+   The cone setback allows a late floor echo in any direction.
+   Use peak speeds, worst positive detection latency and worst measured
+   loaded braking distance including coast (positive and at least p95).
+   The 10 mm design reserve is provisional. Record the limiting contact
+   and lane. Missing measurements, uncovered contacts or failed margins stop
+   the check. Repeat after any height or load change.
+
+A partial floor return may hide an edge. Verify each real surface, reflection,
+freshness and fault response in isolated, restrained trials with a catch tray.
+A straight-line calculation cannot qualify a curved stop or live edge detection.
+
+## Unpowered seat checks
+
+Record dock ID, robot revision and current source and mesh hashes from the
+verified kit for the [passive dock](remixes/dock/dock_passive_fit.scad),
+IR pair coupon and [dummy contact carrier](remixes/remaining_fit_gauges.scad).
+Use dock X left to right across the opening, Y from entry toward the stop
+and Z from the desk. Reject stale records. Check worst fit tolerances.
+
+1. In the backstop view draw each real switch body at its own measured
+   X/Z center and the two emitter apertures at their individual heights
+   and actual spacing. Require left X < right X. Leave ≥4 mm between
+   switch bodies and ≥2 mm from each to the backstop edges, full tag
+   pocket including quiet zone, brace and aperture rims. Keep apertures
+   ≥2 mm above the brace and inside the backstop with ≥2 mm web. Preserve
+   the coupon's ≥3 mm webs at the tag and outer edges.
+2. For each normally closed switch, measure from its free position. Require
+   `operating travel + reserve ≤ stop travel ≤ safe total travel − reserve`
+   throughout stop variation, with positive reserve. Check independent
+   operation, return, polarity, bounce, wiring, faults and service clearance.
+3. Center the nonconductive recess gauge across the clear channel at the
+   measured stop Y. Leave ≥2 mm to each rail, entry edge, brace and backstop.
+   Require `base thickness + carrier height + required gap ≤ underside Z`
+   at the stop, with gap ≥2 mm. Check the swept approach and wire exits.
+   Separately measure each actual spring contact's axis, free protrusion,
+   mating gap extremes, working compression, safe reserve, force and return
+   against its datasheet. The gauge cannot establish seating or electrical
+   safety. Never connect a bare cell to live pads.
 
 ## Removable cosmetic qualification (G018 / G024)
 
 These are reserved cosmetic interfaces, not fitted hat/ear/antenna geometry
-or a qualified personality input. Follow the [product definition](../product-definition.md)
+or a qualified personality input. Follow the [product definition](../PRODUCT.md)
 and [measurement sheet](FUSION_MEASUREMENT_SHEET.md). Do not release a
 costume solely because the bare head or a watertight accessory mesh fits.
 
@@ -247,9 +293,9 @@ the undecorated baseline:
 
 | Interface | Required comparison with cosmetic installed |
 | --- | --- |
-| [Actual fitted Sense camera](../guides/modular-head.md#sense-camera-revisions) | Measured lens center and horizontal/vertical field of view remain clear across the full image; verify edge/corner targets and absence of new reflections or shadows. Do not assume the supplied camera revision has a particular field angle. |
+| [Actual fitted Sense camera](../../code/firmware/head/sense/README.md#pin-source-and-allocation) | Measured lens center and horizontal/vertical field of view remain clear across the full image; verify edge/corner targets and absence of new reflections or shadows. Do not assume the supplied camera revision has a particular field angle. |
 | Eight VL53L0X lanes (0x70) | All four down, front, left, right and rear optical envelopes remain clear, including reflected IR from costume surfaces; repeat each lane's installed range/validity and controlled edge/obstacle trials under the existing safety procedure. The three read-only lanes gain no motion authority. |
-| PDM microphone | Keep the physical sound inlet open and isolated from vibration; GPIO42 clock and GPIO41 data are electrical connections, not extra acoustic ports. Compare capture level, noise, echo and double talk with the existing [Sense AEC procedure](../guides/sense-aec-port.md). |
+| PDM microphone | Keep the physical sound inlet open and isolated from vibration; GPIO42 clock and GPIO41 data are electrical connections, not extra acoustic ports. Compare capture level, noise, echo and double talk with the existing [Sense AEC procedure](../../code/firmware/head/sense/README.md#live-aec-reference-integrity-bench). |
 | Speaker | Preserve the full grille open area, rear cavity, gasket and lead seal; compare audible output, clipping, rattling and barge-in with the same speaker/gain configuration. |
 | BOOT (GPIO0), USB and switch | Retain deliberate finger/tool and connector insertion/removal access; the attachment must not press BOOT or obstruct emergency power-off. Check with power disconnected first. |
 | Cooling and RF | Keep Sense, WROOM and amplifier cooling paths and their actual Wi-Fi antenna keepouts clear. Compare temperatures and connectivity under the same sustained workload and ambient conditions; a vent visible in CAD is not thermal acceptance. |
@@ -289,21 +335,80 @@ and interaction evidence supports them.
 After exporting provisional OpenSCAD fit coupons, the Fusion scaffold
 verifies their mesh hashes and source bounds. The original chassis source
 XY envelope is approximately 58.002 by 86.194 mm, with a 103.892 mm
-diagonal. The provisional battery tray with mounting tabs spans about
-107.6 mm along its long axis. Because this physical span exceeds the
+diagonal. The provisional battery tray with mounting tabs spans
+107.6 × 40.6 mm. Because this physical span exceeds the
 chassis's entire outer planar diagonal, **no flat yaw rotation** can place
 the whole tray inside the original chassis outer XY footprint. Tilting
 out of plane or external mounting changes the system and still needs
-full modeled track, power, cable and stability clearance. Its startup message now flags
-a concrete packaging conflict if the provisional battery tray is larger
-than the original stepper chassis XY source envelope. This warning comes
-from the actual binary STL triangles, not a guessed component fit.
+full modeled track, power, cable and stability clearance.
+
+Removing both tabs also fails. For yaw `a` measured from the long chassis
+axis, the 91.6 × 40.6 mm base projects `91.6 cos(a) + 40.6 sin(a)` along it
+and `91.6 sin(a) + 40.6 cos(a)` across it. From 0° to 15° the length is at
+least 91.6 mm. From 15° to 90° the width exceeds 62.9 mm. Compare a low
+external cradle, larger chassis or equally rated smaller protected pack
+with a redesigned tray. Check the whole interior, dock approach, expansion
+space, insulation, fuse, switch, sensor views and loaded stability again.
+
 **Do not silently resize the protected pack, omit charging, cut through
 a motor mount, or declare an external battery placement safe.** Use the
 full assembly to redesign the battery location with measured connector
 bend radius, battery removal, crash protection, track/servo swept space
 and real protected charger/boost dimensions. A passing outer bounding
 box is never proof of interior fit or charging acceptance.
+
+### Trial saddle on the unmodified stepper chassis
+
+Use the exported `fit_stls/battery_saddle_gauge.stl` for a **stationary,
+unpowered dummy trial only**. It exchanges both end tabs for four feet
+and two locating keys. Gravity seats the gauge. Nothing locks it down.
+The common tray keeps the 2.8 mm floor, 2.4 mm walls, strap slots and
+86 × 35 × 14 mm allowance. With 0.4 mm XY clearance per side the open
+pocket measures 86.8 × 35.8 × 14 mm. The LPHD7430085 reference body is
+86 × 30 × 7.4 mm before leads.
+
+1. In an isolated comparison, hide the original end-tab tray. Leave the
+   saddle in its native coordinates. Translate the native chassis mesh by
+   `source_chassis_battery_footprint.saddle_trial.chassis_translation_mm`
+   from the verified manifest, approximately (0, 249.484421, −26.588383) mm.
+   This centers its XY bounds and puts the highest rail at Z = 0. The long
+   axis is source Y here. Register the pair together to the vehicle frame.
+2. Check both sides at |X| = 27.2 mm, Y = −31 and +16 mm. Each foot
+   overlaps a nominal 2.4 × 10 mm strip of top rail. The locating keys
+   enter the side openings at Y = −20.4 to +4.6 mm. The floor sits 2.8 mm
+   below the rails, the rim 14 mm above. Center an inert body at (0, 0, 3.7)
+   mm. Even centered, its ends sit only about 0.097 mm inside the outer
+   chassis limits. No connector or strain relief has been fitted.
+3. Read `below_rail_projection_gap_mm` in the same record. For straight
+   insertion the exporter clips the source facets at the floor bottom and
+   the saddle facets below the feet. It compares their projected XY boxes.
+   Current separation is about 0.60 mm. A zero result flags possible contact.
+   The source has degenerate triangles, so this checks only recorded faces.
+   The CAD tests sample all four opposed faces within 0.001 mm of the rail
+   plane and flag a +1 mm shift along either X or Y. These are digital checks.
+
+For a local OpenSCAD preview after export, use these paths relative to
+`docs/cad/remixes/`. Refresh the translation from the manifest if the source
+changes. Keep the meshes separate.
+
+```scad
+color("CadetBlue") translate([0, 249.484421, -26.588383])
+    import("../originals/smars-stepper/SMARS_2BJY8-Chassis.stl");
+color("Goldenrod") import("fit_stls/battery_saddle_gauge.stl");
+color("Ivory") translate([-15, -43, 0]) cube([30, 86, 7.4]);
+```
+
+| Packaging choice | Dimensional consequence before wiring or protection clearances |
+| --- | --- |
+| External saddle | 56.8 × 91.6 × 16.8 mm in source XYZ. Each end overhangs 2.703 mm. Recheck the jaw, dock stop and head bridge. |
+| Larger body with the original end tabs | Reserve at least 40.6 × 107.6 × 16.8 mm of clear space in this orientation. The current outer length falls short by 21.406 mm even before shell walls. |
+| Shorter pack without end tabs | At most 80.594 mm body length along Y using the same walls and XY allowance, even assuming the whole outer length were free. No equally rated protected replacement is established. |
+
+Keep purchase and assembly on hold. Record actual seating, slip and access
+in the [measurement sheet](FUSION_MEASUREMENT_SHEET.md). Resolve retention,
+impact protection, cable bends, motor and lift sweeps, all eight sightlines,
+dock seating, service access and [loaded stability](#loaded-whole-robot-static-stability-screen)
+with the complete protected stack before selecting a design.
 
 ## Measurements that remain necessary
 
@@ -346,55 +451,33 @@ tray flat within its XY footprint. Any outboard battery relocation or lifted
 jaw changes the robot's stability and desk-edge clearance. Do not solve
 battery packaging with an unsupported overhanging cell.
 
-For `poses[].support_contacts_mm`, enter only measured XY contacts providing
-upward support on the common Z=0 plane. Exclude lateral alignment forces
-from dock guides and backstops. Do not project elevated contacts into the
-footprint. This planar screen cannot establish stability that depends on
-those reactions.
+Use X forward, Y left, Z up, millimeters and grams. Bind every record to
+the same robot and saved assembly revision. Check **stowed empty, key grasp
+extended, wrapped candy lifted and stopped at dock** separately. Include
+other critical poses along the path.
 
-The pure source-level screen requires independent measured load-bearing
-support contacts for EACH of four poses: stowed empty, key grasp extended,
-candy grasp lifted, and stopped at the dock. The contact polygon may change
-when a track unloads or a dock guide carries weight, so a union of all
-contact points must never be reused as one optimistic footprint. Every pose
-also needs its own complete assembly mass groups. After the
-[locked Python 3.11 setup](../../code/README.md), run both commands from
-the repository root. Generate a blank record with:
+1. For each pose draw the convex hull around at least three distinct,
+   noncollinear measured XY contacts carrying upward load on Z=0. Include
+   loaded track, wheel, caster or dock supports only on that plane. Exclude
+   lateral stops, unloaded contacts and elevated guides. Never combine poses.
+   If support depends on other reactions, this calculation cannot clear it.
+2. List each mass and XYZ center once for body/tracks, complete power stack,
+   fixed head, lift/gripper, sensors/wires and payload. Include hardware.
+   Use positive masses with centers above Z=0, except zero payload when
+   empty. Use actual key and candy masses. Keep fixed centers and all robot
+   masses unchanged across poses. Only articulated and payload centers move.
+3. Calculate each coordinate of the combined center `(x,y,z)` as
+   `sum(mass × coordinate) / sum(mass)`. Record maximum absolute measured
+   roll `r` and pitch `p` (each 0–25°) and the required static reserve
+   (2–100 mm). Outside these screening bounds keep the design on hold.
+4. In degree mode draw the four corners given by all sign combinations of
+   `x ± z tan(p)/cos(r)` and `y ± z tan(r)/cos(p)`. This rectangle covers
+   coupled tilt in either rotation order. Record the smallest inward signed
+   perpendicular distance from any corner to any hull edge line. Reject a
+   pose if this falls below the reserve, including any point outside.
 
-```sh
-uv run --project code --no-sync python code/scripts/screen_assembly_stability.py --template --robot robot-01 --assembly-revision rev-1 --output robot01_stability.json
-```
-
-After measuring which wheel, track, caster or dock guide contacts actually
-carry load in EACH pose, along with its heavy component masses/centers,
-maximum body roll and pitch and required static reserve, fill the
-`poses[].support_contacts_mm` and component blanks and verify against the current assembly revision:
-
-```sh
-uv run --project code --no-sync python code/scripts/screen_assembly_stability.py --measurements robot01_stability.json --robot robot-01 --assembly-revision rev-1
-```
-
-Legacy records without `robot_id` and `assembly_revision` require
-`--allow-historical-unbound` and remain explicitly marked `assembly_identity_bound: false`.
-
-Require `necessary_stability_on_paper` to be true, not merely exit status
-zero. A negative result is a stop before loaded or moving trials.
-
-The input body frame is X forward, Y left, Z upward, with millimeters
-and grams. Z=0 is the support plane; every positive-mass component center
-must be above it. Zero X/Y coordinates and zero-mass empty payloads remain
-valid. The tool computes a DISTINCT convex support footprint per pose,
-weighted source center of mass and worst signed distance to its own boundary
-under the supplied maximum positive and negative tilts. Simultaneous
-roll and pitch use a conservative coupled gravity-line envelope that bounds
-both rigid-body rotation orders, not independent tangent offsets. It rejects
-missing key or candy payload masses, stale or partial component roles,
-degenerate support contacts, malformed numbers and unsupported tilt.
-It deliberately does not infer a mass or support position from raw STLs.
-Even a passing paper screen keeps physical mass locations, **dynamic**
-acceleration, stopping, tip, desk-edge and actual printed assembly gates
-unverified. It never approves motion, charging, printing or procurement.
-
+This checks static geometry only. Verify real weight distribution, dynamic
+tipping, stopping and edge behavior separately under commissioning controls.
 
 ## DRX-768 MG90S assembly sweep: HOLD (DRX-1797)
 
@@ -422,7 +505,7 @@ Do not use the imported STL coordinates, supplier nominal dimensions or
 synthetic test fixtures as installed measurements. Preserve the exact
 assembly revision, transform and measurement method with the record.
 
-Run from the repository root:
+From the repository root, substitute the saved record’s actual path.
 
 ```sh
 python3 docs/cad/remixes/mg90s_sweep_screen.py /path/to/measured-assembly.json

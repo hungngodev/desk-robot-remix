@@ -33,6 +33,9 @@ def installer(tmp_path, monkeypatch):
         "desk_robot_json_strict.py",
     ):
         (overlay / name).write_text(f"# {name}\n")
+    shared = overlay.parent.parent / "src/desk_robot/spoken_requests.py"
+    shared.parent.mkdir(parents=True)
+    shared.write_bytes((ROOT / "laptop/src/desk_robot/spoken_requests.py").read_bytes())
     monkeypatch.setattr(module, "HERE", overlay.parent)
     return module, overlay
 
@@ -60,6 +63,7 @@ def test_required_overlay_module_cannot_silently_disappear(installer, name):
 @pytest.mark.parametrize(
     "name", [
         "other.py", "nested/desk_robot_helper.py", "desk_robot_omni_wire.py",
+        "desk_robot_spoken_requests.py",
     ],
 )
 def test_unsupported_overlay_layout_fails_closed(installer, name):
@@ -80,7 +84,12 @@ def test_standalone_speech_checks_humidity_against_aux_facts(installer, tmp_path
             (tmp_path / name).write_text(source)
     # No site packages: exercise the installed flat modules, not the Mac wheel.
     subprocess.run([sys.executable, "-S", "-c", """
+from desk_robot_spoken_requests import SpokenTimer, parse_spoken_reminder
 from desk_robot_voice_intents import native_tool_speech_violates_facts as rejects
+timer = parse_spoken_reminder("Pip, remind me in five minutes to stretch", robot_name="Pip")
+assert isinstance(timer, SpokenTimer) and timer.delay_s == 300
+assert parse_spoken_reminder("She said remind me in five minutes to stretch") is None
+assert rejects("Reminder saved.", [{"reminder_created": False}])
 facts = [{"source": "unqualified_wroom_gauge", "estimated_percent": 48, "cell_mv": 3800}]
 assert rejects("Battery 48%, humidity 48%", facts)
 assert rejects("Relative humidity is eighty-four percent", facts)

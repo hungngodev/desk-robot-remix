@@ -33,9 +33,12 @@ from .memory import (
     ProjectRevisionConflict,
     StandingIntent,
     StandingIntentState,
+    clean_behavior_character,
 )
 from .pet_brain import record_feedback_fact
-from .proactive_brain import InteractionTurn
+from .proactive_brain import TURN_TEXT_LIMIT, InteractionTurn, VoiceSequence
+from .realtime_omni_protocol import pet_name_key
+from .runtime import audio_permission_fields
 from .speech_adapters import ModelDecisionError
 from .streamed_ollama import OllamaStreamProviderError
 
@@ -77,6 +80,8 @@ class ReviewSelectionRequest(BaseModel):
 class BehaviorUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_revision: int = Field(strict=True, ge=0)
+    name: str | None = Field(default=None, max_length=128)
+    voice: str | None = Field(default=None, max_length=64)
     character: str = Field(max_length=600)
     preferences: list[str] = Field(default_factory=list, max_length=24)
     note: str = Field(default="", max_length=200)
@@ -92,6 +97,7 @@ class ReminderCreateRequest(BaseModel):
     trigger_kind: str = Field(pattern=_SAFE_KEY_PATTERN)
     trigger_query: str = Field(min_length=1, max_length=240)
     message: str = Field(min_length=1, max_length=240)
+    due_at: float | None = Field(default=None, ge=0, strict=True)
     deadline_at: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     max_deliveries: int = Field(default=1, strict=True, ge=1, le=10)
     source_event_id: str | None = Field(default=None, pattern=_EVENT_ID_PATTERN)
@@ -100,7 +106,7 @@ class ReminderCreateRequest(BaseModel):
 
 class BrainTurnRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    text: str = Field(min_length=1, max_length=800)
+    text: str = Field(min_length=1, max_length=TURN_TEXT_LIMIT)
     role: Literal["human", "observation", "initiative"] = "human"
     active_target: str | None = Field(default=None, max_length=80)
     is_directed: bool = True
@@ -112,7 +118,7 @@ class VoiceBrainTurnRequest(BaseModel):
     """Tool-authenticated voice turn request; role, priority, and permissions are server-locked."""
 
     model_config = ConfigDict(extra="forbid")
-    text: str = Field(min_length=1, max_length=800)
+    text: str = Field(min_length=1, max_length=TURN_TEXT_LIMIT)
     active_target: str | None = Field(default=None, max_length=80)
     event_id: str | None = Field(default=None, pattern=_EVENT_ID_PATTERN)
 
@@ -158,6 +164,7 @@ class PermissionsUpdateRequest(BaseModel):
     camera_enabled: bool | None = None
     mic_enabled: bool | None = None
     motion_enabled: bool | None = None
+    host_audio_cues_enabled: bool | None = None
 
 
 class MediaSourceRequest(BaseModel):
@@ -190,6 +197,8 @@ def _serialize_behavior(profile: BehaviorProfile) -> dict[str, object]:
     return {
         "robot_id": profile.robot_id,
         "revision": profile.revision,
+        "name": profile.name,
+        "voice": profile.voice,
         "character": profile.character,
         "preferences": list(profile.preferences),
         "constraints": profile.constraints.as_dict(),
@@ -359,7 +368,8 @@ def register_pet_routes(
         )
         return {
             "robot_id": robot_id,
-            "name": getattr(robot, "name", robot_id) if robot is not None else robot_id,
+            "name": profile.name or getattr(robot, "name", robot_id),
+            "voice": profile.voice or getattr(robot, "voice", None),
             "character": profile.character,
             "preferences": list(profile.preferences),
             "revision": profile.revision,
@@ -395,26 +405,37 @@ def register_pet_routes(
     async def update_pet_project(
         robot_id: str, project_id: str, request: ProjectUpdateRequest,
     ):
-        _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
+        active_runtime, active_settings, memory = _resolve_runtime_and_settings(
+            app, runtime, settings,
+        )
         _require_robot(active_settings, memory, robot_id)
+
+        def retire_previous_project() -> None:
+            pet = getattr(active_runtime, "pet", None)
+            turn = getattr(pet, "turn_states", {}).get(robot_id)
+            if turn is not None:
+                turn.retire_project_context(project_id)
+
         reconsider_arg: object = (
             request.reconsider_at
             if "reconsider_at" in request.model_fields_set
             else ...
         )
         try:
-            updated = await _run_memory(
-                memory.update_project,
-                robot_id,
-                project_id,
-                request.expected_revision,
-                title=request.title,
-                summary=request.summary,
-                last_verified_step=request.last_verified_step,
-                next_experiment=request.next_experiment,
-                evidence_source=request.evidence_source,
-                state=request.state,
-                reconsider_at=reconsider_arg,
+            updated = await apply_mutation(
+                None,
+                partial(
+                    memory.update_project,
+                    title=request.title,
+                    summary=request.summary,
+                    last_verified_step=request.last_verified_step,
+                    next_experiment=request.next_experiment,
+                    evidence_source=request.evidence_source,
+                    state=request.state,
+                    reconsider_at=reconsider_arg,
+                ),
+                robot_id, project_id, request.expected_revision,
+                invalidate=retire_previous_project, privacy_reads=False,
             )
         except KeyError as exc:
             raise HTTPException(404, "Project not found") from exc
@@ -612,6 +633,7 @@ def register_pet_routes(
                 else active_runtime,
                 robot_id,
                 event_id=request.event_id,
+                outcome_id=selected_id,
                 feedback=request.feedback,
             )
         return {
@@ -623,17 +645,45 @@ def register_pet_routes(
             "motor_authorized": False,
         }
 
+    name_writes = asyncio.Lock()
+
+    def check_name(active_settings: Settings | None, robot_id: str, name: str | None) -> None:
+        if active_settings is None:
+            return
+        key = pet_name_key(name or active_settings.robot(robot_id).configured_name)
+        if any(r.id != robot_id and pet_name_key(r.name) == key for r in active_settings.robots):
+            raise ValueError("Another pet already uses that name")
+
     @app.post("/v1/pet/{robot_id}/behavior", dependencies=[Depends(op_dep)])
     async def update_pet_behavior(robot_id: str, request: BehaviorUpdateRequest):
-        _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
-        _require_robot(active_settings, memory, robot_id)
+        active_runtime, active_settings, memory = _resolve_runtime_and_settings(
+            app, runtime, settings,
+        )
+        robot = _require_robot(active_settings, memory, robot_id)
+        character = request.character
+        preferences = tuple(request.preferences)
+        if "preferences" not in request.model_fields_set and (
+            request.name is not None or request.voice is not None
+        ):
+            current = await _run_memory(
+                memory.get_effective_behavior, robot_id, *_default_behavior(robot),
+            )
+            preferences = current.preferences
         try:
-            profile = await _run_memory(
-                memory.save_behavior_revision,
+            if request.name is not None and robot is not None:
+                character = clean_behavior_character(character, robot.name, request.name)
+            profile = await _mutate_behavior_profile(
+                active_runtime,
                 robot_id,
+                memory.save_behavior_revision,
                 request.expected_revision,
-                character=request.character,
-                preferences=tuple(request.preferences),
+                character=character,
+                validate_name=(
+                    partial(check_name, active_settings, robot_id) if request.name else None
+                ),
+                name=request.name,
+                voice=request.voice,
+                preferences=preferences,
                 note=request.note,
             )
         except BehaviorRevisionConflict as exc:
@@ -642,7 +692,7 @@ def register_pet_routes(
             raise HTTPException(422, str(exc)) from exc
         return _serialize_behavior(profile)
 
-    async def _mutate_behavior_constraints(
+    async def _mutate_behavior_profile(
         active_runtime: object, robot_id: str, mutate: Callable[..., BehaviorProfile],
         *args, **kwargs,
     ) -> BehaviorProfile:
@@ -659,10 +709,10 @@ def register_pet_routes(
             if callable(sync_fn):
                 sync_fn(robot_id, committed[0])
 
-        with _memory_storage_errors():
-            return await apply_mutation(
-                None, commit, robot_id, invalidate=sync, privacy_reads=False,
-            )
+        return await apply_mutation(
+            None, commit, robot_id, invalidate=sync, privacy_reads=False,
+            serialize=name_writes if kwargs.get("validate_name") else None,
+        )
 
     @app.post("/v1/pet/{robot_id}/behavior/undo", dependencies=[Depends(op_dep)])
     async def undo_pet_behavior(robot_id: str, request: BehaviorUndoRequest):
@@ -671,12 +721,13 @@ def register_pet_routes(
         )
         robot = _require_robot(active_settings, memory, robot_id)
         try:
-            profile = await _mutate_behavior_constraints(
+            profile = await _mutate_behavior_profile(
                 active_runtime,
                 robot_id,
                 memory.undo_behavior_revision,
                 request.target_revision,
                 *_default_behavior(robot),
+                validate_name=partial(check_name, active_settings, robot_id),
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
@@ -686,11 +737,10 @@ def register_pet_routes(
     async def reset_pet_habits(robot_id: str):
         _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
         _require_robot(active_settings, memory, robot_id)
-        with _memory_storage_errors():
-            removed = await apply_mutation(
-                None, memory.reset_habits, robot_id,
-                invalidate=lambda: None, privacy_reads=False,
-            )
+        removed = await apply_mutation(
+            None, memory.reset_habits, robot_id,
+            invalidate=lambda: None, privacy_reads=False,
+        )
         return {
             "robot_id": robot_id,
             "removed": removed,
@@ -725,16 +775,18 @@ def register_pet_routes(
         _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
         _require_robot(active_settings, memory, robot_id)
         try:
-            intent = await _run_memory(
-                memory.create_standing_intent,
-                robot_id,
-                request.trigger_kind,
-                request.trigger_query,
-                request.message,
-                deadline_at=request.deadline_at,
-                max_deliveries=request.max_deliveries,
-                source_event_id=request.source_event_id,
-                scope=request.scope,
+            intent = await apply_mutation(
+                None,
+                partial(
+                    memory.create_standing_intent,
+                    due_at=request.due_at,
+                    deadline_at=request.deadline_at,
+                    max_deliveries=request.max_deliveries,
+                    source_event_id=request.source_event_id,
+                    scope=request.scope,
+                ),
+                robot_id, request.trigger_kind, request.trigger_query, request.message,
+                invalidate=lambda: None, privacy_reads=False,
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
@@ -754,15 +806,14 @@ def register_pet_routes(
             return canceled
 
         try:
-            with _memory_storage_errors():
-                canceled = await apply_mutation(
-                    None, cancel_owned, robot_id,
-                    invalidate=lambda: None,
-                    target_scope=lambda: memory.begin_standing_target_mutation(
-                        robot_id, intent_ids=(intent_id,),
-                    ),
-                    privacy_reads=False,
-                )
+            canceled = await apply_mutation(
+                None, cancel_owned, robot_id,
+                invalidate=lambda: None,
+                target_scope=lambda: memory.begin_standing_target_mutation(
+                    robot_id, intent_ids=(intent_id,),
+                ),
+                privacy_reads=False,
+            )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         return _serialize_intent(canceled)
@@ -810,7 +861,7 @@ def register_pet_routes(
                 {"call_id": c.call_id, "name": c.name, "arguments": dict(c.arguments)}
                 for c in decision.tool_calls
             ],
-            "tool_results": [dict(item) for item in decision.tool_results],
+            **decision.tool_response(),
             "motor_authorized": False,
         }
 
@@ -835,23 +886,13 @@ def register_pet_routes(
         if pet is None or not callable(run_turn):
             raise HTTPException(503, "Pet brain controller unavailable")
         turn_event_id = request.event_id or f"turn_{uuid.uuid4().hex[:12]}"
-        completed_for_robot = getattr(pet, "_completed_turns", {}).get(robot_id, {})
-        inflight_map = getattr(pet, "_inflight_turns", {})
-        is_retry = (
-            turn_event_id in completed_for_robot
-            or (robot_id, turn_event_id) in inflight_map
-        )
-        turn_states = getattr(pet, "turn_states", {})
-        if not is_retry and robot_id in turn_states:
-            snap = turn_states[robot_id].on_human_speech_onset()
-            turn_gen = snap.value
-            active_target = request.active_target or snap.active_target
-        else:
-            turn_gen = 0
-            active_target = request.active_target
+        voice = None
         if isinstance(owner, tuple) and len(owner) == 6:
             dev_id = getattr(robot, "device_id", "") or robot_id
             device_session_id = f"{dev_id}:{owner[4]}:{owner[2]}"
+            session = http_request.headers.get("x-desk-robot-bridge-session")
+            if session:
+                voice = VoiceSequence(f"bridge:{dev_id}:{session}:{owner[4]}", owner[2])
         else:
             owner_dev = getattr(owner, "device_id", "")
             owner_gen = getattr(owner, "generation", "")
@@ -870,14 +911,15 @@ def register_pet_routes(
 
         turn = InteractionTurn(
             robot_id=robot_id,
-            turn_generation=turn_gen,
+            turn_generation=0,
             role="human",
             text=request.text,
             priority=PRIORITY_HUMAN_SPEECH,
-            active_target=active_target,
+            active_target=request.active_target,
             is_directed=True,
             source_event_id=turn_event_id,
             device_session_id=device_session_id,
+            voice=voice,
         )
         try:
             decision = await run_turn(robot_id, turn, session_valid=_session_still_valid)
@@ -889,9 +931,6 @@ def register_pet_routes(
             raise HTTPException(503, "Model backend unavailable") from exc
         except RuntimeError as exc:
             raise HTTPException(503, "Pet brain turn unavailable") from exc
-        finally:
-            if turn_gen:
-                turn_states[robot_id].finish(turn_gen)
         current_tool_context(owner, robot_id, "Voice brain turn superseded during execution")
         return {
             "robot_id": robot_id,
@@ -905,7 +944,7 @@ def register_pet_routes(
                 {"call_id": c.call_id, "name": c.name, "arguments": dict(c.arguments)}
                 for c in decision.tool_calls
             ],
-            "tool_results": [dict(item) for item in decision.tool_results],
+            **decision.tool_response(),
             "motor_authorized": False,
             "pickup_authorized": False,
         }
@@ -965,7 +1004,6 @@ def register_pet_routes(
     async def list_pet_ideas(robot_id: str):
         _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
         _require_robot(active_settings, memory, robot_id)
-        await _run_memory(memory.expire_ideas, robot_id)
         ideas = await _run_memory(memory.list_active_ideas, robot_id)
         return {
             "robot_id": robot_id,
@@ -979,13 +1017,16 @@ def register_pet_routes(
         _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
         _require_robot(active_settings, memory, robot_id)
         try:
-            idea = await _run_memory(
-                memory.save_idea,
-                robot_id,
-                request.summary,
-                context_tags=tuple(request.context_tags),
-                ttl_s=request.ttl_s,
-                source_event_id=request.source_event_id,
+            idea = await apply_mutation(
+                None,
+                partial(
+                    memory.save_idea,
+                    context_tags=tuple(request.context_tags),
+                    ttl_s=request.ttl_s,
+                    source_event_id=request.source_event_id,
+                ),
+                robot_id, request.summary,
+                invalidate=lambda: None, privacy_reads=False,
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
@@ -995,8 +1036,15 @@ def register_pet_routes(
     async def delete_pet_idea(robot_id: str, idea_id: str):
         _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
         _require_robot(active_settings, memory, robot_id)
+
+        def dismiss_owned(target_robot: str):
+            return memory.dismiss_idea(idea_id, robot_id=target_robot)
+
         try:
-            dismissed = await _run_memory(memory.dismiss_idea, idea_id, robot_id=robot_id)
+            dismissed = await apply_mutation(
+                None, dismiss_owned, robot_id,
+                invalidate=lambda: None, privacy_reads=False,
+            )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         if dismissed is None or dismissed.robot_id != robot_id:
@@ -1020,12 +1068,11 @@ def register_pet_routes(
         _, active_settings, memory = _resolve_runtime_and_settings(app, runtime, settings)
         _require_robot(active_settings, memory, robot_id)
         try:
-            with _memory_storage_errors():
-                habit = await apply_mutation(
-                    None, partial(memory.set_habit, source=request.source),
-                    robot_id, request.key, request.value,
-                    invalidate=lambda: None, privacy_reads=False,
-                )
+            habit = await apply_mutation(
+                None, partial(memory.set_habit, source=request.source),
+                robot_id, request.key, request.value,
+                invalidate=lambda: None, privacy_reads=False,
+            )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         return {**asdict(habit), "local_only": True, "motor_authorized": False}
@@ -1061,7 +1108,7 @@ def register_pet_routes(
             activity_interval_s=request.activity_interval_s,
         )
         try:
-            saved = await _mutate_behavior_constraints(
+            saved = await _mutate_behavior_profile(
                 active_runtime,
                 robot_id,
                 memory.save_behavior_revision,
@@ -1089,10 +1136,11 @@ def register_pet_routes(
             return media.status(robot_id, vision_model=active_settings.local_vision_model)
         return {
             "camera_enabled": bool(active_settings.camera_enabled),
-            "camera_capture_active": False,
             "camera_available": bool(active_settings.voice_vision_tools_enabled),
-            "mic_enabled": bool(active_settings.mic_enabled),
-            "mic_available": bool(active_settings.mic_enabled),
+            **audio_permission_fields(active_settings),
+            "mic_available": (
+                None if active_settings.mode == "hardware" else bool(active_settings.mic_enabled)
+            ),
             "vision_available": bool(active_settings.local_vision_model.strip()),
             "speech_available": True,
             "typed_chat_available": True,
@@ -1111,7 +1159,7 @@ def register_pet_routes(
         return {
             "robot_id": robot_id,
             "camera_enabled": bool(active_settings.camera_enabled),
-            "mic_enabled": bool(active_settings.mic_enabled),
+            **audio_permission_fields(active_settings),
             "motion_enabled": bool(robot.motion_enabled) if robot is not None else False,
             "motion_resets_on_restart": True,
             "quiet": bool(pet.is_quiet(robot_id)) if pet is not None else False,
@@ -1127,12 +1175,13 @@ def register_pet_routes(
         await active_runtime.apply_owner_permissions(
             robot_id, camera_enabled=request.camera_enabled, mic_enabled=request.mic_enabled,
             motion_enabled=request.motion_enabled,
+            host_audio_cues_enabled=request.host_audio_cues_enabled,
         )
         pet = getattr(active_runtime, "pet", None)
         return {
             "robot_id": robot_id,
             "camera_enabled": bool(active_settings.camera_enabled),
-            "mic_enabled": bool(active_settings.mic_enabled),
+            **audio_permission_fields(active_settings),
             "motion_enabled": bool(robot.motion_enabled) if robot is not None else False,
             "motion_resets_on_restart": True,
             "quiet": bool(pet.is_quiet(robot_id)) if pet is not None else False,

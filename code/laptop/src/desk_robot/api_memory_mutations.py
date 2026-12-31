@@ -5,13 +5,13 @@ import asyncio
 import logging
 import secrets
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 
 from fastapi import FastAPI, HTTPException
 
 from .config import Settings
-from .memory import MemoryDatabaseMissing, MemoryWriteSealed
+from .memory import MemoryWriteSealed
 from .memory_worker import MemoryAdmissionController, MemoryWriteBackpressure
 
 _logger = logging.getLogger(__name__)
@@ -37,7 +37,9 @@ def retire_forgotten_turns(app: FastAPI, robot_id: str, event_ids: Sequence[str]
         retire(robot_id, event_ids)
 
 
-def _create_memory_mutation_runner(settings: Settings, *, admission_getter=None):
+def _create_memory_mutation_runner(
+    settings: Settings, *, admission_getter: Callable[[], MemoryAdmissionController | None],
+):
     # Serialize only the admission order, not the potentially slow writes.
     # One lock per actual robot keeps different pets independent while a
     # blocked SQLite BEGIN IMMEDIATE stays OFF the Mac audio event loop.
@@ -51,77 +53,74 @@ def _create_memory_mutation_runner(settings: Settings, *, admission_getter=None)
 
     async def apply_mutation(reserve, mutate, robot_id, *args, invalidate,
                              always_invalidate=False, episode_id=None,
-                             retire_source=None, target_scope=None, privacy_reads=True):
+                             retire_source=None, target_scope=None, privacy_reads=True,
+                             serialize: asyncio.Lock | None = None):
         def storage_call(operation, **kwargs):
-            try:
+            with _memory_storage_errors():
                 return operation(robot_id, *args, **kwargs)
-            except MemoryDatabaseMissing as exc:
-                # A missing file detected before SQLite opens is not a commit failure.
-                raise HTTPException(503, "Local memory unavailable") from exc
 
         async def owned_mutation():
+            if serialize is None:
+                return await write_and_publish()
+            # The worker owns the lock through publication even if the client disconnects.
+            async with serialize:
+                return await write_and_publish()
+
+        async def write_and_publish():
             lock = reservation_locks[robot_id]
-            admission = admission_getter() if callable(admission_getter) else None
-            if isinstance(admission, MemoryAdmissionController):
-                outcome: list[object] = []
-                failure: list[BaseException] = []
+            admission = admission_getter()
+            if not isinstance(admission, MemoryAdmissionController):
+                raise HTTPException(503, "Runtime unavailable")
+            outcome: list[object] = []
+            failure: list[BaseException] = []
 
-                loop = asyncio.get_running_loop()
-                released = False
+            loop = asyncio.get_running_loop()
+            released = False
 
-                def release_reservation() -> None:
-                    nonlocal released
-                    if not released:
-                        released = True
-                        lock.release()
+            def release_reservation() -> None:
+                nonlocal released
+                if not released:
+                    released = True
+                    lock.release()
 
-                def _run_required_mutation() -> None:
-                    try:
-                        # A rejected edit must not supersede an admitted write.
-                        # Release ordering on the loop as soon as SQLite reserves it.
-                        # Linked-context forgetting is already one atomic transaction.
-                        mutation_args = (
-                            {"mutation_generation": storage_call(reserve)}
-                            if reserve is not None else {}
-                        )
-                        if retire_source is not None:
-                            # Reservation advances the source revision even
-                            # when the following edit is a textual no-op.
-                            loop.call_soon_threadsafe(retire_source)
-                        loop.call_soon_threadsafe(release_reservation)
-                        outcome.append(storage_call(mutate, **mutation_args))
-                    except BaseException as exc:
-                        failure.append(exc)
-                        raise
-
-                await lock.acquire()
+            def _run_required_mutation() -> None:
                 try:
-                    receipt = await admission.submit_required(
-                        request_id=f"op:{secrets.token_hex(16)}",
-                        robot_id=robot_id,
-                        write=_run_required_mutation,
-                    )
-                except MemoryWriteBackpressure as exc:
-                    raise HTTPException(503, str(exc)) from exc
-                finally:
-                    # No worker callback on rejection, submission or reservation failure.
-                    release_reservation()
-                if failure:
-                    raise failure[0]
-                if not receipt.committed:
-                    raise RuntimeError(
-                        receipt.error or "Required operator memory mutation failed"
-                    )
-                changed = outcome[0]
-            else:
-                async with lock:
+                    # A rejected edit must not supersede an admitted write.
+                    # Release ordering on the loop as soon as SQLite reserves it.
+                    # Linked-context forgetting is already one atomic transaction.
                     mutation_args = (
-                        {"mutation_generation": await asyncio.to_thread(storage_call, reserve)}
+                        {"mutation_generation": storage_call(reserve)}
                         if reserve is not None else {}
                     )
                     if retire_source is not None:
-                        retire_source()
-                changed = await asyncio.to_thread(storage_call, mutate, **mutation_args)
+                        # Reservation advances the source revision even
+                        # when the following edit is a textual no-op.
+                        loop.call_soon_threadsafe(retire_source)
+                    loop.call_soon_threadsafe(release_reservation)
+                    outcome.append(storage_call(mutate, **mutation_args))
+                except BaseException as exc:
+                    failure.append(exc)
+                    raise
+
+            await lock.acquire()
+            try:
+                receipt = await admission.submit_required(
+                    request_id=f"op:{secrets.token_hex(16)}",
+                    robot_id=robot_id,
+                    write=_run_required_mutation,
+                )
+            except MemoryWriteBackpressure as exc:
+                raise HTTPException(503, str(exc)) from exc
+            finally:
+                # No worker callback on rejection, submission or reservation failure.
+                release_reservation()
+            if failure:
+                raise failure[0]
+            if not receipt.committed:
+                raise RuntimeError(
+                    receipt.error or "Required operator memory mutation failed"
+                )
+            changed = outcome[0]
             if changed or always_invalidate:
                 invalidate()
             return changed

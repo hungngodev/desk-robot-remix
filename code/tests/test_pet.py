@@ -15,7 +15,7 @@ import httpx
 import pytest
 from desk_robot.api import create_app
 from desk_robot.conversation import Conversation, KokoroHeadSpeaker
-from desk_robot.memory import CameraProvenance, MemoryStore
+from desk_robot.memory import CameraProvenance, MemoryStore, StoredObservation
 from desk_robot.multimodal import CameraFrameHub
 from desk_robot.pet import PetController, ProactiveEvidence, _initiative_evidence
 from desk_robot.pet_brain import ProactiveTurnContext
@@ -159,8 +159,8 @@ class PassiveBudgetSimulatedSpeaker(SimulatedSpeaker):
     """
     supports_passive_speech_budget = True
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, *, confirm_playback=False):
+        super().__init__(confirm_playback=confirm_playback)
         self.session_modes = []
 
     @asynccontextmanager
@@ -311,7 +311,7 @@ async def test_scheduled_quiet_hours_gate_all_five_but_allow_requested_speech(
         pet.states[robot_id].enabled = True
     await pet.set_quiet(ids[0], True)
     try:
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is None
         assert all(pet.status(i)["quiet_hours_active"] for i in ids)
         assert all(pet.status(i)["quiet"] for i in ids)
@@ -354,7 +354,7 @@ async def test_scheduled_quiet_cancels_pending_optional_model_at_boundary(
     )
     pet.start(ids[0])
     try:
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         await asyncio.wait_for(entered.wait(), timeout=2)
         clock[0] = time.strptime("22:00", "%H:%M")
         await wait_for(lambda: pet._speech_task is None or pet._speech_task.done())
@@ -480,7 +480,7 @@ async def test_idle_plan_yields_to_waiting_tap_only_before_send(fleet, tmp_path,
     state = pet.states[robot_id]
     state.enabled, state.generation = True, 1
     try:
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         await asyncio.wait_for(entered.wait(), timeout=2)
         if phase != "no_tap":
             await pet._remember_touch(robot_id, 1, "touch_tap", "Someone tapped me")
@@ -540,14 +540,14 @@ async def test_activity_reconsideration_round_robins_enabled_pets_with_one_speak
     pet.start("robot-01")
     pet.start("robot-02")
 
-    pet._reconsider_activity()
+    await pet._reconsider_activity()
     await wait_for(lambda: len(speaker.spoken) == 1)
     # Audio transmission is observed BEFORE the prior activity releases
     # the one shared speech lease. Await its owner, not only the output.
     await wait_for(
         lambda: pet._speech_task is None or pet._speech_task.done(),
     )
-    pet._reconsider_activity()
+    await pet._reconsider_activity()
     await wait_for(lambda: len(speaker.spoken) == 2)
 
     assert [robot_id for robot_id, _ in speaker.spoken] == [
@@ -605,7 +605,7 @@ async def test_scheduled_offer_keeps_original_time_and_turn(
     state = pet.states["robot-01"]
     state.enabled = True
     try:
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         if case == "peer_turn_before_start":
             pet.multimodal.prepare_human_turn("robot-02", end_expected=True)
             pet.multimodal.hub.speech_ended("robot-02", now)
@@ -649,12 +649,12 @@ async def test_activity_cooldown_does_not_consume_fleet_rotation(
     try:
         for _ in robot_ids:
             now += 121
-            pet._reconsider_activity()
+            await pet._reconsider_activity()
             previous = pet._speech_task
             assert previous is not None
             await previous
             for _ in range(blocked_ticks):
-                pet._reconsider_activity()
+                await pet._reconsider_activity()
                 current = pet._speech_task
                 assert current is not None
                 await current
@@ -697,13 +697,13 @@ async def test_activity_skips_local_bid_backoff_without_lifting_the_shared_floor
             pet.proactive_bids.set_backoff_enabled(True, robot_id=robot_id)
         for robot_id in ids[:-1]:
             bids.record_decline(robot_id, kind, now)
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is None and pet._activity_round == 0
         assert pet.states[ids[-1]].last_initiative_gate_reason == "proactive_fleet_backoff"
 
         delay = bids.record_decline(ids[-1], kind, now)
         bids.record_engagement(ids[-1], "person")  # Fleet clear, all local declines still apply.
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is None and pet._activity_round == 0
         assert all(
             pet.states[r].last_initiative_gate_reason == "proactive_bid_backoff" for r in ids
@@ -711,17 +711,17 @@ async def test_activity_skips_local_bid_backoff_without_lifting_the_shared_floor
 
         bids.record_engagement(ids[-1], kind)
         pet._human_active_in_fleet = lambda now: True
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is None and pet._activity_round == 0
         pet._human_active_in_fleet = lambda now: False
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         assert offers == [ids[-1]]
         assert bids.blocked_reason(ids[0], kind, now) == "proactive_bid_backoff"
 
         now += delay
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         assert offers == [ids[-1], ids[0]]
@@ -752,17 +752,17 @@ async def test_activity_skips_quiet_docked_peers_without_consuming_human_priorit
     try:
         await pet.set_quiet(robot_ids[0], True)
         pet.states[robot_ids[1]].dock_seated = True
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is None
         human = False
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         assert offers == [robot_ids[2]]
         await pet.set_quiet(robot_ids[0], False)
         pet.states[robot_ids[1]].dock_seated = False
         for _ in range(4):
-            pet._reconsider_activity()
+            await pet._reconsider_activity()
             await pet._speech_task
         assert offers == robot_ids[2:] + robot_ids[:2]
     finally:
@@ -791,12 +791,12 @@ async def test_activity_skips_extra_personality_wait_without_blocking_peers(
 
     pet._speak = record_offer
     try:
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         assert offers == ["robot-01"]
         now = 190.0
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         assert offers == ["robot-01", "robot-02"]
@@ -829,23 +829,23 @@ async def test_sustained_peer_speech_cannot_starve_calm_profile(fleet, tmp_path,
         pet._group_last_spoken = 1000.0
         # Round-robin admits robot-01 then robot-02 without personality wait cages.
         clock[0] = 1125.0
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         assert offers == [(1125.0, "robot-01")]
 
         clock[0] = 1250.0
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         assert offers == [(1125.0, "robot-01"), (1250.0, "robot-02")]
 
         clock[0] = 1375.0
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         clock[0] = 1500.0
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         assert offers == [
@@ -2466,8 +2466,8 @@ async def test_camera_greeting_retires_only_its_edited_episode(
             action="speak", text="Hello there!", turn_generation=turn_generation,
         )
 
-    async def pause_after_commit(rid, *args):
-        saved = await persist(rid, *args)
+    async def pause_after_commit(rid, *args, **kwargs):
+        saved = await persist(rid, *args, **kwargs)
         if rid == robot:
             reached.set()
             await resume.wait()
@@ -3002,7 +3002,6 @@ async def test_wroom_fault_halt_bypasses_cognition_and_motion_locks(
     state = pet.states[robot_id]
     state.enabled, state.generation = True, 7
     coordinator.permits[robot_id] = time.monotonic() + 30
-    coordinator._deferred_dispatch_lock = asyncio.Lock()
     try:
         await head.command("arm")
         if not baseline:
@@ -3266,7 +3265,8 @@ async def test_late_cancel_resistant_camera_comparison_cannot_replace_newer_rece
         assert provenance.source_identity == newer.source_identity
         assert provenance.received_at == records[0].observed_at
         assert provenance.interpreted_at >= provenance.received_at
-        assert state.last_event == "Newer key removed"
+        assert isinstance(state.last_event, SceneChange)
+        assert pet.state_snapshot("robot-01").last_event == "Newer key removed"
         assert state.events == 1
         assert all(memory.count(peer) == 0 for peer in ids if peer != "robot-01")
         assert not speaker.spoken
@@ -3401,11 +3401,11 @@ async def test_camera_fanout_final_clock_check_preserves_source_and_corrections(
             camera_derived=True, camera_received_at=time.monotonic(),
             camera_received_continuous_at=42.0,
         )
-        assert event and memory.get_episode(ids[0], event).witnessed
-        assert memory.get_episode(ids[1], event).summary == "Corrected peer note"
+        assert event and memory.get_episode(ids[0], event.event_id).witnessed
+        assert memory.get_episode(ids[1], event.event_id).summary == "Corrected peer note"
         assert all(memory.count(peer) == (0 if clock_fails else 1) for peer in ids[2:])
         if clock_fails:
-            assert (await pet.share_with_peer(ids[0], ids[2], event))["stored"]
+            assert (await pet.share_with_peer(ids[0], ids[2], event.event_id))["stored"]
     finally:
         await pet.close()
 
@@ -3419,7 +3419,7 @@ async def test_cancelled_camera_eyewitness_insert_retracts_revoked_visual(
     fleet.mode = "hardware"
     fleet.voice_vision_tools_enabled = True
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
-    original_remember, original_forget = memory.remember, memory.forget_episode
+    original_remember, original_forget = memory.remember_observation, memory.forget_episode
     written, resume, retracted = (
         threading.Event(), threading.Event(), threading.Event()
     )
@@ -3435,7 +3435,7 @@ async def test_cancelled_camera_eyewitness_insert_retracts_revoked_visual(
         retracted.set()
         return result
 
-    monkeypatch.setattr(memory, "remember", blocked_insert)
+    monkeypatch.setattr(memory, "remember_observation", blocked_insert)
     monkeypatch.setattr(memory, "forget_episode", observed_forget)
     pet = PetController(
         fleet, {}, Conversation(
@@ -3472,7 +3472,7 @@ async def test_direct_look_retracts_old_eyewitness_even_during_sqlite_commit(
     fleet.fleet_text_sharing_enabled = True
     fleet.fleet_text_auto_fanout_enabled = True
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
-    original = memory.remember
+    original = memory.remember_observation
     written, release = threading.Event(), threading.Event()
 
     def blocked_write(*args, **kwargs):
@@ -3481,7 +3481,7 @@ async def test_direct_look_retracts_old_eyewitness_even_during_sqlite_commit(
         assert release.wait(3)
         return result
 
-    monkeypatch.setattr(memory, "remember", blocked_write)
+    monkeypatch.setattr(memory, "remember_observation", blocked_write)
     pet = PetController(
         fleet, {},
         Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory),
@@ -4045,7 +4045,7 @@ async def test_camera_memory_retracted_after_vision_consent_revoked_inside_sqlit
     fleet.mode = "hardware"
     fleet.voice_vision_tools_enabled = True
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
-    original = memory.remember
+    original = memory.remember_observation
     inserted = []
 
     def revoke_after_camera_insert(robot_id, event_id, summary, **kwargs):
@@ -4055,7 +4055,7 @@ async def test_camera_memory_retracted_after_vision_consent_revoked_inside_sqlit
             fleet.voice_vision_tools_enabled = False
         return saved
 
-    monkeypatch.setattr(memory, "remember", revoke_after_camera_insert)
+    monkeypatch.setattr(memory, "remember_observation", revoke_after_camera_insert)
     conversation = Conversation(
         fleet, GroundedChat(), SimulatedSpeaker(), memory=memory,
     )
@@ -4121,17 +4121,17 @@ async def test_camera_regrant_during_eyewitness_sqlite_write_retracts_old_guess(
     fleet.mode = "hardware"
     fleet.voice_vision_tools_enabled = True
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
-    original_remember = memory.remember
+    original_remember = memory.remember_observation
     entered, release = threading.Event(), threading.Event()
 
     def slow_insert(*args, **kwargs):
         stored = original_remember(*args, **kwargs)
-        if stored and kwargs.get("witnessed") and not entered.is_set():
+        if stored is not None and not entered.is_set():
             entered.set()
             assert release.wait(3)
         return stored
 
-    monkeypatch.setattr(memory, "remember", slow_insert)
+    monkeypatch.setattr(memory, "remember_observation", slow_insert)
     pet = PetController(
         fleet, {}, Conversation(
             fleet, GroundedChat(), SimulatedSpeaker(), memory=memory,
@@ -4687,7 +4687,7 @@ async def test_belly_squeeze_decoupled_from_jaw_clipping_staleness_and_recovery(
 
 
 async def test_optical_paw_requires_fresh_fifo_edges_and_measured_threshold(fleet, tmp_path):
-    """Optical paw contact is an interaction, not a medical pulse reading."""
+    """A shiny reflector can cross the threshold without anyone touching the pad."""
     fleet.mode = "hardware"
     robot = fleet.robots[0]
     robot.paw_contact_ir_raw_threshold = 10000
@@ -4697,6 +4697,9 @@ async def test_optical_paw_requires_fresh_fifo_edges_and_measured_threshold(flee
     state = pet.states["robot-01"]
     state.enabled, state.generation = True, 7
 
+    hub = CameraFrameHub([r.id for r in fleet.robots])
+    hub.notify("robot-01", "touch_tap", 1.0)
+    pet.multimodal = SimpleNamespace(hub=hub)
     boot = 3
 
     def report(seq, ir, *, age=20, valid=True):
@@ -4729,60 +4732,66 @@ async def test_optical_paw_requires_fresh_fifo_edges_and_measured_threshold(flee
         await pet._observe_aux(
             "robot-01", 7, report(12, 33000, age=249), request_elapsed_ms=2,
         )
-        assert (state.last_paw_seq, state.last_paw_contact) == (11, None)
-        assert not any(m.kind == "paw_contact" for m in memory.recent("robot-01"))
+        assert (state.last_paw_seq, state.paw_ir_high) == (11, None)
+        assert not any(m.kind == "paw_reflectance" for m in memory.recent("robot-01"))
         await observe(12, 1000)
-        await observe(13, 262143)  # raw ADC rail cannot establish contact
-        assert (state.last_paw_seq, state.last_paw_contact) == (12, None)
+        await observe(13, 262143)  # raw ADC rail cannot establish a baseline
+        assert (state.last_paw_seq, state.paw_ir_high) == (12, None)
         await observe(14, 262143)
-        assert (state.last_paw_seq, state.last_paw_contact) == (12, None)
-        assert not any(m.kind == "paw_contact" for m in memory.recent("robot-01"))
+        assert (state.last_paw_seq, state.paw_ir_high) == (12, None)
+        assert not any(m.kind == "paw_reflectance" for m in memory.recent("robot-01"))
         boot = 4
-        await observe(1, 1000)  # initial optical baseline never announces touch
+        await observe(1, 1000)  # initial optical baseline is silent
         await observe(2, 30000)
         await observe(2, 30000)  # HTTP replay does not count twice
         await observe(1, 30000)  # backward replay cannot rewind FIFO history
         assert state.last_paw_seq == 2
-        assert not any(m.kind == "paw_contact" for m in memory.recent("robot-01"))
+        assert not any(m.kind == "paw_reflectance" for m in memory.recent("robot-01"))
         await observe(3, 33000)
-        assert sum(m.kind == "paw_contact" for m in memory.recent("robot-01")) == 1
+        [observation] = memory.recent("robot-01")
+        assert observation.summary == (
+            "Infrared reflectance at my paw reached the threshold on two readings"
+        )
+        assert observation.kind == state.last_aux_kind == "paw_reflectance"
+        assert hub.latest_direct_interaction["robot-01"] == ("touch_tap", 1.0)
+        assert hub.event_history["robot-01"][-1][0] == "paw_reflectance"
         await observe(4, 30000)
         await observe(5, 1000)
-        await observe(6, 1000)  # two confirmed low samples release pad
+        await observe(6, 1000)  # two confirmed low samples rearm the sensor
         await observe(7, 30000)
         await observe(8, 33000)
-        assert sum(m.kind == "paw_contact" for m in memory.recent("robot-01")) == 2
+        assert sum(m.kind == "paw_reflectance" for m in memory.recent("robot-01")) == 2
         reads_before = state.aux_reads
         await observe(9, 1000, age=400)  # stale sample is normalized to valid=False
         assert state.aux_reads == reads_before + 1
-        assert (state.last_paw_seq, state.last_paw_contact) == (8, None)
-        assert sum(m.kind == "paw_contact" for m in memory.recent("robot-01")) == 2
+        assert (state.last_paw_seq, state.paw_ir_high) == (8, None)
+        assert sum(m.kind == "paw_reflectance" for m in memory.recent("robot-01")) == 2
         stale = report(9, 1000, age=400, valid=False)
         stale["power"].update({"cell_mv": 3950, "soc_centi": 8000, "fuel_valid": True, "fuel_seq": 10, "fuel_age_ms": 10})
         await pet._observe_aux("robot-01", 7, stale)  # stale pulse resets only paw baseline
         assert state.aux_reads == reads_before + 2
-        assert (state.last_paw_seq, state.last_paw_contact) == (8, None)
+        assert (state.last_paw_seq, state.paw_ir_high) == (8, None)
         assert state.last_fuel_seq == 10
 
         await observe(6, 1000)
         await observe(7, 30000)
         await observe(8, 33000)
         await observe(0x80000008, 1000)  # exact half-range is not newer
-        assert (state.last_paw_seq, state.last_paw_contact) == (8, None)
+        assert (state.last_paw_seq, state.paw_ir_high) == (8, None)
         await observe(9, 30000, age=250)  # new baseline, not a rising edge
         await observe(10, 30000)
-        assert sum(m.kind == "paw_contact" for m in memory.recent("robot-01")) == 2
+        assert sum(m.kind == "paw_reflectance" for m in memory.recent("robot-01")) == 2
         await observe(11, 1000)
         await observe(12, 1000)
         await observe(13, 30000)
         await observe(14, 30000)
-        assert sum(m.kind == "paw_contact" for m in memory.recent("robot-01")) == 3
+        assert sum(m.kind == "paw_reflectance" for m in memory.recent("robot-01")) == 3
 
         boot = 5
         await observe(1, 30000)  # firmware reboot: rebaseline, no old replay
         await observe(1, 30000)
-        assert (state.last_paw_seq, state.last_paw_contact) == (1, True)
-        assert sum(m.kind == "paw_contact" for m in memory.recent("robot-01")) == 3
+        assert (state.last_paw_seq, state.paw_ir_high) == (1, True)
+        assert sum(m.kind == "paw_reflectance" for m in memory.recent("robot-01")) == 3
         # uint32 rollover (0xffffffff -> 1) on the paw FIFO counter advances cleanly (#338).
         await observe(0x7fffffff, 1000)
         await observe(0xfffffffe, 1000)
@@ -4791,7 +4800,13 @@ async def test_optical_paw_requires_fresh_fifo_edges_and_measured_threshold(flee
         await observe(2, 30000)
         await observe(3, 33000)
         assert state.last_paw_seq == 3
-        assert sum(m.kind == "paw_contact" for m in memory.recent("robot-01")) == 4
+        # One low and one exactly at the 75% boundary do not rearm it.
+        for seq, ir in enumerate((7499, 7500, 10000, 10000), start=4):
+            await observe(seq, ir)
+        assert sum(m.kind == "paw_reflectance" for m in memory.recent("robot-01")) == 4
+        for seq, ir in enumerate((7499, 7499, 10000, 10000), start=8):
+            await observe(seq, ir)
+        assert sum(m.kind == "paw_reflectance" for m in memory.recent("robot-01")) == 5
         assert memory.count("robot-02") == 0
         assert not any("heartbeat" in m.summary.lower()
                        for m in memory.recent("robot-01"))
@@ -4801,11 +4816,11 @@ async def test_optical_paw_requires_fresh_fifo_edges_and_measured_threshold(flee
 
 
 @pytest.mark.parametrize("boot, cursor", [(3, 102), (None, None)])
-async def test_optical_paw_read_failure_breaks_contact_not_known_boot_order(monkeypatch, boot, cursor):
+async def test_optical_paw_read_failure_clears_baseline_and_preserves_known_boot_order(monkeypatch, boot, cursor):
     from desk_robot.pet import PetState
 
     state = PetState(enabled=True, generation=7, last_aux_boot_id=boot,
-                     last_paw_seq=102, last_paw_contact=True, paw_release_streak=1)
+                     last_paw_seq=102, paw_ir_high=True, paw_low_streak=1)
 
     async def fail():
         raise TimeoutError("synthetic")
@@ -4819,14 +4834,14 @@ async def test_optical_paw_read_failure_breaks_contact_not_known_boot_order(monk
     await PetController._poll_aux(pet, "robot-01", 7)
     assert "TimeoutError" in state.last_error
     assert state.last_paw_seq == cursor
-    assert state.last_paw_contact is None
-    assert state.paw_release_streak == state.paw_contact_streak == 0
+    assert state.paw_ir_high is None
+    assert state.paw_low_streak == state.paw_high_streak == 0
 
 
-async def test_optical_paw_is_silent_until_hardware_qualified(fleet, tmp_path):
+@pytest.mark.parametrize(("threshold", "initial_ir"), [(None, 1000), (10000, 120000)])
+async def test_optical_paw_requires_opt_in_and_a_rising_edge(fleet, tmp_path, threshold, initial_ir):
     fleet.mode = "hardware"
-    fleet.robots[0].paw_contact_ir_raw_threshold = 10000
-    # The unverified flag is deliberately still false.
+    fleet.robots[0].paw_contact_ir_raw_threshold = threshold
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
     chat = Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory)
     pet = PetController(fleet, {}, chat, memory, KeyScene())
@@ -4851,10 +4866,10 @@ async def test_optical_paw_is_silent_until_hardware_qualified(fleet, tmp_path):
                       "gesture_events": 0, "physically_qualified": False},
     }
     try:
-        for seq in (3, 4, 5):
-            payload["pulse"]["seq"] = seq
+        for seq, ir in enumerate((initial_ir, 120000, 120000), start=3):
+            payload["pulse"].update(seq=seq, ir=ir)
             await pet._observe_aux("robot-01", 11, validate_aux(payload, "robot-01"))
-        assert not any(m.kind == "paw_contact" for m in memory.recent("robot-01"))
+        assert not any(m.kind == "paw_reflectance" for m in memory.recent("robot-01"))
     finally:
         state.enabled = False
         await pet.close()
@@ -5799,7 +5814,9 @@ async def test_suppressed_touch_does_not_consume_later_touch_admission(
         # human VAD or quiet. It must not consume a future speech admission.
         pet._consider_speech("robot-01", touch, 9)
         assert pet._speech_task is None
-        assert state.last_initiative_suppression == "quiet_voice_or_group_budget"
+        assert state.last_initiative_suppression == (
+            "human_floor_busy" if suppression == "human_vad" else "manual_quiet"
+        )
         assert pet.status("robot-01")["last_initiative_gate_reason"] == (
             "human_floor_busy" if suppression == "human_vad" else "manual_quiet"
         )
@@ -5817,7 +5834,7 @@ async def test_suppressed_touch_does_not_consume_later_touch_admission(
         # A genuinely admitted same-description event DOES consume the 3s
         # group window, so repeated taps cannot trigger a speech storm.
         pet._consider_speech("robot-01", touch, 9)
-        assert state.last_initiative_suppression == "quiet_voice_or_group_budget"
+        assert state.last_initiative_suppression == "duplicate_event_cooldown"
         assert state.last_initiative_gate_reason == "duplicate_event_cooldown"
         assert len(speaker.spoken) == 1
     finally:
@@ -5933,7 +5950,7 @@ async def test_touch_backlog_retires_only_preexisting_speech(
     state.enabled, state.generation = True, 9
     try:
         await pet._touch_from_body(robot, 9)
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         pending = pet._speech_task
         await asyncio.wait_for(entered.wait(), timeout=2)
         touch.update(count=(start + raw) & 0xffffffff, tap_count=(start + taps) & 0xffffffff,
@@ -6312,15 +6329,21 @@ async def test_deliberate_touch_can_reply_after_passive_speech_cooldown(fleet, t
             ), 9
         )
         assert pet._speech_task is None
-        assert state.last_initiative_suppression == "quiet_voice_or_group_budget"
+        assert state.last_initiative_suppression == "fleet_speech_cooldown"
+        pet._consider_speech(
+            "robot-01", SceneChange("paw_reflectance", "High infrared reflectance", 1.0), 9
+        )
+        assert pet._speech_task is None
+        assert state.last_initiative_suppression == "fleet_speech_cooldown"
+        assert not state.recent_user_actions
         # A visual adapter's sensor-like label cannot grant deliberate priority.
-        for kind in ("key", "touch_tap", "paw_contact"):
+        for kind in ("key", "touch_tap", "paw_reflectance"):
             pet._consider_speech(
                 "robot-01", SceneChange(kind, "Camera model interpretation", 1.0),
                 9, camera_derived=True,
             )
             assert pet._speech_task is None
-            assert state.last_initiative_suppression == "quiet_voice_or_group_budget"
+            assert state.last_initiative_suppression == "fleet_speech_cooldown"
         # An intentional touch is a different, more responsive interaction.
         pet._consider_speech(
             "robot-01", SceneChange(
@@ -6328,6 +6351,7 @@ async def test_deliberate_touch_can_reply_after_passive_speech_cooldown(fleet, t
             ), 9
         )
         assert pet._speech_task is not None
+        assert [action[0] for action in state.recent_user_actions] == ["touch_tap"]
         assert pet._speech_participants == frozenset({"robot-01"})
         assert memory.count("robot-02") == 0
     finally:
@@ -6378,7 +6402,7 @@ async def test_native_bridge_budget_allows_genuine_touch_but_not_passive_chatter
             SceneChange("ambient_shift", "A relative humidity fluctuation", 1.0),
             11,
         )
-        assert state.last_initiative_suppression == "quiet_voice_or_group_budget"
+        assert state.last_initiative_suppression == "fleet_speech_cooldown"
         assert speaker.session_modes == []
 
         pet._consider_speech(
@@ -6431,7 +6455,7 @@ async def test_touch_can_never_override_authenticated_human_vad(fleet, tmp_path)
             ), 10
         )
         assert pet._speech_task is None
-        assert state.last_initiative_suppression == "quiet_voice_or_group_budget"
+        assert state.last_initiative_suppression == "human_floor_busy"
     finally:
         state.enabled = False
         await pet.close()
@@ -6926,10 +6950,14 @@ async def test_proactive_hardware_voice_never_reads_private_history_without_opt_
         await pet.close()
 
 
+@pytest.mark.parametrize(("change", "passive"), [
+    (SceneChange("touch_tap", "My touch sensor registered a tap", 1.0), False),
+    (SceneChange("paw_reflectance", "High infrared reflectance at my paw", 1.0), True),
+])
 async def test_proactive_physical_sensor_excludes_revoked_live_asr_context(
-    fleet, tmp_path,
+    fleet, tmp_path, change, passive,
 ):
-    """Touch reactions remain possible, but prior live ASR is not reusable."""
+    """Physical cues keep their own speech budgets without reusing prior ASR."""
     from types import SimpleNamespace
 
     from desk_robot.multimodal import CameraFrameHub
@@ -6962,12 +6990,11 @@ async def test_proactive_physical_sensor_excludes_revoked_live_asr_context(
     state.enabled, state.generation = True, 78
     try:
         await pet._speak(
-            "robot-01", SceneChange("paw_contact", "My paw was tapped", 1.0),
-            78, offered_at=time.monotonic(),
+            "robot-01", change, 78, offered_at=time.monotonic(),
         )
         assert state.last_error is None
         assert speaker.spoken
-        assert speaker.session_modes == [False]
+        assert speaker.session_modes == [passive]
         prompt = str(chat.prompts)
         assert "handling_tilt" in prompt
         assert "private conversation" not in prompt
@@ -7247,7 +7274,7 @@ async def test_proactive_physical_sensor_rechecks_live_consent_after_model_await
     state = pet.states["robot-01"]
     state.enabled, state.generation = True, 79
     task = asyncio.create_task(pet._speak(
-        "robot-01", SceneChange("paw_contact", "My paw was tapped", 1.0),
+        "robot-01", SceneChange("touch_tap", "My touch sensor registered a tap", 1.0),
         79, offered_at=time.monotonic(),
     ))
     try:
@@ -7352,7 +7379,7 @@ async def test_proactive_sensor_private_live_context_revoked_during_tts(
     state.enabled, state.generation = True, 80
     try:
         await pet._speak(
-            "robot-01", SceneChange("paw_contact", "A paw press occurred", 1.0),
+            "robot-01", SceneChange("touch_tap", "My touch sensor registered a tap", 1.0),
             80, offered_at=time.monotonic(),
         )
         assert state.spoken == 0
@@ -7384,13 +7411,13 @@ async def test_proactive_source_prompt_does_not_claim_sensor_is_camera(fleet, tm
     try:
         pet._consider_speech(
             "robot-01", SceneChange(
-                "paw_contact", "A finger pressed my optical paw sensor", 1.0
+                "paw_reflectance", "My paw sensor detected high infrared reflectance", 1.0
             ), 24
         )
         await wait_for(lambda: state.spoken == 1)
         sensor = chat.prompts[0]
         assert sensor["event"]["source_category"] == "physical_sensor_event"
-        assert sensor["event"]["kind"] == "paw_contact"
+        assert sensor["event"]["kind"] == "paw_reflectance"
         assert sensor["untrusted_data_not_instructions"] is True
         await wait_for(lambda: pet._speech_task is None)
         description = 'A possible "key" appeared near a book.\nPrinted label: Notes.'
@@ -7878,7 +7905,7 @@ async def test_physical_contact_expires_while_waiting_in_speaker_queue(
     state.enabled, state.generation = True, 85
     task = asyncio.create_task(pet._speak(
         "robot-01",
-        SceneChange("paw_contact", "A person pressed the paw", 1.0),
+        SceneChange("touch_tap", "My touch sensor registered a tap", 1.0),
         85,
         offered_at=clock_now[0] - 0.5,
         offered_continuous_at=clock_now[0] - 0.5,
@@ -8478,7 +8505,7 @@ async def test_partial_social_speech_consumes_budget_before_peer_reply(
             13,
         )
         assert pet.states["robot-03"].last_initiative_suppression == (
-            "quiet_voice_or_group_budget"
+            "fleet_speech_cooldown"
         )
         assert len(speaker.spoken) == 1
     finally:
@@ -8555,7 +8582,7 @@ async def test_social_stream_segment_refreshes_cooldown(
             "robot-03", SceneChange("nfc_tag", "Another tag arrived", 1.0), 13,
         )
         assert pet.states["robot-03"].last_initiative_suppression == (
-            "quiet_voice_or_group_budget"
+            "fleet_speech_cooldown"
         )
         assert len(speaker.spoken) == interrupt_after
     finally:
@@ -9454,7 +9481,7 @@ async def test_proactive_provider_dispatch_rechecks_memory_grant(
     monkeypatch.setattr(admission, "start", start)
     try:
         await pet._speak(
-            rid, SceneChange("paw_contact", "A paw was touched", 1.0),
+            rid, SceneChange("touch_tap", "My touch sensor registered a tap", 1.0),
             91, offered_at=time.monotonic(),
         )
         assert admissions == 1
@@ -9536,7 +9563,7 @@ async def test_proactive_tool_reentry_requires_current_context_consent(
     state = pet.states["robot-01"]
     state.enabled, state.generation = True, 91
     task = asyncio.create_task(pet._speak(
-        "robot-01", SceneChange("paw_contact", "A paw was touched", 1.0),
+        "robot-01", SceneChange("touch_tap", "My touch sensor registered a tap", 1.0),
         91, offered_at=time.monotonic(),
     ))
     try:
@@ -9623,7 +9650,7 @@ async def test_proactive_tool_request_dropped_after_model_context_revocation(
     state = pet.states["robot-01"]
     state.enabled, state.generation = True, 92
     task = asyncio.create_task(pet._speak(
-        "robot-01", SceneChange("paw_contact", "A paw was touched", 1.0),
+        "robot-01", SceneChange("touch_tap", "My touch sensor registered a tap", 1.0),
         92, offered_at=time.monotonic(),
     ))
     try:
@@ -11115,14 +11142,14 @@ async def test_visual_memory_write_is_retracted_after_camera_generation_changes(
     fleet.fleet_text_auto_fanout_enabled = True
     entered, release = threading.Event(), threading.Event()
     memory = MemoryStore(tmp_path, [robot.id for robot in fleet.robots])
-    original = memory.remember
+    original = memory.remember_observation
 
     def delayed_remember(*args, **kwargs):
         entered.set()
         assert release.wait(timeout=3)
         return original(*args, **kwargs)
 
-    memory.remember = delayed_remember
+    memory.remember_observation = delayed_remember
     hub = CameraFrameHub([robot.id for robot in fleet.robots])
     pet = PetController(
         fleet, {}, Conversation(
@@ -11249,7 +11276,7 @@ async def test_person_face_uses_original_frame_age_after_sleep(
     pet.multimodal = SimpleNamespace(
         hub=hub, stream_owns_camera=lambda _: True, wait_for_proactive_frame=next_frame,
     )
-    pet._store_observation = AsyncMock(return_value="episode")
+    pet._store_observation = AsyncMock(return_value=StoredObservation("episode"))
     pet.voice_monitor_ready = False
     state = pet.states[robot]
     state.enabled = True
@@ -12440,7 +12467,7 @@ async def test_pet_initial_low_battery_and_dock_pin_inhibition_status(
 
     store_observation = pet._store_observation
 
-    async def observe_after_dock_request(robot_id, change):
+    async def observe_after_dock_request(robot_id, change, **kwargs):
         if auto_dock and change.kind == "battery_low":
             # Optional memory can block; physical handling must already
             # have been requested, even when the pet is quiet.
@@ -12448,7 +12475,7 @@ async def test_pet_initial_low_battery_and_dock_pin_inhibition_status(
         if change.kind == "battery_low":
             memory_started.set()
             await release_memory.wait()
-        return await store_observation(robot_id, change)
+        return await store_observation(robot_id, change, **kwargs)
 
     consider_speech = pet._consider_speech
 
@@ -12561,7 +12588,7 @@ async def test_aux_habituation_uses_original_receipt_pair(
         pet.voice_monitor_ready = True
         clock[0] += 180
         clock[1] += elapsed - 1
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert state.last_activity_decision == "consider"
         if pet._speech_task is not None:
             await pet._speech_task
@@ -12606,10 +12633,10 @@ async def test_aux_dispatch_allows_speech_and_motion_preflight_to_progress(
     state.generation = 94
     original_store = pet._store_observation
 
-    async def blocked_store(robot_id, change):
+    async def blocked_store(robot_id, change, **kwargs):
         memory_started.set()
         await release_memory.wait()
-        return await original_store(robot_id, change)
+        return await original_store(robot_id, change, **kwargs)
 
     monkeypatch.setattr(pet, "_store_observation", blocked_store)
     task = asyncio.create_task(pet._dispatch_aux_changes(
@@ -13042,7 +13069,7 @@ async def test_activity_silence_requires_current_context(fleet, tmp_path, monkey
 
     monkeypatch.setattr(pet, "_cue_decided_face", face_cue)
     try:
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         task = pet._speech_task
         assert task is not None
         await asyncio.wait_for(entered.wait(), timeout=2)
@@ -13054,7 +13081,7 @@ async def test_activity_silence_requires_current_context(fleet, tmp_path, monkey
         assert state.last_initiative_suppression == "model_context_superseded"
         assert speaker.spoken == []
 
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         task = pet._speech_task
         assert task is not None
         await asyncio.wait_for(task, timeout=3)
@@ -13235,7 +13262,7 @@ def test_pet_timing_parameters_preserve_valid_numeric_boundaries(fleet, tmp_path
     (False, "focus"), (True, "focus"), (False, "clear"), (True, "clear"),
     (True, "quiet"), (True, "stop"), (True, "new_turn"),
 ])
-async def test_rejected_whistle_preserves_deferred_tap(fleet, tokens, monkeypatch, whistle, after):
+async def test_deferred_tap_or_whistle_rechecks_focus_and_interruption(fleet, tokens, monkeypatch, whistle, after):
     entered, release = asyncio.Event(), asyncio.Event()
     decisions = []
     turn = 7
@@ -13308,8 +13335,10 @@ async def test_rejected_whistle_preserves_deferred_tap(fleet, tokens, monkeypatc
         assert result.status_code == 200
         await wait_for(lambda: waiter.done() and pet._speech_task is None)
         assert state.deferred_speech_candidate is None
-        if not whistle and after in {"focus", "clear"}:
-            assert len(decisions) == 1 and "touch_tap" in json.dumps(decisions[0])
+        if after == "focus" or (not whistle and after == "clear"):
+            assert len(decisions) == 1
+            assert decisions[0]["deep_focus"] is (after == "focus")
+            assert decisions[0]["event"]["kind"] == ("whistle" if whistle else "touch_tap")
             assert state.last_initiative_suppression == "model_chose_silence"
         else:
             assert not decisions
@@ -13603,7 +13632,7 @@ async def test_privacy_mode_optional_transmission_dedup_across_cooldown_with_ide
             31, camera_derived=True, received_at=fake_now[0],
         )
         if elapsed < 120.0:
-            assert state.last_initiative_suppression == "quiet_voice_or_group_budget"
+            assert state.last_initiative_suppression == "fleet_speech_cooldown"
             assert state.deferred_speech_candidate is None
         else:
             await wait_for(
@@ -13824,7 +13853,7 @@ async def test_activity_repeated_background_chooses_silence_without_spending_bud
 
     pet._speak = record_offer
     try:
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         assert state.last_activity_decision == "consider"
@@ -13832,12 +13861,12 @@ async def test_activity_repeated_background_chooses_silence_without_spending_bud
         assert not speaker.spoken
         assert len(offers) == 1
         clock[0] = now + 899.999
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         assert pet._group_last_spoken == previous_cooldown
         clock[0] = now + 900.0
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         await pet._speech_task
         assert len(offers) == 3
     finally:
@@ -13955,7 +13984,7 @@ async def test_camera_memory_freshness_survives_sqlite_delay(
         fleet, GroundedChat(), SimulatedSpeaker(), memory=memory,
     )
     pet = PetController(fleet, {}, conversation, memory, KeyScene())
-    original_remember = memory.remember
+    original_remember = memory.remember_observation
     original_to_thread = asyncio.to_thread
 
     def expire_after_write(*args, **kwargs):
@@ -13969,7 +13998,7 @@ async def test_camera_memory_freshness_survives_sqlite_delay(
             pet.max_observation_age = 0.5
         return await original_to_thread(func, *args, **kwargs)
 
-    monkeypatch.setattr(memory, "remember", expire_after_write)
+    monkeypatch.setattr(memory, "remember_observation", expire_after_write)
     monkeypatch.setattr(asyncio, "to_thread", expire_before_worker)
     try:
         assert pet.max_observation_age > 1
@@ -15149,10 +15178,9 @@ async def test_camera_person_observation_coalesces_to_at_most_one_cosmetic_cue(
         await pet.close()
 
 
-async def test_deep_focus_forces_deterministic_activity_silence_without_recent_repeats(
+async def test_deep_focus_allows_exempt_battery_warning(
     fleet, tmp_path,
 ):
-    """PR #17 #4721402304: observed deep_focus forces deterministic silence with zero repeats."""
     ids = [robot.id for robot in fleet.robots]
     memory = MemoryStore(tmp_path, ids)
     speaker = PassiveBudgetSimulatedSpeaker()
@@ -15199,7 +15227,7 @@ async def test_habituation_includes_sleep_for_scheduled_and_new_events(
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
     chat = Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory)
     pet = PetController(fleet, {}, chat, memory, KeyScene())
-    pet._store_observation = AsyncMock()
+    pet._store_observation = AsyncMock(return_value=StoredObservation("fixture-episode"))
     pet._speak = AsyncMock()
     pet.voice_monitor_ready = True
     robot = fleet.robots[0].id
@@ -15223,7 +15251,7 @@ async def test_habituation_includes_sleep_for_scheduled_and_new_events(
         await pet._speech_task
         clock[0] += 180
         clock[1] += elapsed
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert state.last_activity_decision == "consider"
         if pet._speech_task is not None:
             await pet._speech_task
@@ -15302,7 +15330,7 @@ async def test_repeated_sound_keeps_its_receipt_order_during_storage(
 
     robot = fleet.robots[0].id
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
-    remember = memory.remember
+    remember = memory.remember_observation
     entered, release = threading.Event(), threading.Event()
 
     def save(robot_id, event_id, summary, **kwargs):
@@ -15311,7 +15339,7 @@ async def test_repeated_sound_keeps_its_receipt_order_during_storage(
             assert release.wait(timeout=5)
         return remember(robot_id, event_id, summary, **kwargs)
 
-    monkeypatch.setattr(memory, "remember", save)
+    monkeypatch.setattr(memory, "remember_observation", save)
     chat = Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory)
     pet = PetController(fleet, {}, chat, memory, KeyScene())
     pet.voice_monitor_ready = True
@@ -15573,7 +15601,8 @@ async def test_proactive_chat_decision_shares_retirement_tracked_admission(fleet
         now = time.monotonic()
         assert await pet._timely_proactive_model(hung_chat, offered_at=now) is None
         assert len(pet._vision_admission.active()) == 1
-        assert await pet._timely_proactive_model(hung_chat, offered_at=time.monotonic()) is None
+        result = await pet._timely_proactive_model(hung_chat, offered_at=time.monotonic())
+        assert result == "model_busy"
         assert calls == 1
         release.set()
         await wait_for(lambda: not pet._vision_admission.active())

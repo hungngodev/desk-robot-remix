@@ -113,7 +113,7 @@ def test_readonly_planner_packs_whole_tool_receipts(settings, guess, heard, sens
     import json
     import time
 
-    from desk_robot.api_robot_status import _climate_measurement
+    from desk_robot.aux import sht41_measurement_fields
     from desk_robot.multimodal import CameraFrameHub
     from desk_robot.sleep_clock import continuous_monotonic
     from fastapi.testclient import TestClient
@@ -124,12 +124,9 @@ def test_readonly_planner_packs_whole_tool_receipts(settings, guess, heard, sens
     hub = CameraFrameHub([robot_id])
     if heard is not None:
         assert hub.remember_heard(robot_id, "planner_heard", heard, time.monotonic())
-    measurement = _climate_measurement(
-        {"valid": True, "seq": 4294967295, "age_ms": 0, "temp_centi": 2475,
-         "rh_centi": 4650},
-        None, 0,
-    )
-    assert measurement is not None
+    measurement = sht41_measurement_fields(
+        {"temp_centi": 2475, "rh_centi": 4650},
+    )["sht41"]
     climate = json.dumps({"sht41": measurement}, separators=(",", ":"))
     now = time.monotonic()
     hub.remember_tool(robot_id, "sensor_telemetry", None, now, aux_receipt={

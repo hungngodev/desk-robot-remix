@@ -2,7 +2,6 @@
 
 import asyncio
 import hashlib
-import hmac
 import json
 import os
 import secrets
@@ -20,9 +19,21 @@ except ModuleNotFoundError:
     from desk_robot.json_strict import unique_json_pairs
 
 try:
-    from desk_robot_omni_wire import coordinator_base_url
+    from desk_robot_omni_wire import (
+        PICKUP_COLORS,
+        coordinator_base_url,
+        tool_receipt_headers,
+        valid_bridge_session_id,
+        valid_voice_turn_generation,
+    )
 except ModuleNotFoundError:
-    from desk_robot.realtime_omni_protocol import coordinator_base_url
+    from desk_robot.realtime_omni_protocol import (
+        PICKUP_COLORS,
+        coordinator_base_url,
+        tool_receipt_headers,
+        valid_bridge_session_id,
+        valid_voice_turn_generation,
+    )
 
 try:
     from desk_robot_voice_intents import continuous_monotonic, elapsed_with_sleep
@@ -50,75 +61,6 @@ except ModuleNotFoundError:
 _READONLY_TIMEOUTS = {"look": 50, "plan-readonly": 4}
 
 
-def _receipt_message(
-    robot_id: str,
-    device_id: str,
-    generation: int,
-    method: str,
-    path: str,
-    raw_query: str,
-    body_sha256: str,
-    issued_us: int,
-    receipt_id: str,
-) -> bytes:
-    return json.dumps(
-        [
-            2,
-            robot_id,
-            device_id,
-            generation,
-            method.upper(),
-            path,
-            raw_query,
-            body_sha256,
-            issued_us,
-            receipt_id,
-        ],
-        separators=(",", ":"),
-        ensure_ascii=True,
-    ).encode("ascii")
-
-
-def _receipt_headers(
-    signing_token: str,
-    robot_id: str,
-    device_id: str,
-    generation: int,
-    method: str,
-    path: str,
-    raw_query: str,
-    body_sha256: str,
-) -> dict[str, str]:
-    if type(generation) is not int or not 0 <= generation <= 0x7fffffffffffffff:
-        raise ValueError("Invalid Xiaozhi tool turn generation")
-    # Same-host monotonic domain matches coordinator API freshness verification.
-    issued_us = time.monotonic_ns() // 1000
-    receipt_id = secrets.token_hex(16)
-    signature = hmac.new(
-        signing_token.encode("utf-8"),
-        _receipt_message(
-            robot_id,
-            device_id,
-            generation,
-            method,
-            path,
-            raw_query,
-            body_sha256,
-            issued_us,
-            receipt_id,
-        ),
-        hashlib.sha256,
-    ).hexdigest()
-    return {
-        "X-Desk-Robot-Tool-Receipt": "1",
-        "X-Desk-Robot-Tool-Receipt-Id": receipt_id,
-        "X-Desk-Robot-Tool-Receipt-At-Us": str(issued_us),
-        "X-Desk-Robot-Tool-Receipt-Device": device_id,
-        "X-Desk-Robot-Tool-Receipt-Generation": str(generation),
-        "X-Desk-Robot-Tool-Receipt-Signature": signature,
-    }
-
-
 def _valid_tool_text(value, minimum, maximum):
     if (not isinstance(value, str) or len(value) > maximum
             or len(value.strip()) < minimum or "\x00" in value):
@@ -137,7 +79,8 @@ def _valid_tool_payload(route, payload):
     if not isinstance(payload, dict):
         return False
     if route == "pickup":
-        return (payload.keys() == {"target"}
+        return (payload.keys() in ({"target"}, {"target", "color"})
+                and ("color" not in payload or payload["color"] in PICKUP_COLORS)
                 and isinstance(payload["target"], str)
                 and payload["target"] in {"key", "candy"})
     if route in {"look", "plan-readonly"}:
@@ -303,7 +246,7 @@ def _valid_visual_receipt(result):
     if (
         result.get("source") != "authenticated_xiao_camera_and_local_vlm"
         or type(result.get("frames_used")) is not int
-        or not 1 <= result["frames_used"] <= 2
+        or not 1 <= result["frames_used"] <= 3
         or not isinstance(result.get("answer"), str)
         or not 1 <= len(result["answer"].strip()) <= 2000
         or result.get("motor_authorized") is not False
@@ -361,8 +304,14 @@ def _valid_pickup_job(result: dict) -> bool:
             or type(result.get("state")) is not str
             or result["state"] not in {"queued", "running", "succeeded", "failed", "cancelled"}):
         return False
-    if result.get("result") is not None and not isinstance(result["result"], dict):
-        return False
+    details = result.get("result")
+    if details is not None:
+        if not isinstance(details, dict):
+            return False
+        if "color" in details and (
+            details["color"] not in PICKUP_COLORS or details.get("target") not in ("key", "candy")
+        ):
+            return False
     if result.get("error") is not None and not isinstance(result["error"], str):
         return False
     if "events" in result and (
@@ -545,8 +494,9 @@ async def call(conn, route, payload=None, *, native_recall_turn=None):
     # A slow VLM or job poll belongs to the exact current human utterance.
     # A newer speech_start, AEC barge, or head reconnect invalidates its
     # result even when the Mac completed its HTTP request successfully.
-    generation = getattr(bridge, "voice_turn_generation", {}).get(conn.device_id, 0)
-    if type(generation) is not int or not 0 <= generation <= 0x7fffffffffffffff:
+    session = getattr(bridge, "BRIDGE_SESSION_ID", None)
+    generation = getattr(bridge, "voice_turn_generation", {}).get(conn.device_id)
+    if not valid_bridge_session_id(session) or not valid_voice_turn_generation(generation):
         return {"error": "Robot tool turn identity invalid", "retried": False}
     try:
         coordinator_url = coordinator_base_url()
@@ -588,15 +538,9 @@ async def call(conn, route, payload=None, *, native_recall_turn=None):
                     ).encode("utf-8")
                     send_kwargs["content"] = body_bytes
                 body_sha256 = hashlib.sha256(body_bytes).hexdigest()
-                req_headers = _receipt_headers(
-                    receipt_token,
-                    robot,
-                    conn.device_id,
-                    generation,
-                    method,
-                    parsed.path,
-                    raw_query,
-                    body_sha256,
+                req_headers = tool_receipt_headers(
+                    receipt_token, robot, conn.device_id, session,
+                    generation, method, parsed.path, raw_query, body_sha256,
                 )
                 if body_bytes:
                     req_headers["Content-Type"] = "application/json"
@@ -610,12 +554,13 @@ async def call(conn, route, payload=None, *, native_recall_turn=None):
 
     def connection_current():
         return (connections.get(conn.device_id) is conn
-                and robot_for_device(conn.device_id) == robot)
+                and robot_for_device(conn.device_id) == robot
+                and getattr(bridge, "BRIDGE_SESSION_ID", None) == session)
 
     def turn_is_superseded():
+        current = getattr(bridge, "voice_turn_generation", {}).get(conn.device_id)
         return (
-            getattr(bridge, "voice_turn_generation", {}).get(conn.device_id, 0)
-            != generation
+            not valid_voice_turn_generation(current) or current != generation
             # Cancellation can precede the generation update during cleanup.
             or (signal is not None and signal.is_set())
         )
@@ -713,9 +658,11 @@ def description(name, text, properties=None, required=None):
     description(
         "desk_robot_pickup",
         "Request one experimental camera-guided pickup. "
-        "A human must first enable one job for this robot. "
+        "Include color when the person specifies it. Color requires the interactive simulator. "
+        "Never retry without a requested color. A human must first enable one job for this robot. "
         "The result is only an accepted job ID; check the job before claiming a pickup.",
-        {"target": {"type": "string", "enum": ["key", "candy"]}},
+        {"target": {"type": "string", "enum": ["key", "candy"]},
+         "color": {"type": "string", "enum": list(PICKUP_COLORS)}},
         ["target"],
     ),
     ToolType.IOT_CTL,

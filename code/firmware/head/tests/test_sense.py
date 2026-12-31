@@ -3846,10 +3846,10 @@ def test_generated_audio_output_task_rejects_flushed_popped_task_before_reenable
     instrumented_output = output_fn.replace(
         needle,
         needle + "\n        if (pause_after_pop_once.exchange(false)) {\n"
-        "            popped_reached.store(true);\n"
-        "            pause_cv.notify_all();\n"
         "            std::unique_lock<std::mutex> pause_lock(pause_mu);\n"
-        "            pause_cv.wait(pause_lock, [&]{ return release_popped.load(); });\n"
+        "            popped_reached = true;\n"
+        "            pause_cv.notify_all();\n"
+        "            pause_cv.wait(pause_lock, [&]{ return release_popped; });\n"
         "        }",
         1,
     )
@@ -3866,6 +3866,7 @@ def test_generated_audio_output_task_rejects_flushed_popped_task_before_reenable
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -3935,8 +3936,8 @@ struct ServiceHarness {
     struct { uint32_t playback_count = 0; } debug_statistics_;
 
     std::atomic<bool> pause_after_pop_once{true};
-    std::atomic<bool> popped_reached{false};
-    std::atomic<bool> release_popped{false};
+    bool popped_reached = false;
+    bool release_popped = false;
     std::mutex pause_mu;
     std::condition_variable pause_cv;
 
@@ -3949,9 +3950,12 @@ struct ServiceHarness {
         playback_drained_notified_ = true;
         return true;
     }
-    bool IsPlaybackIdle() {
-        std::lock_guard<std::mutex> lock(audio_queue_mutex_);
-        return IsPlaybackDrainedLocked();
+    void WaitForDrain() {
+        std::unique_lock<std::mutex> lock(audio_queue_mutex_);
+        if (!audio_queue_cv_.wait_for(lock, std::chrono::seconds(5),
+                                      [this] { return IsPlaybackDrainedLocked(); })) {
+            throw std::runtime_error("audio output did not drain");
+        }
     }
     void AudioOutputTask();
     void ResetDecoder();
@@ -3972,19 +3976,20 @@ int main() {
     }
     {
         std::unique_lock<std::mutex> pl(svc.pause_mu);
-        svc.pause_cv.wait(pl, [&]{ return svc.popped_reached.load(); });
+        if (!svc.pause_cv.wait_for(pl, std::chrono::seconds(5),
+                                  [&]{ return svc.popped_reached; })) {
+            throw std::runtime_error("audio output never popped the first task");
+        }
     }
     // Urgent STOP occurs right after AudioOutputTask popped + unlocked.
     svc.ResetDecoder();
     svc.codec_->EnableOutput(false);
     {
         std::lock_guard<std::mutex> pl(svc.pause_mu);
-        svc.release_popped.store(true);
+        svc.release_popped = true;
     }
     svc.pause_cv.notify_all();
-    while (!svc.IsPlaybackIdle()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+    svc.WaitForDrain();
     assert(svc.codec_obj.output_data_calls.load() == 0);
     assert(svc.codec_obj.enable_true_calls.load() == 0);
     assert(!svc.codec_obj.output_enabled());
@@ -4001,16 +4006,18 @@ int main() {
         });
         svc.audio_queue_cv_.notify_all();
     }
-    while (svc.callbacks_.committed_calls.load() == 0 || !svc.IsPlaybackIdle()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+    svc.WaitForDrain();
+    assert(svc.callbacks_.committed_calls.load() == 1);
     assert(svc.codec_obj.output_data_calls.load() == 1);
     assert(svc.codec_obj.enable_true_calls.load() == 1);
     assert(svc.codec_obj.output_enabled());
     assert(svc.callbacks_.progress_calls.load() == 1);
     assert(svc.debug_statistics_.playback_count == 1);
 
-    svc.service_stopped_.store(true);
+    {
+        std::lock_guard<std::mutex> lock(svc.audio_queue_mutex_);
+        svc.service_stopped_.store(true);
+    }
     svc.audio_queue_cv_.notify_all();
     worker.join();
 }

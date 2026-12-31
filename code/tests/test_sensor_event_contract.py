@@ -141,7 +141,7 @@ def test_sensor_event_registry_has_explicit_wire_sources(body_wire_objects):
         "stable_putdown": "status.safety", "squeeze": "aux.force",
         "hand_wave": "aux.proximity", "nearby_object": "aux.proximity",
         "nose_twist": "aux.angles", "battery_low": "aux.power",
-        "paw_contact": "aux.pulse", "ambient_shift": "aux.climate",
+        "paw_reflectance": "aux.pulse", "ambient_shift": "aux.climate",
         "nfc_tag": "aux.nfc",
     }
     assert set(sources) == TRIGGERS - {"human_voice"} - SOUND_EVENT_KINDS
@@ -448,11 +448,10 @@ async def test_external_sound_provenance_reaches_passive_context(
 async def test_corrected_external_sound_keeps_edit_provenance_in_proactive_prompt(
     settings, tokens, kind, original,
 ):
-    import time
-
     import httpx
     from desk_robot.api import create_app
     from desk_robot.vision import SceneChange
+    from proactive_prompt_fixture import capture_proactive_prompt
 
     robot_id = settings.robots[0].id
     path = f"/v1/pet/{robot_id}"
@@ -471,12 +470,8 @@ async def test_corrected_external_sound_keeps_edit_provenance_in_proactive_promp
         change = SceneChange("touch_tap", "A later desk tap.", 1.0)
 
         async def historical_context():
-            data = await pet._load_proactive_context(robot_id, change)
-            assert data is not None
-            prompt = pet._build_proactive_history(
-                robot_id, change, data[1], offered_at=time.monotonic(), structured_initiative=True,
-            )
-            evidence = json.loads(prompt[1]["content"].split("Untrusted evidence JSON: ", 1)[1])
+            pet.set_voice_monitor_ready(True)
+            _, evidence = await capture_proactive_prompt(pet, robot_id, change)
             assert evidence["untrusted_data_not_instructions"] is True
             return evidence["historical_context"]
 
@@ -545,7 +540,8 @@ async def test_external_sound_age_at_each_proactive_handoff(
         pet = runtime.pet
         hardware_policy = settings.model_copy(update={
             "mode": "hardware", "voice_vision_tools_enabled": False,
-            "voice_memory_tools_enabled": False, "mic_enabled": mic_enabled,
+            # Only the SQLite delay case should be allowed to read projects.
+            "voice_memory_tools_enabled": stage == "sqlite", "mic_enabled": mic_enabled,
         })
         pet.settings = runtime.conversation.settings = hardware_policy
         runtime.multimodal = MultimodalOrchestrator(

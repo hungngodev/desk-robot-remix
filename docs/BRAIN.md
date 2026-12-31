@@ -28,6 +28,22 @@ flowchart TD
   X["STOP / local fault"] -->|P0 inhibit| W
 ```
 
+## What a complete pet must demonstrate
+
+Pip is one individual with one local decision loop. Its physical body is the product. The virtual desk gives developers repeatable inputs, rendered views and a way to compare intended actions with observed results. The following are acceptance scenarios. A working helper or a passing fixture covers only its own part of a scenario.
+
+| Interaction | Required outcome | Control case |
+|---|---|---|
+| A quiet desk | Character, experience and context can prompt an original thought, a game, a glance, a tool call or no reaction. Focus is advice. | Five minutes of requested silence blocks playback. Private reflection may continue. An explicitly paused project stays paused. |
+| “The red ones” during a lookup | Yield immediately, preserve the subject, inspect the corrected target and retire obsolete results. Retain the first syllable. | A late tool response, old connection or revoked grant cannot resume speech. STOP takes priority even when another output fails. |
+| A tap, sound, person and two views | Attribute observations to a pet, source, time and turn. Let Pip choose how to respond. Keep the eyes responsive offline. | Disabling real capture leaves simulated sight available. A demonstration in the real camera cannot silently satisfy an unrelated search. |
+| “Ask me when you see my keys” | Save a clear request immediately. Keep an uncertain sighting open. Allow edits, cancellation and a discreet private cue. | No implied ownership from a similar object. No duplicate delivery after uncertain playback. Model outage leaves the reminder pending. |
+| A project revisited next week | Remember a compact intention and useful outcomes. Reconsider from fresh evidence. Keep habits visible and resettable separately from the character. | No learned permissions. Forgetting removes linked material within the requested scope. Preserve private facts locally and keep brief outcome history separate. |
+| “Put the key beside the mug” | One request covers searching, approaching, handling, carrying, placing and verifying that object. Update the user from observation. | Independent curiosity can lead to an approach, never an unsolicited pickup. Lost localization, a stall or slip invalidates the corresponding success claim. |
+| Change bodies or restart | Preserve identity, preferences and meaningful memories. Restore Camera and Mic independently. Start with Motion off. | Discard old jobs, sensor samples, map anchors and actuator permissions. A virtual measurement cannot qualify physical hardware. |
+
+**Where the proof currently ends.** The interactive navigation tests supply a qualified grid and localization transform. They vary wheel stall and elapsed time on both backends. A fresh launch must still establish that map from observations, recover after pickup and demonstrate the whole manipulation sequence. A tool receipt proves queue admission only. A movement claim needs a measured pose, an object claim needs a fresh sighting, and a playback claim needs the output device’s acknowledgment.
+
 ## Distilled open-source patterns
 
 | Source pattern | How we apply it |
@@ -45,6 +61,7 @@ flowchart TD
 | --- | --- | --- |
 | `motion_enabled` | `False` | **Fresh-tap startup invariant (Q7 `L190553` — user-confirmed safety rule):** motors always boot disarmed after restart/reboot/reconnect. Rearm never auto-resumes motion. |
 | `camera_enabled` / `mic_enabled` | `True` (config defaults) | For the single interactive virtual pet, successful owner choices persist independently in the pet's private settings and are restored before media starts. TOML is not rewritten; an unset choice uses its config default. Motion is never saved as part of these choices. |
+| `host_audio_cues_enabled` (hardware permissions API and dashboard) | `True` | Controls the existing host audio event context preference, not physical head microphone capture. Hardware `mic_enabled` and `mic_available` status are unknown (`null`); software microphone changes are unsupported. Use the head's physical BOOT mute. The hardware Host audio cues choice uses the existing `mic_enabled` config default without a second stored setting. |
 | `pet_autostart_enabled` | `True` | Head/Mac pet brain loop starts automatically when runtime prerequisites and consents are present (never arms motion). |
 | `fleet_text_auto_fanout_enabled` | `False` | **Q41 private by default:** memories stay private to the owning pet unless explicit attributed sharing is opted in (`witnessed=False` for secondhand reports). |
 | `mac_attention_enabled` | `False` | **Q15 opt-in only:** when opted in on loopback endpoints, `PetController.refresh_mac_attention()` collects Mac HID idle time and Focus status only via `mac_attention.py` (preserving fresh `/v1/pet/{id}/attention` manual overrides for 300 s; zero app names, titles, keystrokes, or screen text; clean no-op on Linux). |
@@ -62,9 +79,15 @@ Optional per-pet guardrails live in frozen `BehaviorConstraints` (persisted alon
 | `max_utterance_chars` | `None` | Optional soft length cap on proactive speech when set. |
 | `activity_interval_s` | `None` | Optional per-pet override for activity reconsideration cadence. |
 
+When one pet is enabled, recent interaction or an allowed scene change can bring its next decision forward. That decision can be silent. A live interval override takes precedence. Another pet cannot inherit the cue. See [activity clock tests](../code/tests/test_pet_state_ownership.py).
+
 Behavior constraints and profile edits never grant `motion`, `pickup`, `camera`, `mic`, `quiet`, `budget`, or `cutoff` permissions.
 
 ## Single Model Endpoint & Remote-URL Privacy Fence
+
+A loopback address identifies the server. [Ollama can also route local API calls to cloud models](https://docs.ollama.com/cloud). Pip starts managed Ollama with `OLLAMA_NO_CLOUD=1`. For an existing service, use [local-only mode](https://docs.ollama.com/faq) and restart that service. Pip leaves personal server settings alone.
+
+Before sending a loopback chat, stream or vision request, the production client checks that the same service reports `cloud.disabled: true` at `/api/status`. The probe sends no prompt or image. If the status is unavailable or ambiguous, launch diagnostics report `local_execution_unverified`. This also applies to local OpenAI-compatible servers, which must provide that status to receive these requests. The check trusts the installed server and does not independently attest its execution environment.
 
 One unified endpoint configuration replaces separate local/cloud provider stacks (paid profiles such as `aliyun-volcengine`, `DASHSCOPE_API_KEY`, `VOLCENGINE_TTS_*`, and `aliyunbl_stream.py` are removed):
 
@@ -96,6 +119,23 @@ Each pet owns one SQLite file (`FTS5` + `BM25` + ACT-R Petrov O(1) decay, single
 | **Outcome history** | **7 days** (`604800 s`) | Brief cue + chosen action + outcome + event ID + settings revision only (`attach_outcome_feedback` supports single-outcome `outcome_id`). Zero raw audio, images, or transcripts. |
 | **Scoped review selections** | Until revoked, expired, or forgotten | Local read-only `/v1/review/{selection_id}` exposing only the chosen outcome and revision; purged on `/forget` or episode deletion. Remote-capable review receives no selection ID. |
 
+### Correcting a spoken reminder
+
+After saving “Remind me when you see the keys,” Pip can take “Actually, the red ones” even during the acknowledgment. The next utterance must come from the same local voice session within 60 seconds and refer to that unchanged reminder. A transport retry keeps its original event ID. A new utterance has a different ID.
+
+A reconnect, skipped phrase, conflicting edit or changed privacy scope ends this shortcut. Later unverified edits need Mac confirmation. The store checks the selected revision again when writing, so a late edit or cancellation cannot replace a newer choice.
+
+### When a reminder becomes due
+
+“Remind me in five minutes to check the tea” schedules one timer. “Remind me when you see the tea” waits for an observation. Seeing tea cannot trigger the timer. Explicit relative delays use the same duration parser as timed Quiet and support up to 24 hours.
+
+- A timer has a `due_at` in Unix seconds. An optional `deadline_at` sets the expiry. A prior record with only an expiry must be given a due time before it can fire.
+- The activity loop checks for due timers about once a second. It can recover an overdue timer after restart. Human speech, Quiet and STOP take priority. A canceled, changed or expired reminder cannot use an older delivery attempt.
+- Before claiming a due timer, the local HTTP adapter checks the selected model in the provider’s catalog. If the endpoint is remote, unreachable or missing that model, the timer stays armed. A listing cannot guarantee that inference will succeed. See the [outage and restart tests](../code/tests/test_standing_intents_and_actr.py).
+- On the local Mac, try “Remind me in a bit to stir the tea.” After Pip asks for the delay, “In five minutes” can finish that request. A spoken question needs a matching playback receipt. Answer in the same conversation on the very next turn within 60 seconds. An intervening turn, STOP, forgetting the request or restarting discards the question. The [reminder tool](../code/laptop/src/desk_robot/pet_brain.py) links a successful save to the original request.
+- The [Xiaozhi bridge](../code/laptop/server/overlay/desk_robot_native_omni.py) and Mac use the [same request parser](../code/laptop/src/desk_robot/spoken_requests.py). A matching Mac receipt lets the native voice confirm the save or ask for missing timing. On the bridge, repeat the whole request with the duration. A Mac question cannot authorize a bridge answer.
+- A new voice turn retires the old readback through queued playback. The [bridge replay](../code/tests/test_native_omni_xiaozhi.py) checks which packets would be sent. The selected reply text must match the save or clarification result. These checks do not establish what came out of the physical speaker.
+
 ### Standing-intent atomic CAS state machine
 
 Claims and attempt settlements in `memory.py` use `BEGIN IMMEDIATE` compare-and-swap SQL updates keyed by `(robot_id, id, revision)`, with state and attempt guards and an unexpired deadline required at claim. Each successful row mutation advances the revision, so a cue can claim only the reminder snapshot it matched:
@@ -109,7 +149,7 @@ armed | claimed | ambiguous ──cancel_standing_intent──▶ canceled
 armed (deadline_at <= now)  ──expire_due_intents──────▶ expired
 ```
 
-- An automatic cue must identify a newly retained firsthand episode with its original summary and unchanged edit generation in the same claim transaction. Its original receipt age, device/source grant and exact pending or accepted operator episode mutation gate the first possible speech transfer. This source check does not retract audio already handed off.
+- A retained automatic firsthand observation captures the matching armed reminder revisions in its original SQLite insert transaction. Its single original owner may wait for the group to release the floor; social deferral does not rematch it. Only its own definitely-unsent claim release can resume the same cue against the exact returned armed revision. A claim must still identify that retained firsthand episode with its original summary and unchanged edit generation in the claim transaction. Its original receipt age, device/source grant and exact pending or accepted operator episode mutation gate the first possible speech transfer. This source check does not retract audio already handed off.
 - Mark a reminder `delivered` when its speaker confirms the matching attempt. The virtual Mac speaker requires the current clip and a matching device completion.
 - A bridge transmission or head-wide playback counter alone leaves a physical reminder `ambiguous`. Interruption during delivery also leaves it ambiguous. Allow **at most one** discreet check-in (“Did you catch my earlier reminder?”).
 
@@ -135,13 +175,15 @@ Deleting an older shared memory that backs a reminder excludes disputed evidence
 | `express` | Write (serial) | Send `/api/face` mood cue and optionally push compact `ExpressionStyle` via `POST /api/expression_style` (NVS `dr_expr`; head owns offline blink/listening/gaze). |
 | `remind` | Write (serial) | Full CRUD (`create`/`update`/`cancel`/`list`) for standing intents (`scope: private|shared`, directed requests only; Q10 Mac confirmation for unverified later edits/cancels; Q11 neutral cue for bystander). |
 | `idea` | Write (serial) | `save`/`revisit`/`retire` short-lived privacy-scoped ideas (zero obligation or motion authority). |
-| `approach` | Write (serial) | Calls `spatial.plan_navigation()` and bounded `Coordinator.navigate()` only when `motion_enabled=True`, pose anchored, and route clear. Always enforces `pickup_authorized=False` and `verified_motion=False`; STOP/fault/moved object preempts immediately. |
+| `approach` | Write (serial) | The tool passes the target and step budget to `Coordinator.navigate()` once. The coordinator owns localization, planning, movement and cancellation. A queued job retains `pickup_authorized=False` and `verified_motion=False`. |
 
 Every await preserves `robot_id`, `turn_generation`, `consent_revision`, and `call_id`. Read-only tools (`look`, `inspect`, `recall`) run concurrently; write tools execute serially and stop immediately if `turn_generation` advances.
 
-### What Pip can tell from a tap, a sound and two images
+### What Pip can tell from a tap, a sound and a sequence of images
 
-Suppose you tap Pip, clap and ask “What changed?” The [decision loop](../code/laptop/src/desk_robot/pet_brain.py) can request `look` and `inspect` together. Each result has its own call ID. The model can distinguish a comparison of two frames from a single observation and check the body before it answers.
+Suppose you tap Pip, clap and ask “What changed?” The [decision loop](../code/laptop/src/desk_robot/pet_brain.py) can request `look` and `inspect` together. Each result has its own call ID. For a current view, Pip uses the latest eligible image. A comparison can include two endpoints or preserve a brief intervening event as a third image. The wording heuristic still needs testing with real speech.
+
+On the simulated desk, Pip can call `look` without a subject to find visible objects. Parallel searches in one batch share an image. A later focused search takes a fresh image. Pip can report a sighting if that search uniquely confirms one of the objects from the survey. An unsupported label leaves presence unknown. A sighting alone grants no permission to pick up or move an object.
 
 ```mermaid
 flowchart LR
@@ -158,6 +200,8 @@ flowchart LR
 ```
 
 - The [camera and event service](../code/laptop/src/desk_robot/multimodal.py) supplies up to six recent events from the last eight seconds. A tap, a voice onset and an externally reported clap have different sources. Muting removes voice and sound cues from this context. A clap report says nothing about who made the sound. The model gets event summaries and visual descriptions. The JPEGs go to the vision provider.
+- A movement request can ask the same camera owner for a fresh image even in a still scene. A stale or replaced subscription invalidates the result through command dispatch. Optical paw changes can inform curiosity without claiming a person touched Pip.
+- [Reminder matching](../code/laptop/src/desk_robot/memory.py) checks where evidence came from at observation and again when claiming the reminder. A sound report mentioning red keys cannot act as a camera sighting. Existing records without a known origin remain readable. They cannot trigger a new automatic delivery. A real sighting still needs separate checks for context, identity and private disclosure.
 - Camera checks continue after the vision call. On reboot, connection loss, grant change, interruption or expiry of the oldest selected frame, Pip discards the stale answer. A retry of a completed turn that used `look`, `inspect` or `recall` gets a silent acknowledgment without repeating the tool or disclosing its previous answer. Frame times measure receipt on the Mac. They do not establish exact exposure time or prove a sound caused a movement.
 - The body read has its own source and lifetime. For example, a fuel sample includes sensor and transport delay, with a 500 ms freshness limit. A slow second decision can invalidate the percentage. Neither a picture nor a successful status read proves travel, pickup or charging.
 - The [virtual desk](../code/laptop/src/desk_robot/virtual_desk.py) supplies rendered pixels. Move or hide the keys to change what the detector can see. Camera Off stops real capture while simulated vision remains available. A webcam view cannot localize objects on that synthetic desk. The [3D desk](../code/README.md#inspect-the-3d-desk) uses one scene for Pip’s onboard image and eight range rays. Its overhead image is for the operator alone. Changing bodies retires previous observations, speech and movement while keeping the pet's saved projects.
@@ -170,7 +214,13 @@ From `code/`, run `uv run --no-sync desk-robot launch --check-only`. The check m
 
 Run `uv run --no-sync desk-robot launch --no-browser`. The first launch builds the helper with Apple's command line tools. Allow Microphone and Speech Recognition when prompted. The Mac must have on-device recognition for its locale. If unavailable, Pip reports that condition and never requests cloud recognition. Use the Pip menu bar item to see the mic state and toggle mute. Control-C stops the local session. A clear timed Quiet request takes effect before model selection. Quiet suppresses speech and Mic controls listening independently.
 
-The Mac streams echo-processed microphone audio to Apple's local recognizer before speech begins. The first nonempty partial triggers interruption. The recognizer retains the beginning while Pip stops the previous clip. The Sense bridge still uses its own PCM pre-roll. Native recognition avoids routing Mac capture through the separate Xiaozhi service and its model assets. The two paths share turn ownership. Their acoustic performance needs separate measurements.
+The Mac streams echo-processed microphone audio to Apple's local recognizer before speech begins. A short acknowledgment such as “yeah” can leave a clip playing. If recognition extends it into “yeah, actually…”, Pip stops the old clip and processes the full correction once. A clear STOP can act on a partial result before the recognizer finishes. The Sense bridge still uses its own PCM pre-roll. Native recognition avoids routing Mac capture through the separate Xiaozhi service and its model assets. The two paths share turn ownership. Their acoustic performance needs separate measurements.
+
+### Replay the digital voice path
+
+With the local services above running, install the lab dependencies with `uv sync --locked --extra dev --extra lab --python 3.11` and run `uv run --no-sync python scripts/bench_mac_voice.py` from `code/`. This replay requires macOS 26, Swift 6.2 and installed English speech assets. It uses a temporary profile and MuJoCo. It never opens a mic, speaker or browser.
+
+The replay transcribes four synthetic phrases with Apple's file transcriber, passes them through the Mac voice session, checks the interrupted clip and STOP, verifies a fresh red-key tool result and transcribes Kokoro’s output buffers. Inspect the two replies for accuracy. The test device returns no audible playback credit. Live recognition uses a different Apple input API. This replay cannot score room echo or speaker cutoff.
 
 ### Check real Mac interruptions
 
@@ -185,6 +235,90 @@ Score local measurements from `code/` with `uv run --no-sync python scripts/chec
 | `quiet` × 1 | Record `duration_seconds` of at least 600, `quiet_mode_enabled=true`, `unsolicited_speech_events` and `unsolicited_motion_events`. Exercise ordinary triggers and require both counts to be zero. |
 
 Run [the tool regressions](../code/tests/test_phase4_tools_and_memory.py) to reproduce the camera and body cases. [The session suite](../code/tests/test_phase7_virtual_sessions.py) exercises the virtual desk, interruption, review revocation, body swap and playback failures.
+
+### Private initiative and speech
+
+When no one has spoken and no event is pending, Pip can explore, stay
+quiet immediately or offer a line through the local Ollama adapter’s
+`speak` response. Only the regular speech path can play that line. Private
+drafts and empty completions stay off the speaker. Directed messages and
+sensor events keep their existing response format.
+
+A reminder needs a directed request. During initiative the planner sees
+`approach` only while the existing motion and pose checks pass. The handler
+checks again before dispatch.
+
+For a single project creation or update, Pip can include an optional
+`on_success` choice of `silence` or `speak` with text. The runtime consumes
+this choice only when the same turn confirms that exact write. A duplicate
+or stale edit cannot release the line. Speech still needs current evidence
+and yields to interruptions. Omitting the choice lets Pip inspect the result
+before deciding. The original deadline covers all these steps.
+
+A recurring self-started proposal with the same normalized title reuses the
+active project. Pausing it also prevents recreation under that title.
+Only an owner request can supply a verified step through the idea tool.
+A facial expression at the start of a scheduled check spends one of the
+three research slots. Pip can still look, investigate and save within the
+same ten seconds. A repeated unsupported query with an unchanged scene
+ends further camera reads. A final choice between speech and silence keeps
+the observed labels and actual effects, omitting image dimensions and boxes.
+
+To keep one unambiguous virtual sighting, Pip may supply the preceding
+`look_call_id` with `idea.promote_project` or a revisioned `idea.update_project`.
+During free time the runtime supplies the revision that the model saw.
+A concurrent edit still rejects the stale write. When a survey finds
+several objects, Pip can also pass one exact
+`observed_label` from that look’s `selectable_labels`. Only an unambiguous
+detection from the same frame qualifies. Omitting the choice leaves a
+multi-object survey unrecorded. The writer rechecks the view under the database lock. A new project and its
+first observation share a source for Forget. Reopening a project shows the
+sighting as history. A new experiment is a proposal.
+
+From `code/`, run `python tests/test_project_week.py` with the local provider
+ready. The [week replay](../code/tests/test_project_week.py) tests seven
+opportunities without a human save, then correction, pause and resume in a
+separate week. Add `--mujoco` for a changing desk and a second independent
+character trial. Compare what Pip chose to look at, what it saved and what
+it recalled after restart. Check whether the next experiment actually changed.
+The replay records tool results directly, including the last write in a turn.
+It reports local model load time separately. Normal launch starts that empty
+request alongside Mac voice startup, so the UI can open while weights load.
+
+Run `python tests/test_project_week.py --compare-history` for the same MuJoCo
+trial with additional restarts. When Pip starts a project before recording a
+sighting, the replay copies its closed temporary store. Each copy sees a
+different object or an empty desk. A fourth copy forgets the first saved
+sighting, if any. Compare the first search on identical desks after restart
+and on day 15. Check `other_context_changes` for competing explanations.
+An empty list alone cannot prove the memory affected the choice. A skipped
+comparison means the model left no eligible project for those object controls.
+
+The replay also repeats the first opportunity and the first day after a
+self-started project on separate copies of the ordinary desk and store.
+Check `same_request` and `same_frame` before comparing the subsequent tools
+and results. When Pip skips looking, the scored frame is a control only.
+`quiet_after_tools_days` requires an explicit choice. Blank completions have
+their own count, and a missed deadline is a deferral.
+
+For the first isolated sighting, the replay sends six synthetic first-turn
+requests in mirrored order. It keeps the original observation, substitutes a
+different object at the same timestamp, then omits the observation. It skips
+labels mentioned elsewhere in the request. Only a valid single desk search
+can match a remembered object. `follows_history` requires both searches for
+each label to follow that label and both control searches to choose neither.
+The proposals execute no tools. Advancing a project still requires an actual
+later decision and a verified result during the autonomous week.
+
+After the ordinary week, the replay makes a disposable copy for pause,
+resume and Forget. Each action uses the operator API and a fresh restart.
+The project must disappear from planning while paused, return on resume
+and stay gone after Forget. These checks run on an empty virtual desk and
+cannot change the scores for the ordinary week. The owner-requested week
+also stays separate.
+
+The replay uses a simulated speaker. For file-based speech input and output on
+a supported Mac, use `python scripts/bench_mac_voice.py`.
 
 ## Barge-in, Priority Ladder & Playback Receipts
 
@@ -203,34 +337,38 @@ P3  Initiative / heartbeat    -> ambient ideas, observations, activity reconside
 
 ## CLI / API Self-Tuning
 
-All commands match `code/laptop/src/desk_robot/cli.py` **verbatim** (`desk-robot pet <subcommand> <robot> ...`, optional `--json`, backed by the authenticated Mac operator API; never edit SQLite directly):
+From `code/`, keep `uv run --no-sync desk-robot launch` running in one terminal. Use the `pet` commands below in another terminal with the same bundled virtual profile. For a running paired pet, use the same profile it was started with instead (pairing creates `config/local.toml` by default). If you launched on a different port (for example `launch --port 8766`), add `--url http://127.0.0.1:8766` before `pet`.
+
+Commands follow the parser in `code/laptop/src/desk_robot/cli.py`; replace `<...>` placeholders and omit the brackets around optional arguments. Use `--json` for compact output. The `pet` commands use the existing Mac operator API; never edit SQLite directly.
 
 ### CLI commands (implemented in `cli.py`)
 
 ```sh
-desk-robot launch [--check-only] [--port <port>] [--memory-dir <path>] [--no-browser] [--start-ollama]
-desk-robot pet list
-desk-robot pet show <robot>
-desk-robot pet history <robot> --since-days 2
-desk-robot pet feedback <robot> <event_id> <text> [--outcome-id <outcome_id>]
-desk-robot pet inspect-outcome <robot> <outcome_id>
-desk-robot pet projects <robot>
-desk-robot pet edit <robot> --expected-revision <rev> [--character <text>] [--preference <pref> ...] [--note <text>] [--dry-run]
-desk-robot pet apply <robot> <file>
-desk-robot pet undo <robot> <target_revision>
-desk-robot pet reset-habits <robot>
-desk-robot pet reminders <robot> [--state <state> ...]
-desk-robot pet reminders <robot> --add --trigger-kind <kind> --trigger-query <query> --message <msg> [--deadline-at <ts>] [--max-deliveries <n>]
-desk-robot pet reminders <robot> --cancel <intent_id>
-desk-robot pet turn <robot> <text> [--target <target>] [--role human|observation|initiative] [--undirected]
-desk-robot pet context <robot>
-desk-robot pet ideas <robot>
-desk-robot pet habits <robot>
-desk-robot pet forget <robot> <event_id> [<event_id> ...]
-desk-robot pet attention <robot> [--idle-seconds <s>] [--app-switch-count <n>] [--focus-active]
-desk-robot pet constraints <robot>
-desk-robot pet constraints <robot> --expected-revision <revision> [--backoff-enabled true|false] [--dedup-window-s <s>] [--max-utterance-chars <n>] [--activity-interval-s <s>] [--note <text>]
+uv run --no-sync desk-robot launch [--check-only] [--port <port>] [--memory-dir <path>] [--no-browser] [--start-ollama]
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet list
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet show <robot>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet history <robot> --since-days 2
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet feedback <robot> <event_id> <text> [--outcome-id <outcome_id>]
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet inspect-outcome <robot> <outcome_id>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet projects <robot>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet edit <robot> --expected-revision <rev> [--name <name>] [--voice <voice-id>] [--character <text>] [--preference <pref> ...] [--note <text>] [--dry-run]
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet apply <robot> <file>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet undo <robot> <target_revision>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet reset-habits <robot>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet reminders <robot> [--state <state> ...]
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet reminders <robot> --add --trigger-kind <kind> --trigger-query <query> --message <msg> [--due-at <ts>] [--deadline-at <ts>] [--max-deliveries <n>]
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet reminders <robot> --cancel <intent_id>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet turn <robot> <text> [--target <target>] [--role human|observation|initiative] [--undirected]
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet context <robot>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet ideas <robot>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet habits <robot> [--key <key> --value <json-or-text>]
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet forget <robot> <event_id> [<event_id> ...]
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet attention <robot> [--idle-seconds <s>] [--app-switch-count <n>] [--focus-active]
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet constraints <robot>
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet constraints <robot> --expected-revision <revision> [--backoff-enabled true|false] [--dedup-window-s <s>] [--max-utterance-chars <n>] [--activity-interval-s <s>] [--note <text>]
 ```
+
+Use `pet feedback` to rate a specific response. If an event has several outcomes, select one with `--outcome-id`. “Helpful, but badly timed” records both judgments. “Not right now” only affects timing. “Withdraw my rating” keeps the annotation and removes the selected outcome’s contribution to advice and recall. Other ratings and operator overrides survive.
 
 Read the current revision before editing constraints. The update replaces the full constraint set; omitted options reset to their defaults.
 

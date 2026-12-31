@@ -47,6 +47,9 @@ def _load_script(name: str):
 
 
 def _load_bridge(monkeypatch):
+    from desk_robot import realtime_omni_protocol as wire_protocol
+
+    monkeypatch.setitem(sys.modules, "desk_robot_omni_wire", wire_protocol)
     monkeypatch.syspath_prepend(str(ROOT / "laptop/server/overlay"))
     spec = importlib.util.spec_from_file_location(
         "test_sota_bridge", ROOT / "laptop/server/overlay/desk_robot_bridge.py"
@@ -1136,6 +1139,7 @@ def _make_overlap_test_session(
         microphone_privacy_epoch=privacy_epoch,
         websocket=FakeWs(),
     )
+    bridge.voice_turn_generation.setdefault(device_id, 0)
     bridge.connections[device_id] = conn
     session = native.NativeOmniSession(
         conn,

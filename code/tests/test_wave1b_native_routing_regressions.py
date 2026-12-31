@@ -183,10 +183,10 @@ def test_intent_precedence_and_coordinated_howto_filtering(
     intents_mod, utterance, expected_routes,
 ):
     # #1208 & #1220
-    routed = intents_mod.native_readonly_requests(
+    batch = intents_mod.native_readonly_requests_with_capacity(
         utterance, robot_name="Pip", fleet_names=("Pip", "Dot"),
     )
-    assert tuple(route for route, _ in routed) == expected_routes
+    assert tuple(route for route, _ in batch.requests) == expected_routes
 
 
 def test_addressed_prefix_stripping_recall_and_visual_followups(intents_mod, native_mod):

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-29",
+  "updated_at": "2026-12-30",
   "target_robots": 5,
   "decision": "selected_full_five_pet_electrical_and_module_architecture_not_physically_qualified",
   "fixed_scope": "Five distinct autonomous tracked desk pets with independent memory and speech, ordinary-speech interruption, consented camera, touch and handling, safe operator-enabled exploration, real key and wrapped-candy lift/grip, and one dedicated independently qualified charging dock per pet; one read-only room station shared by the fleet. The FIRST complete unit must also find, record and retrieve supported stationary objects using calibrated map anchoring, verified wheel displacement, safe known support and fresh arrival checks. Reuse existing 49 parent roles and 14 overlapping linked decisions. One fully featured core is physically qualified before the remaining four.",
@@ -174,7 +174,10 @@
       "reported_owned_total": 1,
       "notes": "Minimum one reported. About ten estimated. Confirm at least two positional units before buying any.",
       "group": "pet",
-      "estimated_owned_total": 10
+      "estimated_owned_total": 10,
+      "order_review": {
+        "quote_gap": "Recount both positional units. [Metal MTR-06-003-M](https://electropeak.com/towerpro-mg90s-9g-metal-gear-servo) is $1.79 per missing unit. Check case, horn and travel."
+      }
     },
     {
       "id": "imu",
@@ -223,7 +226,10 @@
       "reported_owned_total": 0,
       "notes": "Original user HTML says this is APPROVED as a robot-mounted paw pad and claims about five are already owned. Independent photo audit did not establish exact stock. No purchase before recount and module voltage check. Use WROOM I2C 0x57, not Sense GPIO41/42 PDM mic.",
       "group": "pet",
-      "estimated_owned_total": 5
+      "estimated_owned_total": 5,
+      "order_review": {
+        "quote_gap": "Recount first. [SEN-22-005](https://electropeak.com/max30102-blood-oxygen-wrist-heart-rate-pulse-detection-sensor-module-compatible-with-uno-r3-stm32) is $1.25 but its 3.3 V minimum exceeds the 3.201 V rail minimum. Do not order for this rail."
+      }
     },
     {
       "id": "cliff_obstacle",
@@ -349,7 +355,7 @@
             "sku": null,
             "unit_price_usd": null,
             "qualification_status": "HOLD",
-            "notes": "Exact keyed connector, lead length and gauge rating unresolved; owned under switch_power (no double count)."
+            "notes": "One SSH094 pair priced under switch_power. Check lead length, contact ratings and fit before use."
           },
           {
             "id": "amp_vin_branch_protection",
@@ -462,16 +468,81 @@
     },
     {
       "id": "touch_electrodes",
-      "name": "Copper tape touch electrode and insulating backing set",
-      "per_robot": 1,
+      "name": "CAP1188 electrode leads, 23 cm F/F before trimming, one per zone",
+      "per_robot": 8,
       "reported_owned_total": 0,
-      "notes": "Eight zones per pet, not more controllers",
+      "notes": "Inspect the reported DuPont ribbons first. Count only individual signal leads with verified fit and available length, allocated once. Check foil and backing stock separately. Quote fabrication under assembly.",
       "group": "pet",
       "order_review": {
-        "selection_summary": "Eight zones per pet, not more controllers",
+        "selection_summary": "CS1 through CS8 each need an independent lead. One bag supplies ten before trimming, with two unallocated. Foil and polyimide rolls are separate.",
         "disposition": "subassembly",
+        "qualification_status": "HOLD",
+        "vendor": "DFRobot",
+        "sku": "FIT0030",
+        "product_url": "https://www.dfrobot.com/product-356.html",
+        "spec_sources": [
+          "https://www.dfrobot.com/product-356.html",
+          "https://electropeak.com/cap1188-capacitive-touch-module",
+          "https://www.microchip.com/content/dam/mchp/documents/OTH/ProductDocuments/DataSheets/CAP1188.pdf#page=11",
+          "https://www.microchip.com/content/dam/mchp/documents/OTH/ProductDocuments/DataSheets/CAP1188.pdf#page=14"
+        ],
+        "published_compatibility": "The SEN-25-020 listing describes 0.1-inch headers. FIT0030 female housings fit adjacent 0.1-inch male pins. Retain one housing at the board and trim the foil end to the shortest practical route.",
         "sourcing_blockers": [
-          "Choose the eight electrode dimensions, foil or pad material, insulation and lead lengths for the printed shell."
+          "Verify male pin access on CS1 through CS8, pad geometry, backing coverage, lead route and clearance inside the shell. Quote electrode fabrication, terminations and strain relief under assembly."
+        ],
+        "post_delivery_checks": [
+          "Check pad isolation, continuity, baseline capacitance, individual touches and adjacent-zone crosstalk with the final shell and harness."
+        ],
+        "quote": {
+          "price_basis": "package",
+          "units_per_package": 10,
+          "package_price_usd": "1.80",
+          "listing_identity": {
+            "vendor": "DFRobot",
+            "sku": "FIT0030",
+            "product_url": "https://www.dfrobot.com/product-356.html"
+          },
+          "observed_on": "2026-12-29",
+          "evidence_kind": "manufacturer_listing",
+          "checkout_verified": false
+        },
+        "required_subcomponents": [
+          {
+            "id": "touch_foil",
+            "name": "Conductive adhesive copper foil, 5 mm by 50 ft roll",
+            "quantity_per_unit": 1,
+            "fleet_quantity": 5,
+            "cost_binding": "separate_candidate",
+            "qualification_status": "HOLD",
+            "vendor": "SparkFun",
+            "sku": "PRT-13827",
+            "product_url": "https://www.sparkfun.com/copper-tape-conductive-adhesive-5mm-50ft.html",
+            "quote": {
+              "unit_price_usd": "6.25",
+              "observed_on": "2026-12-29",
+              "evidence_kind": "indexed_seller_listing",
+              "checkout_verified": false
+            }
+          },
+          {
+            "id": "touch_insulation",
+            "name": "Polyimide backing, BEST 12 mm × 33 m × 0.06 mm roll",
+            "quantity_per_unit": 1,
+            "fleet_quantity": 5,
+            "cost_binding": "separate_candidate",
+            "qualification_status": "HOLD",
+            "vendor": "BEST",
+            "sku": "C165257",
+            "product_url": "https://www.lcsc.com/product-detail/C165257.html",
+            "notes": "LCSC C165257, MPN 12mm. Centering one 5 mm strip leaves 3.5 mm per side. Check the actual pad width, tabs, edge coverage and adhesion before cutting.",
+            "quote": {
+              "unit_price_usd": "1.0647",
+              "observed_on": "2026-12-29",
+              "evidence_kind": "indexed_seller_listing",
+              "price_url": "https://www.lcsc.com/category/1731.html",
+              "checkout_verified": false
+            }
+          }
         ]
       }
     },
@@ -525,7 +596,7 @@
         ],
         "published_compatibility": "Interlink identifies the exact MPN as FSR402 short tail with a 12.7 mm active circle. This is the documented FSR402 form factor for the existing jaw pocket and two ADS1115 resistance-divider inputs.",
         "sourcing_blockers": [
-          "Recheck DigiKey 1027-1018-ND and quote the mating two-pin termination for each pad."
+          "Interlink p. 7 specifies solder tabs on 34-00015. Confirm the pad drawing, tab footprint, strain relief and divider assembly for each channel. The housed variant is 34-00018."
         ],
         "post_delivery_checks": [
           "Verify both mounts and tail routing on the fitted parts, then record independent baseline and loaded calibration."
@@ -533,6 +604,7 @@
         "required_subcomponents": [
           {
             "id": "fsr_divider_belly_ain0",
+            "quote_gap": "Quote solder-tab termination, strain relief and a measuring resistor. Calibrate 3.3 V AIN0 separately. Existing bias resistors are allocated.",
             "name": "3.3 V FSR resistance-divider assembly (belly AIN0)",
             "quantity_per_unit": 1,
             "fleet_quantity": 5,
@@ -547,12 +619,13 @@
             "voltage_range_v": "0.0..3.3 (ADS1115 VDD=3.3 V; input must stay <= VDD+0.3 V)",
             "measuring_resistor_ohm": null,
             "measuring_resistor_status": "UNQUALIFIED_HOLD",
-            "termination": "two_pin_mating_breakout_unresolved",
+            "termination": "solder_tab_assembly_unresolved",
             "calibration_qualified": false,
             "qualification_status": "HOLD"
           },
           {
             "id": "fsr_divider_jaw_ain1",
+            "quote_gap": "Quote a second solder-tab termination, strain relief and a jaw measuring resistor. Calibrate 3.3 V AIN1 independently.",
             "name": "3.3 V FSR resistance-divider assembly (jaw AIN1)",
             "quantity_per_unit": 1,
             "fleet_quantity": 5,
@@ -567,7 +640,7 @@
             "voltage_range_v": "0.0..3.3 (ADS1115 VDD=3.3 V; input must stay <= VDD+0.3 V)",
             "measuring_resistor_ohm": null,
             "measuring_resistor_status": "UNQUALIFIED_HOLD",
-            "termination": "two_pin_mating_breakout_unresolved",
+            "termination": "solder_tab_assembly_unresolved",
             "calibration_qualified": false,
             "qualification_status": "HOLD"
           }
@@ -665,7 +738,7 @@
         ],
         "published_compatibility": "TI specifies 4.5\u20135.5 V supply, TTL-compatible input and output enable for the identified buffer. Use the design\u2019s 5 V RGB rail and the 3.3 V GPIO9 signal.",
         "sourcing_blockers": [
-          "Select the SOT-23-5 adapter and record its decoupling and enable wiring in the harness BOM. Current quote must cover the finished buffer assembly."
+          "Verify DBV orientation on BOB-00717, local 100 nF mounting and an OE pull-up to VCC for high impedance during reset. Do not tie a 5 V pull-up to GPIO9. Quote the remaining assembly."
         ],
         "post_delivery_checks": [
           "Verify the assembled adapter pinout, decoupling and output-enable/startup behavior."
@@ -682,8 +755,26 @@
         },
         "required_subcomponents": [
           {
+            "id": "rgb_adapter",
+            "name": "SOT-23-5 adapter for the RGB buffer, bare PCB",
+            "quantity_per_unit": 1,
+            "fleet_quantity": 5,
+            "cost_binding": "separate_candidate",
+            "qualification_status": "HOLD",
+            "vendor": "SparkFun",
+            "sku": "BOB-00717",
+            "product_url": "https://www.sparkfun.com/sparkfun-sot23-to-dip-adapter.html",
+            "quote": {
+              "unit_price_usd": "1.25",
+              "observed_on": "2026-12-29",
+              "evidence_kind": "indexed_seller_listing",
+              "checkout_verified": false
+            }
+          },
+          {
             "id": "rgb_carrier",
-            "name": "SOT-23-5 buffer adapter, decoupling and enable wiring",
+            "quote_gap": "Quote assembly and default-disabled OE control. Adapter and third 100 nF capacitor listed separately.",
+            "name": "RGB buffer mounting and enable wiring",
             "quantity_per_unit": 1,
             "fleet_quantity": 5,
             "cost_binding": "separate_unresolved",
@@ -868,26 +959,29 @@
       "notes": "One rated assembly kit; no high current DuPont wires. Include a rated Schottky diode only in the external 5V feed to XIAO Sense (anode on fused robot boost, cathode on XIAO 5V) so USB flashing cannot backfeed servos. Source reuse: Seeed official XIAO external 5V instructions and MIT cgro00/desk-robot 1N5817 diode plus 470uF local 5V servo bulk. These are reference components, NOT proof this robot's two motor plus two servo supply is adequately sized. Design a local MAX98357A 0.1uF plus 10uF bypass per manufacturer, separately verify diode current and heat, power rail ripple, connector polarity and boost transients.",
       "group": "pet",
       "order_review": {
-        "selection_summary": "One rated assembly kit; no high current DuPont wires. Must include: 1N5817 Schottky (head 5V backfeed block), 470uF >=10V servo bulk cap, MAX98357A 0.1uF + 10uF bypass caps, main power switch, fuse + holder, GPIO35 bumper pull-up resistor, per-profile actuator reset-bias pulldowns, and Kapton insulating backing for touch foil.",
+        "selection_summary": "One rated assembly kit; no high current DuPont wires. Must include: 1N5817 Schottky (head 5V backfeed block), 470uF >=10V servo bulk cap, MAX98357A 0.1uF + 10uF bypass caps, main power switch, fuse + holder, GPIO35 bumper pull-up resistor and per-profile actuator reset-bias pulldowns.",
         "disposition": "subassembly",
         "sourcing_blockers": [
-          "Price switch, fuse, holder, keyed leads, insulating backing and independent fail-low rail cutoff. Check conductor ratings, head diode current and drop, actual external bias and capacitor derating. The 12-piece 10 kOhm line uses the DigiKey 10+ tier."
+          "Price switch, fuse, holder, remaining keyed leads and independent fail-low rail cutoff. Deduct the SSH094 amplifier pair if included. Electrode backing is already counted under touch_electrodes. Check conductor ratings, head diode current and drop, actual external bias and capacitor derating. The 12-piece 10 kOhm line uses the DigiKey 10+ tier."
         ],
         "required_subcomponents": [
           {
             "id": "amp_vin_branch_leads_connector",
-            "name": "MAX98357A VIN branch >=22 AWG leads and keyed connector (from Pololu #4082 5 V rail)",
+            "name": "MAX98357A VIN branch, one keyed mating pair with 20 AWG leads for the shared #4082 rail",
             "quantity_per_unit": 1,
             "fleet_quantity": 5,
-            "cost_binding": "separate_unresolved",
+            "cost_binding": "separate_candidate",
             "linked_role_id": "amp",
-            "vendor": null,
-            "sku": null,
-            "unit_price_usd": null,
+            "vendor": "Superstition Hobbies",
+            "sku": "SSH094",
+            "product_url": "https://superstitionhobbies.com/products/ssh094-jst-2pin-male-female-plug-connector",
+            "quote": {"unit_price_usd": "1.99", "observed_on": "2026-12-29", "evidence_kind": "seller_listing", "checkout_verified": false},
+            "notes": "One set includes both keyed halves with about 10 cm per side. Verify routed length, current rating, crimp, polarity, contact drop, strain relief and fit. Branch protection and capacitor mounting remain separate.",
             "qualification_status": "HOLD"
           },
           {
             "id": "amp_vin_branch_protection",
+            "quote_gap": "Include a coordinated branch fuse or limiter with the power harness.",
             "name": "MAX98357A VIN branch overcurrent protection",
             "quantity_per_unit": 1,
             "fleet_quantity": 5,
@@ -900,6 +994,7 @@
           },
           {
             "id": "amp_local_decoupling",
+            "quote_gap": "Include mounting for the listed 100 nF and 10 uF capacitors with the harness.",
             "name": "Amplifier bypass mounting and layout (capacitors listed separately)",
             "quantity_per_unit": 1,
             "fleet_quantity": 5,
@@ -943,14 +1038,14 @@
             "qualification_status": "HOLD",
             "vendor": "Stackpole",
             "sku": "CF14JT10K0",
-            "product_url": "https://www.digikey.com/en/products/detail/stackpole-electronics-inc/CF14JT10K0/1830374",
-            "quote": {"unit_price_usd": "0.0270", "observed_on": "2026-12-29", "evidence_kind": "indexed_seller_listing", "checkout_verified": false}
+            "product_url": "https://www.digikey.com/en/products/detail/stackpole-electronics-inc/CF14JT10K0/1741265",
+            "quote": {"unit_price_usd": "0.0270", "minimum_priced_units": 10, "observed_on": "2026-12-29", "evidence_kind": "indexed_seller_listing", "checkout_verified": false}
           },
           {
             "id": "bypass_100nf",
-            "name": "100 nF X7R 0805 (one each for amp and timer)",
-            "quantity_per_unit": 2,
-            "fleet_quantity": 10,
+            "name": "100 nF X7R 0805 (one each for amp, timer and RGB buffer)",
+            "quantity_per_unit": 3,
+            "fleet_quantity": 15,
             "cost_binding": "separate_candidate",
             "qualification_status": "HOLD",
             "vendor": "Yageo",
@@ -971,7 +1066,7 @@
             "quote": {"unit_price_usd": "0.26", "observed_on": "2026-12-29", "evidence_kind": "indexed_seller_listing", "checkout_verified": false}
           }
         ],
-        "quote_gap": "Quote wiring, fuse, switch and independent fail-low cutoff"
+        "quote_gap": "Quote remaining wiring, fuse, switch and independent fail-low cutoff. Exclude the listed amplifier lead pair."
       }
     },
     {
@@ -1038,7 +1133,7 @@
     },
     {
       "id": "sht41",
-      "name": "SHT41 humidity and temperature module",
+      "name": "SHT41 opt-in local ambient change, breath interaction on hold",
       "per_robot": 1,
       "reported_owned_total": 0,
       "notes": "Opt-in local temperature and humidity changes; deliberate breath interaction remains an unqualified expansion.",
@@ -1074,7 +1169,7 @@
     },
     {
       "id": "pn532",
-      "name": "PN532 I2C NFC reader module",
+      "name": "Grove PN532, convert UART to four-wire 3.3 V I2C polling on lane 5 at 0x24, no IRQ or reset lead",
       "per_robot": 1,
       "reported_owned_total": 0,
       "notes": "Select genuine 3.3V I2C PN532 breakout at 0x24; WROOM already has bounded read-only Seeed-derived SAM and tag polling. Selected Seeed Grove NFC 113020006 exposes a 4-wire Grove I2C interface (no external IRQ/reset pins); current source polls without controlling reset/IRQ pins through MCP23017. Verify the exact carrier I2C solder-pad/mode straps, startup/reset requirements, I2C readiness and mechanical antenna fit before physical qualification.",
@@ -1092,7 +1187,7 @@
         ],
         "published_compatibility": "Seeed documents 3.3 V operation, selectable I2C and PN532 address 0x24. Its published Arduino example uses the same Seeed I2C protocol family as the WROOM driver. The carrier ships with UART as the documented default.",
         "sourcing_blockers": [
-          "Account for the exact Grove-to-body lead in the harness."
+          "Verify kit contents and terminate the included four-wire lead for SC5/SD5. Include antenna and IPX coax clearance. See wiring.md for the revision checks."
         ],
         "post_delivery_checks": [
           "Set I2C mode for the delivered revision and verify startup, tag polling, antenna fit and coexistence with MCP dock sampling."
@@ -1253,7 +1348,7 @@
         "disposition": "selected",
         "vendor": "Vishay",
         "sku": "TSOP38438",
-        "product_url": "https://www.lcsc.com/product-detail/C145271.html",
+        "product_url": "https://www.digikey.com/en/products/detail/vishay-semiconductor-opto-division/TSOP38438/4073478",
         "spec_sources": [
           "https://www.digikey.com/en/products/detail/vishay-semiconductor-opto-division/TSOP38438/4073478",
           "https://www.vishay.com/docs/82491/tsop382.pdf",
@@ -1267,14 +1362,13 @@
           "Verify the fitted baffle geometry, burst recognition, ambient light rejection and loss of either cue."
         ],
         "quote": {
-          "unit_price_usd": "1.2734",
+          "unit_price_usd": "0.84",
           "observed_on": "2026-12-29",
-          "availability": "LCSC C145271 indexed first price tier, bare part only.",
+          "availability": "DigiKey TSOP38438-ND indexed one-piece tier. Confirm stock at checkout.",
           "evidence_kind": "indexed_seller_listing",
           "checkout_verified": false,
           "minimum_order_units": 1,
-          "order_increment": 1,
-          "price_url": "https://www.lcsc.com/product-image/C145271.html"
+          "order_increment": 1
         }
       }
     },
@@ -1283,27 +1377,27 @@
       "name": "Independent powered 38 kHz classic NEC dock beacon controller and programmable board",
       "per_robot": 1,
       "reported_owned_total": 0,
-      "notes": "One per dock, not a second robot MCU. Source reuse candidate: Arduino-IRremote MIT sendNEC on supported AVR, or design adaptation of Apache-2.0 OOMWOO CH32V003 dock PCB. OOMWOO's 20V 4S power and contact switching CANNOT be reused for this robot's 1S/5V charger. Source-reused Arduino Nano ATmega328P BENCH emitter now exists at code/firmware/dock (Arduino-IRremote 4.7.1). Exact final compact controller, flashing/debug provision, physical carrier and optical/thermal behavior remain unqualified; no production SKU.",
+      "notes": "Use the pinned Arduino-IRremote implementation in code/firmware/dock. The beacon provides direction only. Keep 5 V dock contact gating electrically independent.",
       "group": "dock",
       "order_review": {
-        "selection_summary": "Selected classic Arduino Nano ATmega328P 5V; exact reference SKU A000005 for one dock.",
+        "selection_summary": "Nano V3.0, ATmega328P, 5 V, 16 MHz, CH340G and USB-C. One per dock.",
         "disposition": "selected",
-        "vendor": "Arduino",
-        "sku": "A000005",
-        "product_url": "https://store-usa.arduino.cc/products/arduino-nano",
+        "vendor": "Quality RC Parts",
+        "sku": "QRC-0673",
+        "product_url": "https://qualityrcparts.com/product/nano-v3-0-development-board-atmega328p-ch340g-usb-c-5v-16mhz-for-arduino-ide-single/",
         "spec_sources": [
-          "https://store-usa.arduino.cc/products/arduino-nano"
+          "https://qualityrcparts.com/product/nano-v3-0-development-board-atmega328p-ch340g-usb-c-5v-16mhz-for-arduino-ide-single/"
         ],
-        "published_compatibility": "Official classic Nano is 5V AVR/ATmega328, 16MHz, Mini-B USB; matches existing classic Nano dock firmware target.",
+        "published_compatibility": "Matches the nanoatmega328 clock, MCU and logic supply. Use D3 for both independent emitter drivers. Solder the included headers. Share the station data cable for programming with dock power disconnected.",
         "quote": {
-          "unit_price_usd": "25.70",
+          "unit_price_usd": "8.49",
           "observed_on": "2026-12-29",
-          "availability": "Arduino US store shows regular price and Add to cart. Previous sale expired.",
-          "evidence_kind": "manufacturer_listing",
+          "availability": "15 listed, single board. Confirm sale price and freight.",
+          "evidence_kind": "seller_listing",
           "checkout_verified": false
         },
         "post_delivery_checks": [
-          "Inspect classic ATmega328P board, upload pinned dock firmware and measure 38kHz timing and duty."
+          "Check board marking, bootloader, cable, USB isolation, 38 kHz carrier, NEC timing and duty before fitting."
         ]
       }
     },
@@ -1356,7 +1450,60 @@
         "sourcing_blockers": [
           "Choose recessed unpowered contacts (non-magnetic spring contacts preferred; if magnetic pogo, require recessed shroud, independent hardware default-OFF interlock, and measured breakaway force below 28BYJ-48 stepper traction), two NC seat switches, and current-limited input harness."
         ],
-        "quote_gap": "Quote spring contacts, two NC seat switches and default-off interlock"
+        "quote_gap": "Price carrier, shrouds, keying, independent seat validation and normally off current-limited interlock. Verify target overlap, travel, seating force and contact drop.",
+        "required_subcomponents": [
+          {
+            "id": "dock_seat_switches",
+            "name": "Two independent NC seat inputs, separate from both bumpers",
+            "quantity_per_unit": 2,
+            "fleet_quantity": 10,
+            "cost_binding": "separate_candidate",
+            "qualification_status": "HOLD",
+            "vendor": "Aratas",
+            "sku": "D2F-01L3",
+            "product_url": "https://www.digikey.com/en/products/detail/aratas-formerly-omron-components/D2F-01L3/368448",
+            "quote": {
+              "unit_price_usd": "2.35",
+              "observed_on": "2026-12-29",
+              "evidence_kind": "indexed_seller_listing",
+              "checkout_verified": false
+            }
+          },
+          {
+            "id": "dock_spring_contacts",
+            "name": "Recessed input and return spring pins, 2 A each, 60 gf at mid travel",
+            "quantity_per_unit": 2,
+            "fleet_quantity": 10,
+            "cost_binding": "separate_candidate",
+            "qualification_status": "HOLD",
+            "vendor": "Mill-Max",
+            "sku": "0906-3-15-20-75-14-11-0",
+            "product_url": "https://www.digikey.com/en/products/detail/mill-max-manufacturing-corp/0906-3-15-20-75-14-11-0/1147051",
+            "quote": {
+              "unit_price_usd": "0.90",
+              "observed_on": "2026-12-29",
+              "evidence_kind": "indexed_seller_listing",
+              "checkout_verified": false
+            }
+          },
+          {
+            "id": "dock_contact_targets",
+            "name": "Robot-side SMT contact targets, 0.093 inch diameter",
+            "quantity_per_unit": 2,
+            "fleet_quantity": 10,
+            "cost_binding": "separate_candidate",
+            "qualification_status": "HOLD",
+            "vendor": "Mill-Max",
+            "sku": "1593-2-57-15-00-00-03-0",
+            "product_url": "https://www.digikey.com/en/products/detail/mill-max-manufacturing-corp/1593-2-57-15-00-00-03-0/12323677",
+            "quote": {
+              "unit_price_usd": "0.67",
+              "observed_on": "2026-12-29",
+              "evidence_kind": "indexed_seller_listing",
+              "checkout_verified": false
+            }
+          }
+        ]
       }
     },
     {
@@ -1367,6 +1514,7 @@
       "notes": "Physical autonomous docking unqualified; separately mounted dock per pet",
       "group": "dock",
       "order_review": {
+        "quote_gap": "Quote cradle, optical baffles, marker and retention hardware with the prints.",
         "selection_summary": "Physical autonomous docking unqualified; separately mounted dock per pet",
         "disposition": "subassembly",
         "sourcing_blockers": [
@@ -1382,6 +1530,7 @@
       "notes": "Parent assembly includes reported filament, printed chassis/head/gripper, two physical wheel-encoder brackets or qualified integrated mounts, magnet fixtures, optic and camera alignment, each pet's dock fit fixtures, fasteners/inserts/insulated cables and proper rated power connectors. These passive parts are owned here and MUST NOT be charged again as linked encoder purchases. Exact printed mass, actual mount, revision, pack fit and delivered consumables remain unresolved.",
       "group": "pet",
       "order_review": {
+        "quote_gap": "Slice the chassis, head, gripper and both brackets. Quote hardware, filament and harness net of stock. Include fabrication, termination and strain relief for eight touch pads. Exclude the listed leads and tapes.",
         "selection_summary": "Parent assembly includes reported filament, printed chassis/head/gripper, two physical wheel-encoder brackets or qualified integrated mounts, magnet fixtures, optic and camera alignment, each pet's dock fit fixtures, fasteners/inserts/insulated cables and proper rated power connectors. These passive parts are owned here and MUST NOT be charged again as linked encoder purchases. Exact printed mass, actual mount, revision, pack fit and delivered consumables remain unresolved.",
         "disposition": "subassembly",
         "sourcing_blockers": [
@@ -1633,7 +1782,7 @@
             }
           ],
           "firmware": "implemented_mcp23017_dock_gpio_and_pn532_read_only_unverified",
-          "note": "PN532 7-bit 0x24 read only bounded status polling now sourced in WROOM. Confirm 3.3V breakout, actual I2C timing and whether reset or IRQ pins need wiring before declaring function qualified"
+          "note": "WROOM polls 0x24 over four wires (3.3 V, GND, SC5, SD5). No IRQ or reset required or wired. Review any future extra signals separately. Verify conversion, timing and coexistence with MCP23017."
         },
         {
           "channel": 6,
@@ -1842,6 +1991,7 @@
       "name": "BQ24075 power path with real TS input and no duplicate gauge",
       "disposition": "unresolved",
       "order_review": {
+        "quote_gap": "Quote the carrier with pack TS, CHG and PGOOD, thermal review and input limiting. Include both 3.3 V status pull-ups unless already fitted. The 20 bias resistors in the comparison are allocated elsewhere.",
         "selection_summary": "BQ24075 selected at IC level with a pack-mounted Semitec 103AT-2 on TS. Use only the separate MAX17048 gauge. Exact compact carrier unresolved.",
         "disposition": "exact_carrier_required",
         "cost_binding": "additional_component",
@@ -1899,6 +2049,7 @@
       "name": "Protected 1S pack with connected NTC",
       "disposition": "unresolved",
       "order_review": {
+        "quote_gap": "Quote a protected 4.2 V 1S pouch, bonded 103AT-2 with keyed temperature lead and mating termination, and rated keyed 22 AWG or thicker power leads. Require a finished drawing within 86 x 35 x 14 mm, >=5 A continuous PCM and matching cell limits.",
         "selection_summary": "Protected 1S flat pouch pack (<=86 x 35 x 14 mm CAD envelope, >=5 A continuous PCM, >=22 AWG rated connector) with real Semitec 103AT-2 NTC (10 kOhm @ 25 C, B25/85 = 3435 K per Semitec AT series). Cylindrical 18650 (dia 18.2 mm, ~21-22 mm w/ holder) does NOT fit the 14 mm tray without deepening tray to >=22 mm + >=5 A PCM + Kapton-strapped 103AT-2 NTC.",
         "disposition": "exact_carrier_required",
         "cost_binding": "additional_component",
@@ -1959,6 +2110,7 @@
           },
           {
             "id": "dock_p1j_dc_harness",
+            "quote_gap": "Quote inlet mounting, leads and strain relief. Check insertion and polarity. Adapter, jack and cord are listed.",
             "name": "DC harness, strain relief and inlet mounting (jack listed separately)",
             "quantity_per_unit": 1,
             "fleet_quantity": 5,
@@ -2029,6 +2181,7 @@
         "required_subcomponents": [
           {
             "id": "emitter_carrier",
+            "quote_gap": "Two sets of gate, pulldown and LED resistors with carrier and connectors. Include both receiver bias circuits on the robot harness.",
             "name": "Driver carrier, gate resistor, pulldown, LED current limiting and connector",
             "quantity_per_unit": 2,
             "fleet_quantity": 10,
@@ -2079,6 +2232,7 @@
           },
           {
             "id": "room_power_branch_parts",
+            "quote_gap": "Price radar wiring on a separate >200 mA VBUS branch, terminals and bypass parts. Verify USB and LDO thermal budget.",
             "name": "Room station power branch decoupling, terminals and >200 mA 5 V VBUS wiring for LD2410C",
             "quantity_per_unit": 1,
             "fleet_quantity": 1,
@@ -2090,19 +2244,20 @@
           },
           {
             "id": "room_usb_c_data_cable",
-            "name": "Data-capable USB-C cable (not charge-only)",
+            "name": "1 m USB-C to USB-C data cable for the station (check spares first)",
             "quantity_per_unit": 1,
             "fleet_quantity": 1,
             "cost_binding": "separate_candidate",
-            "vendor": "SparkFun",
-            "sku": "CAB-16905",
+            "vendor": "Amphenol",
+            "sku": "10165794-Z0100YBLF",
             "qualification_status": "HOLD",
-            "product_url": "https://www.sparkfun.com/usb-2-0-type-c-cable-1-meter.html",
+            "product_url": "https://www.digikey.com/en/products/detail/amphenol-icc-fci/10165794-Z0100YBLF/22527932",
             "notes": "1 m USB-C to USB-C USB 2.0 data cable. Inspect existing stock first. Confirm host current, connector and voltage drop.",
-            "quote": {"unit_price_usd": "6.50", "observed_on": "2026-12-29", "availability": "Listed for one, checkout and delivery unverified.", "evidence_kind": "indexed_seller_listing", "checkout_verified": false}
+            "quote": {"unit_price_usd": "4.67", "observed_on": "2026-12-29", "availability": "Single cable. Recheck tariffs and delivered price.", "evidence_kind": "indexed_seller_listing", "checkout_verified": false}
           },
           {
             "id": "room_ventilated_enclosure",
+            "quote_gap": "Slice vented case with robot prints. Check sensor airflow and temperature bias.",
             "name": "Ventilated stationary USB enclosure",
             "quantity_per_unit": 1,
             "fleet_quantity": 1,
@@ -2159,29 +2314,27 @@
       "name": "Shared station BME688",
       "disposition": "unresolved",
       "order_review": {
-        "selection_summary": "Selected Waveshare BME688 Environmental Sensor SKU24244; explicitly select BME688 rather than cheaper BME680.",
+        "selection_summary": "7Semi BME688 nano breakout, 3.3 V Qwiic. Keep the raw gas resistance channel.",
         "disposition": "selected",
         "cost_binding": "parent",
-        "vendor": "Waveshare",
-        "sku": "24244",
-        "product_url": "https://www.waveshare.com/bme68x-environmental-sensor.htm?sku=24244",
+        "vendor": "7Semi",
+        "sku": "ES-12170",
+        "product_url": "https://7semi.com/bme688-environmental-sensor-nano-breakout-qwiic/",
         "spec_sources": [
-          "https://www.waveshare.com/bme68x-environmental-sensor.htm?sku=24244"
+          "https://7semi.com/bme688-environmental-sensor-nano-breakout-qwiic/",
+          "https://www.bosch-sensortec.com/media/boschsensortec/downloads/datasheets/bst-bme688-ds000.pdf"
         ],
-        "published_compatibility": "Manufacturer listing specifies 3.3V/5V power, onboard logic translation and default I2C. Account for gas heater peaks.",
-        "sourcing_blockers": [
-          "Explicitly select the BME688 SKU 24244 option (not BME680) and confirm destination shipping and checkout quantity."
-        ],
+        "published_compatibility": "Fixed address 0x76 matches kBmeAlternate. The station verifies the BME688 variant and uses the separate 3.3 V rail shared with SCD40 at 0x62.",
+        "quote": {
+          "unit_price_usd": "14.86",
+          "observed_on": "2026-12-29",
+          "checkout_verified": false,
+          "availability": "36 listed. Confirm the Qwiic lead and delivery cost.",
+          "evidence_kind": "manufacturer_listing"
+        },
         "post_delivery_checks": [
           "Confirm SKU/PCB, address/pullups and heater peaks; calibrate ambient offsets, report VOC resistance without claiming calibrated gas identification."
-        ],
-        "quote": {
-          "unit_price_usd": "21.99",
-          "observed_on": "2026-12-29",
-          "availability": "Indexed US-dollar listing. Recheck stock, revision and destination.",
-          "evidence_kind": "indexed_seller_listing",
-          "checkout_verified": false
-        }
+        ]
       }
     },
     {
@@ -2289,17 +2442,191 @@
   ],
   "order_review": {
     "reviewed_on": "2026-12-29",
+    "design_materials": {
+      "KeepPower P1830R": {
+        "url": "https://illumn.com/batteries/18650/18650-keeppower-3000mah-samsung-inr18650-30q-protected-high-discharge-button-top.html",
+        "orders": 1,
+        "usd": "9.99",
+        "use": "Protected cylinder, requires a deeper shell and a qualified holder"
+      },
+      "103AT-2": {
+        "url": "https://www.digikey.com/en/products/detail/semitec-usa-corp/103AT-2/16579059",
+        "orders": 1,
+        "usd": "0.68",
+        "use": "Require bonded assembly and a separate keyed TS lead and termination. The two XT30U contacts are power only."
+      },
+      "BQ24075RGTR": {
+        "url": "https://www.lcsc.com/product-image/C15464.html",
+        "orders": 1,
+        "usd": "1.029",
+        "use": "Logic power path IC only, carrier and TS circuit required"
+      },
+      "TMP390A2DRLR": {
+        "url": "https://www.digikey.com/en/products/detail/texas-instruments/TMP390A2DRLR/10434748",
+        "orders": 1,
+        "usd": "0.86",
+        "use": "Independent temperature cutout IC, no passives or fail-safe circuit included"
+      },
+      "Pololu 4012": {
+        "url": "https://www.pololu.com/product/4012",
+        "orders": 1,
+        "usd": "9.95",
+        "use": "Dedicated actuator boost, external isolation required"
+      },
+      "TPS259470LRPWR": {
+        "url": "https://www.digikey.com/en/products/detail/texas-instruments/TPS259470LRPWR/14124014",
+        "orders": 1,
+        "usd": "1.72",
+        "use": "Actuator branch protection IC only"
+      },
+      "XT30U-F": {
+        "url": "https://www.lcsc.com/product-image/C99102.html",
+        "orders": 5,
+        "usd": "0.2081",
+        "use": "Pack side, five-piece minimum"
+      },
+      "XT30U-M": {
+        "url": "https://www.lcsc.com/product-image/C99101.html",
+        "orders": 5,
+        "usd": "0.231",
+        "use": "Controller side, five-piece minimum"
+      },
+      "CAB-01-088-18AWG": {
+        "url": "https://electropeak.com/18awg-sillicone-wire-0-5m-black-0-5m-red",
+        "orders": 1,
+        "usd": "0.45",
+        "use": "Power pair, 0.5 m each color"
+      },
+      "INA226AIDGSR": {
+        "url": "https://www.digikey.com/en/products/detail/texas-instruments/INA226AIDGSR/2687236",
+        "orders": 1,
+        "usd": "3.19",
+        "use": "Cut tape, IC only. Use the listed 5 m\u03a9 shunt once on a rated carrier"
+      },
+      "ELC-10-009": {
+        "url": "https://electropeak.com/double-sided-universal-board-3x7cm",
+        "orders": 5,
+        "usd": "0.24",
+        "use": "Five signal boards shared by IR, station and accessories"
+      },
+      "ELC-09-024": {
+        "url": "https://electropeak.com/catalog/product/view/id/6970/s/sot23-3-to-dip-3-pin-adapter-breakout-board/category/241/",
+        "orders": 50,
+        "usd": "0.02",
+        "use": "SOT-23 adapters, minimum lot shared by dock and accessories"
+      },
+      "Pololu 2491": {
+        "url": "https://www.pololu.com/product/2491/specs",
+        "orders": 1,
+        "usd": "3.55",
+        "use": "Four terminals for two emitters, radar and regulator"
+      },
+      "CAB-01-088-20AWG": {
+        "url": "https://electropeak.com/20awg-sillicone-wire-0-5m-black-0-5m-red",
+        "orders": 1,
+        "usd": "0.27",
+        "use": "0.5 m each color for dock, emitters and station. Check cut lengths"
+      },
+      "FIT0343": {
+        "url": "https://www.dfrobot.com/product-1026.html",
+        "orders": 1,
+        "usd": "0.60",
+        "use": "50 cable ties. Separate strain retention required"
+      },
+      "CF14JT1K00": {
+        "url": "https://www.digikey.com/en/products/detail/stackpole-electronics-inc/CF14JT1K00/1741314",
+        "orders": 2,
+        "usd": "0.10",
+        "use": "Two IR gates"
+      },
+      "CF14JT220R": {
+        "orders": 10,
+        "usd": "0.027",
+        "use": "Haptic, IR emitter and receiver circuits",
+        "additional_units": 4,
+        "replaces": "gate_r"
+      },
+      "CF14JT10K0": {
+        "orders": 20,
+        "usd": "0.027",
+        "use": "Twelve existing biases, four IR and four RGB",
+        "additional_units": 8,
+        "replaces": "bias_10k"
+      },
+      "CC0805KRX7R9BB104": {
+        "url": "https://www.lcsc.com/product-image/C49678.html",
+        "orders": 50,
+        "usd": "0.0166",
+        "use": "LCSC C49678 lot for existing bypasses, both receivers and radar",
+        "additional_units": 3,
+        "replaces": "bypass_100nf"
+      },
+      "PRT-17912": {
+        "url": "https://www.sparkfun.com/flexible-qwiic-cable-breadboard-jumper-4-pin.html",
+        "orders": 1,
+        "usd": "1.95",
+        "use": "BME688 lead if absent from kit"
+      },
+      "MFR-25FTE52-47K": {
+        "url": "https://www.digikey.com/en/products/detail/yageo/MFR-25FTE52-47K/9140226",
+        "orders": 2,
+        "usd": "0.10",
+        "use": "One test divider per belly and jaw channel. Check contact area"
+      },
+      "MCP1700-3002E/TO": {
+        "url": "https://www.digikey.com/en/products/detail/microchip-technology/MCP1700-3002E-TO/651116",
+        "orders": 1,
+        "usd": "0.50",
+        "use": "Haptic 3 V supply, check stall load and heat"
+      },
+      "CL31B106KOHNNNE": {
+        "orders": 3,
+        "usd": "0.26",
+        "use": "Amplifier plus regulator input and output",
+        "additional_units": 2,
+        "replaces": "amp_10uf"
+      },
+      "1551V4WH": {
+        "url": "https://www.digikey.com/en/products/detail/hammond-manufacturing/1551V4WH/9991609",
+        "orders": 1,
+        "usd": "3.62",
+        "use": "Vented case only. Requires board adapter, mounting hardware and RF review"
+      }
+    },
+    "comparison_offers": {
+      "fsr": {
+        "vendor": "RobotShop",
+        "sku": "34-00015",
+        "product_url": "https://www.robotshop.com/products/interlink-electronics-circular-fsr-short-34-00015",
+        "quote": {
+          "unit_price_usd": "7.30",
+          "observed_on": "2026-12-30",
+          "checkout_verified": false
+        },
+        "checks": "Same 34-00015 solder tabs. Switch only if the extra delivered charges are below the saving."
+      },
+      "dock_ir_beacon_controller": {
+        "vendor": "ElectroPeak",
+        "sku": "ARD-01-052",
+        "product_url": "https://electropeak.com/nano-ch340g-arduino-usb-type-c-interface",
+        "quote": {
+          "unit_price_usd": "2.15",
+          "observed_on": "2026-12-30",
+          "checkout_verified": false
+        },
+        "checks": "The USB-C listing identifies ATmega328P and CH340G but omits clock and logic voltage. Verify 16 MHz and 5 V before substitution."
+      }
+    },
     "scope": "one_robot_one_dock_one_shared_station",
     "selected_motor_variant": "stepper",
     "fuel_gauge_count": 1,
-    "budget_change_approved": true,
-    "purpose": "User-selected ordering design with approved $300.00 first-unit cap. Published specifications and listing quotes support order review before delivery/calibration; metadata is not a physical receipt, inspected stock, checkout, payment or complete-robot purchase approval.",
+    "purpose": "Use the flexible delivered target for one complete unit. Prefer widely supported compatible parts and the lowest delivered cost. Explain any premium while preserving required features. Published specifications and listing quotes support order review before delivery/calibration; metadata is not a physical receipt, inspected stock, checkout, payment or complete-robot purchase approval.",
     "post_delivery_checks": [
       "Inspect actual received quantity, PCB revision, polarity and connector pinout before applying power.",
       "Complete existing isolated rail, thermal, charging, stall-cutoff and loaded motion acceptance before their applicable physical release.",
       "Calibrate range/cliff surfaces, encoders, grip, touch, soil dry/wet points, room sensor offsets and dock optics after delivery."
     ],
-    "delivered_cap_usd": "300.00",
+    "delivered_target_usd": "300.00",
     "inventory_source": "https://github.com/hungngodev/desk-robot-remix/blob/7323a2e477a59699e3b51a78c74e65644c2b40bc/docs/hardware/fleet-inventory.json"
   }
 }

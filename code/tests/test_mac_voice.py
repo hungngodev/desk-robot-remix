@@ -14,6 +14,7 @@ import desk_robot.memory as memory_module
 import httpx
 import pytest
 from desk_robot.api import create_app
+from desk_robot.brain_arbiter import PRIORITY_INITIATIVE
 from desk_robot.mac_voice import MacVoice, _device_session, build_helper
 from test_memory_tombstone_budget import read_fence
 from test_phase2_virtual_pet import _hold_permission_writer, _wait_for_permission_writes
@@ -31,9 +32,11 @@ def test_native_pcm_and_muted_session():
     assert json.loads(result.stdout) == {"event": "mic", "epoch": 7, "status": "muted"}
 
 
-@pytest.mark.parametrize("tabs", [0, 2])
-async def test_single_audio_owner_survives_tab_and_turn_changes(tmp_path, monkeypatch, tabs):
-    _set_env_tokens(monkeypatch)
+@pytest.mark.parametrize("tabs, retire", [(0, None), (2, None), (0, "forget"), (0, "stop")])
+async def test_single_audio_owner_survives_tab_and_turn_changes(
+    tmp_path, monkeypatch, tabs, retire,
+):
+    token, _ = _set_env_tokens(monkeypatch)
     settings = _make_settings(tmp_path)
     settings.pet_autostart_enabled = False
     app = create_app(settings)
@@ -57,7 +60,7 @@ async def test_single_audio_owner_survives_tab_and_turn_changes(tmp_path, monkey
         payload = json.loads(request.content)
         if request.url.path == "/api/chat":
             context = json.loads(payload["messages"][-1]["content"])
-            requests.append(context["text"])
+            requests.append((context["text"], context.get("active_target")))
             return httpx.Response(200, json={"message": {"content": json.dumps({
                 "action": "speak", "text": "Hello there.", "active_target": "keys",
             })}})
@@ -112,6 +115,25 @@ async def test_single_audio_owner_survives_tab_and_turn_changes(tmp_path, monkey
             await event("onset", 2)
             assert out[-1] == {"op": "stop", "id": first["id"]}
             assert not speaker.last_playback_confirmed_for(rid)
+            if retire:
+                state = rt.pet.turn_states[rid]
+                subject = state.pending_target_reference
+                assert subject is not None and subject.text == "keys"
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app), base_url="http://127.0.0.1",
+                    headers={"Authorization": f"Bearer {token}"},
+                ) as operator:
+                    if retire == "forget":
+                        response = await operator.post(
+                            f"/v1/pet/{rid}/forget", json={"event_ids": [subject.source_event_id]},
+                        )
+                    else:
+                        response = await operator.post(f"/v1/robots/{rid}/stop")
+                    response.raise_for_status()
+                assert state.pending_target is None
+                if retire == "stop":
+                    assert state.active_target is None
+                    return
             await event("words", 2, text="Actually the red ones.")
             second = await asyncio.wait_for(played.get(), 2)
             assert second["id"] != first["id"]
@@ -121,7 +143,10 @@ async def test_single_audio_owner_survives_tab_and_turn_changes(tmp_path, monkey
             await asyncio.wait_for(voice.turn, 2)
             assert speaker.last_playback_confirmed_for(rid)
             assert len(speaker.spoken) == 1
-            assert requests == ["Where are my keys?", "Actually the red ones."]
+            assert requests == [
+                ("Where are my keys?", None),
+                ("Actually the red ones.", None if retire else "keys"),
+            ]
             assert not settings.robots[0].motion_enabled
         finally:
             await voice.close()
@@ -740,7 +765,13 @@ sys.stdin.read()
             assert rt.pet.turn_states["robot-01"].try_advance(priority=3) is not None
 
 
-async def test_mac_stop_and_timed_quiet_work_while_model_is_down(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("command", "partial"), [
+    ("Pip, stop!", False), ("Please stop.", True), ("Dừng lại.", False),
+    ("Pip dừng lại!", True), ("Pip, DU\u031b\u0300NG LA\u0323I!", True),
+])
+async def test_mac_stop_and_timed_quiet_work_while_model_is_down(
+    tmp_path, monkeypatch, command, partial,
+):
     _set_env_tokens(monkeypatch)
     settings = _make_settings(tmp_path)
     settings.pet_autostart_enabled = False
@@ -756,9 +787,18 @@ async def test_mac_stop_and_timed_quiet_work_while_model_is_down(tmp_path, monke
         monkeypatch.setattr(rt.conversation.chat, "decide", decide)
         try:
             await voice.event(dict(event="mic", status="listening", epoch=epoch))
-            for phrase, words in enumerate(["Pip, stop!", "Be quiet for five minutes."], 1):
-                await voice.event(dict(event="onset", epoch=epoch, phrase=phrase))
-                await voice.event(dict(event="words", epoch=epoch, phrase=phrase, text=words))
+            await voice.event(dict(event="onset", epoch=epoch, phrase=1))
+            for other in ("dùng lại", "Pip, đừng lại", "can you say stop"):
+                await voice.event(dict(event="partial", epoch=epoch, phrase=1, text=other))
+            stop.assert_not_awaited()
+            if partial:
+                await voice.event(dict(event="partial", epoch=epoch, phrase=1, text=command))
+                stop.assert_awaited_once_with(rid, quiet=False, explicit_recovery=False)
+            await voice.event(dict(event="words", epoch=epoch, phrase=1, text=command))
+            await voice.event(dict(event="onset", epoch=epoch, phrase=2))
+            await voice.event(dict(
+                event="words", epoch=epoch, phrase=2, text="Be quiet for five minutes.",
+            ))
             await asyncio.wait_for(voice.turn, 2)
             stop.assert_awaited_once_with(rid, quiet=False, explicit_recovery=False)
             assert rt.conversation.timed_quiet_active(rid)
@@ -1371,3 +1411,355 @@ async def test_motion_off_stops_existing_virtual_job_and_expires_permit(tmp_path
             assert len(rt.coordinator.jobs) == 1
         finally:
             release.set()
+
+
+def _silent_clip(speaker, monkeypatch):
+    data = BytesIO()
+    with wave.open(data, "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", ""))
+        wav.writeframes(bytes(1600))
+    monkeypatch.setattr(speaker, "synthesize", AsyncMock(return_value=data.getvalue()))
+
+
+@asynccontextmanager
+async def _voice_replay(tmp_path, monkeypatch, model, release):
+    _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    app = create_app(settings)
+    outputs, clips = [], asyncio.Queue()
+
+    def send(command):
+        outputs.append(command)
+        if command["op"] == "play":
+            clips.put_nowait(command["id"])
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.MockTransport(model)) as provider,
+    ):
+        rt = app.state.runtime
+        rt.conversation.chat.client = provider
+        _silent_clip(rt.conversation.speaker, monkeypatch)
+        voice = MacVoice(rt, send)
+        voice.attach()
+
+        async def emit(kind, phrase, **data):
+            await voice.event(dict(event=kind, epoch=outputs[0]["epoch"], phrase=phrase, **data))
+
+        try:
+            await emit("mic", 0, status="listening")
+            yield rt, voice, emit, clips, outputs
+        finally:
+            release.set()
+            await voice.close()
+
+
+@pytest.mark.parametrize("hidden", [False, True])
+async def test_mac_interruption_retires_a_pending_survey_save(tmp_path, monkeypatch, hidden):
+    ready, release, returned = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    evidence = []
+
+    async def model(request):
+        messages = json.loads(request.content)["messages"]
+        context = json.loads(messages[1]["content"])
+        private = context["role"] == "initiative"
+        if messages[-1]["role"] == "user":
+            args = {"view": "virtual_desk"} if private else {"focus": "red keys"}
+            return httpx.Response(200, json={"message": {"tool_calls": [
+                {"id": "desk", "function": {"name": "look", "arguments": args}},
+            ]}})
+        sighting = messages[-1]["content"]
+        if not private:
+            evidence.append(sighting)
+            text = "Red key in view." if "red key." in sighting else "No red key in view."
+            return httpx.Response(200, json={"message": {"content": text}})
+        assert "red key" in json.loads(sighting)["selectable_labels"]
+        ready.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            await release.wait()
+        returned.set()
+        return httpx.Response(200, json={"message": {"tool_calls": [
+            {"function": {"name": "idea", "arguments": {
+                "op": "promote_project", "title": "Key game",
+                "look_call_id": "desk", "observed_label": "red key",
+            }}},
+        ]}})
+
+    async with _voice_replay(tmp_path, monkeypatch, model, release) as (rt, voice, emit, clips, _):
+        rid = voice.rid
+        rt.pet.states[rid].enabled = True
+        rt.pet.set_voice_monitor_ready(True)
+        await rt.pet._reconsider_activity()
+        pending = rt.pet._speech_tasks[rid]
+        await asyncio.wait_for(ready.wait(), 5)
+        await emit("onset", 1, text="Pip")
+        if hidden:
+            rt.world_for(rid).set_occluded("red keys", True)
+        await emit("words", 1, text="Pip, can you see the red keys?")
+        current = await asyncio.wait_for(clips.get(), 5)
+        assert not returned.is_set()
+        release.set()
+        await asyncio.gather(pending, return_exceptions=True)
+        assert pending.cancelled() or pending.exception() is None
+        await emit("ended", 1, id=current, played=True)
+        await asyncio.wait_for(voice.turn, 5)
+        assert returned.is_set() and len(evidence) == 1
+        assert ("No matching items" in evidence[0]) == hidden
+        assert ("red key." in evidence[0]) != hidden
+        assert rt.conversation.speaker.last_playback_confirmed_for(rid) and clips.empty()
+        assert not rt.memory.list_projects(rid)
+        assert not rt.coordinator.has_motion_authority(rid)
+
+
+@pytest.mark.parametrize("hidden", [True, False])
+async def test_mac_correction_outlives_earlier_audio_and_visual_results(
+    tmp_path, monkeypatch, hidden,
+):
+    captured, release, returned = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    turns, answers, views = [], [], []
+    followup = "Can you see them now?"
+    histories = []
+
+    def planner(request):
+        messages = json.loads(request.content)["messages"]
+        last = messages[-1]
+        if last["role"] == "user":
+            turn = json.loads(last["content"])
+            turns.append((turn["text"], turn.get("active_target")))
+            if turn["text"] != "Hello Pip":
+                if turn["text"] == followup:
+                    histories.append(turn["prior_dialogue"])
+                    args = {}
+                else:
+                    focus = "keys" if turn["text"] == "Where are my keys?" else "red keys"
+                    args = {"focus": focus}
+                return httpx.Response(200, json={"message": {"content": "", "tool_calls": [{
+                    "function": {"name": "look", "arguments": args},
+                }]}})
+            text = "Hello, how are you?"
+        else:
+            assert last["role"] == "tool" and last["tool_name"] == "look"
+            answers.append(last["content"])
+            text = "Red key in view." if "red key." in last["content"] else "No red key in view."
+        return httpx.Response(200, json={"message": {"content": text}})
+
+    async with _voice_replay(tmp_path, monkeypatch, planner, release) as replay:
+        rt, voice, emit, clips, outputs = replay
+        rid, speaker = voice.rid, rt.conversation.speaker
+        vision = rt.coordinator.vision
+        detect = vision.detect
+
+        async def slow_first_frame(jpeg, label):
+            matches = await detect(jpeg, label)
+            views.append((label, [m.observed_label for m in matches]))
+            if len(views) == 1:
+                captured.set()
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    # A dispatched inference can finish even after its consumer cancels.
+                    await release.wait()
+                returned.set()
+            return matches
+
+        monkeypatch.setattr(vision, "detect", slow_first_frame)
+        await emit("onset", 1)
+        await emit("words", 1, text="Hello Pip")
+        old = await asyncio.wait_for(clips.get(), 3)
+        await emit("onset", 2, text="Where")
+        assert outputs[-1] == {"op": "stop", "id": old}
+        await emit("words", 2, text="Where are my keys?")
+        lookup = voice.turn
+        await asyncio.wait_for(captured.wait(), 3)
+        assert "red key" in views[0][1]
+
+        correction = "The red ones by the laptop."
+        await emit("onset", 3, text="The red ones")
+        rt.world_for(rid).set_occluded("red keys", hidden)
+        await emit("words", 3, text=correction)
+        current = await asyncio.wait_for(clips.get(), 3)
+        assert current != old
+        await emit("ended", 1, id=old, played=True)
+        release.set()
+        await asyncio.wait_for(returned.wait(), 3)
+        done, _ = await asyncio.wait({lookup}, timeout=3)
+        assert lookup in done and (lookup.cancelled() or lookup.result() is None)
+        assert speaker.playback_key(rid) == current
+        assert not speaker.last_playback_confirmed_for(rid)
+        await emit("ended", 3, id=current, played=True)
+        await asyncio.wait_for(voice.turn, 3)
+        assert speaker.last_playback_confirmed_for(rid)
+        assert [text for text, _ in turns] == ["Hello Pip", "Where are my keys?", correction]
+        assert turns[-1][1] == "keys"
+        assert len(views) == 2 and views[1][0] == "red keys"
+        assert len(answers) == 1
+        assert ("No matching items" in answers[0]) == hidden
+        assert ("red key." in answers[0]) != hidden
+        expected = "No red key in view." if hidden else "Red key in view."
+        assert [s["text"] for s in speaker.spoken] == [expected] and clips.empty()
+        assert not rt.memory.list_standing_intents(rid)
+        assert not rt.memory.core_facts(rid)
+        assert not rt.coordinator.jobs
+        corrected = [
+            {"role": "user", "content": correction},
+            {"role": "assistant", "content": expected},
+        ]
+        assert rt.conversation.histories[rid] == corrected
+        assert rt.pet.turn_states[rid].active_target == "red keys"
+
+        rt.world_for(rid).set_occluded("red keys", not hidden)
+        await emit("onset", 4, text="Can you")
+        await emit("words", 4, text=followup)
+        fresh = await asyncio.wait_for(clips.get(), 3)
+        await emit("ended", 4, id=fresh, played=True)
+        await asyncio.wait_for(voice.turn, 3)
+        assert histories == [corrected]
+        assert turns[-1] == (followup, "red keys")
+        assert len(views) == 3 and views[-1][0] == "red keys"
+        updated = "Red key in view." if hidden else "No red key in view."
+        assert [row["text"] for row in speaker.spoken] == [expected, updated]
+
+
+@pytest.mark.parametrize("case", [
+    "correction", "project_pause", "retired_turn", "operator_stop", "muted",
+])
+async def test_mac_overlap_preserves_ack_until_correction(tmp_path, monkeypatch, case):
+    _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        rt = app.state.runtime
+        commands = []
+        ready = asyncio.Event()
+
+        def send(cmd):
+            commands.append(cmd)
+            if cmd["op"] == "play":
+                ready.set()
+
+        stop = AsyncMock()
+        voice = MacVoice(rt, send, stop)
+        voice.attach()
+        epoch = commands[0]["epoch"]
+        robot = settings.robots[0]
+        speaker = rt.conversation.speaker
+        words = AsyncMock()
+        monkeypatch.setattr(rt.pet, "run_brain_turn", words)
+        _silent_clip(speaker, monkeypatch)
+        await voice.event(dict(event="mic", epoch=epoch, status="listening"))
+        playback = asyncio.create_task(speaker.say(robot, "I see two keys."))
+        try:
+            await asyncio.wait_for(ready.wait(), 2)
+            clip = commands[-1]["id"]
+            state = rt.pet.turn_states[robot.id]
+            start = state.advance(priority=PRIORITY_INITIATIVE).value
+            state.bind_initiative_projects(start, ["game"])
+
+            async def emit(kind, phrase, text):
+                await voice.event(dict(event=kind, epoch=epoch, phrase=phrase, text=text))
+
+            await emit("onset", 1, "Mm-hmm")
+            await emit("words", 1, "Mm-hmm.")
+            await emit("onset", 2, "Yeah")
+            assert speaker.playback_key(robot.id) == clip and state.generation == start
+            assert voice.turn is None
+            if case != "correction":
+                if case == "retired_turn":
+                    await emit("partial", 2, "Pip")
+                    state.interrupt_for_human()
+                else:
+                    state.retire_project_context("game")
+                if case == "operator_stop":
+                    rt._preempt_robot_turn(robot.id)
+                if case == "muted":
+                    await voice.event(dict(event="mic", epoch=epoch, status="muted"))
+                await emit("partial", 2, "Pip, stop!")
+                expected = int(case in ("project_pause", "retired_turn"))
+                assert stop.await_count == expected
+                await emit("words", 2, "Pip, stop!")
+                assert stop.await_count == expected
+                assert voice.turn is None
+                return
+            await emit("partial", 2, "Yeah, actually")
+            assert commands[-1] == {"op": "stop", "id": clip}
+            assert state.generation == start + 1
+            await emit("words", 2, "Yeah, actually the red key.")
+            await voice.turn
+            words.assert_awaited_once()
+            assert words.await_args.args[1].text == "Yeah, actually the red key."
+            assert not speaker.last_playback_confirmed_for(robot.id)
+            assert state.generation == start + 1
+        finally:
+            await voice.close()
+            await playback
+
+
+async def test_partial_stop_survives_recognizer_loss_and_slow_cleanup(tmp_path, monkeypatch):
+    _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        rt = app.state.runtime
+        commands, stop = [], AsyncMock()
+        voice = MacVoice(rt, commands.append, stop)
+        voice.attach()
+        epoch = commands[0]["epoch"]
+        release = asyncio.Event()
+        monkeypatch.setattr(rt.pet, "finish_interruption", lambda rid: release.wait())
+        phrases = AsyncMock()
+        monkeypatch.setattr(rt.pet, "run_brain_turn", phrases)
+
+        async def emit(kind, phrase=1, **body):
+            await voice.event(dict(event=kind, epoch=epoch, phrase=phrase, **body))
+
+        try:
+            await emit("mic", status="listening")
+            await asyncio.wait_for(emit("onset", text="Pip"), 2)
+            await emit("partial", text="Pip, stop!")
+            stop.assert_awaited_once_with(voice.rid, quiet=False, explicit_recovery=False)
+            await emit("words", text="Pip, stop!")
+            await emit("mic", status="reconnecting")
+            release.set()
+            await emit("mic", status="listening")
+            await emit("words", text="Pip, stop!")
+            stop.assert_awaited_once()
+            phrases.assert_not_awaited()
+            await emit("onset", 2, text="Okay")
+            await emit("words", 2, text="Okay")
+            await voice.turn
+            phrases.assert_awaited_once()
+        finally:
+            release.set()
+            await voice.close()
+
+
+async def test_mac_broken_pipe_never_marks_clip_transmitted(tmp_path, monkeypatch):
+    _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        def send(command):
+            if command["op"] == "play":
+                raise BrokenPipeError
+
+        rt = app.state.runtime
+        voice = MacVoice(rt, send)
+        voice.attach()
+        speaker = rt.conversation.speaker
+        _silent_clip(speaker, monkeypatch)
+        handed = []
+        try:
+            assert not await speaker.say(
+                settings.robots[0], "I found a key.", on_handoff=handed.append,
+            )
+            assert handed == [False]
+            assert not speaker.playback_key(voice.rid)
+            assert speaker.last_playback_receipt_for(voice.rid).status == "aborted"
+        finally:
+            await voice.close()

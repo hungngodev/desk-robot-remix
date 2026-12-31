@@ -713,7 +713,7 @@ def test_omni_heard_rejects_stale_and_midwrite_disconnected_generation(
     ],
 )
 def test_parse_timed_quiet_duration_s_boundaries(text, expected):
-    from desk_robot.api_native_omni_routes import parse_timed_quiet_duration_s
+    from desk_robot.spoken_requests import parse_timed_quiet_duration_s
 
     assert parse_timed_quiet_duration_s(text, robot_name="Pip", fleet_names=("Dot",)) == expected
 

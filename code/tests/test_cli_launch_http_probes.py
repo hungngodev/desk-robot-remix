@@ -1,14 +1,42 @@
 """The launch diagnostic reports HTTP responses, not installed model or voice readiness."""
 
+import errno
 import json
+import socket
 import sys
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
 from desk_robot import api, cli
 
 _VIRTUAL_CONFIG = Path(__file__).resolve().parents[1] / "config/virtual-pet.toml"
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (None, None),
+        (OSError(errno.EADDRINUSE, "busy"), "already in use"),
+        (OSError(errno.EADDRNOTAVAIL, "unavailable address"), "unavailable address"),
+        (PermissionError(errno.EACCES, "permission denied"), "permission denied"),
+        (socket.gaierror(socket.EAI_NONAME, "unknown host"), "unknown host"),
+    ],
+)
+def test_launch_bind_diagnostic(monkeypatch, error, reason):
+    sock = MagicMock()
+    bind = sock.return_value.__enter__.return_value.bind
+    bind.side_effect = error
+    monkeypatch.setattr(socket, "socket", sock)
+    if error is None:
+        cli._check_port_available("localhost", 8765)
+    else:
+        with pytest.raises(ValueError, match=reason) as raised:
+            cli._check_port_available("localhost", 8765)
+        message = str(raised.value)
+        assert ("stop the conflicting app" in message) == (error.errno == errno.EADDRINUSE)
+    bind.assert_called_once_with(("localhost", 8765))
 
 
 @pytest.mark.parametrize(
@@ -50,6 +78,8 @@ def test_launch_reports_probe_results_not_model_or_voice_readiness(
         )
 
     def smoke(request):
+        if request.url.path == "/api/status":
+            return httpx.Response(200, json={"cloud": {"disabled": True}})
         if request.url.path in ("/api/chat", "/v1/chat/completions"):
             assert json.loads(request.content)["model"] == settings.model_name
         else:
@@ -73,6 +103,7 @@ def test_launch_reports_probe_results_not_model_or_voice_readiness(
     retired = []
 
     def popen(command, **_kwargs):
+        assert _kwargs["env"]["OLLAMA_NO_CLOUD"] == "1"
         launched.append(command)
         return process
 
@@ -188,3 +219,123 @@ def test_cli_launch_profile_ownership(
         expected += [("app", mode, interactive), "serve"]
     assert effects == expected
     assert secrets_path.is_file()
+
+
+@pytest.mark.parametrize("field", ["model_name", "vision_model"])
+@pytest.mark.parametrize("model", ["foo:cloud", "org/foo:large-cloud", "foO:CLOUD "])
+def test_local_launch_rejects_explicit_cloud_models(field, model):
+    with pytest.raises(ValueError, match="Invalid configuration"):
+        cli.load_settings(_VIRTUAL_CONFIG, overrides={field: model})
+
+
+@pytest.mark.parametrize("api_format", ["ollama", "openai"])
+async def test_launch_refuses_unverified_loopback_inference(monkeypatch, api_format):
+    settings = cli.load_settings(_VIRTUAL_CONFIG, overrides={"model_api_format": api_format})
+    dispatched = []
+
+    def handle(request):
+        if request.url.path == "/api/status":
+            assert request.method == "GET" and not request.content
+            return httpx.Response(200, json={"cloud": {"disabled": False}})
+        dispatched.append(request.url.path)
+        return httpx.Response(503)
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        cli.httpx, "AsyncClient",
+        lambda **kw: real_client(transport=httpx.MockTransport(handle), **kw),
+    )
+    report = await cli._check_virtual_services(settings, 200, None)
+    assert not dispatched
+    assert report["model_decision"] == "local_execution_unverified"
+
+
+@pytest.mark.parametrize("invalid", [
+    None, {"disabled": 1}, {"disabled": "false"}, {"disabled": False},
+])
+async def test_local_provider_rechecks_before_each_image_and_stream(mock_http_network, invalid):
+    from desk_robot.speech_adapters import LocalInferenceUnavailable, runtime_http_client
+
+    states = iter([{"disabled": True}, invalid, invalid])
+    sent = []
+
+    def serve(request):
+        if request.url.path == "/base/api/status":
+            assert not request.content
+            return httpx.Response(200, json={"cloud": next(states)})
+        sent.append(request.url.path)
+        return httpx.Response(200, json={"message": {"content": "ok"}})
+
+    url = "http://127.0.0.1:11434/base/api/chat"
+    mock_http_network(serve)
+    async with runtime_http_client() as http:
+        await http.post(url, json={"model": "local"})
+        with pytest.raises(LocalInferenceUnavailable):
+            await http.post(url, json={"model": "alias", "images": ["fixture"]})
+        with pytest.raises(LocalInferenceUnavailable):
+            async with http.stream("POST", url, json={"messages": ["fixture"]}):
+                pytest.fail("unverified stream reached the model")
+    assert sent == ["/base/api/chat"]
+
+
+@pytest.mark.parametrize("case", ["local", "openai", "cloud", "unavailable", "wrong_reply"])
+async def test_preload_sends_only_an_empty_verified_local_request(monkeypatch, case):
+    from desk_robot.speech_adapters import OllamaChat, runtime_http_client
+
+    settings = cli.load_settings(_VIRTUAL_CONFIG)
+    if case == "openai":
+        settings.model_api_format = "openai"
+    sent = []
+
+    def handle(request):
+        if request.url.path == "/api/status":
+            return httpx.Response(200, json={"cloud": {"disabled": case != "cloud"}})
+        assert request.url.path == "/api/chat"
+        sent.append(json.loads(request.content))
+        if case == "unavailable":
+            raise httpx.ConnectError("model unavailable")
+        return httpx.Response(200, json={
+            "done": True, "done_reason": "stop" if case == "wrong_reply" else "load",
+        })
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        cli.httpx, "AsyncClient",
+        lambda **kw: real_client(transport=httpx.MockTransport(handle), **kw),
+    )
+    async with runtime_http_client() as client:
+        assert await OllamaChat(settings, client).preload() == (case == "local")
+    expected = {"model": settings.model_name, "messages": [], "stream": False}
+    assert sent == ([] if case in ("openai", "cloud") else [expected])
+
+
+async def test_launch_accepts_input_during_load_and_cancels_it_on_exit(tmp_path, monkeypatch):
+    import asyncio
+
+    from desk_robot.runtime import Runtime
+    from desk_robot.simulator import SimulatedSpeaker
+    from desk_robot.speech_adapters import OllamaChat
+    from test_phase7_virtual_sessions import _make_settings, _open_app, _set_env_tokens
+
+    _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    runtime = Runtime(settings, speaker=SimulatedSpeaker())
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def load(chat):
+        assert chat is runtime.conversation.chat
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(OllamaChat, "preload", load)
+    async with asyncio.timeout(5):
+        async with _open_app(api.create_app(settings, runtime, local_voice=True)) as (_, client):
+            await started.wait()
+            assert (await client.get("/ui")).status_code == 200
+            assert not stopped.is_set()
+    assert stopped.is_set()

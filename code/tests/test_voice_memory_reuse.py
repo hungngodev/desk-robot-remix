@@ -39,10 +39,13 @@ def test_xiaozhi_memory_tool_calls_only_scoped_readonly_mac_endpoint():
     signed_fn = bridge.split("async def signed_request(", 1)[1].split(
         "return await handler(signed_request, robot, payload)", 1,
     )[0]
-    assert "req_headers = _receipt_headers(" in signed_fn
+    assert "req_headers = tool_receipt_headers(" in signed_fn
     assert "raw_query" in signed_fn and "body_sha256" in signed_fn
     assert 'receipt_token = os.environ.get("DESK_ROBOT_SPEECH_TOKEN", "")' in bridge
-    assert '"X-Desk-Robot-Tool-Receipt-Signature": signature' in bridge
+    assert 'session = getattr(bridge, "BRIDGE_SESSION_ID", None)' in bridge
+    assert "receipt_token, robot, conn.device_id, session," in signed_fn
+    wire = (root / "laptop/src/desk_robot/realtime_omni_protocol.py").read_text()
+    assert '"X-Desk-Robot-Tool-Receipt-Signature": signature' in wire
     assert '"desk_robot_memories"' in bridge
     assert 'if not settings.voice_memory_tools_enabled:' in routes
     assert '"no_new_motion_permission": True' in routes
@@ -67,7 +70,9 @@ def test_natural_polite_memory_questions_reuse_existing_scoped_tool():
     for words in topical:
         route = module.native_readonly_request(words)
         assert route == ("voice-context", {"question": words})
-        assert module.native_readonly_requests(words) == (route,)
+        batch = module.native_readonly_requests_with_capacity(words)
+        assert batch.requests == (route,)
+        assert not batch.over_capacity and batch.replacement is None
 
     for words in (
         "Please tell me what you remember?",
@@ -675,13 +680,15 @@ def test_voice_transcript_persists_across_sessions_without_unrelated_recall(
     async def noop():
         pass
 
-    def runtime():
+    def runtime(bridge_session_id):
         return SimpleNamespace(
             coordinator=SimpleNamespace(robot=settings.robot),
             memory=MemoryStore(root, ids),
             multimodal=SimpleNamespace(hub=CameraFrameHub(ids), _turn_epoch={robot.id: 0}),
             _voice_turn_generations={robot.id: 7},
-            voice_events=SimpleNamespace(monitor_ready=True, _event_generation=0),
+            voice_events=SimpleNamespace(
+                monitor_ready=True, _event_generation=0, bridge_session_id=bridge_session_id,
+            ),
             pet=SimpleNamespace(voice_monitor_ready=True),
             conversation=SimpleNamespace(
                 _private_memory_generation=dict.fromkeys(ids, 0),
@@ -690,7 +697,7 @@ def test_voice_transcript_persists_across_sessions_without_unrelated_recall(
         )
 
     robot.device_id = "mac-01"
-    first = runtime()
+    first = runtime("original-bridge")
     with TestClient(create_app(settings, runtime=first)) as client:
         stamp = time.monotonic_ns() // 1000
         heard = client.post(
@@ -707,7 +714,7 @@ def test_voice_transcript_persists_across_sessions_without_unrelated_recall(
         assert heard.json()["episode_persisted"] is True
         assert heard.json()["speaker_identity_verified"] is False
 
-    second = runtime()
+    second = runtime("reopened-bridge")
     assert second.memory is not first.memory
     with TestClient(create_app(settings, runtime=second)) as client:
         startup = client.get(f"/v1/pet/{robot.id}/omni-context", headers=headers)
@@ -717,12 +724,13 @@ def test_voice_transcript_persists_across_sessions_without_unrelated_recall(
         assert "red mug" not in data["instructions"]
         path = f"/v1/pet/{robot.id}/voice-context"
         prior_id = f"omni_{'a'*12}_{'b'*20}"
-        def recall(turn, query):
+        def recall(turn, query, *, source=second):
             params = {"native_recall_turn": turn}
             if query is not None:
                 params["query"] = query
             return client.get(path, params=params, headers=_signed_tool_headers(
                 settings, tokens, robot.id, path, 7, monkeypatch, params=params,
+                bridge_session_id=source.voice_events.bridge_session_id,
             ))
 
         def durably_hear(event_id, turn):
@@ -737,6 +745,8 @@ def test_voice_transcript_persists_across_sessions_without_unrelated_recall(
         current = "a" * 12 + ":0"
         unsigned = client.get(path, headers=headers, params={"native_recall_turn": current})
         assert unsigned.status_code == 409
+        stale = recall(current, "red mug", source=first)
+        assert stale.status_code == 409 and "red mug" not in stale.text
         for query in (None, "red mug"):
             result = recall(current, query)
             assert result.status_code == 200 and not result.json()["matched"]
@@ -885,6 +895,7 @@ def test_signed_native_recall_preserves_edits_to_relayed_human_speech(
     import httpx
     from desk_robot.api import create_app
     from desk_robot.memory import MemoryStore
+    from desk_robot.memory_worker import MemoryAdmissionController
     from desk_robot.pet import PetController
     from fastapi.testclient import TestClient
     from test_tool_receipt_bridge_signature import _load_tools
@@ -912,12 +923,19 @@ def test_signed_native_recall_preserves_edits_to_relayed_human_speech(
     )
     receipts = []
 
+    admission = MemoryAdmissionController()
+
     async def noop():
         pass
+
+    async def close():
+        await admission.seal_and_drain(extra_drain=runtime._drain_operator_memory_mutations)
+        admission.close()
 
     host = SimpleNamespace(settings=fleet, memory=memory)
     runtime = SimpleNamespace(
         coordinator=SimpleNamespace(robot=fleet.robot), memory=memory,
+        memory_admission=admission,
         multimodal=SimpleNamespace(
             _turn_epoch={recipient: 3},
             hub=SimpleNamespace(
@@ -930,8 +948,9 @@ def test_signed_native_recall_preserves_edits_to_relayed_human_speech(
         ),
         _voice_turn_generations={recipient: generation},
         voice_events=SimpleNamespace(monitor_ready=True, _event_generation=1),
-        start=noop, close=noop,
+        start=noop, close=close,
     )
+    runtime.voice_events.bridge_session_id = signer.bridge.BRIDGE_SESSION_ID
     operator = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
     tool = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
     path = f"/v1/pet/{recipient}/voice-context"
@@ -948,8 +967,9 @@ def test_signed_native_recall_preserves_edits_to_relayed_human_speech(
             assert response.status_code == 200 and response.json()["corrected"] is True
 
         def recall():
-            headers = signer._receipt_headers(
-                speech_token, recipient, device, generation, "GET", path, query, empty_body,
+            headers = signer.tool_receipt_headers(
+                speech_token, recipient, device, signer.bridge.BRIDGE_SESSION_ID,
+                generation, "GET", path, query, empty_body,
             )
             response = client.get(path, params=params, headers={**tool, **headers})
             assert response.status_code == 200, response.text

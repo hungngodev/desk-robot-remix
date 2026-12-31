@@ -36,7 +36,6 @@ from desk_robot.proactive_brain import (
     BrainDecision,
     InteractionTurn,
     ToolCall,
-    execute_extended_proactive_tool,
     proactive_memory_recall_receipt,
     proactive_spatial_recall_receipt,
 )
@@ -116,6 +115,7 @@ def _sample_native_module(monkeypatch):
     locks: dict[str, asyncio.Lock] = {}
     fake_bridge = SimpleNamespace(
         connections={},
+        voice_turn_generation={"mac-01": 0},
         robot_for_device=lambda dev: "robot-01" if dev == "mac-01" else None,
         lease_stopping=False, lease_ids=frozenset(), lease_until=0.0,
         speaker_locks=locks,
@@ -1065,6 +1065,8 @@ async def test_only_targeted_recall_searches_older_curated_slots(settings, tmp_p
     ("Do you remember yesterday?", ["yesterday_start"], None),
     ("Do you remember orchestra yesterday?", ["yesterday_start"], None),
     ("Do you remember work yesterday?", [], None),
+    ("Orchestra yesterday", ["yesterday_start"], None),
+    ("Work yesterday", [], None),
     ("Do you remember favorite activity yesterday?", [], None),
     ("Do you remember tennis?", [], {"slot": "favorite_activity", "value": "tennis"}),
 ])
@@ -1091,8 +1093,8 @@ async def test_proactive_recall_limits_yesterday_to_dated_episodes(
     conversation = Conversation(settings, None, SimulatedSpeaker(), memory=memory)
     pet = PetController(settings, {}, conversation, memory, SimulatedScene())
     try:
-        receipt = await execute_extended_proactive_tool(
-            pet, robot, "memory_recall", query_hint=query,
+        receipt = await proactive_memory_recall_receipt(
+            pet, robot, query_hint=query,
         )
         recall = receipt["data"]["memory_recall"]
         assert [event["event_id"] for event in recall["episodes"]] == episodes
@@ -1118,8 +1120,8 @@ async def test_proactive_recall_attributes_operator_edited_sensor_text(settings,
         control_id = pet._stored_change_event_ids[(robot, id(control))]
 
         async def rows():
-            receipt = await execute_extended_proactive_tool(
-                pet, robot, "memory_recall", query_hint="notebook",
+            receipt = await proactive_memory_recall_receipt(
+                pet, robot, query_hint="notebook",
             )
             return {item["event_id"]: item for item in receipt["data"]["memory_recall"]["episodes"]}
 
@@ -1197,7 +1199,7 @@ def test_proactive_recall_respects_speech_requested_by_the_question(
             response = client.get(f"/v1/pet/{robot}/voice-context", params={"query": question})
             assert response.status_code == 200
             receipt = client.portal.call(partial(
-                execute_extended_proactive_tool, runtime.pet, robot, "memory_recall",
+                proactive_memory_recall_receipt, runtime.pet, robot,
                 query_hint=question,
             ))["data"]["memory_recall"]
             voice = response.json()

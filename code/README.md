@@ -14,6 +14,49 @@ Run development commands from this folder. From the repository root, use
 make skipped tests fail.
 See the [handbook](../docs/README.md) and [hardware reference](../docs/HARDWARE.md) for board-specific steps.
 
+## Prepare local speech and reasoning on a Mac
+
+Skip installation if both services already pass the launch check. Downloads
+need internet access. Inference runs locally. Keep both service terminals open.
+
+1. Install [Ollama for Mac](https://ollama.com/download/mac). With its desktop
+   server closed, start a [local-only server](https://docs.ollama.com/faq)
+   in the first terminal. The tested server was 0.40.26.
+
+   ```sh
+   OLLAMA_NO_CLOUD=1 OLLAMA_HOST=127.0.0.1:11434 ollama serve
+   ```
+
+2. From `code/` in a second terminal, download [Qwen3 8B](https://ollama.com/library/qwen3:8b)
+   and prepare [Kokoro-FastAPI v0.11.0](https://github.com/remsky/Kokoro-FastAPI/tree/38426e128e7cd3282ebd25e37bbe213304785256)
+   once. The release includes the preset voice `af_heart`.
+
+   ```sh
+   OLLAMA_HOST=127.0.0.1:11434 ollama pull qwen3:8b
+   mkdir -p ../.tools
+   git clone --depth 1 --branch v0.11.0 https://github.com/remsky/Kokoro-FastAPI.git ../.tools/kokoro
+   cd ../.tools/kokoro
+   uv sync --locked --extra cpu --python 3.11
+   .venv/bin/python docker/scripts/download_model.py --output api/src/models/v1_0
+   ```
+
+3. Start the CPU voice service from that Kokoro directory. On later launches
+   skip the downloads and use `cd ../.tools/kokoro` from `code/`.
+
+   ```sh
+   USE_GPU=false PYTHONPATH="$PWD:$PWD/api" MODEL_DIR=src/models \
+   VOICES_DIR=src/voices/v1_0 WEB_PLAYER_PATH="$PWD/web" \
+   HF_HUB_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 DO_NOT_TRACK=1 \
+   .venv/bin/python -m uvicorn api.src.main:app --host 127.0.0.1 --port 8880
+   ```
+
+4. From `code/` in a third terminal, run `uv run --no-sync desk-robot launch --check-only`.
+   Confirm a model decision and `voice_synthesis` set to `wav` before using
+   personal inputs. If the local check fails, verify that the service on port
+   11434 reports `cloud.disabled` as true at `/api/status`. For a speech
+   failure, check port 8880, the model files and voice. The check does not
+   test acoustics. Use Control-C to stop each service you started.
+
 ## Launch one virtual pet locally
 
 Run the single local virtual pet (`robot-01`, Pip) with no physical hardware,
@@ -29,6 +72,29 @@ Useful options:
 - `--memory-dir <path>` — isolate virtual replay data from your owner profile.
 - `--no-browser` — start the server without opening the `/ui` view automatically.
 - `--start-ollama` — optionally start local `ollama serve` if unreachable (only session-started processes stop on exit).
+
+### Choose a name, voice and character
+
+Pip works with the defaults. To personalize the pet, leave the app running
+and use a second terminal in `code/`. Check the current revision with
+`show`. The example assumes a new profile at revision 0.
+
+```sh
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet show robot-01
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet edit robot-01 \
+  --expected-revision 0 --name Mochi --voice af_bella \
+  --character "You are Mochi, an observant desk companion." --dry-run
+```
+
+The preview prints the proposed settings and saves nothing. Stop here to
+cancel. Choose a voice installed in your local Kokoro service. Remove
+`--dry-run` to save. A stale revision leaves the newer edit intact. Use
+`show` again before retrying. Reload the dashboard to see the new title.
+The name and voice follow the same pet ID after restart. Motion stays off.
+Restore the original settings with
+`uv run --no-sync desk-robot --config config/virtual-pet.toml pet undo robot-01 0`.
+[The full command list](../docs/BRAIN.md#cli-commands-implemented-in-clipy)
+also covers preferences, reminders and history.
 
 ### Inspect the 3D desk
 
@@ -54,6 +120,22 @@ After a normal shutdown the desk restores its objects and obstacles. Previous
 motion, sensor evidence and docking state expire. MuJoCo supplies the images
 and eight range rays. Motion uses the bounded virtual controller. Grip forces,
 slip, electrical loads and stopping distances still require independent checks.
+
+### Check visibility and pickup without devices
+
+After installing the lab, run these commands from `code/`. They require no model, camera, microphone or robot.
+
+```sh
+uv run --no-sync python scripts/evaluate_desk_view.py --hz 30
+uv run --no-sync python scripts/evaluate_desk_view.py --hz 30 --eye-distance-mm 800
+uv run --no-sync pytest -q tests/test_desk_lab.py tests/test_spatial_projection.py
+```
+
+The seven-second synthetic trace credits 1.75 and 1.25 seconds to two 100 mm cells. A gap, clipped point, occlusion and off-desk target account for the other four seconds. At 800 mm the hypothetical eye leaves the view and all seven seconds remain unknown. This measures geometric visibility only.
+
+The interactive [pickup fixture](config/calibration.virtual.json) uses both renderers’ 320 × 240 lens geometry. The four pixel correspondences project a 10 mm reference plane at ±20 mm lateral and 70 and 110 mm forward. The small acceptance region covers stationary pickup and replacement. The 200 × 200 [scripted fixture](config/calibration.simulation.json) stays separate. Both are simulation-only.
+
+Run the [controller replay](tests/test_desk_lab.py) with one centered red key or wrapped candy 80 mm ahead. Each scenario checks fresh simulated jaw readings, consistent appearance, upward movement in the image and a stable position after release. Multiple keys and targets outside the calibrated area fail before closing. The [experiment notes](../docs/brain-renovation-plan.md#what-changed-in-the-replay) explain why a simulated hold cannot establish actual contact, grip strength or travel with a load.
 
 ## Pair and start one physical Pip
 
@@ -147,6 +229,9 @@ coverage, follow that job’s lint and environment checks:
   result for that revision rather than installing these wheels.
 - Verify both Xiaozhi checkouts (server and device) at the commits in the
   workflow. The host tests also need OpenSCAD, cJSON headers and pkg-config.
+- Check that Node.js is on your PATH with `node --version`. The generated
+  dashboard JavaScript tests skip when Node.js is unavailable. They run
+  without an npm install.
 
 From `code/`, run `uv run --no-sync pytest -q -ra tests firmware/head/tests`.
 Report missing fixtures and skipped checks. A skipped required test leaves
@@ -164,17 +249,27 @@ After the locked setup above, run these from `code/`:
 uv run --no-sync python scripts/restore_upstreams.py
 
 # Run verification suites (python, body, wroom, sense, room, dock, virtual, or all)
-uv run --no-sync python scripts/verify_system.py --suite body --report /tmp/body-report.json
+(
+set -eu
+reports="$(mktemp -d)"
+reports="$(cd "$reports" && pwd -P)"
+uv run --no-sync python scripts/verify_system.py --suite body --report "$reports/body.json"
 
 # Run deterministic hardware-free whole-session virtual replay (S01–S15 + Phases 2–6)
-uv run --no-sync python scripts/verify_system.py --suite virtual --report "$(cd "$(mktemp -d)" && pwd -P)/virtual-report.json"
+uv run --no-sync python scripts/verify_system.py --suite virtual --report "$reports/virtual.json"
+)
 
 # Read-only WROOM USB inspection (motors disconnected / on stand)
 uv run --no-sync python scripts/serial_bench.py --port /dev/ttyUSB0 --inspect --samples 10
 
-# Inspect selected interaction outcomes and long-term projects
+# Inspect long-term projects
 uv run --no-sync desk-robot --config config/virtual-pet.toml pet projects robot-01
-uv run --no-sync desk-robot --config config/virtual-pet.toml pet inspect-outcome robot-01 <outcome_id>
+```
+
+To inspect one interaction, set `outcome_id` to its actual ID and run the following command.
+
+```sh
+uv run --no-sync desk-robot --config config/virtual-pet.toml pet inspect-outcome robot-01 "${outcome_id:?Set outcome_id first}"
 ```
 
 The machine plan [full-feature-plan.json](../docs/hardware/full-feature-plan.json) and

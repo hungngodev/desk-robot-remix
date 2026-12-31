@@ -25,24 +25,43 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 
 const scenario = process.argv[1];
-const html = fs.readFileSync(0, 'utf8');
+const {html, turn} = JSON.parse(fs.readFileSync(0, 'utf8'));
 const elements = new Map();
 const permissionPosts = [];
 const turnPosts = [];
-const logs = [];
+const logs = [], authors = [], details = [];
+let advancePreview, refreshFace;
 const tick = () => new Promise(setImmediate);
 let enabled = true;
 const hardware = scenario === 'hardware';
+const webcam = scenario === 'webcam';
+const pictures = [], frames = [];
+const track = {readyState:'live', stop(){ this.readyState='ended'; }};
+const canvas = {
+  getContext: () => ({drawImage(video,x,y,w,h) {
+    pictures.push([x,y,w,h,canvas.width,canvas.height]);
+  }}),
+  toDataURL: () => 'data:image/jpeg;base64,cGlw',
+};
 const bodyResume = scenario === 'body_resume';
 let petEnabled = true, petGeneration = 1, stateReads = 0, swaps = 0, starts = 0;
-const media = () => ({mic_enabled: enabled, camera_enabled: true});
+const audioField = hardware ? 'host_audio_cues_enabled' : 'mic_enabled';
+const media = () => hardware
+  ? {mic_enabled: null, mic_available: null, host_audio_cues_enabled: enabled, camera_enabled: true}
+  : {mic_enabled: enabled, camera_enabled: true, ...(webcam && {
+      source:'webcam', source_epoch:15, camera_available:true,
+    })};
 const response = (body, status = 200) => ({ok: status === 200, status, json: async () => body});
 function element(id) {
   if (!elements.has(id)) {
     elements.set(id, {
       textContent: id === 'camBtn' ? 'Camera' : 'Mac mic',
-      style: {}, value: '', disabled: false, setAttribute() {},
-      prepend(div) { if (id === 'log') logs.push(div.children[1]); },
+      style: {}, value: '', disabled: false, setAttribute(k, v) { this[k] = v; },
+      prepend(div) {
+        if (id !== 'log') return;
+        const [author, text, detail] = div.children;
+        logs.push(text); authors.push(author.textContent); details.push(detail.textContent);
+      },
       addEventListener(name, handler) { this['on' + name] = handler; },
     });
   }
@@ -51,18 +70,45 @@ function element(id) {
 vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
   document: {
     getElementById: element,
-    createElement: () => ({children: [], append(...items) { this.children.push(...items); }}),
-    querySelector: s => ({content: s.includes('csrf') ? 'csrf' : 'robot-01'}),
+    createElement: tag => tag === 'canvas' ? canvas : ({
+      children: [], append(...items) { this.children.push(...items); }
+    }),
+    querySelector: s => ({
+      content: html.match(new RegExp(s.slice(5, -1) + ' content="([^"]+)"'))[1],
+    }),
   },
-  navigator: {language: 'en-US'},
+  setInterval(callback) {
+    assert.equal(advancePreview, undefined);
+    advancePreview = callback;
+    return 1;
+  },
+  clearInterval() { advancePreview = undefined; },
+  navigator: {language: 'en-US', mediaDevices: {async getUserMedia(request){
+    assert.equal(request.audio,false);
+    track.readyState='live';
+    return {getTracks:()=>[track]};
+  }}},
   window: {
-    setTimeout() {}, addEventListener() {},
+    setTimeout(fn, ms) { if (ms === 300) refreshFace = fn; }, addEventListener() {},
   },
   crypto: {randomUUID: () => 'fixture'},
   async fetch(url, options) {
+    if (url.endsWith('/media/frame')) {
+      frames.push(JSON.parse(options.body));
+      return response({});
+    }
     if (url.endsWith('/state')) {
+      if (scenario.startsWith('status_')) {
+        if (++stateReads === 1) return new Promise(() => {});
+        if (stateReads === 2) {
+          if (scenario === 'status_throw') throw new Error('offline');
+          if (scenario === 'status_503') return response({}, 503);
+          return {ok: true, async json() { throw new SyntaxError('invalid JSON'); }};
+        }
+      }
       if (bodyResume && ++stateReads === 2) return response({}, 503);
-      return response({media: media(), pet_enabled: petEnabled, pet_generation: petGeneration});
+      return response({media: media(), pet_enabled: petEnabled, pet_generation: petGeneration,
+        mac_mic: hardware ? 'unavailable' : null});
     }
     if (url.endsWith('/desk')) return response({
       desk: {objects: bodyResume ? {'red keys': {occluded:false}} : {}, robot: {}, world_epoch:1}
@@ -83,6 +129,7 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
     }
     if (url.endsWith('/turn')) {
       turnPosts.push(JSON.parse(options.body));
+      if (turn) return response(turn.payload);
       if (scenario === 'backend_unavailable') {
         switch (turnPosts.length) {
           case 1: return response({detail: 'Model backend unavailable'}, 503);
@@ -99,7 +146,9 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
       if (permissionPosts.length % 2) throw new Error('lost response');
       return response({media: permissionPosts.at(-1)});
     }
-    const next = JSON.parse(options.body).mic_enabled;
+    const choice = JSON.parse(options.body);
+    assert.deepEqual(Object.keys(choice), [audioField]);
+    const next = choice[audioField];
     permissionPosts.push(next);
     enabled = next;
     return response({media: media()});
@@ -108,6 +157,93 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
 const click = id => element(id).onclick({currentTarget: element(id)});
 (async () => {
   await tick();  // First server state reached the page.
+  if (webcam) {
+    const video=element('webcamPreview');
+    video.play=async()=>{};
+    for (const [w,h,x,y] of [[1280,720,320,180],[720,1280,135,240],
+                              [640,480,320,240],[160,90,160,90]]) {
+      Object.assign(video,{videoWidth:w,videoHeight:h});
+      await element('browserCamBtn').onclick();
+      assert.deepEqual(pictures.shift(),[0,0,x,y,x,y]);
+      assert.deepEqual(frames.shift(),{source:'webcam',expected_epoch:15,jpeg_base64:'cGlw'});
+      assert.equal(track.readyState,'ended');
+    }
+    video.videoWidth=0;
+    await element('browserCamBtn').onclick();
+    assert.equal(track.readyState,'ended');
+    assert.equal(frames.length,0);
+    assert.equal(pictures.length,0);
+    console.log('dashboard checks completed');
+    return;
+  }
+  if (turn) {
+    element('turnInput').value = 'Change both projects';
+    element('turnForm').onsubmit({preventDefault() {}});
+    await tick();
+    assert.deepEqual(logs.slice(1), turn.expected);
+    assert.deepEqual(authors.slice(1), turn.expected.map((_,i)=>i ? 'System: ' : 'Mochi: '));
+    console.log('dashboard checks completed');
+    return;
+  }
+  if (scenario.startsWith('status_')) {
+    for (const message of ['hello', 'again']) {
+      element('turnInput').value = message;
+      element('turnForm').onsubmit({preventDefault() {}});
+      await tick();
+      assert.equal(turnPosts.at(-1).text, message);
+    }
+    assert.deepEqual(authors, ['You: ', 'Mochi: ', 'System: ', 'You: ', 'Mochi: ']);
+    assert.equal(logs.filter(l => l === 'synthetic reply').length, 2);
+    assert.match(logs[2], /status temporarily unavailable|Reopen the pet/);
+    assert.ok(!details.includes('turn failed'));
+    assert.equal(turnPosts.length, 2);
+    console.log('dashboard checks completed');
+    return;
+  }
+  if (scenario === 'cue_replay') {
+    const scrub = element('scrubPreview');
+    const eye = element('eyeL'), phase = element('previewPhase'), led = element('previewLed');
+    const face = () => [eye.x, eye.height, eye.style.fill, led.style.background,
+                        phase.textContent, scrub.value];
+    async function stable() {
+      const before = face();
+      await refreshFace();
+      assert.deepEqual(face(), before);
+    }
+    const live = [eye.x, eye.height, eye.style.fill, '', 'Live face', '0'];
+    assert.equal(eye.height, '44');
+    scrub.value = '50'; scrub.oninput({target: scrub});
+    click('playPreview'); advancePreview();
+    assert.equal(eye.height, '30');
+    await stable();
+    click('pausePreview'); await stable();
+    scrub.value = '35'; scrub.oninput({target: scrub});
+    assert.equal(eye.height, '6');
+    await stable();
+    click('interruptPreview');
+    assert.equal(eye.style.fill, '#58a6ff');
+    await stable();
+    click('livePreview');
+    assert.deepEqual(face(), live);
+    assert.equal(turnPosts.length, 0);
+    scrub.value = '90'; scrub.oninput({target: scrub});
+    click('playPreview'); advancePreview();
+    click('pausePreview'); assert.equal(advancePreview, undefined);
+    assert.equal(scrub.value, '95');
+    click('playPreview'); advancePreview();
+    assert.equal(scrub.value, '100');
+    advancePreview(); assert.equal(advancePreview, undefined);
+    assert.deepEqual(face(), live);
+    click('playPreview'); advancePreview();
+    assert.equal(scrub.value, '5');
+    assert.match(element('previewPhase').textContent, /glance/);
+    // A scrub to the end can precede the interval's final cleanup tick.
+    scrub.value = '100'; scrub.oninput({target: scrub});
+    click('playPreview'); advancePreview();
+    assert.equal(scrub.value, '5');
+    console.log('dashboard checks completed');
+    return;
+  }
   if (scenario === 'backend_unavailable') {
     const form = element('turnForm'), input = element('turnInput');
     for (let i = 0; i < 5; i++) {
@@ -175,15 +311,18 @@ const click = id => element(id).onclick({currentTarget: element(id)});
 """
 
 
-def _run_browser_scenario(scenario: str):
+def _run_browser_scenario(scenario: str, *, turn=None):
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is unavailable for the virtual browser script test")
     result = subprocess.run(
         [node, "-e", _DASHBOARD_TEST, scenario],
-        input=_render_ui_html(
-            "robot-01", "Pip", "csrf", mode="simulation", virtual_interactive=True,
-        ),
+        input=json.dumps({
+            "html": _render_ui_html(
+                "robot-01", "Mochi", "csrf", mode="simulation", virtual_interactive=True,
+            ),
+            "turn": turn,
+        }),
         text=True,
         capture_output=True,
         timeout=10,
@@ -193,12 +332,25 @@ def _run_browser_scenario(scenario: str):
     assert result.stdout.strip() == "dashboard checks completed"
 
 
+@pytest.mark.parametrize("scenario", ["status_throw", "status_503", "status_invalid"])
+def test_first_reply_keeps_profile_name_and_receipt_during_status_outage(scenario):
+    _run_browser_scenario(scenario)
+
+
+def test_cue_preview_resumes_when_paused_and_replays_after_finishing():
+    _run_browser_scenario("cue_replay")
+
+
 def test_retry_keeps_the_same_camera_or_microphone_choice():
     _run_browser_scenario("lost_save")
 
 
 def test_virtual_browser_reports_only_the_known_model_outage():
     _run_browser_scenario("backend_unavailable")
+
+
+def test_webcam_preserves_source_shape_and_stops_on_missing_dimensions():
+    _run_browser_scenario("webcam")
 
 
 def test_committed_body_swap_remains_visible_during_status_outage_and_resume_retry():
@@ -251,13 +403,26 @@ async def test_authorized_dashboard_labels_mic_permission_not_capture(fleet, tok
         epoch = original.get("mic_epoch", 1)
         listen = await client.post(url + "/listen", headers=headers, json={"mic_epoch": epoch})
         assert listen.status_code == 404
+        hardware = mode == "hardware"
+        audio_field = "host_audio_cues_enabled" if hardware else "mic_enabled"
+        if hardware:
+            assert original["mic_enabled"] is original["mic_available"] is None
+            rejected = await client.post(
+                url + "/permissions", headers=headers, json={"mic_enabled": False},
+            )
+            assert rejected.status_code == 409 and "physical BOOT mute" in rejected.json()["error"]
+            assert fleet.mic_enabled is original[audio_field]
         for index, enabled in enumerate((False, True, False), 1):
             changed = await client.post(
-                url + "/permissions", headers=headers, json={"mic_enabled": enabled},
+                url + "/permissions", headers=headers, json={audio_field: enabled},
             )
             assert changed.status_code == 200
+            assert changed.json()["media"][audio_field] is enabled
             media = (await client.get(url + "/state")).json()["media"]
-            assert media["mic_enabled"] is enabled
+            assert media[audio_field] is enabled
+            if hardware:
+                assert changed.json()["mic_enabled"] is None
+                assert media["mic_enabled"] is media["mic_available"] is None
             assert media["camera_available"] is original["camera_available"]
             if browser:
                 assert media["mic_epoch"] == epoch + index
@@ -265,7 +430,8 @@ async def test_authorized_dashboard_labels_mic_permission_not_capture(fleet, tok
 
     if mode == "hardware" and (node := shutil.which("node")):
         result = subprocess.run(
-            [node, "-e", _DASHBOARD_TEST, "hardware"], input=page.text, text=True,
+            [node, "-e", _DASHBOARD_TEST, "hardware"],
+            input=json.dumps({"html": page.text}), text=True,
             capture_output=True, timeout=10, check=False,
         )
         assert result.returncode == 0, result.stderr
@@ -412,7 +578,7 @@ function element(id) {
   return elements.get(id);
 }
 const ctx = vm.createContext({
-  document:{getElementById:element}, setEyes(){},
+  document:{getElementById:element}, previewPct:null, setEyes(){},
   fresh, failed, recovered, failedState, recoveredState, logs, pending,
   crypto:{randomUUID(){return 'local-fixture'}},
   async refresh(){}, async refreshStatus(){}, addLog(who,text,meta){logs.push([who,text,meta])},
@@ -422,8 +588,9 @@ const ctx = vm.createContext({
     return new Promise(resolve=>pending.push(resolve));
   },
 });
-vm.runInContext('let curState,turnId=0,petActionId=0,renderedPet=null;'+
+vm.runInContext('let curState,turnId=0,petActionId=0,renderedPet=null,camera=null;'+
   section('function renderState(st)','const video')+
+  section('function cameraCaptureLabel()','function updateCameraCapture()')+
   section('async function submitTurn(text','document.getElementById(\'turnForm\')')+
   section("document.getElementById('stopBtn').onclick","document.getElementById('sourceSel').onchange"),
   ctx);
@@ -446,6 +613,22 @@ async function resolve(turn,payload) {
     console.log('readiness checks completed');
     return;
   }
+  const declined = {name:'idea', ok:false, status:'failed', error:'internal detail'};
+  const saved = {name:'idea', ok:true, status:'observed'};
+  const notice = 'The requested idea or project action did not complete.';
+  for (const [results,text,expected] of [
+    [[declined],'',true], [[{...declined,status:'refused'}],'',true],
+    [[declined,saved],'',false], [[saved,declined],'',true],
+    [[saved],'',false], [[], '', false], [[declined],'I could not save that.',false]
+  ]) {
+    logs.length=0;
+    const payload = {action:'silence',text,tool_results:results};
+    await resolve(run('submitTurn("Update the game")'),payload);
+    assert.equal(logs.some(row=>row[1]===notice),expected);
+    if (text) assert.ok(logs.some(row=>row[1]===text));
+    assert.ok(!JSON.stringify(logs).includes('internal detail'));
+  }
+  logs.length=0;
   const a=run('submitTurn("What is visible?")');
   await resolve(a,failed);
   assert.equal(logs.filter(row=>row[1]===warning).length,1);

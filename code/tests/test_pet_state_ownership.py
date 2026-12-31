@@ -3,16 +3,18 @@
 import asyncio
 import random
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from desk_robot.config import load_settings
 from desk_robot.conversation import Conversation
-from desk_robot.memory import MemoryStore
+from desk_robot.memory import BehaviorConstraints, MemoryStore
 from desk_robot.pet import (
     _VISUAL_INITIATIVE_MIN_CONFIDENCE,
     PetController,
     _initiative_evidence,
 )
+from desk_robot.proactive_brain import BrainDecision
 from desk_robot.simulator import SimulatedChat, SimulatedScene, SimulatedSpeaker
 from desk_robot.vision import SceneChange
 
@@ -56,7 +58,7 @@ async def test_fleet_activity_loop_uses_owned_rng(tmp_path, monkeypatch):
     expected.uniform(0.01, 0.02)
     other_state = other._activity_rng.getstate()
 
-    def finish():
+    async def finish():
         pet._closed = True
 
     monkeypatch.setattr(pet, "_reconsider_activity", finish)
@@ -69,6 +71,215 @@ async def test_fleet_activity_loop_uses_owned_rng(tmp_path, monkeypatch):
         await pet.close()
         await other.close()
 
+
+@pytest.mark.parametrize(
+    "cue, condition, expected",
+    [
+        (None, "idle", [50]),
+        (None, "zero", [0.01]),
+        (None, "tiny_override", [0.01]),
+        (None, "clock_failure", [50]),
+        (None, "switch_override_owner", [75]),
+        (None, "remove_override", [50]),
+        ("person", "weak", [50]),
+        ("person", "expired", [50]),
+        ("touch_tap", "expired", [50]),
+        ("person", "revoked", [50]),
+        ("person", "override", [75]),
+        ("touch_tap", "disabled_peer_override", [25]),
+        ("person", "peer_enabled", [50]),
+        ("touch_tap", "peer_enabled", [50]),
+        ("touch_tap", "peer_joins_at_wake", [50]),
+        ("touch_tap", "override_during_wait", [75]),
+        ("touch_tap", "override_at_wake", [75]),
+        ("touch_tap", "late", [50]),
+        ("touch_tap", "suspend", [50]),
+        ("person", "suspend", [50]),
+        ("person", "active", [25, 30, 50]),
+        ("touch_tap", "active", [25, 30, 50]),
+    ],
+)
+async def test_activity_clock_respects_cue_owner_and_expiry(
+    tmp_path, monkeypatch, cue, condition, expected,
+):
+    pet = _controller(tmp_path, activity_min_interval=20, activity_max_interval=60)
+    rid, peer = list(pet.states)[:2]
+    state = pet.states[rid]
+    state.enabled = True
+    pet.states[peer].enabled = condition == "peer_enabled"
+    pet.settings.voice_vision_tools_enabled = True
+    if condition in {"override", "tiny_override", "disabled_peer_override"}:
+        owner = peer if condition == "disabled_peer_override" else rid
+        interval = 1e-20 if condition == "tiny_override" else 75
+        pet._synced_constraints[owner] = (1, BehaviorConstraints(activity_interval_s=interval))
+    if condition in {"switch_override_owner", "remove_override"}:
+        pet._synced_constraints[rid] = (1, BehaviorConstraints(activity_interval_s=10))
+        pet._synced_constraints[peer] = (1, BehaviorConstraints(activity_interval_s=75))
+    now = 100.0
+    wakes = []
+    started = now
+    cue_at = 149 if condition == "late" else 105
+    failed_at = None
+
+    def clock():
+        nonlocal failed_at
+        if condition == "clock_failure" and now == 120:
+            assert failed_at is None, "clock failure must yield before retrying"
+            failed_at = now
+            raise OSError("mock awake clock unavailable")
+        return now
+
+    def continuous():
+        return now + (120 if condition == "suspend" and now >= 121 else 0)
+
+    async def sleep(seconds):
+        nonlocal now
+        assert seconds > 0
+        until = now + seconds
+        if now < cue_at <= until and cue:
+            now = cue_at
+            change = SceneChange(cue, "Private cue", 0.7 if condition == "weak" else 1)
+            receipt = now - 11 if condition == "expired" else now
+            # An event and its bounce cannot take the human's floor.
+            for _ in range(2):
+                assert not pet._consider_speech(
+                    rid, change, state.generation, camera_derived=cue == "person",
+                    received_at=receipt, received_continuous_at=receipt,
+                )
+        if now < 121 <= until and condition == "revoked":
+            pet.settings.voice_vision_tools_enabled = False
+            pet.settings.voice_vision_tools_enabled = True
+        if now < 105 <= until and condition == "switch_override_owner":
+            state.enabled = False
+            pet.states[peer].enabled = True
+        if now < 105 <= until and condition == "remove_override":
+            pet._synced_constraints[rid] = (2, BehaviorConstraints())
+        if now < 121 <= until and condition == "override_during_wait":
+            pet._synced_constraints[rid] = (1, BehaviorConstraints(activity_interval_s=75))
+        now = until
+
+    async def refresh():
+        if condition == "peer_joins_at_wake":
+            state.enabled = False
+            pet.states[peer].enabled = True
+        if condition == "override_at_wake":
+            pet._synced_constraints[rid] = (1, BehaviorConstraints(activity_interval_s=75))
+
+    async def reconsider():
+        nonlocal started
+        wakes.append(now - started)
+        started = now
+        pet._closed = len(wakes) == len(expected)
+
+    monkeypatch.setattr(pet, "_human_active_in_fleet", lambda _: True)
+    monkeypatch.setattr(pet, "refresh_mac_attention", refresh)
+    monkeypatch.setattr(pet, "_reconsider_activity", reconsider)
+    monkeypatch.setattr(pet._activity_rng, "uniform", lambda *_: 0 if condition == "zero" else 50)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr("desk_robot.pet.time", SimpleNamespace(monotonic=clock))
+            patch.setattr("desk_robot.pet.continuous_monotonic", continuous)
+            patch.setattr("desk_robot.sleep_clock.continuous_monotonic", continuous)
+            patch.setattr("desk_robot.pet.asyncio", SimpleNamespace(sleep=sleep))
+            await pet._activity_loop()
+        assert wakes == pytest.approx(expected)
+        if condition == "clock_failure":
+            assert failed_at == 120
+        assert pet._speech_task is None
+        assert pet.conversation.speaker.spoken == []
+    finally:
+        await pet.close()
+
+
+async def test_timer_wakes_its_owner_during_a_long_idle_interval(tmp_path, monkeypatch):
+    pet = _controller(tmp_path, activity_min_interval=60, activity_max_interval=60)
+    peer, owner = list(pet.states)[:2]
+    pet.states[peer].enabled = pet.states[owner].enabled = True
+    pet.memory.create_standing_intent(owner, "timer", "tea", "Tea is ready", due_at=102, now=100)
+    now = 100
+    scheduled = []
+    query = pet.memory.due_timer
+
+    async def sleep(delay):
+        nonlocal now
+        assert delay > 0
+        now += delay
+        assert now <= 105, "A timer must not wait for an idle conversation"
+
+    def schedule(host, robot_id, wake):
+        scheduled.append((robot_id, now, wake.intent.message))
+        pet._closed = True
+
+    monkeypatch.setattr(pet.memory, "due_timer", lambda rid: query(rid, now=now))
+    monkeypatch.setattr("desk_robot.pet_brain.maybe_schedule_standing_intent_match", schedule)
+    monkeypatch.setattr(pet, "_human_active_in_fleet", lambda _: now < 103)
+    try:
+        with monkeypatch.context() as clock:
+            clock.setattr("desk_robot.pet.time", SimpleNamespace(monotonic=lambda: now))
+            clock.setattr("desk_robot.pet.asyncio", SimpleNamespace(sleep=sleep))
+            await pet._activity_loop()
+        assert scheduled == [(owner, 103, "Tea is ready")]
+        assert not pet.states[peer].activity_reevaluations
+        assert pet._speech_task is None
+    finally:
+        await pet.close()
+
+
+async def test_pending_activity_cannot_transfer_to_newly_enabled_peer(tmp_path, monkeypatch):
+    pet = _controller(tmp_path)
+    rid, peer = list(pet.states)[:2]
+    pet.states[rid].enabled = True
+
+    async def change_owner(*args, **kwargs):
+        pet.states[rid].enabled = False
+        pet.states[peer].enabled = True
+
+    monkeypatch.setattr("desk_robot.pet_brain.expire_local_context", change_owner)
+    try:
+        await pet._reconsider_activity()
+        assert pet.states[peer].enabled
+        assert pet.states[peer].activity_reevaluations == 0
+        assert pet._speech_task is None
+    finally:
+        await pet.close()
+
+
+async def test_activity_keeps_the_human_floor_and_can_choose_silence(tmp_path, monkeypatch):
+    pet = _controller(tmp_path)
+    rid = next(iter(pet.states))
+    state = pet.states[rid]
+    state.enabled = True
+    contexts = []
+    busy = True
+
+    async def decide(context, tools, *, turn_generation=0):
+        contexts.append(context)
+        return BrainDecision(action="silence", turn_generation=turn_generation)
+
+    monkeypatch.setattr(pet, "_human_active_in_fleet", lambda _: busy)
+    monkeypatch.setattr(pet.conversation.chat, "decide", decide)
+    try:
+        assert not pet._consider_speech(
+            rid, SceneChange("touch_tap", "A tap", 1), state.generation,
+        )
+        await pet._reconsider_activity()
+        assert state.last_initiative_gate_reason == "human_floor_busy"
+        assert not contexts and pet._speech_task is None
+
+        busy = False
+        await pet._reconsider_activity()
+        await pet._speech_task
+        assert len(contexts) == 1 and contexts[0]["event"] is None
+        assert state.activity_silences == 1
+        await pet._enter_quiet(rid)
+        await pet._reconsider_activity()
+        assert state.last_initiative_gate_reason == "manual_quiet"
+        await pet.pause(rid)
+        await pet._reconsider_activity()
+        assert not state.recent_user_actions
+        assert len(contexts) == 1 and pet.conversation.speaker.spoken == []
+    finally:
+        await pet.close()
 
 
 @pytest.mark.parametrize("failing_sample", [1])
@@ -118,7 +329,7 @@ async def test_shared_injected_rng_is_only_a_state_snapshot(tmp_path, monkeypatc
     expected.setstate(initial_state)
     expected.uniform(0.01, 0.02)
 
-    def finish():
+    async def finish():
         first._closed = True
 
     monkeypatch.setattr(first, "_reconsider_activity", finish)

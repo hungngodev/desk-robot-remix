@@ -61,7 +61,7 @@ motion_enabled = false
 autonomous_low_battery_dock_enabled = false
 battery_low_percent = 20
 # Leave paw_contact_ir_raw_threshold unset to disable derived Mac paw reactions.
-# Use only a measured threshold for consented optical contact, not pulse measurement.
+# Measure the IR threshold with consent. Reflectance alone cannot confirm touch or pulse.
 # bmp280_pressure_change_pa = 300  # EXAMPLE, physical housing study required
 # ambient_temp_change_centi = 300  # EXAMPLE ONLY; actual SHT41 thermal drift must be measured
 # ambient_humidity_change_centi = 1000  # EXAMPLE ONLY
@@ -82,7 +82,7 @@ motion_enabled = false
 autonomous_low_battery_dock_enabled = false
 battery_low_percent = 20
 # Leave paw_contact_ir_raw_threshold unset to disable derived Mac paw reactions.
-# Use only a measured threshold for consented optical contact, not pulse measurement.
+# Measure the IR threshold with consent. Reflectance alone cannot confirm touch or pulse.
 # bmp280_pressure_change_pa = 300  # EXAMPLE, physical housing study required
 # ambient_temp_change_centi = 300  # EXAMPLE ONLY; actual SHT41 thermal drift must be measured
 # ambient_humidity_change_centi = 1000  # EXAMPLE ONLY
@@ -103,7 +103,7 @@ motion_enabled = false
 autonomous_low_battery_dock_enabled = false
 battery_low_percent = 20
 # Leave paw_contact_ir_raw_threshold unset to disable derived Mac paw reactions.
-# Use only a measured threshold for consented optical contact, not pulse measurement.
+# Measure the IR threshold with consent. Reflectance alone cannot confirm touch or pulse.
 # bmp280_pressure_change_pa = 300  # EXAMPLE, physical housing study required
 # ambient_temp_change_centi = 300  # EXAMPLE ONLY; actual SHT41 thermal drift must be measured
 # ambient_humidity_change_centi = 1000  # EXAMPLE ONLY
@@ -124,7 +124,7 @@ motion_enabled = false
 autonomous_low_battery_dock_enabled = false
 battery_low_percent = 20
 # Leave paw_contact_ir_raw_threshold unset to disable derived Mac paw reactions.
-# Use only a measured threshold for consented optical contact, not pulse measurement.
+# Measure the IR threshold with consent. Reflectance alone cannot confirm touch or pulse.
 # bmp280_pressure_change_pa = 300  # EXAMPLE, physical housing study required
 # ambient_temp_change_centi = 300  # EXAMPLE ONLY; actual SHT41 thermal drift must be measured
 # ambient_humidity_change_centi = 1000  # EXAMPLE ONLY
@@ -145,7 +145,7 @@ motion_enabled = false
 autonomous_low_battery_dock_enabled = false
 battery_low_percent = 20
 # Leave paw_contact_ir_raw_threshold unset to disable derived Mac paw reactions.
-# Use only a measured threshold for consented optical contact, not pulse measurement.
+# Measure the IR threshold with consent. Reflectance alone cannot confirm touch or pulse.
 # bmp280_pressure_change_pa = 300  # EXAMPLE, physical housing study required
 # ambient_temp_change_centi = 300  # EXAMPLE ONLY; actual SHT41 thermal drift must be measured
 # ambient_humidity_change_centi = 1000  # EXAMPLE ONLY

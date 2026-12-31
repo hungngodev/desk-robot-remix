@@ -239,9 +239,9 @@ async def test_side_offers_keep_the_packet_receipt_through_storage(
     state.enabled, state.generation = True, 3
     store = pet._store_observation
 
-    async def delayed_store(robot_id, change):
+    async def delayed_store(robot_id, change, **kwargs):
         nonlocal continuous, turn
-        stored = await store(robot_id, change)
+        stored = await store(robot_id, change, **kwargs)
         if memory.count(robot) == 1:
             if reason == "event_expired_before_admission":
                 continuous += 30
@@ -332,7 +332,7 @@ async def test_side_arrivals_only_habituate_the_same_direction(
         prompts.clear()
         turn = asyncio.create_task(conversation.run(ids[:2], "Finish the violin duet"))
         await asyncio.wait_for(started.wait(), timeout=2)
-        pet._reconsider_activity()
+        await pet._reconsider_activity()
         assert state.last_initiative_gate_reason == "conversation_active"
         await conversation.stop()
         assert turn.cancelled()
@@ -346,7 +346,7 @@ async def test_side_arrivals_only_habituate_the_same_direction(
         start = now
         for _ in range(20):
             now += 45
-            pet._reconsider_activity()
+            await pet._reconsider_activity()
             if pet._speech_task:
                 await pet._speech_task
         expected = list(range(45, 901, 45))
@@ -736,11 +736,13 @@ def test_side_ranges_still_reject_nonuint16_raw_data(malformed):
     assert observe(600, 85, 400) == []
 
 
-@pytest.mark.parametrize("hardware", [False, True])
-@pytest.mark.parametrize("reset", ["startup", "invalid_lane", "reboot", "gap", "threshold"])
+@pytest.mark.parametrize("hardware,reset", [
+    (hardware, reset)
+    for hardware in (False, True)
+    for reset in ("startup", "invalid_lane", "reboot", "gap", "threshold")
+    if hardware or reset != "reboot"  # Legacy packets have no boot identity.
+])
 def test_deadband_never_establishes_far_baseline(hardware, reset):
-    if reset == "reboot" and not hardware:
-        pytest.skip("legacy source has no boot identity")
     tracker = SideRangeEvents()
     threshold = 170
     boot = 901
