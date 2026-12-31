@@ -44,6 +44,7 @@ const canvas = {
   toDataURL: () => 'data:image/jpeg;base64,cGlw',
 };
 const bodyResume = scenario === 'body_resume';
+let motionEnabled = false, releaseStatus;
 let petEnabled = true, petGeneration = 1, stateReads = 0, swaps = 0, starts = 0;
 const audioField = hardware ? 'host_audio_cues_enabled' : 'mic_enabled';
 const media = () => hardware
@@ -98,6 +99,13 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
       return response({});
     }
     if (url.endsWith('/state')) {
+      if (scenario.startsWith('motion_')) {
+        const state = {media: media(), motion_enabled: motionEnabled};
+        if (++stateReads === 2 && scenario === 'motion_delayed') {
+          await new Promise(resolve => {releaseStatus = resolve;});
+        }
+        return response(state);
+      }
       if (scenario.startsWith('status_')) {
         if (++stateReads === 1) return new Promise(() => {});
         if (stateReads === 2) {
@@ -147,6 +155,11 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
       return response({media: permissionPosts.at(-1)});
     }
     const choice = JSON.parse(options.body);
+    if (scenario.startsWith('motion_')) {
+      permissionPosts.push(choice.motion_enabled);
+      motionEnabled = choice.motion_enabled;
+      return response({motion_enabled: motionEnabled, media: media()});
+    }
     assert.deepEqual(Object.keys(choice), [audioField]);
     const next = choice[audioField];
     permissionPosts.push(next);
@@ -157,6 +170,19 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
 const click = id => element(id).onclick({currentTarget: element(id)});
 (async () => {
   await tick();  // First server state reached the page.
+  if (scenario.startsWith('motion_')) {
+    const first = click('motionBtn');
+    await tick();
+    assert.equal(motionEnabled, true);
+    const second = click('motionBtn');
+    await tick();
+    releaseStatus?.();
+    await Promise.all([first, second]);
+    assert.deepEqual(permissionPosts, [true, false]);
+    assert.equal(motionEnabled, false);
+    console.log('dashboard checks completed');
+    return;
+  }
   if (webcam) {
     const video=element('webcamPreview');
     video.play=async()=>{};
@@ -339,6 +365,11 @@ def test_first_reply_keeps_profile_name_and_receipt_during_status_outage(scenari
 
 def test_cue_preview_resumes_when_paused_and_replays_after_finishing():
     _run_browser_scenario("cue_replay")
+
+
+@pytest.mark.parametrize("scenario", ["motion_current", "motion_delayed"])
+def test_motion_toggle_uses_confirmed_choice_before_status_refresh(scenario):
+    _run_browser_scenario(scenario)
 
 
 def test_retry_keeps_the_same_camera_or_microphone_choice():
