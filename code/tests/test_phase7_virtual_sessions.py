@@ -2330,6 +2330,7 @@ async def test_visible_objects_come_from_the_interactive_desks_camera(tmp_path, 
 
 @pytest.mark.parametrize("case", [
     "implicit", "comparative", "explicit_question", "corrected_question", "ambiguous_question",
+    "singular_question",
 ])
 async def test_ui_look_uses_corrected_target_in_same_turn(tmp_path, monkeypatch, case):
     _set_env_tokens(monkeypatch)
@@ -2337,8 +2338,12 @@ async def test_ui_look_uses_corrected_target_in_same_turn(tmp_path, monkeypatch,
     settings.vision_model = "test-local-vision"
     speaker = SimulatedSpeaker(confirm_playback=True)
     explicit_question = "Do you see the red keys by the keyboard?"
-    corrected_question = "Do you see the blue keys?"
+    corrected_question = (
+        "Do you see the blue key?" if case == "singular_question" else "Do you see the blue keys?"
+    )
     ambiguous_question = "Can you see both the blue keys and the red keys?"
+    if case == "singular_question":
+        case = "corrected_question"
     prompt = {
         "implicit": "Not the red keys, the blue ones. Do you see them?",
         "comparative": "Check the red keys first, then the blue ones instead.",
@@ -2432,6 +2437,7 @@ async def test_ui_look_uses_corrected_target_in_same_turn(tmp_path, monkeypatch,
                 expected.insert(0, ("red keys", False))
             elif case == "corrected_question":
                 assert questions == [corrected_question]
+                assert reads[0]["captured"] and reads[0].get("visible_matches") == ["blue key"]
             elif case == "ambiguous_question":
                 assert questions == [ambiguous_question]
                 expected = [(None, None)]
