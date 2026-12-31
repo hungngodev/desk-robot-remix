@@ -438,13 +438,14 @@ async def test_s11_preview_discards_late_evidence(lab_http, monkeypatch, retire)
     assert not owner.coordinator.jobs and not head.world.armed
 
 
-@pytest.mark.parametrize("target,label,interrupt", [
-    ("key", "red keys", False),
-    ("candy", "wrapped candy", False),
-    ("key", "red keys", True),
+@pytest.mark.parametrize("target,label,event", [
+    ("key", "red keys", "hold"),
+    ("candy", "wrapped candy", "hold"),
+    ("key", "red keys", "stop"),
+    ("key", "red keys", "slip"),
 ])
 async def test_s11_pickup_http_retains_world_and_reports_outcome(
-    lab_http, monkeypatch, target, label, interrupt,
+    lab_http, monkeypatch, target, label, event,
 ):
     import asyncio
 
@@ -464,9 +465,22 @@ async def test_s11_pickup_http_retains_world_and_reports_outcome(
         if world.held_object == label and world.jaw_lift_mm >= 10:
             samples.append(world.clock.now_ms)
             raised.set()
-            if interrupt:
+            if event == "stop":
                 await asyncio.Event().wait()
         return jpeg
+
+    if event == "slip":
+        read_aux = head.aux_status
+        slipped = []
+
+        async def sample_contact():
+            if samples and not slipped and world.clock.now_ms - samples[0] >= 600:
+                assert len(samples) == 1 and world.held_object == label
+                slipped.append(len(head.commands))
+                world.release_object()
+            return await read_aux()
+
+        monkeypatch.setattr(head, "aux_status", sample_contact)
 
     monkeypatch.setattr(head, "snapshot", observe)
     robot.motion_enabled = True
@@ -479,7 +493,7 @@ async def test_s11_pickup_http_retains_world_and_reports_outcome(
     assert response.status_code == 202 and response.json()["result"] is None
     job_id = response.json()["id"]
     async with asyncio.timeout(20):
-        if interrupt:
+        if event == "stop":
             await raised.wait()
             at_stop = len(head.commands)
             assert (await client.post(api + "/stop", headers=op)).status_code == 200
@@ -490,11 +504,17 @@ async def test_s11_pickup_http_retains_world_and_reports_outcome(
     assert job["id"] == job_id
     assert head.world is world and world.objects[label] is item
     assert not world.armed
-    if interrupt:
+    if event == "stop":
         assert job["state"] == "cancelled" and job["result"] is None
         assert not any(cmd.startswith(("drive ", "lift ", "grip "))
                        for cmd in head.commands[at_stop:])
         assert world.held_object == label
+    elif event == "slip":
+        at_loss, = slipped
+        assert job["state"] == "failed" and job["result"] is None
+        assert "jaw contact missing or lost" in job["error"]
+        assert not any(cmd.startswith(("drive ", "lift ", "grip "))
+                       for cmd in head.commands[at_loss:])
     else:
         assert job["state"] == "succeeded", job["error"]
         assert job["result"]["placed_visually_verified"]
