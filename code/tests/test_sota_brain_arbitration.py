@@ -305,14 +305,21 @@ def test_backoff_restore_rejects_bad_numbers_without_mutating_state(field, inval
     }
     assert tracker.import_metadata(payload, wall_now=50000.0, mono_now=200.0)
     before = tracker.export_metadata(wall_now=50000.0, mono_now=200.0)
+    # A partial restore must be distinguishable from the live tracker.
+    payload["fleet_remaining_s"] = 300.0
+    payload["pets"][0]["remaining_s"] = 200.0
+    payload["pets"].append({
+        "robot_id": "robot-02", "category": "touch", "streak": 1,
+        "remaining_s": 60.0, "idle_elapsed_s": 30.0,
+    })
     kwargs = {"wall_now": 50000.0, "mono_now": 200.0}
+    control = ProactiveBidTracker(backoff_enabled=True)
+    assert control.import_metadata(payload, **kwargs)
+    assert control.export_metadata(**kwargs) != before
     if field == "max_age_s":
         kwargs[field] = invalid
     elif field in ("remaining_s", "idle_elapsed_s"):
-        payload["pets"].append({
-            "robot_id": "robot-02", "category": "touch", "streak": 1,
-            field: invalid,
-        })
+        payload["pets"][1][field] = invalid
     else:
         payload[field] = invalid
     assert tracker.import_metadata(payload, **kwargs) is False
