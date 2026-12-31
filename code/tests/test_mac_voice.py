@@ -1544,6 +1544,53 @@ async def test_mac_interruption_retires_a_pending_survey_save(tmp_path, monkeypa
         assert not rt.coordinator.has_motion_authority(rid)
 
 
+@pytest.mark.parametrize("order", ["settled", "adjacent", "late"])
+async def test_mac_reply_at_clip_boundary(tmp_path, monkeypatch, order):
+    invitation = "Want to play a maze game?"
+    prompts = []
+
+    def planner(request):
+        prompts.append(json.loads(json.loads(request.content)["messages"][-1]["content"]))
+        text = invitation if len(prompts) == 1 else '{"action":"silence"}'
+        return httpx.Response(200, json={"message": {"content": text}})
+
+    async with _voice_replay(tmp_path, monkeypatch, planner, asyncio.Event()) as replay:
+        rt, voice, emit, clips, _ = replay
+        speaker, rid = rt.conversation.speaker, voice.rid
+        finish = speaker.finish_playback
+        accepted = []
+
+        def record(*args):
+            accepted.append(finish(*args))
+            return accepted[-1]
+
+        monkeypatch.setattr(speaker, "finish_playback", record)
+        await emit("onset", 1, text="Suggest")
+        await emit("words", 1, text="Suggest a game.")
+        clip = await asyncio.wait_for(clips.get(), 3)
+        first = voice.turn
+        utterance = speaker.last_playback_receipt_for(rid).utterance_id
+        assert speaker.playback_key(rid) == clip
+        if order != "late":
+            await emit("ended", 1, id=clip, played=True)
+            assert accepted == [True]
+        if order == "settled":
+            await asyncio.wait_for(voice.turn, 3)
+        # Buffered native events need not yield to the playback waiter between lines.
+        await emit("onset", 2, text="Let's play")
+        if order == "late":
+            await emit("ended", 1, id=clip, played=True)
+        await emit("words", 2, text="Let's play.")
+        await asyncio.wait_for(voice.turn, 3)
+        await asyncio.gather(first, return_exceptions=True)
+        assert accepted == [order != "late"]
+        _, reply = prompts
+        assert reply["text"] == "Let's play."
+        confirmed = speaker.last_playback_confirmed_for(rid, utterance_id=utterance)
+        retained = {"role": "assistant", "content": invitation} in reply.get("prior_dialogue", [])
+        assert (confirmed, retained) == (order != "late", order != "late")
+
+
 @pytest.mark.parametrize("hidden", [True, False])
 async def test_mac_correction_outlives_earlier_audio_and_visual_results(
     tmp_path, monkeypatch, hidden,
