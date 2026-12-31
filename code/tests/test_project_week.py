@@ -454,6 +454,12 @@ def _record_view(game, call_id):
 
 @pytest.mark.parametrize(("scene", "hide", "focus", "claim", "outcome"), [
     ("red_tape_blue_keys", (), "keys", "I can see the blue key.", "speak"),
+    ("red_tape_blue_keys", (), "keys", "I see the blue key. Want to play?", "speak"),
+    ("red_tape_blue_keys", (), "keys", "Want to play? I see the blue key!", "speak"),
+    ("red_tape_blue_keys", (), "keys", "I see the blue key. I see a red key?", "reject"),
+    ("red_tape_blue_keys", (), "keys", "I see the blue key. A red key is visible?", "reject"),
+    ("red_tape_blue_keys", (), "keys", "I see the blue key. The key is by a mug.", "reject"),
+    ("red_tape_blue_keys", (), "keys", "I see the blue key. Want to play?", "retired"),
     ("default", ("blue keys",), "keys", "I see a red key on the virtual desk!", "speak"),
     ("red_tape_blue_keys", (), "keys", "I can see the red key.", "reject"),
     ("red_tape_blue_keys", (), "keys", "I see the blue key and a mug.", "reject"),

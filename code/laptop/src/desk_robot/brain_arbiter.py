@@ -843,7 +843,13 @@ def qualitative_claim_rejection(
         label = grant.measured_fields.get("desk_label")
         observation = grant.measured_fields.get("visual_observation")
         if isinstance(label, str) and label:
-            if not _reports_desk_label(normalized, label):
+            # A separate invitation may accompany a single supported observation.
+            claims = [
+                part for part in _DESK_SENTENCE_BREAK.split(normalized)
+                if not part.endswith("?") or _DESK_SIGHT.search(part)
+                or _DESK_POSITION.fullmatch(part.rstrip("?"))
+            ]
+            if len(claims) != 1 or not _reports_desk_label(claims[0], label):
                 return "unverified_visual_claim"
         elif not isinstance(observation, str) or not observation.strip():
             return "unverified_visual_claim"
@@ -1196,6 +1202,7 @@ def visual_search_label(focus: str) -> str:
     return _LANDMARK.split(focus, maxsplit=1)[0]
 
 
+_DESK_SENTENCE_BREAK = re.compile(r"(?<=[.!?])\s+")
 _DESK_SIGHT = re.compile(
     _PRESENT_SIGHT_RE.pattern + r"|\bi(?:['’]ve| have)? (?:just )?found\b", re.I,
 )
@@ -1246,7 +1253,7 @@ def desk_sighting_reply(
         for view in views for label in [view.get("target"), *view.get("visible_matches", [])]
         if isinstance(label, str) and label.strip()
     }
-    for sentence in re.split(r"(?<=[.!?])\s+", " ".join(text.split())):
+    for sentence in _DESK_SENTENCE_BREAK.split(" ".join(text.split())):
         if sentence.endswith("?") or _SOCIAL_METAPHOR_RE.match(sentence):
             continue
         if desk_label and _reports_desk_label(sentence, desk_label):
