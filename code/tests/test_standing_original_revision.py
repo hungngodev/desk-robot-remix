@@ -24,6 +24,7 @@ REQUEST = "Update my reminder to the revised notebook when red shapes change."
 
 @pytest.mark.parametrize("case", [
     "query-edit", "short-query", "message-edit", "late-create", "before-insert", "unchanged",
+    "same-view", "hidden-view",
 ])
 async def test_revised_target_not_eligible_from_old_camera_source(tmp_path, monkeypatch, case):
     monkeypatch.setenv("DESK_ROBOT_API_TOKEN", "o" * 40)
@@ -158,7 +159,8 @@ async def test_revised_target_not_eligible_from_old_camera_source(tmp_path, monk
                     )
                 ).raise_for_status().json()["id"]
 
-            if case not in ("late-create", "before-insert"):
+            view_case = case in ("same-view", "hidden-view")
+            if not view_case and case not in ("late-create", "before-insert"):
                 target_id = await create_target(
                     "blue shapes" if query_edit else "red shapes", OLD
                 )
@@ -189,6 +191,32 @@ async def test_revised_target_not_eligible_from_old_camera_source(tmp_path, monk
                 and rt.memory.witnessed_episode_revision(RID, retained_id) == (summary, 0)
             )
             assert state.last_change is None or state.last_change.kind != "object"
+            if view_case:
+                media = rt.virtual_media
+                epoch = media.desk_epoch(RID)
+                captured_view = media.desk_view_revision(RID)
+                watermark = state.last_scene_frame_at
+                hide = case == "hidden-view"
+                await action({"action": "set_occluded", "name": "red keys", "occluded": hide})
+                assert media.desk_epoch(RID) == epoch
+                assert (media.desk_view_revision(RID) != captured_view) is hide
+                consider = rt.pet._consider_speech
+                revisions = []
+
+                def record(robot_id, change, *args, **kwargs):
+                    admitted = consider(robot_id, change, *args, **kwargs)
+                    checkpoint = state.scene_checkpoint
+                    if checkpoint and checkpoint.change is change and change.description == summary:
+                        revisions.append(checkpoint.desk_revision)
+                    return admitted
+
+                monkeypatch.setattr(rt.pet, "_consider_speech", record)
+                release.set()
+                await wait(lambda: revisions or state.last_scene_frame_at != watermark)
+                if not hide:
+                    assert revisions
+                assert all(revision == captured_view for revision in revisions), revisions
+                return
             if case == "before-insert":
                 assert first["observed_at"] < current().created_at
             else:
