@@ -2330,7 +2330,7 @@ async def test_visible_objects_come_from_the_interactive_desks_camera(tmp_path, 
 
 @pytest.mark.parametrize("case", [
     "implicit", "comparative", "explicit_question", "corrected_question", "ambiguous_question",
-    "singular_question",
+    "singular_question", "reverse", "reverse_explicit",
 ])
 async def test_ui_look_uses_corrected_target_in_same_turn(tmp_path, monkeypatch, case):
     _set_env_tokens(monkeypatch)
@@ -2342,13 +2342,19 @@ async def test_ui_look_uses_corrected_target_in_same_turn(tmp_path, monkeypatch,
         "Do you see the blue key?" if case == "singular_question" else "Do you see the blue keys?"
     )
     ambiguous_question = "Can you see both the blue keys and the red keys?"
+    previous, corrected = "red keys", "blue keys"
+    explicit_focus = case == "reverse_explicit"
+    if case in {"reverse", "reverse_explicit"}:
+        previous, corrected = "red keys beside blue keys", "blue keys beside red keys"
+        corrected_question = "Do you see the blue keys beside the red keys?"
+        case = "corrected_question"
     if case == "singular_question":
         case = "corrected_question"
     prompt = {
         "implicit": "Not the red keys, the blue ones. Do you see them?",
         "comparative": "Check the red keys first, then the blue ones instead.",
         "explicit_question": "I'm interested in the blue keys, but first check the red keys.",
-        "corrected_question": "I meant the blue keys instead of the red keys.",
+        "corrected_question": f"I meant the {corrected} instead of the {previous}.",
         "ambiguous_question": "I want the blue keys. Can you see both sets of keys?",
     }[case]
     contexts: list[dict] = []
@@ -2368,10 +2374,10 @@ async def test_ui_look_uses_corrected_target_in_same_turn(tmp_path, monkeypatch,
     def model(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         context = json.loads(body["messages"][-1]["content"])
-        if context["text"] == "Let's talk about the red keys.":
+        if context["text"] == f"Let's talk about the {previous}.":
             decision = {
                 "action": "speak", "text": "Red keys, got it.",
-                "active_target": "red keys", "tool_calls": [],
+                "active_target": previous, "tool_calls": [],
             }
         else:
             assert context["text"] == prompt
@@ -2385,11 +2391,13 @@ async def test_ui_look_uses_corrected_target_in_same_turn(tmp_path, monkeypatch,
                     "corrected_question": {"question": corrected_question},
                     "ambiguous_question": {"question": ambiguous_question},
                 }[case]
+                if explicit_focus:
+                    args["focus"] = corrected
                 calls = [{"name": "look", "arguments": args}]
                 if case == "explicit_question":
                     calls.append({"name": "approach", "arguments": {"target": "desk lamp"}})
                 decision = {
-                    "action": "tool", "text": "", "active_target": "blue keys",
+                    "action": "tool", "text": "", "active_target": corrected,
                     "tool_calls": calls,
                 }
             elif case == "comparative" and len(reads) == 1:
@@ -2423,9 +2431,9 @@ async def test_ui_look_uses_corrected_target_in_same_turn(tmp_path, monkeypatch,
             assert reset.status_code == 200
             prior = await client.post(
                 path + "/turn", headers=headers,
-                json={"event_id": "discuss_keys", "text": "Let's talk about the red keys."},
+                json={"event_id": "discuss_keys", "text": f"Let's talk about the {previous}."},
             )
-            assert prior.status_code == 200 and prior.json()["active_target"] == "red keys"
+            assert prior.status_code == 200 and prior.json()["active_target"] == previous
             response = await client.post(
                 path + "/turn", headers=headers, json={"event_id": "correct_keys", "text": prompt},
             )
@@ -2452,12 +2460,12 @@ async def test_ui_look_uses_corrected_target_in_same_turn(tmp_path, monkeypatch,
             assert observed == expected, observed
             assert all(read["source"] == "virtual_desk" for read in reads)
             targets = [c["active_target"] for c in contexts]
-            assert targets == ["red keys"] + ["blue keys"] * len(reads)
+            assert targets == [previous] + [corrected] * len(reads)
             assert result["turn_generation"] == prior.json()["turn_generation"] + 1
             assert result["text"] == speaker.spoken[-1][1] == reads[-1]["description"]
-            assert result["active_target"] == "blue keys"
+            assert result["active_target"] == corrected
             state = (await client.get(path + "/state")).json()
-            assert state["active_target"] == "blue keys" and state["motion_enabled"] is False
+            assert state["active_target"] == corrected and state["motion_enabled"] is False
 
 
 @pytest.mark.parametrize("stage", [
