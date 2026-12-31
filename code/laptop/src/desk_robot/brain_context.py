@@ -433,7 +433,7 @@ def _valid_core_fact(fact: CoreFact, now_wall: float) -> bool:
 
 
 def _recent_memory_context(
-    recent: Sequence[Memory], topical_event_id: str | None,
+    recent: Sequence[Memory], topical_event_id: str | None, *, activity_robot_id: str | None = None,
 ) -> str:
     # MemoryStore.recent returns newest first, while a topical merge from
     # PetController arrives oldest first. Select by source timestamps rather
@@ -444,6 +444,7 @@ def _recent_memory_context(
     seen: set[str] = set()
     memory_parts: list[tuple[float, str, str]] = []
     memory_used = 0
+    sends: list[Memory] = []
     now_wall = time.time()
     for entry in sorted(
         (entry for entry in recent if _valid_memory_record(entry, now_wall)),
@@ -455,6 +456,14 @@ def _recent_memory_context(
             continue
         seen.add(entry.event_id)
         age = now_wall - entry.observed_at
+        if activity_robot_id is not None and entry.kind == "own_utterance":
+            # Timing can inform a new invitation without repeating private or paused topics.
+            if (
+                entry.robot_id == entry.source_robot == activity_robot_id
+                and entry.witnessed and not entry.operator_edited and age >= 0
+            ):
+                sends.append(entry)
+            continue
         chronology = f"{int(age)}s old" if age >= 0 else "clock ahead"
         metadata = (
             f"recorded {chronology}" if entry.kind in FICTIONAL_MEMORY_KINDS
@@ -473,7 +482,19 @@ def _recent_memory_context(
             break
     # Restore chronological presentation after selecting the best topical
     # match and the newest remaining evidence within the same fixed budget.
-    return "; ".join(phrase for _, _, phrase in sorted(memory_parts))
+    text = "; ".join(phrase for _, _, phrase in sorted(memory_parts))
+    if sends:
+        latest = int(now_wall - max(item.observed_at for item in sends))
+        distinct = len({item.summary.casefold() for item in sends})
+        questions = sum("?" in item.summary for item in sends)
+        summary = (
+            f"Past speech (playback unverified), latest {latest}s ago. "
+            f"Sends={len(sends)}, distinct={distinct}, questions={questions}."
+        )
+        combined = f"{text} {summary}".strip()
+        if len(combined) <= 600:
+            return combined
+    return text
 
 
 def _core_memory_context(core: Sequence[CoreFact]) -> str:
@@ -1041,6 +1062,7 @@ def compose_brain_context(
     timeline: Sequence[Mapping[str, object] | TimelineEntry],
     *,
     topical_event_id: str | None = None,
+    activity_robot_id: str | None = None,
     requested_tools: set[str] | None = None,
     interaction_limit: int = 400,
 ) -> ContextBundle:
@@ -1054,7 +1076,9 @@ def compose_brain_context(
     last); at most the latest 64 entries plus the newest fresh authenticated
     WROOM safety fault within that bounded window are inspected.
     """
-    recent_text = _recent_memory_context(recent, topical_event_id)
+    recent_text = _recent_memory_context(
+        recent, topical_event_id, activity_robot_id=activity_robot_id,
+    )
     core_text = _core_memory_context(core)
     cue_parts, heard_requests, omitted_current_tool_kinds = _collect_timeline_cues(timeline)
     # A live grant may have already identified both clauses before row eviction.

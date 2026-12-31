@@ -195,6 +195,22 @@ def test_mismatched_own_speech_source_never_claims_first_person():
     assert "robot-02 reported:" in context.recent
 
 
+def test_private_activity_counts_only_this_pets_unedited_past_sends(monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: 1000)
+    sent = episode("robot-01", "first", "own_utterance", "Another game?")
+    rows = [
+        replace(sent, observed_at=970),
+        replace(sent, event_id="earlier", observed_at=910),
+        replace(sent, event_id="edited", operator_edited=True),
+        replace(sent, event_id="later", observed_at=1030),
+        replace(sent, event_id="peer", source_robot="robot-02"),
+        replace(sent, event_id="relay", witnessed=False),
+    ]
+    text = compose_brain_context(rows, [], [], activity_robot_id="robot-01").recent
+    assert "latest 30s ago" in text and "Sends=2, distinct=1, questions=2" in text
+    assert sent.summary not in text
+
+
 def test_sensor_trigger_labels_camera_receipt_without_claiming_object_recognition():
     timeline = [{
         "channel": "camera",

@@ -2158,6 +2158,7 @@ async def test_autonomous_project_week(tmp_path, monkeypatch, origin):
             assert "text" not in context
             assert "which block moved?" not in context["historical_context"]
             assert "playback unverified" in context["historical_context"]
+            assert "latest 86460s ago" in context["historical_context"]
             assert context["active_projects"][0]["next_experiment"] == "Hide blue."
             return _invite("Ready to play the Block game with the blue block?")
         if day == 3:

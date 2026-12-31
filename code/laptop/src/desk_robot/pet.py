@@ -24,7 +24,7 @@ import unicodedata
 import uuid
 from collections import OrderedDict, deque
 from concurrent.futures import Future
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from threading import Event, Lock
@@ -3999,16 +3999,6 @@ class PetController:
         memory = sorted(
             selected_memory.values(), key=lambda item: item.observed_at
         )[-6:]
-        prior_remarks = []
-        if scheduled_activity:
-            # Own words can repeat an invitation or reintroduce a paused project.
-            # Give the planner a sense of recent speech without quoting it back.
-            prior_remarks = [
-                item.summary for item in memory
-                if item.kind == "own_utterance" and item.source_robot == robot_id
-                and item.witnessed and not item.operator_edited
-            ]
-            memory = [item for item in memory if item.kind != "own_utterance"]
         # Pure context formatter owns provenance labels and length caps.
         # The existing camera hub owns all transient sensor/tool events.
         # No second model, audio stack or memory database is introduced.
@@ -4164,20 +4154,11 @@ class PetController:
         room_context_used = any(item.get("channel") == "room_station" for item in timeline)
         context = compose_brain_context(
             memory, core_memory, timeline,
+            activity_robot_id=robot_id if scheduled_activity else None,
             topical_event_id=(
                 relevant_memory[0].event_id if relevant_memory else None
             ),
         )
-        if prior_remarks:
-            unique = {line.casefold() for line in prior_remarks}
-            summary = (
-                f"Recent speech (playback unverified): {len(prior_remarks)} sends, "
-                f"{len(unique)} distinct, "
-                f"{sum(self._is_response_seeking_text(line) for line in prior_remarks)} questions."
-            )
-            recent = " ".join((context.recent, summary)).strip()
-            if len(recent) <= 600:
-                context = replace(context, recent=recent)
         if evidence is not None and self.multimodal is not None:
             def bind_room(rows, interaction):
                 if room_current is None or evidence.room_current is not None:
