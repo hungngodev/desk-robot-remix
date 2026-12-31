@@ -169,3 +169,57 @@ async def test_first_save_leaves_the_voice_loop_responsive(tmp_path, monkeypatch
         finally:
             if child is not None:
                 await child.wait()
+
+
+@pytest.mark.parametrize("corrected", [False, True])
+async def test_first_save_uses_current_favorite_game(tmp_path, monkeypatch, corrected):
+    from desk_robot.api import create_app
+    from test_phase7_virtual_sessions import _make_settings, _open_app
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    settings.camera_enabled = False
+    auth = {"Authorization": f"Bearer {token}"}
+    path = "/v1/pet/robot-01/core-memory/favorite_game"
+    current = "checkers" if corrected else "chess"
+    prompts = []
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def model(request):
+        prompts.append(_activity_prompt(request))
+        if len(prompts) > 1:
+            return _say('{"action":"silence"}')
+        started.set()
+        await release.wait()
+        return _native_project_calls([{
+            "op": "promote_project", "title": "Game practice", "summary": "Practice chess",
+            "on_success": {"action": "silence"},
+        }])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as provider:
+        async with _open_app(create_app(settings)) as (rt, client):
+            rt.conversation.chat.client = provider
+            initial = await client.put(path, headers=auth, json={"value": "chess"})
+            assert initial.raise_for_status().json()["changed"]
+            task = asyncio.create_task(_opportunity(rt))
+            try:
+                await asyncio.wait_for(started.wait(), 3)
+                assert prompts[0]["operator_curated_preferences"] == "favorite_game: chess"
+                edit = await client.put(path, headers=auth, json={"value": current})
+                assert edit.raise_for_status().json()["changed"] is corrected
+            finally:
+                release.set()
+                await task
+        async with _open_app(create_app(settings)) as (rt, client):
+            rt.conversation.chat.client = provider
+            await _opportunity(rt)
+            saved = await client.get("/v1/pet/robot-01/projects", headers=auth)
+            projects = saved.raise_for_status().json()["projects"]
+
+    assert len(prompts) == 2
+    assert prompts[-1]["operator_curated_preferences"] == f"favorite_game: {current}"
+    expected = [] if corrected else ["Practice chess"]
+    assert [p["summary"] for p in projects] == expected
+    assert [p["summary"] for p in prompts[-1].get("active_projects", [])] == expected
