@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
+from desk_robot.brain_arbiter import visual_search_label
 from desk_robot.config import load_settings
 from desk_robot.json_strict import unique_json_pairs
 from desk_robot.object_detector import select_unique_detection
@@ -1917,8 +1918,8 @@ def _first_search(reply, offered, labels):
         return result
     if args.get("view", "selected") not in ("virtual_desk", "selected"):
         return dict(result, first_choice="other_view")
-    target = next((key for key, label in labels.items()
-                   if _same_target(args.get("focus"), label)), None)
+    focus = visual_search_label(args.get("focus") or "")
+    target = next((key for key, label in labels.items() if _same_target(focus, label)), None)
     return {"first_choice": "look", "target": target}
 
 
@@ -2750,6 +2751,9 @@ def test_history_comparison_keeps_unrelated_words_and_distinct_colors(hint):
 @pytest.mark.parametrize(("args", "choice"), [
     ('{"focus":" the BLUE cube "}', "alternate"),
     ({"focus": "red keys"}, "original"),
+    ({"focus": "red keys near the laptop"}, "original"),
+    ({"focus": "blue cube beside red keys"}, "alternate"),
+    ({"focus": "yellow candy near red keys"}, None),
     ({"focus": "key"}, None),
     ({"focus": "blue block", "view": "webcam"}, None),
     ({"focus": "red key", "bogus": True}, None),
