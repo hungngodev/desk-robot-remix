@@ -544,3 +544,41 @@ async def test_spatial_recall_preserves_survey_coordinates(tmp_path, clock):
             assert mapped == pytest.approx(projected[row["label"], row["frame_seq"]], abs=1)
     finally:
         await rt.close()
+
+
+@pytest.mark.parametrize("quiet", [False, True])
+async def test_curiosity_approach_respects_timed_silence(tmp_path, quiet):
+    rt = await launch(tmp_path, "desk")
+    prompts = []
+
+    class Planner:
+        async def decide(self, context, tools, *, turn_generation):
+            prompts.append(context["text"])
+            if len(prompts) == 1 and "approach" in tools:
+                return BrainDecision(action="tool", tool_calls=(
+                    ToolCall("go", "approach", {"target": "red key", "max_steps": 1}),
+                ))
+            return BrainDecision(action="silence")
+
+    async def ask(event, text):
+        return await rt.pet.run_brain_turn(ROBOT, InteractionTurn(
+            ROBOT, 0, "human", text, is_directed=True, source_event_id=event,
+        ))
+
+    try:
+        await rt.apply_owner_permissions(ROBOT, camera_enabled=True, motion_enabled=True)
+        rt.pet.states[ROBOT].enabled = True
+        rt.pet.conversation.chat = Planner()
+        await rt.pet._touch_from_body(ROBOT, rt.pet.states[ROBOT].generation)
+        if quiet:
+            await ask("quiet", "Please be quiet for five minutes")
+            assert not prompts
+        assert rt.conversation.timed_quiet_active(ROBOT) is quiet
+        assert not rt.coordinator.jobs
+        question = "How many days are in a week?"
+        reply = await ask("calendar", question)
+        assert prompts and prompts[0] == question
+        dispatched = any(row["data"].get("dispatched") for row in reply.tool_results)
+        assert (dispatched, len(rt.coordinator.jobs)) == (not quiet, int(not quiet))
+    finally:
+        await rt.close()
