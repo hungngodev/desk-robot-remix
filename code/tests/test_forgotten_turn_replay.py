@@ -676,6 +676,77 @@ async def _durable_turn_session(tmp_path, auth, planner):
             await voice.close()
 
 
+@pytest.mark.parametrize("edit", ["unchanged", "other", "correct", "read", "delete", "after"])
+async def test_restated_location_tracks_recalled_episode(tmp_path, monkeypatch, edit):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    auth = {"Authorization": f"Bearer {token}"}
+    old, new = "The lantern is on the east shelf.", "The lantern is on the west shelf."
+    question, repeat = "Where did I leave the lantern?", "Which shelf should I check now?"
+    stale = "Check the east shelf."
+    later = []
+
+    async def correct(event_id):
+        result = await client.patch(
+            f"/v1/pet/{_ROBOT}/memories/{event_id}", headers=auth, json={"summary": new},
+        )
+        assert result.raise_for_status().json()["corrected"]
+
+    async def planner(context):
+        if context["text"] == question:
+            if not context.get("tool_results"):
+                if edit == "read":
+                    return _tools(_call(
+                        "notes", "recall", op="read", event_ids=["lantern-note"],
+                    ))
+                return _tools(_call(
+                    "notes", "recall", op="search", scope="memory", query="lantern",
+                ))
+            assert old in json.dumps(context["tool_results"])
+            return _decision("speak", old)
+        if context["text"] == repeat:
+            assert not context.get("active_target") and not context.get("tool_results")
+            assert context["prior_dialogue"][-1] == {"role": "assistant", "content": old}
+            if edit == "delete":
+                (await client.delete(
+                    f"/v1/pet/{_ROBOT}/memories/lantern-note", headers=auth,
+                )).raise_for_status()
+            elif edit in {"other", "correct", "read"}:
+                await correct("unrelated" if edit == "other" else "lantern-note")
+            return _decision("speak", stale)
+        later.append(context.get("prior_dialogue", []))
+        return _decision("silence")
+
+    async with _durable_turn_session(tmp_path, auth, planner) as session:
+        rt, client, ask, _calls, audio, *_rest = session
+        assert rt.memory.remember(
+            _ROBOT, "lantern-note", old, kind="object", source_robot=_ROBOT, witnessed=True,
+        )
+        assert rt.memory.remember(
+            _ROBOT, "unrelated", "The cap is in a drawer.", kind="object",
+            source_robot=_ROBOT, witnessed=True,
+        )
+        assert (await ask("where", question)).raise_for_status().json()["text"] == old
+        answer = (await ask("again", repeat)).raise_for_status().json()
+        if edit == "after":
+            await correct("lantern-note")
+        retry = (await ask("again", repeat)).raise_for_status().json()
+        (await ask("next", "Thanks.")).raise_for_status()
+        note = rt.memory.get_episode(_ROBOT, "lantern-note")
+        if edit == "delete":
+            assert note is None
+        else:
+            assert note.summary == (new if edit in {"correct", "read", "after"} else old)
+        assert len(later) == 1 and _calls.count(repeat) == 1
+        assert (answer["text"] == stale, audio.count(stale)) == (
+            (False, 0) if edit in {"correct", "read", "delete"} else (True, 1)
+        )
+        if edit in {"correct", "read", "delete", "after"}:
+            assert stale not in json.dumps([retry, later])
+        else:
+            assert stale in json.dumps(later)
+
+
 @pytest.mark.parametrize("replay_forgotten", [True, False], ids=["forgotten", "genuine-new"])
 async def test_reopened_forgotten_source_cannot_preempt_live_human_or_mutate_other_project(
     tmp_path, monkeypatch, replay_forgotten,

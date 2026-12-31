@@ -97,7 +97,9 @@ TURN_TEXT_LIMIT = 800
 _DIALOGUE_CHAR_BUDGET = 12 * 240
 
 
-def recent_dialogue(history: Sequence[object]) -> list[dict[str, str]]:
+def recent_dialogue(
+    history: Sequence[object], *, recalled: set[str] | None = None,
+) -> list[dict[str, str]]:
     """Keep complete recent messages, evicting the oldest first."""
     remaining = _DIALOGUE_CHAR_BUDGET
     entries = []
@@ -110,6 +112,8 @@ def recent_dialogue(history: Sequence[object]) -> list[dict[str, str]]:
         text = content.strip()
         if len(text) > remaining:
             break
+        if recalled is not None:
+            recalled.update(entry.get("recalled", ()))
         entries.append({"role": entry["role"], "content": text})
         remaining -= len(text)
     return entries[::-1]

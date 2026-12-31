@@ -449,6 +449,8 @@ class _TurnEvidence:
     revisions: dict[str, int] = field(default_factory=dict)
     sources: set[str] = field(default_factory=set)
     observation_sources: set[str] = field(default_factory=set)
+    prior_recall: set[str] = field(default_factory=set)
+    current_recall: set[str] = field(default_factory=set)
     reminders: dict[str, _memory.StandingLease] = field(default_factory=dict)
     permission: Callable[[], bool] | None = None
 
@@ -604,7 +606,10 @@ def build_working_context(
     conv = getattr(host, "conversation", None)
     histories = getattr(conv, "histories", None)
     raw_history = histories.get(robot_id, ()) if isinstance(histories, Mapping) else ()
-    recent_history = recent_dialogue(tuple(raw_history))
+    recent_history = recent_dialogue(
+        tuple(raw_history),
+        recalled=planning.prior_recall if planning and local_model and proactive is None else None,
+    )
     observations: dict[str, object] = {}
     checkpoint = getattr(state, "scene_checkpoint", None)
     if local_model and proactive is None and checkpoint is not None:
@@ -785,7 +790,7 @@ def build_working_context(
 
 
 def _append_conversation_history(
-    host: Any, robot_id: str, *, role: str, text: str,
+    host: Any, robot_id: str, *, role: str, text: str, recalled: set[str] | None = None,
 ) -> None:
     clean = str(text).strip()
     if not clean:
@@ -797,7 +802,13 @@ def _append_conversation_history(
     bucket = histories.setdefault(robot_id, [])
     if not isinstance(bucket, list):
         return
-    bucket.append({"role": role, "content": clean[:TURN_TEXT_LIMIT]})
+    message: dict[str, object] = {"role": role, "content": clean[:TURN_TEXT_LIMIT]}
+    if recalled:
+        # A chain of restatements can outlive the history window. Never truncate its sources.
+        if len(recalled) > _MAX_COMPLETED_TURNS_PER_ROBOT:
+            return
+        message["recalled"] = tuple(sorted(recalled))
+    bucket.append(message)
     if len(bucket) > _MAX_HISTORY_TURNS:
         del bucket[: len(bucket) - _MAX_HISTORY_TURNS]
 
@@ -1738,6 +1749,11 @@ def build_active_tool_registry(
                 spatial_data.get("sightings")
             )
             retain[call.call_id] = lambda: grant(has_spatial_data)
+            if local_endpoint:
+                rows = local_data["episodes" if op == "read" else "memories"]
+                state_bag["evidence"].current_recall.update(
+                    row["event_id"] for row in rows if row["event_id"]
+                )
         if not local_endpoint:
             # Q21: Never forward recalled local memory text to a remote endpoint.
             return {
@@ -2699,7 +2715,8 @@ async def run_brain_turn(
             # A joined caller can share a current inspection. A later retry cannot.
             private = bool(
                 has_visual_context() or inherited_private_target or planning.observation_sources
-                or "look" in executed_tools or (local_model and local_recall_permissions)
+                or planning.prior_recall or "look" in executed_tools
+                or (local_model and local_recall_permissions)
             )
             return replies.publish(
                 owned_settlement, resolved, supplied_target=turn.active_target,
@@ -3087,9 +3104,12 @@ async def run_brain_turn(
                         for i in context.get("standing_intents", ()))
             ):
                 planning.sources.add(correction.source_event_id)
+            planning.sources.update(planning.prior_recall)
             if planning.sources:
                 turn_state.bind_project_sources(start_gen, planning.sources)
-            if (projects or context.get("ideas")) and planning.permission is None:
+            if planning.permission is None and (
+                projects or context.get("ideas") or planning.prior_recall
+            ):
                 planning.permission = host._extended_tool_permission(robot_id, "project_context")
             if local_model and duration:
                 # Prior dialogue is not a live request after a canceled or superseded question.
@@ -3969,7 +3989,10 @@ async def run_brain_turn(
         if active_turn.is_directed and not evaluate_only:
             _append_conversation_history(host, robot_id, role="user", text=active_turn.text)
             if outcome_label == "spoken" and speak_text:
-                _append_conversation_history(host, robot_id, role="assistant", text=speak_text)
+                _append_conversation_history(
+                    host, robot_id, role="assistant", text=speak_text,
+                    recalled=planning.prior_recall | planning.current_recall,
+                )
         if not _vision_current():
             return await _visual_silence(submitted=outcome_label == "spoken")
         if decision.active_target is not None:
