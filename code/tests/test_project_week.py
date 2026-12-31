@@ -1407,9 +1407,11 @@ async def test_pending_project_edit_cannot_restore_forgotten_view(
         assert not receipts
 
 
-@pytest.mark.parametrize("elapsed,ttl", [(900, None), (86460, 172800)])
+@pytest.mark.parametrize("elapsed,ttl,rewrite", [
+    (900, None, False), (900, None, True), (86460, 172800, False),
+])
 async def test_resume_saved_thought_and_advance_from_its_receipts(
-    tmp_path, monkeypatch, elapsed, ttl,
+    tmp_path, monkeypatch, elapsed, ttl, rewrite,
 ):
     token, _ = _set_env_tokens(monkeypatch)
     now = time.time()
@@ -1495,7 +1497,7 @@ async def test_resume_saved_thought_and_advance_from_its_receipts(
         })
 
     now += 86400
-    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, projects):
         assert await projects() == [saved]
         before = len(contexts)
         await _opportunity(rt)
@@ -1505,6 +1507,30 @@ async def test_resume_saved_thought_and_advance_from_its_receipts(
         assert offered["id"] == saved["id"] and offered["revision"] == saved["revision"]
         assert offered["last_verified_step"] == progress
         assert offered["next_experiment"] == "Compare shapes."
+        assert offered["summary"] == thought
+        assert original.source_event_id and original.source_event_id != game["source_event_id"]
+        independent = "Keep the puzzle rules on the board."
+        if rewrite:
+            await post(f"{_API}/projects/{game['id']}", {
+                "expected_revision": offered["revision"], "summary": independent,
+            })
+        removed = await post(f"{_API}/forget", {"event_ids": [original.source_event_id]})
+        assert removed["ideas_deleted"] == 1
+
+    now += 86400
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
+        retained, = await projects()
+        before = len(contexts)
+        await _opportunity(rt)
+        current, = contexts[before]["active_projects"]
+        assert current["revision"] == retained["revision"]
+        for row in (retained, current):
+            assert row["state"] == "active" and row["id"] == game["id"]
+            assert row["last_verified_step"] == progress
+            assert row["next_experiment"] == "Compare shapes."
+            if rewrite:
+                assert row["summary"] == independent
+        assert "violet key" not in (retained["summary"] + " " + current["summary"]).casefold()
 
 
 @pytest.mark.parametrize("forget", ["thought", "unrelated"])
