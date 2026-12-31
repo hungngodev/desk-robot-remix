@@ -79,6 +79,9 @@ async def test_actual_interruption_can_be_annotated_without_learning(feedback_ap
 
 @pytest.mark.parametrize(("select_outcome", "feedback", "signal"), [
     (False, "Helpful", "positive"), (True, "Not helpful", "negative"),
+    (True, "Thanks.", "positive"),
+    (True, "No thanks.", "negative"),
+    (True, "No, thanks.", "negative"),
     (True, "Rất hữu ích.", "positive"), (False, "Không hữu ích.", "negative"),
     (True, "Tôi chưa có ý kiến.", None), (True, "Cái này hay xảy ra.", None),
     (False, "Hữu ích không?", None), (True, "Không hay lắm.", "negative"),
