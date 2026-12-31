@@ -320,7 +320,9 @@ async def test_private_finish_belongs_only_to_one_fresh_save(tmp_path, monkeypat
         assert len(requests) == (2 if case in ("stale", "existing") else 1)
 
 
-@pytest.mark.parametrize("cause", ["human", "expired", "missing_receipt"])
+@pytest.mark.parametrize("cause", [
+    "human", "expired", "missing_receipt", "pause", "stale_pause",
+])
 async def test_saved_work_never_licenses_a_retired_reply(tmp_path, monkeypatch, cause):
     token, _ = _set_env_tokens(monkeypatch)
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
@@ -333,7 +335,7 @@ async def test_saved_work_never_licenses_a_retired_reply(tmp_path, monkeypatch, 
             "on_success": {"action": "speak", "text": "Fancy a puzzle?"},
         }])
 
-    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, projects):
         execute = ActiveToolRegistry.execute_batch
 
         async def retire_after_write(*args, **kwargs):
@@ -345,14 +347,27 @@ async def test_saved_work_never_licenses_a_retired_reply(tmp_path, monkeypatch, 
                 monkeypatch.setattr(
                     type(rt.pet), "_observation_age_s", staticmethod(lambda *a, **kw: 1000),
                 )
+            elif cause in ("pause", "stale_pause"):
+                game, = await projects()
+                try:
+                    await post(f"{_API}/projects/{game['id']}", {
+                        "expected_revision": game["revision"] + int(cause == "stale_pause"),
+                        "state": "paused",
+                    })
+                except httpx.HTTPStatusError as exc:
+                    assert cause == "stale_pause" and exc.response.status_code == 409
             else:
                 return ()
             return results
 
         monkeypatch.setattr(ActiveToolRegistry, "execute_batch", retire_after_write)
         await _opportunity(rt)
-        assert [p["title"] for p in await projects()] == ["Puzzle"]
-        assert not rt.conversation.speaker.spoken
+        game, = await projects()
+        assert game["title"] == "Puzzle"
+        assert game["state"] == ("paused" if cause == "pause" else "active")
+        assert game["revision"] == 1 + int(cause == "pause")
+        expected = [(_ROBOT, "Fancy a puzzle?")] if cause == "stale_pause" else []
+        assert rt.conversation.speaker.spoken == expected
 
 
 @pytest.mark.parametrize("finish", [
