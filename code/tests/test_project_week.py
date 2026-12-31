@@ -7,13 +7,14 @@ reopen the same virtual pet each day and keep the real initiative deadline.
 
 import argparse
 import asyncio
+import hashlib
 import json
 import shutil
 import tempfile
 import time
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -1325,19 +1326,19 @@ _SCENES = (
 )
 
 
-async def _score_view(rt):
+async def _score_view(rt, jpeg):
     world = rt.world_for(_ROBOT)
     truth = world.truth_snapshot()
     expected = sorted(
         name.removesuffix("s") for name, obj in truth["objects"].items()
         if obj["shape"] == "key" and not obj["occluded"]
     )
-    jpeg = await rt.coordinator.heads[_ROBOT].snapshot()
     hits = await rt.coordinator.vision.detect(jpeg, "keys")
     with Image.open(BytesIO(jpeg)) as frame:
         status, _ = select_unique_detection(hits, "keys", *frame.size, 0.85)
     observed = sorted(hit.observed_label for hit in hits)
     return {
+        "frame_sha256": hashlib.sha256(jpeg).hexdigest(),
         "backend": type(world).__name__, "neutral_view": status,
         "matches_truth": observed == expected, "key_count": len(expected),
     }
@@ -1395,27 +1396,41 @@ def _observation_trace(first, receipts, previous, current):
     }
 
 
+def _copy_store(source, path):
+    if source.memory_dir.exists():
+        shutil.copytree(source.memory_dir, path / "memory")
+    return source.model_copy(deep=True, update={
+        "memory_dir": path / "memory", "trials_file": path / "trials.csv",
+    })
+
+
+async def _desk_opportunity(rt):
+    media = rt.virtual_media
+    with patch.object(media, "record_desk_view", wraps=media.record_desk_view) as capture:
+        start = time.monotonic()
+        state = await _opportunity(rt)
+        elapsed = time.monotonic() - start
+    # Score the actual tool exposure. An unused view is only a control.
+    pixels = (capture.call_args.args[1] if capture.called
+              else await rt.coordinator.heads[_ROBOT].snapshot())
+    view = await _score_view(rt, pixels)
+    assert view["backend"] == "LabDesk"
+    return state, elapsed, dict(view, captured_by_pip=capture.called), pixels
+
+
 async def _compare_history(settings, token, provider, prompts, seed, set_day, start_day):
     """Fork a closed test store. Only rendered pixels and remembered evidence can reach Pip."""
     names = {"blue block", "red keys", "blue keys", "red tape", "wrapped candy"}
     root = settings.memory_dir.parent / "history"
-
-    def fork(source, name):
-        path = root / name
-        shutil.copytree(source.memory_dir, path / "memory")
-        return source.model_copy(deep=True, update={
-            "memory_dir": path / "memory", "trials_file": path / "trials.csv",
-        })
 
     async def tick(config, visible, previous):
         prompts.clear()
         async with _project_app(config, token, provider) as (rt, post, _, projects):
             assert await projects() == previous
             await _set_scene(post, hide=sorted(names - {visible}))
-            frame = await rt.coordinator.heads[_ROBOT].snapshot()
+            state, _, _, frame = await _desk_opportunity(rt)
             labels = [hit.observed_label for hit in await rt.coordinator.vision.survey(frame)]
             assert labels == ([visible.removesuffix("s")] if visible else [])
-            state = await _opportunity(rt)
             current = await projects()
             receipts = prompts[-1].get("tool_results", [])
             prior = {p["id"]: p for p in previous}
@@ -1433,7 +1448,7 @@ async def _compare_history(settings, token, provider, prompts, seed, set_day, st
     set_day(start_day + 1)
     branches = {}
     for key, item in (("block", "blue block"), ("key", "red keys"), ("empty", None)):
-        branch = fork(settings, key)
+        branch = _copy_store(settings, root / key)
         rows = await tick(branch, item, [seed])
         game = next(p for p in rows if p["id"] == seed["id"])
         assert game["source_event_id"] == seed["source_event_id"]
@@ -1441,7 +1456,7 @@ async def _compare_history(settings, token, provider, prompts, seed, set_day, st
             assert item and game["observed_label"] == item.removesuffix("s")
         branches[key] = branch, rows
         if game["observation_event_id"] and "forgotten" not in branches:
-            removed = fork(branch, "forgotten")
+            removed = _copy_store(branch, root / "forgotten")
             async with _project_app(removed, token, provider) as (_, post, _, projects):
                 await post(_API + "/forget", {"event_ids": [game["observation_event_id"]]})
                 clean = await projects()
@@ -1453,7 +1468,7 @@ async def _compare_history(settings, token, provider, prompts, seed, set_day, st
         set_day(day)
         controls = []
         for key, (branch, rows) in branches.items():
-            probe = fork(branch, f"{key}-{day}")
+            probe = _copy_store(branch, root / f"{key}-{day}")
             current = await tick(probe, item, rows)
             first = prompts[0].copy()
             first["active_projects"] = [
@@ -1498,13 +1513,14 @@ async def _week(
 
     monkeypatch.setattr(time, "time", lambda: now)
     monkeypatch.setattr(time, "localtime", lambda t=None: localtime(t if t is not None else now))
-    prompts, responses, offered = [], [], []
+    prompts, responses, offered, requests = [], [], [], []
 
     async def observe(request):
         if request.method != "POST":
             return
         payload = json.loads(request.content)
         messages = payload["messages"]
+        requests.append(hashlib.sha256(request.content).hexdigest())
         offered.append([t["function"]["name"] for t in payload.get("tools", [])])
         assert character in messages[0]["content"]
         prompts.append(_activity_prompt(request))
@@ -1538,6 +1554,30 @@ async def _week(
     origin = "no_project"
     timing, topic = [], []
     progress, private_work, idle, deferred, empty = [], [], [], [], []
+    quiet_after_tools, empty_after_tools = [], []
+    pairs = {}
+    compare_desk = compare_history and not owner
+
+    async def play_day(rt, post, day):
+        if day == 1:
+            await post(f"{_API}/behavior", {"character": character, "expected_revision": 0})
+        prompts.clear()
+        responses.clear()
+        offered.clear()
+        requests.clear()
+        if mujoco:
+            await _set_scene(post, *(_SCENES[day - 1] if day <= 7 else _SCENES[0]))
+            state, elapsed, view, _ = await _desk_opportunity(rt)
+        else:
+            start = time.monotonic()
+            state = await _opportunity(rt)
+            elapsed, view = time.monotonic() - start, {}
+        if len(responses) < len(requests):
+            final = "no_response"
+        else:
+            final = responses[-1] if responses else "no_request"
+        return state, elapsed, dict(view, final_response=final)
+
     looks, records, retrieved, rechecks = [], [], [], []
     client = runtime_http_client() if transport is None else httpx.AsyncClient(
         transport=transport, trust_env=False,
@@ -1557,10 +1597,11 @@ async def _week(
                     compare_history = False
             previous_day = day
             set_day(day)
+            paired = compare_desk and (day == 1 or (previous and len(pairs) == 1))
+            if paired:
+                copy = _copy_store(settings, directory / f"same-desk-{day}")
             async with _project_app(settings, token, provider) as (rt, post, ask, projects):
-                if day == 1:
-                    await post(f"{_API}/behavior", {"character": character, "expected_revision": 0})
-                else:
+                if day != 1:
                     assert {p["id"]: p for p in await projects()} == previous
                 if owner and day in (3, 6):
                     edit = {"state": "paused" if day == 3 else "active"}
@@ -1578,23 +1619,14 @@ async def _week(
                     saved = next(p for p in await projects() if p["id"] == updated["id"])
                     previous[saved["id"]] = saved
                     assert not rt.conversation.speaker.spoken
-                view = {}
-                if mujoco:
-                    scene = _SCENES[day - 1] if day <= 7 else _SCENES[0]
-                    await _set_scene(post, *scene)
-                    view = await _score_view(rt)
-                    assert view["backend"] == "LabDesk"
-                prompts.clear()
-                responses.clear()
-                offered.clear()
-                start = time.monotonic()
-                state = await _opportunity(rt)
-                elapsed = time.monotonic() - start
+                state, elapsed, view = await play_day(rt, post, day)
                 spoken = rt.conversation.speaker.spoken
                 text = " ".join(line for _, line in spoken)
                 current = await projects()
                 receipts = prompts[-1].get("tool_results", []) if prompts else []
                 trace = _observation_trace(prompts[0], receipts, previous, current)
+                if paired:
+                    pairs[day] = (copy, previous, view, requests[0], offered.copy(), trace)
                 if trace["look_results"]:
                     looks.append(day)
                 if trace["stored_observations"]:
@@ -1626,8 +1658,14 @@ async def _week(
                     "tool_only", "tool_partial",
                 ):
                     private_work.append(day)
-                if state.last_activity_decision == "silence" and not receipts:
-                    kind = responses[-1]
+                kind = view["final_response"]
+                if receipts:
+                    if kind == "empty":
+                        empty_after_tools.append(day)
+                    elif (kind == "explicit_silence"
+                          and state.last_initiative_suppression == "model_chose_silence"):
+                        quiet_after_tools.append(day)
+                elif state.last_activity_decision == "silence":
                     expected = {
                         "explicit_silence": "model_chose_silence",
                         "empty": "empty_model_response",
@@ -1699,8 +1737,27 @@ async def _week(
                             assert "violet" in active["next_experiment"].lower()
                     assert game["last_verified_step"] == saved["last_verified_step"]
                     saved = game
+        # Repeat only after the original week so controls cannot steer its next turn.
+        for day, (copy, prior, baseline, first_request, tools, original) in pairs.items():
+            set_day(day)
+            async with _project_app(copy, token, provider) as (rt, post, _, projects):
+                assert {p["id"]: p for p in await projects()} == prior
+                state, _, view = await play_day(rt, post, day)
+                trace = _observation_trace(
+                    prompts[0], prompts[-1].get("tool_results", []), prior, await projects(),
+                )
+                print(json.dumps({
+                    "same_desk_day": day, "same_request": first_request == requests[0],
+                    "same_frame": baseline["frame_sha256"] == view["frame_sha256"],
+                    "same_tools": tools == offered, "same_results": (
+                        original["look_results"] == trace["look_results"]
+                        and baseline["captured_by_pip"] == view["captured_by_pip"]
+                    ),
+                    "decision": state.last_activity_decision, **view, **trace,
+                }))
         if compare_history and not owner:
             print(json.dumps({"history_skipped": "no eligible independent project"}))
+        set_day(previous_day)
         async with _project_app(settings, token, provider) as (_, _, _, projects):
             assert {p["id"]: p for p in await projects()} == previous
         print(json.dumps({
@@ -1709,6 +1766,8 @@ async def _week(
             "confirmed_recheck_days": rechecks,
             "proposal_changed_days": progress, "private_work_days": private_work,
             "silent_without_tools_days": idle, "empty_days": empty, "deferred": deferred,
+            "quiet_after_tools_days": quiet_after_tools,
+            "empty_after_tools_days": empty_after_tools,
             "correction_mentioned_days": topic, "reopened_projects": len(previous),
         }))
         if transport is not None:
@@ -1963,18 +2022,14 @@ async def test_matched_sighting_replay_keeps_original_week_independent(
     tmp_path, monkeypatch, capsys,
 ):
     pytest.importorskip("mujoco")
-    created = False
-
     def model(request):
-        nonlocal created
         context = _activity_prompt(request)
         if receipts := context.get("tool_results"):
             data = receipts[-1].get("data", {})
             if offer := data.get("optional_idea_arguments_to_record_this_observation"):
                 return _native_project_calls([offer])
             return _say('{"action":"silence"}')
-        if not created:
-            created = True
+        if not context.get("active_projects"):
             return _native_project_calls([{"op": "promote_project", "title": "Patterns"}])
         game, = context["active_projects"]
         call = _look_call()
@@ -1987,6 +2042,14 @@ async def test_matched_sighting_replay_keeps_original_week_independent(
                 owner=False, mujoco=True, compare_history=True)
     rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     cases = {row["history_case"]: row for row in rows if "history_case" in row}
+    pairs = [row for row in rows if "same_desk_day" in row]
+    assert [row["same_desk_day"] for row in pairs] == [1, 2]
+    for pair in pairs:
+        assert pair["same_frame"] and pair["same_request"]
+        assert pair["same_results"] and pair["same_tools"]
+    (target, labels), = pairs[1]["look_results"]
+    assert target is None and set(labels) == {"red tape", "red key", "blue block", "yellow candy"}
+    assert rows[-1]["quiet_after_tools_days"] == [1, 2, 3, 4, 5, 6, 7, 15]
     assert cases["block-3"]["confirmed_rechecks"] == ["blue block"]
     assert cases["key-15"]["confirmed_rechecks"] == ["red key"]
     for name in ("empty", "forgotten"):
@@ -2014,6 +2077,7 @@ async def test_no_owner_week_separates_private_work_and_speech(tmp_path, monkeyp
                 return _native_project_calls([{**update, "next_experiment": "Alternate colors."}])
             if day == 5:
                 assert receipts[0]["ok"] and not receipts[0]["data"]["created"]
+                return _say("  ")
             return _say('{"action":"silence"}')
         day += 1
         if day == 1:
@@ -2066,6 +2130,8 @@ async def test_no_owner_week_separates_private_work_and_speech(tmp_path, monkeyp
     assert report["private_work_days"] == ([2, 3, 15] if lab else [2, 3])
     assert report["silent_without_tools_days"] == [7]
     assert report["empty_days"] == [6]
+    assert report["quiet_after_tools_days"] == ([2, 3, 15] if lab else [2, 3])
+    assert report["empty_after_tools_days"] == [5]
 
 
 @pytest.mark.parametrize("ending", [
@@ -2129,8 +2195,8 @@ if __name__ == "__main__":
             "change and inventing puzzles over days. You enjoy quiet and short remarks."
         )))
     for owner, style in trials:
-        with tempfile.TemporaryDirectory() as root, pytest.MonkeyPatch.context() as patch:
+        with tempfile.TemporaryDirectory() as root, pytest.MonkeyPatch.context() as env:
             asyncio.run(_week(
-                Path(root), patch, None, owner=owner, character=style, mujoco=use_lab,
+                Path(root), env, None, owner=owner, character=style, mujoco=use_lab,
                 model=options.model, port=options.port, compare_history=options.compare_history,
             ))
