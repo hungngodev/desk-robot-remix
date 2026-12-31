@@ -338,6 +338,43 @@ async def test_simulated_chat_multi_round_tool_execution(tmp_path):
     assert speaker.spoken and speaker.spoken[-1][1] == "I saved that idea and smiled!"
 
 
+@pytest.mark.parametrize("question", [
+    "What do you remember about the workshop?",
+    "Bạn có nhớ cuốn sổ ở đâu không?",
+    'Tim trong ky uc va cho toi biet "cuon so" o dau.',
+])
+async def test_directed_memory_question_offers_unmodified_search_without_forcing_it(
+    tmp_path, question,
+):
+    sent = []
+
+    def respond(request):
+        messages = json.loads(request.content)["messages"]
+        sent.append(json.loads(messages[-1]["content"]))
+        return httpx.Response(200, json={"message": {"content": '{"action":"silence"}'}})
+
+    context = {"role": "human", "text": question, "is_directed": True}
+    settings = _make_settings(tmp_path, mode="hardware")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        chat = OllamaChat(settings, client)
+        choice = await chat.decide(context)
+        assert choice.action == "silence" and not choice.tool_calls
+        assert sent.pop()["memory_search"] == {
+            "name": "recall", "arguments": {"op": "search", "scope": "all", "query": question},
+        }
+        await chat.decide(context, tools=["look"])
+        await chat.decide({**context, "text": "Remind me in five minutes to water the plant."})
+        await chat.decide({**context, "text": "Do you see the lamp?"})
+        await chat.decide({**context, "is_directed": False})
+        await chat.decide({**context, "active_target": "notebook"})
+        await chat.decide({**context, "tool_results": [{"name": "recall", "ok": False}]})
+        settings.voice_memory_tools_enabled = False
+        await chat.decide(context)
+        remote = _make_settings(tmp_path, endpoint_url="https://remote.example.invalid")
+        await OllamaChat(remote, client).decide(context)
+    assert all("memory_search" not in msg for msg in sent)
+
+
 async def test_ollama_chat_decide_system_prompt_tools_plaintext_and_remote_redaction(tmp_path):
     """OllamaChat sends character/prefs locally, real TOOL_SCHEMAS, handles plain-text reply."""
     requests: list[dict] = []

@@ -402,6 +402,14 @@ _EXPLICIT_MEMORY_SEARCH = re.compile(
 )
 
 
+def asks_for_memory(text: str) -> bool:
+    """Recognize a retrieval question without treating a reminder request as a search."""
+    prefix = _VOICE_RECALL_PREFIX.match(text.strip().casefold())
+    if prefix and "remind me" not in prefix[0]:
+        return True
+    return explicit_memory_search(text) is not None
+
+
 def explicit_memory_search(text: str) -> tuple[str, bool] | None:
     """Return the search subject and whether it is plain Vietnamese ASR."""
     question = " ".join(unicodedata.normalize("NFC", text).split()).rstrip(" ?!.,…")

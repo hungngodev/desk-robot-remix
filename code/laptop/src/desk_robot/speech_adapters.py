@@ -21,6 +21,7 @@ from .async_tool_scheduler import READONLY_ROUTE_ORDER
 from .config import RobotConfig, Settings, is_local_endpoint, secret
 from .expression_policy import MODEL_MOODS
 from .json_strict import reject_nonfinite_json, unique_json_pairs
+from .memory import asks_for_memory
 from .proactive_brain import (
     ACTIVE_TOOLS,
     PRIVATE_HISTORY_MARKERS,
@@ -706,6 +707,20 @@ class OllamaChat:
                         'can record a sighting using the preceding look_call_id.'
                     )
                 public_policy += ' Previous observations are history.'
+        directed = payload.get("role") == "human" and payload.get("is_directed") is True
+        question = payload.get("text")
+        suggest_search = (
+            local and directed and ep.api_format == "ollama" and "recall" in allowed
+            and (self.settings.mode != "hardware" or self.settings.voice_memory_tools_enabled)
+            and not payload.get("tool_results") and not payload.get("active_target")
+            and isinstance(question, str) and len(question) <= 240 and asks_for_memory(question)
+        )
+        if suggest_search:
+            public_policy += (
+                " For questions about what you remember, use recall before answering. "
+                "A memory_search is a suggested call, not a result. "
+                "Keep the original query unchanged."
+            )
         messages: list[dict] = []
         if local:
             messages.append({"role": "system", "content": " ".join([*system_parts, public_policy])})
@@ -729,6 +744,10 @@ class OllamaChat:
         for key in ("active_target", "text", "tool_results"):
             if key in user_payload:
                 user_payload[key] = user_payload.pop(key)
+        if suggest_search:
+            user_payload["memory_search"] = {
+                "name": "recall", "arguments": {"op": "search", "scope": "all", "query": question},
+            }
         encoded_images = [
             base64.b64encode(img).decode("ascii")
             for img in (images or ())
@@ -790,7 +809,6 @@ class OllamaChat:
             # Preserve Ollama's prompt prefix as a survey or the read budget retires tools.
             allowed.sort(key=lambda name: (name in READ_ONLY_ACTIVE_TOOLS, name == "look"))
         idea_spec = None
-        directed = payload.get("role") == "human" and payload.get("is_directed") is True
         if "idea" in allowed and not directed:
             idea_spec = _undirected_idea_tool(temporary_only=temporary_ideas_only)
         tool_defs = self._build_tool_defs(allowed, idea_spec=idea_spec)
