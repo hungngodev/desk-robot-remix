@@ -911,6 +911,7 @@ async def _execute_local_recall(
             robot_id,
             query_hint=raw_query,
             exclude_event_id=exclude_event_id,
+            request_current=request_current,
         )
         raw_mem = mem_receipt.get("data", {}).get("memory_recall")
         if isinstance(raw_mem, Mapping):
@@ -1700,7 +1701,7 @@ def build_active_tool_registry(
         conversation = host.conversation
         stop_generation = conversation.stop_generation
 
-        def exact_read_current() -> bool:
+        def request_current() -> bool:
             return (
                 not host._closed
                 and host.turn_states[robot_id].generation == turn.turn_generation
@@ -1711,7 +1712,7 @@ def build_active_tool_registry(
 
         local_data = await _execute_local_recall(
             host, robot_id, call.arguments, turn, exclude_event_id=exclude_id,
-            request_current=exact_read_current if op == "read" else None,
+            request_current=request_current,
         )
         if grant is not None:
             spatial_data = local_data.get("spatial_recall")
@@ -2836,6 +2837,7 @@ async def run_brain_turn(
             try:
                 local_data = await _execute_local_recall(
                     host, robot_id, {"op": "search"}, active_turn,
+                    request_current=still_valid_local,
                 )
                 reply_text = _synthesize_local_recall_reply(local_data)
                 spatial_data = local_data.get("spatial_recall")

@@ -56,7 +56,10 @@ async def _share_episode(runtime, client, operator, source, recipient):
     assert copied is not None and copied.source_robot == source and not copied.witnessed
 
 
-async def _turn(client, runtime, operator, robot, event, arguments=None, before_tool=None):
+async def _turn(
+    client, runtime, operator, robot, event, arguments=None, before_tool=None,
+    *, text="Check the stored silver key notes.",
+):
     contexts = []
 
     async def model(request):
@@ -77,7 +80,7 @@ async def _turn(client, runtime, operator, robot, event, arguments=None, before_
         runtime.conversation.chat = OllamaChat(runtime.settings, local)
         response = await client.post(
             f"/v1/pet/{robot}/turn", headers=operator,
-            json={"event_id": event, "text": "Check the stored silver key notes."},
+            json={"event_id": event, "text": text},
         )
     return response, contexts
 
@@ -284,3 +287,66 @@ async def test_explicit_read_retires_held_worker_without_next_id(settings, token
         assert PEER_TEXT not in json.dumps(contexts[-1].get("tool_results", []))
         assert OWN_EVENT not in read_ids
         assert not runtime.conversation.has_pending_memory_reads()
+
+
+@pytest.mark.parametrize("remote", [False, True])
+async def test_speech_onset_retires_search_before_episode_read(
+    settings, tokens, monkeypatch, remote,
+):
+    _local_settings(settings)
+    if remote:
+        settings.model_endpoint_url = "https://remote.example.invalid"
+    rid = settings.robots[0].id
+    operator = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
+    async with AsyncExitStack() as stack:
+        runtime, client = await _open_runtime(stack, settings)
+        store = runtime.memory
+        assert store.remember(
+            rid, OWN_EVENT, OWN_TEXT, kind="object", source_robot=rid, witnessed=True,
+        )
+        loop = asyncio.get_running_loop()
+        started, release = asyncio.Event(), threading.Event()
+        facts, search = store.core_facts, store.search
+        queries = []
+
+        def held_facts(*args, **kwargs):
+            rows = facts(*args, **kwargs)
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(4)
+            return rows
+
+        def track_search(robot, query, **kwargs):
+            queries.append(query)
+            return search(robot, query, **kwargs)
+
+        async def before_tool():
+            monkeypatch.setattr(store, "core_facts", held_facts)
+            monkeypatch.setattr(store, "search", track_search)
+
+        args = {"op": "search", "scope": "memory", "query": "silver key"}
+        question = "Do you remember the silver key?"
+        if remote:
+            await before_tool()
+        old = asyncio.create_task(_turn(
+            client, runtime, operator, rid, "old", args, before_tool, text=question,
+        ))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            await runtime._on_voice_interrupt(rid, "speech_start")
+            assert runtime.conversation.has_pending_memory_reads()
+        finally:
+            release.set()
+        reply, contexts = await old
+        await runtime.conversation.drain_memory_reads()
+        assert reply.status_code == 200, reply.text
+        assert not queries
+        assert reply.json()["action"] == "silence"
+        assert OWN_TEXT not in reply.text and OWN_TEXT not in json.dumps(contexts)
+        await runtime._on_voice_interrupt(rid, "speech_end")
+        fresh, seen = await _turn(client, runtime, operator, rid, "fresh", args, text=question)
+        if remote:
+            assert not contexts and not seen
+            assert "AMBER" in fresh.text
+        else:
+            assert OWN_EVENT in _episodes(fresh, seen, search=True)
+        assert len(queries) == 1

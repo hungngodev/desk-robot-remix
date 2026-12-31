@@ -1400,12 +1400,15 @@ async def recall_memory_read(
 
 async def proactive_memory_recall_receipt(
     owner: Any, robot_id: str, query_hint: str = "", *, exclude_event_id: str = "",
+    request_current: Callable[[], bool] | None = None,
 ) -> ProactiveContextReceipt:
     """Read curated facts and topical/recent episodes under live consent fences."""
     settings = getattr(owner, "settings", None)
     clean_query = " ".join(query_hint.split())[:240] if isinstance(query_hint, str) else ""
     clean_exclude = exclude_event_id.strip() if isinstance(exclude_event_id, str) else ""
-    async with recall_memory_read(owner, robot_id) as (memory, own_only, read):
+    async with recall_memory_read(owner, robot_id, request_current=request_current) as (
+        memory, own_only, read,
+    ):
         speech_scope, time_scope, query = voice_recall_scope(clean_query or None)
         kwargs = {"own_only": own_only, "limit": 4 if query is None and clean_exclude else 3}
         if speech_scope is not None:
