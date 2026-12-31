@@ -500,3 +500,47 @@ async def test_directed_approach_reply_matches_dispatch(
                 assert draft not in reply["text"] and draft not in retry["text"]
                 history = rt.conversation.histories.get(ROBOT, ())
                 assert all(draft not in entry["content"] for entry in history)
+
+
+async def test_spatial_recall_preserves_survey_coordinates(tmp_path, clock):
+    rt = await launch(tmp_path, "desk")
+    replies = []
+
+    class Planner:
+        async def decide(self, context, tools, *, turn_generation):
+            if rows := context.get("tool_results"):
+                replies.extend(rows)
+                return BrainDecision(action="silence")
+            return BrainDecision(action="tool", tool_calls=(
+                ToolCall("seen", "recall", {"op": "search", "scope": "spatial"}, turn_generation),
+            ))
+
+    try:
+        clock.now = time.monotonic() + 0.1
+        await rt.apply_owner_permissions(ROBOT, camera_enabled=True, motion_enabled=True)
+        state = rt.spatial.state(ROBOT)
+        transform = state.map_to_odom
+        assert transform and transform.point(0, 0) != (0, 0)
+        projected = {
+            (ev.label, ev.frame_seq): ev.floor_mm for ev in state.observations
+            if ev.floor_mm is not None
+        }
+        assert projected
+        rt.pet.states[ROBOT].enabled = True
+        rt.pet.conversation.chat = Planner()
+        await rt.pet.run_brain_turn(ROBOT, InteractionTurn(
+            ROBOT, 0, "human", "Where did you see things?", is_directed=True,
+            source_event_id="desk-recall",
+        ))
+        receipt, = replies
+        assert receipt["ok"], receipt
+        spatial = receipt["data"]["spatial_recall"]
+        assert spatial["sightings"] and not spatial["navigation_authorized"]
+        assert spatial["frame"] in ("map", "odom")
+        for row in spatial["sightings"]:
+            assert row["current_presence"] == "unknown"
+            xy = row["floor_mm"]
+            mapped = transform.point(*xy) if spatial["frame"] == "odom" else tuple(xy)
+            assert mapped == pytest.approx(projected[row["label"], row["frame_seq"]], abs=1)
+    finally:
+        await rt.close()
