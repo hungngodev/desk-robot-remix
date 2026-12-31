@@ -21,6 +21,7 @@ import pytest
 from desk_robot.config import load_settings
 from desk_robot.object_detector import select_unique_detection
 from desk_robot.speech_adapters import OllamaChat, runtime_http_client
+from desk_robot.virtual_desk import desk_label_names
 from PIL import Image
 from test_phase7_virtual_sessions import _make_settings, _set_env_tokens
 from test_project_brain_tool_outcome import (
@@ -398,20 +399,27 @@ def _record_view(game, call_id):
     }
 
 
-@pytest.mark.parametrize(("scene", "hide", "claim", "outcome"), [
-    ("red_tape_blue_keys", (), "I can see the blue key.", "speak"),
-    ("default", ("blue keys",), "I see a red key on the virtual desk!", "speak"),
-    ("red_tape_blue_keys", (), "I can see the red key.", "reject"),
-    ("red_tape_blue_keys", (), "I see the blue key and a mug.", "reject"),
-    ("red_tape_blue_keys", (), "I see the blue key on your desk.", "reject"),
-    ("red_tape_blue_keys", ("blue keys",), "I can see the blue key.", "reject"),
-    ("default", (), "I see a red key.", "reject"),
-    ("red_tape_blue_keys", (), "I can see the blue key.", "retired"),
-    ("red_tape_blue_keys", (), "I can see the blue key.", "consent_changed"),
-    ("red_tape_blue_keys", (), "I can see a blue key by the lamp.", "reject"),
+@pytest.mark.parametrize(("scene", "hide", "focus", "claim", "outcome"), [
+    ("red_tape_blue_keys", (), "keys", "I can see the blue key.", "speak"),
+    ("default", ("blue keys",), "keys", "I see a red key on the virtual desk!", "speak"),
+    ("red_tape_blue_keys", (), "keys", "I can see the red key.", "reject"),
+    ("red_tape_blue_keys", (), "keys", "I see the blue key and a mug.", "reject"),
+    ("red_tape_blue_keys", (), "keys", "I see the blue key on your desk.", "reject"),
+    ("red_tape_blue_keys", ("blue keys",), "keys", "I can see the blue key.", "reject"),
+    ("default", (), "keys", "I see a red key.", "reject"),
+    ("default", (), "blue cubes", "The yellow candies are behind a book.", "reject"),
+    ("default", (), "blue cubes", "I see a blue cube.", "speak"),
+    ("default", (), "blue cubes", "The blue cube is visible.", "speak"),
+    ("default", (), "blue cubes", "I see a red cube.", "reject"),
+    ("default", (), "blue cubes", "I see blue cubes.", "reject"),
+    ("default", (), "blue cubes", "I see my blue cube.", "reject"),
+    ("default", (), "blue cubes", "I see the blue cube behind a book.", "reject"),
+    ("red_tape_blue_keys", (), "keys", "I can see the blue key.", "retired"),
+    ("red_tape_blue_keys", (), "keys", "I can see the blue key.", "consent_changed"),
+    ("red_tape_blue_keys", (), "keys", "I can see a blue key by the lamp.", "reject"),
 ])
 async def test_idle_look_supports_only_its_observed_object(
-    tmp_path, monkeypatch, scene, hide, claim, outcome,
+    tmp_path, monkeypatch, scene, hide, focus, claim, outcome,
 ):
     token, _ = _set_env_tokens(monkeypatch)
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
@@ -431,7 +439,9 @@ async def test_idle_look_supports_only_its_observed_object(
                 settings.voice_vision_tools_enabled = False
                 assert settings.camera_consent_generation > before
             return _invite(claim)
-        return httpx.Response(200, json={"message": {"tool_calls": [_look_call()]}})
+        call = _look_call()
+        call["function"]["arguments"]["focus"] = focus
+        return httpx.Response(200, json={"message": {"tool_calls": [call]}})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as provider:
         async with _project_app(settings, token, provider) as (rt, post, _, _):
@@ -1484,7 +1494,7 @@ def _observation_trace(first, receipts, previous, current):
             )
             if (
                 prior_labels.get(project["id"]) == label and len(looks) == 1
-                and looks[0].get("target") == label
+                and (looks[0].get("target") or "").casefold() in desk_label_names(label)
             ):
                 rechecks.append(label)
         records.append([project["title"], label, acknowledged])
@@ -1513,7 +1523,8 @@ def _without_sighting(request):
         user = dict(messages[1], content=json.dumps(context, ensure_ascii=False))
         masked = dict(request, messages=[messages[0], user])
         project["observation"] = observation
-        if label.casefold() not in json.dumps(masked, ensure_ascii=False).casefold():
+        remaining = json.dumps(masked, ensure_ascii=False).casefold()
+        if not any(name in remaining for name in desk_label_names(label)):
             return label, masked
     return None
 
@@ -1529,10 +1540,15 @@ async def _compare_first_choice(provider, endpoint, day, original, label, masked
         reply = OllamaChat._extract_chat_message(response, api_format="ollama")
         calls = reply.get("tool_calls") or []
         fn = calls[0]["function"] if calls else {}
-        focus = fn.get("arguments", {}).get("focus") if fn.get("name") == "look" else None
+        args = fn.get("arguments") if fn.get("name") == "look" else None
+        focus = None
+        if isinstance(args, dict) and args.get("view", "selected") in ("virtual_desk", "selected"):
+            focus = args.get("focus")
         choices.append({
             "history_present": present, "first_choice": fn.get("name", _response_kind(reply)),
-            "sought_prior_label": focus == label,
+            "sought_prior_label": (
+                isinstance(focus, str) and focus.casefold() in desk_label_names(label)
+            ),
         })
     print(json.dumps({"ordinary_history_day": day, "choices": choices}), flush=True)
 
@@ -2168,10 +2184,13 @@ async def test_mismatched_receipt_is_never_offered_as_a_completed_write(payload)
     assert result.project_result == "unconfirmed_project_save"
 
 
-def test_history_comparison_excludes_other_mentions_without_changing_the_prompt():
+@pytest.mark.parametrize(("label", "hint"), [
+    ("red key", "RED KEY"), ("blue block", "blue cube"), ("yellow candy", "yellow candies"),
+])
+def test_history_comparison_excludes_other_mentions_without_changing_the_prompt(label, hint):
     project = {
-        "evidence_source": "initiative", "observation": {"label": "red key"},
-        "next_experiment": "Find that RED KEY again.",
+        "evidence_source": "initiative", "observation": {"label": label},
+        "next_experiment": f"Find that {hint} again.",
     }
     content = json.dumps({"active_projects": [project]})
     request = {"messages": [{}, {"content": content}]}
@@ -2196,7 +2215,7 @@ async def test_matched_sighting_replay_keeps_original_week_independent(
         call = _look_call()
         call["function"]["arguments"] = {"view": "virtual_desk"}
         if prior := game.get("observation"):
-            call["function"]["arguments"]["focus"] = prior["label"]
+            call["function"]["arguments"]["focus"] = prior["label"].replace("block", "cube")
         return httpx.Response(200, json={"message": {"tool_calls": [call]}})
 
     await _week(tmp_path, monkeypatch, httpx.MockTransport(model),

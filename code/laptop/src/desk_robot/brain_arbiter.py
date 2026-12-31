@@ -1211,8 +1211,14 @@ _LOCATION_UNCERTAINTY = re.compile(
 
 def _reports_desk_label(text: str, label: str) -> bool:
     """One detection supports a sighting without a relative position."""
+    from .virtual_desk import desk_label_names
+
     report = _LOCATION_UNCERTAINTY.sub("", text)
-    subject = rf"(?:a |an |the )?{re.escape(label)}s?"
+    names = desk_label_names(label)
+    # The desk names a key set "keys". Other plural searches cannot establish a group.
+    singular = (n for n in names if n == label or not n.endswith("s") or n.endswith(" keys"))
+    alternatives = "|".join(map(re.escape, sorted(singular)))
+    subject = rf"(?:a |an |the )?(?:{alternatives})"
     if sight := _DESK_SIGHT.match(report):
         return bool(re.fullmatch(
             rf" {subject}(?: on the virtual desk)?[.!]?", report[sight.end():], re.I,
@@ -1249,8 +1255,9 @@ def desk_sighting_reply(
             subject = visual_search_label(sentence[sight.end():].strip())
         elif position := _DESK_POSITION.fullmatch(sentence):
             subject = position["subject"]
-            noun = subject.split()[-1].casefold().removesuffix("s")
-            if not position["sighting"] and noun not in nouns:
+            noun = subject.split()[-1].casefold()
+            known = noun in nouns or noun.removesuffix("s") in nouns
+            if not position["sighting"] and not known:
                 continue
         else:
             continue

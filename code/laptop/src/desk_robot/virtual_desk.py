@@ -1087,6 +1087,15 @@ def _parse_label(label: str) -> tuple[str | None, ObjectShape | None] | None:
     return next(iter(colors), None), next(iter(shapes), None)
 
 
+def desk_label_names(label: str) -> set[str]:
+    """Equivalent queries for an observed label, preserving its exact color."""
+    prefix, space, noun = label.casefold().rpartition(" ")
+    shape = _SHAPE_ALIASES.get(noun)
+    if shape is None:
+        return {label.casefold()}
+    return {prefix + space + word for word, kind in _SHAPE_ALIASES.items() if kind == shape}
+
+
 def survey_label(label: str, seen: set[str]) -> str:
     """Resolve only an unambiguous visual alias, never a relation or unknown word."""
     parsed = _parse_label(label)
