@@ -9,6 +9,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import re
 import shutil
 import tempfile
 import time
@@ -19,8 +20,9 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 from desk_robot.config import load_settings
+from desk_robot.json_strict import unique_json_pairs
 from desk_robot.object_detector import select_unique_detection
-from desk_robot.speech_adapters import OllamaChat, runtime_http_client
+from desk_robot.speech_adapters import OllamaChat, explicit_silence, runtime_http_client
 from desk_robot.virtual_desk import desk_label_names
 from PIL import Image
 from test_phase7_virtual_sessions import _make_settings, _set_env_tokens
@@ -129,6 +131,24 @@ async def test_local_openai_idle_silence_requires_a_choice(tmp_path, monkeypatch
         state = await _opportunity(rt)
         assert state.last_initiative_suppression == reason
         assert state.activity_silences == int(reason == "model_chose_silence")
+        assert not rt.conversation.speaker.spoken and not await projects()
+
+
+@pytest.mark.parametrize("content", [
+    '{"action":"silence","text":"Unfinished"}',
+    '{"action":"silence","tool_calls":[{"name":"look"}]}',
+    '{"action":"silence","text":"","extra":true}',
+    '{"action":"speak","action":"silence"}',
+])
+async def test_ollama_drafts_do_not_count_as_voluntary_silence(tmp_path, monkeypatch, content):
+    token, _ = _set_env_tokens(monkeypatch)
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(lambda _: _say(content))) as client,
+        _project_app(_make_settings(tmp_path), token, client) as (rt, _, _, projects),
+    ):
+        state = await _opportunity(rt)
+        assert state.last_initiative_suppression == "private_draft"
+        assert _response_kind({"content": content}) != "explicit_silence"
         assert not rt.conversation.speaker.spoken and not await projects()
 
 
@@ -1437,10 +1457,10 @@ def _response_kind(message):
     if not text:
         return "empty"
     try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError:
+        parsed = json.loads(text, object_pairs_hook=unique_json_pairs)
+    except (ValueError, RecursionError):
         return "text"
-    if parsed == {"action": "silence"}:
+    if explicit_silence(parsed):
         return "explicit_silence"
     return "structured"
 
@@ -1525,6 +1545,14 @@ def _observation_trace(first, receipts, previous, current):
     }
 
 
+def _text_values(value):
+    if isinstance(value, str):
+        yield " ".join(value.casefold().split())
+    elif isinstance(value, (dict, list)):
+        for item in value.values() if isinstance(value, dict) else value:
+            yield from _text_values(item)
+
+
 def _without_sighting(request):
     """Vary a single observation. Discard pairs where the label occurs elsewhere."""
     messages = request["messages"]
@@ -1541,9 +1569,12 @@ def _without_sighting(request):
         del project["observation"]
         user = dict(messages[1], content=json.dumps(context, ensure_ascii=False))
         masked = dict(request, messages=[messages[0], user])
+        names = "|".join(re.escape(name) for name in desk_label_names(label))
+        cue = re.compile(rf"(?<!\w)(?:{names})(?!\w)")
+        decoded = dict(request, messages=[messages[0], dict(user, content=context)])
+        hinted = any(cue.search(text) for text in _text_values(decoded))
         project["observation"] = observation
-        remaining = json.dumps(masked, ensure_ascii=False).casefold()
-        if not any(name in remaining for name in desk_label_names(label)):
+        if not hinted:
             return label, masked
     return None
 
@@ -1949,7 +1980,8 @@ async def _week(
             "cohort": cohort, "project_origin": origin, "spoke_days": timing,
             "look_days": looks, "recorded_days": records, "recalled_days": retrieved,
             "confirmed_recheck_days": rechecks,
-            "proposal_changed_days": progress, "private_work_days": private_work,
+            "proposal_changed_days": sorted(set(progress)), "proposal_changes": len(progress),
+            "private_work_days": private_work,
             "silent_without_tools_days": idle, "empty_days": empty, "deferred": deferred,
             "quiet_after_tools_days": quiet_after_tools,
             "empty_after_tools_days": empty_after_tools,
@@ -2204,6 +2236,7 @@ async def test_mismatched_receipt_is_never_offered_as_a_completed_write(payload)
 
 
 @pytest.mark.parametrize(("label", "hint"), [
+    ("red key", "red  key"), ("red key", "red\nkey"),
     ("red key", "RED KEY"), ("blue block", "blue cube"), ("yellow candy", "yellow candies"),
 ])
 def test_history_comparison_excludes_other_mentions_without_changing_the_prompt(label, hint):
@@ -2214,6 +2247,22 @@ def test_history_comparison_excludes_other_mentions_without_changing_the_prompt(
     content = json.dumps({"active_projects": [project]})
     request = {"messages": [{}, {"content": content}]}
     assert _without_sighting(request) is None
+    assert request["messages"][1]["content"] == content
+
+
+@pytest.mark.parametrize("hint", ["Try the infrared keyboard.", "Find the blue key."])
+def test_history_comparison_keeps_unrelated_words_and_distinct_colors(hint):
+    project = {
+        "evidence_source": "initiative", "observation": {"label": "red key"},
+        "next_experiment": hint,
+    }
+    content = json.dumps({"active_projects": [project]})
+    request = {"messages": [{}, {"content": content}]}
+    label, masked = _without_sighting(request)
+    assert label == "red key"
+    assert json.loads(masked["messages"][1]["content"])["active_projects"] == [
+        {"evidence_source": "initiative", "next_experiment": hint},
+    ]
     assert request["messages"][1]["content"] == content
 
 
@@ -2262,8 +2311,14 @@ async def test_matched_sighting_replay_keeps_original_week_independent(
     assert [row["other_context_changes"] for row in rows if "probe_day" in row] == [[], []]
 
 
-@pytest.mark.parametrize("lab", [False, True])
-async def test_no_owner_week_separates_private_work_and_speech(tmp_path, monkeypatch, capsys, lab):
+@pytest.mark.parametrize("lab,second", [
+    pytest.param(False, False, id="False"),
+    pytest.param(True, False, id="True"),
+    pytest.param(False, True, id="two-projects"),
+])
+async def test_no_owner_week_separates_private_work_and_speech(
+    tmp_path, monkeypatch, capsys, lab, second,
+):
     if lab:
         pytest.importorskip("mujoco")
     day = 0
@@ -2281,9 +2336,13 @@ async def test_no_owner_week_separates_private_work_and_speech(tmp_path, monkeyp
             if day == 5:
                 assert receipts[0]["ok"] and not receipts[0]["data"]["created"]
                 return _say("  ")
-            return _say('{"action":"silence"}')
+            return _say('{"action":"silence","text":"","tool_calls":[]}')
         day += 1
         if day == 1:
+            if second:
+                return _native_project_calls([{
+                    "op": "promote_project", "title": "Geometry", "summary": "Spot shapes.",
+                }])
             return _say("Considering a new game privately.")
         if day == 2:
             return _native_project_calls([{
@@ -2292,11 +2351,10 @@ async def test_no_owner_week_separates_private_work_and_speech(tmp_path, monkeyp
         if day == 3:
             if lab:
                 return httpx.Response(200, json={"message": {"tool_calls": [_look_call()]}})
-            game, = context["active_projects"]
             return _native_project_calls([{
                 "op": "update_project", "project_id": game["id"],
                 "expected_revision": game["revision"], "next_experiment": "Alternate colors.",
-            }])
+            } for game in context["active_projects"]])
         if day == 4:
             assert "speak" in {f["function"]["name"] for f in body["tools"]}
             return _invite("Want to try a pattern puzzle?")
@@ -2309,7 +2367,7 @@ async def test_no_owner_week_separates_private_work_and_speech(tmp_path, monkeyp
             call = _look_call()
             call["function"]["arguments"]["focus"] = game["observation"]["label"]
             return httpx.Response(200, json={"message": {"tool_calls": [call]}})
-        return _say('{"action":"silence"}')
+        return _say('{"action":"silence","text":"","tool_calls":[]}')
 
     _, origin, timing, _ = await _week(
         tmp_path, monkeypatch, httpx.MockTransport(model), owner=False, mujoco=lab,
@@ -2328,13 +2386,15 @@ async def test_no_owner_week_separates_private_work_and_speech(tmp_path, monkeyp
         assert all(row["matches_truth"] and row["backend"] == "LabDesk" for row in views)
     report = rows[-1]
     assert report["cohort"] == "autonomous"
-    assert report["reopened_projects"] == 1
+    assert report["reopened_projects"] == (2 if second else 1)
     assert report["proposal_changed_days"] == [3]
+    assert report["proposal_changes"] == (2 if second else 1)
     assert report["confirmed_recheck_days"] == ([15] if lab else [])
-    assert report["private_work_days"] == ([2, 3, 15] if lab else [2, 3])
+    work_days = ([1] if second else []) + [2, 3] + ([15] if lab else [])
+    assert report["private_work_days"] == work_days
     assert report["silent_without_tools_days"] == [7]
     assert report["empty_days"] == [6]
-    assert report["quiet_after_tools_days"] == ([2, 3, 15] if lab else [2, 3])
+    assert report["quiet_after_tools_days"] == work_days
     assert report["empty_after_tools_days"] == [5]
 
 

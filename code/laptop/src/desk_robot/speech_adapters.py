@@ -192,6 +192,16 @@ _SPEAK_RESPONSE = {
 }
 
 
+def explicit_silence(value: object) -> bool:
+    return (
+        isinstance(value, dict)
+        and value.get("action") == "silence"
+        and value.keys() <= {"action", "text", "tool_calls"}
+        and value.get("text", "") == ""
+        and value.get("tool_calls", []) == []
+    )
+
+
 def _private_end(text: str, generation: int) -> BrainDecision:
     if not text:
         return BrainDecision(
@@ -203,7 +213,7 @@ def _private_end(text: str, generation: int) -> BrainDecision:
         value = None
     return BrainDecision(
         action="silence", turn_generation=generation,
-        silence_reason="model_chose_silence" if value == {"action": "silence"} else "private_draft",
+        silence_reason="model_chose_silence" if explicit_silence(value) else "private_draft",
     )
 
 
