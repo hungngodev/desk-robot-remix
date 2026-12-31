@@ -1639,19 +1639,20 @@ async def test_owner_correction_does_not_replay_observation_reply(tmp_path, monk
         assert (await ask("new", "Another round?"))["text"] == "Original"
 
 
-@pytest.mark.parametrize("case", ["visible", "visible-corrected", "hidden-corrected"])
+@pytest.mark.parametrize("case", ["visible", "hidden", "visible-corrected", "hidden-corrected"])
 async def test_rediscovered_project_keeps_owner_revision(tmp_path, monkeypatch, case):
     token, _ = _set_env_tokens(monkeypatch)
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
     title = "Moon puzzle"
-    corrected = case != "visible"
+    corrected = case.endswith("-corrected")
+    hidden = case.startswith("hidden")
 
     def model(request):
         ctx = _activity_prompt(request)
         rows = ctx.get("tool_results", [])
         if not rows:
             shown = {p["id"] for p in ctx["active_projects"]}
-            assert (game.id in shown) == (case != "hidden-corrected")
+            assert (game.id in shown) == (not hidden)
             return _native_project_calls([{"op": "promote_project", "title": title}])
         if len(rows) == 1:
             prior = rows[0]["data"]
@@ -1666,7 +1667,7 @@ async def test_rediscovered_project_keeps_owner_revision(tmp_path, monkeypatch, 
 
     async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, _):
         game = rt.memory.create_project(_ROBOT, title, "Try red.")
-        if case == "hidden-corrected":
+        if hidden:
             for i in range(5):
                 rt.memory.create_project(_ROBOT, f"Sketch {i}", reconsider_at=1)
         execute = ActiveToolRegistry.execute_batch
