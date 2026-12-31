@@ -676,6 +676,50 @@ async def _durable_turn_session(tmp_path, auth, planner):
             await voice.close()
 
 
+@pytest.mark.parametrize("correct", [False, True], ids=["unchanged", "corrected"])
+async def test_pending_restated_location_after_operator_correction(tmp_path, monkeypatch, correct):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    auth = {"Authorization": f"Bearer {token}"}
+    old, new = "The lantern is on the east shelf.", "The lantern is on the west shelf."
+    question, repeat = "Where did I leave the lantern?", "Could you repeat that?"
+    later = []
+
+    async def planner(context):
+        if context["text"] == question:
+            if not context.get("tool_results"):
+                return _tools(_call(
+                    "notes", "recall", op="search", scope="memory", query="lantern",
+                ))
+            assert old in json.dumps(context["tool_results"])
+            return _decision("speak", old)
+        if context["text"] == repeat:
+            assert context["prior_dialogue"][-1] == {"role": "assistant", "content": old}
+            if correct:
+                edit = await client.patch(
+                    f"/v1/pet/{_ROBOT}/memories/lantern-note", headers=auth, json={"summary": new},
+                )
+                assert edit.raise_for_status().json()["corrected"]
+            return _decision("speak", old)
+        later.append(context.get("prior_dialogue", []))
+        return _decision("silence")
+
+    async with _durable_turn_session(tmp_path, auth, planner) as session:
+        rt, client, ask, _calls, audio, *_rest = session
+        assert rt.memory.remember(
+            _ROBOT, "lantern-note", old, kind="object", source_robot=_ROBOT, witnessed=True,
+        )
+        assert (await ask("where", question)).raise_for_status().json()["text"] == old
+        answer = (await ask("again", repeat)).raise_for_status().json()
+        (await ask("next", "Thanks.")).raise_for_status()
+        assert rt.memory.get_episode(_ROBOT, "lantern-note").summary == (new if correct else old)
+        assert len(later) == 1
+        result = answer["text"] == old, audio.count(old), old in json.dumps(later)
+        assert result == (
+            not correct, 1 if correct else 2, not correct,
+        )
+
+
 @pytest.mark.parametrize("replay_forgotten", [True, False], ids=["forgotten", "genuine-new"])
 async def test_reopened_forgotten_source_cannot_preempt_live_human_or_mutate_other_project(
     tmp_path, monkeypatch, replay_forgotten,
