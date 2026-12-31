@@ -480,7 +480,16 @@ async def test_virtual_floor_priority_preserves_observations_and_directed_turns(
 # --- Step 2.4: Real end-to-end text turn, idempotency & pronoun scoping ---
 
 
-def test_http_turn_end_to_end_idempotency_and_pronoun_scoping(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("question", "target"), [
+    ("What time is it?", None),
+    ("How many days are in a week?", None),
+    ("How many days are there in a week?", None),
+    ("How long does it take to boil an egg?", None),
+    ("Are they still there?", "red keys"),
+])
+def test_http_turn_end_to_end_idempotency_and_pronoun_scoping(
+    tmp_path, monkeypatch, question, target,
+):
     headers = _set_tokens(monkeypatch)
     settings = _virtual_settings(tmp_path)
     app = create_app(settings)
@@ -554,15 +563,16 @@ def test_http_turn_end_to_end_idempotency_and_pronoun_scoping(tmp_path, monkeypa
         assert r2.json()["active_target"] == "red keys"
         assert r2.json()["tool_results"][0]["ok"] is True
 
-        # Unrelated topic does NOT inherit "red keys".
+        # Only a genuine follow-up should inherit the corrected subject.
         r3 = client.post(
             "/v1/pet/robot-01/turn",
             headers=headers,
-            json={"text": "What time is it?", "event_id": "evt_turn_3"},
+            json={"text": question, "event_id": "evt_turn_3"},
         )
         assert r3.status_code == 200
-        assert r3.json()["active_target"] is None
-        assert seen_targets == [None, "keys", "red keys", None]
+        assert (seen_targets, r3.json()["active_target"]) == (
+            [None, "keys", "red keys", target], target,
+        )
 
         # Outcomes table recorded one row per distinct event_id.
         outcomes = client.get("/v1/pet/robot-01/outcomes", headers=headers).json()["outcomes"]
