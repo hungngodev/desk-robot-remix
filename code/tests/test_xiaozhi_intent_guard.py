@@ -276,6 +276,8 @@ def test_pinned_chat_routes_text_chunks_and_structured_tools_separately(monkeypa
     ("stt", ["abort", "intent", "stt"]),
     ("worker", ["abort", "intent", "stt"]),
     ("current", ["abort", "intent", "stt", "hello"]),
+    ("unified", ["abort", "stt", "PetBrain"]),
+    ("legacy", ["abort", "stt", "hello"]),
     ("nonrobot", ["abort", "intent", "stt", "hello"]),
 ])
 async def test_pinned_ordinary_chat_rechecks_owner_at_handoff(
@@ -305,7 +307,9 @@ async def test_pinned_ordinary_chat_rechecks_owner_at_handoff(
 
     async def boundary(stage):
         seen.append(stage)
-        if phase == stage or (phase == "nonrobot" and stage == "stt"):
+        if phase in {"legacy", "unified"} and reconnect and stage == "stt":
+            retire()
+        elif phase == stage or (phase == "nonrobot" and stage == "stt"):
             retire()
         return False
 
@@ -315,15 +319,37 @@ async def test_pinned_ordinary_chat_rechecks_owner_at_handoff(
         "handle_user_intent": lambda *_: boundary("intent"),
         "send_stt_message": lambda *_: boundary("stt"),
     }
+    if phase in {"legacy", "unified"}:
+        conn.intent_type = "function_call"
+        bridge.unified_turn_configured = lambda: phase == "unified"
+        context_reads = []
+
+        async def legacy_context(_conn):
+            context_reads.append(_conn.device_id)
+
+        bridge.inject_live_context_into_legacy_llm = legacy_context
+        bridge.forward_unified_turn = lambda *a, **kw: boundary("PetBrain")
+        namespace.update(
+            uuid=uuid,
+            remove_punctuation_and_length=lambda text: (None, text),
+            check_direct_exit=lambda *args: asyncio.sleep(0, result=False),
+            checkWakeupWords=lambda *args: asyncio.sleep(0, result=False),
+        )
+        exec(source_function("handle_user_intent"), namespace)
     exec(source_function("startToChat"), namespace)
     await namespace["startToChat"](conn, "hello")
     if phase == "worker":
         retire()
-    assert len(queue) == int(phase in {"worker", "current", "nonrobot"})
+    if phase in {"legacy", "unified"} and reconnect:
+        assert not queue and seen == expected[:-1] and conn.client_abort
+        return
+    assert len(queue) == int(phase in {"worker", "current", "nonrobot", "legacy"})
     for fn, args in queue:
         await asyncio.to_thread(fn, *args)
     assert seen == expected
-    if phase in {"current", "nonrobot"}:
+    if phase in {"legacy", "unified"}:
+        assert context_reads == (["head"] if phase == "legacy" else [])
+    if phase in {"current", "nonrobot", "legacy", "unified"}:
         assert conn.client_abort is False
     else:
         assert conn.client_abort is True and conn.sentence_id == "newer"
