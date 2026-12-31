@@ -11,7 +11,7 @@ from test_project_week import _activity_prompt, _look_call, _opportunity, _say, 
 
 @pytest.mark.parametrize(("reads", "ending"), [
     (0, "explicit_silence"), (0, "lost_reply"),
-    (2, "explicit_silence"), (2, "lost_reply"), (2, "deadline"),
+    (2, "explicit_silence"), (2, "lost_reply"), (2, "deadline"), (2, "resume"),
 ])
 async def test_first_save_survives_final_reply_loss(tmp_path, monkeypatch, reads, ending):
     token, _ = _set_env_tokens(monkeypatch)
@@ -38,7 +38,7 @@ async def test_first_save_survives_final_reply_loss(tmp_path, monkeypatch, reads
                 assert rows[-1]["data"]["visible_matches"] == ["blue key"]
             return _native_project_calls([save])
         receipts.append((requests, rows[-1]))
-        if ending == "deadline":
+        if ending in ("deadline", "resume"):
             try:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
@@ -57,13 +57,14 @@ async def test_first_save_survives_final_reply_loss(tmp_path, monkeypatch, reads
         rt.pet.set_voice_monitor_ready(True)
         await rt.pet._reconsider_activity()
         # The outer watchdog fails the test; only the scheduler should expire the call.
-        async with asyncio.timeout(rt.pet.max_observation_age + 5):
+        async with asyncio.timeout(rt.pet.max_observation_age + 5) as watchdog:
             await rt.pet._speech_tasks[robot]
-            if ending == "deadline":
+            if ending in ("deadline", "resume"):
                 await cancelled.wait()
                 assert not state.last_error
                 assert state.last_initiative_suppression == "event_expired_during_reasoning"
 
+        assert not watchdog.expired()
         snapshot = await projects()
         project, = snapshot
         assert project["title"] == "Mosaics" and project["revision"] == 1
@@ -79,22 +80,36 @@ async def test_first_save_survives_final_reply_loss(tmp_path, monkeypatch, reads
     repeated = []
 
     def retry(request):
-        rows = _activity_prompt(request).get("tool_results", [])
+        context = _activity_prompt(request)
+        rows = context.get("tool_results", [])
         repeated.append(rows)
         if not rows:
+            if ending == "resume":
+                current, = context["active_projects"]
+                return _native_project_calls([{
+                    "op": "update_project", "project_id": current["id"],
+                    "expected_revision": current["revision"], "next_experiment": "Compare shapes.",
+                }])
             return _native_project_calls([save])
         return _say('{"action":"silence"}')
 
     async with _authorized_project_session(tmp_path, token, retry) as (rt, _, _, projects):
         assert await projects() == snapshot
         assert not repeated
-        if ending == "deadline":
+        if ending in ("deadline", "resume"):
             # A new opportunity, not a replay of a directed event ID.
             await _opportunity(rt)
             initial, final = repeated
             assert not initial
             receipt, = final
-            assert receipt["ok"] and receipt["data"]["created"] is False
-            assert receipt["data"]["project_id"] == project["id"]
-            assert await projects() == snapshot
+            assert receipt["ok"] and receipt["data"]["project_id"] == project["id"]
+            if ending == "resume":
+                assert receipt["data"]["updated"]
+                revised, = await projects()
+                assert revised["id"] == project["id"] and revised["revision"] == 2
+                assert revised["next_experiment"] == "Compare shapes."
+                assert revised["last_verified_step"] == project["last_verified_step"]
+            else:
+                assert receipt["data"]["created"] is False
+                assert await projects() == snapshot
             assert not rt.conversation.speaker.spoken
