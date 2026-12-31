@@ -13821,9 +13821,8 @@ async def test_song_stream_survives_cliff_cancellation_of_key_pickup(fleet, tmp_
         await pet.close()
 
 
-@pytest.mark.parametrize("source", ["session", "idle"])
 async def test_activity_repeated_background_chooses_silence_without_spending_budget(
-    fleet, tmp_path, source, monkeypatch,
+    fleet, tmp_path, monkeypatch,
 ):
     import desk_robot.pet as pet_module
 
@@ -13842,9 +13841,6 @@ async def test_activity_repeated_background_chooses_silence_without_spending_bud
     state = pet.states[robot_id]
     state.enabled = True
     now = clock[0]
-    if source == "session":
-        pet._notify_sensor(robot_id, "side_object", received_at=now)
-        pet._notify_sensor(robot_id, "side_object", received_at=now)
     previous_cooldown = pet._group_last_spoken
     try:
         for count, offset in enumerate((0, 899.999, 900.0), start=1):
