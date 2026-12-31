@@ -262,6 +262,8 @@ async def test_remote_endpoint_privacy_fence_and_q21_local_recall_no_history_lea
     ("Bạn còn nhớ cốc tím ở đâu không?", "cốc đỏ", "violet"),
     ("Ban con nho coc tim o dau khong?", "coc do", "violet"),
     ("Do you remember where it is?", "red cup", "red"),
+    ("Bạn còn nhớ nó ở đâu không?", "red cup", "red"),
+    ("Ban con nho no o dau khong?", "red cup", "red"),
     ("Search your memories for it.", "red cup", "red"),
 ])
 async def test_queryless_recall_distinguishes_named_and_inherited_subjects(
