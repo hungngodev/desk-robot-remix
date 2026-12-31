@@ -139,6 +139,7 @@ def _make_pet(
     ("Bạn còn nhớ cốc tím ở đâu không?", "cốc đỏ"),
     ("Ban con nho coc tim o dau khong a?", "cốc đỏ"),
     ("Ban con nho ly tim o dau khong?", "ly đỏ"),
+    ("Ban con nho “ly tim” o dau khong?", "ly đỏ"),
     ("Do you remember where it is?", "violet cup"),
     ("Search your memories for it.", "violet cup"),
 ])

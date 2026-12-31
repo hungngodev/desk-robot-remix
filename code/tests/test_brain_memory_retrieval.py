@@ -171,9 +171,13 @@ def test_plain_vietnamese_search_preserves_literal_terms(tmp_path):
     ):
         store.remember("robot-01", event, summary, kind="object", source_robot="robot-01",
                        witnessed=True)
-    assert {m.event_id for m in store.search("robot-01", "Ban nho den o dau khong?")} == {
-        "lamp", "den",
-    }
+    for noun in ("den", '"den"', "“den”"):
+        found = store.search("robot-01", f"Ban nho {noun} o dau khong?")
+        assert {m.event_id for m in found} == {"lamp", "den"}
+    assert store.search("robot-01", "Ban nho “muong” o dau khong?") == []
+    assert [m.event_id for m in store.search("robot-01", "Ban nho “đèn” o dau khong?")] == [
+        "lamp",
+    ]
     assert [m.event_id for m in store.search("robot-01", "đèn")] == ["lamp"]
     assert [m.event_id for m in store.search("robot-01", "den")] == ["den"]
     assert [m.event_id for m in store.search("robot-01", "ban nho")] == ["small"]

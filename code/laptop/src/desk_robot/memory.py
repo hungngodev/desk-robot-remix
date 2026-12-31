@@ -408,7 +408,8 @@ def explicit_memory_search(text: str) -> tuple[str, bool] | None:
     match = _EXPLICIT_MEMORY_SEARCH.fullmatch(question)
     if not match:
         return None
-    return match[1] or match[2] or match[3], match["english"] is None and question.isascii()
+    plain_vi = match["english"] is None and all(ch.isascii() for ch in question if ch.isalpha())
+    return match[1] or match[2] or match[3], plain_vi
 
 
 _TRAILING_TIME_QUALIFIER = re.compile(
