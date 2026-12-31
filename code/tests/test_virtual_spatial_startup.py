@@ -7,7 +7,14 @@ from pathlib import Path
 
 import httpx
 import pytest
-from desk_robot import controller, runtime, spatial_runtime, virtual_desk, virtual_spatial
+from desk_robot import (
+    controller,
+    operations,
+    runtime,
+    spatial_runtime,
+    virtual_desk,
+    virtual_spatial,
+)
 from desk_robot.config import load_settings
 from desk_robot.proactive_brain import BrainDecision, InteractionTurn, ToolCall
 from desk_robot.runtime import Runtime
@@ -41,7 +48,9 @@ def clock(monkeypatch):
         monkeypatch.setattr(module, "time", clock)
     monkeypatch.setattr(virtual_desk, "asyncio", Timing())
     monkeypatch.setattr(virtual_spatial, "asyncio", Timing())
-    monkeypatch.setattr(spatial_runtime, "continuous_monotonic", clock.monotonic)
+    for module in (spatial_runtime, controller, operations):
+        monkeypatch.setattr(module, "continuous_monotonic", clock.monotonic)
+    monkeypatch.setattr(operations, "monotonic", clock.monotonic)
     return clock
 
 
@@ -59,6 +68,23 @@ def virtual_settings(tmp_path, backend):
 
 async def launch(tmp_path, backend):
     return await Runtime.create(virtual_settings(tmp_path, backend))
+
+
+async def test_virtual_drive_expires_during_final_validation(tmp_path, clock):
+    rt = await launch(tmp_path, "desk")
+    try:
+        head = rt.coordinator.heads[ROBOT]
+
+        def delayed_check():
+            clock.now += 0.250
+
+        with pytest.raises(operations.OperationError, match="Drive dispatch expired"):
+            await operations.dispatch_job_command(
+                head, "drive 20 20 100", lambda: None, robot_id=ROBOT, dispatch_check=delayed_check,
+            )
+        assert not any(cmd.startswith("drive ") for cmd in head.commands)
+    finally:
+        await rt.close()
 
 
 @pytest.mark.parametrize("backend", ["desk", "mujoco"])
