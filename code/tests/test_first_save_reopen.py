@@ -115,8 +115,11 @@ async def test_first_save_survives_final_reply_loss(tmp_path, monkeypatch, reads
             assert not rt.conversation.speaker.spoken
 
 
+@pytest.mark.parametrize("operation", ["create_project", "get_effective_behavior"])
 @pytest.mark.parametrize("locked", [False, True])
-async def test_first_save_leaves_the_voice_loop_responsive(tmp_path, monkeypatch, locked):
+async def test_first_save_leaves_the_voice_loop_responsive(
+    tmp_path, monkeypatch, locked, operation,
+):
     import sys
     import time
 
@@ -126,45 +129,70 @@ async def test_first_save_leaves_the_voice_loop_responsive(tmp_path, monkeypatch
     heartbeat = loop.create_future()
     finished = []
     child = None
+    decisions = []
+    reading = operation == "get_effective_behavior"
 
-    async def model(request):
+    async def contend():
         nonlocal child
-        if _activity_prompt(request).get("tool_results"):
-            return _say('{"action":"silence"}')
+        transaction = "BEGIN IMMEDIATE" if locked else "BEGIN"
+        if reading:
+            transaction = "BEGIN EXCLUSIVE" if locked else "BEGIN IMMEDIATE"
         child = await asyncio.create_subprocess_exec(
             sys.executable, "-c",
             "import sqlite3,sys,time; db=sqlite3.connect(sys.argv[1]); "
+            "assert db.execute('pragma journal_mode').fetchone()[0] == 'delete'; "
             "db.execute(sys.argv[2]); print('ready',flush=True); "
             "time.sleep(.65); print(time.monotonic(),flush=True); db.rollback()",
             str(rt.settings.memory_dir / "robot-01.sqlite3"),
-            "BEGIN IMMEDIATE" if locked else "BEGIN",
+            transaction,
             stdout=asyncio.subprocess.PIPE,
         )
         assert (await asyncio.wait_for(child.stdout.readline(), 2)).strip() == b"ready"
+
+    async def model(request):
+        decisions.append(_activity_prompt(request))
+        if reading or decisions[-1].get("tool_results"):
+            return _say('{"action":"silence"}')
+        await contend()
         return _native_project_calls([{"op": "promote_project", "title": "Kites"}])
 
     async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
-        create = rt.memory.create_project
+        original = getattr(rt.memory, operation)
+        if reading:
+            load = rt.pet._load_proactive_context
+
+            async def prefetch(*args, **kwargs):
+                context = await load(*args, **kwargs)
+                await contend()
+                return context
+
+            monkeypatch.setattr(rt.pet, "_load_proactive_context", prefetch)
 
         def observed(*args, **kwargs):
+            if child is None or finished:
+                return original(*args, **kwargs)
             start = time.monotonic()
             loop.call_soon_threadsafe(lambda: heartbeat.set_result((start, time.monotonic())))
-            result = create(*args, **kwargs)
+            result = original(*args, **kwargs)
             finished.append(time.monotonic())
             return result
 
-        monkeypatch.setattr(rt.memory, "create_project", observed)
+        monkeypatch.setattr(rt.memory, operation, observed)
         try:
             await _opportunity(rt)
             start, tick = await asyncio.wait_for(heartbeat, 2)
             released = float(await asyncio.wait_for(child.stdout.readline(), 2))
-            project, = await projects()
-            assert project["title"] == "Kites" and project["revision"] == 1
+            if reading:
+                assert decisions and decisions[0]["role"] == "initiative"
+                assert not await projects()
+            else:
+                project, = await projects()
+                assert project["title"] == "Kites" and project["revision"] == 1
             assert not rt.conversation.speaker.spoken
-            assert start < released, "Writer finished before the save started"
+            assert start < released, "Writer finished before the operation started"
             end, = finished
             if locked:
-                assert released <= end, "Save did not wait for the writer"
+                assert released <= end, "Operation did not wait for the writer"
             assert tick < released, (tick - start, released - start, end - start)
         finally:
             if child is not None:
