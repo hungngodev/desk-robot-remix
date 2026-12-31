@@ -651,6 +651,59 @@ async def test_unspecified_look_surveys_pixels_before_choosing_a_subject(
         assert not rt.conversation.speaker.spoken
 
 
+@pytest.mark.parametrize("choice", ["red key", "blue key", "keys", "missing", None, "duplicate"])
+@pytest.mark.parametrize("new", [True, False])
+async def test_project_selects_one_observed_subject_from_a_survey(
+    tmp_path, monkeypatch, choice, new,
+):
+    token, _ = _set_env_tokens(monkeypatch)
+    received = []
+
+    def model(request):
+        context = _activity_prompt(request)
+        rows = context.get("tool_results", [])
+        if not rows:
+            call = _look_call()
+            del call["function"]["arguments"]["focus"]
+            return httpx.Response(200, json={"message": {"tool_calls": [call]}})
+        if rows[-1]["name"] == "idea":
+            received.append(rows[-1]["ok"])
+            return _say('{"action":"silence"}')
+        survey, = rows
+        assert set(survey["data"]["visible_matches"]) == {"red key", "blue key"}
+        selectable = set(survey["data"]["selectable_labels"])
+        assert selectable == ({"blue key"} if choice == "duplicate" else {"red key", "blue key"})
+        if new:
+            args = {"op": "promote_project", "title": "Colors", "look_call_id": survey["call_id"]}
+        else:
+            args = _record_view(context["active_projects"][0], survey["call_id"])
+        if choice:
+            args["observed_label"] = "red key" if choice == "duplicate" else choice
+        return _native_project_calls([args])
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, projects):
+        if not new:
+            rt.memory.create_project(_ROBOT, "Colors")
+        await _set_scene(post, hide=("red tape", "wrapped candy", "blue block"))
+        if choice == "duplicate":
+            vision = rt.coordinator.vision
+            hits = await vision.survey(await rt.coordinator.heads[_ROBOT].snapshot())
+            red = next(hit for hit in hits if hit.observed_label == "red key")
+            monkeypatch.setattr(vision, "survey", AsyncMock(return_value=[*hits, red]))
+        before = await projects()
+        await _opportunity(rt)
+        after = await projects()
+        if choice in {"red key", "blue key"}:
+            project, = after
+            assert received == [True] and project["observed_label"] == choice
+            assert project["revision"] == (1 if new else 2)
+            assert project["last_verified_step"] == ""
+        else:
+            assert after == before
+            assert received == [False]
+        assert not rt.conversation.speaker.spoken
+
+
 @pytest.mark.parametrize("case", ["focused", "parallel", "ambiguous", "empty"])
 async def test_project_survey_then_focus_preserves_only_the_latest_offer(
     tmp_path, monkeypatch, case,
@@ -1381,7 +1434,10 @@ def _observation_trace(first, receipts, previous, current):
             assert not project["last_verified_step"]
         acknowledged = (project["id"], project["revision"]) in confirmed
         if acknowledged:
-            assert any(data.get("visible_matches") == [label] for data in looks)
+            assert any(
+                data.get("visible_matches") == [label] or label in data.get("selectable_labels", [])
+                for data in looks
+            )
             if (
                 prior_labels.get(project["id"]) == label and len(looks) == 1
                 and looks[0].get("target") == label

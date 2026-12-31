@@ -1253,12 +1253,20 @@ async def _handle_remind(
 @dataclass(frozen=True, slots=True)
 class _ProjectLook:
     projects: frozenset[tuple[str, int]]
-    label: str
+    label: str | None
     at: float
     permitted: Callable[[], bool]
+    choices: tuple[str, ...] = ()
+
+    def select(self, label: str | None) -> _ProjectLook:
+        if label is not None and label in self.choices:
+            return replace(self, label=label)
+        if self.label and label in (None, self.label):
+            return self
+        raise RuntimeError("project_observation_unavailable")
 
     def read(self) -> tuple[str, float]:
-        if not self.permitted():
+        if not self.label or not self.permitted():
             raise RuntimeError("project_observation_unavailable")
         return self.label, self.at
 
@@ -1295,7 +1303,7 @@ def _offer_project_observation(
     if row.get("batch_size", 1) != 1 or row.get("name") != "look" or not row.get("ok"):
         return
     look = looks.get(row["call_id"])
-    if look and look.projects == {(project["id"], project["revision"])}:
+    if look and look.label and look.projects == {(project["id"], project["revision"])}:
         row["record_for_project"] = {
             "op": "update_project", "project_id": project["id"],
             "expected_revision": project["revision"], "look_call_id": row["call_id"],
@@ -1484,13 +1492,15 @@ def build_active_tool_registry(
                         # A scene inventory cannot settle a comparison or an ambiguous reference.
                         view.pop("detected", None)
                         view.pop("boxes", None)
+                        view.pop("selectable_labels", None)
                         subject = None
                     result.update(view)
-                    if state_bag and subject:
+                    choices = tuple(view.get("selectable_labels", ()))
+                    if state_bag and (subject or choices):
                         state_bag["candidate_looks"][call.call_id] = _ProjectLook(
                             state_bag.get("planning_projects", frozenset()), subject,
                             time.time() - (time.monotonic() - vframe.received_at),
-                            state_bag["turn_permitted"],
+                            state_bag["turn_permitted"], choices,
                         )
                 scene = host.scene
 
@@ -1851,6 +1861,7 @@ def build_active_tool_registry(
             look = (state_bag or {}).get("completed_looks", {}).get(look_id)
             if look is None:
                 raise RuntimeError("project_observation_unavailable")
+            look = look.select(call.arguments.get("observed_label"))
         if op == "promote_project":
             title = str(call.arguments.get("title") or "").strip()[:120]
             summary = str(call.arguments.get("summary") or "").strip()[:240]

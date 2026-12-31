@@ -254,7 +254,10 @@ with an unchanged scene ends further reads. The decision stays with Pip.
 
 To keep one unambiguous virtual sighting, Pip may supply the preceding
 `look_call_id` with `idea.promote_project` or a revisioned `idea.update_project`.
-The writer rechecks the view under the database lock. A new project and its
+When a survey finds several objects, Pip can also pass one exact
+`observed_label` from that look’s `selectable_labels`. Only an unambiguous
+detection from the same frame qualifies. Omitting the choice leaves a
+multi-object survey unrecorded. The writer rechecks the view under the database lock. A new project and its
 first observation share a source for Forget. Reopening a project shows the
 sighting as history. A new experiment is a proposal.
 
@@ -272,7 +275,14 @@ different object or an empty desk. A fourth copy forgets the first saved
 sighting, if any. Compare the first search on identical desks after restart
 and on day 15. Check `other_context_changes` for competing explanations.
 An empty list alone cannot prove the memory affected the choice. A skipped
-comparison means the model left no eligible project to copy.
+comparison means the model left no eligible project for those object controls.
+
+The replay also repeats the first opportunity and the first day after a
+self-started project on separate copies of the ordinary desk and store.
+Check `same_request` and `same_frame` before comparing the subsequent tools
+and results. When Pip skips looking, the scored frame is a control only.
+`quiet_after_tools_days` requires an explicit choice. Blank completions have
+their own count, and a missed deadline is a deferral.
 
 The replay uses a simulated speaker. For file-based speech input and output on
 a supported Mac, use `python scripts/bench_mac_voice.py`.

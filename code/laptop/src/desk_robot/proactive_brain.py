@@ -266,7 +266,8 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
             "next_experiment (idea_id optional). Use update_project, pause_project or "
             "retire_project with project_id for an existing one. "
             "To keep a unique virtual sighting, pass the preceding look_call_id on creation "
-            "or on update_project with project_id and expected_revision. Use save for ideas."
+            "or on update_project with project_id and expected_revision. From a survey, "
+            "choose one exact selectable_labels entry as observed_label. Use save for ideas."
         ),
         "parameters": {
             "type": "object",
@@ -297,6 +298,7 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
                 "title": {"type": ["string", "null"], "maxLength": 120},
                 "last_verified_step": {"type": ["string", "null"], "maxLength": 240},
                 "look_call_id": {"type": ["string", "null"], "maxLength": 64},
+                "observed_label": {"type": ["string", "null"], "maxLength": 64},
                 "next_experiment": {"type": ["string", "null"], "maxLength": 240},
                 "expected_revision": {"type": ["integer", "null"], "minimum": 0},
             },
@@ -594,12 +596,13 @@ class ProjectWrites:
             args = call.arguments
             if requests_project_creation(args):
                 key = ("create", str(args.get("idea_id") or ""),
-                       str(args.get("title") or "").strip(), repr(args.get("look_call_id")))
+                       str(args.get("title") or "").strip(), repr(args.get("look_call_id")),
+                       repr(args.get("observed_label")))
             else:
                 # A corrected revision may repair the same edit, never a different field
                 # or value. Keep refused (possibly non-scalar) inputs safe to compare.
-                fields = ("look_call_id", "title", "summary", "last_verified_step",
-                          "next_experiment", "reconsider_at")
+                fields = ("look_call_id", "observed_label", "title", "summary",
+                          "last_verified_step", "next_experiment", "reconsider_at")
                 key = (str(args["op"]), str(args.get("project_id")),
                        *(repr(args.get(field, ...)) for field in fields))
             reason = "unconfirmed_project_save"
@@ -683,7 +686,9 @@ def validate_tool_arguments(
             _require_nonblank(cleaned, "intent_id", f"remind op='{op}'")
     elif name == "idea":
         op = str(cleaned.get("op") if cleaned.get("op") is not None else "save")
-        if cleaned.get("look_call_id") is not None:
+        if cleaned.get("observed_label") is not None:
+            _require_nonblank(cleaned, "observed_label", "idea")
+        if cleaned.get("look_call_id") is not None or cleaned.get("observed_label") is not None:
             _require_nonblank(cleaned, "look_call_id", "idea")
             if op == "promote_project":
                 if any(cleaned.get(k) is not None for k in ("project_id", "expected_revision")):

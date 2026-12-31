@@ -12,6 +12,7 @@ import asyncio
 import math
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from io import BytesIO
@@ -1450,6 +1451,20 @@ async def ground_desk_view(
     if all(isinstance(d, Detection) and d.observed_label for d in hits[:8]):
         info["visible_matches"] = [d.observed_label for d in hits[:8]]
     if not label and len(hits) != 1:
+        # Count duplicates across the whole frame, even outside the displayed results.
+        if "visible_matches" in info and 1 < len(hits) <= 128:
+            counts = Counter(hit.observed_label for hit in hits)
+            choices = []
+            for item in hits[:8]:
+                if counts[item.observed_label] != 1:
+                    continue
+                _, unique = select_unique_detection(
+                    [item], item.label, frame.width, frame.height, DEFAULT_MIN_CONFIDENCE,
+                )
+                if unique:
+                    choices.append(unique.observed_label)
+            if choices:
+                info["selectable_labels"] = choices
         return info, None
     _, hit = select_unique_detection(
         hits, label or hits[0].label, frame.width, frame.height, DEFAULT_MIN_CONFIDENCE,
