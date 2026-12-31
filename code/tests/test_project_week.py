@@ -1106,11 +1106,15 @@ async def test_resume_saved_thought_and_advance_from_its_receipts(
             if ctx.get("active_projects"):
                 assert edits <= operations
                 assert {"project_id", "expected_revision"} <= props.keys()
-            else:
+            elif ctx.get("ideas"):
                 assert not edits & operations
                 assert not {"project_id", "expected_revision", "last_verified_step"} & props.keys()
                 assert "update_project" not in body["messages"][0]["content"]
                 assert "update_project" not in idea_tool["description"]
+            else:
+                from desk_robot.proactive_brain import TOOL_SCHEMAS
+
+                assert idea_tool == {"name": "idea", **TOOL_SCHEMAS["idea"]}
         contexts.append(ctx)
         if len(contexts) == 1:
             offer = {"op": "save", "summary": thought}

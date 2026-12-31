@@ -144,7 +144,7 @@ def validate_head_drain_receipt(
     return receipt
 
 
-def _idea_without_projects() -> dict:
+def _temporary_idea_tools() -> dict:
     """A temporary idea has an idea_id, never a project revision."""
     spec = deepcopy(TOOL_SCHEMAS["idea"])
     spec["description"] = (
@@ -523,14 +523,14 @@ class OllamaChat:
         return text
 
     @staticmethod
-    def _build_tool_defs(allowed: Sequence[str], *, project_edits: bool) -> list[dict]:
+    def _build_tool_defs(allowed: Sequence[str], *, temporary_ideas_only: bool) -> list[dict]:
         defs: list[dict] = []
         for name in allowed:
             spec = TOOL_SCHEMAS.get(name)  # type: ignore[arg-type]
             if spec is None:
                 continue
-            if name == "idea" and not project_edits:
-                spec = _idea_without_projects()
+            if name == "idea" and temporary_ideas_only:
+                spec = _temporary_idea_tools()
             defs.append({"type": "function", "function": {"name": name, **spec}})
         return defs
 
@@ -628,7 +628,9 @@ class OllamaChat:
             and "event" in payload and payload["event"] is None
         )
         private_activity = free_time and ep.api_format == "ollama"
-        project_edits = not private_activity or bool(payload.get("active_projects"))
+        temporary_ideas_only = (
+            private_activity and bool(payload.get("ideas")) and not payload.get("active_projects")
+        )
         if private_activity:
             output = (
                 "This is a private activity, not an incoming message. Work with your tools on "
@@ -679,7 +681,7 @@ class OllamaChat:
                     'next_experiment). For a temporary thought use idea(op="save", summary) '
                     'without a title.'
                 )
-                if project_edits:
+                if not temporary_ideas_only:
                     public_policy += (
                         ' For an existing project use idea(op="update_project", '
                         'project_id, expected_revision). To remember a virtual sighting, '
@@ -774,7 +776,7 @@ class OllamaChat:
         if private_activity:
             # Preserve Ollama's prompt prefix as a survey or the read budget retires tools.
             allowed.sort(key=lambda name: (name in READ_ONLY_ACTIVE_TOOLS, name == "look"))
-        tool_defs = self._build_tool_defs(allowed, project_edits=project_edits)
+        tool_defs = self._build_tool_defs(allowed, temporary_ideas_only=temporary_ideas_only)
         if private_activity:
             tool_defs = [_SPEAK_RESPONSE, _SILENT_RESPONSE, *tool_defs]
         raw_msg = await self._chat_raw(
