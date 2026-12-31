@@ -391,6 +391,26 @@ _VOICE_RECALL_PREFIX = re.compile(
 )
 
 
+_EXPLICIT_MEMORY_SEARCH = re.compile(
+    r"(?:(?:(?:can|could|would) you |please )?search (?:your )?(?:saved )?memories"
+    r" and (?:tell|show) me (?P<english>.+)|"
+    r"(?:bạn (?:(?:có|còn) )?nhớ|ban (?:(?:co|con) )?nho) (.+?) "
+    r"(?:(?:ở đâu|o dau) )?(?:không|khong)|"
+    r"(?:(?:hãy )?tìm trong ký ức (?:đã lưu )?và cho tôi biết|"
+    r"(?:hay )?tim trong ky uc (?:da luu )?va cho toi biet) (.+?)(?: ở đâu| o dau)?)",
+    re.I,
+)
+
+
+def explicit_memory_search(text: str) -> tuple[str, bool] | None:
+    """Return the search subject and whether it is plain Vietnamese ASR."""
+    question = " ".join(unicodedata.normalize("NFC", text).split()).rstrip(" ?!.,…")
+    match = _EXPLICIT_MEMORY_SEARCH.fullmatch(question)
+    if not match:
+        return None
+    return match[1] or match[2] or match[3], match["english"] is None and question.isascii()
+
+
 _TRAILING_TIME_QUALIFIER = re.compile(
     r"\s+(?:(?:earlier(?:\s+today)?|last\s+time|before|previously|just\s+now)"
     r"|a\s+(?:moment|minute|while)\s+ago)\Z",
@@ -487,9 +507,10 @@ def _fts_query(text: str) -> str:
     # Streaming ASR and clients can send canonically equivalent NFD text, and
     # SQLite FTS5 unicode61 indexes simple lowercase rather than full casefold
     # (for example German "Straße" -> "straße" vs casefold "strasse").
+    subject, plain_vi = explicit_memory_search(text) or (text, False)
     forms = (
-        unicodedata.normalize("NFC", text.casefold()),
-        unicodedata.normalize("NFC", text.lower()),
+        unicodedata.normalize("NFC", subject.casefold()),
+        unicodedata.normalize("NFC", subject.lower()),
     )
     terms: list[str] = []
     seen_terms: set[str] = set()
@@ -497,7 +518,11 @@ def _fts_query(text: str) -> str:
         stripped = _strip_trailing_time_qualifier(
             _VOICE_RECALL_PREFIX.sub("", raw_form.strip(), count=1)
         )
-        for term in _WORDS.findall(stripped)[:96]:
+        words = _WORDS.findall(stripped)[:96]
+        # SQLite folds accents but keeps đ distinct. Retain both readings of plain d.
+        if plain_vi:
+            words += ["đ" + w[1:] for w in words if w.startswith("d")]
+        for term in words:
             if term not in _QUERY_FILLER and term not in seen_terms:
                 seen_terms.add(term)
                 terms.append(term)

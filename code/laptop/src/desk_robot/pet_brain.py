@@ -246,7 +246,9 @@ def _valid_event_id(value: object) -> str | None:
 def _looks_like_memory_recall(text: str) -> bool:
     if not isinstance(text, str) or not text.strip():
         return False
-    return _LOCAL_RECALL_CUE_RE.search(text) is not None
+    return _LOCAL_RECALL_CUE_RE.search(text) is not None or (
+        _memory.explicit_memory_search(text) is not None
+    )
 
 
 def host_stopped(host: Any, robot_id: str) -> bool:

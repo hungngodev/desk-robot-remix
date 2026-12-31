@@ -125,8 +125,14 @@ def _make_pet(
 @pytest.mark.parametrize(
     "remote_url", ["https://remote.example.invalid", "http://fixture.local:11434"],
 )
+@pytest.mark.parametrize("question", [
+    "Do you remember my secret drawer code?",
+    "Please search your saved memories and tell me the drawer code.",
+    "Bạn còn nhớ mã tủ không?",
+    "Ban nho ma tu khong?",
+])
 async def test_remote_endpoint_privacy_fence_and_q21_local_recall_no_history_leak(
-    tmp_path, remote_url,
+    tmp_path, remote_url, question,
 ):
     """Non-loopback endpoints never see private context or Q21 local recall replies."""
     seen_payloads: list[dict] = []
@@ -147,7 +153,7 @@ async def test_remote_endpoint_privacy_fence_and_q21_local_recall_no_history_lea
         memory.remember(
             "robot-01",
             "evt_secret_1",
-            "Secret drawer code is 9942 in the study",
+            "Secret drawer code (mã tủ) is 9942 in the study",
             kind="user_fact",
             source_robot="robot-01",
             witnessed=True,
@@ -179,7 +185,7 @@ async def test_remote_endpoint_privacy_fence_and_q21_local_recall_no_history_lea
                 robot_id="robot-01",
                 turn_generation=0,
                 role="human",
-                text="Do you remember my secret drawer code?",
+                text=question,
                 priority=PRIORITY_HUMAN_SPEECH,
                 is_directed=True,
             ),

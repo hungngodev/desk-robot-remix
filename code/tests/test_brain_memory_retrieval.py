@@ -138,6 +138,47 @@ def test_canonical_duplicates_leave_recall_space_for_distinct_memories(tmp_path)
     assert store.count("robot-01") == 3
 
 
+@pytest.mark.parametrize("question", [
+    "Bạn còn nhớ cốc tím ở đâu không?",
+    "Ban nho coc tim o dau khong?",
+    "Bạn nhớ cốc tím không?",
+    "Hãy tìm trong ký ức đã lưu và cho tôi biết cốc tím ở đâu.",
+    "Please search your saved memories and tell me where the violet cup is.",
+])
+def test_recall_question_is_not_itself_sighting_evidence(tmp_path, question):
+    store = MemoryStore(tmp_path, ["robot-01", "robot-02"])
+    for robot, event, text in (
+        ("robot-01", "other", "Tôi đã lưu ảnh bạn ở đầu cầu. Không nhớ lúc nào."),
+        ("robot-01", "journal", "Please tell me about the saved memories."),
+        ("robot-01", "cup", "Violet cup. Cốc tím."),
+        ("robot-02", "theirs", "Violet cup. Cốc tím."),
+    ):
+        store.remember(robot, event, text, kind="object", source_robot=robot, witnessed=True)
+    assert [m.event_id for m in store.search("robot-01", question)] == ["cup"]
+    assert store.forget_episode("robot-01", "cup")
+    reopened = MemoryStore(tmp_path, ["robot-01", "robot-02"])
+    assert reopened.search("robot-01", question) == []
+    assert reopened.search("robot-02", question)[0].event_id == "theirs"
+    assert reopened.search("robot-01", "saved memories")[0].event_id == "journal"
+
+
+def test_plain_vietnamese_search_preserves_literal_terms(tmp_path):
+    store = MemoryStore(tmp_path, ["robot-01"])
+    for event, summary in (
+        ("lamp", "Đèn xanh."),
+        ("den", "Den by the stairs."),
+        ("small", "Ban nho"),
+    ):
+        store.remember("robot-01", event, summary, kind="object", source_robot="robot-01",
+                       witnessed=True)
+    assert {m.event_id for m in store.search("robot-01", "Ban nho den o dau khong?")} == {
+        "lamp", "den",
+    }
+    assert [m.event_id for m in store.search("robot-01", "đèn")] == ["lamp"]
+    assert [m.event_id for m in store.search("robot-01", "den")] == ["den"]
+    assert [m.event_id for m in store.search("robot-01", "ban nho")] == ["small"]
+
+
 def test_decomposed_vietnamese_memory_query_recalls_existing_text(tmp_path):
     """Unicode-equivalent ASR text must retrieve the same pet's NFC memory."""
     store = MemoryStore(tmp_path, ["robot-01", "robot-02"])
