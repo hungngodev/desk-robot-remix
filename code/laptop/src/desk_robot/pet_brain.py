@@ -2555,7 +2555,7 @@ async def run_brain_turn(
         if owned_settlement is not None and memory is not None:
             stop_generation = host.conversation.stop_generation
             try:
-                forgotten = await host.conversation._run_tracked_memory_read(
+                replay_fenced = await host.conversation._run_tracked_memory_read(
                     memory.event_replay_fenced, robot_id, explicit_event_id,
                 )
             except (sqlite3.Error, OSError) as exc:
@@ -2563,9 +2563,9 @@ async def run_brain_turn(
                     raise RuntimeError("Local memory unavailable") from exc
                 # A successful exact Forget already settled this provisional
                 # source, independently of the now-failed read result.
-                forgotten = False
+                replay_fenced = False
             retired = _retired_reply()
-            if forgotten or retired is not None:
+            if replay_fenced or retired is not None:
                 blank = retired or BrainDecision(
                     action="silence", turn_generation=admission_generation,
                 )

@@ -1559,6 +1559,12 @@ class MemoryStore:
                          revision INTEGER NOT NULL DEFAULT 1 CHECK(revision > 0)
                        )"""
         )
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS standing_edit_receipts (
+                   event_id TEXT NOT NULL, intent_id TEXT NOT NULL,
+                   PRIMARY KEY (event_id, intent_id)
+               ) WITHOUT ROWID"""
+        )
         # Existing timer rows only have an expiry. Never infer a due time from it.
         columns = {row[1] for row in db.execute("PRAGMA table_info(standing_intents)")}
         if "due_at" not in columns:
@@ -2336,11 +2342,15 @@ class MemoryStore:
                       kind, summary, at, score, bool(op_edited))
 
     def event_replay_fenced(self, robot_id: str, event_id: str) -> bool:
-        """Read an exact retained replay fence, not a proof of freshness after sealing."""
+        """Skip a forgotten event or a reminder change committed before a lost reply."""
         if type(event_id) is not str or not _EVENT_ID.fullmatch(event_id):
             raise ValueError("Invalid memory event ID")
         with self._connect(robot_id) as db:
-            return self._source_event_replay_fenced(db, event_id)
+            return db.execute(
+                """SELECT 1 FROM deleted_episode_ids WHERE event_id=?
+                   UNION ALL SELECT 1 FROM standing_edit_receipts WHERE event_id=? LIMIT 1""",
+                (event_id, event_id),
+            ).fetchone() is not None
 
     def witnessed_episode_revision(
         self, robot_id: str, event_id: str,
@@ -3649,6 +3659,11 @@ class MemoryStore:
             db.execute("BEGIN IMMEDIATE")
             self._require_event_write(db, source_event_id)
             if retire_target:
+                if source_event_id is not None and db.execute(
+                    "SELECT 1 FROM standing_edit_receipts WHERE event_id=? AND intent_id=?",
+                    (source_event_id, intent_id),
+                ).fetchone():
+                    return None
                 prior = db.execute(
                     f"SELECT {self._INTENT_COLUMNS} FROM standing_intents "
                     "WHERE robot_id=? AND id=?",
@@ -3693,6 +3708,11 @@ class MemoryStore:
                 # concurrent change to the other timestamp cannot slip through.
                 self._check_schedule(
                     result.trigger_kind, result.due_at, result.deadline_at, result.max_deliveries,
+                )
+            if retire_target and source_event_id is not None:
+                db.execute(
+                    "INSERT INTO standing_edit_receipts(event_id, intent_id) VALUES (?, ?)",
+                    (source_event_id, intent_id),
                 )
         if prior is not None:
             self._retire_standing_targets((self._intent_from_row(prior),))

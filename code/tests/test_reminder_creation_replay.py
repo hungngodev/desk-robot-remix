@@ -426,6 +426,77 @@ async def test_reminder_turn_provider_failure_retires_only_completed_effect(
                 assert trace_after == [(old_text, False), (old_text, True)]
 
 
+@pytest.mark.parametrize("same_event", [True, False], ids=["retry", "new-request"])
+async def test_reopened_reminder_edit_after_lost_answer(tmp_path, monkeypatch, same_event):
+    from test_forgotten_turn_replay import _call, _decision, _durable_turn_session, _tools
+    from test_phase7_virtual_sessions import _set_env_tokens
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    auth = {"Authorization": f"Bearer {token}"}
+    original = "Change the reminder to Pack notebook."
+    correction = "Actually, change the reminder to Pack laptop."
+    lose_answer = True
+
+    async def planner(context):
+        if not context.get("tool_results"):
+            item, = context["standing_intents"]
+            message = "Pack notebook." if context["text"] == original else "Pack laptop."
+            return _tools(_call(
+                "edit", "remind", op="update", intent_id=item["id"], message=message,
+            ))
+        if lose_answer:
+            assert context["tool_results"][0]["data"]["updated"] is True
+            return httpx.Response(503, json={"error": "Lost answer after update"})
+        return _decision("silence")
+
+    async with _durable_turn_session(tmp_path, auth, planner) as session:
+        rt, client, ask, *_ = session
+        created = await client.post(
+            f"/v1/pet/{_ROBOT}/reminders", headers=auth,
+            json={**_CHARGER, "source_event_id": _SOURCE},
+        )
+        key = created.raise_for_status().json()["id"]
+        assert (await ask("old-edit", original)).status_code == 503
+        assert rt.memory.get_standing_intent(key).message == "Pack notebook."
+        lose_answer = False
+        (await ask("correction", correction)).raise_for_status()
+        saved = rt.memory.get_standing_intent(key)
+        assert saved.message == "Pack laptop." and saved.state == "armed"
+
+    async with _durable_turn_session(tmp_path, auth, planner) as session:
+        rt, _, ask, calls, audio, *_rest = session
+        assert rt.memory.get_standing_intent(key) == saved
+        reply = await ask("old-edit" if same_event else "new-edit", original)
+        current = rt.memory.get_standing_intent(key)
+        if same_event:
+            assert current == saved
+            assert reply.raise_for_status().json()["action"] == "silence"
+            assert not calls and not audio
+        else:
+            reply.raise_for_status()
+            assert current.message == "Pack notebook." and current.revision == saved.revision + 1
+
+
+def test_edit_receipt_is_atomic_and_private_to_one_pet(tmp_path):
+    store = MemoryStore(tmp_path, [_ROBOT, "robot-02"])
+    item = store.create_standing_intent(_ROBOT, **_CHARGER)
+    change = {"source_event_id": "edit", "message": "New message"}
+    assert store.update_standing_intent(
+        _ROBOT, item.id, expected_revision=item.revision + 1, **change,
+    ) is None
+    assert not store.event_replay_fenced(_ROBOT, "edit")
+    updated = store.update_standing_intent(_ROBOT, item.id, **change)
+    assert updated and updated.message == change["message"]
+    reopened = MemoryStore(tmp_path, [_ROBOT, "robot-02"])
+    assert reopened.event_replay_fenced(_ROBOT, "edit")
+    assert not reopened.event_replay_fenced("robot-02", "edit")
+    assert reopened.cancel_standing_intent(_ROBOT, item.id, source_event_id="edit") is None
+    assert reopened.get_standing_intent(item.id) == updated
+    assert reopened.cancel_standing_intent(_ROBOT, item.id, source_event_id="cancel")
+    assert reopened.event_replay_fenced(_ROBOT, "cancel")
+
+
 @pytest.mark.parametrize("effect", ["cancel", "idea"])
 async def test_failed_turn_never_replays_completed_cancel_or_idea(settings, tokens, effect):
     settings.pet_autostart_enabled = False
