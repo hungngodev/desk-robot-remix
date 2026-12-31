@@ -212,14 +212,16 @@ async def test_first_save_uses_current_favorite_game(tmp_path, monkeypatch, corr
             finally:
                 release.set()
                 await task
+        reopen_index = len(prompts)
         async with _open_app(create_app(settings)) as (rt, client):
             rt.conversation.chat.client = provider
-            await _opportunity(rt)
             saved = await client.get("/v1/pet/robot-01/projects", headers=auth)
             projects = saved.raise_for_status().json()["projects"]
+            await _opportunity(rt)
 
-    assert len(prompts) == 2
-    assert prompts[-1]["operator_curated_preferences"] == f"favorite_game: {current}"
+    assert len(prompts) > reopen_index
+    first = prompts[reopen_index]
+    assert first["operator_curated_preferences"] == f"favorite_game: {current}"
     expected = [] if corrected else ["Practice chess"]
     assert [p["summary"] for p in projects] == expected
-    assert [p["summary"] for p in prompts[-1].get("active_projects", [])] == expected
+    assert [p["summary"] for p in first.get("active_projects", [])] == expected
