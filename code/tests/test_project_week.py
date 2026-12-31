@@ -2750,6 +2750,9 @@ def test_history_comparison_keeps_unrelated_words_and_distinct_colors(hint):
 @pytest.mark.parametrize(("args", "choice"), [
     ('{"focus":" the BLUE cube "}', "alternate"),
     ({"focus": "red keys"}, "original"),
+    ({"focus": "red keys near the laptop"}, "original"),
+    ({"focus": "blue cube beside red keys"}, "alternate"),
+    ({"focus": "yellow candy near red keys"}, None),
     ({"focus": "key"}, None),
     ({"focus": "blue block", "view": "webcam"}, None),
     ({"focus": "red key", "bogus": True}, None),
