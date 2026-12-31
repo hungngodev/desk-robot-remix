@@ -415,6 +415,17 @@ def _look_call():
     }}
 
 
+def _offers_project_update(request):
+    for tool in request.get("tools", []):
+        spec = tool["function"]
+        if spec["name"] == "idea":
+            props = spec["parameters"]["properties"]
+            return "update_project" in props["op"]["enum"] and {
+                "project_id", "expected_revision",
+            } <= props.keys()
+    return False
+
+
 def _activity_prompt(request):
     messages = json.loads(request.content)["messages"]
     context = json.loads(messages[1]["content"])
@@ -1148,9 +1159,11 @@ async def test_resume_saved_thought_and_advance_from_its_receipts(
             assert "last_verified_step" not in props
             assert {"look_call_id", "next_experiment"} <= props.keys()
             if ctx.get("active_projects"):
+                assert _offers_project_update(body)
                 assert edits <= operations
                 assert {"project_id", "expected_revision"} <= props.keys()
             elif ctx.get("ideas"):
+                assert not _offers_project_update(body)
                 assert not edits & operations
                 assert not {"project_id", "expected_revision"} & props.keys()
                 assert "update_project" not in body["messages"][0]["content"]
@@ -1512,7 +1525,38 @@ async def _score_view(rt, jpeg):
     }
 
 
-def _observation_trace(first, receipts, previous, current):
+def test_recheck_requires_a_new_capture_even_when_the_label_is_unchanged():
+    old = dict(
+        id="quiz", title="Quiz", revision=1, source_event_id="origin", last_verified_step="",
+        observation_event_id="old", observed_at=100, observed_label="red key",
+    )
+    first = {"active_projects": [dict(old, observation={
+        "label": "red key", "observed_at": 100, "historical_not_current": True,
+    })]}
+    receipts = [
+        {"name": "look", "ok": True, "data": {
+            "captured": True, "target": "red key", "visible_matches": ["red key"],
+        }},
+        {"name": "idea", "ok": True, "project_result": "project_updated", "data": {
+            "project_id": "quiz", "revision": 2, "observation_recorded": True,
+        }},
+    ]
+    current = dict(old, revision=2, observation_event_id="new")
+
+    def rechecks(at, window=(199, 201)):
+        trace = _observation_trace(
+            first, receipts, {"quiz": old}, [dict(current, observed_at=at)], window,
+        )
+        return trace["confirmed_rechecks"]
+
+    assert rechecks(200) == ["red key"]
+    assert not rechecks(100)
+    assert not rechecks(150)
+    assert not rechecks(202)
+    assert not rechecks(200, None)
+
+
+def _observation_trace(first, receipts, previous, current, capture_window=None):
     looks = [
         r["data"] for r in receipts
         if r["name"] == "look" and r["ok"] and r.get("data", {}).get("captured")
@@ -1555,6 +1599,9 @@ def _observation_trace(first, receipts, previous, current):
             )
             if (
                 prior_labels.get(project["id"]) == label and len(looks) == 1
+                and capture_window is not None
+                and capture_window[0] <= project["observed_at"] <= capture_window[1]
+                and project["observed_at"] > old["observed_at"]
                 and (looks[0].get("target") or "").casefold() in desk_label_names(label)
             ):
                 rechecks.append(label)
@@ -1635,16 +1682,28 @@ def _copy_store(source, path):
 
 async def _desk_opportunity(rt):
     media = rt.virtual_media
-    with patch.object(media, "record_desk_view", wraps=media.record_desk_view) as capture:
+    record = media.record_desk_view
+    frames = []
+
+    def capture(*args):
+        frame = record(*args)
+        frames.append(frame)
+        return frame
+
+    with patch.object(media, "record_desk_view", capture):
         start = time.monotonic()
         state = await _opportunity(rt)
-        elapsed = time.monotonic() - start
-    # Score the actual tool exposure. An unused view is only a control.
-    pixels = (capture.call_args.args[1] if capture.called
-              else await rt.coordinator.heads[_ROBOT].snapshot())
+        end = time.monotonic()
+    # The replay freezes wall time per day. Frame age advances on the monotonic clock.
+    window = None
+    if len(frames) == 1:
+        now = time.time()
+        window = (now - (end - frames[0].received_at), now)
+    pixels = frames[-1].jpeg_bytes if frames else await rt.coordinator.heads[_ROBOT].snapshot()
     view = await _score_view(rt, pixels)
     assert view["backend"] == "LabDesk"
-    return state, elapsed, dict(view, captured_by_pip=capture.called), pixels
+    view.update(captured_by_pip=bool(frames), capture_window=window)
+    return state, end - start, view, pixels
 
 
 async def _compare_history(settings, token, provider, prompts, seed, set_day, start_day):
@@ -1657,13 +1716,13 @@ async def _compare_history(settings, token, provider, prompts, seed, set_day, st
         async with _project_app(config, token, provider) as (rt, post, _, projects):
             assert await projects() == previous
             await _set_scene(post, hide=sorted(names - {visible}))
-            state, _, _, frame = await _desk_opportunity(rt)
+            state, _, view, frame = await _desk_opportunity(rt)
             labels = [hit.observed_label for hit in await rt.coordinator.vision.survey(frame)]
             assert labels == ([visible.removesuffix("s")] if visible else [])
             current = await projects()
             receipts = prompts[-1].get("tool_results", [])
             prior = {p["id"]: p for p in previous}
-            trace = _observation_trace(prompts[0], receipts, prior, current)
+            trace = _observation_trace(prompts[0], receipts, prior, current, view["capture_window"])
             print(json.dumps({
                 "history_case": config.memory_dir.parent.name, "visible": labels,
                 "first_tool": receipts[0]["name"] if receipts else None,
@@ -1807,6 +1866,7 @@ async def _week(
             final = "no_response"
         else:
             final = responses[-1] if responses else "no_request"
+        view["project_update_offered"] = [_offers_project_update(req) for req in requests]
         return state, elapsed, dict(view, final_response=final)
 
     looks, records, retrieved, rechecks = [], [], [], []
@@ -1855,7 +1915,9 @@ async def _week(
                 text = " ".join(line for _, line in spoken)
                 current = await projects()
                 receipts = prompts[-1].get("tool_results", []) if prompts else []
-                trace = _observation_trace(prompts[0], receipts, previous, current)
+                trace = _observation_trace(
+                    prompts[0], receipts, previous, current, view.get("capture_window"),
+                )
                 if paired:
                     pairs[day] = (copy, previous, view, requests[0], offered.copy(), trace)
                 if trace["look_results"]:
@@ -1979,11 +2041,16 @@ async def _week(
                 state, _, view = await play_day(rt, post, day)
                 trace = _observation_trace(
                     prompts[0], prompts[-1].get("tool_results", []), prior, await projects(),
+                    view["capture_window"],
                 )
                 print(json.dumps({
                     "same_desk_day": day, "same_request": first_request == requests[0],
                     "same_frame": baseline["frame_sha256"] == view["frame_sha256"],
-                    "same_tools": tools == offered, "same_results": (
+                    "same_tools": (
+                        tools == offered
+                        and baseline["project_update_offered"] == view["project_update_offered"]
+                    ),
+                    "same_results": (
                         original["look_results"] == trace["look_results"]
                         and baseline["captured_by_pip"] == view["captured_by_pip"]
                     ),
@@ -2311,6 +2378,9 @@ async def test_matched_sighting_replay_keeps_original_week_independent(
     await _week(tmp_path, monkeypatch, httpx.MockTransport(model),
                 owner=False, mujoco=True, compare_history=True)
     rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    revisit = next(row for row in rows if row.get("day") == 5)
+    assert len(revisit["project_update_offered"]) == revisit["requests"]
+    assert revisit["project_update_offered"][:2] == [True, True]
     cases = {row["history_case"]: row for row in rows if "history_case" in row}
     pairs = [row for row in rows if "same_desk_day" in row]
     assert [row["same_desk_day"] for row in pairs] == [1, 2]
