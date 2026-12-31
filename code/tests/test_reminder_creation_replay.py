@@ -68,7 +68,7 @@ async def test_reminder_list_distinguishes_empty_from_unavailable(tmp_path, monk
         failed, = await _remind(store, "unavailable", query)
     recovered, = await _remind(store, "recovered", query)
     assert recovered.ok and recovered.data["total"] == 1
-    assert not (failed.ok and failed.data.get("total") == 0)
+    assert not failed.ok and failed.status == "failed"
 
 
 async def test_reopened_reminder_list_distinguishes_deadline_from_due_time(tmp_path):
