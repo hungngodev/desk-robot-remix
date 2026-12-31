@@ -898,10 +898,17 @@ async def _execute_local_recall(
                 })
         return {"op": "read", "episodes": details}
 
-    fallback_query = "" if turn.role == "initiative" else turn.text
-    raw_query = str(
-        arguments.get("query") or turn.active_target or fallback_query
-    ).strip()[:240]
+    query = arguments.get("query")
+    if (
+        not query and include_memory and turn.active_target
+        and turn.role == "human" and turn.is_directed and _looks_like_memory_recall(turn.text)
+    ):
+        # A shared noun can carry over the previous target even when the subject changed.
+        terms, _ = _memory.recall_subject_tokens(turn.text)
+        if any(not _ANAPHORA_RE.fullmatch(term) for term in terms):
+            query = turn.text
+    fallback = "" if turn.role == "initiative" else turn.text
+    raw_query = str(query or turn.active_target or fallback).strip()[:240]
     memories: list[dict[str, object]] = []
     memory_recall_payload: dict[str, object] | None = None
     intents: list[dict[str, object]] = []
@@ -2835,12 +2842,8 @@ async def run_brain_turn(
             if not _source_current():
                 return _settle(BrainDecision(action="silence", turn_generation=start_gen))
             try:
-                args = {"op": "search"}
-                terms, _ = _memory.recall_subject_tokens(active_turn.text)
-                if any(not _ANAPHORA_RE.fullmatch(term) for term in terms):
-                    args["query"] = active_turn.text
                 local_data = await _execute_local_recall(
-                    host, robot_id, args, active_turn,
+                    host, robot_id, {"op": "search"}, active_turn,
                     request_current=still_valid_local,
                 )
                 reply_text = _synthesize_local_recall_reply(local_data)

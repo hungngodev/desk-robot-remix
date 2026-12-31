@@ -257,6 +257,39 @@ async def test_remote_endpoint_privacy_fence_and_q21_local_recall_no_history_lea
 # --- 2. Live unified loop & real 6 tools ---
 
 
+@pytest.mark.parametrize("question,prior,expected", [
+    ("Do you remember where the violet cup is?", "red cup", "violet"),
+    ("Bạn còn nhớ cốc tím ở đâu không?", "cốc đỏ", "violet"),
+    ("Ban con nho coc tim o dau khong?", "coc do", "violet"),
+    ("Do you remember where it is?", "red cup", "red"),
+    ("Search your memories for it.", "red cup", "red"),
+])
+async def test_queryless_recall_distinguishes_named_and_inherited_subjects(
+    tmp_path, question, prior, expected,
+):
+    chat = SimulatedChat(decisions=[
+        BrainDecision(action="tool", tool_calls=(ToolCall("search", "recall", {}),)),
+        BrainDecision(action="silence"),
+    ])
+    _, memory, _, _, _, pet = _make_pet(tmp_path, chat=chat)
+    rid = "robot-01"
+    try:
+        for key, item in (("violet", "Violet cup (cốc tím)"), ("red", "Red cup (cốc đỏ)")):
+            memory.remember(rid, key, item, kind="user_fact", source_robot=rid, witnessed=True)
+        pet.turn_states[rid].advance(
+            priority=PRIORITY_HUMAN_SPEECH, active_target=TargetReference(prior, "prior"),
+        )
+        result = await pet.run_brain_turn(rid, InteractionTurn(
+            robot_id=rid, turn_generation=0, role="human", text=question,
+            priority=PRIORITY_HUMAN_SPEECH, is_directed=True,
+        ))
+        receipt, = result.tool_results
+        hits = receipt["data"]["memory_recall"]["episodes"]
+        assert hits and hits[0]["event_id"] == expected
+    finally:
+        await pet.close()
+
+
 async def test_simulated_chat_multi_round_tool_execution(tmp_path):
     """PetController.run_brain_turn executes multi-round tool calls from SimulatedChat."""
     chat = SimulatedChat(
