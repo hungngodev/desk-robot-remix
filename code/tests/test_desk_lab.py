@@ -449,6 +449,7 @@ async def test_s11_pickup_http_retains_world_and_reports_outcome(
     lab_http, monkeypatch, target, label, event,
 ):
     import asyncio
+
     from desk_robot.proactive_brain import proactive_pickup_status_receipt
 
     robot, owner, client, op, headers = lab_http
