@@ -11,6 +11,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Callable, Literal
 
@@ -23,6 +24,7 @@ from .json_strict import reject_nonfinite_json, unique_json_pairs
 from .proactive_brain import (
     ACTIVE_TOOLS,
     PRIVATE_HISTORY_MARKERS,
+    PROJECT_EDITS,
     READ_ONLY_ACTIVE_TOOLS,
     TOOL_SCHEMAS,
     BrainDecision,
@@ -140,6 +142,23 @@ def validate_head_drain_receipt(
     ):
         raise RuntimeError("Xiaozhi speaker head drain unconfirmed")
     return receipt
+
+
+def _idea_without_projects() -> dict:
+    """A temporary idea has an idea_id, never a project revision."""
+    spec = deepcopy(TOOL_SCHEMAS["idea"])
+    spec["description"] = (
+        "Use save for a temporary thought. Use revisit or retire with idea_id for a saved "
+        "thought. For a new project use promote_project with title, summary, next_experiment "
+        "and optionally the original idea_id. Only promote_project accepts a look_call_id. "
+        "From a survey, choose one exact selectable_labels entry as observed_label."
+    )
+    fields = spec["parameters"]["properties"]
+    for op in PROJECT_EDITS:
+        fields["op"]["enum"].remove(op)
+    for field in ("project_id", "expected_revision", "last_verified_step"):
+        del fields[field]
+    return spec
 
 
 class OllamaPlannerResponseError(RuntimeError):
@@ -504,19 +523,15 @@ class OllamaChat:
         return text
 
     @staticmethod
-    def _build_tool_defs(allowed: Sequence[str]) -> list[dict]:
+    def _build_tool_defs(allowed: Sequence[str], *, project_edits: bool) -> list[dict]:
         defs: list[dict] = []
         for name in allowed:
             spec = TOOL_SCHEMAS.get(name)  # type: ignore[arg-type]
-            if spec is not None:
-                defs.append({
-                    "type": "function",
-                    "function": {
-                        "name": name,
-                        "description": spec["description"],
-                        "parameters": spec["parameters"],
-                    },
-                })
+            if spec is None:
+                continue
+            if name == "idea" and not project_edits:
+                spec = _idea_without_projects()
+            defs.append({"type": "function", "function": {"name": name, **spec}})
         return defs
 
     @staticmethod
@@ -613,6 +628,7 @@ class OllamaChat:
             and "event" in payload and payload["event"] is None
         )
         private_activity = free_time and ep.api_format == "ollama"
+        project_edits = not private_activity or bool(payload.get("active_projects"))
         if private_activity:
             output = (
                 "This is a private activity, not an incoming message. Work with your tools on "
@@ -661,10 +677,20 @@ class OllamaChat:
                 public_policy += (
                     ' Only to start a new project use idea(op="promote_project", title, summary, '
                     'next_experiment). For a temporary thought use idea(op="save", summary) '
-                    'without a title. For an existing project use idea(op="update_project", '
-                    'project_id, expected_revision). To remember a virtual sighting, first look, '
-                    'then use its call_id as look_call_id. Previous observations are history.'
+                    'without a title.'
                 )
+                if project_edits:
+                    public_policy += (
+                        ' For an existing project use idea(op="update_project", '
+                        'project_id, expected_revision). To remember a virtual sighting, '
+                        'first look, then use its call_id as look_call_id.'
+                    )
+                else:
+                    public_policy += (
+                        ' No active project. A saved thought has an idea_id. Only a project '
+                        'can record a sighting using the preceding look_call_id.'
+                    )
+                public_policy += ' Previous observations are history.'
         messages: list[dict] = []
         if local:
             messages.append({"role": "system", "content": " ".join([*system_parts, public_policy])})
@@ -747,12 +773,10 @@ class OllamaChat:
         }
         if private_activity:
             # Preserve Ollama's prompt prefix as a survey or the read budget retires tools.
-            order = sorted(
-                allowed, key=lambda name: (name in READ_ONLY_ACTIVE_TOOLS, name == "look"),
-            )
-            tool_defs = [_SPEAK_RESPONSE, _SILENT_RESPONSE, *self._build_tool_defs(order)]
-        else:
-            tool_defs = self._build_tool_defs(allowed)
+            allowed.sort(key=lambda name: (name in READ_ONLY_ACTIVE_TOOLS, name == "look"))
+        tool_defs = self._build_tool_defs(allowed, project_edits=project_edits)
+        if private_activity:
+            tool_defs = [_SPEAK_RESPONSE, _SILENT_RESPONSE, *tool_defs]
         raw_msg = await self._chat_raw(
             messages,
             public_system_instruction=None if local else public_policy,

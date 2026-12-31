@@ -1095,7 +1095,22 @@ async def test_resume_saved_thought_and_advance_from_its_receipts(
     contexts = []
 
     def model(request):
-        ctx = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        body = json.loads(request.content)
+        ctx = json.loads(body["messages"][-1]["content"])
+        tools = {t["function"]["name"]: t["function"] for t in body["tools"]}
+        if idea_tool := tools.get("idea"):
+            props = idea_tool["parameters"]["properties"]
+            operations = set(props["op"]["enum"])
+            assert {"save", "promote_project"} <= operations and "idea_id" in props
+            edits = {"update_project", "pause_project", "retire_project"}
+            if ctx.get("active_projects"):
+                assert edits <= operations
+                assert {"project_id", "expected_revision"} <= props.keys()
+            else:
+                assert not edits & operations
+                assert not {"project_id", "expected_revision", "last_verified_step"} & props.keys()
+                assert "update_project" not in body["messages"][0]["content"]
+                assert "update_project" not in idea_tool["description"]
         contexts.append(ctx)
         if len(contexts) == 1:
             offer = {"op": "save", "summary": thought}

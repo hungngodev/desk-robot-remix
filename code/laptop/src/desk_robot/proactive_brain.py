@@ -115,6 +115,8 @@ def recent_dialogue(history: Sequence[object]) -> list[dict[str, str]]:
     return entries[::-1]
 
 
+PROJECT_EDITS = ("update_project", "pause_project", "retire_project")
+
 TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
     "look": {
         "description": (
@@ -276,9 +278,7 @@ TOOL_SCHEMAS: dict[ActiveToolName, dict[str, object]] = {
                     "type": "string",
                     "enum": [
                         "promote_project",
-                        "update_project",
-                        "pause_project",
-                        "retire_project",
+                        *PROJECT_EDITS,
                         "save",
                         "revisit",
                         "retire",
@@ -498,7 +498,7 @@ def requests_project_creation(arguments: Mapping[str, object]) -> bool:
 def _project_write(call: ToolCall) -> bool:
     return call.name == "idea" and (
         requests_project_creation(call.arguments)
-        or call.arguments.get("op") in ("update_project", "pause_project", "retire_project")
+        or call.arguments.get("op") in PROJECT_EDITS
     )
 
 
@@ -714,7 +714,7 @@ def validate_tool_arguments(
             _require_nonblank(cleaned, "idea_id", f"idea op='{op}'")
         elif op == "promote_project":
             _require_nonblank(cleaned, "title", "idea op='promote_project'")
-        elif op in ("update_project", "pause_project", "retire_project"):
+        elif op in PROJECT_EDITS:
             _require_nonblank(cleaned, "project_id", f"idea op='{op}'")
     elif name == "approach":
         _require_nonblank(cleaned, "target", "approach")
