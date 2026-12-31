@@ -20,7 +20,7 @@ import httpx
 import pytest
 from desk_robot.config import load_settings
 from desk_robot.object_detector import select_unique_detection
-from desk_robot.speech_adapters import runtime_http_client
+from desk_robot.speech_adapters import OllamaChat, runtime_http_client
 from PIL import Image
 from test_phase7_virtual_sessions import _make_settings, _set_env_tokens
 from test_project_brain_tool_outcome import (
@@ -1452,6 +1452,47 @@ def _observation_trace(first, receipts, previous, current):
     }
 
 
+def _without_sighting(request):
+    """Vary a single observation. Discard pairs where the label occurs elsewhere."""
+    messages = request["messages"]
+    if len(messages) != 2:
+        return None
+    context = json.loads(messages[1]["content"])
+    if json.dumps(context, ensure_ascii=False) != messages[1]["content"]:
+        return None
+    for project in context.get("active_projects", []):
+        observation = project.get("observation")
+        if not observation or project["evidence_source"] != "initiative":
+            continue
+        label = observation["label"]
+        del project["observation"]
+        user = dict(messages[1], content=json.dumps(context, ensure_ascii=False))
+        masked = dict(request, messages=[messages[0], user])
+        project["observation"] = observation
+        if label.casefold() not in json.dumps(masked, ensure_ascii=False).casefold():
+            return label, masked
+    return None
+
+
+async def _compare_first_choice(provider, endpoint, day, original, label, masked):
+    # Send only synthetic first-turn inputs. No runtime consumes these tool proposals.
+    choices = []
+    for present in (True, False, False, True):
+        response = await provider.post(
+            endpoint + "/api/chat", json=original if present else masked, timeout=30,
+        )
+        response.raise_for_status()
+        reply = OllamaChat._extract_chat_message(response, api_format="ollama")
+        calls = reply.get("tool_calls") or []
+        fn = calls[0]["function"] if calls else {}
+        focus = fn.get("arguments", {}).get("focus") if fn.get("name") == "look" else None
+        choices.append({
+            "history_present": present, "first_choice": fn.get("name", _response_kind(reply)),
+            "sought_prior_label": focus == label,
+        })
+    print(json.dumps({"ordinary_history_day": day, "choices": choices}), flush=True)
+
+
 def _copy_store(source, path):
     if source.memory_dir.exists():
         shutil.copytree(source.memory_dir, path / "memory")
@@ -1576,7 +1617,7 @@ async def _week(
             return
         payload = json.loads(request.content)
         messages = payload["messages"]
-        requests.append(hashlib.sha256(request.content).hexdigest())
+        requests.append(payload)
         offered.append([t["function"]["name"] for t in payload.get("tools", [])])
         assert character in messages[0]["content"]
         prompts.append(_activity_prompt(request))
@@ -1612,7 +1653,9 @@ async def _week(
     progress, private_work, idle, deferred, empty = [], [], [], [], []
     quiet_after_tools, empty_after_tools = [], []
     pairs = {}
+    history_probe = None
     compare_desk = compare_history and not owner
+    cohort = "owner_control" if owner else "autonomous"
 
     async def play_day(rt, post, day):
         if day == 1:
@@ -1689,6 +1732,9 @@ async def _week(
                     records.append(day)
                 if trace["historical_observations"]:
                     retrieved.append(day)
+                    if compare_desk and not history_probe:
+                        if change := _without_sighting(requests[0]):
+                            history_probe = (day, requests[0], *change)
                 if trace["confirmed_rechecks"]:
                     rechecks.append(day)
                 writes = {
@@ -1738,7 +1784,7 @@ async def _week(
                     "project_results": [r["project_result"] for r in receipts
                                         if "project_result" in r],
                     "proposals": [p["next_experiment"] for p in current if p["id"] in writes],
-                    **view, **trace, "day": day, "model": settings.model_name,
+                    **view, **trace, "day": day, "cohort": cohort, "model": settings.model_name,
                     "requests": len(prompts),
                     "seconds": round(elapsed, 2), "decision": state.last_activity_decision,
                     "suppression": state.last_initiative_suppression,
@@ -1811,13 +1857,17 @@ async def _week(
                     ),
                     "decision": state.last_activity_decision, **view, **trace,
                 }))
+        if history_probe:
+            await _compare_first_choice(provider, endpoint, *history_probe)
+        elif compare_desk:
+            print(json.dumps({"ordinary_history_skipped": "no isolated prior sighting"}))
         if compare_history and not owner:
             print(json.dumps({"history_skipped": "no eligible independent project"}))
         set_day(previous_day)
         async with _project_app(settings, token, provider) as (_, _, _, projects):
             assert {p["id"]: p for p in await projects()} == previous
         print(json.dumps({
-            "project_origin": origin, "spoke_days": timing,
+            "cohort": cohort, "project_origin": origin, "spoke_days": timing,
             "look_days": looks, "recorded_days": records, "recalled_days": retrieved,
             "confirmed_recheck_days": rechecks,
             "proposal_changed_days": progress, "private_work_days": private_work,
@@ -2074,6 +2124,17 @@ async def test_mismatched_receipt_is_never_offered_as_a_completed_write(payload)
     assert result.project_result == "unconfirmed_project_save"
 
 
+def test_history_comparison_excludes_other_mentions_without_changing_the_prompt():
+    project = {
+        "evidence_source": "initiative", "observation": {"label": "red key"},
+        "next_experiment": "Find that RED KEY again.",
+    }
+    content = json.dumps({"active_projects": [project]})
+    request = {"messages": [{}, {"content": content}]}
+    assert _without_sighting(request) is None
+    assert request["messages"][1]["content"] == content
+
+
 async def test_matched_sighting_replay_keeps_original_week_independent(
     tmp_path, monkeypatch, capsys,
 ):
@@ -2106,6 +2167,10 @@ async def test_matched_sighting_replay_keeps_original_week_independent(
     (target, labels), = pairs[1]["look_results"]
     assert target is None and set(labels) == {"red tape", "red key", "blue block", "yellow candy"}
     assert rows[-1]["quiet_after_tools_days"] == [1, 2, 3, 4, 5, 6, 7, 15]
+    probe, = [r for r in rows if "ordinary_history_day" in r]
+    assert probe["ordinary_history_day"] == 5
+    assert [r["sought_prior_label"] for r in probe["choices"]] == [True, False, False, True]
+    assert rows[-1]["cohort"] == "autonomous"
     assert cases["block-3"]["confirmed_rechecks"] == ["blue block"]
     assert cases["key-15"]["confirmed_rechecks"] == ["red key"]
     for name in ("empty", "forgotten"):
@@ -2180,6 +2245,7 @@ async def test_no_owner_week_separates_private_work_and_speech(tmp_path, monkeyp
         assert rows[-1]["recalled_days"] == [4, 5, 6, 7, 15]
         assert all(row["matches_truth"] and row["backend"] == "LabDesk" for row in views)
     report = rows[-1]
+    assert report["cohort"] == "autonomous"
     assert report["reopened_projects"] == 1
     assert report["proposal_changed_days"] == [3]
     assert report["confirmed_recheck_days"] == ([15] if lab else [])

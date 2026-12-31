@@ -284,6 +284,16 @@ and results. When Pip skips looking, the scored frame is a control only.
 `quiet_after_tools_days` requires an explicit choice. Blank completions have
 their own count, and a missed deadline is a deferral.
 
+For the first ordinary day with a prior sighting, the replay also tests
+whether that memory changes the first search. It sends the same synthetic
+request with the sighting present, absent, absent and present again. It
+skips records where the label appears elsewhere. These proposals never run
+a tool. Compare `sought_prior_label` across the four choices. A different
+search is evidence about recall. Advancing a project still requires an
+actual later decision and a verified result in the autonomous week.
+The owner control stays separate even if Pip started a project before
+anyone asked.
+
 The replay uses a simulated speaker. For file-based speech input and output on
 a supported Mac, use `python scripts/bench_mac_voice.py`.
 
