@@ -13,9 +13,10 @@ import re
 import shutil
 import tempfile
 import time
+import wave
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
@@ -24,6 +25,7 @@ from desk_robot.config import load_settings
 from desk_robot.json_strict import unique_json_pairs
 from desk_robot.object_detector import select_unique_detection
 from desk_robot.proactive_brain import ActiveToolRegistry, validate_tool_arguments
+from desk_robot.simulator import LocalVirtualSpeaker
 from desk_robot.speech_adapters import (
     ModelDecisionError,
     OllamaChat,
@@ -320,9 +322,66 @@ async def test_private_finish_belongs_only_to_one_fresh_save(tmp_path, monkeypat
         assert len(requests) == (2 if case in ("stale", "existing") else 1)
 
 
-@pytest.mark.parametrize("cause", [
-    "human", "expired", "missing_receipt", "pause", "stale_pause",
-])
+@pytest.mark.parametrize("stale", [False, True])
+async def test_owner_pause_during_new_project_synthesis(tmp_path, monkeypatch, stale):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    invitation = "Fancy a puzzle?"
+    handoffs = []
+    started, release = asyncio.Event(), asyncio.Event()
+    wav = BytesIO()
+    with wave.open(wav, "wb") as audio:
+        audio.setparams((1, 2, 16000, 0, "NONE", ""))
+        audio.writeframes(bytes(320))
+
+    def model(request):
+        return _native_project_calls([{
+            "op": "promote_project", "title": "Puzzle",
+            "on_success": {"action": "speak", "text": invitation},
+        }])
+
+    async def synth(request):
+        assert json.loads(request.content)["input"] == invitation
+        started.set()
+        await release.wait()
+        return httpx.Response(200, content=wav.getvalue())
+
+    def submit(rid, key):
+        clip = speaker.take_audio(rid, key, "mac")
+        if clip is not None:
+            handoffs.append(clip)
+            assert speaker.finish_playback(rid, key, "mac", True)
+
+    async with (
+        _authorized_project_session(tmp_path, token, model) as (rt, post, _, projects),
+        httpx.AsyncClient(transport=httpx.MockTransport(synth), trust_env=False) as client,
+    ):
+        speaker = LocalVirtualSpeaker(rt.settings, client)
+        speaker.output = Mock(submit=submit)
+        rt.conversation.speaker = speaker
+        task = asyncio.create_task(_opportunity(rt))
+        try:
+            await asyncio.wait_for(started.wait(), 3)
+            game, = await projects()
+            assert game["state"] == "active" and game["revision"] == 1
+            try:
+                await post(f"{_API}/projects/{game['id']}", {
+                    "expected_revision": game["revision"] + int(stale), "state": "paused",
+                })
+            except httpx.HTTPStatusError as exc:
+                assert stale and exc.response.status_code == 409
+            else:
+                assert not stale
+        finally:
+            release.set()
+            await task
+        game, = await projects()
+        assert (game["state"], game["revision"]) == (("active", 1) if stale else ("paused", 2))
+        assert handoffs == ([wav.getvalue()] if stale else [])
+        assert speaker.last_playback_confirmed_for(_ROBOT) is stale
+
+
+@pytest.mark.parametrize("cause", ["human", "expired", "missing_receipt"])
 async def test_saved_work_never_licenses_a_retired_reply(tmp_path, monkeypatch, cause):
     token, _ = _set_env_tokens(monkeypatch)
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
@@ -335,7 +394,7 @@ async def test_saved_work_never_licenses_a_retired_reply(tmp_path, monkeypatch, 
             "on_success": {"action": "speak", "text": "Fancy a puzzle?"},
         }])
 
-    async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, projects):
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
         execute = ActiveToolRegistry.execute_batch
 
         async def retire_after_write(*args, **kwargs):
@@ -347,27 +406,14 @@ async def test_saved_work_never_licenses_a_retired_reply(tmp_path, monkeypatch, 
                 monkeypatch.setattr(
                     type(rt.pet), "_observation_age_s", staticmethod(lambda *a, **kw: 1000),
                 )
-            elif cause in ("pause", "stale_pause"):
-                game, = await projects()
-                try:
-                    await post(f"{_API}/projects/{game['id']}", {
-                        "expected_revision": game["revision"] + int(cause == "stale_pause"),
-                        "state": "paused",
-                    })
-                except httpx.HTTPStatusError as exc:
-                    assert cause == "stale_pause" and exc.response.status_code == 409
             else:
                 return ()
             return results
 
         monkeypatch.setattr(ActiveToolRegistry, "execute_batch", retire_after_write)
         await _opportunity(rt)
-        game, = await projects()
-        assert game["title"] == "Puzzle"
-        assert game["state"] == ("paused" if cause == "pause" else "active")
-        assert game["revision"] == 1 + int(cause == "pause")
-        expected = [(_ROBOT, "Fancy a puzzle?")] if cause == "stale_pause" else []
-        assert rt.conversation.speaker.spoken == expected
+        assert [p["title"] for p in await projects()] == ["Puzzle"]
+        assert not rt.conversation.speaker.spoken
 
 
 @pytest.mark.parametrize("finish", [
