@@ -550,9 +550,6 @@ def _offers_project_update(request):
 def _activity_prompt(request):
     messages = json.loads(request.content)["messages"]
     context = json.loads(messages[1]["content"])
-    if len(messages) > 2:
-        assert "tool_results" not in context
-        context["tool_results"] = []
     for request_msg, response in zip(messages[2::2], messages[3::2], strict=True):
         call, = request_msg["tool_calls"]
         assert (request_msg["role"], response["role"]) == ("assistant", "tool")
@@ -560,10 +557,39 @@ def _activity_prompt(request):
         result = json.loads(response["content"])
         assert call["id"] == response["tool_call_id"] == result["call_id"]
         result["target"] = call["function"]["arguments"].get("focus")
-        context["tool_results"].append({
+        earlier = context.setdefault("tool_results", [])
+        assert not any(r["call_id"] == result["call_id"] for r in earlier)
+        earlier.append({
             "name": "look", "ok": True, "call_id": result["call_id"], "data": result,
         })
     return context
+
+
+@pytest.mark.parametrize("change", [
+    {"received_at": 1}, {"source_epoch": 2}, {"target": "blue key"}, {"scene_labels": []},
+])
+async def test_only_fresh_comparable_looks_accumulate_misses(tmp_path, change):
+    data = {
+        "source": "virtual_desk", "captured": True, "received_at": 1, "source_epoch": 1,
+        "target": "red key", "detected": False, "visible_matches": [], "scene_labels": ["tape"],
+    }
+    rows = [
+        {"name": "look", "ok": True, "call_id": key, "data": view}
+        for key, view in (("a", data), ("b", {**data, "received_at": 2, **change}))
+    ]
+
+    def model(request):
+        first, second = _activity_prompt(request)["tool_results"]
+        assert (first["call_id"], second["call_id"]) == ("a", "b")
+        assert "consecutive_misses" not in second["data"]
+        return _say('{"action":"silence"}')
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model)) as client:
+        chat = OllamaChat(_make_settings(tmp_path), client)
+        await chat.decide(
+            {"role": "initiative", "is_directed": False, "event": None, "tool_results": rows},
+            tools=["look", "idea"],
+        )
 
 
 def _record_view(game, call_id):
@@ -859,7 +885,12 @@ async def test_expression_then_look_can_inform_one_project_edit(tmp_path, monkey
                 return _say('{"action":"silence"}')
             context = _activity_prompt(request)
             project, = context["active_projects"]
-            look = context["tool_results"][-1]
+            assert json.loads(request.content)["messages"][-1]["role"] == "tool"
+            expression, look = context["tool_results"]
+            assert expression["data"]["mood"] == "thinking"
+            assert "style" not in expression["data"]
+            assert look["data"]["visible_matches"] == ["red key"]
+            assert not {"received_at", "boxes", "bytes", "width"} & look["data"].keys()
             if stale:
                 rt.memory.update_project(_ROBOT, project["id"], project["revision"],
                                          next_experiment="Owner correction")
@@ -1090,7 +1121,7 @@ async def test_project_survey_then_focus_preserves_only_the_latest_offer(
             assert after == before
 
 
-@pytest.mark.parametrize("first", ["question", "unsupported", "repeat", "miss"])
+@pytest.mark.parametrize("first", ["question", "unsupported", "repeat", "miss", "miss_twice"])
 async def test_idle_investigation_can_start_a_project_after_two_reads(
     tmp_path, monkeypatch, first,
 ):
@@ -1102,7 +1133,7 @@ async def test_idle_investigation_can_start_a_project_after_two_reads(
         rows = _activity_prompt(request).get("tool_results", [])
         if len(tools) == 1:
             args = {"question": "What is here?"} if first == "question" else {"focus": "desk"}
-            if first == "miss":
+            if first in {"miss", "miss_twice"}:
                 args = {"focus": "red key"}
         elif len(tools) == 2:
             messages = json.loads(request.content)["messages"]
@@ -1113,18 +1144,24 @@ async def test_idle_investigation_can_start_a_project_after_two_reads(
             if first == "question":
                 assert sorted(view["visible_matches"]) == ["blue key", "red tape"]
             else:
-                if first == "miss":
+                if first in {"miss", "miss_twice"}:
                     assert view["detected"] is False and "reason" not in view
                 else:
                     assert view["reason"] == "unsupported_label" and "detected" not in view
                 assert not view["visible_matches"]
                 assert sorted(view["scene_labels"]) == ["blue key", "red tape"]
-            args = {"focus": "desk" if first == "repeat" else "blue key"}
+            target = {"repeat": "desk", "miss_twice": "red key"}.get(first, "blue key")
+            args = {"focus": target}
         elif len(tools) == 3:
             assert "idea" in tools[-1] and "stay_silent" in tools[-1]
             if first == "repeat":
                 assert rows[-1]["advisory"] and "look" not in tools[-1]
+            elif first == "miss_twice":
+                assert rows[-1]["data"]["consecutive_misses"] == 2
+                assert rows[-1]["data"]["scene_labels"] == rows[0]["data"]["scene_labels"]
+                assert "look" in tools[-1]
             else:
+                assert "consecutive_misses" not in rows[-1]["data"]
                 assert rows[-1]["data"]["visible_matches"] == ["blue key"]
             return _native_project_calls([{"op": "promote_project", "title": "Desk puzzle"}])
         else:

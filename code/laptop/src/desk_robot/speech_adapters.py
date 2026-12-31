@@ -278,37 +278,63 @@ class ModelDecisionError(RuntimeError):
 
 
 def _desk_look_exchange(
-    results: object, *, private_activity: bool = False,
+    payload: dict, *, private_activity: bool,
 ) -> list[dict] | None:
-    """Preserve sequential reads without inventing an order for parallel calls."""
+    """Keep the last sequential reads as native calls after any earlier effects."""
+    results = payload.get("tool_results")
     if not isinstance(results, list) or (not private_activity and len(results) != 1):
         return None
-    messages = []
-    for row in results:
+    pairs = []
+    for row in reversed(results):
         pair = _desk_look_pair(row, private_activity)
         if not pair:
-            return None
-        messages.extend(pair)
-    return messages
+            break
+        pairs.append(pair)
+    if not pairs:
+        return None
+    if len(pairs) == len(results):
+        del payload["tool_results"]
+    else:
+        payload["tool_results"] = results[:-len(pairs)]
+    return [message for pair in reversed(pairs) for message in pair]
 
 
 def _desk_evidence(data: Mapping) -> dict:
     return {key: data[key] for key in (
         "target", "captured", "source", "visible_matches", "selectable_labels", "reason",
-        "scene_labels", "detected", "surveyed_shapes", "other_views",
+        "scene_labels", "detected", "surveyed_shapes", "other_views", "consecutive_misses",
     ) if key in data}
 
 
-def _final_receipt(row: dict) -> dict:
-    data = row.get("data")
-    if not row.get("ok") or not isinstance(data, Mapping):
-        return row
-    if (row["name"] == "look" and data.get("source") == "virtual_desk"
-            and not data.get("vision_model_configured") and "visible_matches" in data):
-        return dict(row, data=_desk_evidence(data))
-    if row["name"] == "express":
-        return dict(row, data={k: v for k, v in data.items() if k != "style"})
-    return row
+def _private_receipts(rows: list[dict]) -> list[dict]:
+    """Compact local observations without counting a shared exposure twice."""
+    compact = []
+    previous = None
+    misses = 0
+    for row in rows:
+        data = row.get("data")
+        valid = row.get("ok") and isinstance(data, Mapping)
+        if not (valid and row["name"] == "look" and data.get("source") == "virtual_desk"
+                and not data.get("vision_model_configured") and "visible_matches" in data):
+            previous = None
+            if valid and row["name"] == "express":
+                row = dict(row, data={k: v for k, v in data.items() if k != "style"})
+            compact.append(row)
+            continue
+
+        evidence = _desk_evidence(data)
+        miss = (data.get("target") and data.get("detected") is False
+                and data.get("captured") and row.get("batch_size", 1) == 1)
+        if (miss and previous and data["received_at"] > previous["received_at"]
+                and data["source_epoch"] == previous["source_epoch"]
+                and evidence == _desk_evidence(previous)):
+            misses += 1
+            evidence["consecutive_misses"] = misses
+        else:
+            misses = 1
+        previous = data if miss else None
+        compact.append(dict(row, data=evidence))
+    return compact
 
 
 def _desk_look_pair(row: object, private_activity: bool) -> tuple[dict, dict] | None:
@@ -716,6 +742,8 @@ class OllamaChat:
             private_activity and bool(payload.get("ideas")) and not payload.get("active_projects")
         )
         if private_activity:
+            if receipts := payload.get("tool_results"):
+                payload["tool_results"] = _private_receipts(receipts)
             output = (
                 "This is your free time. You can pursue your own interests and projects, "
                 "call speak to share something, or call stay_silent without doing anything. "
@@ -752,8 +780,6 @@ class OllamaChat:
                 "Never invent readings, completed actions, permissions or tool results."
             )
             payload.pop("available_inspect_targets", None)
-            if receipts := payload.get("tool_results"):
-                payload["tool_results"] = [_final_receipt(row) for row in receipts]
         elif not free_time and "inspect" in allowed and "look" in allowed:
             public_policy += (
                 'For battery percentage use inspect(target="aux_status"). '
@@ -817,11 +843,7 @@ class OllamaChat:
         # Keep the live request and observations together after background context.
         exchange = None
         if local and ep.api_format == "ollama" and (not private_activity or "idea" in allowed):
-            exchange = _desk_look_exchange(
-                user_payload.get("tool_results"), private_activity=private_activity,
-            )
-            if exchange:
-                del user_payload["tool_results"]
+            exchange = _desk_look_exchange(user_payload, private_activity=private_activity)
         if free_time and "active_projects" in user_payload:
             user_payload["active_projects"] = user_payload.pop("active_projects")
         for key in ("active_target", "text", "tool_results"):
