@@ -198,6 +198,43 @@ def test_timing_is_distinct_from_usefulness(tmp_path, text, topic):
     assert learned.get("topic") == topic
 
 
+@pytest.mark.parametrize("correction", ["Not helpful", "Good timing, but not helpful"])
+async def test_timing_praise_does_not_mask_a_reversed_rating(feedback_app, correction):
+    app, auth = feedback_app
+    prompts = []
+
+    class Planner:
+        async def decide(self, context, tools, *, turn_generation=0):
+            prompts.append(context)
+            return BrainDecision(action="silence", turn_generation=turn_generation)
+
+    async with _open_app(app) as (rt, client):
+        row = rt.memory.record_outcome(
+            _RID, event_id="sketch", cue="art", chosen_action="express", outcome="displayed",
+        )
+        for text in ("Helpful", correction):
+            result = await client.post(f"{_PET}/feedback", headers=auth, json={
+                "event_id": row.event_id, "outcome_id": row.id, "feedback": text,
+            })
+            assert result.raise_for_status().json()["updated"] == 1
+            if text == "Helpful":
+                assert _signal(rt.memory)["signal"] == "positive"
+
+        rt.conversation.chat = Planner()
+        followup = await client.post(
+            f"{_PET}/turn", headers=auth, json={"text": "Any ideas?", "event_id": "followup"},
+        )
+        assert followup.status_code == 200
+        root = rt.memory.root
+
+    reopened = MemoryStore(root, [_RID])
+    assert reopened.get_outcome(_RID, row.id).feedback == correction
+    prompt, = prompts
+    advice, = [h["value"] for h in prompt["habits"] if h["key"] == "feedback_signal"]
+    assert advice == _signal(reopened)
+    assert advice.get("topic", advice["signal"]) == "negative"
+
+
 @pytest.mark.parametrize("change", ["withdraw", "reverse", "sibling"])
 def test_upgrade_identifies_a_single_rated_sibling(tmp_path, change):
     store = MemoryStore(tmp_path, [_RID])
