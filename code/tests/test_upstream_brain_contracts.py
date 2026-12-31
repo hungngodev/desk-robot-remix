@@ -290,6 +290,47 @@ async def test_queryless_recall_distinguishes_named_and_inherited_subjects(
         await pet.close()
 
 
+@pytest.mark.parametrize("first,corrected", [("red", "violet"), ("violet", "red")])
+async def test_queryless_recall_after_quiet_correction(tmp_path, monkeypatch, first, corrected):
+    from test_phase7_virtual_sessions import _set_env_tokens
+    from test_project_brain_tool_outcome import _authorized_project_session
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    packets = []
+    statements = [f"I mean the {first} cup.", f"Actually, I mean the {corrected} cup."]
+
+    def model(request):
+        packets.append(json.loads(json.loads(request.content)["messages"][1]["content"]))
+        if len(packets) == 3:
+            return httpx.Response(200, json={"message": {"tool_calls": [{
+                "id": "lookup", "function": {"name": "recall", "arguments": {}},
+            }]}})
+        choice = {"action": "silence"}
+        if len(packets) <= 2:
+            choice["active_target"] = f"{(first, corrected)[len(packets) - 1]} cup"
+        return httpx.Response(200, json={"message": {"content": json.dumps(choice)}})
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, ask, _):
+        for color in ("violet", "red"):
+            assert rt.memory.remember(
+                "robot-01", color, f"{color} cup", kind="user_fact",
+                source_robot="robot-01", witnessed=True,
+            )
+        for index, statement in enumerate(statements):
+            result = await ask(f"subject-{index}", statement)
+            assert result["action"] == "silence"
+        result = await ask("followup", "Do you remember where it is?")
+        assert packets[2]["text"] == "Do you remember where it is?"
+        assert packets[2]["prior_dialogue"] == [
+            {"role": "user", "content": text} for text in statements
+        ]
+        receipt, = result["tool_results"]
+        assert receipt["ok"]
+        hits = receipt["data"]["memory_recall"]["episodes"]
+        assert hits and hits[0]["event_id"] == corrected
+
+
 async def test_simulated_chat_multi_round_tool_execution(tmp_path):
     """PetController.run_brain_turn executes multi-round tool calls from SimulatedChat."""
     chat = SimulatedChat(
