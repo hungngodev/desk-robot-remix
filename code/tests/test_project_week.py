@@ -657,9 +657,12 @@ async def test_empty_survey_uses_one_exposure_and_keeps_other_evidence_available
 ):
     token, _ = _set_env_tokens(monkeypatch)
     replies = []
+    prefixes = []
 
     def model(request):
-        tools = {t["function"]["name"] for t in json.loads(request.content)["tools"]}
+        body = json.loads(request.content)
+        prefixes.append((body["messages"][0], body["tools"]))
+        tools = {t["function"]["name"] for t in body["tools"]}
         rows = _activity_prompt(request).get("tool_results", [])
         if not rows:
             assert "look" in tools
@@ -680,6 +683,8 @@ async def test_empty_survey_uses_one_exposure_and_keeps_other_evidence_available
             await _opportunity(rt)
             assert capture.await_count == 1
         tools, view = replies.pop()
+        policy, tools_before = prefixes[0]
+        assert prefixes[1] == (policy, tools_before[:len(tools)])
         assert view["visible_matches"] == []
         assert "block" in view["surveyed_shapes"]
         assert ("look" in tools) == alternate_camera

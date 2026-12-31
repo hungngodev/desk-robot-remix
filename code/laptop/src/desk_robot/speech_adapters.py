@@ -23,6 +23,7 @@ from .json_strict import reject_nonfinite_json, unique_json_pairs
 from .proactive_brain import (
     ACTIVE_TOOLS,
     PRIVATE_HISTORY_MARKERS,
+    READ_ONLY_ACTIVE_TOOLS,
     TOOL_SCHEMAS,
     BrainDecision,
     ToolCall,
@@ -664,8 +665,6 @@ class OllamaChat:
                     'project_id, expected_revision). To remember a virtual sighting, first look, '
                     'then use its call_id as look_call_id. Previous observations are history.'
                 )
-            if private_activity and payload.get("tool_results"):
-                public_policy += " Use the results already obtained."
         messages: list[dict] = []
         if local:
             messages.append({"role": "system", "content": " ".join([*system_parts, public_policy])})
@@ -746,9 +745,14 @@ class OllamaChat:
             "required": ["action", "text", "mood", "active_target", "tool_calls"],
             "additionalProperties": False,
         }
-        tool_defs = self._build_tool_defs(allowed)
         if private_activity:
-            tool_defs.extend((_SPEAK_RESPONSE, _SILENT_RESPONSE))
+            # Preserve Ollama's prompt prefix as a survey or the read budget retires tools.
+            order = sorted(
+                allowed, key=lambda name: (name in READ_ONLY_ACTIVE_TOOLS, name == "look"),
+            )
+            tool_defs = [_SPEAK_RESPONSE, _SILENT_RESPONSE, *self._build_tool_defs(order)]
+        else:
+            tool_defs = self._build_tool_defs(allowed)
         raw_msg = await self._chat_raw(
             messages,
             public_system_instruction=None if local else public_policy,
