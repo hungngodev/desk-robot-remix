@@ -245,7 +245,7 @@ def _desk_look_pair(row: object, private_activity: bool) -> tuple[dict, dict] | 
         call = {"id": call_id, "function": {"name": "look", "arguments": arguments}}
         receipt = {key: data[key] for key in (
             "captured", "source", "visible_matches", "selectable_labels", "reason",
-            "scene_labels", "detected",
+            "scene_labels", "detected", "surveyed_shapes", "other_views",
         ) if key in data}
         receipt["call_id"] = call_id
         if offer := row.get("record_for_project"):

@@ -2295,6 +2295,9 @@ async def test_visible_objects_come_from_the_interactive_desks_camera(tmp_path, 
             assert result.ok
             return result.data
 
+        for label in ("blocks", "blue cubes", "wrapped candies"):
+            assert (await look(label))["detected"] is False
+        assert (await look("purple blocks"))["reason"] == "unsupported_label"
         assert (await look())["detected"] is True
         near = await look("blue keys near the laptop")
         assert near["target"] == "blue keys"
@@ -2317,6 +2320,9 @@ async def test_visible_objects_come_from_the_interactive_desks_camera(tmp_path, 
         assert await rt.pet.scene.compare(pixels, pixels) is None
         change = await rt.pet.scene.compare(pixels, hidden)
         assert change and "blue" in change.description and "red" not in change.description
+        await client.post(path, headers=hdr, json={"action": "reset", "scene": "default"})
+        assert (await look("blue cubes"))["visible_matches"] == ["blue block"]
+        assert (await look("blocks"))["visible_matches"] == ["blue block"]
         await client.post("/ui/api/pet/robot-01/media/source", headers=hdr,
                           json={"source": "none"})
         assert (await look())["captured"] is False

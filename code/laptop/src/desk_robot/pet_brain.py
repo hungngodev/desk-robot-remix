@@ -1502,6 +1502,9 @@ def build_active_tool_registry(
                         view.pop("selectable_labels", None)
                         subject = None
                     result.update(view)
+                    if view.get("surveyed_shapes") and not result["vision_model_configured"]:
+                        webcam = vstatus["source"] == "webcam" and vstatus["camera_available"]
+                        result["other_views"] = ["webcam"] if webcam else []
                     choices = tuple(view.get("selectable_labels", ()))
                     if state_bag and (subject or choices):
                         state_bag["candidate_looks"][call.call_id] = _ProjectLook(

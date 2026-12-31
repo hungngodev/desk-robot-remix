@@ -651,6 +651,45 @@ async def test_unspecified_look_surveys_pixels_before_choosing_a_subject(
         assert not rt.conversation.speaker.spoken
 
 
+@pytest.mark.parametrize("alternate_camera", [False, True])
+async def test_empty_survey_uses_one_exposure_and_keeps_other_evidence_available(
+    tmp_path, monkeypatch, alternate_camera,
+):
+    token, _ = _set_env_tokens(monkeypatch)
+    replies = []
+
+    def model(request):
+        tools = {t["function"]["name"] for t in json.loads(request.content)["tools"]}
+        rows = _activity_prompt(request).get("tool_results", [])
+        if not rows:
+            assert "look" in tools
+            call = _look_call()
+            call["function"]["arguments"].pop("focus")
+            return httpx.Response(200, json={"message": {"tool_calls": [call]}})
+        view = rows[-1]["data"]
+        replies.append((tools, view))
+        return _say('{"action":"silence"}')
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, _):
+        if alternate_camera:
+            rt.virtual_media.set_camera_enabled(_ROBOT, True)
+            rt.virtual_media.set_source(_ROBOT, "webcam")
+        await _set_scene(post, hide=list(rt.world_for(_ROBOT).objects))
+        head = rt.coordinator.heads[_ROBOT]
+        with patch.object(head, "snapshot", wraps=head.snapshot) as capture:
+            await _opportunity(rt)
+            assert capture.await_count == 1
+        tools, view = replies.pop()
+        assert view["visible_matches"] == []
+        assert "block" in view["surveyed_shapes"]
+        assert ("look" in tools) == alternate_camera
+        assert {"recall", "idea", "speak", "stay_silent"} <= tools
+        await _set_scene(post, "red_tape_blue_keys")
+        await _opportunity(rt)
+        tools, view = replies.pop()
+        assert "look" in tools and "blue key" in view["visible_matches"]
+
+
 @pytest.mark.parametrize("choice", ["red key", "blue key", "keys", "missing", None, "duplicate"])
 @pytest.mark.parametrize("new", [True, False])
 async def test_project_selects_one_observed_subject_from_a_survey(

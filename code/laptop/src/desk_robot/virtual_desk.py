@@ -82,8 +82,11 @@ _SHAPE_ALIASES: dict[str, ObjectShape] = {
     "keys": "key",
     "tape": "tape",
     "block": "block",
+    "blocks": "block",
     "cube": "block",
+    "cubes": "block",
     "candy": "candy",
+    "candies": "candy",
 }
 DESK_OBJECT_NOUNS = frozenset(_SHAPE_ALIASES)
 
@@ -1450,6 +1453,8 @@ async def ground_desk_view(
     }
     if all(isinstance(d, Detection) and d.observed_label for d in hits[:8]):
         info["visible_matches"] = [d.observed_label for d in hits[:8]]
+    if not label and not hits:
+        info["surveyed_shapes"] = sorted(set(_SHAPE_ALIASES.values()))
     if not label and len(hits) != 1:
         # Count duplicates across the whole frame, even outside the displayed results.
         if "visible_matches" in info and 1 < len(hits) <= 128:

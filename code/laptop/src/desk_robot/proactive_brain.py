@@ -537,13 +537,16 @@ class InvestigationBudget:
     def __init__(self, rounds: int | None, *, scheduled: bool) -> None:
         if rounds is not None and (type(rounds) is not int or rounds < 0):
             raise ValueError("max_tool_rounds must be a non-negative integer")
+        self.read_tools = READ_ONLY_ACTIVE_TOOLS
         self.reads_left = 3 if scheduled and rounds is None else None
         self.limit = rounds if rounds is not None else (
             self.reads_left + 1 if self.reads_left is not None else 2
         )
 
     def allows(self, name: str) -> bool:
-        return self.reads_left != 0 or name not in READ_ONLY_ACTIVE_TOOLS
+        return name not in READ_ONLY_ACTIVE_TOOLS or (
+            self.reads_left != 0 and name in self.read_tools
+        )
 
     def after_batch(
         self, count: int, calls: Sequence[ToolCall], receipts: list[dict[str, object]],
@@ -556,6 +559,11 @@ class InvestigationBudget:
             self.limit = 2
             return count < self.limit
         self.reads_left = max(0, self.reads_left - len(calls))
+        for row in receipts[-len(calls):]:
+            data = row.get("data")
+            if (row["name"] == "look" and row["ok"] and isinstance(data, Mapping)
+                    and data.get("surveyed_shapes") and data.get("other_views") == []):
+                self.read_tools = self.read_tools - {"look"}
         if len(calls) == 1 and len(receipts) >= 2:
             previous, last = receipts[-2:]
             before, after = previous.get("data"), last.get("data")
@@ -566,7 +574,7 @@ class InvestigationBudget:
                         "source", "source_epoch", "target", "reason", "scene_labels",
                     ))):
                 last["advisory"] = "Repeated unsupported query. No new evidence."
-                self.reads_left = 0
+                self.read_tools = self.read_tools - {"look"}
         return count < self.limit
 
 
