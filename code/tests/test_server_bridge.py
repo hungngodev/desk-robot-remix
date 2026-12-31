@@ -1058,6 +1058,46 @@ async def test_transmit_clears_speaking_status_when_final_stop_fails(bridge, mon
     assert cleared == [True]
 
 
+async def test_single_head_input_during_kokoro_synthesis(bridge):
+    import httpx
+    from desk_robot.conversation import Conversation
+    from desk_robot.speech_adapters import KokoroHeadSpeaker
+
+    head = conn("mac-01")
+    bridge.register(head)
+    app = bridge.create_app()
+    session = next(r.handler for r in app.router.routes() if r.resource.canonical == "/session")
+    head.client_listen_mode = "realtime"
+    head.device_aec_configured = head.device_aec_reference_healthy = True
+    robot = SimpleNamespace(id="robot-01", device_id=head.device_id, voice="af_heart")
+    settings = SimpleNamespace(
+        mode="hardware", robots=[robot], pet_quiet_hours=None,
+        speech_bridge_url="http://bridge.invalid",
+        speech_bridge_token_env="DESK_ROBOT_SPEECH_TOKEN",
+        kokoro_url="http://kokoro.invalid",
+    )
+    blocked = []
+    frame = b"new user onset"
+    assert not bridge.suppress_message(head, frame)
+
+    async def transport(request):
+        if request.url.path == "/session":
+            response = await session(body_request(json.loads(request.content)))
+            return httpx.Response(response.status, json=json.loads(response.text))
+        assert request.url.path == "/v1/audio/speech"
+        assert bridge.active_device_id is None and not bridge.lease_transmission_started
+        blocked.append(bridge.suppress_message(head, frame))
+        return httpx.Response(200, content=b"RIFF")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+        conversation = Conversation(settings, None, KokoroHeadSpeaker(settings, client))
+        assert not await conversation.say_proactive(
+            robot, "Here is my answer.", deliberate=True, admission_check=lambda: not blocked,
+        )
+    assert not bridge.lease_ids and not bridge.suppress_message(head, frame)
+    assert blocked == [False]
+
+
 def test_only_current_duplex_speaker_passes_microphone_while_group_talks(bridge):
     one, two = conn("mac-01"), conn("mac-02")
     one.client_listen_mode = "realtime"
