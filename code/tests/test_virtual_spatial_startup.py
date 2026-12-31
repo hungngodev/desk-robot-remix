@@ -582,3 +582,35 @@ async def test_curiosity_approach_respects_timed_silence(tmp_path, quiet):
         assert (dispatched, len(rt.coordinator.jobs)) == (not quiet, int(not quiet))
     finally:
         await rt.close()
+
+
+@pytest.mark.parametrize("switch", [False, True])
+async def test_planner_pose_tracks_camera_source(tmp_path, monkeypatch, clock, switch):
+    from test_phase7_virtual_sessions import _set_env_tokens
+    from test_project_brain_tool_outcome import _project_app
+
+    poses = []
+
+    def planner(request):
+        message = json.loads(request.content)["messages"][-1]
+        poses.append(json.loads(message["content"])["observations"].get("pose_anchored"))
+        decision = {"action": "silence", "text": "", "tool_calls": []}
+        return httpx.Response(200, json={"message": {"content": json.dumps(decision)}})
+
+    token, _ = _set_env_tokens(monkeypatch)
+    settings = virtual_settings(tmp_path, "desk")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(planner)) as client:
+        async with _project_app(settings, token, client) as (rt, post, ask, _):
+            rt.pet.states[ROBOT].enabled = True
+            clock.now = time.monotonic() + 0.1
+            await post(f"/ui/api/pet/{ROBOT}/permissions", {
+                "camera_enabled": True, "motion_enabled": True,
+            })
+            assert rt.spatial.state(ROBOT).map_to_odom is not None
+            if switch:
+                await post(f"/ui/api/pet/{ROBOT}/media/source", {"source": "none"})
+            # The next turn must not depend on a dashboard poll retiring the old survey.
+            await ask("pose", "What is nearby?")
+            anchored = rt.spatial.state(ROBOT).map_to_odom is not None
+            assert anchored is not switch
+            assert poses and (poses[0] is True) == anchored
