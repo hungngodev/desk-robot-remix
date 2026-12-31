@@ -294,13 +294,14 @@ and results. When Pip skips looking, the scored frame is a control only.
 `quiet_after_tools_days` requires an explicit choice. Blank completions have
 their own count, and a missed deadline is a deferral.
 
-For the first ordinary day with a prior sighting, the replay also tests
-whether that memory changes the first search. It sends the same synthetic
-request with the sighting present, absent, absent and present again. It
-skips records where the label appears elsewhere. These proposals never run
-a tool. Compare `sought_prior_label` across the four choices. A different
-search is evidence about recall. Advancing a project still requires an
-actual later decision and a verified result in the autonomous week.
+For the first isolated sighting, the replay sends six synthetic first-turn
+requests in mirrored order. It keeps the original observation, substitutes a
+different object at the same timestamp, then omits the observation. It skips
+labels mentioned elsewhere in the request. Only a valid single desk search
+can match a remembered object. `follows_history` requires both searches for
+each label to follow that label and both control searches to choose neither.
+The proposals execute no tools. Advancing a project still requires an actual
+later decision and a verified result during the autonomous week.
 The owner control stays separate even if Pip started a project before
 anyone asked.
 
