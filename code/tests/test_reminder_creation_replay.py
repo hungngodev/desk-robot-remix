@@ -805,3 +805,49 @@ async def test_reopened_duration_retry_cannot_answer_a_different_question(
         bread, = [r for r in rows if r != tea]
         assert bread.trigger_kind == "timer" and bread.message == "Remind you to check the bread"
         assert bread.source_event_id == "bread" and bread.due_at == bread.created_at + 300
+
+
+@pytest.mark.parametrize("requested_minutes", [2, 10])
+async def test_relative_timer_edit_uses_requested_duration(
+    tmp_path, monkeypatch, requested_minutes,
+):
+    import time
+
+    from test_forgotten_turn_replay import _call, _decision, _durable_turn_session, _tools
+    from test_phase7_virtual_sessions import _set_env_tokens
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    auth = {"Authorization": f"Bearer {token}"}
+    now = 1_800_000_000.0
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    async def planner(context):
+        if context.get("tool_results"):
+            return _decision("silence")
+        if context["text"].startswith("Remind me"):
+            return _tools(_call(
+                "create", "remind", op="create", trigger_kind="timer",
+                trigger_query="tea", message="Tea.", due_at=now + 120,
+            ))
+        timer, = context["standing_intents"]
+        return _tools(_call(
+            "edit", "remind", op="update", intent_id=timer["id"], due_at=now + 120,
+        ))
+
+    async with _durable_turn_session(tmp_path, auth, planner) as (rt, _, ask, *_):
+        (await ask("tea", "Remind me in five minutes to pour tea.")).raise_for_status()
+        before, = rt.memory.list_standing_intents(_ROBOT)
+        assert before.due_at == now + 300
+        now += 30
+        text = f"Change the tea reminder to {requested_minutes} minutes from now."
+        response = (await ask("later", text)).raise_for_status().json()
+        after, = rt.memory.list_standing_intents(_ROBOT)
+        assert (after.id, after.message) == (before.id, before.message)
+        if requested_minutes != 2 and not any(
+            r["data"].get("updated") for r in response["tool_results"]
+        ):
+            assert after == before
+            return
+        assert after.revision == before.revision + 1
+        assert after.due_at == now + requested_minutes * 60
