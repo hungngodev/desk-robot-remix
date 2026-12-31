@@ -478,6 +478,21 @@ async def test_reopened_reminder_edit_after_lost_answer(tmp_path, monkeypatch, s
             assert current.message == "Pack notebook." and current.revision == saved.revision + 1
 
 
+@pytest.mark.parametrize("fields", [{}, {"deadline_at": None}], ids=["omitted", "clear"])
+async def test_reminder_update_receipt_matches_saved_change(tmp_path, fields):
+    store = MemoryStore(tmp_path, [_ROBOT])
+    before = store.create_standing_intent(_ROBOT, **_KEYS)
+    edit = {"op": "update", "intent_id": before.id, **fields}
+    result, = await _remind(store, "edit", edit)
+    after = store.get_standing_intent(before.id)
+    if fields:
+        assert result.ok and result.data["updated"] is True
+        assert after.deadline_at is None and after.revision == before.revision + 1
+    else:
+        assert after == before
+        assert result.data.get("updated") is not True
+
+
 def test_edit_receipt_is_atomic_and_private_to_one_pet(tmp_path):
     store = MemoryStore(tmp_path, [_ROBOT, "robot-02"])
     item = store.create_standing_intent(_ROBOT, **_CHARGER)
