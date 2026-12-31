@@ -322,6 +322,44 @@ async def test_private_finish_belongs_only_to_one_fresh_save(tmp_path, monkeypat
         assert len(requests) == (2 if case in ("stale", "existing") else 1)
 
 
+@pytest.mark.parametrize("expired", [False, True])
+async def test_timed_silence_allows_private_reflection(tmp_path, monkeypatch, expired):
+    from types import SimpleNamespace
+
+    import desk_robot.conversation as conversation
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    now = time.time()
+    monkeypatch.setattr(conversation, "time", SimpleNamespace(
+        time=lambda: now, monotonic=time.monotonic,
+    ))
+    roles = []
+
+    def model(request):
+        roles.append(_activity_prompt(request)["role"])
+        return _say('{"action":"silence"}')
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, ask, _):
+        state = rt.pet.states[_ROBOT]
+        state.enabled = True
+        rt.pet.set_voice_monitor_ready(True)
+        reply = await ask("quiet-request", "Please be quiet for five minutes")
+        assert reply["action"] == "silence" and not roles
+        assert rt.conversation.timed_quiet_active(_ROBOT) and not state.quiet
+        if expired:
+            now += 301
+        assert rt.conversation.timed_quiet_active(_ROBOT) is not expired
+        await rt.pet._reconsider_activity()
+        if task := rt.pet._speech_tasks.get(_ROBOT):
+            await task
+        assert not rt.conversation.speaker.spoken
+        assert not rt.coordinator.has_motion_authority(_ROBOT)
+        assert roles == ["initiative"], (
+            state.last_activity_decision, state.last_initiative_gate_reason,
+        )
+
+
 @pytest.mark.parametrize("stale", [False, True])
 async def test_owner_pause_during_new_project_synthesis(tmp_path, monkeypatch, stale):
     token, _ = _set_env_tokens(monkeypatch)
