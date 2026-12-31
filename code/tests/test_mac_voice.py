@@ -274,7 +274,7 @@ async def test_current_mac_voice_synthesis_failure_vs_voluntary_silence(
         finally:
             await voice.close()
 
-@pytest.mark.parametrize("interrupt", ["mute", "timed_quiet"])
+@pytest.mark.parametrize("interrupt", ["mute", "timed_quiet", "correction"])
 async def test_retired_mac_synthesis_failure_is_not_a_current_warning(
     tmp_path, monkeypatch, caplog, interrupt,
 ):
@@ -283,12 +283,23 @@ async def test_retired_mac_synthesis_failure_is_not_a_current_warning(
     settings.pet_autostart_enabled = False
     app = create_app(settings)
     commands = []
+    played = asyncio.Queue()
+    fresh_pcm = b"\x01\x00" * 160
+
+    def send(command):
+        commands.append(command)
+        if command["op"] == "play":
+            played.put_nowait(command)
+
     synth_started, synth_cancelled, release = (asyncio.Event() for _ in range(3))
 
     async def service(request):
         if request.url.path == "/api/chat":
+            question = json.loads(json.loads(request.content)["messages"][-1]["content"])["text"]
+            answer = ("The red ones." if question == "Actually, the red ones."
+                      else "A reply from the older turn.")
             return httpx.Response(200, json={"message": {"content": json.dumps({
-                "action": "speak", "text": "A reply from the older turn.",
+                "action": "speak", "text": answer,
             })}})
         assert request.url.path == "/v1/audio/speech"
         synth_started.set()
@@ -298,6 +309,9 @@ async def test_retired_mac_synthesis_failure_is_not_a_current_warning(
             except asyncio.CancelledError:
                 # An adapter can finish an attempted HTTP request after its owner retired.
                 synth_cancelled.set()
+        if interrupt == "correction":
+            fresh = json.loads(request.content)["input"] == "The red ones."
+            return httpx.Response(200, content=_wav_for_replay(fresh_pcm if fresh else bytes(320)))
         return httpx.Response(404, json={"error": "late voice failure"})
 
     async with (
@@ -311,7 +325,7 @@ async def test_retired_mac_synthesis_failure_is_not_a_current_warning(
         rt = app.state.runtime
         speaker = rt.conversation.speaker
         rt.conversation.chat.client = speaker.client = local
-        voice = MacVoice(rt, commands.append)
+        voice = MacVoice(rt, send)
         voice.attach()
         rid = voice.rid
         epoch = commands[-1]["epoch"]
@@ -332,14 +346,22 @@ async def test_retired_mac_synthesis_failure_is_not_a_current_warning(
                 assert not rt.virtual_media.status(rid)["mic_available"]
             else:
                 await voice.event(dict(event="onset", phrase=2, epoch=epoch))
-                await voice.event(dict(
-                    event="words", phrase=2, epoch=epoch, text="Please be quiet for five minutes.",
-                ))
-                await asyncio.wait_for(voice.turn, 2)
-                assert rt.conversation.timed_quiet_active(rid)
+                words = ("Actually, the red ones." if interrupt == "correction"
+                         else "Please be quiet for five minutes.")
+                await voice.event(dict(event="words", phrase=2, epoch=epoch, text=words))
+                if interrupt == "timed_quiet":
+                    await asyncio.wait_for(voice.turn, 2)
+                    assert rt.conversation.timed_quiet_active(rid)
             await asyncio.wait_for(synth_cancelled.wait(), 2)
             release.set()
             await asyncio.gather(old, return_exceptions=True)
+            if interrupt == "correction":
+                clip = await asyncio.wait_for(played.get(), 2)
+                assert base64.b64decode(clip["pcm"]) == fresh_pcm
+                await voice.event(dict(event="ended", id=clip["id"], played=True))
+                await asyncio.wait_for(voice.turn, 2)
+                assert played.empty() and speaker.last_playback_confirmed_for(rid)
+                return
             assert not any(c["op"] == "play" for c in commands)
             assert not speaker.last_playback_confirmed_for(rid)
             assert "Local voice synthesis unavailable" not in caplog.text
@@ -1443,12 +1465,16 @@ async def test_motion_off_stops_existing_virtual_job_and_expires_permit(tmp_path
             release.set()
 
 
-def _silent_clip(speaker, monkeypatch):
+def _wav_for_replay(pcm):
     data = BytesIO()
     with wave.open(data, "wb") as wav:
         wav.setparams((1, 2, 16000, 0, "NONE", ""))
-        wav.writeframes(bytes(1600))
-    monkeypatch.setattr(speaker, "synthesize", AsyncMock(return_value=data.getvalue()))
+        wav.writeframes(pcm)
+    return data.getvalue()
+
+
+def _silent_clip(speaker, monkeypatch):
+    monkeypatch.setattr(speaker, "synthesize", AsyncMock(return_value=_wav_for_replay(bytes(1600))))
 
 
 @asynccontextmanager
