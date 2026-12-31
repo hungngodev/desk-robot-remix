@@ -776,11 +776,18 @@ async def test_game_uses_only_a_unique_past_sighting_after_restart(
         "memory_dir": tmp_path / "memory", "trials_file": tmp_path / "trials.csv",
         "virtual_world": backend,
     })
-    receipts = []
+    receipts, directed = [], []
     prediction = {"op": "promote_project", "title": "Guessing game",
                   "next_experiment": "I predict the next key I see will be red."}
 
     def model(request):
+        messages = json.loads(request.content)["messages"]
+        context = json.loads(messages[1]["content"])
+        if context["role"] == "human":
+            directed.append(messages)
+            if len(directed) == 1:
+                return httpx.Response(200, json={"message": {"tool_calls": [_look_call()]}})
+            return _say('{"action":"silence"}')
         context = _activity_prompt(request)
         if results := context.get("tool_results"):
             result = results[-1]
@@ -812,7 +819,10 @@ async def test_game_uses_only_a_unique_past_sighting_after_restart(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as client:
         for day in (1, 2, 3):
-            async with _project_app(settings, token, client) as (rt, post, _, projects):
+            if day == 3:
+                tomorrow = time.time() + 86400
+                monkeypatch.setattr(time, "time", lambda: tomorrow)
+            async with _project_app(settings, token, client) as (rt, post, ask, projects):
                 if day == 2:
                     await _set_scene(post, scene, hide)
                 await _opportunity(rt)
@@ -828,11 +838,28 @@ async def test_game_uses_only_a_unique_past_sighting_after_restart(
                     assert game["last_verified_step"] == ""
                     assert game["revision"] == first["revision"] + bool(expected)
                     assert game["observed_label"] == expected
+                    saved = game
                 else:
                     words = {"red key": "I guessed right!", "blue key": "Why blue?"}
                     assert rt.conversation.speaker.spoken == (
                         [(_ROBOT, words[expected])] if expected else []
                     )
+                    await _set_scene(post, hide=("red keys", "blue keys"))
+                    await ask("game-history", "Which keys did we see yesterday? Check again now.")
+                    first_prompt, second_prompt = directed
+                    for messages in (first_prompt, second_prompt):
+                        prior, = json.loads(messages[1]["content"])["active_projects"]
+                        assert prior["id"] == saved["id"] and prior["revision"] == saved["revision"]
+                        if expected:
+                            past = prior["observation"]
+                            assert past["historical_not_current"] and past["source"] == "virtual_desk"
+                            assert past["label"] == expected
+                            assert past["observed_at"] == saved["observed_at"]
+                        else:
+                            assert not prior.get("observation")
+                    assert second_prompt[-1]["role"] == "tool"
+                    assert "No matching items in view" in second_prompt[-1]["content"]
+                    assert await projects() == [saved]
 
 
 @pytest.mark.parametrize("question", [None, "What can you see right now?"])
