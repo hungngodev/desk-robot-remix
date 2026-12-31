@@ -328,6 +328,28 @@ async def test_owner_pause_retires_pending_invitation(tmp_path, monkeypatch, sta
         assert speaker.spoken == before + ([(_ROBOT, "Ready for round two?")] if stale else [])
 
 
+@pytest.mark.parametrize("api", ["ollama", "openai"])
+async def test_only_directed_human_can_offer_verified_step(tmp_path, api):
+    settings = _make_settings(tmp_path)
+    settings.model_api_format = api
+    offers = []
+
+    def model(request):
+        tools = json.loads(request.content)["tools"]
+        idea = next(t["function"] for t in tools if t["function"]["name"] == "idea")
+        offers.append("last_verified_step" in idea["parameters"]["properties"])
+        silence = '{"action":"silence"}'
+        if api == "ollama":
+            return _say(silence)
+        return httpx.Response(200, json={"choices": [{"message": {"content": silence}}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model)) as client:
+        chat = OllamaChat(settings, client)
+        for role, directed in (("initiative", False), ("human", False), ("human", True)):
+            await chat.decide({"role": role, "is_directed": directed}, tools=["idea"])
+    assert offers == [False, False, True]
+
+
 @pytest.mark.parametrize("op", ["promote_project", "update_project", "pause_project"])
 async def test_private_proposal_cannot_invent_or_erase_verified_work(tmp_path, monkeypatch, op):
     token, _ = _set_env_tokens(monkeypatch)
@@ -1123,18 +1145,18 @@ async def test_resume_saved_thought_and_advance_from_its_receipts(
             operations = set(props["op"]["enum"])
             assert {"save", "promote_project"} <= operations and "idea_id" in props
             edits = {"update_project", "pause_project", "retire_project"}
+            assert "last_verified_step" not in props
+            assert {"look_call_id", "next_experiment"} <= props.keys()
             if ctx.get("active_projects"):
                 assert edits <= operations
                 assert {"project_id", "expected_revision"} <= props.keys()
             elif ctx.get("ideas"):
                 assert not edits & operations
-                assert not {"project_id", "expected_revision", "last_verified_step"} & props.keys()
+                assert not {"project_id", "expected_revision"} & props.keys()
                 assert "update_project" not in body["messages"][0]["content"]
                 assert "update_project" not in idea_tool["description"]
             else:
-                from desk_robot.proactive_brain import TOOL_SCHEMAS
-
-                assert idea_tool == {"name": "idea", **TOOL_SCHEMAS["idea"]}
+                assert edits <= operations
         contexts.append(ctx)
         if len(contexts) == 1:
             offer = {"op": "save", "summary": thought}
