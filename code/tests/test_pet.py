@@ -1839,6 +1839,7 @@ async def test_touch_burst_starts_over_only_on_accepted_boot(
     clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
     monkeypatch.setattr("desk_robot.pet.time", clock)
     monkeypatch.setattr("desk_robot.multimodal.time", clock)
+    monkeypatch.setattr("desk_robot.attention.time", clock)
     robot, peer = "robot-01", "robot-02"
     head = SimulatedHead(robot)
     ids = [r.id for r in fleet.robots]
