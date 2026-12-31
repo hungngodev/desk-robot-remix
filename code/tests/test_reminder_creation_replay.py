@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sqlite3
 from types import SimpleNamespace
 
 import httpx
@@ -50,6 +51,39 @@ async def _remind(store, source, *proposals):
         for i, args in enumerate(proposals)
     ]
     return await registry.execute_batch(calls, turn, state)
+
+
+async def test_reminder_list_distinguishes_empty_from_unavailable(tmp_path, monkeypatch):
+    store = MemoryStore(tmp_path, [_ROBOT])
+    query = {"op": "list"}
+    empty, = await _remind(store, "empty", query)
+    assert empty.ok and empty.data["total"] == 0
+    store.create_standing_intent(_ROBOT, **_CHARGER)
+
+    def unavailable(*args, **kwargs):
+        raise sqlite3.OperationalError("Reminder read unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "list_standing_intents", unavailable)
+        failed, = await _remind(store, "unavailable", query)
+    recovered, = await _remind(store, "recovered", query)
+    assert recovered.ok and recovered.data["total"] == 1
+    assert not (failed.ok and failed.data.get("total") == 0)
+
+
+async def test_reopened_reminder_list_distinguishes_deadline_from_due_time(tmp_path):
+    store = MemoryStore(tmp_path, [_ROBOT])
+    store.create_standing_intent(
+        _ROBOT, "timer", "tea", "Check tea.", now=100, due_at=110, deadline_at=120,
+    )
+    overdue = store.create_standing_intent(
+        _ROBOT, "timer", "oven", "Check oven.", now=100, due_at=115,
+    )
+    reopened = MemoryStore(tmp_path, [_ROBOT])
+    assert reopened.due_timer(_ROBOT) == overdue
+    result, = await _remind(reopened, "inventory", {"op": "list"})
+    assert result.ok and result.data["total"] == 1
+    assert [row["id"] for row in result.data["reminders"]] == [overdue.id]
 
 
 async def test_distinct_reminder_from_same_turn_is_not_acknowledged_as_saved(tmp_path):
