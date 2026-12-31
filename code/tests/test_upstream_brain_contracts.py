@@ -10,6 +10,7 @@ import asyncio
 import importlib.util
 import json
 import re
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -125,14 +126,24 @@ def _make_pet(
 @pytest.mark.parametrize(
     "remote_url", ["https://remote.example.invalid", "http://fixture.local:11434"],
 )
-@pytest.mark.parametrize("question", [
-    "Do you remember my secret drawer code?",
-    "Please search your saved memories and tell me the drawer code.",
-    "Bạn còn nhớ mã tủ không?",
-    "Ban nho ma tu khong?",
+@pytest.mark.parametrize("question,prior", [
+    ("Do you remember my secret drawer code?", None),
+    ("Please search your saved memories and tell me the drawer code.", None),
+    ("Bạn còn nhớ mã tủ không?", None),
+    ("Ban nho ma tu khong?", None),
+    ("Could you please search your saved memories and tell me my drawer code?", None),
+    ("Search your saved memories for my drawer code.", None),
+    ("Bạn có nhớ mã tủ của tôi không ạ?", None),
+    ("Please search your saved memories and tell me where the violet cup is.", "red cup"),
+    ("Do you remember where the violet cup is?", "red cup"),
+    ("Bạn còn nhớ cốc tím ở đâu không?", "cốc đỏ"),
+    ("Ban con nho coc tim o dau khong a?", "cốc đỏ"),
+    ("Ban con nho ly tim o dau khong?", "ly đỏ"),
+    ("Do you remember where it is?", "violet cup"),
+    ("Search your memories for it.", "violet cup"),
 ])
 async def test_remote_endpoint_privacy_fence_and_q21_local_recall_no_history_leak(
-    tmp_path, remote_url, question,
+    tmp_path, remote_url, question, prior,
 ):
     """Non-loopback endpoints never see private context or Q21 local recall replies."""
     seen_payloads: list[dict] = []
@@ -153,7 +164,11 @@ async def test_remote_endpoint_privacy_fence_and_q21_local_recall_no_history_lea
         memory.remember(
             "robot-01",
             "evt_secret_1",
-            "Secret drawer code (mã tủ) is 9942 in the study",
+            (
+                "Violet cup (cốc tím, ly tím) is in locker 9942" if prior
+                else "Secret drawer code (mã tủ) is 9942 in the study"
+            ),
+            observed_at=time.time() - 86400,
             kind="user_fact",
             source_robot="robot-01",
             witnessed=True,
@@ -177,6 +192,16 @@ async def test_remote_endpoint_privacy_fence_and_q21_local_recall_no_history_lea
         pet.mac_attention["robot-01"] = MacAttentionSignal(
             idle_seconds=42.0, app_switch_count=7, focus_active=True,
         )
+
+        if prior:
+            memory.remember(
+                "robot-01", "evt_distractor", "Red cup (cốc đỏ, ly đỏ) is in locker 5501",
+                kind="user_fact", source_robot="robot-01", witnessed=True,
+            )
+            pet.turn_states["robot-01"].advance(
+                priority=PRIORITY_HUMAN_SPEECH,
+                active_target=TargetReference(prior, "fixture-target"),
+            )
 
         # Turn 1: Q21 local recall query must be answered locally with zero remote calls.
         q21 = await pet.run_brain_turn(
@@ -209,7 +234,7 @@ async def test_remote_endpoint_privacy_fence_and_q21_local_recall_no_history_lea
         assert follow.action == "speak"
         assert len(seen_payloads) == 1
         wire = json.dumps(seen_payloads[0])
-        assert "9942" not in wire
+        assert "9942" not in wire and "5501" not in wire
         assert "Private idea marker XYZ" not in wire
         assert "Private reminder marker ABC" not in wire
         assert "bedtime" not in wire

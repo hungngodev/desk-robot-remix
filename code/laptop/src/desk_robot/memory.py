@@ -392,10 +392,10 @@ _VOICE_RECALL_PREFIX = re.compile(
 
 
 _EXPLICIT_MEMORY_SEARCH = re.compile(
-    r"(?:(?:(?:can|could|would) you |please )?search (?:your )?(?:saved )?memories"
-    r" and (?:tell|show) me (?P<english>.+)|"
+    r"(?:(?:(?:can|could|would) you )?(?:please )?search (?:your )?(?:saved )?memories"
+    r" (?:for|and (?:tell|show) me) (?P<english>.+)|"
     r"(?:bạn (?:(?:có|còn) )?nhớ|ban (?:(?:co|con) )?nho) (.+?) "
-    r"(?:(?:ở đâu|o dau) )?(?:không|khong)|"
+    r"(?:(?:ở đâu|o dau) )?(?:không|khong)(?: [ạa])?|"
     r"(?:(?:hãy )?tìm trong ký ức (?:đã lưu )?và cho tôi biết|"
     r"(?:hay )?tim trong ky uc (?:da luu )?va cho toi biet) (.+?)(?: ở đâu| o dau)?)",
     re.I,
@@ -497,6 +497,18 @@ def voice_recall_scope(query: str | None) -> tuple[str | None, str | None, str |
     return speech_scope, None, query
 
 
+def _recall_words(form: str) -> list[str]:
+    stripped = _VOICE_RECALL_PREFIX.sub("", form.strip(), count=1)
+    return _WORDS.findall(_strip_trailing_time_qualifier(stripped))[:96]
+
+
+def recall_subject_tokens(text: str) -> tuple[frozenset[str], bool]:
+    """Topic terms and whether the utterance used unaccented Vietnamese."""
+    subject, plain_vi = explicit_memory_search(text) or (text, False)
+    folded = unicodedata.normalize("NFC", subject.casefold())
+    return frozenset(_recall_words(folded)) - _QUERY_FILLER, plain_vi
+
+
 def _fts_query(text: str) -> str:
     """Safely quote bounded Unicode query tokens for SQLite FTS5 MATCH.
 
@@ -515,10 +527,7 @@ def _fts_query(text: str) -> str:
     terms: list[str] = []
     seen_terms: set[str] = set()
     for raw_form in forms:
-        stripped = _strip_trailing_time_qualifier(
-            _VOICE_RECALL_PREFIX.sub("", raw_form.strip(), count=1)
-        )
-        words = _WORDS.findall(stripped)[:96]
+        words = _recall_words(raw_form)
         # SQLite folds accents but keeps đ distinct. Retain both readings of plain d.
         if plain_vi:
             words += ["đ" + w[1:] for w in words if w.startswith("d")]
@@ -1201,7 +1210,19 @@ def _rank_search_rows(
             (score, memory) for score, memory in ranked
             if not locations.isdisjoint(_numbered_locations(memory.summary))
         ]
-    ranked.sort(key=lambda entry: entry[0], reverse=True)
+    # For tiny collections BM25 differences can be smaller than the recency bonus.
+    # Prefer a complete subject match, retaining the normal order inside each group.
+    terms, plain_vi = recall_subject_tokens(query)
+
+    def covers_topic(summary: str) -> bool:
+        if len(terms) < 2:
+            return False
+        if plain_vi:
+            decomposed = unicodedata.normalize("NFD", summary.casefold().replace("đ", "d"))
+            summary = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+        return terms <= intent_tokens(summary)
+
+    ranked.sort(key=lambda entry: (covers_topic(entry[1].summary), entry[0]), reverse=True)
     return _diversify_ranked_memories(ranked, limit)
 
 

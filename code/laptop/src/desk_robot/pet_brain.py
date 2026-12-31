@@ -2835,8 +2835,12 @@ async def run_brain_turn(
             if not _source_current():
                 return _settle(BrainDecision(action="silence", turn_generation=start_gen))
             try:
+                args = {"op": "search"}
+                terms, _ = _memory.recall_subject_tokens(active_turn.text)
+                if any(not _ANAPHORA_RE.fullmatch(term) for term in terms):
+                    args["query"] = active_turn.text
                 local_data = await _execute_local_recall(
-                    host, robot_id, {"op": "search"}, active_turn,
+                    host, robot_id, args, active_turn,
                     request_current=still_valid_local,
                 )
                 reply_text = _synthesize_local_recall_reply(local_data)
