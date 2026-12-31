@@ -505,6 +505,7 @@ async def test_actual_native_final_target_continues_while_old_diagnostic_owned(
     [
         "parked-then-signed", "none-then-signed", "parked-then-typed",
         "parked-then-signed-forget", "signed-restore-after-tool", "signed-followup",
+        "signed-unrelated",
     ],
 )
 async def test_pending_prior_correction_cannot_outrank_accepted_current_final_target(
@@ -521,10 +522,12 @@ async def test_pending_prior_correction_cannot_outrank_accepted_current_final_ta
         "New independent topic: the crimson mug.",
         "What about it?",
     )
-    followup = variant == "signed-followup"
-    if followup:
+    implicit_target = variant in {"signed-followup", "signed-unrelated"}
+    unrelated = variant == "signed-unrelated"
+    if implicit_target:
         X = "cerulean notebook"
-        PA, PB = "Actually, the cerulean notebook instead.", "Where is it?"
+        PA = "Actually, the cerulean notebook instead."
+        PB = "Explain photosynthesis." if unrelated else "Where is it?"
     OP, TOOL, BRIDGE = "o" * 40, "t" * 40, "s" * 40
     monkeypatch.setenv("DESK_ROBOT_API_TOKEN", OP)
     monkeypatch.setenv("DESK_ROBOT_TOOL_TOKEN", TOOL)
@@ -604,8 +607,9 @@ async def test_pending_prior_correction_cannot_outrank_accepted_current_final_ta
             await a_release.wait()
             return reply({"action": "silence", "active_target": X})
         if prompt == PB:
-            if followup:
-                assert ctx["active_target"] == X
+            if implicit_target:
+                if not unrelated:
+                    assert ctx["active_target"] == X
                 return reply({"action": "silence"})
             if variant == "signed-restore-after-tool":
                 if not ctx.get("tool_results"):
@@ -703,7 +707,7 @@ async def test_pending_prior_correction_cannot_outrank_accepted_current_final_ta
             monkeypatch.setattr(rt.memory, "record_outcome", hold_actual_terminal)
             a = b = None
             try:
-                if followup:
+                if implicit_target:
                     (await user.post(URL + "/turn", headers=auth, json={
                         "event_id": "older-topic", "text": "Remember the green notebook.",
                     })).raise_for_status()
@@ -726,7 +730,7 @@ async def test_pending_prior_correction_cannot_outrank_accepted_current_final_ta
                     )
                     assert rt.memory.list_active_ideas(RID)[0].source_event_id == A
                 payload = {"event_id": B, "text": PB}
-                if followup:
+                if implicit_target:
                     assert state.active_target == "green notebook"
                 else:
                     payload["active_target"] = Y
@@ -757,7 +761,15 @@ async def test_pending_prior_correction_cannot_outrank_accepted_current_final_ta
                         f"traces={traces}"
                     )
                 assert not b.done() and not diag_returns.is_set()
-                expected, source = (X, A) if followup else (Y, B)
+                if unrelated:
+                    b_release.set()
+                    response = (await asyncio.wait_for(b, 3)).raise_for_status().json()
+                    prompt = next(ctx for ctx in traces if ctx["text"] == PB)
+                    assert prompt.get("active_target") is None
+                    assert response["active_target"] is None
+                    assert state.active_target_reference is None
+                    return
+                expected, source = (X, A) if implicit_target else (Y, B)
                 assert state.active_target == expected
                 assert state.active_target_reference.source_event_id == source
                 if variant == "parked-then-signed-forget":
