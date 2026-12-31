@@ -4438,6 +4438,7 @@ class MemoryStore:
         state: ProjectState | None = None,
         reconsider_at: object = ...,
         source_event_id: str | None = None,
+        previous_edit_revision: int | None = None,
         desk_observation: Callable[[], tuple[str, float]] | None = None,
         now: float | None = None,
     ) -> PetProject:
@@ -4481,7 +4482,10 @@ class MemoryStore:
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
             self._require_event_write(db, source_event_id)
-            if source_event_id and self._edit_applied(db, source_event_id, f"project/{project_id}"):
+            edited = source_event_id and self._edit_applied(
+                db, source_event_id, f"project/{project_id}",
+            )
+            if edited and previous_edit_revision != expected_revision:
                 raise ProjectRevisionConflict("Project edit already applied")
             exists = db.execute(
                 "SELECT revision, state, observation_event_id FROM pet_projects "
@@ -4534,7 +4538,7 @@ class MemoryStore:
             )
             if cursor.rowcount != 1:
                 raise ProjectRevisionConflict("Project revision conflict")
-            if source_event_id:
+            if source_event_id and not edited:
                 self._record_edit(db, source_event_id, f"project/{project_id}")
             row = db.execute(
                 f"SELECT {self._PROJECT_COLUMNS} FROM pet_projects WHERE id=?",

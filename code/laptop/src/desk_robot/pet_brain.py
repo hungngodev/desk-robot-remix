@@ -1369,6 +1369,8 @@ def build_active_tool_registry(
     endpoint_url = host.settings.model_endpoint_url
     motion_generation = (state_bag or {}).get("motion_toggle_generation")
     desk_capture_lock = asyncio.Lock()
+    # Only this turn can continue from a revision it actually committed.
+    edited_projects: dict[str, int] = {}
 
     async def handle_look(call: ToolCall, turn: InteractionTurn) -> Mapping[str, object]:
         turn_gen = turn.turn_generation
@@ -1979,6 +1981,7 @@ def build_active_tool_registry(
             if op == "retire_project":
                 retired = host.memory.update_project(
                     robot_id, project_id, exp_rev, state="retired",
+                    previous_edit_revision=edited_projects.get(project_id),
                     source_event_id=_valid_event_id(turn.source_event_id),
                 )
                 return {"retired": True, "project_id": project_id, "state": retired.state}
@@ -2009,7 +2012,9 @@ def build_active_tool_registry(
                 reconsider_at=reconsider_val,
                 desk_observation=look.read if look else None,
                 source_event_id=_valid_event_id(turn.source_event_id),
+                previous_edit_revision=edited_projects.get(project_id),
             )
+            edited_projects[project_id] = updated.revision
             return {
                 "updated": True,
                 "project_id": updated.id,
