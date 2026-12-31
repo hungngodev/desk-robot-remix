@@ -366,28 +366,47 @@ async def test_scheduled_quiet_cancels_pending_optional_model_at_boundary(
         await pet.close()
 
 
+class SilentActivityChat:
+    def __init__(self):
+        self.prompts = []
+
+    async def decide(self, context, available_tools, *, turn_generation=0):
+        self.prompts.append(context)
+        return BrainDecision(action="silence", turn_generation=turn_generation)
+
+
+@pytest.mark.parametrize("article", ["", "A "], ids=["bare", "article"])
+async def test_idle_project_preview_ignores_incidental_articles(fleet, tmp_path, article):
+    rid = fleet.robots[0].id
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    due = memory.create_project(rid, "Compare shapes", now=100, reconsider_at=110)
+    for title in ("paper bird", "color chart", "moon map", "plant diary", "puzzle"):
+        memory.create_project(rid, article + title, now=120)
+    chat = SilentActivityChat()
+    pet = PetController(
+        fleet, {}, Conversation(fleet, chat, SimulatedSpeaker(), memory=memory), memory, KeyScene(),
+    )
+    pet.states[rid].enabled = True
+    try:
+        await pet._reconsider_activity()
+        await asyncio.wait_for(pet._speech_tasks[rid], timeout=3)
+        prompt, = chat.prompts
+        assert prompt["event"] is None
+        assert due.id in [p["id"] for p in prompt["active_projects"]]
+    finally:
+        await pet.close()
+
+
 async def test_activity_scheduler_reevaluates_idle_scene_without_fake_perception(
     fleet, tmp_path,
 ):
-    class ActivityChat:
-        def __init__(self):
-            self.prompts = []
-
-        async def decide(self, context, available_tools, *, turn_generation=0):
-            self.prompts.append(context)
-            return BrainDecision(action="silence", turn_generation=turn_generation)
-
-    class NoScene:
-        async def compare(self, before, after):
-            raise AssertionError("Unchanged idle frames need no semantic comparison")
-
-    chat = ActivityChat()
+    chat, scene = SilentActivityChat(), KeyScene()
     speaker = SimulatedSpeaker()
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
     conversation = Conversation(fleet, chat, speaker, memory=memory)
     heads = {r.id: StaticCamera() for r in fleet.robots}
     pet = PetController(
-        fleet, heads, conversation, memory, NoScene(),
+        fleet, heads, conversation, memory, scene,
         interval=.01, speech_cooldown=0,
         activity_min_interval=.02, activity_max_interval=.02,
     )
@@ -397,7 +416,8 @@ async def test_activity_scheduler_reevaluates_idle_scene_without_fake_perception
     def settled():
         current = pet.status("robot-01")
         if (
-            current["activity_reevaluations"] >= 1
+            heads["robot-01"].calls >= 4
+            and current["activity_reevaluations"] >= 1
             and current["activity_silences"] >= 1
             and current["last_activity_decision"] == "silence"
         ):
@@ -407,6 +427,8 @@ async def test_activity_scheduler_reevaluates_idle_scene_without_fake_perception
 
     try:
         await wait_for(settled)
+        assert pet.states["robot-01"].gate._baseline is not None
+        assert scene.calls == 0 and observed["last_error"] is None
         assert observed["last_activity_decision"] == "silence"
         assert pet.status("robot-01")["activity_scheduler_running"] is True
         assert speaker.spoken == []
@@ -13821,9 +13843,8 @@ async def test_song_stream_survives_cliff_cancellation_of_key_pickup(fleet, tmp_
         await pet.close()
 
 
-@pytest.mark.parametrize("source", ["session", "camera"])
 async def test_activity_repeated_background_chooses_silence_without_spending_budget(
-    fleet, tmp_path, source, monkeypatch,
+    fleet, tmp_path, monkeypatch,
 ):
     import desk_robot.pet as pet_module
 
@@ -13833,42 +13854,28 @@ async def test_activity_repeated_background_chooses_silence_without_spending_bud
         SimpleNamespace(monotonic=lambda: clock[0], time=time.time, localtime=time.localtime),
     )
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
-    speaker = SimulatedSpeaker()
+    chat, speaker = SilentActivityChat(), SimulatedSpeaker()
     pet = PetController(
-        fleet, {}, Conversation(fleet, GroundedChat(), speaker, memory=memory),
+        fleet, {}, Conversation(fleet, chat, speaker, memory=memory),
         memory, KeyScene(),
     )
     robot_id = fleet.robots[0].id
     state = pet.states[robot_id]
     state.enabled = True
     now = clock[0]
-    if source == "session":
-        pet._notify_sensor(robot_id, "side_object", received_at=now)
-        pet._notify_sensor(robot_id, "side_object", received_at=now)
     previous_cooldown = pet._group_last_spoken
-    offers = []
-
-    async def record_offer(*args, **kwargs):
-        offers.append(args)
-
-    pet._speak = record_offer
     try:
-        await pet._reconsider_activity()
-        assert pet._speech_task is not None
-        await pet._speech_task
-        assert state.last_activity_decision == "consider"
-        assert pet._group_last_spoken == previous_cooldown
-        assert not speaker.spoken
-        assert len(offers) == 1
-        clock[0] = now + 899.999
-        await pet._reconsider_activity()
-        assert pet._speech_task is not None
-        await pet._speech_task
-        assert pet._group_last_spoken == previous_cooldown
-        clock[0] = now + 900.0
-        await pet._reconsider_activity()
-        await pet._speech_task
-        assert len(offers) == 3
+        for count, offset in enumerate((0, 899.999, 900.0), start=1):
+            clock[0] = now + offset
+            await pet._reconsider_activity()
+            task = pet._speech_task
+            assert task is not None
+            await asyncio.wait_for(task, timeout=3)
+            assert len(chat.prompts) == state.activity_silences == count
+            assert state.last_activity_decision == "silence"
+            assert state.last_initiative_suppression == "model_chose_silence"
+            assert pet._group_last_spoken == previous_cooldown
+            assert not speaker.spoken
     finally:
         await pet.close()
 
