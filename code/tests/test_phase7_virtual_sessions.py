@@ -1835,6 +1835,37 @@ async def test_s15_recovery_repeatability_and_verify_system_contract(tmp_path):
     assert len(verify_system.steps("all", tmp_path)) == 20
 
 
+async def test_s15_visual_reminder_survives_selected_model_outage(tmp_path):
+    settings, store, _, speaker, conversation, pet = _make_pet(tmp_path)
+    rid = "robot-01"
+    reminder = store.create_standing_intent(rid, "virtual", "red keys", "Pack the keys.")
+    online = False
+
+    def catalog(request):
+        if not online:
+            return httpx.Response(503)
+        return httpx.Response(200, json={"models": [{"name": settings.model_name}]})
+
+    async def sighting():
+        return await match_stored_standing_cue(pet, rid, "red keys", cue_source="virtual")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(catalog)) as client:
+        conversation.chat = OllamaChat(settings, client)
+        try:
+            assert not await conversation.chat.local_model_available()
+            first = await sighting()
+            pending = store.get_standing_intent(reminder.id)
+            offline_speech = list(speaker.spoken)
+            online = True
+            assert await conversation.chat.local_model_available()
+            second = await sighting()
+            assert (first, pending.state, offline_speech) == ([], "armed", [])
+            assert second == [reminder.id] and speaker.spoken == [(rid, reminder.message)]
+            assert store.get_standing_intent(reminder.id).delivery_count == 1
+        finally:
+            await pet.close()
+
+
 @pytest.mark.parametrize("failure", ["transport", "http", "malformed"])
 async def test_s15_ui_reports_model_unavailable_and_recovers(tmp_path, monkeypatch, failure):
     op, _ = _set_env_tokens(monkeypatch)
