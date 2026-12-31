@@ -877,7 +877,6 @@ async def test_native_accounting_preserves_newer_directed_history_and_controls(
                 latest_id = await ack(clip_c, True)
                 await asyncio.wait_for(voice.turn, 4)
                 latest_event = f"mac_{voice.owner}_1"
-                assert speaker.spoken == [(RID, REPLY_A), (RID, corrected)]
             else:
                 latest_id = await ack(clip_b, True)
                 answer = await asyncio.wait_for(pending_b, 4)
@@ -934,7 +933,9 @@ async def test_native_accounting_preserves_newer_directed_history_and_controls(
                 assert style_owner() == latest_event
                 assert memory.get_episode(RID, source.event_id) is not None
             if hold_kind == "interrupted":
-                assert speaker.spoken == [(RID, REPLY_A), (RID, corrected)]
+                assert [
+                    (row["robot_id"], row["utterance_id"], row["text"]) for row in speaker.spoken
+                ] == [(RID, a_id, REPLY_A), (RID, latest_id, corrected)]
             assert len(played) == expected and not rt.coordinator.has_motion_authority(RID)
         finally:
             release.set()
