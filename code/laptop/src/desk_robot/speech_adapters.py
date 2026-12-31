@@ -12,7 +12,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Literal
 
 import httpx
@@ -145,11 +145,21 @@ def validate_head_drain_receipt(
     return receipt
 
 
-def _undirected_idea_tool(*, temporary_only: bool) -> dict:
+def _undirected_idea_tool(*, temporary_only: bool, private_activity: bool) -> dict:
     """Only a directed human turn can supply a verified step."""
     spec = deepcopy(TOOL_SCHEMAS["idea"])
     fields = spec["parameters"]["properties"]
     del fields["last_verified_step"]
+    if private_activity:
+        fields["on_success"] = {
+            "type": "object",
+            "description": "For one project creation or update, choose how to finish if saved.",
+            "properties": {
+                "action": {"type": "string", "enum": ["silence", "speak"]},
+                "text": _SPEAK_RESPONSE["function"]["parameters"]["properties"]["text"],
+            },
+            "required": ["action"], "additionalProperties": False,
+        }
     if not temporary_only:
         return spec
     spec["description"] = (
@@ -221,25 +231,46 @@ def _private_end(text: str, generation: int) -> BrainDecision:
     )
 
 
+def _private_finish(action: object, args: object, generation: int) -> BrainDecision:
+    if isinstance(args, Mapping):
+        if action == "silence" and not args:
+            return BrainDecision(action="silence", turn_generation=generation)
+        if action == "speak" and set(args) == {"text"}:
+            line = args["text"]
+            if isinstance(line, str) and line.strip() and len(line) <= 400:
+                return BrainDecision(action="speak", text=line.strip(), turn_generation=generation)
+    return BrainDecision(
+        action="silence", turn_generation=generation, silence_reason="invalid_speech_response",
+    )
+
+
 def _private_response(calls: list, generation: int) -> BrainDecision | None:
     for call in calls:
         fn = call.get("function") if isinstance(call, Mapping) else None
-        if not isinstance(fn, Mapping) or fn.get("name") not in ("speak", "stay_silent"):
-            continue
-        args = fn.get("arguments")
-        if len(calls) == 1 and isinstance(args, Mapping):
-            if fn["name"] == "stay_silent" and not args:
-                return BrainDecision(action="silence", turn_generation=generation)
-            if fn["name"] == "speak" and set(args) == {"text"}:
-                line = args["text"]
-                if isinstance(line, str) and line.strip() and len(line) <= 400:
-                    return BrainDecision(
-                        action="speak", text=line.strip(), turn_generation=generation,
-                    )
-        return BrainDecision(
-            action="silence", turn_generation=generation, silence_reason="invalid_speech_response",
-        )
+        if isinstance(fn, Mapping) and fn.get("name") in ("speak", "stay_silent"):
+            action = "silence" if fn["name"] == "stay_silent" else "speak"
+            args = fn.get("arguments") if len(calls) == 1 else None
+            return _private_finish(action, args, generation)
     return None
+
+
+def _project_finish(calls: tuple[ToolCall, ...], generation: int) -> BrainDecision:
+    call = calls[0]
+    args = dict(call.arguments)
+    finish = args.pop("on_success", None)
+    if (
+        len(calls) != 1 or call.name != "idea" or not isinstance(finish, dict)
+        or args.get("op") not in ("promote_project", "update_project")
+    ):
+        return _private_finish(None, None, generation)
+    outcome = dict(finish)
+    response = _private_finish(outcome.pop("action", None), outcome, generation)
+    if response.silence_reason == "invalid_speech_response":
+        return response
+    return replace(
+        response, action="tool", on_success=response.action,
+        tool_calls=(replace(call, arguments=args),),
+    )
 
 
 class ModelDecisionError(RuntimeError):
@@ -358,6 +389,27 @@ class OllamaChat:
             if key:
                 return {"Authorization": f"Bearer {key}"}
         return {}
+
+    async def preload(self) -> bool:
+        """Load local weights without a prompt, memory, tools or a generated reply."""
+        ep = self._endpoint()
+        if ep.api_format != "ollama" or not ep.is_local or not ep.model.strip():
+            return False
+        try:
+            async with asyncio.timeout(30):
+                response = await self.client.post(
+                    ep.url.rstrip("/") + "/api/chat", headers=self._headers(),
+                    json={"model": ep.model, "messages": [], "stream": False},
+                    follow_redirects=False,
+                )
+                response.raise_for_status()
+                data = response.json()
+        except (httpx.HTTPError, OSError, ValueError, RecursionError):
+            return False
+        return (
+            isinstance(data, dict) and data.get("done") is True
+            and data.get("done_reason") == "load"
+        )
 
     async def local_model_available(self) -> bool:
         """Check the selected model without sending a prompt or loading weights."""
@@ -707,6 +759,12 @@ class OllamaChat:
                         'can record a sighting using the preceding look_call_id.'
                     )
                 public_policy += ' Previous observations are history.'
+                if private_activity:
+                    public_policy += (
+                        " For a single project write include on_success to finish privately "
+                        "(action=silence) or share a thought (action=speak with text). "
+                        "Omit to decide after seeing the receipt."
+                    )
         directed = payload.get("role") == "human" and payload.get("is_directed") is True
         question = payload.get("text")
         suggest_search = (
@@ -810,7 +868,9 @@ class OllamaChat:
             allowed.sort(key=lambda name: (name in READ_ONLY_ACTIVE_TOOLS, name == "look"))
         idea_spec = None
         if "idea" in allowed and not directed:
-            idea_spec = _undirected_idea_tool(temporary_only=temporary_ideas_only)
+            idea_spec = _undirected_idea_tool(
+                temporary_only=temporary_ideas_only, private_activity=private_activity,
+            )
         tool_defs = self._build_tool_defs(allowed, idea_spec=idea_spec)
         if private_activity:
             tool_defs = [_SPEAK_RESPONSE, _SILENT_RESPONSE, *tool_defs]
@@ -842,6 +902,8 @@ class OllamaChat:
             raw_tool_calls, allowed, turn_generation,
         )
         if native_calls:
+            if private_activity and any("on_success" in c.arguments for c in native_calls):
+                return _project_finish(native_calls, turn_generation)
             focus = None
             if len(native_calls) == 1 and native_calls[0].name == "look":
                 focus = native_calls[0].arguments.get("focus")

@@ -3335,6 +3335,7 @@ async def run_brain_turn(
             finally:
                 state_bag.pop("desk_frame", None)
             completed_effect = completed_effect or any(map(_completed_tool_effect, results))
+            confirmed_before = project_writes.confirmed
             project_writes.record(round_calls, results, start_gen)
             completed_effect |= project_writes.uncertain
             if caller_task is not None and caller_task.cancelling() > prior_cancellations:
@@ -3463,6 +3464,16 @@ async def run_brain_turn(
             candidates.clear()
             pending_looks.clear()
             if local_reply_grant is not None:
+                break
+            if (
+                decision.on_success is not None and local_model
+                and proactive is not None and proactive.scheduled_activity
+                and len(round_calls) == 1 and not project_writes.failures
+                and project_writes.confirmed > confirmed_before
+            ):
+                decision = BrainDecision(
+                    action=decision.on_success, text=decision.text, turn_generation=start_gen,
+                )
                 break
             more = budget.after_batch(round_idx + 1, round_calls, tool_summaries)
             decision = await _invoke_decide(allow_tools=more)

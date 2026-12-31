@@ -276,3 +276,66 @@ async def test_local_provider_rechecks_before_each_image_and_stream(mock_http_ne
             async with http.stream("POST", url, json={"messages": ["fixture"]}):
                 pytest.fail("unverified stream reached the model")
     assert sent == ["/base/api/chat"]
+
+
+@pytest.mark.parametrize("case", ["local", "openai", "cloud", "unavailable", "wrong_reply"])
+async def test_preload_sends_only_an_empty_verified_local_request(monkeypatch, case):
+    from desk_robot.speech_adapters import OllamaChat, runtime_http_client
+
+    settings = cli.load_settings(_VIRTUAL_CONFIG)
+    if case == "openai":
+        settings.model_api_format = "openai"
+    sent = []
+
+    def handle(request):
+        if request.url.path == "/api/status":
+            return httpx.Response(200, json={"cloud": {"disabled": case != "cloud"}})
+        assert request.url.path == "/api/chat"
+        sent.append(json.loads(request.content))
+        if case == "unavailable":
+            raise httpx.ConnectError("model unavailable")
+        return httpx.Response(200, json={
+            "done": True, "done_reason": "stop" if case == "wrong_reply" else "load",
+        })
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        cli.httpx, "AsyncClient",
+        lambda **kw: real_client(transport=httpx.MockTransport(handle), **kw),
+    )
+    async with runtime_http_client() as client:
+        assert await OllamaChat(settings, client).preload() == (case == "local")
+    expected = {"model": settings.model_name, "messages": [], "stream": False}
+    assert sent == ([] if case in ("openai", "cloud") else [expected])
+
+
+async def test_launch_accepts_input_during_load_and_cancels_it_on_exit(tmp_path, monkeypatch):
+    import asyncio
+
+    from desk_robot.runtime import Runtime
+    from desk_robot.simulator import SimulatedSpeaker
+    from desk_robot.speech_adapters import OllamaChat
+    from test_phase7_virtual_sessions import _make_settings, _open_app, _set_env_tokens
+
+    _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    runtime = Runtime(settings, speaker=SimulatedSpeaker())
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def load(chat):
+        assert chat is runtime.conversation.chat
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(OllamaChat, "preload", load)
+    async with asyncio.timeout(5):
+        async with _open_app(api.create_app(settings, runtime, local_voice=True)) as (_, client):
+            await started.wait()
+            assert (await client.get("/ui")).status_code == 200
+            assert not stopped.is_set()
+    assert stopped.is_set()

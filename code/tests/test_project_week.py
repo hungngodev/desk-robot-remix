@@ -22,6 +22,7 @@ import pytest
 from desk_robot.config import load_settings
 from desk_robot.json_strict import unique_json_pairs
 from desk_robot.object_detector import select_unique_detection
+from desk_robot.proactive_brain import ActiveToolRegistry
 from desk_robot.speech_adapters import OllamaChat, explicit_silence, runtime_http_client
 from desk_robot.virtual_desk import desk_label_names
 from PIL import Image
@@ -249,6 +250,122 @@ async def test_private_finish_preserves_prior_work_and_only_counts_idle_silence(
         assert state.activity_silences == int(valid and not work)
         assert not rt.conversation.speaker.spoken
         assert len(await projects()) == int(work)
+
+
+@pytest.mark.parametrize(("finish", "reason"), [
+    ({"action": "silence"}, "model_chose_silence"),
+    ({"action": "speak", "text": "Fancy a puzzle?"}, None),
+    ({"action": "speak", "text": "I can see the red key."}, "unverified_visual_claim"),
+])
+async def test_private_project_finish_uses_the_write_receipt(tmp_path, monkeypatch, finish, reason):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    requests = []
+
+    def model(request):
+        requests.append(json.loads(request.content)["tools"])
+        return _native_project_calls([{
+            "op": "promote_project", "title": "Puzzle", "on_success": finish,
+        }])
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
+        state = await _opportunity(rt)
+        assert len(requests) == 1
+        idea, = [t["function"] for t in requests[0] if t["function"]["name"] == "idea"]
+        assert "on_success" in idea["parameters"]["properties"]
+        assert [p["title"] for p in await projects()] == ["Puzzle"]
+        assert state.last_initiative_suppression == reason
+        assert not state.activity_silences
+        assert rt.conversation.speaker.spoken == ([] if reason else [(_ROBOT, "Fancy a puzzle?")])
+
+
+@pytest.mark.parametrize("case", ["temporary", "updated", "stale", "existing", "mixed"])
+async def test_private_finish_belongs_only_to_one_fresh_save(tmp_path, monkeypatch, case):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    requests = []
+
+    def model(request):
+        context = _activity_prompt(request)
+        requests.append(context)
+        if context.get("tool_results"):
+            return _say('{"action":"silence"}')
+        game, = context["active_projects"]
+        change = {"op": "update_project", "project_id": game["id"],
+                  "expected_revision": game["revision"] - int(case == "stale"),
+                  "next_experiment": "Sort shapes."}
+        if case == "temporary":
+            change = {"op": "save", "summary": "A possible puzzle"}
+        if case == "existing":
+            change = {"op": "promote_project", "title": game["title"]}
+        change["on_success"] = {"action": "speak", "text": "Puzzle time?"}
+        calls = [change]
+        if case == "mixed":
+            calls.append({"op": "promote_project", "title": "Another"})
+        return _native_project_calls(calls)
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
+        rt.memory.create_project(_ROBOT, "Puzzle")
+        await _opportunity(rt)
+        game, = await projects()
+        assert game["revision"] == 1 + int(case == "updated")
+        saved = case == "updated"
+        assert rt.conversation.speaker.spoken == ([(_ROBOT, "Puzzle time?")] if saved else [])
+        assert len(requests) == (2 if case in ("stale", "existing") else 1)
+
+
+@pytest.mark.parametrize("cause", ["human", "expired", "missing_receipt"])
+async def test_saved_work_never_licenses_a_retired_reply(tmp_path, monkeypatch, cause):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+
+    def model(request):
+        if _activity_prompt(request).get("tool_results"):
+            return _say('{"action":"silence"}')
+        return _native_project_calls([{
+            "op": "promote_project", "title": "Puzzle",
+            "on_success": {"action": "speak", "text": "Fancy a puzzle?"},
+        }])
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
+        execute = ActiveToolRegistry.execute_batch
+
+        async def retire_after_write(*args, **kwargs):
+            results = await execute(*args, **kwargs)
+            assert results[0].project_result == "project_created"
+            if cause == "human":
+                rt.pet.turn_states[_ROBOT].on_human_speech_onset()
+            elif cause == "expired":
+                monkeypatch.setattr(
+                    type(rt.pet), "_observation_age_s", staticmethod(lambda *a, **kw: 1000),
+                )
+            else:
+                return ()
+            return results
+
+        monkeypatch.setattr(ActiveToolRegistry, "execute_batch", retire_after_write)
+        await _opportunity(rt)
+        assert [p["title"] for p in await projects()] == ["Puzzle"]
+        assert not rt.conversation.speaker.spoken
+
+
+@pytest.mark.parametrize("finish", [
+    {"action": "silence", "text": "Leak"}, {"action": "speak", "text": " "},
+    {"action": "speak", "text": "a" * 401}, {"action": "tool"}, None,
+])
+async def test_malformed_private_project_finish_has_no_effect(tmp_path, monkeypatch, finish):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+
+    def model(request):
+        return _native_project_calls([{
+            "op": "promote_project", "title": "Bad save", "on_success": finish,
+        }])
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
+        state = await _opportunity(rt)
+        assert state.last_initiative_suppression == "invalid_speech_response"
+        assert not rt.conversation.speaker.spoken and not await projects()
 
 
 async def test_invitation_cannot_be_combined_with_project_writes(tmp_path, monkeypatch):
@@ -1491,8 +1608,12 @@ def _response_kind(message):
     if calls := message.get("tool_calls"):
         if len(calls) == 1:
             fn = calls[0].get("function", {})
-            if fn.get("name") == "stay_silent" and fn.get("arguments") == {}:
+            args = fn.get("arguments")
+            if fn.get("name") == "stay_silent" and args == {}:
                 return "explicit_silence"
+            if (fn.get("name") == "idea" and isinstance(args, dict)
+                    and args.get("on_success") == {"action": "silence"}):
+                return "conditional_silence"
         return "native_call"
     text = (message.get("content") or "").strip()
     if not text:
@@ -1686,6 +1807,29 @@ def _copy_store(source, path):
     })
 
 
+async def _measure_activity(rt, *, desk):
+    # A turn can finish on the write itself, with no subsequent model prompt.
+    receipts = []
+    execute = ActiveToolRegistry.execute_batch
+
+    async def capture(registry, calls, turn, *args, **kwargs):
+        results = await execute(registry, calls, turn, *args, **kwargs)
+        if turn.robot_id == _ROBOT and turn.role == "initiative":
+            for result in results:
+                row = {"name": result.name, "ok": result.ok, "data": result.data}
+                if result.project_result:
+                    row["project_result"] = result.project_result
+                receipts.append(row)
+        return results
+
+    with patch.object(ActiveToolRegistry, "execute_batch", capture):
+        if desk:
+            return (*await _desk_opportunity(rt), receipts)
+        start = time.monotonic()
+        state = await _opportunity(rt)
+        return state, time.monotonic() - start, {}, None, receipts
+
+
 async def _desk_opportunity(rt):
     media = rt.virtual_media
     record = media.record_desk_view
@@ -1722,11 +1866,10 @@ async def _compare_history(settings, token, provider, prompts, seed, set_day, st
         async with _project_app(config, token, provider) as (rt, post, _, projects):
             assert await projects() == previous
             await _set_scene(post, hide=sorted(names - {visible}))
-            state, _, view, frame = await _desk_opportunity(rt)
+            state, _, view, frame, receipts = await _measure_activity(rt, desk=True)
             labels = [hit.observed_label for hit in await rt.coordinator.vision.survey(frame)]
             assert labels == ([visible.removesuffix("s")] if visible else [])
             current = await projects()
-            receipts = prompts[-1].get("tool_results", [])
             prior = {p["id"]: p for p in previous}
             trace = _observation_trace(prompts[0], receipts, prior, current, view["capture_window"])
             print(json.dumps({
@@ -1893,11 +2036,7 @@ async def _week(
         model_calls.clear()
         if mujoco:
             await _set_scene(post, *(_SCENES[day - 1] if day <= 7 else _SCENES[0]))
-            state, elapsed, view, _ = await _desk_opportunity(rt)
-        else:
-            start = time.monotonic()
-            state = await _opportunity(rt)
-            elapsed, view = time.monotonic() - start, {}
+        state, elapsed, view, _, receipts = await _measure_activity(rt, desk=mujoco)
         if len(responses) < len(requests):
             final = "no_response"
         else:
@@ -1907,13 +2046,19 @@ async def _week(
         view["model_timing"] = [
             result or _model_timing(start, end, None) for start, result in model_calls.values()
         ]
-        return state, elapsed, dict(view, final_response=final)
+        return state, elapsed, dict(view, final_response=final), receipts
 
     looks, records, retrieved, rechecks = [], [], [], []
     client = runtime_http_client() if transport is None else httpx.AsyncClient(
         transport=transport, trust_env=False,
     )
     async with client as provider:
+        if transport is None:
+            start = time.monotonic()
+            loaded = await OllamaChat(settings, provider).preload()
+            print(json.dumps({
+                "preloaded": loaded, "preload_seconds": round(time.monotonic() - start, 3),
+            }), flush=True)
         provider.event_hooks["request"].append(observe)
         provider.event_hooks["response"].append(observe_result)
         days = (*range(1, 8), 15) if mujoco and not owner else range(1, 8)
@@ -1950,11 +2095,10 @@ async def _week(
                     saved = next(p for p in await projects() if p["id"] == updated["id"])
                     previous[saved["id"]] = saved
                     assert not rt.conversation.speaker.spoken
-                state, elapsed, view = await play_day(rt, post, day)
+                state, elapsed, view, receipts = await play_day(rt, post, day)
                 spoken = rt.conversation.speaker.spoken
                 text = " ".join(line for _, line in spoken)
                 current = await projects()
-                receipts = prompts[-1].get("tool_results", []) if prompts else []
                 trace = _observation_trace(
                     prompts[0], receipts, previous, current, view.get("capture_window"),
                 )
@@ -2006,7 +2150,7 @@ async def _week(
                 if receipts:
                     if kind == "empty":
                         empty_after_tools.append(day)
-                    elif (kind == "explicit_silence"
+                    elif (kind in ("explicit_silence", "conditional_silence")
                           and state.last_initiative_suppression == "model_chose_silence"):
                         quiet_after_tools.append(day)
                 elif state.last_activity_decision == "silence":
@@ -2086,9 +2230,9 @@ async def _week(
             set_day(day)
             async with _project_app(copy, token, provider) as (rt, post, _, projects):
                 assert {p["id"]: p for p in await projects()} == prior
-                state, _, view = await play_day(rt, post, day)
+                state, _, view, receipts = await play_day(rt, post, day)
                 trace = _observation_trace(
-                    prompts[0], prompts[-1].get("tool_results", []), prior, await projects(),
+                    prompts[0], receipts, prior, await projects(),
                     view["capture_window"],
                 )
                 print(json.dumps({
@@ -2358,7 +2502,7 @@ async def test_private_write_failure_cannot_confirm_another_request(tmp_path, mo
     {"updated": True, "project_id": "game", "revision": 4, "state": "active"},
 ])
 async def test_mismatched_receipt_is_never_offered_as_a_completed_write(payload):
-    from desk_robot.proactive_brain import ActiveToolRegistry, InteractionTurn, ToolCall, TurnState
+    from desk_robot.proactive_brain import InteractionTurn, ToolCall, TurnState
 
     async def idea(call, turn):
         return payload
@@ -2496,6 +2640,7 @@ async def test_no_owner_week_separates_private_work_and_speech(
         if day == 2:
             return _native_project_calls([{
                 "op": "promote_project", "title": "Patterns", "next_experiment": "Hide blue.",
+                "on_success": {"action": "silence"},
             }])
         if day == 3:
             if lab:
@@ -2539,6 +2684,9 @@ async def test_no_owner_week_separates_private_work_and_speech(
         assert rows[-1]["recorded_days"] == [3, 15]
         assert rows[-1]["recalled_days"] == [4, 5, 6, 7, 15]
         assert all(row["matches_truth"] and row["backend"] == "LabDesk" for row in views)
+    second_day, = [row for row in rows if row.get("day") == 2]
+    assert second_day["requests"] == 1
+    assert second_day["project_results"] == ["project_created"]
     report = rows[-1]
     assert report["cohort"] == "autonomous"
     assert report["reopened_projects"] == (2 if second else 1)

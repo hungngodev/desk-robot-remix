@@ -245,6 +245,13 @@ normal speech decision. Only the regular speech path can play it. Even after
 the last tool round, private drafts and empty completions stay off the speaker.
 Directed messages and sensor events keep their existing response format.
 
+For a single project creation or update, Pip can include an optional
+`on_success` choice of `silence` or `speak` with text. The runtime consumes
+this choice only when the same turn confirms that exact write. A duplicate
+or stale edit cannot release the line. Speech still needs current evidence
+and yields to interruptions. Omitting the choice lets Pip inspect the result
+before deciding. The original deadline covers all these steps.
+
 A recurring self-started proposal with the same normalized title reuses the
 active project. Pausing it also prevents recreation under that title.
 Only an owner request can supply a verified step through the idea tool.
@@ -267,6 +274,9 @@ opportunities without a human save, then correction, pause and resume in a
 separate week. Add `--mujoco` for a changing desk and a second independent
 character trial. Compare what Pip chose to look at, what it saved and what
 it recalled after restart. Check whether the next experiment actually changed.
+The replay records tool results directly, including the last write in a turn.
+It reports local model load time separately. Normal launch starts that empty
+request alongside Mac voice startup, so the UI can open while weights load.
 
 Run `python tests/test_project_week.py --compare-history` for the same MuJoCo
 trial with additional restarts. When Pip starts a project before recording a

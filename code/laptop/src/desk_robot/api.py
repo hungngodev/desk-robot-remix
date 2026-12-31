@@ -168,9 +168,18 @@ def create_app(
         async with runtime_lifespan(app.state, create_runtime=create_runtime):
             if local_voice:
                 from .mac_voice import mac_voice_session
+                from .speech_adapters import OllamaChat
 
-                async with mac_voice_session(app.state.runtime, stop_pet_and_audio):
-                    yield
+                owner = app.state.runtime
+                chat = owner.conversation.chat
+                load = asyncio.create_task(chat.preload()) if isinstance(chat, OllamaChat) else None
+                try:
+                    async with mac_voice_session(owner, stop_pet_and_audio):
+                        yield
+                finally:
+                    if load is not None:
+                        load.cancel()
+                        await asyncio.gather(load, return_exceptions=True)
             else:
                 yield
 

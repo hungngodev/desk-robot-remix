@@ -759,6 +759,7 @@ class BrainDecision:
         "model_chose_silence", "private_draft", "empty_model_response", "invalid_speech_response",
     ] = "model_chose_silence"
     project_notice: str = ""
+    on_success: Literal["silence", "speak"] | None = None
 
     def tool_response(self) -> dict[str, object]:
         """Expose settled feedback separately from speech and original planner receipts."""
