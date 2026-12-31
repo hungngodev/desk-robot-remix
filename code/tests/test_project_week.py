@@ -821,7 +821,7 @@ async def test_game_uses_only_a_unique_past_sighting_after_restart(
         for day in (1, 2, 3):
             if day == 3:
                 tomorrow = time.time() + 86400
-                monkeypatch.setattr(time, "time", lambda: tomorrow)
+                monkeypatch.setattr(time, "time", lambda now=tomorrow: now)
             async with _project_app(settings, token, client) as (rt, post, ask, projects):
                 if day == 2:
                     await _set_scene(post, scene, hide)
