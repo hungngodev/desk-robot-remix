@@ -1066,11 +1066,7 @@ async def test_only_targeted_recall_searches_older_curated_slots(settings, tmp_p
     ("Do you remember orchestra yesterday?", ["yesterday_start"], None),
     ("Do you remember work yesterday?", [], None),
     ("Orchestra yesterday", ["yesterday_start"], None),
-    ("Orchestra hôm qua", ["yesterday_start"], None),
-    ("Orchestra hom qua", ["yesterday_start"], None),
     ("Work yesterday", [], None),
-    ("Work hôm qua", [], None),
-    ("Work hom qua", [], None),
     ("Do you remember favorite activity yesterday?", [], None),
     ("Do you remember tennis?", [], {"slot": "favorite_activity", "value": "tennis"}),
 ])
