@@ -309,7 +309,8 @@ async def test_forgotten_initiating_event_cannot_mutate_unrelated_existing_row(
         assert await rows(kind) == before
         counts = len(model_requests), len(model_receipts), rt.pet.turn_states[_ROBOT].generation
         late = await turn(old, old_text)
-        if sealed:
+        # Project and reminder edit receipts survive even when no tombstone fits.
+        if sealed and kind == "ideas":
             _refused(_one(late), sealed=True)
             assert _one(late) == model_receipts[-1]
         else:
