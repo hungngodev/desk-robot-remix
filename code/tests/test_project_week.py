@@ -521,6 +521,45 @@ async def test_idle_status_identifies_the_unsupported_claim(
         assert rt.conversation.speaker.spoken == ([] if reason else [(_ROBOT, invitation)])
 
 
+@pytest.mark.parametrize("same_game", [True, False])
+async def test_sound_respects_owner_project_pause(tmp_path, monkeypatch, same_game):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    roles = []
+
+    def model(request):
+        context = json.loads(json.loads(request.content)["messages"][1]["content"])
+        roles.append(context["role"])
+        if len(roles) > 1:
+            return _say('{"action":"silence"}')
+        return _native_project_calls([{
+            "op": "promote_project",
+            "title": "BLOCK  game" if same_game else "Paper folding",
+            "summary": "Continue the block game." if same_game else "Fold paper.",
+        }])
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, _):
+        game = rt.memory.create_project(_ROBOT, "Block game", evidence_source="initiative")
+        await post(f"{_API}/projects/{game.id}", {
+            "state": "paused", "expected_revision": game.revision,
+        })
+        rt.pet.states[_ROBOT].enabled = True
+        rt.pet.set_voice_monitor_ready(True)
+        event = await post(f"{_API}/sound-event", {
+            "kind": "whistle", "description": "A nearby whistle.",
+        })
+        assert event["admitted"]
+        await rt.pet._speech_tasks[_ROBOT]
+        assert roles and set(roles) == {"observation"}
+
+    async with _authorized_project_session(tmp_path, token, model) as (_, _, _, projects):
+        rows = await projects()
+        original, = [p for p in rows if p["id"] == game.id]
+        assert (original["state"], original["revision"]) == ("paused", game.revision + 1)
+        others = [(p["title"], p["state"]) for p in rows if p["id"] != game.id]
+        assert others == ([] if same_game else [("Paper folding", "active")])
+
+
 @pytest.mark.parametrize("stale", [False, True])
 async def test_owner_pause_retires_pending_invitation(tmp_path, monkeypatch, stale):
     token, _ = _set_env_tokens(monkeypatch)
