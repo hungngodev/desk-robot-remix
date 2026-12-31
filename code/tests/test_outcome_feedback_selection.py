@@ -200,6 +200,10 @@ def test_timing_is_distinct_from_usefulness(tmp_path, text, topic):
 
 @pytest.mark.parametrize(("text", "expected"), [
     ("Perfect timing", {"signal": "timing_positive"}),
+    ("I didn't like that idea. Good timing.", {"signal": "timing_positive", "topic": "negative"}),
+    ("Good timing. I didn't like that idea.", {"signal": "timing_positive", "topic": "negative"}),
+    ("I liked that idea. Wrong moment.", {"signal": "timing_negative", "topic": "positive"}),
+    ("Wrong moment. I liked that idea.", {"signal": "timing_negative", "topic": "positive"}),
     ("Helpful, and it was the right time.", {"signal": "timing_positive", "topic": "positive"}),
     ("Helpful, but it was not the right time.", {"signal": "timing_negative", "topic": "positive"}),
     ("Helpful, but it wasn't the right time.", {"signal": "timing_negative", "topic": "positive"}),
