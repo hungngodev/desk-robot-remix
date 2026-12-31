@@ -23,7 +23,7 @@ REQUEST = "Update my reminder to the revised notebook when red shapes change."
 
 
 @pytest.mark.parametrize("case", [
-    "query-edit", "message-edit", "late-create", "before-insert", "unchanged",
+    "query-edit", "short-query", "message-edit", "late-create", "before-insert", "unchanged",
 ])
 async def test_revised_target_not_eligible_from_old_camera_source(tmp_path, monkeypatch, case):
     monkeypatch.setenv("DESK_ROBOT_API_TOKEN", "o" * 40)
@@ -43,6 +43,7 @@ async def test_revised_target_not_eligible_from_old_camera_source(tmp_path, monk
     assert isinstance(rt.pet.scene, HonestDeskVision)
     assert isinstance(rt.coordinator.heads[RID], VirtualDeskHead)
     assert isinstance(rt.conversation.chat, OllamaChat)
+    query_edit = case in ("query-edit", "short-query")
     target_id = None
     calls = []
 
@@ -57,7 +58,7 @@ async def test_revised_target_not_eligible_from_old_camera_source(tmp_path, monk
             args = {
                 "op": "update",
                 "intent_id": target_id,
-                "trigger_query": "red shapes",
+                "trigger_query": "shapes" if case == "short-query" else "red shapes",
                 "message": NEW,
             }
             return httpx.Response(
@@ -159,7 +160,7 @@ async def test_revised_target_not_eligible_from_old_camera_source(tmp_path, monk
 
             if case not in ("late-create", "before-insert"):
                 target_id = await create_target(
-                    "blue shapes" if case == "query-edit" else "red shapes", OLD
+                    "blue shapes" if query_edit else "red shapes", OLD
                 )
             assert (await user.post(BASE + "/start")).raise_for_status().json()["enabled"]
             state = rt.pet.states[RID]
@@ -192,7 +193,7 @@ async def test_revised_target_not_eligible_from_old_camera_source(tmp_path, monk
                 assert first["observed_at"] < current().created_at
             else:
                 assert [(item.id, item.revision) for item in original.matched_intents] == (
-                    [] if case in ("query-edit", "late-create") else [(target_id, 1)]
+                    [] if query_edit or case == "late-create" else [(target_id, 1)]
                 )
             if case == "late-create":
                 assert not rt.memory.list_standing_intents(RID)
@@ -205,7 +206,7 @@ async def test_revised_target_not_eligible_from_old_camera_source(tmp_path, monk
                     and current().state == "armed"
                     and current().delivery_count == 0
                 )
-            if case in ("query-edit", "message-edit"):
+            if query_edit or case == "message-edit":
                 result = (
                     (
                         await user.post(
@@ -218,6 +219,11 @@ async def test_revised_target_not_eligible_from_old_camera_source(tmp_path, monk
                 )
                 assert calls == [REQUEST]
                 (update,) = [t for t in result["tool_results"] if t["name"] == "remind"]
+                if case == "short-query":
+                    assert current().trigger_query != "shapes", "Lost the requested red qualifier"
+                    if not update["ok"] or not update["data"].get("updated"):
+                        assert current().trigger_query == "blue shapes" and current().revision == 1
+                        return
                 assert update["ok"] and update["data"]["updated"] is True
                 assert (
                     current().revision == 2
