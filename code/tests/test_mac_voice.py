@@ -1421,23 +1421,105 @@ def _silent_clip(speaker, monkeypatch):
     monkeypatch.setattr(speaker, "synthesize", AsyncMock(return_value=data.getvalue()))
 
 
-@pytest.mark.parametrize("hidden", [True, False])
-async def test_mac_correction_outlives_earlier_audio_and_visual_results(
-    tmp_path, monkeypatch, hidden,
-):
+@asynccontextmanager
+async def _voice_replay(tmp_path, monkeypatch, model, release):
     _set_env_tokens(monkeypatch)
     settings = _make_settings(tmp_path)
     settings.pet_autostart_enabled = False
     app = create_app(settings)
-    rid = settings.robots[0].id
-    captured, release, returned = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    outputs, turns, answers, views = [], [], [], []
-    clips = asyncio.Queue()
+    outputs, clips = [], asyncio.Queue()
 
     def send(command):
         outputs.append(command)
         if command["op"] == "play":
             clips.put_nowait(command["id"])
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.MockTransport(model)) as provider,
+    ):
+        rt = app.state.runtime
+        rt.conversation.chat.client = provider
+        _silent_clip(rt.conversation.speaker, monkeypatch)
+        voice = MacVoice(rt, send)
+        voice.attach()
+
+        async def emit(kind, phrase, **data):
+            await voice.event(dict(event=kind, epoch=outputs[0]["epoch"], phrase=phrase, **data))
+
+        try:
+            await emit("mic", 0, status="listening")
+            yield rt, voice, emit, clips, outputs
+        finally:
+            release.set()
+            await voice.close()
+
+
+@pytest.mark.parametrize("hidden", [False, True])
+async def test_mac_interruption_retires_a_pending_survey_save(tmp_path, monkeypatch, hidden):
+    ready, release, returned = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    evidence = []
+
+    async def model(request):
+        messages = json.loads(request.content)["messages"]
+        context = json.loads(messages[1]["content"])
+        private = context["role"] == "initiative"
+        if messages[-1]["role"] == "user":
+            args = {"view": "virtual_desk"} if private else {"focus": "red keys"}
+            return httpx.Response(200, json={"message": {"tool_calls": [
+                {"id": "desk", "function": {"name": "look", "arguments": args}},
+            ]}})
+        sighting = messages[-1]["content"]
+        if not private:
+            evidence.append(sighting)
+            text = "Red key in view." if "red key." in sighting else "No red key in view."
+            return httpx.Response(200, json={"message": {"content": text}})
+        assert "red key" in json.loads(sighting)["selectable_labels"]
+        ready.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            await release.wait()
+        returned.set()
+        return httpx.Response(200, json={"message": {"tool_calls": [
+            {"function": {"name": "idea", "arguments": {
+                "op": "promote_project", "title": "Key game",
+                "look_call_id": "desk", "observed_label": "red key",
+            }}},
+        ]}})
+
+    async with _voice_replay(tmp_path, monkeypatch, model, release) as (rt, voice, emit, clips, _):
+        rid = voice.rid
+        rt.pet.states[rid].enabled = True
+        rt.pet.set_voice_monitor_ready(True)
+        await rt.pet._reconsider_activity()
+        pending = rt.pet._speech_tasks[rid]
+        await asyncio.wait_for(ready.wait(), 5)
+        await emit("onset", 1, text="Pip")
+        if hidden:
+            rt.world_for(rid).set_occluded("red keys", True)
+        await emit("words", 1, text="Pip, can you see the red keys?")
+        current = await asyncio.wait_for(clips.get(), 5)
+        assert not returned.is_set()
+        release.set()
+        await asyncio.gather(pending, return_exceptions=True)
+        assert pending.cancelled() or pending.exception() is None
+        await emit("ended", 1, id=current, played=True)
+        await asyncio.wait_for(voice.turn, 5)
+        assert returned.is_set() and len(evidence) == 1
+        assert ("No matching items" in evidence[0]) == hidden
+        assert ("red key." in evidence[0]) != hidden
+        assert rt.conversation.speaker.last_playback_confirmed_for(rid) and clips.empty()
+        assert not rt.memory.list_projects(rid)
+        assert not rt.coordinator.has_motion_authority(rid)
+
+
+@pytest.mark.parametrize("hidden", [True, False])
+async def test_mac_correction_outlives_earlier_audio_and_visual_results(
+    tmp_path, monkeypatch, hidden,
+):
+    captured, release, returned = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    turns, answers, views = [], [], []
 
     def planner(request):
         messages = json.loads(request.content)["messages"]
@@ -1457,14 +1539,9 @@ async def test_mac_correction_outlives_earlier_audio_and_visual_results(
             text = "Red key in view." if "red key." in last["content"] else "No red key in view."
         return httpx.Response(200, json={"message": {"content": text}})
 
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(transport=httpx.MockTransport(planner)) as provider,
-    ):
-        rt = app.state.runtime
-        rt.conversation.chat.client = provider
-        speaker = rt.conversation.speaker
-        _silent_clip(speaker, monkeypatch)
+    async with _voice_replay(tmp_path, monkeypatch, planner, release) as replay:
+        rt, voice, emit, clips, outputs = replay
+        rid, speaker = voice.rid, rt.conversation.speaker
         vision = rt.coordinator.vision
         detect = vision.detect
 
@@ -1482,59 +1559,48 @@ async def test_mac_correction_outlives_earlier_audio_and_visual_results(
             return matches
 
         monkeypatch.setattr(vision, "detect", slow_first_frame)
-        voice = MacVoice(rt, send)
-        voice.attach()
+        await emit("onset", 1)
+        await emit("words", 1, text="Hello Pip")
+        old = await asyncio.wait_for(clips.get(), 3)
+        await emit("onset", 2, text="Where")
+        assert outputs[-1] == {"op": "stop", "id": old}
+        await emit("words", 2, text="Where are my keys?")
+        lookup = voice.turn
+        await asyncio.wait_for(captured.wait(), 3)
+        assert "red key" in views[0][1]
 
-        async def emit(kind, phrase, **data):
-            await voice.event(dict(event=kind, epoch=outputs[0]["epoch"], phrase=phrase, **data))
-
-        try:
-            await emit("mic", 0, status="listening")
-            await emit("onset", 1)
-            await emit("words", 1, text="Hello Pip")
-            old = await asyncio.wait_for(clips.get(), 3)
-            await emit("onset", 2, text="Where")
-            assert outputs[-1] == {"op": "stop", "id": old}
-            await emit("words", 2, text="Where are my keys?")
-            lookup = voice.turn
-            await asyncio.wait_for(captured.wait(), 3)
-            assert "red key" in views[0][1]
-
-            correction = "The red ones by the laptop."
-            await emit("onset", 3, text="The red ones")
-            rt.world_for(rid).set_occluded("red keys", hidden)
-            await emit("words", 3, text=correction)
-            current = await asyncio.wait_for(clips.get(), 3)
-            assert current != old
-            await emit("ended", 1, id=old, played=True)
-            release.set()
-            await asyncio.wait_for(returned.wait(), 3)
-            done, _ = await asyncio.wait({lookup}, timeout=3)
-            assert lookup in done and (lookup.cancelled() or lookup.result() is None)
-            assert speaker.playback_key(rid) == current
-            assert not speaker.last_playback_confirmed_for(rid)
-            await emit("ended", 3, id=current, played=True)
-            await asyncio.wait_for(voice.turn, 3)
-            assert speaker.last_playback_confirmed_for(rid)
-            assert [text for text, _ in turns] == ["Hello Pip", "Where are my keys?", correction]
-            assert turns[-1][1] == "keys"
-            assert len(views) == 2 and views[1][0] == "red keys"
-            assert len(answers) == 1
-            assert ("No matching items" in answers[0]) == hidden
-            assert ("red key." in answers[0]) != hidden
-            expected = "No red key in view." if hidden else "Red key in view."
-            assert [s["text"] for s in speaker.spoken] == [expected] and clips.empty()
-            assert not rt.memory.list_standing_intents(rid)
-            assert not rt.memory.core_facts(rid)
-            assert not rt.coordinator.jobs
-            assert rt.conversation.histories[rid] == [
-                {"role": "user", "content": correction},
-                {"role": "assistant", "content": expected},
-            ]
-            assert rt.pet.turn_states[rid].active_target == "red keys"
-        finally:
-            release.set()
-            await voice.close()
+        correction = "The red ones by the laptop."
+        await emit("onset", 3, text="The red ones")
+        rt.world_for(rid).set_occluded("red keys", hidden)
+        await emit("words", 3, text=correction)
+        current = await asyncio.wait_for(clips.get(), 3)
+        assert current != old
+        await emit("ended", 1, id=old, played=True)
+        release.set()
+        await asyncio.wait_for(returned.wait(), 3)
+        done, _ = await asyncio.wait({lookup}, timeout=3)
+        assert lookup in done and (lookup.cancelled() or lookup.result() is None)
+        assert speaker.playback_key(rid) == current
+        assert not speaker.last_playback_confirmed_for(rid)
+        await emit("ended", 3, id=current, played=True)
+        await asyncio.wait_for(voice.turn, 3)
+        assert speaker.last_playback_confirmed_for(rid)
+        assert [text for text, _ in turns] == ["Hello Pip", "Where are my keys?", correction]
+        assert turns[-1][1] == "keys"
+        assert len(views) == 2 and views[1][0] == "red keys"
+        assert len(answers) == 1
+        assert ("No matching items" in answers[0]) == hidden
+        assert ("red key." in answers[0]) != hidden
+        expected = "No red key in view." if hidden else "Red key in view."
+        assert [s["text"] for s in speaker.spoken] == [expected] and clips.empty()
+        assert not rt.memory.list_standing_intents(rid)
+        assert not rt.memory.core_facts(rid)
+        assert not rt.coordinator.jobs
+        assert rt.conversation.histories[rid] == [
+            {"role": "user", "content": correction},
+            {"role": "assistant", "content": expected},
+        ]
+        assert rt.pet.turn_states[rid].active_target == "red keys"
 
 
 @pytest.mark.parametrize("case", [
