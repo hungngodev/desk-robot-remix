@@ -165,7 +165,7 @@ _FEEDBACK_STOP_RE = re.compile(
     re.I,
 )
 _FEEDBACK_NEGATED_POS_RE = re.compile(
-    r"\b(?:not|never|wasn'?t|isn'?t|aren'?t|hardly|barely)\s+"
+    r"\b(?:not|never|hardly|barely)\s+"
     r"(?:good|nice|helpful|great|useful|right|accurate)\b|\bno\s+thanks\b",
     re.I,
 )
@@ -215,6 +215,7 @@ def _classify_feedback_signal(feedback: str) -> dict[str, str]:
     lowered = unicodedata.normalize("NFC", feedback).casefold().replace("\u2019", "'")
     if _FEEDBACK_STOP_RE.search(lowered):
         return {"signal": "stop"}
+    lowered = re.sub(r"\b(is|was|are|were)n'?t\b", r"\1 not", lowered)
     lowered = re.sub(r"\bnot (?:a )?bad (?:time|timing|moment)\b", " ", lowered)
     words, bad_timing = _FEEDBACK_TIMING_NEG_RE.subn(" ", lowered)
     words, good_timing = _FEEDBACK_TIMING_POS_RE.subn(" ", words)
