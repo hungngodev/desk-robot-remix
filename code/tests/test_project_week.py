@@ -1075,14 +1075,14 @@ async def test_project_selects_one_observed_subject_from_a_survey(
         assert not rt.conversation.speaker.spoken
 
 
-@pytest.mark.parametrize("case", ["focused", "parallel", "ambiguous", "empty"])
+@pytest.mark.parametrize("case", ["focused", "hide_after_focus", "parallel", "ambiguous", "empty"])
 async def test_project_survey_then_focus_preserves_only_the_latest_offer(
     tmp_path, monkeypatch, case,
 ):
     token, _ = _set_env_tokens(monkeypatch)
     seen = []
 
-    def model(request):
+    async def model(request):
         context = _activity_prompt(request)
         rows = context.get("tool_results", [])
         if not rows:
@@ -1099,11 +1099,17 @@ async def test_project_survey_then_focus_preserves_only_the_latest_offer(
                 assert len(json.loads(request.content)["messages"]) == 6
             assert "optional_idea_arguments_to_record_this_observation" not in rows[0]["data"]
             offer = rows[-1]["data"].get("optional_idea_arguments_to_record_this_observation")
-            seen.append(offer)
-            if case == "focused":
+            if case in ("focused", "hide_after_focus"):
                 assert offer == _record_view(context["active_projects"][0], "desk_view")
+                await post(f"/ui/api/pet/{_ROBOT}/desk/action", {
+                    "action": "set_occluded", "name": "red keys",
+                    "occluded": case == "hide_after_focus",
+                })
+            else:
+                assert not offer and "record_for_project" not in rows[-1]
+            seen.append(offer)
+            if offer:
                 return _native_project_calls([offer])
-            assert not offer and "record_for_project" not in rows[-1]
         return _say('{"action":"silence"}')
 
     async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, projects):
