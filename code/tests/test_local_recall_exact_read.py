@@ -350,3 +350,30 @@ async def test_speech_onset_retires_search_before_episode_read(
         else:
             assert OWN_EVENT in _episodes(fresh, seen, search=True)
         assert len(queries) == 1
+
+
+async def test_expanding_a_dream_keeps_it_distinct_from_a_sighting(settings, tokens):
+    _local_settings(settings)
+    robot = settings.robots[0].id
+    operator = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
+    async with AsyncExitStack() as stack:
+        runtime, client = await _open_runtime(stack, settings)
+        for event, kind, text in (
+            ("dream", "fictional_dream", "The silver key became mayor in our game."),
+            (OWN_EVENT, "object", OWN_TEXT),
+        ):
+            assert runtime.memory.remember(
+                robot, event, text, kind=kind, source_robot=robot, witnessed=True,
+            )
+        search = {"op": "search", "scope": "memory", "query": "silver key"}
+        result = await _turn(client, runtime, operator, robot, "find-notes", search)
+        hits = _episodes(*result, search=True)
+        assert set(hits) == {"dream", OWN_EVENT}
+        assert hits["dream"]["witnessed"] is False and hits[OWN_EVENT]["witnessed"] is True
+
+        read = {"op": "read", "event_ids": list(hits)}
+        details = _episodes(*await _turn(client, runtime, operator, robot, "open-notes", read))
+        assert set(details) == set(hits)
+        assert details[OWN_EVENT]["witnessed"] is True
+        assert details["dream"]["kind"] == "fictional_dream"
+        assert details["dream"]["witnessed"] is False
