@@ -375,6 +375,28 @@ class SilentActivityChat:
         return BrainDecision(action="silence", turn_generation=turn_generation)
 
 
+@pytest.mark.parametrize("article", ["", "A "], ids=["bare", "article"])
+async def test_idle_project_preview_ignores_incidental_articles(fleet, tmp_path, article):
+    rid = fleet.robots[0].id
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    due = memory.create_project(rid, "Compare shapes", now=100, reconsider_at=110)
+    for title in ("paper bird", "color chart", "moon map", "plant diary", "puzzle"):
+        memory.create_project(rid, article + title, now=120)
+    chat = SilentActivityChat()
+    pet = PetController(
+        fleet, {}, Conversation(fleet, chat, SimulatedSpeaker(), memory=memory), memory, KeyScene(),
+    )
+    pet.states[rid].enabled = True
+    try:
+        await pet._reconsider_activity()
+        await asyncio.wait_for(pet._speech_tasks[rid], timeout=3)
+        prompt, = chat.prompts
+        assert prompt["event"] is None
+        assert due.id in [p["id"] for p in prompt["active_projects"]]
+    finally:
+        await pet.close()
+
+
 async def test_activity_scheduler_reevaluates_idle_scene_without_fake_perception(
     fleet, tmp_path,
 ):
