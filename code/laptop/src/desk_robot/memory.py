@@ -4913,6 +4913,16 @@ class MemoryStore:
             )
         return habits
 
+    def feedback_source_event(self, robot_id: str, value: dict[str, object]) -> str | None:
+        """Resolve a current outcome rating without using its truncated display ID."""
+        with self._connect(robot_id) as db:
+            row = db.execute(
+                """SELECT source_event_id, value_json FROM learned_habits
+                   WHERE robot_id=? AND key='feedback_signal' AND source_outcome_id IS NOT NULL""",
+                (robot_id,),
+            ).fetchone()
+        return row[0] if row and json.loads(row[1]) == value else None
+
     def reset_habits(self, robot_id: str) -> int:
         """Delete learned habits for robot_id without touching character or preferences."""
         self._require_robot(robot_id)

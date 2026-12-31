@@ -1341,7 +1341,7 @@ def test_reopened_planner_retracts_dependent_proposals_only(tmp_path, action, co
     else:
         store.update_project(_ROBOT, game.id, changed.revision, last_verified_step="New rules")
     host = SimpleNamespace(memory=MemoryStore(tmp_path, [_ROBOT]))
-    restored, = _load_local_active_projects(host, _ROBOT, query_text="")
+    restored, = _load_local_active_projects(host, _ROBOT, query_text="", habits=())
     assert restored["revision"] == changed.revision + 1
     assert (restored["title"], restored["summary"], restored["next_experiment"]) == (
         "Guess", "Keep score", "Why red?" if combined and action == "replace" else "Round two",
@@ -2254,6 +2254,53 @@ async def test_no_owner_week_separates_private_work_and_speech(tmp_path, monkeyp
     assert report["empty_days"] == [6]
     assert report["quiet_after_tools_days"] == ([2, 3, 15] if lab else [2, 3])
     assert report["empty_after_tools_days"] == [5]
+
+
+@pytest.mark.parametrize("change", ["none", "timing", "reset", "pause", "manual", "forget"])
+async def test_reopened_initiative_links_feedback_to_the_original_project_turn(
+    tmp_path, monkeypatch, change,
+):
+    token, _ = _set_env_tokens(monkeypatch)
+    prompts = []
+
+    def model(request):
+        prompts.append(_activity_prompt(request))
+        return _say('{"action":"silence"}')
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, _):
+        memory = rt.memory
+        event = "a" * 64 + "rated"
+        rated = memory.create_project(_ROBOT, "Riddles", source_event_id=event)
+        other = memory.create_project(_ROBOT, "Patterns", source_event_id=event[:64])
+        memory.record_outcome(
+            _ROBOT, event_id=event, cue="game", chosen_action="speak", outcome="spoken_confirmed",
+        )
+        text = "Bad time" if change == "timing" else "I don't like that game."
+        await post(f"{_API}/feedback", {"event_id": event, "feedback": text})
+        if change == "reset":
+            await post(f"{_API}/habits/reset", {})
+        elif change == "pause":
+            memory.update_project(_ROBOT, rated.id, rated.revision, state="paused")
+        elif change == "manual":
+            memory.set_habit(
+                _ROBOT, "feedback_signal", {"signal": "negative", "event_id": event},
+                source="operator_feedback",
+            )
+        elif change == "forget":
+            await post(f"{_API}/forget", {"event_ids": [event]})
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, _):
+        await _opportunity(rt)
+        projects = {p["id"]: p for p in prompts[0]["active_projects"]}
+        assert "origin_turn_feedback" not in projects[other.id]
+        if change in ("pause", "forget"):
+            assert rated.id not in projects
+        elif change == "none":
+            assert projects[rated.id]["origin_turn_feedback"] == "negative"
+        elif change == "timing":
+            assert projects[rated.id]["origin_turn_feedback"] == "timing_negative"
+        else:
+            assert "origin_turn_feedback" not in projects[rated.id]
 
 
 @pytest.mark.parametrize("ending", [

@@ -471,6 +471,7 @@ class _TurnEvidence:
 
 def _load_local_active_projects(
     host: Any, robot_id: str, *, query_text: str,
+    habits: tuple[dict[str, object], ...],
     planning: _TurnEvidence | None = None,
 ) -> list[dict[str, object]]:
     memory = getattr(host, "memory", None)
@@ -496,6 +497,10 @@ def _load_local_active_projects(
         return -len(words & terms), not due, -project.updated_at
 
     projects.sort(key=rank)
+    feedback = next((h["value"] for h in habits if h["key"] == "feedback_signal"), None)
+    rated_event = None
+    if projects and isinstance(feedback, dict):
+        rated_event = memory.feedback_source_event(robot_id, feedback)
     if planning is not None:
         planning.observation_sources.update(
             p.observation_event_id for p in projects[:5] if p.observation_event_id
@@ -513,6 +518,8 @@ def _load_local_active_projects(
             "evidence_source": p.evidence_source,
             "state": p.state,
             "reconsider_at": p.reconsider_at,
+            **({"origin_turn_feedback": feedback["signal"]}
+               if feedback and rated_event and p.source_event_id == rated_event else {}),
             **({"observation": {
                 "label": p.observed_label, "source": p.observation_source,
                 "observed_at": p.observed_at, "historical_not_current": True,
@@ -733,7 +740,7 @@ def build_working_context(
             if ideas:
                 raw["ideas"] = ideas
             projects = _load_local_active_projects(
-                host, robot_id, query_text=query_text, planning=planning,
+                host, robot_id, query_text=query_text, habits=habits, planning=planning,
             )
             if projects:
                 raw["active_projects"] = projects
