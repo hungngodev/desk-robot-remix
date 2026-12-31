@@ -18,7 +18,7 @@ from desk_robot.brain_arbiter import PRIORITY_INITIATIVE
 from desk_robot.mac_voice import MacVoice, _device_session, build_helper
 from test_memory_tombstone_budget import read_fence
 from test_phase2_virtual_pet import _hold_permission_writer, _wait_for_permission_writes
-from test_phase7_virtual_sessions import _make_settings, _open_app, _set_env_tokens
+from test_phase7_virtual_sessions import _csrf_from_ui, _make_settings, _open_app, _set_env_tokens
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="requires Apple audio frameworks")
@@ -746,12 +746,25 @@ print(json.dumps(dict(event='mic', epoch=grant['epoch'], status='listening')), f
 print(json.dumps(dict(event='onset', epoch=grant['epoch'], phrase=1)), flush=True)
 sys.stdin.read()
 """
-    async with app.router.lifespan_context(app):
-        rt = app.state.runtime
+    prompts = []
+    answer = "How about Moon Garden?"
+
+    async def planner(request):
+        messages = json.loads(request.content)["messages"]
+        prompts.append(json.loads(messages[-1]["content"]))
+        return httpx.Response(200, json={"message": {"content": answer}})
+
+    async with (
+        _open_app(app) as (rt, client),
+        httpx.AsyncClient(transport=httpx.MockTransport(planner), trust_env=False) as provider,
+    ):
+        rt.conversation.chat.client = provider
+        _silent_clip(rt.conversation.speaker, monkeypatch)
 
         async def failed(_):
             raise TimeoutError
 
+        finish_interruption = rt.pet.finish_interruption
         monkeypatch.setattr(rt.pet, "finish_interruption", failed)
         proc = await asyncio.create_subprocess_exec(
             sys.executable, "-c", helper,
@@ -762,7 +775,24 @@ sys.stdin.read()
             assert rt.mac_mic == "unavailable"
             assert rt.virtual_media.mic_changed is None
             assert rt.coordinator.voice_blocks_motion() is None
-            assert rt.pet.turn_states["robot-01"].try_advance(priority=3) is not None
+            assert rt.conversation.speaker.output is None
+
+        monkeypatch.setattr(rt.pet, "finish_interruption", finish_interruption)
+        page = await client.get("/ui")
+        headers = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui(page.text)}
+        question = "Suggest a name for my puzzle."
+        for text in (question, "Why that name?"):
+            response = await client.post(
+                "/ui/api/pet/robot-01/turn", headers=headers, json={"text": text},
+            )
+            assert response.status_code == 200 and response.json()["text"] == answer
+        assert not rt.conversation.speaker.spoken
+        first, followup = prompts
+        assert first["text"] == question and followup["text"] == "Why that name?"
+        assert followup["prior_dialogue"] == [
+            {"role": "user", "content": question},
+            {"role": "assistant", "content": answer},
+        ]
 
 
 @pytest.mark.parametrize(("command", "partial"), [
