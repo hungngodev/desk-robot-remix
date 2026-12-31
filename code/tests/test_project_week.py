@@ -2573,6 +2573,50 @@ async def test_autonomous_project_week(tmp_path, monkeypatch, origin):
     assert "too easy" in game["last_verified_step"]
 
 
+@pytest.mark.parametrize("unavailable", [False, True])
+async def test_first_project_outcome_includes_sibling_recall(tmp_path, monkeypatch, unavailable):
+    import sqlite3
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    queries = []
+
+    def model(request):
+        if _activity_prompt(request).get("tool_results"):
+            return _say('{"action":"silence"}')
+        return httpx.Response(200, json={"message": {"content": "", "tool_calls": [
+            {"id": "find", "function": {"name": "recall", "arguments": {
+                "op": "search", "scope": "memory", "query": "lamp",
+            }}},
+            {"id": "save", "function": {"name": "idea", "arguments": {
+                "op": "promote_project", "title": "Kites",
+            }}},
+        ]}})
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
+        search = rt.memory.search
+
+        def lookup(robot_id, query, **kwargs):
+            queries.append(query)
+            if unavailable:
+                raise sqlite3.OperationalError("Search unavailable")
+            return search(robot_id, query, **kwargs)
+
+        monkeypatch.setattr(rt.memory, "search", lookup)
+        state = await _opportunity(rt)
+        assert queries == ["lamp"]
+        assert not rt.conversation.speaker.spoken
+        saved, = await projects()
+        assert saved["title"] == "Kites" and saved["revision"] == 1
+        decision = state.last_activity_decision
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
+        assert await projects() == [saved]
+        outcome, = rt.memory.list_outcomes(_ROBOT)
+        expected = "tool_partial" if unavailable else "tool_only"
+        assert (decision, outcome.outcome) == (expected, expected)
+
+
 @pytest.mark.parametrize("mixed", [False, True])
 @pytest.mark.parametrize("draft", [False, True])
 async def test_quiet_project_refusals_survive_restart(tmp_path, monkeypatch, mixed, draft):
