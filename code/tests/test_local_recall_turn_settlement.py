@@ -19,13 +19,13 @@ _REPORT = "The violin is in the cedar cabinet."
 _QUESTION = "Do you remember my violin?"
 
 
-def _prepare(settings, speaker, *, peer_report=False):
+def _prepare(settings, speaker, *, peer_report=False, report=_REPORT):
     settings.model_endpoint_url = "https://inert-model.invalid"
     settings.robots[0].device_id = "synthetic-head"
     robot = settings.robots[0].id
     memory = MemoryStore(settings.memory_dir, [r.id for r in settings.robots])
     assert memory.remember(
-        robot, "offline-violin", _REPORT, kind="user_fact",
+        robot, "offline-violin", report, kind="user_fact",
         source_robot=settings.robots[1].id if peer_report else robot,
         witnessed=not peer_report,
     )
@@ -234,6 +234,24 @@ async def test_evaluate_only_recall_does_not_speak_or_reserve_event(settings):
         assert actual.action == "speak" and _REPORT in actual.text
         assert speaker.spoken == [(turn.robot_id, actual.text)]
         assert not contexts
+    finally:
+        await pet.close()
+
+
+@pytest.mark.parametrize("detail", [
+    "",
+    "I checked the spare strings by the hallway window, put the folded cloth away, "
+    "closed the cabinet, and went back to the music room for the case. ",
+], ids=["short", "late-correction"])
+async def test_local_recall_keeps_the_corrected_location(settings, detail):
+    report = f"The violin was in the cedar cabinet. {detail}Correction: it is now in the study."
+    speaker = SimulatedSpeaker(confirm_playback=True)
+    pet, turn, contexts = _prepare(settings, speaker, report=report)
+    try:
+        reply = await pet.run_brain_turn(turn.robot_id, turn)
+        assert not contexts
+        assert speaker.spoken == [(turn.robot_id, reply.text)]
+        assert "study" in reply.text.casefold()
     finally:
         await pet.close()
 
