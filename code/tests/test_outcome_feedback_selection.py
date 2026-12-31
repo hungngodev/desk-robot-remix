@@ -82,6 +82,11 @@ async def test_actual_interruption_can_be_annotated_without_learning(feedback_ap
     (True, "Rất hữu ích.", "positive"), (False, "Không hữu ích.", "negative"),
     (True, "Tôi chưa có ý kiến.", None), (True, "Cái này hay xảy ra.", None),
     (False, "Hữu ích không?", None), (True, "Không hay lắm.", "negative"),
+    (False, "Bad time.", "timing_negative"), (True, "Not now", "timing_negative"),
+    (True, "I don't like this timing", "timing_negative"), (False, "I liked it less", "negative"),
+    (False, "Not a bad time.", None), (True, "I did not like the joke.", "negative"),
+    (True, "I don’t like that game.", "negative"), (False, "I liked that idea.", "positive"),
+    (True, "I don't like when you interrupt", None), (False, "Would I like it?", None),
 ])
 async def test_completed_simulated_reply_preserves_feedback_learning(
     feedback_app, select_outcome, feedback, signal,
@@ -89,8 +94,11 @@ async def test_completed_simulated_reply_preserves_feedback_learning(
     app, auth = feedback_app
     event_id = "completed-turn"
 
+    prompts = []
+
     class Planner:
         async def decide(self, context, tools, *, turn_generation=0):
+            prompts.append(context)
             return BrainDecision(
                 action="speak", text="I can help with that.", turn_generation=turn_generation,
             )
@@ -114,6 +122,14 @@ async def test_completed_simulated_reply_preserves_feedback_learning(
         assert rt.memory.get_outcome(_RID, row.id).feedback == feedback
         expected = {"signal": signal, "event_id": event_id} if signal else None
         assert _signal(rt.memory) == expected
+
+        followup = await client.post(
+            f"{_PET}/turn", headers=auth, json={"text": "Any ideas?", "event_id": "followup"},
+        )
+        assert followup.status_code == 200 and len(prompts) == 2
+        habits = prompts[-1].get("habits", ())
+        learned = [h["value"] for h in habits if h["key"] == "feedback_signal"]
+        assert learned == ([expected] if expected else [])
 
 
 async def test_feedback_requires_selected_effect_but_keeps_operator_annotation(feedback_app):
@@ -167,6 +183,7 @@ async def test_feedback_requires_selected_effect_but_keeps_operator_annotation(f
     ("Great suggestion, wrong moment", "positive"),
     ("Helpful, but badly timed", "positive"), ("Not helpful, bad timing", "negative"),
     ("Hay lắm, nhưng sai thời điểm.", "positive"),
+    ("I like it, but not now.", "positive"), ("I didn't like this, bad time.", "negative"),
     ("Helpful, nhưng không đúng lúc.", "positive"),
     ("Không hữu ích, bad timing.", "negative"), ("Sai thời điểm.", None),
 ])

@@ -172,8 +172,13 @@ _FEEDBACK_NEGATED_POS_RE = re.compile(
 _FEEDBACK_TIMING_NEG_RE = re.compile(
     r"\b(?:badly timed|bad timing|wrong (?:time|moment)|terrible timing|poor timing|"
     r"busy right now|not right now|wait until|too early|too late|interrupted|"
-    r"sai thời điểm|không đúng lúc)\b",
+    r"sai thời điểm|không đúng lúc)\b"
+    r"|(?:^|[,;.!]|\bbut)\s*(?:bad time|not now)(?=\s*(?:[,;.!]|$))",
     re.I,
+)
+_FEEDBACK_PREFERENCE = re.compile(
+    r"i\s+(?P<negative>do not |did not |don'?t |didn'?t )?liked?\s+"
+    r"(?:it|(?:this|that|these|those|the)(?:\s+(?P<subject>[\w-]+))?)[,.!\s]*"
 )
 # Require an explicit assessment. "Hay" alone also means "often" or "or".
 _FEEDBACK_VI_RATING = re.compile(
@@ -205,11 +210,18 @@ def _classify_feedback_signal(feedback: str) -> dict[str, str]:
     lowered = unicodedata.normalize("NFC", feedback).casefold().replace("\u2019", "'")
     if _FEEDBACK_STOP_RE.search(lowered):
         return {"signal": "stop"}
+    lowered = re.sub(r"\bnot (?:a )?bad (?:time|timing|moment)\b", " ", lowered)
     words, timing = _FEEDBACK_TIMING_NEG_RE.subn(" ", lowered)
+    opinion = words.strip()
     words, negated = _FEEDBACK_NEGATED_POS_RE.subn(" ", words)
     positive = _FEEDBACK_POS_RE.search(words) is not None
     negative = bool(negated or _FEEDBACK_NEG_RE.search(words))
-    if rating := _FEEDBACK_VI_RATING.fullmatch(words.strip()):
+    if preference := _FEEDBACK_PREFERENCE.fullmatch(opinion):
+        if preference["subject"] in {"time", "timing", "moment"}:
+            return {"signal": "timing_negative"} if preference["negative"] else {}
+        negative = negative or bool(preference["negative"])
+        positive = positive or not preference["negative"]
+    elif rating := _FEEDBACK_VI_RATING.fullmatch(opinion):
         negative = bool(rating["negative"])
         positive = not negative
     topic = None if positive == negative else ("positive" if positive else "negative")
