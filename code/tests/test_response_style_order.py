@@ -216,6 +216,7 @@ async def test_response_style_explicit_order_and_native_commit_failure(
                 "admitted"
             ]
             clip_a = await asyncio.wait_for(clips.get(), 4)
+            observation = rt.pet._speech_tasks[rid]
             a_id = speaker.last_playback_receipt_for(rid).utterance_id
             assert not speaker.last_playback_confirmed_for(rid, utterance_id=a_id)
             overlap = case.startswith("manual_acquired_")
@@ -366,9 +367,7 @@ conn.rollback();conn.close();print("released",flush=True)
                 assert (await reader.stdout.readline()).strip() == b"released"
                 assert await reader.wait() == 0
             release.set()
-            async with asyncio.timeout(4):
-                while rt.pet._speech_task is not None and not rt.pet._speech_task.done():
-                    await asyncio.sleep(0.01)
+            await asyncio.wait_for(asyncio.shield(observation), 4)
             (a_row,) = [
                 row for row in memory.list_outcomes(rid) if row.cue.startswith("observation:")
             ]
