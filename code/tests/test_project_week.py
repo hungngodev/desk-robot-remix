@@ -852,7 +852,8 @@ async def test_game_uses_only_a_unique_past_sighting_after_restart(
                         assert prior["id"] == saved["id"] and prior["revision"] == saved["revision"]
                         if expected:
                             past = prior["observation"]
-                            assert past["historical_not_current"] and past["source"] == "virtual_desk"
+                            assert past["historical_not_current"]
+                            assert past["source"] == "virtual_desk"
                             assert past["label"] == expected
                             assert past["observed_at"] == saved["observed_at"]
                         else:
