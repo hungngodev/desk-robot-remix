@@ -682,7 +682,8 @@ async def test_pending_restated_location_after_operator_correction(tmp_path, mon
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
     auth = {"Authorization": f"Bearer {token}"}
     old, new = "The lantern is on the east shelf.", "The lantern is on the west shelf."
-    question, repeat = "Where did I leave the lantern?", "Could you repeat that?"
+    question, repeat = "Where did I leave the lantern?", "Which shelf should I check now?"
+    stale = "Check the east shelf."
     later = []
 
     async def planner(context):
@@ -694,13 +695,14 @@ async def test_pending_restated_location_after_operator_correction(tmp_path, mon
             assert old in json.dumps(context["tool_results"])
             return _decision("speak", old)
         if context["text"] == repeat:
+            assert not context.get("active_target") and not context.get("tool_results")
             assert context["prior_dialogue"][-1] == {"role": "assistant", "content": old}
             if correct:
                 edit = await client.patch(
                     f"/v1/pet/{_ROBOT}/memories/lantern-note", headers=auth, json={"summary": new},
                 )
                 assert edit.raise_for_status().json()["corrected"]
-            return _decision("speak", old)
+            return _decision("speak", stale)
         later.append(context.get("prior_dialogue", []))
         return _decision("silence")
 
@@ -714,10 +716,8 @@ async def test_pending_restated_location_after_operator_correction(tmp_path, mon
         (await ask("next", "Thanks.")).raise_for_status()
         assert rt.memory.get_episode(_ROBOT, "lantern-note").summary == (new if correct else old)
         assert len(later) == 1
-        result = answer["text"] == old, audio.count(old), old in json.dumps(later)
-        assert result == (
-            not correct, 1 if correct else 2, not correct,
-        )
+        result = answer["text"] == stale, audio.count(stale), stale in json.dumps(later)
+        assert result == ((False, 0, False) if correct else (True, 1, True))
 
 
 @pytest.mark.parametrize("replay_forgotten", [True, False], ids=["forgotten", "genuine-new"])
