@@ -479,6 +479,7 @@ async def test_timer_reply_fills_only_missing_create_details(settings, arguments
 
 @pytest.mark.parametrize("case", [
     "unconfirmed", "unrelated", "no-call", "unrelated-speech", "implicit", "refused",
+    "complete-no-call", "complete-idea", "complete-timer",
 ])
 async def test_duration_alone_cannot_promise_a_reminder(settings, case):
     rid = settings.robots[0].id
@@ -488,8 +489,10 @@ async def test_duration_alone_cannot_promise_a_reminder(settings, case):
     if case in ("implicit", "refused"):
         claim = "I’ll let you know in five minutes."
     other = "Five minutes sounds like a good break."
-    sequence = [BrainDecision(action="speak", text="How long?")]
-    words = ["Hey Pip, remind me in a bit to stir the tea."]
+    complete = case.startswith("complete-")
+    sequence = [] if complete else [BrainDecision(action="speak", text="How long?")]
+    words = (["Remind me in five minutes to stretch."] if complete
+             else ["Hey Pip, remind me in a bit to stir the tea."])
     if case in ("unrelated", "unrelated-speech"):
         sequence.append(BrainDecision(action="speak", text="The sky is usually blue."))
         words.append("What color is the sky on a clear day?")
@@ -502,7 +505,16 @@ async def test_duration_alone_cannot_promise_a_reminder(settings, case):
         sequence.append(BrainDecision(action="tool", tool_calls=(
             ToolCall("private", "remind", {"op": "create", "bystander_present": True}),
         )))
-    words.append("In five minutes.")
+    if case == "complete-idea":
+        sequence.append(BrainDecision(action="tool", tool_calls=(
+            ToolCall("thought", "idea", {"op": "save", "summary": "Stretch break."}),
+        )))
+    if case == "complete-timer":
+        sequence.append(BrainDecision(action="tool", tool_calls=(
+            ToolCall("timer", "remind", {"trigger_query": "stretch", "message": "Stretch."}),
+        )))
+    if not complete:
+        words.append("In five minutes.")
     sequence.append(BrainDecision(
         action="speak", text=other if case == "unrelated-speech" else claim,
     ))
@@ -519,12 +531,22 @@ async def test_duration_alone_cannot_promise_a_reminder(settings, case):
                 rid, InteractionTurn(rid, gen, "human", text, is_directed=True,
                                      source_event_id=f"turn{i}"), session_valid=lambda: True,
             )
+        if case == "complete-timer":
+            timer, = store.list_standing_intents(rid)
+            assert timer.due_at - timer.created_at == 300
+            assert result.text == claim and speaker.spoken == [(rid, claim)]
+            return
         assert not store.list_standing_intents(rid)
         if case in ("unconfirmed", "unrelated"):
             invalid, denied = result.tool_results
             assert not invalid["ok"] and "trigger_query" in invalid["error"]
             assert denied["data"]["created"] is False
-        if case == "unrelated-speech":
+        if complete:
+            if case == "complete-idea":
+                receipt, = result.tool_results
+                assert receipt["ok"] and receipt["data"]["kind"] == "temporary_idea"
+            assert result.text != claim
+        elif case == "unrelated-speech":
             assert result.text == other
         else:
             assert result.text != claim and "five minutes" in result.text.casefold()
