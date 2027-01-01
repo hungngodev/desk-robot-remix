@@ -44,24 +44,31 @@ int main(int argc, char** argv) {
     return binary
 
 
-@pytest.mark.parametrize(("power_good", "charging", "verified"), [
-    pytest.param(False, False, False, id="unpowered"),
-    pytest.param(True, True, False, id="normal-signal"),
-    pytest.param(False, True, False, id="contradictory-pins"),
-    pytest.param(True, True, True, id="invalid-verification"),
+@pytest.mark.parametrize(("power_good", "charging", "verified", "humidity"), [
+    pytest.param(False, False, False, 4555, id="unpowered"),
+    pytest.param(True, True, False, 4555, id="normal-signal"),
+    pytest.param(False, True, False, 4555, id="contradictory-pins"),
+    pytest.param(True, True, True, 4555, id="invalid-verification"),
+    pytest.param(False, True, False, 10001, id="contradictory-invalid-humidity"),
+    pytest.param(True, True, False, 10001, id="normal-invalid-humidity"),
 ])
-def test_head_preserves_raw_dock_fault_for_diagnosis(head_aux, power_good, charging, verified):
+def test_head_preserves_raw_dock_fault_for_diagnosis(
+    head_aux, power_good, charging, verified, humidity,
+):
     frame = payload()
+    frame["climate"].update(valid=True, temp_centi=2150, rh_centi=humidity, seq=8, age_ms=40)
     frame["dock"].update(
         input_good=power_good, charge_indicated=charging, charging_verified=verified,
     )
     wire = dict(frame)
     del wire["robot_id"]  # Added by the head after AUX admission.
     admission = subprocess.check_output([str(head_aux), json.dumps(wire)], text=True, timeout=10)
-    if verified:
+    if verified or humidity > 10000:
         with pytest.raises(ValueError):
             validate_aux(frame, "robot-01")
         assert admission.strip() == "rejected"
     else:
-        assert validate_aux(frame, "robot-01")["dock"] == frame["dock"]
+        accepted = validate_aux(frame, "robot-01")
+        assert accepted["dock"] == frame["dock"]
+        assert accepted["climate"] == frame["climate"]
         assert admission.strip() == "accepted"
