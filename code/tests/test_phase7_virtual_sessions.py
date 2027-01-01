@@ -297,7 +297,11 @@ async def test_s01_bootstrap_restart_single_pet_and_motion_off(tmp_path, monkeyp
         assert list(rt2.coordinator.heads.keys()) == ["robot-01"]
 
 
-async def test_s01_motion_resets_when_missing_services_recover(tmp_path, monkeypatch):
+async def test_s01_motion_resets_when_missing_services_recover(
+    tmp_path, monkeypatch, mock_http_network,
+):
+    from desk_robot.config import load_settings
+
     token, _ = _set_env_tokens(monkeypatch)
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
     auth = {"Authorization": f"Bearer {token}"}
@@ -305,26 +309,44 @@ async def test_s01_motion_resets_when_missing_services_recover(tmp_path, monkeyp
     api, ui = f"/v1/pet/{rid}", f"/ui/api/pet/{rid}"
     character = "Curious about paper puzzles."
 
-    async def boot(online):
-        settings = _make_settings(tmp_path)
-        settings.pet_autostart_enabled = False
+    async def boot(event):
+        online = event == "recovered"
+        settings = load_settings(
+            ROOT / "code/config/virtual-pet.toml",
+            overrides={
+                "memory_dir": tmp_path / "memory", "trials_file": tmp_path / "trials.csv",
+                "pet_autostart_enabled": False,
+            },
+        )
         speaker = SimulatedSpeaker(confirm_playback=True)
         calls = []
 
         def model(request):
+            assert request.url.host == "127.0.0.1" and request.url.port == 11434
             calls.append((request.method, request.url.path))
+            if request.url.path == "/api/status":
+                assert request.method == "GET" and not request.content
+                return httpx.Response(200, json={"cloud": {"disabled": True}})
             if request.url.path == "/api/tags":
                 name = settings.model_name if online else "other-model"
                 return httpx.Response(200, json={"models": [{"name": name}]})
-            assert json.loads(request.content)["model"] == settings.model_name
+            body = json.loads(request.content)
+            assert body["model"] == settings.model_name == "qwen3:8b"
+            prompt, = (m["content"] for m in body["messages"] if m["role"] == "system")
+            if event == "initial":
+                assert "Mèo" not in prompt and "concise answers" not in prompt
+            else:
+                assert "Mèo" in prompt and character in prompt and "concise answers" in prompt
+                assert json.loads(body["messages"][1]["content"])["robot_id"] == rid
             if not online:
                 return httpx.Response(404, json={"error": "Selected model missing"})
             reply = {"action": "speak", "text": "Back online."}
             return httpx.Response(200, json={"message": {"content": json.dumps(reply)}})
 
-        transport = httpx.MockTransport(model)
-        async with httpx.AsyncClient(transport=transport, trust_env=False) as local:
-            rt = await Runtime.create(settings, chat=OllamaChat(settings, local), speaker=speaker)
+        async with mock_http_network(model):
+            rt = await Runtime.create(settings, speaker=speaker)
+            assert isinstance(rt.conversation.chat, OllamaChat)
+            assert rt.conversation.chat.client is rt.client
             async with _open_app(create_app(settings, runtime=rt)) as (_, client):
                 page = (await client.get("/ui")).raise_for_status()
                 csrf = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui(page.text)}
@@ -339,9 +361,11 @@ async def test_s01_motion_resets_when_missing_services_recover(tmp_path, monkeyp
                 assert missing["available"] is False
                 assert await rt.conversation.chat.local_model_available() is online
                 turn = await client.post(api + "/turn", headers=auth, json={
-                    "event_id": "reopen" if online else "initial", "text": "Hello!",
+                    "event_id": event, "text": "Hello!",
                 })
-                assert calls == [("GET", "/api/tags"), ("POST", "/api/chat")]
+                assert calls == [
+                    ("GET", "/api/tags"), ("GET", "/api/status"), ("POST", "/api/chat"),
+                ]
                 if online:
                     assert turn.raise_for_status().json()["text"] == "Back online."
                     assert speaker.spoken == [(rid, "Back online.")]
@@ -351,6 +375,7 @@ async def test_s01_motion_resets_when_missing_services_recover(tmp_path, monkeyp
                     assert turn.status_code == 503 and not speaker.spoken
                     assert speaker.last_playback_receipt_for(rid) is None
                     assert turn.json() == {"detail": "Model backend unavailable"}
+                if event == "initial":
                     saved = await client.post(api + "/behavior", headers=auth, json={
                         "expected_revision": 0, "name": "Mèo", "character": character,
                         "preferences": ["concise answers"],
@@ -360,15 +385,21 @@ async def test_s01_motion_resets_when_missing_services_recover(tmp_path, monkeyp
                                               json={"motion_enabled": True})
                     assert grant.raise_for_status().json()["motion_enabled"]
                     assert settings.robot(rid).motion_enabled
-                profile = await client.get(api + "/profile", headers=auth)
-                assert profile.raise_for_status().json()["character"] == character
+                profile = (await client.get(api + "/profile", headers=auth)).raise_for_status()
+                stored = profile.json()
+                assert stored["robot_id"] == rid and stored["character"] == character
+                assert stored["preferences"] == ["concise answers"]
                 pets = (await client.get("/v1/pets", headers=auth)).raise_for_status()
                 pet, = pets.json()["pets"]
                 assert (pet["name"], pet["revision"], pet["preferences_count"]) == ("Mèo", 1, 1)
-                assert not rt.coordinator.has_motion_authority(rid)
+                assert not rt.coordinator.jobs and not rt.coordinator.has_motion_authority(rid)
+                world = rt.coordinator.heads[rid].world
+                assert not world.armed and not any(world.motor)
+            assert rt.client.is_closed
 
-    await boot(False)
-    await boot(True)
+    await boot("initial")
+    await boot("still-offline")
+    await boot("recovered")
 
 
 # --- S02: Conversation barge-in correction & stale lookup discard ---
