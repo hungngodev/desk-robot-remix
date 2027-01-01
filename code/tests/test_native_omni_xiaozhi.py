@@ -12010,6 +12010,67 @@ async def test_native_asr_keeps_grounding_with_the_admitted_read(
     session._reserve_tool_speech.assert_awaited_once()
 
 
+@pytest.mark.parametrize("prefix", ["", "What is your battery level? Never mind. "],
+                         ids=["suffix", "withdrawn"])
+async def test_native_withdrawn_prefix_stays_out_of_planner(
+    native, settings, tokens, monkeypatch, prefix,
+):
+    from unittest.mock import AsyncMock
+
+    import httpx
+    from desk_robot.api import create_app
+
+    module, _ = native
+    session = _fleet_read_session(native, "withdrawal")
+    session._reserve_tool_speech = AsyncMock()
+    session._memory_tools_enabled = False
+    suffix = "Could you tell me whether the object is still there?"
+    settings.mode = "hardware"
+    settings.voice_vision_tools_enabled = True
+    settings.voice_memory_tools_enabled = False
+    propose = AsyncMock(return_value='{"tools":[{"route":"power-status"},{"route":"look"}]}')
+    runtime = SimpleNamespace(
+        conversation=SimpleNamespace(chat=SimpleNamespace(readonly_tool_plan=propose)),
+        multimodal=None, start=AsyncMock(), close=AsyncMock(),
+    )
+    app = create_app(settings, runtime=runtime)
+    calls = []
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1", trust_env=False,
+        headers={"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]},
+    ) as client:
+        async def call(conn, route, payload):
+            calls.append((route, payload))
+            if route == "plan-readonly":
+                reply = await client.post(f"/v1/pet/{session.robot}/plan-readonly", json=payload)
+                return reply.raise_for_status().json()
+            base = {"robot_id": session.robot, "motor_authorized": False, "charging_authorized": False}
+            if route == "power-status":
+                return {**base, "gauge_available": False,
+                        "source": "wroom_aux_fuel_gauge_raw_unqualified"}
+            assert route == "look"
+            return {**base, "answer": "A mug.",
+                    "source": "authenticated_xiao_camera_and_local_vlm"}
+
+        await _patch_plugins_tools(monkeypatch, call)
+        session._asr_item_turns["item"] = (session._input_generation, session._readonly_turn)
+        await session._receive_asr({"item_id": "item", "transcript": prefix + suffix})
+        first = session._readonly_queue.get_nowait()
+        assert first[0] == "plan-readonly"
+        reads = module._TurnReads(voice=session._voice_turn_generation())
+        await session._run_readonly_batch([first], reads=reads)
+        propose.assert_awaited_once()
+        queue = session._readonly_queue
+        children = [queue.get_nowait() for _ in range(queue.qsize())]
+        assert children
+        await session._run_readonly_batch(children, reads=reads)
+
+    assert calls == [("plan-readonly", {"transcript": suffix}), ("look", {"question": suffix})]
+    assert session._tool_question == suffix
+    assert session.native_readonly_tools_completed == 1
+    assert session.native_readonly_tools_dropped == 0
+
+
 async def test_native_asr_keeps_replacement_when_sibling_route_already_queued(native):
     from unittest.mock import AsyncMock
 
