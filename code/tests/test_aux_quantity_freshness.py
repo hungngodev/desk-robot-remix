@@ -3,6 +3,7 @@
 import asyncio
 import json
 import threading
+import time
 import wave
 from io import BytesIO
 
@@ -583,3 +584,68 @@ async def test_mixed_readonly_aux_terminal_wait_keeps_only_current_outward_autho
                     task.cancel()
             await asyncio.gather(owner, pending_clip, return_exceptions=True)
             await voice.close()
+
+
+@pytest.mark.parametrize(("battery", "sketch", "supported"), [
+    (82, None, True), (82, 46, True), (82, 82, False), (46, 46, False),
+])
+async def test_recalled_sketch_and_current_gauge(
+    tmp_path, monkeypatch, battery, sketch, supported,
+):
+    op, _ = _set_env_tokens(monkeypatch)
+    cfg = _make_settings(tmp_path)
+    cfg.pet_autostart_enabled = False
+    cfg.camera_enabled = False
+    question = "What's your current battery level and how far along did I say the sketch was?"
+    note = "The sketch was 46 percent done."
+    reply = f"Battery is at {battery} percent."
+    if sketch is not None:
+        reply += f" You said the sketch was {sketch} percent done."
+    source, when = "sketch-report", time.time() - 3600
+    prompts = []
+
+    async def provider(request):
+        assert request.url.path == "/api/chat"
+        ctx = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        prompts.append(ctx)
+        assert ctx["text"] == question
+        rows = ctx.get("tool_results", [])
+        if not rows:
+            return httpx.Response(200, json={"message": {"content": "", "tool_calls": [
+                {"id": "history", "function": {
+                    "name": "recall", "arguments": {"op": "read", "event_ids": [source]},
+                }},
+                {"id": "live", "function": {
+                    "name": "inspect", "arguments": {"target": "aux_status"},
+                }},
+            ]}})
+        return answer("speak", reply)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(provider), trust_env=False) as model:
+        speaker = SimulatedSpeaker(confirm_playback=True)
+        rt = await Runtime.create(cfg, chat=OllamaChat(cfg, model), speaker=speaker)
+        async with _open_app(create_app(cfg, runtime=rt)) as (_, user):
+            assert rt.memory.remember(
+                RID, source, note, kind="heard_human", source_robot=RID, witnessed=True,
+                observed_at=when,
+            )
+            response = await user.post(
+                API + "/turn", headers={"Authorization": "Bearer " + op},
+                json={"event_id": "compare-sources", "text": question},
+            )
+            result = response.raise_for_status().json()
+            assert len(prompts) == 2 and not result["motor_authorized"]
+            rows = prompts[-1]["tool_results"]
+            assert len(rows) == 2 and all(row["ok"] for row in rows), rows
+            data = {row["name"]: row["data"] for row in rows}
+            episode, = data["recall"]["episodes"]
+            assert episode["event_id"] == source and episode["summary"] == note
+            assert episode["kind"] == "heard_human" and episode["created_at"] == when
+            aux = data["inspect"]
+            assert aux["source"] == "virtual_read_only_aux_status"
+            assert aux["data"]["fuel_gauge"]["soc_centi"] == 8200
+            elapsed = rt.pet._observation_age_s(aux["received_at"], aux["received_continuous_at"])
+            assert elapsed is not None and aux["fuel_age_s"] + elapsed < 0.5
+            assert (result["text"], speaker.spoken) == (
+                (reply, [(RID, reply)]) if supported else ("", [])
+            )
