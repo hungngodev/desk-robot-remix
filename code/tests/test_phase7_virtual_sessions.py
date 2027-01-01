@@ -1697,6 +1697,71 @@ async def test_s12_dock_verification_and_stopped_observation(tmp_path, monkeypat
 # --- S13: Optional sensor fault isolation & reconnect recovery ---
 
 
+async def test_optional_climate_zero_is_not_an_unavailable_reading(tmp_path, monkeypatch):
+    token, _ = _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    receipts = []
+
+    def model(request):
+        context = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        if not context.get("tool_results"):
+            return httpx.Response(200, json={"message": {"content": "", "tool_calls": [{
+                "id": "climate",
+                "function": {"name": "inspect", "arguments": {"target": "aux_status"}},
+            }]}})
+        receipt, = context["tool_results"]
+        receipts.append(receipt)
+        return httpx.Response(200, json={"message": {"content": '{"action":"silence"}'}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as local:
+        runtime = await Runtime.create(
+            settings, chat=OllamaChat(settings, local), speaker=SimulatedSpeaker(),
+        )
+        async with _open_app(create_app(settings, runtime=runtime)) as (rt, client):
+            await client.get("/ui")
+            head = rt.coordinator.heads["robot-01"]
+            read = head.aux_status
+            headers = {"Authorization": f"Bearer {token}"}
+
+            async def sample():
+                packet = await read()
+                climate = packet["climate"]
+                climate["temp_centi"] = 0
+                if case == "no-clock":
+                    del climate["age_ms"]
+                if case == "stale":
+                    climate.update(valid=False, age_ms=1000)
+                return packet
+
+            for case in ("zero", "no-clock", "stale", "absent", "recovered"):
+                monkeypatch.setattr(head, "aux_status", None if case == "absent" else sample)
+                raw = await client.get("/v1/robots/robot-01/aux", headers=headers)
+                assert raw.status_code == 200
+                state = await client.get("/ui/api/pet/robot-01/state")
+                assert state.status_code == 200 and not state.json()["motion_enabled"]
+                response = await client.post("/v1/pet/robot-01/turn", headers=headers, json={
+                    "event_id": case, "text": "What is the temperature?",
+                })
+                assert response.status_code == 200
+                receipt, = response.json()["tool_results"]
+                seen = receipts.pop()
+                assert not receipts and seen["name"] == receipt["name"] == "inspect"
+                assert seen["ok"] == receipt["ok"] and seen["data"] == receipt["data"]
+                if case == "absent":
+                    assert raw.json()["available"] is False
+                    assert not receipt["ok"] and not receipt["data"]
+                    continue
+                assert raw.json()["climate"]["temp_centi"] == 0
+                assert receipt["ok"]
+                values = receipt["data"]["data"]
+                assert "proximity" in values
+                if case in ("zero", "recovered"):
+                    assert values["sht41"] == {"temp_centi": 0, "rh_centi": 4400}
+                else:
+                    assert "sht41" not in values
+
+
 async def test_s13_optional_input_fault_isolation_and_reconnect():
     world = VirtualDeskWorld()
     head = VirtualDeskHead("robot-01", world)
