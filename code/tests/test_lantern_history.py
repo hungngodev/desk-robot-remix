@@ -5,18 +5,25 @@ import time
 import pytest
 from desk_robot.memory import MemoryStore
 
+WEST = "The brass lantern was on the west shelf."
+INSIDE = "The brass lantern was in the cedar cabinet."
+ATOP = "The brass lantern was on the cedar cabinet."
+
 
 @pytest.mark.parametrize("budget", [2, 3])
 @pytest.mark.parametrize(
-    ("earlier", "repeat"),
+    ("earlier", "recent", "repeat"),
     [
-        ("The brass lantern was on the east shelf.", False),
-        ("On the east shelf was the brass lantern.", False),
-        ("The brass lantern was on the west shelf.", True),
+        ("The brass lantern was on the east shelf.", WEST, False),
+        ("On the east shelf was the brass lantern.", WEST, False),
+        (WEST, WEST, True),
+        (INSIDE, ATOP, False),
+        (ATOP, INSIDE, False),
+        (INSIDE, INSIDE, True),
     ],
-    ids=["changed-shelf", "different-wording", "repeat"],
+    ids=["changed-shelf", "different-wording", "repeat", "in-on", "on-in", "same-cabinet"],
 )
-def test_lantern_location_history(tmp_path, earlier, repeat, budget):
+def test_lantern_location_history(tmp_path, earlier, recent, repeat, budget):
     now = time.time()
     query = "Where was the brass lantern before and where is it now?"
 
@@ -25,7 +32,7 @@ def test_lantern_location_history(tmp_path, earlier, repeat, budget):
         store = MemoryStore(tmp_path / str(limit), ["robot-01"])
         notes = (
             ("earlier", earlier, 3600),
-            ("recent", "The brass lantern was on the west shelf.", 60),
+            ("recent", recent, 60),
             ("bulb", "The lantern needs a new bulb.", 86400),
             ("price", "A lantern costs twelve dollars.", 172800),
         )
