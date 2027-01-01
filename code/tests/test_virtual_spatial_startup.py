@@ -547,7 +547,8 @@ async def test_spatial_recall_preserves_survey_coordinates(tmp_path, clock):
 
 
 @pytest.mark.parametrize("quiet", [False, True])
-async def test_curiosity_approach_respects_timed_silence(tmp_path, quiet):
+async def test_curiosity_approach_respects_timed_silence(tmp_path, quiet, monkeypatch, clock):
+    monkeypatch.setattr(controller, "asyncio", _advance_drive(clock))
     rt = await launch(tmp_path, "desk")
     prompts = []
 
@@ -575,11 +576,29 @@ async def test_curiosity_approach_respects_timed_silence(tmp_path, quiet):
             assert not prompts
         assert rt.conversation.timed_quiet_active(ROBOT) is quiet
         assert not rt.coordinator.jobs
+        head = rt.coordinator.heads[ROBOT]
+        start = head.world.x_mm, head.world.y_mm
+        offset = len(head.commands)
         question = "How many days are in a week?"
         reply = await ask("calendar", question)
         assert prompts and prompts[0] == question
         dispatched = any(row["data"].get("dispatched") for row in reply.tool_results)
-        assert (dispatched, len(rt.coordinator.jobs)) == (not quiet, int(not quiet))
+        jobs = list(rt.coordinator.jobs.values())
+        for job in jobs:
+            await asyncio.wait_for(rt.coordinator.tasks[job.id], 5)
+        dx, dy = head.world.x_mm - start[0], head.world.y_mm - start[1]
+        drives = [cmd for cmd in head.commands[offset:] if cmd.startswith("drive ")]
+        assert rt.conversation.timed_quiet_active(ROBOT) is quiet
+        assert not any(head.world.motor) and ROBOT not in rt.coordinator.permits
+        if quiet:
+            assert not dispatched and not jobs and not drives and dx == dy == 0, (
+                dispatched, [j.state for j in jobs], len(drives), drives[:1], dx, dy,
+            )
+        else:
+            job, = jobs
+            assert dispatched and job.state == "succeeded", job.error
+            assert job.result["target_observed"] and not job.result["arrived"]
+            assert drives and 10 <= dx < 30
     finally:
         await rt.close()
 
