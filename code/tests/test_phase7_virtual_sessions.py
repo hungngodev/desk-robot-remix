@@ -2089,7 +2089,7 @@ async def test_ui_stop_or_timed_quiet_retires_a_directed_reply(
 
 
 @pytest.mark.parametrize(
-    "stage", ["fresh", "before_take", "after_take", "camera_off", "source_epoch"],
+    "stage", ["fresh", "before_take", "after_take", "camera_off", "source_epoch", "regrant"],
 )
 async def test_ui_direct_look_expires_only_before_clip_handoff(tmp_path, monkeypatch, stage):
     from desk_robot import pet as pet_module
@@ -2116,7 +2116,10 @@ async def test_ui_direct_look_expires_only_before_clip_handoff(tmp_path, monkeyp
     trace = []
     sentence = "Blue keys are visible."
 
-    def model(request):
+    answered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def model(request):
         payload = json.loads(request.content)
         if request.url.path == "/api/chat":
             messages = payload["messages"]
@@ -2129,6 +2132,9 @@ async def test_ui_direct_look_expires_only_before_clip_handoff(tmp_path, monkeyp
             assert messages[-1]["role"] == "tool" and messages[-1]["tool_name"] == "look"
             assert "blue key" in messages[-1]["content"]
             assert messages[-2]["tool_calls"][0]["function"]["arguments"]["focus"] == "blue keys"
+            if stage == "regrant":
+                answered.set()
+                await release.wait()
             return httpx.Response(200, json={"message": {"content": json.dumps({
                 "action": "speak", "text": sentence, "active_target": "blue keys",
             })}})
@@ -2162,6 +2168,30 @@ async def test_ui_direct_look_expires_only_before_clip_handoff(tmp_path, monkeyp
         request = {"text": "What do you see near the blue keys?", "event_id": "keys-in-view"}
         origin = asyncio.create_task(post("/turn", request))
         try:
+            if stage == "regrant":
+                await asyncio.wait_for(answered.wait(), 2)
+                epoch = (await state())["media"]["source_epoch"]
+                for enabled in (False, True):
+                    response = await post("/permissions", {"camera_enabled": enabled})
+                    assert response.status_code == 200
+                    media = (await state())["media"]
+                    assert media["camera_available"] is enabled
+                assert media["source_epoch"] > epoch
+                release.set()
+                reply = await asyncio.wait_for(origin, 2)
+                retry = await asyncio.wait_for(post("/turn", request), 2)
+                for response in (reply, retry):
+                    assert response.status_code == 200
+                    body = response.json()
+                    assert body["action"] == "silence" and not body["text"]
+                    assert not body["tool_results"]
+                assert trace == ["look", "answer"]
+                assert speaker.playback_key(rid) is None
+                assert not any(
+                    m["role"] == "assistant" and m["content"] == sentence
+                    for m in rt.conversation.histories.get(rid, ())
+                )
+                return
             await asyncio.wait_for(synth_ready.wait(), 2)
             prior = await state()
             key = speaker.playback_key(rid)
@@ -2221,6 +2251,7 @@ async def test_ui_direct_look_expires_only_before_clip_handoff(tmp_path, monkeyp
             assert not retry.json()["text"] and not retry.json()["tool_results"]
             assert trace == ["look", "answer", "synthesis"]
         finally:
+            release.set()
             if not origin.done():
                 origin.cancel()
             await asyncio.gather(origin, return_exceptions=True)
