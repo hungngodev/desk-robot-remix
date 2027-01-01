@@ -125,12 +125,26 @@ async def test_pinned_tool_worker_cannot_speak_outside_original_human_turn(
     assert reports
 
 
-@pytest.mark.parametrize("phase", ["turn", "reconnect", "current", "nonrobot"])
-@pytest.mark.parametrize("intent", [None, "continue_chat", "desk_robot_situation"])
+@pytest.mark.parametrize(("intent", "phase"), [
+    (intent, phase)
+    for intent in (None, "continue_chat", "desk_robot_situation")
+    for phase in ("turn", "reconnect", "current", "nonrobot")
+] + [(None, "wake_turn"), (None, "wake_reconnect")])
 async def test_pinned_intent_rechecks_owner_after_slow_detection(
     monkeypatch, phase, intent,
 ):
     detected, resume = asyncio.Event(), asyncio.Event()
+    waking = asyncio.Event()
+    during_wake = phase.startswith("wake_")
+
+    async def wakeup(*_args):
+        if during_wake:
+            waking.set()
+            await resume.wait()
+        else:
+            await asyncio.sleep(0)
+        return False
+
     bridge = ModuleType("desk_robot_bridge")
     bridge.voice_turn_generation = {"head-01": 4}
     bridge.robot_for_device = lambda device: (
@@ -161,7 +175,7 @@ async def test_pinned_intent_rechecks_owner_after_slow_detection(
     namespace = {
         "json": json,
         "check_direct_exit": lambda *args: asyncio.sleep(0, result=False),
-        "checkWakeupWords": lambda *args: asyncio.sleep(0, result=False),
+        "checkWakeupWords": wakeup,
         "remove_punctuation_and_length": lambda text: (None, text),
         "analyze_intent_with_llm": analyze,
         "process_intent_result": handle,
@@ -173,15 +187,17 @@ async def test_pinned_intent_rechecks_owner_after_slow_detection(
     task = asyncio.create_task(namespace["handle_user_intent"](
         conn, "Do you see my key?"
     ))
-    await asyncio.wait_for(detected.wait(), 1)
-    if phase == "reconnect":
+    await asyncio.wait_for((waking if during_wake else detected).wait(), 1)
+    if phase in {"reconnect", "wake_reconnect"}:
         bridge.connections["head-01"] = object()
     elif phase != "current":
         bridge.voice_turn_generation["head-01"] = 5
     conn.sentence_id = "newer"
     resume.set()
     handled = await asyncio.wait_for(task, 1)
-    if phase in {"turn", "reconnect"}:
+    if during_wake:
+        assert not detected.is_set(), "Retired turn started intent classification"
+    if phase in {"turn", "reconnect"} or during_wake:
         assert handled is True and received == []
         assert conn.sentence_id == "newer"
     else:
