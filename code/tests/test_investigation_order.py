@@ -216,3 +216,70 @@ async def test_mixed_read_and_edit_use_only_current_completed_evidence(tmp_path,
         assert not edit["ok"]
         assert edit["project_result"] == "project_observation_unavailable"
         assert saved == game
+
+
+@pytest.mark.parametrize(("case", "outcome"), [
+    ("idle", "silence"), ("seen", "tool_only"), ("abstain", "tool_failed"),
+])
+async def test_quiet_choice_after_visual_investigation(tmp_path, monkeypatch, case, outcome):
+    import base64
+
+    from desk_robot.memory import MemoryStore
+    from test_phase7_virtual_sessions import _make_settings
+    from test_project_brain_tool_outcome import _project_app
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = _make_settings(tmp_path)
+    settings.vision_model = "test-local-vision"
+    prompts = []
+    images = []
+
+    def model(request):
+        body = json.loads(request.content)
+        if body["model"] == settings.vision_model:
+            image, = body["messages"][0]["images"]
+            assert base64.b64decode(image, validate=True).startswith(b"\xff\xd8")
+            images.append(len(image))
+            return _say(json.dumps({
+                "answer": "I see a red key.", "visually_supported": case == "seen",
+                "confidence": 0.9,
+            }))
+        rows = _activity_prompt(request).get("tool_results", [])
+        prompts.append(rows)
+        if case != "idle" and len(prompts) == 1:
+            call = _look_call()
+            call["function"]["arguments"]["focus"] = "red key"
+            return httpx.Response(200, json={"message": {"tool_calls": [call]}})
+        quiet = {"function": {"name": "stay_silent", "arguments": {}}}
+        return httpx.Response(200, json={"message": {"tool_calls": [quiet]}})
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as provider,
+        _project_app(settings, token, provider) as (rt, _, _, projects),
+    ):
+        rt.pet.scene.client = provider
+        state = await _opportunity(rt)
+        assert not rt.conversation.speaker.spoken
+        assert await projects() == []
+        assert state.last_activity_decision == outcome
+        assert state.activity_silences == int(case == "idle")
+        reason = "tool_failed" if case == "abstain" else "model_chose_silence"
+        assert state.last_initiative_suppression == reason
+        if case == "idle":
+            assert prompts == [[]] and not images
+        else:
+            assert len(prompts) == 2 and len(images) == 1
+            row, = prompts[1]
+            assert row["name"] == "look"
+            if case == "seen":
+                assert row["data"]["description"] == "I see a red key."
+                assert row["ok"] and row["data"]["visible_matches"] == ["red key"]
+            else:
+                assert not row["ok"] and row["error"] == "observation_unavailable"
+                assert not row["data"]
+
+    fresh = MemoryStore(tmp_path / "memory", [_ROBOT])
+    rows = fresh.list_outcomes(_ROBOT)
+    assert [r.outcome for r in rows] == ([] if case == "idle" else [outcome])
+    assert all(r.chosen_action == "silence" and r.feedback is None for r in rows)
