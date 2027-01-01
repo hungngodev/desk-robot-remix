@@ -75,9 +75,31 @@ async def _camera_session(fleet, tokens, edit_source, mutation):
             assert rt.memory.get_episode(rid, "book" if edit_source else source) is not None
 
         try:
-            yield rt, rid, description, mutate, target
+            yield rt, rid, description, mutate, target, client
         finally:
             assert comparisons == 1, "a second scene comparison confounded the fixture"
+
+
+@pytest.mark.parametrize("mutation", ["delete", "correct"])
+@pytest.mark.parametrize("edit_source", [False, True], ids=["book", "source"])
+async def test_pet_status_after_camera_episode_edit(fleet, tokens, edit_source, mutation):
+    async with _camera_session(fleet, tokens, edit_source, mutation) as session:
+        _, rid, description, mutate, _, client = session
+
+        async def status():
+            response = await client.get(f"/v1/pet/{rid}")
+            return response.raise_for_status().json()
+
+        before = await status()
+        assert before["last_event"] == description
+        await mutate()
+        after = await status()
+        assert after["observation_events"] == before["observation_events"]
+        current = after["last_event"]
+        if edit_source:
+            assert description not in (current or "")
+        else:
+            assert current == description
 
 
 @pytest.mark.parametrize("mutation", ["delete", "correct"])
@@ -94,7 +116,7 @@ async def test_next_prompt_after_camera_episode_edit(fleet, tokens, edit_source,
         return BrainDecision(action="silence", turn_generation=turn_generation)
 
     async with _camera_session(fleet, tokens, edit_source, mutation) as session:
-        rt, rid, description, mutate, _ = session
+        rt, rid, description, mutate, _, _ = session
         pet = rt.pet
         checkpoint = pet.states[rid].scene_checkpoint
         await mutate()
@@ -125,7 +147,7 @@ async def test_camera_edit_after_project_edit_commits(fleet, tokens, edit_source
 async def _journal_edit(fleet, tokens, edit_source, mutation, *, after_commit):
     offered = []
     async with _camera_session(fleet, tokens, edit_source, mutation) as session:
-        rt, rid, description, mutate, target = session
+        rt, rid, description, mutate, target, _ = session
         project = rt.memory.create_project(rid, "Visitor journal", "Keep a desk sketch")
 
         async def revise(context, available_tools, *, turn_generation=0):
@@ -249,7 +271,7 @@ def test_reopened_owner_words_survive_replaced_sighting(tmp_path, deleted):
 @pytest.mark.parametrize("scope", ["private", "shared"])
 async def test_forget_keeps_fresh_bystander_protection(fleet, tokens, edit_source, scope):
     async with _camera_session(fleet, tokens, edit_source, "delete") as session:
-        rt, rid, _, mutate, _ = session
+        rt, rid, _, mutate, _, _ = session
         checkpoint = rt.pet.states[rid].scene_checkpoint
         speaker = SimulatedSpeaker(confirm_playback=True)
         rt.conversation.speaker = speaker
