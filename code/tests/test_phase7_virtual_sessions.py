@@ -2815,3 +2815,41 @@ async def test_change_virtual_body_retires_pose_turn_audio_and_motion(tmp_path, 
         assert rt.virtual_media.status(rid)["mic_epoch"] > old_mic
         assert not rt.pet._camera_generation_current(rid, old_epoch)
         assert rt.memory.get_project(rid, project.id) is not None
+
+
+@pytest.mark.parametrize("change", ["reset", "swap_body"])
+async def test_fresh_fuel_after_desk_change(tmp_path, monkeypatch, change):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    cfg = _make_settings(tmp_path)
+    cfg.pet_autostart_enabled = False
+    rt = Runtime(cfg, chat=SimulatedChat(), speaker=SimulatedSpeaker())
+    rid = cfg.robots[0].id
+    async with _open_app(create_app(cfg, runtime=rt)) as (_, client):
+        csrf = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui((await client.get("/ui")).text)}
+
+        async def sample(elapsed_ms):
+            head = rt.coordinator.heads[rid]
+            head._clock = None
+            head.world.step(elapsed_ms)
+            response = await client.get(
+                f"/v1/robots/{rid}/aux", headers={"Authorization": f"Bearer {token}"},
+            )
+            raw = response.raise_for_status().json()
+            power = raw["power"]
+            assert power["fuel_valid"] and power["fuel_age_ms"] < 500
+            return raw["force"]["boot_id"], power["fuel_seq"]
+
+        before = await sample(1000)
+        assert before[1] >= 5
+        initial = await rt.pet._proactive_tool_receipt(rid, "aux_status")
+        assert "fuel_gauge" in initial["data"]
+        response = await client.post(
+            f"/ui/api/pet/{rid}/desk/action", headers=csrf, json={"action": change},
+        )
+        response.raise_for_status()
+        # Allow a new conversion even if a scene-only reset keeps the clock.
+        after = await sample(250)
+        assert (before[0] == after[0]) == (change == "reset")
+        fresh = await rt.pet._proactive_tool_receipt(rid, "aux_status")
+        assert "fuel_gauge" in fresh["data"], (before, after, sorted(fresh["data"]))
