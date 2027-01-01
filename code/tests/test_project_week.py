@@ -3544,6 +3544,70 @@ async def test_reopened_initiative_links_feedback_to_the_original_project_turn(
             assert "origin_turn_feedback" not in projects[rated.id]
 
 
+@pytest.mark.parametrize("age", [None, 0, 500], ids=["silent", "fresh", "expired"])
+async def test_private_inspect_filters_fuel_at_source(tmp_path, monkeypatch, age):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    rid, contexts, reads = _ROBOT, [], []
+
+    def model(request):
+        assert request.method == "POST" and request.url.path == "/api/chat"
+        ctx = _activity_prompt(request)
+        contexts.append(ctx)
+        if len(contexts) == 1:
+            assert ctx["role"] == "initiative" and ctx["event"] is None and not ctx["is_directed"]
+            assert "aux_status" in ctx["available_inspect_targets"]
+            tools = json.loads(request.content)["tools"]
+            assert "inspect" in {t["function"]["name"] for t in tools}
+            assert not ctx.get("tool_results") and "fuel_gauge" not in json.dumps(ctx)
+            if age is not None:
+                fn = {"name": "inspect", "arguments": {"target": "aux_status"}}
+                return httpx.Response(200, json={"message": {
+                    "content": "", "tool_calls": [{"id": "fuel-read", "function": fn}],
+                }})
+        return _say('{"action":"silence"}')
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, _):
+        head = rt.coordinator.heads[rid]
+        head._clock = None
+        await post(f"/ui/api/pet/{rid}/desk/action", {
+            "action": "set_fuel", "cell_mv": 3800, "soc_centi": 5500,
+        })
+        head.world.step(250)
+        raw = head.aux_status
+
+        async def sample():
+            assert age is not None
+            packet = await raw()
+            p = packet["power"]
+            assert p["fuel_valid"] and (p["cell_mv"], p["soc_centi"]) == (3800, 5500)
+            reads.append(p["fuel_seq"])
+            p["fuel_age_ms"] = age
+            return packet
+
+        with patch.object(head, "aux_status", sample):
+            state, _, _, _, rows = await _measure_activity(rt, desk=False)
+        assert not rt.conversation.speaker.spoken and not rt.memory.list_projects(rid)
+        assert not rt.coordinator.jobs and not head.world.armed
+        assert state.last_initiative_suppression == "model_chose_silence"
+        if age is None:
+            assert len(contexts) == 1 and not rows and not reads
+            assert state.last_activity_decision == "silence"
+        else:
+            assert len(contexts) == 2 and len(reads) == 1
+            assert state.last_activity_decision == "tool_only"
+            shown, = contexts[1]["tool_results"]
+            acquired, = rows
+            assert acquired["data"]["data"]["sht41"] == shown["data"]["data"]["sht41"]
+            for item in (acquired, shown):
+                assert item["name"] == "inspect" and item["ok"]
+                receipt = item["data"]
+                assert "sht41" in receipt["data"] and not receipt["verified_charging"]
+                gauge = {"cell_mv": 3800, "soc_centi": 5500, "qualified": False}
+                assert receipt["data"].get("fuel_gauge") == (gauge if age == 0 else None)
+                assert ("fuel_age_s" in receipt) == (age == 0)
+
+
 @pytest.mark.parametrize("ending", [
     "speech", "json_speech", "draft", "incomplete", "blank", "silent",
 ])
