@@ -276,10 +276,6 @@ def test_api_spatial_search_navigate_and_target_confirmation(
     """End-to-end API navigate uses SearchViewpoint -> plan_route -> live head steps -> detector verification."""
     settings.memory_dir = tmp_path / "memory"
     settings.trials_file = tmp_path / "trials.jsonl"
-    async def fake_sizes(_frames, *, max_bytes):
-        return ((640, 480),)
-
-    monkeypatch.setattr("desk_robot.controller.validated_camera_sizes", fake_sizes)
 
     app = create_app(settings)
     op = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
@@ -440,7 +436,9 @@ def test_api_spatial_search_navigate_and_target_confirmation(
                 break
             time.sleep(0.05)
 
-        assert job["state"] == "succeeded"
+        assert job["state"] == "succeeded", (
+            observation, job["error"], job["events"], tuple(head.commands), head.frame_seq,
+        )
         expected = {
             "seen": "target_seen_unverified_location",
             "missing": "not_found_after_search",
@@ -480,7 +478,9 @@ def test_api_spatial_search_navigate_and_target_confirmation(
             if job2["state"] in ("succeeded", "failed", "cancelled"):
                 break
             time.sleep(0.05)
-        assert job2["state"] == "succeeded"
+        assert job2["state"] == "succeeded", (
+            "follow-up", job2["error"], job2["events"], tuple(head.commands), head.frame_seq,
+        )
         assert job2["result"]["status"] == "no_current_sighting"
         assert job2["result"]["arrived"] is False
         assert job2["result"]["target_observed"] is False
