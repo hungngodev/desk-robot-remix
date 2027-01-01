@@ -490,3 +490,73 @@ async def test_recall_after_deleting_an_older_location(settings, tokens, query):
             else:
                 assert db.get_episode(rid, "rack") is None and "rack" not in raw
                 assert "amber rack" not in json.dumps(result[1])
+
+
+@pytest.mark.parametrize("remove_old", [False, True])
+async def test_location_support_across_query_wording(
+    settings, tokens, tmp_path, capsys, remove_old,
+):
+    from desk_robot.memory import voice_recall_scope
+    from test_project_week import _copy_store
+
+    _local_settings(settings)
+    settings.pet_autostart_enabled = False
+    settings.fleet_text_sharing_enabled = False
+    rid = settings.robots[0].id
+    auth = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
+    now = time.time()
+    samples = {
+        "old": "The blue bicycle was beside the amber rack.",
+        "current": "The blue bicycle is beside the cedar shelf.",
+    }
+    async with AsyncExitStack() as stack:
+        rt, client = await _open_runtime(stack, settings)
+        for i, (event, summary) in enumerate(samples.items()):
+            assert rt.memory.remember(
+                rid, event, summary, kind="scene", source_robot=rid,
+                witnessed=True, observed_at=now - 1000 + i * 300,
+            )
+        for i in range(180):
+            item = ("blue helmet", "bicycle pump", "bike light")[i % 3]
+            assert rt.memory.remember(
+                rid, f"other-{i}", f"A {item} near drawer {i}.", kind="scene",
+                source_robot=rid, witnessed=True, observed_at=now - 500 + i,
+            )
+        if remove_old:
+            removed = await client.delete(f"/v1/pet/{rid}/memories/old", headers=auth)
+            assert removed.raise_for_status().json()["removed"]
+
+    # Search updates access history. Fork the closed store before each measurement.
+    for label, query in (
+        ("literal", "blue bicycle"), ("alias", "blue bike"), ("disjoint", "azure two-wheeler"),
+    ):
+        assert voice_recall_scope(query) == (None, None, query)
+        ranks = {}
+        for arm in ("candidates", "receipt"):
+            cfg = _copy_store(settings, tmp_path / f"{label}-{arm}")
+            async with AsyncExitStack() as stack:
+                rt, client = await _open_runtime(stack, cfg)
+                assert rt.memory.get_episode(rid, "current").summary == samples["current"]
+                assert (rt.memory.get_episode(rid, "old") is None) == remove_old
+                if arm == "candidates":
+                    hits = rt.memory.search(rid, query, limit=12, own_only=True)
+                    ids = [m.event_id for m in hits]
+                else:
+                    result = await _turn(
+                        client, rt, auth, rid, "check-location",
+                        {"op": "search", "scope": "memory", "query": query},
+                        text=f"Where did you last see the {query}?",
+                    )
+                    shown = _episodes(*result, search=True)
+                    assert len(shown) <= 3
+                    for key in samples.keys() & shown.keys():
+                        assert shown[key]["summary"] == samples[key]
+                    if remove_old:
+                        assert "amber rack" not in json.dumps(result[1])
+                    ids = list(shown)
+                assert not remove_old or "old" not in ids
+                ranks[arm] = [ids.index(k) + 1 if k in ids else None for k in samples]
+        with capsys.disabled():
+            print("D2 old/current ranks", remove_old, label, ranks)
+        if label == "literal":
+            assert all(current for _, current in ranks.values()), ranks
