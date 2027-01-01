@@ -166,3 +166,46 @@ async def _journal_delete(fleet, tokens, delete_source, *, after_commit):
             description, project.revision + 1,
         )
         assert (saved.summary, saved.revision) == expected
+
+
+@pytest.mark.parametrize("deleted", ["blue", "red"])
+def test_reopened_owner_words_survive_replaced_sighting(tmp_path, deleted):
+    from desk_robot.memory import MemoryStore
+    from desk_robot.pet_brain import _load_local_active_projects
+
+    rid = "robot-01"
+    db = MemoryStore(tmp_path, [rid])
+    game = db.create_project(rid, "Guess", "Keep score", next_experiment="Round two")
+    words = "The key was blue"
+    for event, at in (("blue", 100.0), ("red", 200.0)):
+        assert db.remember(
+            rid, event, f"{event} key", kind="object", source_robot=rid,
+            witnessed=True, observed_at=at,
+        )
+    first = db.update_project(
+        rid, game.id, game.revision, summary=words, source_event_id="blue",
+        desk_observation=lambda: ("blue key", 100.0),
+    )
+    assert first.summary == words
+    second = db.update_project(
+        rid, game.id, first.revision, summary="The key was red",
+        next_experiment="Why red?", source_event_id="red",
+        desk_observation=lambda: ("red key", 200.0),
+    )
+    assert second.summary == "The key was red"
+    # Operator edits carry no model turn ID. Reuse the exact words from the old sighting.
+    owner = db.update_project(rid, game.id, second.revision, summary=words)
+    assert owner.observation_event_id == "red" and owner.next_experiment == "Why red?"
+    assert db.forget_episode(rid, deleted)
+
+    fresh = MemoryStore(tmp_path, [rid])
+    assert fresh.get_episode(rid, deleted) is None
+    assert fresh.get_episode(rid, "red" if deleted == "blue" else "blue") is not None
+    row, = _load_local_active_projects(SimpleNamespace(memory=fresh), rid, query_text="", habits=())
+    assert row["summary"] == words and owner.revision == 4
+    assert row["revision"] == owner.revision + int(deleted == "red")
+    if deleted == "blue":
+        assert row["observation"]["label"] == "red key"
+        assert row["next_experiment"] == "Why red?"
+    else:
+        assert "observation" not in row and row["next_experiment"] == "Round two"
