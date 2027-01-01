@@ -1783,19 +1783,26 @@ async def test_touch_reboot_without_zero_recovers_and_rejects_retired_boot(
     class RebootHead:
         def __init__(self):
             # First new-boot sample is already 1; stale boot 10 returns late.
+            # Direct touch remains valid through the optional CAP1188 outage.
             self.rows = [
-                (10, 100, 15, 4),
-                (11, 1, 0, 0),
-                (11, 2, 1, 0),
-                (10, 101, 16, 5),
-                (11, 3, 1, 1),
+                # boot, total, taps, holds, CAP valid, active mask, rising count
+                (10, 100, 15, 4, True, 0, 8),
+                (11, 1, 0, 0, True, 0, 0),
+                (11, 2, 1, 0, False, 0, 0),
+                (10, 101, 16, 5, True, 1, 9),
+                (11, 3, 1, 1, True, 1, 0),  # recover at pad 1, no new contact
+                (11, 3, 1, 1, True, 3, 1),  # pad 2 rises independently
             ]
 
         async def status(self):
-            boot_id, count, taps, holds = self.rows.pop(0)
+            boot_id, count, taps, holds, good, mask, events = self.rows.pop(0)
             return {
                 "imu": {"boot_id": boot_id},
                 "side_ranges": {"boot_id": boot_id},
+                "extras": {
+                    "mask": 0, "bumper": False, "bumps": 0, "reed": False, "reed_count": 0,
+                    "pir": False, "pir_count": 0, "cap_ok": good, "cap": mask, "cap_events": events,
+                },
                 "touch": {
                     "active": False, "count": count,
                     "tap_count": taps, "double_count": 0,
@@ -1814,11 +1821,13 @@ async def test_touch_reboot_without_zero_recovers_and_rejects_retired_boot(
     state.enabled = True
     state.generation = 3
     try:
-        for _ in range(5):
+        observed = ("touch_tap", "touch_hold", "petting_zone")
+        for expected in ((0, 0, 0), (0, 0, 0), (1, 0, 0), (1, 0, 0), (1, 1, 0), (1, 1, 1)):
             await pet._touch_from_body("robot-01", 3)
-        kinds = [entry.kind for entry in memory.recent("robot-01")]
-        assert kinds.count("touch_tap") == 1
-        assert kinds.count("touch_hold") == 1
+            kinds = [entry.kind for entry in memory.recent("robot-01")]
+            assert tuple(kinds.count(k) for k in observed) == expected
+        zone, = [entry for entry in memory.recent("robot-01") if entry.kind == "petting_zone"]
+        assert "pad 2" in zone.summary
         assert pet.status("robot-01")["quiet"]
         assert state.last_touch_count == 3
         assert state.last_touch_boot_id == 11
