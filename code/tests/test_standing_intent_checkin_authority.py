@@ -31,7 +31,7 @@ async def until(predicate, timeout=10):
 @pytest.mark.parametrize("disposition", [
     "target-delete", "linked-forget", "unrelated-delete", "target-delete-after-take",
     "close-before-original-ack", "disconnect-before-checkin",
-    "one-shot-lost", "one-shot-confirmed",
+    "one-shot-lost", "one-shot-confirmed", "late-checkin-ack",
     "close-before-return", "close-after-take", "quiet-before-wav", "tts-failure",
 ])
 async def test_natural_checkin_authority(tmp_path, monkeypatch, disposition):
@@ -111,9 +111,9 @@ async def test_natural_checkin_authority(tmp_path, monkeypatch, disposition):
             response = (await user.get(API + "/reminders")).raise_for_status().json()
             return {row["id"]: row for row in response["reminders"]}
 
-        async def witness():
+        async def witness(description=CUE):
             response = (await user.get(API + "/memories?limit=50")).raise_for_status().json()
-            return next(record for record in response["records"] if record["summary"] == CUE)
+            return next(record for record in response["records"] if record["summary"] == description)
 
         async def ack(voice, clip, played):
             await voice.event({"event": "ended", "id": clip["id"], "played": played})
@@ -335,6 +335,47 @@ async def test_natural_checkin_authority(tmp_path, monkeypatch, disposition):
                         assert target["id"] not in await rows()
                     else:
                         assert (await rows())[target["id"]]["state"] == "canceled"
+
+            elif disposition == "late-checkin-ack":
+                await until(lambda: len(plays(native)) == 2)
+                old = plays(native)[1]
+                await ack(voice, old, False)
+                assert await asyncio.wait_for(checkin_owner, 5) == [target["id"]]
+                speaker = rt.conversation.speaker
+                assert speaker.last_playback_receipt_for(RID).status == "uncertain"
+                assert await add("nearby whistle", REMINDER, REQUEST) == reserved
+                new = await add("nearby whistle", REMINDER, "second-request")
+                assert new["id"] != target["id"] and new["state"] == "armed"
+                await until(lambda: RID not in rt.pet._speech_tasks
+                            and not rt.conversation.session_lock.locked())
+                second = "Another nearby whistle by the window."
+                await post("/sound-event", {"kind": "whistle", "description": second})
+                assert (await witness(second))["event_id"] != source["event_id"]
+                await until(lambda: len(plays(native)) == 3)
+                current = plays(native)[2]
+                assert current["id"] not in {plays(native)[0]["id"], old["id"]}
+                delivery = next(
+                    t for t, tag in rt.pet._owned_task_meta.items()
+                    if tag == (RID, "standing_intent") and not t.done()
+                )
+                claimed = (await rows())[new["id"]]
+                assert claimed["state"] == "claimed" and claimed["attempt_id"] != prior["attempt_id"]
+                receipt = speaker.last_playback_receipt_for(RID)
+                assert receipt.status == "transmitted" and receipt.utterance_id == claimed["attempt_id"]
+                for stale in (old, plays(native)[0]):
+                    await ack(voice, stale, True)
+                    assert speaker.playback_key(RID) == current["id"]
+                    assert speaker.last_playback_receipt_for(RID) == receipt
+                    assert (await rows())[new["id"]] == claimed
+                await ack(voice, current, True)
+                assert await asyncio.wait_for(delivery, 5) == [new["id"]]
+                assert speaker.last_playback_confirmed_for(RID, utterance_id=claimed["attempt_id"])
+                after = await rows()
+                assert after[target["id"]] == reserved and after[unrelated["id"]] == unrelated
+                settled = after[new["id"]]
+                assert settled["state"] == "armed" and settled["attempt_id"] is None
+                assert settled["delivery_count"] == 1 and settled["checkin_count"] == 0
+                assert syntheses == [REMINDER, CHECKIN, REMINDER]
 
             elif disposition == "target-delete-after-take":
                 await until(lambda: len(plays(native)) == 2)
