@@ -95,6 +95,68 @@ def _episodes(response, contexts, *, search=False):
     return {row["event_id"]: row for row in rows}
 
 
+@pytest.mark.parametrize("case", ["unchanged", "private-edit", "shared-edit"])
+async def test_fresh_peer_prompt_after_independent_correction(settings, tokens, case):
+    _local_settings(settings)
+    settings.pet_autostart_enabled = False
+    settings.fleet_text_sharing_enabled = True
+    a, b = (robot.id for robot in settings.robots)
+    auth = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    question = "Can we draw my silver key in the sketchbook?"
+    corrected = "Silver key beside the violet tray"
+    exact = {"op": "read", "event_ids": [PEER_EVENT, OWN_EVENT]}
+    shared = case == "shared-edit"
+    async with AsyncExitStack() as stack:
+        rt, client = await _open_runtime(stack, settings)
+        if shared:
+            await _share_episode(rt, client, auth, a, b)
+        else:
+            for rid, event, text in ((a, PEER_EVENT, PEER_TEXT), (b, OWN_EVENT, OWN_TEXT)):
+                assert rt.memory.remember(
+                    rid, event, text, kind="object", source_robot=rid, witnessed=True,
+                )
+        own = rt.memory.get_episode(b, OWN_EVENT)
+        assert own and not own.operator_edited
+        first, _ = await _turn(client, rt, auth, b, "drawing", text=question)
+        first.raise_for_status()
+        before, prompts = await _turn(client, rt, auth, b, "before", exact)
+        expected = {OWN_EVENT, PEER_EVENT} if shared else {OWN_EVENT}
+        assert set(_episodes(before, prompts)) == expected
+        prior = {"role": "user", "content": question}
+        assert prior in prompts[0]["prior_dialogue"]
+        assert rt.conversation.active is None or rt.conversation.active.done()
+        if case != "unchanged":
+            patch = await client.patch(
+                f"/v1/pet/{a}/memories/{PEER_EVENT}", headers=auth, json={"summary": corrected},
+            )
+            assert patch.raise_for_status().json()["corrected"]
+
+        retained = False
+        for stage in ("live", "reopened"):
+            if stage == "reopened":
+                await stack.aclose()
+                rt, client = await _open_runtime(stack, settings)
+            stored = rt.memory.get_episode(b, OWN_EVENT)
+            assert stored == own and not stored.operator_edited
+            source = rt.memory.get_episode(a, PEER_EVENT)
+            assert source.summary == (PEER_TEXT if case == "unchanged" else corrected)
+            reply, prompts = await _turn(client, rt, auth, b, stage, exact)
+            rows = _episodes(reply, prompts)
+            assert set(rows) == expected
+            assert rows[OWN_EVENT]["summary"] == OWN_TEXT and rows[OWN_EVENT]["witnessed"]
+            assert corrected not in json.dumps(prompts)
+            if shared:
+                assert rows[PEER_EVENT]["summary"] == PEER_TEXT
+                assert rows[PEER_EVENT]["source_robot"] == a and not rows[PEER_EVENT]["witnessed"]
+            else:
+                assert PEER_TEXT not in json.dumps(prompts)
+            if stage == "live":
+                retained = prior in prompts[0].get("prior_dialogue", [])
+        # Check persistence first. Volatile dialogue need not survive a restart.
+        if not shared:
+            assert retained, "Editing A cleared B's independent live question"
+
+
 @pytest.mark.parametrize("reopen", [False, True])
 async def test_explicit_read_respects_current_peer_sharing(settings, tokens, reopen):
     _local_settings(settings)
