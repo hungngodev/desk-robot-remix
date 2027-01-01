@@ -616,6 +616,52 @@ async def test_planner_pose_tracks_camera_source(tmp_path, monkeypatch, clock, s
             assert poses and (poses[0] is True) == anchored
 
 
+async def test_reopen_motion_does_not_restore_unused_pickup_permit(tmp_path, monkeypatch):
+    from desk_robot.api import create_app
+    from test_phase7_virtual_sessions import _csrf_from_ui, _open_app, _set_env_tokens
+
+    operator, tool = _set_env_tokens(monkeypatch)
+    owner = {"Authorization": f"Bearer {operator}"}
+    caller = {"Authorization": f"Bearer {tool}"}
+    path = f"/v1/robots/{ROBOT}"
+    payload = {"target": "key", "color": "red"}
+    for reopened in (False, True):
+        settings = virtual_settings(tmp_path, "desk")
+        settings.chat_backend = settings.speaker_backend = "simulated"
+        monkeypatch.delenv(settings.speech_bridge_token_env, raising=False)
+        async with _open_app(create_app(settings)) as (rt, client):
+            coord = rt.coordinator
+            assert not settings.robot(ROBOT).motion_enabled
+            csrf = _csrf_from_ui((await client.get("/ui")).text)
+            response = await client.post(
+                f"/ui/api/pet/{ROBOT}/permissions",
+                headers={"X-Desk-Robot-UI-CSRF": csrf},
+                json={"camera_enabled": True, "motion_enabled": True},
+            )
+            response.raise_for_status()
+            assert settings.robot(ROBOT).motion_enabled
+            if reopened:
+                head = coord.heads[ROBOT]
+                before = list(head.commands)
+                rejected = await client.post(path + "/pickup", headers=caller, json=payload)
+                assert rejected.status_code == 409, rejected.text
+                assert "Operator permit missing or expired" in rejected.json()["error"]
+                assert not coord.jobs and head.commands == before
+
+            grant = await client.post(path + "/enable", headers=owner)
+            assert grant.raise_for_status().json()["operator_permit"]
+            assert ROBOT in coord.permits
+            if not reopened:
+                continue  # Close with a live, unused grant, not one consumed by a job.
+            try:
+                accepted = await client.post(path + "/pickup", headers=caller, json=payload)
+                assert accepted.status_code == 202, accepted.text
+                assert accepted.json()["id"] in coord.jobs and ROBOT not in coord.permits
+            finally:
+                (await client.post(path + "/stop", headers=owner)).raise_for_status()
+            assert not coord.has_motion_authority(ROBOT)
+
+
 async def test_body_swap_rejects_an_unexpired_query_after_reanchoring(tmp_path, monkeypatch, clock):
     from desk_robot.api import create_app
     from test_phase7_virtual_sessions import _csrf_from_ui, _open_app, _set_env_tokens
