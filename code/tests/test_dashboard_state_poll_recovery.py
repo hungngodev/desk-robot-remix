@@ -561,3 +561,101 @@ async def test_ui_poll_uses_existing_bounded_read_capacity(ui_poll_settings):
             rt.memory.get_effective_behavior = original
         assert not rt.conversation.has_pending_memory_reads()
         assert (await browser.get(ui + "/state")).status_code == 200
+
+
+async def test_shutdown_retires_clip_before_detached_read_and_write(ui_poll_settings):
+    robot = ui_poll_settings.robots[0]
+    previous = None
+    for cycle in range(5):
+        previous = await _shutdown_cycle(ui_poll_settings, robot, cycle, previous)
+
+
+async def _shutdown_cycle(ui_poll_settings, robot, cycle, previous):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    rid = robot.id
+    app = create_app(ui_poll_settings)
+    lifespan = app.router.lifespan_context(app)
+    await lifespan.__aenter__()
+    rt = app.state.runtime
+    speaker, owner = rt.conversation.speaker, rt.memory_admission
+    clip_keys, stops = asyncio.Queue(), []
+    entered, release = threading.Event(), threading.Event()
+    note = f"shutdown-{cycle}"
+    tasks = []
+    close = None
+
+    def persist():
+        entered.set()
+        assert release.wait(5), "Write not released"
+        assert rt.memory.remember(
+            rid, note, "Shutdown probe", kind="heard_human", source_robot=rid, witnessed=True,
+        )
+
+    try:
+        assert not owner.has_pending() and not rt.conversation.has_pending_memory_reads()
+        if previous is not None:
+            assert rt.memory.get_episode(rid, previous[0]) is not None
+        speaker.output = SimpleNamespace(
+            submit=lambda _, key: clip_keys.put_nowait(key), stop=stops.append,
+        )
+        speaker.synthesize = AsyncMock(return_value=b"inert clip")
+        clip = asyncio.create_task(speaker.say(robot, "Synthetic playback"))
+        tasks.append(clip)
+        key = await asyncio.wait_for(clip_keys.get(), 2)
+        assert speaker.take_audio(rid, key, "test-player") == b"inert clip"
+        if previous is not None:
+            assert not speaker.finish_playback(rid, previous[1], "test-player", True)
+        assert speaker.last_playback_receipt_for(rid).status == "transmitted"
+        write = asyncio.create_task(owner.submit_optional(
+            request_id=note, robot_id=rid, source="peer_conversation", kind="heard_human",
+            consent_epoch=0, observed_at=time.monotonic(), write=persist, coalescable=False,
+        ))
+        tasks.append(write)
+        assert await asyncio.to_thread(entered.wait, 2)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://127.0.0.1", trust_env=False,
+        ) as client:
+            (await client.get("/ui")).raise_for_status()
+            with _hold_next_profile_result(rt.memory) as (read_started, release_read, _):
+                try:
+                    poll = asyncio.create_task(client.get(f"/ui/api/pet/{rid}/state"))
+                    tasks.append(poll)
+                    assert await asyncio.to_thread(read_started.wait, 2)
+                    poll.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await poll
+                    draining = asyncio.Event()
+                    drain = rt.conversation.drain_memory_reads
+
+                    async def on_drain():
+                        draining.set()
+                        await drain()
+
+                    rt.conversation.drain_memory_reads = on_drain
+                    close = asyncio.create_task(lifespan.__aexit__(None, None, None))
+                    await asyncio.wait_for(draining.wait(), 2)
+                    assert stops == [key] and not close.done(), cycle
+                    assert rt.conversation.has_pending_memory_reads() and owner.has_pending()
+                    assert not speaker.finish_playback(rid, key, "test-player", True)
+                    await asyncio.wait_for(clip, 2)
+                    assert not speaker.last_playback_receipt_for(rid).confirmed
+                    assert not speaker.spoken and not write.done()
+                finally:
+                    release_read.set()
+        release.set()
+        assert (await asyncio.wait_for(write, 2)).committed
+        await asyncio.wait_for(asyncio.shield(close), 5)
+        assert rt.process_shutdown_confirmed and rt.client.is_closed, cycle
+        assert not owner.has_pending() and not rt.conversation.has_pending_memory_reads(), cycle
+        assert rt.memory.get_episode(rid, note) is not None
+        return note, key
+    finally:
+        release.set()
+        speaker.cancel_local_playback(rid)
+        if close is None:
+            await lifespan.__aexit__(None, None, None)
+        else:
+            await close
+        await asyncio.gather(*tasks, return_exceptions=True)
