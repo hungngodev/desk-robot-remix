@@ -31,11 +31,18 @@ async def until(predicate, timeout=10):
 @pytest.mark.parametrize("disposition", [
     "target-delete", "linked-forget", "unrelated-delete", "target-delete-after-take",
     "close-before-original-ack", "disconnect-before-checkin",
+    "timer-outage-lost", "timer-outage-confirmed",
     "one-shot-lost", "one-shot-confirmed", "late-checkin-ack",
     "close-before-return", "close-after-take", "quiet-before-wav", "tts-failure",
 ])
 async def test_natural_checkin_authority(tmp_path, monkeypatch, disposition):
-    one_shot = disposition in ("one-shot-lost", "one-shot-confirmed")
+    timer = disposition.startswith("timer-outage-")
+    one_shot = timer or disposition.startswith("one-shot-")
+    confirmed = disposition in ("one-shot-confirmed", "timer-outage-confirmed")
+    catalog_ready = not timer
+    catalog = []
+    offline = asyncio.Event()
+    probes = []
     token, _ = _set_env_tokens(monkeypatch)
     cfg = _make_settings(tmp_path)
     cfg = type(cfg).model_validate({
@@ -60,6 +67,14 @@ async def test_natural_checkin_authority(tmp_path, monkeypatch, disposition):
 
     async def provider(request):
         assert request.url.host == "127.0.0.1"
+        if timer and request.url.path == "/api/tags":
+            assert request.method == "GET" and not request.content
+            catalog.append(catalog_ready)
+            if not catalog_ready:
+                probes.append(asyncio.current_task())
+                offline.set()
+                return httpx.Response(503)
+            return httpx.Response(200, json={"models": [{"name": cfg.model_name}]})
         if request.url.path == "/api/chat":
             return httpx.Response(200, json={"message": {"content": '{"action":"silence"}'}})
         assert request.url.path == "/v1/audio/speech"
@@ -129,16 +144,20 @@ async def test_natural_checkin_authority(tmp_path, monkeypatch, disposition):
                 fresh = app.state.runtime
                 assert fresh is not rt and fresh.memory is not rt.memory
                 restored = (await rows())[target["id"]]
-                if disposition == "one-shot-confirmed":
+                if confirmed:
                     assert restored == prior
                 else:
                     assert restored["state"] == "ambiguous" and restored["delivery_count"] == 0
                 assert restored["checkin_count"] == initial_count
                 assert restored["attempt_id"] == prior["attempt_id"]
                 assert (await rows())[unrelated["id"]] == unrelated
-                assert await witness() == source
+                if timer:
+                    for key in ("due_at", "source_event_id", "message", "max_deliveries"):
+                        assert restored[key] == target[key]
+                else:
+                    assert await witness() == source
                 observed = []
-                if initial_count:
+                if initial_count or timer:
                     # Housekeeping starts before eligibility. Observe the spent row at selection.
                     list_intents = fresh.memory.list_standing_intents
                     owner_thread = threading.get_ident()
@@ -147,15 +166,22 @@ async def test_natural_checkin_authority(tmp_path, monkeypatch, disposition):
                         items = list_intents(robot_id, states=states)
                         if (robot_id == RID and states == ("ambiguous",)
                                 and threading.get_ident() == owner_thread and not observed):
-                            observed.append((fresh.pet.states[RID].activity_silences, items))
+                            if not timer or confirmed or any(
+                                row.id == target["id"] and row.checkin_count == 1 for row in items
+                            ):
+                                observed.append((fresh.pet.states[RID].activity_silences, items))
                         return items
 
                     monkeypatch.setattr(fresh.memory, "list_standing_intents", observe)
                 fresh_voice = await start_voice(fresh, fresh_native)
                 try:
                     await until(lambda: RID in fresh.pet._last_housekeeping_at)
-                    if disposition == "one-shot-confirmed":
-                        await until(lambda: fresh.pet.states[RID].activity_silences > 0)
+                    if confirmed:
+                        if timer:
+                            await until(lambda: bool(observed))
+                            assert all(row.id != target["id"] for row in observed[0][1])
+                        else:
+                            await until(lambda: fresh.pet.states[RID].activity_silences > 0)
                         assert not any(
                             tag == (RID, "standing_intent_checkin") and not task.done()
                             for task, tag in fresh.pet._owned_task_meta.items()
@@ -171,23 +197,27 @@ async def test_natural_checkin_authority(tmp_path, monkeypatch, disposition):
                             if tag == (RID, "standing_intent_checkin") and not t.done()
                         )
                         clip = plays(fresh_native)[0]
-                        if disposition in ("close-before-original-ack", "one-shot-lost"):
+                        if disposition == "close-before-original-ack" or one_shot:
                             await ack(fresh_voice, plays(native)[0], True)
                             assert fresh.conversation.speaker.playback_key(RID) == clip["id"]
                         await ack(fresh_voice, clip, True)
                         assert await asyncio.wait_for(check, 5) == [target["id"]]
-                    else:
-                        await until(lambda: (
-                            observed and fresh.pet.states[RID].activity_silences > observed[0][0]
-                            and RID not in fresh.pet._speech_tasks
-                        ))
+                    if initial_count or timer:
+                        if timer:
+                            await until(lambda: bool(observed))
+                        else:
+                            await until(lambda: (
+                                observed
+                                and fresh.pet.states[RID].activity_silences > observed[0][0]
+                                and RID not in fresh.pet._speech_tasks
+                            ))
                         item, = [row for row in observed[0][1] if row.id == target["id"]]
                         assert item.checkin_count == 1 and item.attempt_id == prior["attempt_id"]
                         await until(lambda: all(
                             task.done() or owner[1] != "standing_intent_checkin"
                             for task, owner in fresh.pet._owned_task_meta.items()
                         ))
-                        assert not plays(fresh_native)
+                        assert len(plays(fresh_native)) == int(timer)
                     if disposition == "disconnect-before-checkin":
                         assert syntheses[before_reopen:] == [CHECKIN]
                     else:
@@ -208,7 +238,13 @@ async def test_natural_checkin_authority(tmp_path, monkeypatch, disposition):
         voice = close_task = checkin_owner = None
         exit_started = False
         try:
-            target = await add("nearby whistle", REMINDER, REQUEST, 1 if one_shot else 2)
+            if timer:
+                target = await post("/reminders", {
+                    "trigger_kind": "timer", "trigger_query": "notebook", "due_at": time.time() - 1,
+                    "message": REMINDER, "max_deliveries": 1, "source_event_id": REQUEST,
+                })
+            else:
+                target = await add("nearby whistle", REMINDER, REQUEST, 1 if one_shot else 2)
             unrelated = await add("blue triangle", "Independent reminder.", "other-request")
             original_reserve = rt.memory.reserve_standing_intent_checkin
             actual = {}
@@ -229,8 +265,18 @@ async def test_natural_checkin_authority(tmp_path, monkeypatch, disposition):
             monkeypatch.setattr(rt.memory, "reserve_standing_intent_checkin", hold_native_result)
             started = time.monotonic()
             voice = await start_voice(rt, native)
-            await post("/sound-event", {"kind": "whistle", "description": CUE})
+            if timer:
+                await asyncio.wait_for(offline.wait(), 10)
+                assert await asyncio.wait_for(asyncio.shield(probes[0]), 3) == []
+                assert not any(catalog) and not syntheses and not plays(native)
+                assert (await rows())[target["id"]] == target
+                assert (await rows())[unrelated["id"]] == unrelated
+                catalog_ready = True
+            else:
+                await post("/sound-event", {"kind": "whistle", "description": CUE})
             await until(lambda: len(plays(native)) == 1)
+            if timer:
+                assert catalog[-1]
             assert syntheses == [REMINDER] and plays(native)[0]["pcm"]
             if one_shot or disposition == "close-before-original-ack":
                 claimed = (await rows())[target["id"]]
@@ -238,13 +284,13 @@ async def test_natural_checkin_authority(tmp_path, monkeypatch, disposition):
                 receipt = rt.conversation.speaker.last_playback_receipt_for(RID)
                 assert receipt.status == "transmitted"
                 assert receipt.utterance_id == claimed["attempt_id"]
-                source = await witness()
+                source = None if timer else await witness()
                 delivery = next(
                     t for t, tag in rt.pet._owned_task_meta.items()
                     if tag == (RID, "standing_intent") and not t.done()
                 )
                 prior = claimed
-                if disposition == "one-shot-confirmed":
+                if confirmed:
                     await ack(voice, plays(native)[0], True)
                     assert await asyncio.wait_for(delivery, 5) == [target["id"]]
                     assert rt.conversation.speaker.last_playback_confirmed_for(
@@ -256,7 +302,7 @@ async def test_natural_checkin_authority(tmp_path, monkeypatch, disposition):
                 exit_started = True
                 await asyncio.wait_for(life.__aexit__(None, None, None), 8)
                 assert rt.process_shutdown_confirmed and delivery.done()
-                if disposition != "one-shot-confirmed":
+                if not confirmed:
                     if not delivery.cancelled():
                         assert delivery.result() == []
                     saved = rt.memory.get_standing_intent(target["id"])
