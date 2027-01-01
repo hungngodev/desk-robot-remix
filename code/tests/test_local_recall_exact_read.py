@@ -58,7 +58,7 @@ async def _share_episode(runtime, client, operator, source, recipient):
 
 async def _turn(
     client, runtime, operator, robot, event, arguments=None, before_tool=None,
-    *, text="Check the stored silver key notes.",
+    *, text="Check the stored silver key notes.", answer="",
 ):
     contexts = []
 
@@ -72,6 +72,8 @@ async def _turn(
                 "action": "tool", "text": "", "mood": "none", "active_target": None,
                 "tool_calls": [{"name": "recall", "arguments": arguments}],
             }
+        elif answer:
+            decision = {"action": "speak", "text": answer, "mood": "none", "tool_calls": []}
         else:
             decision = {"action": "silence", "text": "", "mood": "none", "tool_calls": []}
         return httpx.Response(200, json={"message": {"content": json.dumps(decision)}})
@@ -95,8 +97,16 @@ def _episodes(response, contexts, *, search=False):
     return {row["event_id"]: row for row in rows}
 
 
-@pytest.mark.parametrize("case", ["unchanged", "private-edit", "shared-edit"])
-async def test_fresh_peer_prompt_after_independent_correction(settings, tokens, case):
+@pytest.mark.parametrize(("case", "answer"), [
+    pytest.param("unchanged", "", id="unchanged"),
+    pytest.param("private-edit", "", id="private-edit"),
+    pytest.param("shared-edit", "", id="shared-edit"),
+    pytest.param("unchanged", "Let's draw the outline first.", id="answered"),
+    pytest.param("private-edit", "Let's draw the outline first.", id="answered-private-edit"),
+])
+async def test_fresh_peer_prompt_after_independent_correction(settings, tokens, case, answer):
+    from desk_robot.simulator import SimulatedSpeaker
+
     _local_settings(settings)
     settings.pet_autostart_enabled = False
     settings.fleet_text_sharing_enabled = True
@@ -117,13 +127,22 @@ async def test_fresh_peer_prompt_after_independent_correction(settings, tokens, 
                 )
         own = rt.memory.get_episode(b, OWN_EVENT)
         assert own and not own.operator_edited
-        first, _ = await _turn(client, rt, auth, b, "drawing", text=question)
+        if answer:
+            rt.conversation.speaker = SimulatedSpeaker(confirm_playback=True)
+        first, _ = await _turn(client, rt, auth, b, "drawing", text=question, answer=answer)
         first.raise_for_status()
+        prior = [{"role": "user", "content": question}]
+        if answer:
+            assert first.json()["action"] == "speak" and first.json()["text"] == answer
+            speaker = rt.conversation.speaker
+            assert speaker.spoken == [(b, answer)]
+            ack = speaker.last_playback_receipt_for(b)
+            assert ack.robot_id == b and ack.status == "completed" and ack.confirmed
+            prior.append({"role": "assistant", "content": answer})
         before, prompts = await _turn(client, rt, auth, b, "before", exact)
         expected = {OWN_EVENT, PEER_EVENT} if shared else {OWN_EVENT}
         assert set(_episodes(before, prompts)) == expected
-        prior = {"role": "user", "content": question}
-        assert prior in prompts[0]["prior_dialogue"]
+        assert prompts[0]["prior_dialogue"][:len(prior)] == prior
         assert rt.conversation.active is None or rt.conversation.active.done()
         if case != "unchanged":
             patch = await client.patch(
@@ -131,7 +150,7 @@ async def test_fresh_peer_prompt_after_independent_correction(settings, tokens, 
             )
             assert patch.raise_for_status().json()["corrected"]
 
-        retained = False
+        retained = []
         for stage in ("live", "reopened"):
             if stage == "reopened":
                 await stack.aclose()
@@ -151,10 +170,10 @@ async def test_fresh_peer_prompt_after_independent_correction(settings, tokens, 
             else:
                 assert PEER_TEXT not in json.dumps(prompts)
             if stage == "live":
-                retained = prior in prompts[0].get("prior_dialogue", [])
+                retained = prompts[0].get("prior_dialogue", [])[:len(prior)]
         # Check persistence first. Volatile dialogue need not survive a restart.
         if not shared:
-            assert retained, "Editing A cleared B's independent live question"
+            assert retained == prior, "Editing A cleared B's independent live dialogue"
 
 
 @pytest.mark.parametrize("reopen", [False, True])
@@ -531,7 +550,7 @@ async def test_location_support_across_query_wording(
         ("literal", "blue bicycle"), ("alias", "blue bike"), ("disjoint", "azure two-wheeler"),
     ):
         assert voice_recall_scope(query) == (None, None, query)
-        ranks = {}
+        ranks, counts = {}, {}
         for arm in ("candidates", "receipt"):
             cfg = _copy_store(settings, tmp_path / f"{label}-{arm}")
             async with AsyncExitStack() as stack:
@@ -555,8 +574,9 @@ async def test_location_support_across_query_wording(
                         assert "amber rack" not in json.dumps(result[1])
                     ids = list(shown)
                 assert not remove_old or "old" not in ids
+                counts[arm] = len(ids)
                 ranks[arm] = [ids.index(k) + 1 if k in ids else None for k in samples]
         with capsys.disabled():
-            print("D2 old/current ranks", remove_old, label, ranks)
+            print("D2 old/current ranks", remove_old, label, ranks, counts)
         if label == "literal":
             assert all(current for _, current in ranks.values()), ranks
