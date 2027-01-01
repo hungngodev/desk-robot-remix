@@ -670,6 +670,76 @@ async def test_body_swap_rejects_an_unexpired_query_after_reanchoring(tmp_path, 
         assert not any(cmd.startswith("drive ") for cmd in replacement.commands)
 
 
+def _go_plan(request):
+    context = json.loads(json.loads(request.content)["messages"][-1]["content"])
+    if context.get("tool_results"):
+        return httpx.Response(200, json={"message": {"content": '{"action":"silence"}'}})
+    call = {"name": "approach", "arguments": {"target": "red key", "max_steps": 1}}
+    return httpx.Response(200, json={"message": {"tool_calls": [{"function": call}]}})
+
+
+def _advance_drive(clock):
+    class PulseClock:
+        def __getattr__(self, name):
+            return getattr(asyncio, name)
+
+        async def sleep(self, delay):
+            if delay == 0.05:
+                clock.now += delay
+            else:
+                await asyncio.sleep(delay)
+
+    return PulseClock()
+
+
+@pytest.mark.parametrize("case", ["motion-off", "regrant-retry", "regrant-new"])
+async def test_approach_event_after_reopen(tmp_path, monkeypatch, clock, case):
+    from test_phase7_virtual_sessions import _set_env_tokens
+    from test_project_brain_tool_outcome import _project_app
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    monkeypatch.setattr(controller, "asyncio", _advance_drive(clock))
+    question = "Approach the red key."
+    jobs = []
+
+    for reopened in (False, True):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_go_plan)) as client:
+            settings = virtual_settings(tmp_path, "desk")
+            async with _project_app(settings, token, client) as (rt, post, ask, _):
+                head = rt.coordinator.heads[ROBOT]
+                assert not settings.robot(ROBOT).motion_enabled and not rt.coordinator.jobs
+                rt.pet.states[ROBOT].enabled = True
+                clock.now += 0.1
+                grant = not reopened or case != "motion-off"
+                await post(f"/ui/api/pet/{ROBOT}/permissions", {
+                    "camera_enabled": True, "motion_enabled": grant,
+                })
+                if grant:
+                    await rt.pet._touch_from_body(ROBOT, rt.pet.states[ROBOT].generation)
+                    assert rt.spatial.state(ROBOT).grid.anchored
+                event = "another" if reopened and case == "regrant-new" else "original"
+                start = head.world.x_mm
+                reply = await ask(event, question)
+                if rt.coordinator.jobs:
+                    job, = rt.coordinator.jobs.values()
+                    await asyncio.wait_for(rt.coordinator.tasks[job.id], 5)
+                    assert job.state == "succeeded", job.error
+                    assert job.result["target_observed"] and not job.result["arrived"]
+                    assert 10 <= head.world.x_mm - start < 30
+                    assert any(r["data"].get("job_id") == job.id for r in reply["tool_results"])
+                    jobs.append(job.id)
+                else:
+                    assert head.world.x_mm == start
+                    assert not any(cmd.startswith("drive ") for cmd in head.commands)
+                assert not any(head.world.motor) and ROBOT not in rt.coordinator.permits
+                if not reopened:
+                    assert len(jobs) == 1
+                    await ask(event, question)
+                    assert list(rt.coordinator.jobs) == jobs
+    assert len(jobs) == (2 if case == "regrant-new" else 1), (case, jobs)
+
+
 async def test_approach_ack_after_body_swap(tmp_path, monkeypatch, clock):
     from test_phase7_virtual_sessions import _set_env_tokens
     from test_project_brain_tool_outcome import _project_app
@@ -680,15 +750,8 @@ async def test_approach_ack_after_body_swap(tmp_path, monkeypatch, clock):
     entered, release = asyncio.Event(), asyncio.Event()
     held = []
 
-    def planner(request):
-        context = json.loads(json.loads(request.content)["messages"][-1]["content"])
-        if context.get("tool_results"):
-            return httpx.Response(200, json={"message": {"content": '{"action":"silence"}'}})
-        call = {"name": "approach", "arguments": {"target": "red key", "max_steps": 1}}
-        return httpx.Response(200, json={"message": {"tool_calls": [{"function": call}]}})
-
     async with (
-        httpx.AsyncClient(transport=httpx.MockTransport(planner), trust_env=False) as provider,
+        httpx.AsyncClient(transport=httpx.MockTransport(_go_plan), trust_env=False) as provider,
         _project_app(settings, token, provider) as (rt, post, ask, _),
     ):
         ui = f"/ui/api/pet/{ROBOT}"
@@ -777,18 +840,8 @@ async def test_approach_ack_after_body_swap(tmp_path, monkeypatch, clock):
         frame = restored.camera_identity[1]
         before = set(coord.jobs)
 
-        class PulseClock:
-            def __getattr__(self, name):
-                return getattr(asyncio, name)
-
-            async def sleep(self, delay):
-                if delay == 0.05:
-                    clock.now += delay
-                else:
-                    await asyncio.sleep(delay)
-
         with monkeypatch.context() as patch:
-            patch.setattr(controller, "asyncio", PulseClock())
+            patch.setattr(controller, "asyncio", _advance_drive(clock))
             response = await ask("approach-restored", "Approach the red key.")
             fresh, = response["tool_results"]
             assert fresh["name"] == "approach"
