@@ -676,6 +676,77 @@ async def _durable_turn_session(tmp_path, auth, planner):
             await voice.close()
 
 
+@pytest.mark.parametrize(("boundary", "failed"), [
+    ("retained", False), ("reopen", False), ("retained", True), ("reopen", True),
+    ("capacity", False),
+], ids=["complete-retained", "complete-reopen", "failed-answer-retained",
+        "failed-answer-reopen", "complete-capacity"])
+async def test_completed_recall_retry_boundary(tmp_path, monkeypatch, capsys, boundary, failed):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    auth = {"Authorization": f"Bearer {token}"}
+    question = "Where did I leave the lantern?"
+    answer = "The lantern is on the east shelf."
+    receipts = []
+
+    async def planner(context):
+        if context["text"] != question:
+            return _decision("silence")
+        if not context.get("tool_results"):
+            return _tools(_call("notes", "recall", op="read", event_ids=["lantern-note"]))
+        row, = context["tool_results"]
+        assert row["ok"] and row["data"]["episodes"][0]["summary"] == answer
+        receipts.append(row["name"])
+        if failed and len(receipts) == 1:
+            return httpx.Response(503)
+        return _decision("speak", answer)
+
+    async def measure(session, event, *, unavailable=False):
+        _, _, ask, calls, audio, _, commands = session
+
+        def counts():
+            return len(calls), len(receipts), len(audio), sum(c["op"] == "play" for c in commands)
+
+        before = counts()
+        response = await ask(event, question)
+        delta = tuple(b - a for a, b in zip(before, counts(), strict=True))
+        if unavailable:
+            assert response.status_code == 503, response.text
+            return None, delta
+        result = response.raise_for_status().json()
+        if not result["text"]:
+            assert result["action"] == "silence" and not result["tool_results"]
+        return result["text"] or "", delta
+
+    async with _durable_turn_session(tmp_path, auth, planner) as session:
+        assert session[0].memory.remember(
+            _ROBOT, "lantern-note", answer, kind="object", source_robot=_ROBOT, witnessed=True,
+        )
+        full = (answer, (2, 1, 1, 1))
+        initial = await measure(session, "original", unavailable=failed)
+        assert initial == ((None, (2, 1, 0, 0)) if failed else full)
+        if boundary == "capacity":
+            _, _, ask, calls, audio, _, _ = session
+            for i in range(pet_brain._MAX_COMPLETED_TURNS_PER_ROBOT):
+                if i == pet_brain._MAX_COMPLETED_TURNS_PER_ROBOT - 1:
+                    assert await measure(session, "original") == ("", (0, 0, 0, 0))
+                text = f"Notebook entry {i}."
+                reply = (await ask(f"note-{i}", text)).raise_for_status().json()
+                assert reply["action"] == "silence" and calls[-1] == text
+            assert len(audio) == len(receipts) == 1
+        if boundary != "reopen":
+            retry = await measure(session, "original")
+            assert await measure(session, "fresh") == full
+    if boundary == "reopen":
+        async with _durable_turn_session(tmp_path, auth, planner) as session:
+            assert session[0].memory.get_episode(_ROBOT, "lantern-note").summary == answer
+            retry = await measure(session, "original")
+            assert await measure(session, "fresh") == full
+    with capsys.disabled():
+        print("B3 Recall retry: model/receipt/TTS/play", boundary, failed, retry[1])
+    assert retry == (full if failed else ("", (0, 0, 0, 0)))
+
+
 @pytest.mark.parametrize("edit", [
     "unchanged", "other", "correct", "read", "delete", "after", "core", "other_core",
 ])

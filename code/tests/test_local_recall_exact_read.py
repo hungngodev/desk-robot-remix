@@ -155,10 +155,11 @@ async def test_explicit_read_allows_urgent_simulated_halt_before_sqlite_release(
         with sqlite3.connect(dbpath) as db:
             assert db.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
         acquired, released = threading.Event(), threading.Event()
-        read_started = threading.Event()
+        loop = asyncio.get_running_loop()
+        read_started = asyncio.Event()
+        settled = asyncio.Event()
         errors = []
         worker = None
-        offered = asyncio.Event()
         started = 0.0
         halt_receipts = []
         head = runtime.coordinator.heads[rid]
@@ -166,8 +167,8 @@ async def test_explicit_read_allows_urgent_simulated_halt_before_sqlite_release(
         real_read = runtime.memory.get_episode
 
         def observe_read(robot, event):
-            if robot == rid and event == OWN_EVENT:
-                read_started.set()
+            if started and robot == rid and event == OWN_EVENT:
+                loop.call_soon_threadsafe(read_started.set)
             return real_read(robot, event)
 
         runtime.memory.get_episode = observe_read
@@ -194,7 +195,6 @@ async def test_explicit_read_allows_urgent_simulated_halt_before_sqlite_release(
                 assert await asyncio.to_thread(acquired.wait, 1.0)
                 assert not errors and not released.is_set()
             started = time.monotonic()
-            offered.set()
 
         async def traced_command(name):
             receipt = await command(name)
@@ -204,19 +204,25 @@ async def test_explicit_read_allows_urgent_simulated_halt_before_sqlite_release(
 
         head.command = traced_command
 
+        async def read_turn():
+            exact = {"op": "read", "event_ids": [OWN_EVENT]}
+            result = await _turn(client, runtime, operator, rid, "stop-read", exact, before_tool)
+            settled.set()
+            return result
+
         async def heartbeat_stop():
-            await asyncio.wait_for(offered.wait(), 2.0)
-            await asyncio.sleep(0.03)
+            await asyncio.wait_for(read_started.wait(), 2.0)
             heartbeat = time.monotonic() - started
-            assert read_started.is_set()
+            if not locked:
+                # This control checks a completed receipt. STOP may retire a pending one.
+                await asyncio.wait_for(settled.wait(), 2.0)
+            assert not halt_receipts
             response = await client.post(f"/v1/robots/{rid}/stop", headers=operator)
             return heartbeat, response
 
         try:
-            exact = {"op": "read", "event_ids": [OWN_EVENT]}
             (reply, contexts), (heartbeat, stop) = await asyncio.gather(
-                _turn(client, runtime, operator, rid, "stop-read", exact, before_tool),
-                heartbeat_stop(),
+                read_turn(), heartbeat_stop(),
             )
             assert stop.status_code == 200, stop.text
             assert heartbeat < 0.20
@@ -232,7 +238,9 @@ async def test_explicit_read_allows_urgent_simulated_halt_before_sqlite_release(
                 assert not worker.is_alive() and not errors
 
 
-@pytest.mark.parametrize("retire", ["sharing", "forget", "stop", "newer_turn"])
+@pytest.mark.parametrize("retire", [
+    "sharing", "forget", "stop", "newer_turn", "recipient_fault", "peer_fault",
+])
 async def test_explicit_read_retires_held_worker_without_next_id(settings, tokens, retire):
     _local_settings(settings)
     settings.fleet_text_sharing_enabled = True
@@ -261,7 +269,16 @@ async def test_explicit_read_retires_held_worker_without_next_id(settings, token
         try:
             await asyncio.wait_for(entered.wait(), 2.0)
             assert runtime.conversation.has_pending_memory_reads()
-            if retire == "sharing":
+            if retire in {"recipient_fault", "peer_fault"}:
+                target = recipient if retire == "recipient_fault" else source
+                turns = runtime.pet.turn_states
+                before = {rid: turns[rid].generation for rid in (source, recipient)}
+                runtime.coordinator._record_local_fault(target, {
+                    "robot_id": target,
+                    "safety": {"required": True, "ready": False, "fault": "floor_out_of_range"},
+                })
+                assert {rid for rid in before if turns[rid].generation != before[rid]} == {target}
+            elif retire == "sharing":
                 settings.fleet_text_sharing_enabled = False
             elif retire == "forget":
                 removed = await client.delete(
@@ -274,7 +291,7 @@ async def test_explicit_read_retires_held_worker_without_next_id(settings, token
             else:
                 newer, _ = await _turn(client, runtime, operator, recipient, "newer-turn")
                 assert newer.status_code == 200, newer.text
-            if retire in {"stop", "newer_turn"}:
+            if retire in {"stop", "newer_turn", "recipient_fault"}:
                 # The caller settles independently of the still-owned read worker.
                 await asyncio.wait_for(asyncio.shield(old), 1.0)
                 assert runtime.conversation.has_pending_memory_reads()
@@ -283,10 +300,94 @@ async def test_explicit_read_retires_held_worker_without_next_id(settings, token
             await runtime.conversation.drain_memory_reads()
         reply, contexts = await old
         assert reply.status_code == 200, reply.text
+        assert not runtime.conversation.has_pending_memory_reads()
+        if retire == "peer_fault":
+            assert set(_episodes(reply, contexts)) == {PEER_EVENT, OWN_EVENT}
+            assert read_ids == [PEER_EVENT, OWN_EVENT]
+            return
         assert PEER_TEXT not in reply.text
         assert PEER_TEXT not in json.dumps(contexts[-1].get("tool_results", []))
         assert OWN_EVENT not in read_ids
-        assert not runtime.conversation.has_pending_memory_reads()
+
+
+@pytest.mark.parametrize("stop", [False, True])
+async def test_scheduled_recall_during_operator_stop(tmp_path, monkeypatch, stop):
+    from test_phase7_virtual_sessions import _set_env_tokens
+    from test_project_brain_tool_outcome import _authorized_project_session
+    from test_project_week import _activity_prompt, _say
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    rid, note = "robot-01", "The compass is in the cedar cabinet."
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    prompts, queries, proposed = [], [], []
+
+    def held(robot, *, limit=12):
+        rows = facts(robot, limit=limit)
+        if robot != rid or limit != 24:
+            return rows
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        return rows
+
+    def tracked(robot, query, **kwargs):
+        queries.append(query)
+        return search(robot, query, **kwargs)
+
+    def model(request):
+        prompt = _activity_prompt(request)
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            assert prompt["role"] == "initiative" and b"cedar cabinet" not in request.content
+            # Only hold the tool read, never the initial context load.
+            monkeypatch.setattr(rt.memory, "core_facts", held)
+            monkeypatch.setattr(rt.memory, "search", tracked)
+            proposed.append(loop.time())
+            call = {"name": "recall", "arguments": {
+                "op": "search", "scope": "memory", "query": "compass",
+            }}
+            return httpx.Response(200, json={"message": {"tool_calls": [{"function": call}]}})
+        return _say('{"action":"silence"}')
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, _):
+        facts, search = rt.memory.core_facts, rt.memory.search
+        now = time.time()
+        for i, summary in enumerate((note, "A notebook", "A pencil", "A folder")):
+            assert rt.memory.remember(
+                rid, f"record-{i}", summary, kind="heard_human", source_robot=rid,
+                witnessed=True, observed_at=now - 40 + i * 10,
+            )
+        pet = rt.pet
+        pet.states[rid].enabled = True
+        pet.set_voice_monitor_ready(True)
+        await pet._reconsider_activity()
+        task = pet._speech_tasks[rid]
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            assert not task.done() and rt.conversation.has_pending_memory_reads()
+            if stop:
+                ack = await asyncio.wait_for(post(f"/v1/robots/{rid}/stop", {}), 3)
+                assert ack["ok"] and ack["robot_id"] == rid and ack["reply"] == "OK halt"
+                assert not pet.states[rid].enabled and task.done()
+                # Exclude the independent Recall timeout as the reason for settling.
+                assert loop.time() - proposed[0] < 1.5
+                assert rt.conversation.has_pending_memory_reads()
+        finally:
+            release.set()
+            await rt.conversation.drain_memory_reads()
+        if not task.cancelled():
+            await task
+        assert not rt.conversation.speaker.spoken
+        assert not rt.conversation.has_pending_memory_reads()
+        assert not pet.states[rid].last_error
+        assert queries == ([] if stop else ["compass"])
+        assert len(prompts) == (1 if stop else 2)
+        if not stop:
+            receipt, = prompts[1]["tool_results"]
+            assert receipt["name"] == "recall" and receipt["ok"]
+            episode, = receipt["data"]["memory_recall"]["episodes"]
+            assert episode["event_id"] == "record-0" and episode["summary"] == note
 
 
 @pytest.mark.parametrize("remote", [False, True])
