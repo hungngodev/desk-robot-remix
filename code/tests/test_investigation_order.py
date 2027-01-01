@@ -88,13 +88,17 @@ async def test_private_edit_after_look(tmp_path, monkeypatch, steps, rounds, att
         assert game["next_experiment"] == "Compare with yesterday"
 
 
-@pytest.mark.parametrize("revision", [
-    pytest.param({}, id="omitted"),
-    pytest.param({"expected_revision": None}, id="null"),
-    pytest.param({"expected_revision": 2}, id="shown"),
-    pytest.param({"expected_revision": 1}, id="stale"),
+@pytest.mark.parametrize(("revision", "correction"), [
+    pytest.param({}, None, id="omitted"),
+    pytest.param({"expected_revision": None}, None, id="null"),
+    pytest.param({"expected_revision": 2}, None, id="shown"),
+    pytest.param({"expected_revision": 1}, None, id="stale"),
+    pytest.param({}, "Use the spare key.", id="omitted-after-edit"),
+    pytest.param({"expected_revision": None}, "Use the spare key.", id="null-after-edit"),
 ])
-async def test_scheduled_openai_sighting_uses_shown_revision(tmp_path, monkeypatch, revision):
+async def test_scheduled_openai_sighting_uses_shown_revision(
+    tmp_path, monkeypatch, revision, correction, capsys,
+):
     from test_phase7_virtual_sessions import _make_settings
     from test_project_brain_tool_outcome import _project_app
 
@@ -117,6 +121,9 @@ async def test_scheduled_openai_sighting_uses_shown_revision(tmp_path, monkeypat
             assert look["ok"] and look["data"]["visible_matches"] == ["red key"]
             project, = context["active_projects"]
             assert project["revision"] == shown
+            if correction:
+                # Isolate the writer fence from operator-route turn cancellation.
+                rt.memory.update_project(_ROBOT, project["id"], shown, summary=correction)
             name = "idea"
             arguments = {
                 "op": "update_project", "project_id": project["id"],
@@ -149,10 +156,17 @@ async def test_scheduled_openai_sighting_uses_shown_revision(tmp_path, monkeypat
         game, = await projects()
         receipt, = outcomes
         assert receipt["name"] == "idea"
-        if revision.get("expected_revision") == 1:
-            assert not receipt["ok"] and receipt["project_result"] == "project_revision_conflict"
-            assert game["summary"] == "Watch both keys."
+        if correction or revision.get("expected_revision") == 1:
+            assert game["summary"] == (correction or "Watch both keys.")
             assert (game["revision"], game["observed_label"]) == (2, None)
+            assert not receipt["ok"]
+            if correction and "expected_revision" in revision:
+                with capsys.disabled():
+                    print(
+                        "A3 null after edit:", receipt.get("project_result"), receipt.get("error"),
+                    )
+            else:
+                assert receipt["project_result"] == "project_revision_conflict"
             return
         assert receipt["ok"], (receipt.get("error"), game["revision"])
         assert receipt["data"]["observation_recorded"]
