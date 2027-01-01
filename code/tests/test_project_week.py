@@ -2054,8 +2054,16 @@ async def _measure_activity(rt, *, desk):
     async def capture(registry, calls, turn, *args, **kwargs):
         results = await execute(registry, calls, turn, *args, **kwargs)
         if turn.robot_id == _ROBOT and turn.role == "initiative":
+            # Only the first call owns an ID. A refused duplicate may precede its receipt.
+            submitted = {}
+            for call in calls:
+                submitted.setdefault(call.call_id, call.arguments)
             for result in results:
                 row = {"name": result.name, "ok": result.ok, "data": result.data}
+                if result.ok and result.project_result == "project_updated":
+                    edit = submitted.pop(result.call_id)
+                    assert edit["project_id"].strip() == result.data["project_id"]
+                    row["edit"] = edit
                 if result.project_result:
                     row["project_result"] = result.project_result
                 receipts.append(row)
@@ -2253,7 +2261,6 @@ async def _week(
     monkeypatch.setattr(time, "localtime", lambda t=None: localtime(t if t is not None else now))
     prompts, responses, offered, requests = [], [], [], []
     model_calls = {}
-    edits = []
 
     async def observe(request):
         if request.method != "POST":
@@ -2285,8 +2292,6 @@ async def _week(
             fn = call["function"]
             args = fn["arguments"] if isinstance(fn.get("arguments"), dict) else {}
             calls.append((fn.get("name"), args.get("op"), sorted(args)))
-            if fn.get("name") == "idea" and args.get("op") == "update_project":
-                edits.append(args)
         print(json.dumps({
             "response": responses[-1],
             "model_calls": calls,
@@ -2313,7 +2318,6 @@ async def _week(
         prompts.clear()
         responses.clear()
         offered.clear()
-        edits.clear()
         requests.clear()
         model_calls.clear()
         if mujoco:
@@ -2414,16 +2418,20 @@ async def _week(
                         continue
                     if p["revision"] <= old["revision"]:
                         continue
-                    # A new sighting can restore the underlying text without a planner edit.
-                    for field, changed_days in changes.items():
-                        value = p[field].strip()
-                        if value and value != old[field].strip() and any(
-                            edit.get("project_id") == p["id"]
-                            and edit.get("expected_revision", old["revision"]) == p["revision"] - 1
-                            and isinstance(edit.get(field), str) and edit[field].strip() == value
-                            for edit in edits
-                        ):
-                            changed_days.append(day)
+                    # Keep only accepted assignments that survived later writes.
+                    retained = {}
+                    for row in receipts:
+                        if "edit" not in row or row["data"]["project_id"] != p["id"]:
+                            continue
+                        if row["data"].get("observation_recorded"):
+                            retained.clear()  # A new view replaces the prior derived proposal.
+                        for field in changes:
+                            value = row["edit"].get(field)
+                            if isinstance(value, str):
+                                retained[field] = value.strip()
+                    for field, value in retained.items():
+                        if value and value == p[field].strip() and value != old[field].strip():
+                            changes[field].append(day)
                 if not text and writes and state.last_activity_decision in (
                     "tool_only", "tool_partial",
                 ):
