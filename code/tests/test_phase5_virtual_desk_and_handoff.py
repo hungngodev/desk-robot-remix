@@ -197,6 +197,58 @@ async def test_partial_key_cannot_ground_a_nonexistent_block(change):
         assert evidence is None and not block["detected"], (survey, block, evidence)
 
 
+@pytest.mark.parametrize("scene", ["genuine", "absent", "partial"])
+async def test_preview_does_not_invent_a_block_destination(tmp_path, monkeypatch, scene):
+    from io import BytesIO
+
+    from PIL import Image
+    from test_phase7_virtual_sessions import _open_app, _set_env_tokens
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    async with _open_app(create_app(settings)) as (rt, client):
+        head = rt.coordinator.heads["robot-01"]
+        world = head.world
+        world.set_occluded("blue block", scene != "genuine")
+        render = world.render_pet_camera
+
+        def pixels():
+            with Image.open(BytesIO(render())) as source:
+                image = source.convert("RGB")
+            if scene == "partial":
+                image.paste((245, 245, 245), (140, 110, 162, 128))
+            out = BytesIO()
+            image.save(out, "JPEG", quality=95)
+            return out.getvalue()
+
+        commands = head.commands.copy()
+        seq = head.camera_identity[1]
+        path = "/v1/robots/robot-01/pickup"
+        headers = {"Authorization": f"Bearer {token}"}
+        request = {
+            "target": "key", "color": "blue",
+            "destination": {"relation": "beside", "target": "block"},
+        }
+        with monkeypatch.context() as patch:
+            patch.setattr(world, "render_pet_camera", pixels)
+            response = await client.post(path + "/preview", headers=headers, json=request)
+        assert response.status_code == 200
+        pair = response.json()
+        assert pair["frame_sequence"] == seq + 1
+        assert pair["object"]["observed_label"] == "blue key"
+        refused = await client.post(path, headers=headers, json={"target": "block"})
+        assert refused.status_code == 422
+        assert head.commands == commands and not rt.coordinator.jobs
+        assert not rt.coordinator.has_motion_authority("robot-01")
+        if scene == "genuine":
+            assert pair["status"] == "both_visible"
+            assert pair["landmark"]["observed_label"] == "blue block"
+        else:
+            assert pair["status"] == "unresolved", pair["landmark"]
+
+
 async def test_same_color_neighbors_with_a_closed_ring_stay_distinct():
     world = VirtualDeskWorld()
     world.move_object("red keys", 510, 280)
