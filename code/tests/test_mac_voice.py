@@ -830,7 +830,9 @@ threading.Event().wait(12)
                 await asyncio.gather(reader, return_exceptions=True)
 
 
-@pytest.mark.parametrize("followup_channel", ["typed", "voice"])
+@pytest.mark.parametrize("followup_channel", [
+    "typed", "voice", "during_synthesis", "replace_during_synthesis",
+])
 async def test_reader_failure_closes_input_and_keeps_typed_pet_available(
     tmp_path, monkeypatch, followup_channel,
 ):
@@ -852,7 +854,7 @@ sys.stdin.read()
     async def planner(request):
         messages = json.loads(request.content)["messages"]
         prompts.append(json.loads(messages[-1]["content"]))
-        reply = reason if followup_channel == "voice" and len(prompts) == 2 else answer
+        reply = reason if followup_channel != "typed" and len(prompts) == 2 else answer
         return httpx.Response(200, json={"message": {"content": reply}})
 
     async with (
@@ -882,39 +884,93 @@ sys.stdin.read()
         page = await client.get("/ui")
         headers = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui(page.text)}
         question = "Suggest a name for my puzzle."
-        typed = [question] if followup_channel == "voice" else [question, "Why that name?"]
-        for text in typed:
+        speaker = rt.conversation.speaker
+        clips = asyncio.Queue()
+
+        def send(command):
+            if command["op"] == "play":
+                clips.put_nowait(command["id"])
+
+        async def typed(text):
             response = await client.post(
                 "/ui/api/pet/robot-01/turn", headers=headers, json={"text": text},
             )
             assert response.status_code == 200 and response.json()["text"] == answer
-        assert not rt.conversation.speaker.spoken
-        if followup_channel == "voice":
-            clips = asyncio.Queue()
 
-            def send(command):
-                if command["op"] == "play":
-                    clips.put_nowait(command["id"])
+        async def complete(voice, task):
+            key = await asyncio.wait_for(clips.get(), 3)
+            receipt = speaker.last_playback_receipt_for(voice.rid)
+            assert receipt.status == "transmitted" and not receipt.confirmed
+            await voice.event(dict(event="ended", id=key, played=True))
+            await asyncio.wait_for(task, 3)
+            assert speaker.last_playback_confirmed_for(
+                voice.rid, utterance_id=receipt.utterance_id,
+            )
+            return receipt.utterance_id
 
+        pending = None
+        release = asyncio.Event()
+        previous = MacVoice(rt, send) if followup_channel == "replace_during_synthesis" else None
+        if followup_channel.endswith("during_synthesis"):
+            entered = asyncio.Event()
+            synthesize = speaker.synthesize
+
+            async def hold(robot, text):
+                if text == answer:
+                    assert speaker.output is previous
+                    entered.set()
+                    await release.wait()
+                return await synthesize(robot, text)
+
+            monkeypatch.setattr(speaker, "synthesize", hold)
+        else:
+            await typed(question)
+        if followup_channel == "typed":
+            await typed("Why that name?")
+            assert not speaker.spoken
+        else:
             fresh = MacVoice(rt, send)
-            fresh.attach()
             try:
+                if previous is not None:
+                    previous.attach()
+                    await _menu_ack(previous, True)
+                if followup_channel.endswith("during_synthesis"):
+                    pending = asyncio.create_task(typed(question))
+                    await asyncio.wait_for(entered.wait(), 3)
+                    started = speaker.last_playback_receipt_for(fresh.rid)
+                    assert started.status == "admitted" and not pending.done()
+                if previous is not None:
+                    await previous.close()
+                    retired = speaker.last_playback_receipt_for(fresh.rid)
+                    assert retired.status == "aborted" and not retired.confirmed
+                    assert retired.utterance_id == started.utterance_id
+                assert not speaker.spoken and clips.empty()
+                fresh.attach()
                 await _menu_ack(fresh, True)
+                if pending is not None:
+                    release.set()
+                    if previous is None:
+                        assert await complete(fresh, pending) == started.utterance_id
+                    else:
+                        await asyncio.wait_for(pending, 3)
+                        assert clips.empty() and not speaker.spoken
+                        assert speaker.last_playback_receipt_for(fresh.rid) == retired
+                        assert speaker.playback_key(fresh.rid) is None
                 epoch = fresh.media.status(fresh.rid)["mic_epoch"]
                 await fresh.event(dict(event="onset", epoch=epoch, phrase=1))
                 await fresh.event(dict(event="words", epoch=epoch, phrase=1, text="Why that name?"))
-                key = await asyncio.wait_for(clips.get(), 3)
-                speaker = rt.conversation.speaker
-                receipt = speaker.last_playback_receipt_for(fresh.rid)
-                assert receipt.status == "transmitted" and not receipt.confirmed
-                await fresh.event(dict(event="ended", id=key, played=True))
-                await asyncio.wait_for(fresh.turn, 3)
-                assert speaker.last_playback_confirmed_for(
-                    fresh.rid, utterance_id=receipt.utterance_id,
-                )
-                assert [row["text"] for row in speaker.spoken] == [reason]
+                await complete(fresh, fresh.turn)
+                expected = [answer, reason] if followup_channel == "during_synthesis" else [reason]
+                assert [row["text"] for row in speaker.spoken] == expected and clips.empty()
             finally:
+                release.set()
                 await fresh.close()
+                if previous is not None and previous.connected:
+                    await previous.close()
+                if pending is not None:
+                    if not pending.done():
+                        pending.cancel()
+                    await asyncio.gather(pending, return_exceptions=True)
         first, followup = prompts
         assert first["text"] == question and followup["text"] == "Why that name?"
         assert followup["prior_dialogue"] == [
