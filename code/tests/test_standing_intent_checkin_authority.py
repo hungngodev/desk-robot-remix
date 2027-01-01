@@ -30,7 +30,7 @@ async def until(predicate, timeout=10):
 
 @pytest.mark.parametrize("disposition", [
     "target-delete", "linked-forget", "unrelated-delete", "target-delete-after-take",
-    "close-before-original-ack",
+    "close-before-original-ack", "disconnect-before-checkin",
     "close-before-return", "close-after-take", "quiet-before-wav", "tts-failure",
 ])
 async def test_natural_checkin_authority(tmp_path, monkeypatch, disposition):
@@ -53,7 +53,7 @@ async def test_natural_checkin_authority(tmp_path, monkeypatch, disposition):
     synth_entered, synth_release = asyncio.Event(), asyncio.Event()
     hold_result = disposition in {
         "target-delete", "linked-forget", "unrelated-delete", "close-before-return",
-        "quiet-before-wav", "tts-failure",
+        "quiet-before-wav", "tts-failure", "disconnect-before-checkin",
     }
 
     async def provider(request):
@@ -119,6 +119,7 @@ async def test_natural_checkin_authority(tmp_path, monkeypatch, disposition):
         async def reopen_checkin(initial_count, prior, source):
             # True same-db reopen: known-unsent can offer once on a fresh genuine
             # tick, whereas a possible native handoff remains spent after shutdown.
+            before_reopen = len(syntheses)
             fresh_native = []
             async with app.router.lifespan_context(app):
                 fresh = app.state.runtime
@@ -150,7 +151,10 @@ async def test_natural_checkin_authority(tmp_path, monkeypatch, disposition):
                             for task, owner in fresh.pet._owned_task_meta.items()
                         ))
                         assert not plays(fresh_native)
-                    assert syntheses == [REMINDER, CHECKIN]
+                    if disposition == "disconnect-before-checkin":
+                        assert syntheses[before_reopen:] == [CHECKIN]
+                    else:
+                        assert syntheses == [REMINDER, CHECKIN]
                     final = (await rows())[target["id"]]
                     assert final["state"] == "ambiguous" and final["checkin_count"] == 1
                     assert final["attempt_id"] == prior["attempt_id"]
@@ -234,6 +238,28 @@ async def test_natural_checkin_authority(tmp_path, monkeypatch, disposition):
                 assert not returned.is_set()
                 assert rt.memory_admission.has_pending()
                 assert syntheses == [REMINDER] and len(plays(native)) == 1
+
+            if disposition == "disconnect-before-checkin":
+                # The reservation committed, but no check-in audio could reach this helper.
+                await voice.close()
+                voice = None
+                assert rt.conversation.speaker.output is None
+                assert not returned.is_set()
+                release.set()
+                assert await asyncio.wait_for(checkin_owner, 5) == []
+                assert returned.is_set() and len(plays(native)) == 1
+                pending = (await rows())[target["id"]]
+                assert pending["state"] == "ambiguous" and pending["delivery_count"] == 0
+                assert pending["attempt_id"] == prior["attempt_id"]
+                assert pending["checkin_count"] == 0, "No player could take the reserved check-in"
+                assert (await rows())[unrelated["id"]] == unrelated
+                exit_started = True
+                await asyncio.wait_for(life.__aexit__(None, None, None), 8)
+                assert rt.process_shutdown_confirmed
+                # Synthesis without a player is not handoff. Count only new output below.
+                assert syntheses.count(REMINDER) == 1
+                await reopen_checkin(0, prior, source)
+                return
 
             if disposition in ("target-delete", "linked-forget", "unrelated-delete"):
                 if disposition == "linked-forget":
