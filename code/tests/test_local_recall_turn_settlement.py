@@ -49,7 +49,20 @@ def _prepare(settings, speaker, *, peer_report=False, report=_REPORT, kind="user
     return pet, turn, contexts
 
 
-async def test_local_narration_distinguishes_a_dream_from_a_report(settings, tmp_path):
+@pytest.mark.parametrize("explicit", [False, True], ids=["generic", "dream-request"])
+async def test_local_narration_distinguishes_a_dream_from_a_report(
+    settings, tmp_path, monkeypatch, explicit,
+):
+    from desk_robot import pet_brain
+
+    render = pet_brain._synthesize_local_recall_reply
+    selected = []
+
+    def capture(data):
+        selected.extend(data.get("memory_recall", {}).get("episodes", ()))
+        return render(data)
+
+    monkeypatch.setattr(pet_brain, "_synthesize_local_recall_reply", capture)
     replies = {}
     for kind in ("user_fact", "fictional_dream"):
         cfg = settings.model_copy(deep=True, update={"memory_dir": tmp_path / kind})
@@ -59,7 +72,17 @@ async def test_local_narration_distinguishes_a_dream_from_a_report(settings, tmp
             rid = turn.robot_id
             episode, = pet.memory.search(rid, "violin")
             assert episode.kind == kind and episode.summary == _REPORT
+            requested = explicit and kind == "fictional_dream"
+            if requested:
+                turn = replace(turn, text="Do you remember the dream about my violin?")
+            selected.clear()
             reply = await pet.run_brain_turn(rid, turn)
+            if requested:
+                card, = selected
+                assert card["event_id"] == episode.event_id and card["summary"] == _REPORT
+                assert card["fictional"] and not card["witnessed"]
+                assert "recorded_at" in card and "observed_at" not in card
+                assert "cedar cabinet" in reply.text.casefold(), reply.text
             assert not contexts and not pet.conversation.histories.get(rid)
             if reply.text:
                 assert speaker.spoken == [(rid, reply.text)]
