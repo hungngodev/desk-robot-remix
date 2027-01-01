@@ -154,3 +154,69 @@ async def test_timer_question_through_routes(tmp_path, monkeypatch, case):
             timer, = rows
             assert timer.source_event_id == ("question" if case == "mac-answer" else "answer")
             assert timer.trigger_kind == "timer" and timer.due_at - timer.created_at == 300
+
+
+@pytest.mark.parametrize("case", ["full", "duration", "alone", "offered", "unrelated"])
+async def test_timer_proposal_after_assent(tmp_path, monkeypatch, capsys, case):
+    """Measure runtime admission, not whether a model would propose this tool."""
+    from test_forgotten_turn_replay import _call, _decision, _tools
+    from test_project_brain_tool_outcome import _authorized_project_session
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    rid = "robot-01"
+    offer = {
+        "offered": "Would you like a five-minute reminder to stir the tea?",
+        "unrelated": "Would you like to try a puzzle?",
+    }.get(case)
+    words = {
+        "full": "Remind me in five minutes to stir the tea.",
+        "duration": "In five minutes.",
+    }.get(case, "Yes.")
+    prompts = []
+    due = 1_900_000_300.0
+    monkeypatch.setattr(time, "time", lambda: due - 300)
+
+    def planner(request):
+        context = json.loads(json.loads(request.content)["messages"][1]["content"])
+        if context["text"] == "Any ideas?":
+            return _decision("speak", offer)
+        prompts.append(context)
+        if context.get("tool_results"):
+            return _decision("silence")
+        return _tools(_call(
+            "proposal", "remind", op="create", trigger_kind="timer",
+            trigger_query="stir the tea", message="Stir the tea.", due_at=due,
+        ))
+
+    async with _authorized_project_session(tmp_path, token, planner) as (rt, _, ask, _):
+        if offer:
+            assert (await ask("opening", "Any ideas?"))["text"] == offer
+        assert not rt.memory.list_standing_intents(rid)
+        assert rt.pet.turn_states[rid].timer_question is None
+        result = await ask("decision", words)
+        expected = [] if not offer else [
+            {"role": "user", "content": "Any ideas?"},
+            {"role": "assistant", "content": offer},
+        ]
+        assert prompts[0].get("prior_dialogue", []) == expected
+        assert prompts[0]["text"] == words and prompts[0]["is_directed"]
+        if case == "alone":
+            assert not any(prompts[0].get(k) for k in (
+                "standing_intents", "active_projects", "ideas", "tool_results", "active_target",
+            ))
+        assert not rt.coordinator.jobs and not rt.settings.robot(rid).motion_enabled
+        row, = result["tool_results"]
+        assert row["name"] == "remind" and row["ok"]
+        saved = rt.memory.list_standing_intents(rid)
+        assert row["data"]["created"] is bool(saved)
+        if saved:
+            timer, = saved
+            assert timer.id == row["data"]["intent_id"] and timer.state == "armed"
+            assert timer.source_event_id == "decision" and timer.trigger_kind == "timer"
+        with capsys.disabled():
+            print("Timer proposal", case, "rows", len(saved))
+        if case == "full":
+            assert len(saved) == 1 and saved[0].due_at == saved[0].created_at + 300
+        if case == "duration":
+            assert not saved
