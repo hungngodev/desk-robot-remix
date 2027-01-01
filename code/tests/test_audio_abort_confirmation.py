@@ -456,8 +456,9 @@ async def test_proactive_generation_bound_drain_blocks_until_current_drain_evide
     assert speaker.queued_pcm_samples["robot-01"] == 0
 
 
+@pytest.mark.parametrize("stop_order", ["ordinary", "after-successor"])
 async def test_kokoro_adapter_generation_bound_head_drain_over_http_transport(
-    settings, monkeypatch,
+    settings, monkeypatch, stop_order,
 ):
     """End-to-end KokoroHeadSpeaker(..., require_head_drain_receipt=True) drain fence."""
     monkeypatch.setenv(settings.speech_bridge_token_env, "z" * 32)
@@ -471,7 +472,9 @@ async def test_kokoro_adapter_generation_bound_head_drain_over_http_transport(
     interrupt_calls = []
     fail_speak = True
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    drained, deliver = asyncio.Event(), asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         if url.endswith("/v1/audio/speech"):
             return httpx.Response(200, content=b"RIFF" + b"\x00" * 64)
@@ -521,16 +524,23 @@ async def test_kokoro_adapter_generation_bound_head_drain_over_http_transport(
                     "audible_stop_verified": False,
                 })
             queued_pcm[dev] = 0
-            return httpx.Response(200, json={
+            receipt = httpx.Response(200, json={
                 "device_id": dev,
                 "interrupted": True,
                 "head_flush_requested": True,
                 "head_flush_acknowledged": True,
                 "head_queue_drained": True,
                 "queued_pcm_samples": 0,
-                "flush_generation": 1 if dev == "head-robot-01" else 0,
+                "flush_generation": 2 if interrupt_mode == "operator" else (
+                    1 if dev == "head-robot-01" else 0
+                ),
                 "audible_stop_verified": False,
             })
+            if interrupt_mode == "operator":
+                assert body["revoke_initiative"] is True
+                drained.set()
+                await deliver.wait()
+            return receipt
         raise AssertionError(f"Unexpected URL {url}")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
@@ -569,6 +579,32 @@ async def test_kokoro_adapter_generation_bound_head_drain_over_http_transport(
             "fresh turn after drain",
             permission_check=lambda: True,
         ) is True
+
+        # The old head has drained. Delay only delivery of its HTTP response.
+        robot = settings.robot("robot-01")
+        before = speaker.last_playback_receipt_for(robot.id)
+        assert before.status == "transmitted"
+        interrupt_mode = "operator"
+        newer = None
+        stop = asyncio.create_task(speaker.operator_stop(robot))
+        try:
+            await asyncio.wait_for(drained.wait(), 2)
+            assert queued_pcm[robot.device_id] == 0
+            if stop_order == "after-successor":
+                async with speaker.session([robot]):
+                    await speaker.say(robot, "A new answer.", utterance_id="successor")
+                newer = speaker.last_playback_receipt_for(robot.id)
+                assert newer.utterance_id == "successor" and newer.status == "transmitted"
+                assert not stop.done()
+        finally:
+            deliver.set()
+            await asyncio.wait_for(stop, 2)
+        settled = speaker.last_playback_receipt_for(robot.id)
+        if stop_order == "ordinary":
+            assert settled.utterance_id == before.utterance_id and settled.status == "aborted"
+        else:
+            assert queued_pcm[robot.device_id] == 2400
+            assert settled == newer
 
 
 @pytest.mark.parametrize("checkin", [False, True])
