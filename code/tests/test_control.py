@@ -3080,9 +3080,12 @@ async def test_tactile_pickup_fleet_owner_covers_contact_release_and_halt(
         allow_contact.set()
 
         await expect_phase(halt_pending, timeout=10)
-        # Verified placement and jaw opening alone cannot release ownership:
-        # the terminal HALT receipt is still in flight.
+        assert c.host_stop_state(head.id)["state"] == "pending"
+        assert c.host_stop_state(peer.id)["state"] == "fleet_blocked"
+        assert not c.tasks[job.id].done()
+        # An operation failure does not settle the pending stop.
         if dropped:
+            assert job.state == "failed" and "object_lost" in job.error
             assert head.commands.count(open_command) == 1
             assert any(event.startswith("object_lost:") for event in job.events)
         else:
@@ -4177,6 +4180,12 @@ async def test_hardware_pickup_fails_promptly_on_slip_during_lift_and_hold(
         assert job.state == "failed"
         assert "object_lost" in job.error
         assert slip_triggered
+        assert job.result is None
+        assert any(event.startswith("stop acknowledged;") for event in job.events), job.error
+        assert not c.has_motion_authority(job.robot_id)
+        stop = c.host_stop_state(job.robot_id)
+        assert stop["state"] == "idle_or_confirmed"
+        assert not stop["motor_authorized"] and not stop["physical_stop_verified"]
         with capsys.disabled():
             print("Synthetic slip: phase, sample, inside hold", slip_phase, injections)
         if slip_phase == "hold_interval":
