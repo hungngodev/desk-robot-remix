@@ -86,3 +86,61 @@ async def test_private_edit_after_look(tmp_path, monkeypatch, steps, rounds, att
         assert game["revision"] == 2
         assert game["observed_label"] == ("red key" if attach else None)
         assert game["next_experiment"] == "Compare with yesterday"
+
+
+@pytest.mark.parametrize("revision", [{}, {"expected_revision": None}], ids=["omitted", "null"])
+async def test_scheduled_openai_sighting_uses_shown_revision(tmp_path, monkeypatch, revision):
+    from test_phase7_virtual_sessions import _make_settings
+    from test_project_brain_tool_outcome import _project_app
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = _make_settings(tmp_path)
+    settings.model_api_format = "openai"
+    outcomes = []
+
+    def model(request):
+        assert request.url.path == "/v1/chat/completions"
+        body = json.loads(request.content)
+        context = json.loads(body["messages"][-1]["content"])
+        results = context.get("tool_results") or []
+        if not results:
+            name, arguments = "look", {"view": "virtual_desk", "focus": "red key"}
+        elif len(results) == 1:
+            look, = results
+            assert look["ok"] and look["data"]["visible_matches"] == ["red key"]
+            project, = context["active_projects"]
+            assert project["revision"] == 1
+            name = "idea"
+            arguments = {
+                "op": "update_project", "project_id": project["id"],
+                "look_call_id": look["call_id"], **revision,
+            }
+        else:
+            outcomes.append(results[-1])
+            return httpx.Response(200, json={"choices": [{"message": {
+                "content": '{"action":"silence"}',
+            }}]})
+        spec, = [t["function"] for t in body["tools"] if t["function"]["name"] == name]
+        if name == "idea":
+            fields = spec["parameters"]["properties"]
+            assert "null" in fields["expected_revision"]["type"]
+        call = {"id": name, "type": "function", "function": {
+            "name": name, "arguments": json.dumps(arguments),
+        }}
+        return httpx.Response(200, json={"choices": [{"message": {
+            "content": "", "tool_calls": [call],
+        }}]})
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as provider,
+        _project_app(settings, token, provider) as (rt, _, _, projects),
+    ):
+        rt.memory.create_project(_ROBOT, "Find changes")
+        await _opportunity(rt)
+        game, = await projects()
+        receipt, = outcomes
+        assert receipt["name"] == "idea"
+        assert receipt["ok"], (receipt.get("error"), game["revision"])
+        assert receipt["data"]["observation_recorded"]
+        assert (game["revision"], game["observed_label"]) == (2, "red key")
