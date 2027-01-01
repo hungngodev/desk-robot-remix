@@ -12044,7 +12044,9 @@ async def test_native_withdrawn_prefix_stays_out_of_planner(
             if route == "plan-readonly":
                 reply = await client.post(f"/v1/pet/{session.robot}/plan-readonly", json=payload)
                 return reply.raise_for_status().json()
-            base = {"robot_id": session.robot, "motor_authorized": False, "charging_authorized": False}
+            base = {
+                "robot_id": session.robot, "motor_authorized": False, "charging_authorized": False,
+            }
             if route == "power-status":
                 return {**base, "gauge_available": False,
                         "source": "wroom_aux_fuel_gauge_raw_unqualified"}
