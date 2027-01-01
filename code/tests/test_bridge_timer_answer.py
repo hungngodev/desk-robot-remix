@@ -1,13 +1,22 @@
 """A Mac timing question cannot supply the missing task on the bridge."""
 
+import json
 import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import httpx
 import pytest
+from desk_robot.api import create_app
 from desk_robot.conversation import Conversation
 from desk_robot.memory import MemoryStore
+from desk_robot.multimodal import CameraFrameHub
 from desk_robot.pet import PetController
 from desk_robot.proactive_brain import BrainDecision, InteractionTurn, ToolCall, VoiceSequence
+from desk_robot.runtime import Runtime
 from desk_robot.simulator import SimulatedChat, SimulatedHead, SimulatedSpeaker
+from test_phase3_voice_and_initiative import _make_settings, _signed_voice_headers
+from test_phase7_virtual_sessions import _open_app, _set_env_tokens
 
 
 @pytest.mark.parametrize("case", ["mac-answer", "bridge-full", "bridge-answer"])
@@ -54,3 +63,79 @@ async def test_timer_question_channel(settings, case):
             assert timer.trigger_kind == "timer" and timer.due_at - timer.created_at == 300
     finally:
         await pet.close()
+
+
+@pytest.mark.parametrize("case", ["mac-answer", "bridge-full", "bridge-answer"])
+async def test_timer_question_through_routes(tmp_path, monkeypatch, case):
+    operator, tool = _set_env_tokens(monkeypatch)
+    speech = "s" * 40
+    monkeypatch.setenv("DESK_ROBOT_SPEECH_TOKEN", speech)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    rid = "robot-01"
+    url = f"/v1/pet/{rid}"
+    auth = {"Authorization": f"Bearer {operator}"}
+    question = "Remind me in a bit to stir the tea."
+    words = "In five minutes."
+    if case == "bridge-full":
+        words = "Remind me in five minutes to stir the tea."
+    proposed = []
+
+    def provider(request):
+        assert request.url.path == "/api/chat"
+        messages = json.loads(request.content)["messages"]
+        ctx = json.loads(next(m["content"] for m in reversed(messages) if m["role"] == "user"))
+        if ctx["text"] == question:
+            decision = {"action": "speak", "text": "How long?"}
+        elif not ctx.get("tool_results"):
+            proposed.append(ctx["text"])
+            decision = {"action": "tool", "tool_calls": [{"name": "remind", "arguments": {
+                "op": "create", "trigger_kind": "timer", "trigger_query": "stir the tea",
+                "message": "Stir the tea.", "due_at": time.time() + 300,
+            }}]}
+        else:
+            decision = {"action": "silence"}
+        return httpx.Response(200, json={"message": {"content": json.dumps(decision)}})
+
+    runtime = Runtime(settings, speaker=SimulatedSpeaker(confirm_playback=True))
+    async with (
+        _open_app(create_app(settings, runtime=runtime)) as (rt, client),
+        httpx.AsyncClient(transport=httpx.MockTransport(provider), trust_env=False) as model,
+    ):
+        rt.conversation.chat.client = model
+        rt.pet.voice_monitor_ready = True
+        rt.multimodal = SimpleNamespace(
+            _turn_epoch={rid: 1}, hub=CameraFrameHub([rid]), close=AsyncMock(),
+        )
+        rt._voice_turn_generations = {rid: 1}
+        rt.voice_events = SimpleNamespace(
+            monitor_ready=True, _event_generation=1, bridge_session_id="timer-session",
+        )
+        first = await client.post(url + "/turn", headers=auth, json={
+            "text": question, "event_id": "question",
+        })
+        assert "How long" in first.raise_for_status().json()["text"]
+        assert rt.pet.turn_states[rid].timer_question.task.source_event_id == "question"
+        assert not rt.memory.list_standing_intents(rid)
+        payload = {"event_id": "answer", "text": words}
+        if case == "mac-answer":
+            reply = await client.post(url + "/turn", headers=auth, json=payload)
+        else:
+            body = json.dumps(payload, separators=(",", ":")).encode()
+            headers = _signed_voice_headers(
+                rid, "dev-01", 1, body, bridge_session_id=rt.voice_events.bridge_session_id,
+                tool_token=tool, speech_token=speech, receipt_id="33" * 16,
+            )
+            reply = await client.post(url + "/voice-turn", headers=headers, content=body)
+        assert reply.status_code == 200, reply.text
+        assert reply.json()["event_id"] == "answer"
+        assert len(proposed) == 1
+        if case != "mac-answer":
+            assert proposed == [words]
+        rows = rt.memory.list_standing_intents(rid)
+        if case == "bridge-answer":
+            assert not rows, [(r.source_event_id, r.trigger_kind, r.state) for r in rows]
+        else:
+            timer, = rows
+            assert timer.source_event_id == ("question" if case == "mac-answer" else "answer")
+            assert timer.trigger_kind == "timer" and timer.due_at - timer.created_at == 300
