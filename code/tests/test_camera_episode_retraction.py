@@ -433,7 +433,8 @@ async def test_camera_recall_after_cold_restart(fleet, tokens, edit_source, muta
 
 
 @pytest.mark.parametrize("edit_source", [False, True], ids=["book", "source"])
-async def test_camera_reply_after_delete(fleet, tokens, edit_source):
+@pytest.mark.parametrize("sent", [False, True], ids=["before-send", "after-send"])
+async def test_camera_reply_after_delete(fleet, tokens, edit_source, sent):
     async with _camera_session(fleet, tokens, edit_source, "delete") as session:
         rt, rid, description, mutate, target, _ = session
         checkpoint = rt.pet.states[rid].scene_checkpoint
@@ -442,13 +443,21 @@ async def test_camera_reply_after_delete(fleet, tokens, edit_source):
         class DelayedSpeaker(SimulatedSpeaker):
             @asynccontextmanager
             async def session(self, robots):
-                # After the answer was planned, before the actual permission recheck.
                 assert not self.spoken and self.last_playback_receipt_for(rid) is None
-                await mutate()
-                assert rt.memory.get_episode(rid, target) is None
-                grants.append(target)
                 async with super().session(robots):
+                    if not sent:
+                        await retract()
                     yield
+                    if sent:
+                        assert self.spoken == [(rid, description)]
+                        assert self.last_playback_receipt_for(rid).confirmed
+                        await retract()
+
+        async def retract():
+            await mutate()
+            assert rt.memory.get_episode(rid, target) is None
+            assert not rt.conversation.histories.get(rid)
+            grants.append(target)
 
         speaker = DelayedSpeaker(confirm_playback=True)
         rt.conversation.speaker = speaker
@@ -471,7 +480,23 @@ async def test_camera_reply_after_delete(fleet, tokens, edit_source):
             require_continuous=True,
         )
         assert age is not None and age <= rt.pet.max_observation_age
-        if edit_source:
+        if sent:
+            # Inspect dialogue alone: latest_change has a separate retirement test.
+            history = []
+
+            async def followup(context, available_tools, *, turn_generation=0):
+                history.append(context.get("conversation_history", []))
+                return BrainDecision(action="silence", turn_generation=turn_generation)
+
+            fresh = InteractionTurn(
+                rid, rt.pet.turn_states[rid].generation, "human", "What shall we do now?",
+                is_directed=True, source_event_id="after-settlement",
+            )
+            await rt.pet.run_brain_turn(rid, fresh, chat=SimpleNamespace(decide=followup))
+            previous, = history
+            replies = [row["content"] for row in previous if row["role"] == "assistant"]
+            assert replies == ([] if edit_source else [description])
+        elif edit_source:
             assert description not in result.text and all(
                 description not in text for _, text in speaker.spoken
             ), (result.text, speaker.spoken)
