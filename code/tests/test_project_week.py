@@ -762,6 +762,51 @@ async def test_desk_claims_are_independent_of_tool_batching(
             assert capture.await_count == sum(bool({"look", "survey"} & set(b)) for b in batches)
 
 
+@pytest.mark.parametrize("yesterday", [True, False], ids=["past-hit", "today-only"])
+async def test_current_look_does_not_backdate_a_sighting(tmp_path, monkeypatch, yesterday):
+    from desk_robot.memory import yesterday_local_window
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = load_settings(Path(__file__).parents[1] / "config/virtual-pet.toml", overrides={
+        "memory_dir": tmp_path / "memory", "trials_file": tmp_path / "trials.csv",
+    })
+    now = time.mktime((2026, 2, 3, 12, 0, 0, 0, 0, -1))
+    monkeypatch.setattr(time, "time", lambda: now)
+    start, end = yesterday_local_window(now)
+    claim = "I saw a blue key yesterday."
+    prompts = []
+
+    def model(request):
+        prompts.append(_activity_prompt(request))
+        if len(prompts) == 1:
+            recall = {"id": "history", "function": {"name": "recall", "arguments": {
+                "op": "search", "scope": "memory", "query": "blue key yesterday",
+            }}}
+            return httpx.Response(200, json={"message": {"tool_calls": [recall, _look_call()]}})
+        return _say(json.dumps({"action": "speak", "text": claim}))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as provider:
+        async with _project_app(settings, token, provider) as (rt, post, ask, projects):
+            await _set_scene(post, "red_tape_blue_keys")
+            assert rt.memory.remember(
+                _ROBOT, "key-note", "I saw a blue key.", kind="scene", witnessed=True,
+                source_robot=_ROBOT, observed_at=(start + end) / 2 if yesterday else now - 60,
+            )
+            answer = await ask("check-history", "Did you see a blue key yesterday? Look again now.")
+            _, final = prompts
+            results = final["tool_results"]
+            assert len(results) == 2 and all(row["ok"] for row in results)
+            data = {row["name"]: row["data"] for row in results}
+            assert data["look"]["captured"] and data["look"]["visible_matches"] == ["blue key"]
+            episodes = data["recall"]["memory_recall"]["episodes"]
+            assert [e["event_id"] for e in episodes] == (["key-note"] if yesterday else [])
+            assert data["recall"]["memory_recall"]["matched"] is yesterday
+            assert not await projects() and not rt.coordinator.has_motion_authority(_ROBOT)
+            assert (answer["text"] == claim) is yesterday
+            assert ((_ROBOT, claim) in rt.conversation.speaker.spoken) is yesterday
+
+
 @pytest.mark.parametrize("backend", ["desk", "mujoco"])
 @pytest.mark.parametrize(("scene", "hide", "expected", "report_past"), [
     ("default", ("blue keys",), "red key", False),
