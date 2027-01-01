@@ -614,3 +614,57 @@ async def test_planner_pose_tracks_camera_source(tmp_path, monkeypatch, clock, s
             anchored = rt.spatial.state(ROBOT).map_to_odom is not None
             assert anchored is not switch
             assert poses and (poses[0] is True) == anchored
+
+
+async def test_body_swap_rejects_an_unexpired_query_after_reanchoring(tmp_path, monkeypatch, clock):
+    from desk_robot.api import create_app
+    from test_phase7_virtual_sessions import _csrf_from_ui, _open_app, _set_env_tokens
+
+    _set_env_tokens(monkeypatch)
+    settings = virtual_settings(tmp_path, "desk")
+    settings.chat_backend = settings.speaker_backend = "simulated"
+    monkeypatch.delenv(settings.speech_bridge_token_env, raising=False)
+    async with _open_app(create_app(settings)) as (rt, client):
+        headers = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui((await client.get("/ui")).text)}
+        spatial = rt.spatial
+        state = spatial.state(ROBOT)
+
+        async def post(path, payload):
+            response = await client.post(
+                f"/ui/api/pet/{ROBOT}/{path}", headers=headers, json=payload,
+            )
+            return response.raise_for_status().json()
+
+        def plan(query):
+            start, heading = spatial.localized_pose_cell_heading(ROBOT, state.last_navigation_pose)
+            return spatial.plan_navigation(
+                ROBOT, start=start, heading=heading, label=query.label, query=query,
+            )
+
+        await post("permissions", {"camera_enabled": True, "motion_enabled": True})
+        assert state.map_to_odom and state.viewpoints
+        clock.now += 0.01
+        old = spatial.make_query(ROBOT, label="red keys")
+        _, prior, _ = plan(old)
+        assert prior.search_hint_mm is not None
+        head = rt.coordinator.heads[ROBOT]
+        assert (await post("desk/action", {"action": "swap_body"}))["ok"]
+        replacement = rt.coordinator.heads[ROBOT]
+        assert replacement is not head and not replacement.world.objects
+        assert not settings.robot(ROBOT).motion_enabled
+        assert state.map_to_odom is None and not state.viewpoints
+
+        await post("permissions", {"motion_enabled": True})
+        assert state.map_to_odom and state.viewpoints
+        assert state.body_boot == replacement.world.body_boot
+        assert state.camera_boot == replacement.world.head_boot
+        assert old.created_us <= spatial.now_us() < old.deadline_us
+        assert old.created_continuous_us <= spatial.now_continuous_us() < old.deadline_continuous_us
+        route, stale, _ = plan(old)
+        assert stale.status == "rejected" and stale.reason == "origin_map_or_camera_changed"
+        assert not route.cells
+        route, current, _ = plan(spatial.make_query(ROBOT, label=old.label))
+        assert current.status == "last_seen" and current.seen_at_wall_s == prior.seen_at_wall_s
+        assert current.confirmed_floor_mm is None and current.search_hint_mm is None
+        assert not route.cells and not rt.coordinator.has_motion_authority(ROBOT)
+        assert not any(cmd.startswith("drive ") for cmd in replacement.commands)
