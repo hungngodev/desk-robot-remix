@@ -157,7 +157,12 @@ def test_reopened_project_edit_requires_current_continuation(tmp_path):
     assert first.revision == 2 and store.event_replay_fenced(rid, "original")
     with pytest.raises(ProjectRevisionConflict, match="already applied"):
         store.update_project(rid, chart.id, 2, source_event_id="original", summary="Review sketch")
-    assert store.get_project(rid, chart.id) == first
+
+    def check_receipt(receipt):
+        saved = MemoryStore(tmp_path, [rid]).get_project(rid, chart.id)
+        assert saved == receipt, "stored project diverged from receipt"
+
+    check_receipt(first)
     continued = store.update_project(
         rid, chart.id, 2, source_event_id="original", summary="Review sketch",
         previous_edit_revision=first.revision,
@@ -175,6 +180,18 @@ def test_reopened_project_edit_requires_current_continuation(tmp_path):
         assert store.get_project(rid, chart.id) == corrected
     fresh = store.update_project(rid, chart.id, 4, source_event_id="fresh", next_experiment=old)
     assert (fresh.revision, fresh.next_experiment) == (5, old)
+    check_receipt(fresh)
+
+    # Canary: misuse continuation authority to commit the same edit twice,
+    # but give the verifier only the original successful receipt.
+    duplicate = store.update_project(
+        rid, chart.id, fresh.revision, source_event_id="fresh", next_experiment=old,
+        previous_edit_revision=fresh.revision,
+    )
+    assert (duplicate.revision, duplicate.next_experiment) == (6, old)
+    with pytest.raises(AssertionError, match="stored project diverged from receipt"):
+        check_receipt(fresh)
+    check_receipt(duplicate)
 
 
 async def test_reopened_journal_is_not_a_navigation_hint(settings, monkeypatch):
