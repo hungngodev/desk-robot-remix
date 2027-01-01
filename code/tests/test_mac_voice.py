@@ -1584,7 +1584,7 @@ async def test_mac_reply_at_clip_boundary(tmp_path, monkeypatch, order):
         return httpx.Response(200, json={"message": {"content": text}})
 
     async with _voice_replay(tmp_path, monkeypatch, planner, asyncio.Event()) as replay:
-        rt, voice, emit, clips, _ = replay
+        rt, voice, emit, clips, outputs = replay
         speaker, rid = rt.conversation.speaker, voice.rid
         finish = speaker.finish_playback
         accepted = []
@@ -1602,15 +1602,36 @@ async def test_mac_reply_at_clip_boundary(tmp_path, monkeypatch, order):
         assert speaker.playback_key(rid) == clip
         if order == "reconnect":
             assert speaker.last_playback_receipt_for(rid).status == "transmitted"
+            before = voice.media.status(rid)
+            assert before["camera_enabled"]
             await asyncio.wait_for(voice.close(), 3)
             assert first.done() and speaker.output is None
             assert speaker.playback_key(rid) is None
             assert not speaker.last_playback_confirmed_for(rid, utterance_id=utterance)
+            await rt.apply_owner_permissions(rid, mic_enabled=False)
+            muted = voice.media.status(rid)
+            assert muted["camera_enabled"] and not muted["mic_enabled"]
+            assert muted["mic_epoch"] > before["mic_epoch"]
+            assert await _saved_mic(rt) == 0
             fresh = MacVoice(rt, voice.send)
             fresh.attach()
             try:
                 assert fresh.owner != voice.owner
+                assert outputs[-1] == {
+                    "op": "listen", "epoch": muted["mic_epoch"], "enabled": False,
+                }
+                old_epoch = before["mic_epoch"]
+                await fresh.event(dict(event="mic", epoch=old_epoch, status="listening"))
+                await fresh.event(dict(event="onset", epoch=old_epoch, phrase=1))
+                await fresh.event(dict(
+                    event="words", epoch=old_epoch, phrase=1, text="Stale words.",
+                ))
+                assert rt.mac_mic == "muted" and fresh.pending is None and fresh.turn is None
+                await _menu_ack(fresh, False)
+                await _menu_toggle(fresh)
+                assert await _saved_mic(rt) == 1
                 await _menu_ack(fresh, True)
+                assert rt.mac_mic == "listening" and fresh.media.status(rid)["camera_enabled"]
                 epoch = fresh.media.status(rid)["mic_epoch"]
                 await fresh.event(dict(event="onset", epoch=epoch, phrase=1))
                 await fresh.event(dict(event="words", epoch=epoch, phrase=1,
