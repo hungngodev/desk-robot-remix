@@ -197,11 +197,28 @@ async def test_partial_key_cannot_ground_a_nonexistent_block(change):
         assert evidence is None and not block["detected"], (survey, block, evidence)
 
 
-@pytest.mark.parametrize("scene", ["genuine", "absent", "partial"])
-async def test_preview_does_not_invent_a_block_destination(tmp_path, monkeypatch, scene):
+def _block_view(world, scene):
     from io import BytesIO
 
     from PIL import Image
+
+    world.set_occluded("blue block", scene != "genuine")
+    render = world.render_pet_camera
+
+    def pixels():
+        with Image.open(BytesIO(render())) as source:
+            image = source.convert("RGB")
+        if scene == "partial":
+            image.paste((245, 245, 245), (140, 110, 162, 128))
+        out = BytesIO()
+        image.save(out, "JPEG", quality=95)
+        return out.getvalue()
+
+    return pixels
+
+
+@pytest.mark.parametrize("scene", ["genuine", "absent", "partial"])
+async def test_preview_does_not_invent_a_block_destination(tmp_path, monkeypatch, scene):
     from test_phase7_virtual_sessions import _open_app, _set_env_tokens
 
     token, _ = _set_env_tokens(monkeypatch)
@@ -210,19 +227,6 @@ async def test_preview_does_not_invent_a_block_destination(tmp_path, monkeypatch
     settings.pet_autostart_enabled = False
     async with _open_app(create_app(settings)) as (rt, client):
         head = rt.coordinator.heads["robot-01"]
-        world = head.world
-        world.set_occluded("blue block", scene != "genuine")
-        render = world.render_pet_camera
-
-        def pixels():
-            with Image.open(BytesIO(render())) as source:
-                image = source.convert("RGB")
-            if scene == "partial":
-                image.paste((245, 245, 245), (140, 110, 162, 128))
-            out = BytesIO()
-            image.save(out, "JPEG", quality=95)
-            return out.getvalue()
-
         commands = head.commands.copy()
         seq = head.camera_identity[1]
         path = "/v1/robots/robot-01/pickup"
@@ -232,7 +236,7 @@ async def test_preview_does_not_invent_a_block_destination(tmp_path, monkeypatch
             "destination": {"relation": "beside", "target": "block"},
         }
         with monkeypatch.context() as patch:
-            patch.setattr(world, "render_pet_camera", pixels)
+            patch.setattr(head.world, "render_pet_camera", _block_view(head.world, scene))
             response = await client.post(path + "/preview", headers=headers, json=request)
         assert response.status_code == 200
         pair = response.json()
@@ -247,6 +251,69 @@ async def test_preview_does_not_invent_a_block_destination(tmp_path, monkeypatch
             assert pair["landmark"]["observed_label"] == "blue block"
         else:
             assert pair["status"] == "unresolved", pair["landmark"]
+
+
+@pytest.mark.parametrize("scene", ["genuine", "absent", "partial"])
+async def test_reopened_block_recheck_needs_a_real_block(tmp_path, monkeypatch, scene):
+    import time
+
+    from test_phase7_virtual_sessions import _set_env_tokens
+    from test_project_brain_tool_outcome import _authorized_project_session, _native_project_calls
+    from test_project_week import (
+        _activity_prompt,
+        _look_call,
+        _measure_activity,
+        _observation_trace,
+        _record_view,
+        _say,
+    )
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    prompts = []
+
+    def planner(request):
+        context = _activity_prompt(request)
+        rows = context.get("tool_results", [])
+        if not rows:
+            prompts.append(context)
+            project, = context["active_projects"]
+            call = _look_call()
+            focus = project.get("observation", {}).get("label", "block")
+            call["function"]["arguments"]["focus"] = focus
+            return httpx.Response(200, json={"message": {"tool_calls": [call]}})
+        if rows[-1]["name"] == "look" and rows[-1]["data"].get("detected"):
+            project, = context["active_projects"]
+            return _native_project_calls([_record_view(project, rows[-1]["call_id"])])
+        return _say('{"action":"silence"}')
+
+    traces = []
+    saved = None
+    for visit in range(2):
+        async with _authorized_project_session(tmp_path, token, planner) as (rt, _, _, projects):
+            if not visit:
+                rt.memory.create_project("robot-01", "Desk journal")
+            before, = await projects()
+            if visit:
+                assert before == saved
+            head = rt.coordinator.heads["robot-01"]
+            seq = head.camera_identity[1]
+            with monkeypatch.context() as patch:
+                patch.setattr(head.world, "render_pet_camera", _block_view(head.world, scene))
+                start = time.time()
+                *_, receipts = await _measure_activity(rt, desk=False)
+                window = (start, time.time())
+            assert head.camera_identity[1] == seq + 1
+            assert len(prompts) == visit + 1
+            assert receipts[0]["ok"] and receipts[0]["data"]["captured"]
+            assert "detected" in receipts[0]["data"]
+            saved, = await projects()
+            traces.append(_observation_trace(
+                prompts[visit], receipts, {before["id"]: before}, [saved], window,
+            ))
+    expected = ["blue block"] if scene == "genuine" else []
+    assert traces[1]["confirmed_rechecks"] == expected, traces
+    assert saved["observed_label"] == (expected[0] if expected else None)
 
 
 async def test_same_color_neighbors_with_a_closed_ring_stay_distinct():
