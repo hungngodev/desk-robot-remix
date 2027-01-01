@@ -622,29 +622,35 @@ async def test_location_support_across_query_wording(
             assert ranks["voice-short"][1], ranks
 
     # Keep the original question fixed; only the second scripted search changes.
-    cfg = _copy_store(settings, tmp_path / "rephrase")
-    async with AsyncExitStack() as stack:
-        rt, client = await _open_runtime(stack, cfg)
-        search = {"op": "search", "scope": "memory", "query": "blue bike"}
-        response, prompts = await _turn(
-            client, rt, auth, rid, "rephrase-location", search,
-            text="Where did you last see the blue bike?",
-            followup=dict(search, query="blue bicycle"),
-        )
-        first, second = response.raise_for_status().json()["tool_results"]
-        assert first["ok"] and second["ok"]
-        assert prompts[1]["tool_results"] == [first]
-        assert prompts[2]["tool_results"] == [first, second]
-        found = []
-        for receipt in (first, second):
-            episodes = receipt["data"]["memory_recall"]["episodes"]
-            found.append(any(row["event_id"] == "current" and row["summary"] == samples["current"]
-                             for row in episodes))
-        with capsys.disabled():
-            print("D2 current before/after rephrase", remove_old, found)
-        assert found[1]
-        if remove_old:
-            assert "amber rack" not in json.dumps(prompts)
+    pairs = {}
+    for label, query in (("repeat-alias", "blue bike"), ("rephrase", "blue bicycle")):
+        cfg = _copy_store(settings, tmp_path / label)
+        async with AsyncExitStack() as stack:
+            rt, client = await _open_runtime(stack, cfg)
+            search = {"op": "search", "scope": "memory", "query": "blue bike"}
+            response, prompts = await _turn(
+                client, rt, auth, rid, "rephrase-location", search,
+                text="Where did you last see the blue bike?",
+                followup=dict(search, query=query),
+            )
+            first, second = response.raise_for_status().json()["tool_results"]
+            assert first["ok"] and second["ok"]
+            assert prompts[1]["tool_results"] == [first]
+            assert prompts[2]["tool_results"] == [first, second]
+            found = []
+            for receipt in (first, second):
+                episodes = receipt["data"]["memory_recall"]["episodes"]
+                found.append(any(
+                    row["event_id"] == "current" and row["summary"] == samples["current"]
+                    for row in episodes
+                ))
+            with capsys.disabled():
+                print("D2 current", remove_old, label, found)
+            pairs[label] = found
+            if remove_old:
+                assert "amber rack" not in json.dumps(prompts)
+    assert pairs["repeat-alias"][0] == pairs["rephrase"][0], pairs
+    assert pairs["rephrase"][1], pairs
 
     # Independent fork: no owner question, same two searches, no real model.
     from test_project_brain_tool_outcome import _authorized_project_session
