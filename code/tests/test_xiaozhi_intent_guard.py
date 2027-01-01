@@ -469,7 +469,9 @@ async def test_intent_dispatch_generation_boundary(monkeypatch, phase):
         assert invoked == spoken == history == []
 
 
-@pytest.mark.parametrize("phase", ["current", "turn", "reconnect", "abort"])
+@pytest.mark.parametrize("phase", [
+    "current", "turn", "reconnect", "abort", "prior_abort", "abort_again",
+])
 async def test_pinned_wake_reply_keeps_its_original_owner(monkeypatch, phase):
     prior = [SimpleNamespace(role="user", content="Which notebook?"),
              SimpleNamespace(role="assistant", content="The blue one.")]
@@ -517,6 +519,27 @@ async def test_pinned_wake_reply_keeps_its_original_owner(monkeypatch, phase):
     )
     for name in ("_finish_wakeup_reply", "checkWakeupWords", "handle_user_intent"):
         exec(source_function(name), namespace)
+
+    stops = []
+
+    async def record_stop(payload):
+        stops.append(json.loads(payload))
+
+    conn.session_id = "original"
+    conn.websocket = SimpleNamespace(send=record_stop)
+    conn.clear_queues = lambda: None
+    conn.clearSpeakStatus = lambda: None
+    exec(source_function("handleAbortMessage"), namespace)
+
+    async def abort():
+        await namespace["handleAbortMessage"](conn)
+        assert stops == [{"type": "tts", "state": "stop", "session_id": "original"}]
+        stops.clear()
+        assert conn.client_abort and conn.sentence_id == "initial"
+        assert bridge.connections["head"] is conn and bridge.voice_turn_generation["head"] == 4
+
+    if phase in {"prior_abort", "abort_again"}:
+        await abort()
     owner = asyncio.create_task(namespace["handle_user_intent"](conn, "hello pip"))
     try:
         await asyncio.wait_for(entered.wait(), 2)
@@ -525,22 +548,9 @@ async def test_pinned_wake_reply_keeps_its_original_owner(monkeypatch, phase):
             bridge.voice_turn_generation["head"] += 1
         elif phase == "reconnect":
             bridge.connections["head"] = object()
-        if phase == "abort":
-            stops = []
-
-            async def record_stop(payload):
-                stops.append(json.loads(payload))
-
-            conn.session_id = "original"
-            conn.websocket = SimpleNamespace(send=record_stop)
-            conn.clear_queues = lambda: None
-            conn.clearSpeakStatus = lambda: None
-            exec(source_function("handleAbortMessage"), namespace)
-            await namespace["handleAbortMessage"](conn)
-            assert stops == [{"type": "tts", "state": "stop", "session_id": "original"}]
-            assert conn.client_abort and conn.sentence_id == "initial"
-            assert bridge.connections["head"] is conn and bridge.voice_turn_generation["head"] == 4
-        elif phase != "current":
+        if phase in {"abort", "abort_again"}:
+            await abort()
+        elif phase in {"turn", "reconnect"}:
             conn.client_abort = True
             conn.sentence_id = "newer"
         release.set()
@@ -550,11 +560,12 @@ async def test_pinned_wake_reply_keeps_its_original_owner(monkeypatch, phase):
         await asyncio.gather(owner, return_exceptions=True)
         await asyncio.gather(*pending)
     assert starts == ["start"]
-    if phase == "current":
+    if phase in {"current", "prior_abort"}:
+        assert not conn.client_abort
         assert history == [*prior, SimpleNamespace(role="assistant", content="Hello there.")]
         assert audio == [("first", [b"fixture"], "Hello there."), ("last", [], None)]
     else:
-        expected_id = "initial" if phase == "abort" else "newer"
+        expected_id = "initial" if phase in {"abort", "abort_again"} else "newer"
         observed = conn.client_abort, conn.sentence_id, history, audio
         assert observed == (True, expected_id, prior, []), (
             conn.client_abort, conn.sentence_id == expected_id, len(history) - len(prior),
