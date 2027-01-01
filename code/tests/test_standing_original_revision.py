@@ -90,7 +90,7 @@ async def test_revised_target_not_eligible_from_old_camera_source(tmp_path, monk
             await asyncio.wait_for(allow_store.wait(), 5)
         ret = await actual_store(robot_id, change, **kwargs)
         if ret is not None and kwargs.get("camera_derived") and "red" in change.description:
-            stored.append((ret, change.description))
+            stored.append((ret, change))
             if len(stored) == 1:
                 entered.set()
                 await asyncio.wait_for(release.wait(), 5)
@@ -182,7 +182,8 @@ async def test_revised_target_not_eligible_from_old_camera_source(tmp_path, monk
                 target_id = await create_target("red shapes", NEW)
                 allow_store.set()
             await asyncio.wait_for(entered.wait(), 8)
-            original, summary = stored[0]
+            original, captured_change = stored[0]
+            summary = captured_change.description
             retained_id = original.event_id
             (first,) = [r for r in await rows() if r["event_id"] == retained_id]
             assert (
@@ -202,19 +203,25 @@ async def test_revised_target_not_eligible_from_old_camera_source(tmp_path, monk
                 assert (media.desk_view_revision(RID) != captured_view) is hide
                 consider = rt.pet._consider_speech
                 revisions = []
+                errors = []
 
                 def record(robot_id, change, *args, **kwargs):
-                    admitted = consider(robot_id, change, *args, **kwargs)
-                    checkpoint = state.scene_checkpoint
-                    if checkpoint and checkpoint.change is change and change.description == summary:
-                        context = rt.pet.build_working_context(RID)
-                        latest = context["observations"].get("latest_change")
-                        revisions.append((checkpoint.desk_revision, latest))
-                    return admitted
+                    try:
+                        admitted = consider(robot_id, change, *args, **kwargs)
+                        checkpoint = state.scene_checkpoint
+                        if checkpoint and checkpoint.change is change is captured_change:
+                            context = rt.pet.build_working_context(RID)
+                            latest = context["observations"].get("latest_change")
+                            revisions.append((checkpoint.desk_revision, latest))
+                        return admitted
+                    except Exception as exc:
+                        errors.append(exc)
+                        raise
 
                 monkeypatch.setattr(rt.pet, "_consider_speech", record)
                 release.set()
-                await wait(lambda: revisions or state.last_scene_frame_at != watermark)
+                await wait(lambda: errors or revisions or state.last_scene_frame_at != watermark)
+                assert not errors and state.last_error is None, (errors, state.last_error)
                 if not hide:
                     assert revisions
                 for revision, latest in revisions:
