@@ -175,3 +175,61 @@ def test_reopened_project_edit_requires_current_continuation(tmp_path):
         assert store.get_project(rid, chart.id) == corrected
     fresh = store.update_project(rid, chart.id, 4, source_event_id="fresh", next_experiment=old)
     assert (fresh.revision, fresh.next_experiment) == (5, old)
+
+
+async def test_reopened_journal_is_not_a_navigation_hint(settings, monkeypatch):
+    from desk_robot.object_search import SearchViewpoint
+    from desk_robot.object_targets import ObjectEvidence
+    from desk_robot.runtime import Runtime
+    from test_spatial_runtime_integration import SpatialHead, _seed_safe_grid
+
+    rid = "robot-01"
+    store = MemoryStore(settings.memory_dir, [robot.id for robot in settings.robots])
+    at = time.time() - 20
+    assert record(store, rid, "view", at, "Blue key beside the tray")
+    journal = store.create_project(rid, "Journal", source_event_id="start")
+    store.update_project(
+        rid, journal.id, journal.revision, source_event_id="view",
+        desk_observation=lambda: ("blue key", at),
+    )
+    rt = Runtime(settings)
+    try:
+        assert rt.memory is not store
+        project, = _load_local_active_projects(rt.pet, rid, query_text="keys", habits=())
+        observation = project["observation"]
+        assert observation["historical_not_current"] and observation["label"] == "blue key"
+        now = rt.spatial.now_us()
+        monkeypatch.setattr(rt.spatial, "now_us", lambda: now)
+        _seed_safe_grid(rt.spatial, rid, SpatialHead(rid))
+        st = rt.spatial.state(rid)
+        rt.spatial.register_viewpoint(rid, SearchViewpoint(
+            robot_id=rid, origin_id=st.origin_id, epoch=st.epoch, anchor_id=st.anchor_id,
+            calibration_id=st.calibration_id, viewpoint_id="east", cell=(4, 2), heading=0,
+            priority=1, previously_reachable=True, inspected_in_request=False,
+        ))
+
+        def plan():
+            return rt.spatial.plan_navigation(
+                rid, start=(2, 2), heading=0, label=observation["label"], now_us=now,
+            )
+
+        control, _, _ = rt.spatial.plan_navigation(rid, start=(2, 2), goal=(4, 2), now_us=now)
+        assert control.status == "planned" and not control.may_execute
+        route, target, search = plan()
+        assert route.status == "rejected" and search.reason == "no_same_map_last_seen_hint"
+        assert target.status == "unknown" and target.search_hint_mm is None
+        assert rt.spatial.record_object_sighting(rid, ObjectEvidence(
+            robot_id=rid, label=observation["label"], source="camera_seen",
+            seen_at_wall_s=time.time() - 4, receipt_us=now - 3_000_000, captured_us=now - 3_000_000,
+            origin_id=st.origin_id, epoch=st.epoch, anchor_id=st.anchor_id,
+            calibration_id=st.calibration_id, camera_boot=st.camera_boot,
+            host_boot_id=rt.spatial.host_boot_id, camera_grant=settings.camera_consent_generation,
+            frame_seq=1, floor_mm=(240, 50), projection_qualified=True, confidence=0.9,
+        ))
+        route, target, search = plan()
+        assert route.status == "planned" and not route.may_execute
+        assert target.status == "last_seen" and target.confirmed_floor_mm is None
+        assert search.status == "viewpoint_proposal" and search.viewpoint_id == "east"
+        assert not rt.coordinator.jobs and not rt.coordinator.has_motion_authority(rid)
+    finally:
+        await rt.close()
