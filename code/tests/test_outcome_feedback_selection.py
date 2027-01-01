@@ -731,3 +731,52 @@ def test_current_habit_database_can_learn_and_forget_after_reopen(tmp_path):
     reopened = MemoryStore(root, [_RID])
     reopened.forget_linked_context(_RID, event_ids=("note",))
     assert {h.key: h.value for h in reopened.list_habits(_RID)} == {"tempo": 3}
+
+
+@pytest.mark.parametrize("rated", [False, True], ids=["unanswered", "rated-next-day"])
+async def test_delivered_invitation_needs_explicit_feedback(tmp_path, monkeypatch, rated):
+    from test_project_brain_tool_outcome import _authorized_project_session
+    from test_project_week import _activity_prompt, _invite, _opportunity, _say
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    now = time.mktime((2026, 2, 1, 14, 0, 0, 0, 0, -1))
+    localtime = time.localtime
+    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setattr(time, "localtime", lambda t=None: localtime(now if t is None else t))
+    invitation = "Would you like to try origami?"
+    prompts = []
+
+    def model(request):
+        prompts.append(_activity_prompt(request))
+        return _invite(invitation) if len(prompts) == 1 else _say('{"action":"silence"}')
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, _):
+        await _opportunity(rt)
+        assert rt.conversation.speaker.spoken == [(_RID, invitation)]
+        row, = rt.memory.list_outcomes(_RID)
+        assert row.outcome == "spoken_confirmed" and row.chosen_action == "speak"
+        assert row.event_id and row.feedback is None and _signal(rt.memory) is None
+
+    now += 86400
+    expected = {"signal": "timing_negative", "event_id": row.event_id} if rated else None
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, _):
+        assert rt.memory.get_outcome(_RID, row.id).feedback is None
+        assert _signal(rt.memory) is None
+        if rated:
+            result = await post(_PET + "/feedback", {
+                "event_id": row.event_id, "outcome_id": row.id, "feedback": "Bad time.",
+            })
+            assert result["updated"] == 1 and result["outcome_id"] == row.id
+            assert rt.memory.feedback_source_event(_RID, expected) == row.event_id
+        await _opportunity(rt)
+        assert len(prompts) == 2 and not rt.conversation.speaker.spoken
+        assert all(p["role"] == "initiative" for p in prompts)
+        advice = [
+            h["value"] for h in prompts[-1].get("habits", []) if h["key"] == "feedback_signal"
+        ]
+        assert advice == ([expected] if rated else [])
+
+    fresh = MemoryStore(tmp_path / "memory", [_RID])
+    assert _signal(fresh) == expected
+    assert fresh.get_outcome(_RID, row.id).feedback == ("Bad time." if rated else None)
