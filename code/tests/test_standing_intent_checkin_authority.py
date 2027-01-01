@@ -30,6 +30,7 @@ async def until(predicate, timeout=10):
 
 @pytest.mark.parametrize("disposition", [
     "target-delete", "linked-forget", "unrelated-delete", "target-delete-after-take",
+    "close-before-original-ack",
     "close-before-return", "close-after-take", "quiet-before-wav", "tts-failure",
 ])
 async def test_natural_checkin_authority(tmp_path, monkeypatch, disposition):
@@ -115,6 +116,49 @@ async def test_natural_checkin_authority(tmp_path, monkeypatch, disposition):
         async def ack(voice, clip, played):
             await voice.event({"event": "ended", "id": clip["id"], "played": played})
 
+        async def reopen_checkin(initial_count, prior, source):
+            # True same-db reopen: known-unsent can offer once on a fresh genuine
+            # tick, whereas a possible native handoff remains spent after shutdown.
+            fresh_native = []
+            async with app.router.lifespan_context(app):
+                fresh = app.state.runtime
+                assert fresh is not rt and fresh.memory is not rt.memory
+                restored = (await rows())[target["id"]]
+                assert restored["state"] == "ambiguous" and restored["delivery_count"] == 0
+                assert restored["checkin_count"] == initial_count
+                assert restored["attempt_id"] == prior["attempt_id"]
+                assert (await rows())[unrelated["id"]] == unrelated
+                assert await witness() == source
+                fresh_voice = await start_voice(fresh, fresh_native)
+                try:
+                    await until(lambda: RID in fresh.pet._last_housekeeping_at)
+                    if initial_count == 0:
+                        await until(lambda: len(plays(fresh_native)) == 1)
+                        check = next(
+                            t for t, tag in fresh.pet._owned_task_meta.items()
+                            if tag == (RID, "standing_intent_checkin") and not t.done()
+                        )
+                        clip = plays(fresh_native)[0]
+                        if disposition == "close-before-original-ack":
+                            await ack(fresh_voice, plays(native)[0], True)
+                            assert fresh.conversation.speaker.playback_key(RID) == clip["id"]
+                        await ack(fresh_voice, clip, True)
+                        assert await asyncio.wait_for(check, 5) == [target["id"]]
+                    else:
+                        await until(lambda: all(
+                            task.done() or owner[1] != "standing_intent_checkin"
+                            for task, owner in fresh.pet._owned_task_meta.items()
+                        ))
+                        assert not plays(fresh_native)
+                    assert syntheses == [REMINDER, CHECKIN]
+                    final = (await rows())[target["id"]]
+                    assert final["state"] == "ambiguous" and final["checkin_count"] == 1
+                    assert final["attempt_id"] == prior["attempt_id"]
+                    assert final["delivery_count"] == 0
+                    assert not fresh.coordinator.has_motion_authority(RID)
+                finally:
+                    await fresh_voice.close()
+
         life = app.router.lifespan_context(app)
         await life.__aenter__()
         rt = app.state.runtime
@@ -145,6 +189,29 @@ async def test_natural_checkin_authority(tmp_path, monkeypatch, disposition):
             await post("/sound-event", {"kind": "whistle", "description": CUE})
             await until(lambda: len(plays(native)) == 1)
             assert syntheses == [REMINDER] and plays(native)[0]["pcm"]
+            if disposition == "close-before-original-ack":
+                claimed = (await rows())[target["id"]]
+                assert claimed["state"] == "claimed" and claimed["attempt_id"]
+                receipt = rt.conversation.speaker.last_playback_receipt_for(RID)
+                assert receipt.status == "transmitted"
+                assert receipt.utterance_id == claimed["attempt_id"]
+                source = await witness()
+                delivery = next(
+                    t for t, tag in rt.pet._owned_task_meta.items()
+                    if tag == (RID, "standing_intent") and not t.done()
+                )
+                exit_started = True
+                await asyncio.wait_for(life.__aexit__(None, None, None), 8)
+                assert rt.process_shutdown_confirmed and delivery.done()
+                if not delivery.cancelled():
+                    assert delivery.result() == []
+                saved = rt.memory.get_standing_intent(target["id"])
+                assert saved.state == "ambiguous" and saved.attempt_id == claimed["attempt_id"]
+                assert saved.delivery_count == saved.checkin_count == 0
+                await voice.close()
+                voice = None
+                await reopen_checkin(0, claimed, source)
+                return
             await ack(voice, plays(native)[0], False)
             await until(lambda: rt.memory.get_standing_intent(target["id"]).state == "ambiguous")
             prior = (await rows())[target["id"]]
@@ -273,33 +340,4 @@ async def test_natural_checkin_authority(tmp_path, monkeypatch, disposition):
         if disposition not in ("close-before-return", "close-after-take"):
             return
 
-        # True same-db reopen: known-unsent can offer once on a fresh genuine
-        # tick, whereas a possible native handoff remains spent after shutdown.
-        fresh_native = []
-        async with app.router.lifespan_context(app):
-            fresh = app.state.runtime
-            assert fresh is not rt and fresh.memory is not rt.memory
-            restored = (await rows())[target["id"]]
-            assert restored["checkin_count"] == initial_count
-            assert restored["attempt_id"] == prior["attempt_id"]
-            assert (await rows())[unrelated["id"]] == unrelated
-            assert await witness() == source
-            fresh_voice = await start_voice(fresh, fresh_native)
-            try:
-                await until(lambda: RID in fresh.pet._last_housekeeping_at)
-                if initial_count == 0:
-                    await until(lambda: len(plays(fresh_native)) == 1)
-                    await ack(fresh_voice, plays(fresh_native)[0], True)
-                else:
-                    await until(lambda: all(
-                        task.done() or owner[1] != "standing_intent_checkin"
-                        for task, owner in fresh.pet._owned_task_meta.items()
-                    ))
-                    assert not plays(fresh_native)
-                assert syntheses == [REMINDER, CHECKIN]
-                final = (await rows())[target["id"]]
-                assert final["state"] == "ambiguous" and final["checkin_count"] == 1
-                assert final["attempt_id"] == prior["attempt_id"] and final["delivery_count"] == 0
-                assert not fresh.coordinator.has_motion_authority(RID)
-            finally:
-                await fresh_voice.close()
+        await reopen_checkin(initial_count, prior, source)
