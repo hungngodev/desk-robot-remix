@@ -2977,8 +2977,11 @@ async def test_first_project_outcome_includes_sibling_recall(tmp_path, monkeypat
     token, _ = _set_env_tokens(monkeypatch)
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
     queries = []
+    requests = 0
 
     def model(request):
+        nonlocal requests
+        requests += 1
         if _activity_prompt(request).get("tool_results"):
             return _say('{"action":"silence"}')
         return httpx.Response(200, json={"message": {"content": "", "tool_calls": [
@@ -3000,18 +3003,27 @@ async def test_first_project_outcome_includes_sibling_recall(tmp_path, monkeypat
             return search(robot_id, query, **kwargs)
 
         monkeypatch.setattr(rt.memory, "search", lookup)
-        state = await _opportunity(rt)
+        state, *_, receipts = await _measure_activity(rt, desk=False)
         assert queries == ["lamp"]
         assert not rt.conversation.speaker.spoken
         saved, = await projects()
         assert saved["title"] == "Kites" and saved["revision"] == 1
+        read, write = receipts
+        assert read["name"] == "recall" and read["ok"] is not unavailable
+        assert write["name"] == "idea" and write["ok"]
+        assert write["project_result"] == "project_created"
+        assert write["data"]["project_id"] == saved["id"]
+        assert write["data"]["revision"] == saved["revision"]
         decision = state.last_activity_decision
 
     async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
         assert await projects() == [saved]
         outcome, = rt.memory.list_outcomes(_ROBOT)
         expected = "tool_partial" if unavailable else "tool_only"
-        assert (decision, outcome.outcome) == (expected, expected)
+        assert (decision, outcome.outcome) == (expected, expected), (
+            requests, read["ok"], write["project_result"], saved["revision"],
+            decision, outcome.outcome,
+        )
 
 
 @pytest.mark.parametrize("mixed", [False, True])
