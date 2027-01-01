@@ -83,6 +83,15 @@ async def test_next_prompt_after_camera_episode_delete(fleet, tokens, delete_sou
 
 @pytest.mark.parametrize("delete_source", [False, True])
 async def test_camera_delete_while_project_edit_is_pending(fleet, tokens, delete_source):
+    await _journal_delete(fleet, tokens, delete_source, after_commit=False)
+
+
+@pytest.mark.parametrize("delete_source", [False, True])
+async def test_camera_delete_after_project_edit_commits(fleet, tokens, delete_source):
+    await _journal_delete(fleet, tokens, delete_source, after_commit=True)
+
+
+async def _journal_delete(fleet, tokens, delete_source, *, after_commit):
     offered = []
     async with _camera_session(fleet, tokens, delete_source) as session:
         rt, rid, description, remove, target = session
@@ -101,7 +110,8 @@ async def test_camera_delete_while_project_edit_is_pending(fleet, tokens, delete
                 "expected_revision": shown["revision"], "summary": latest["description"],
             }
             # Operator mutation after prompt capture, before the planner returns.
-            await remove()
+            if not after_commit:
+                await remove()
             return BrainDecision(
                 action="tool", turn_generation=turn_generation,
                 tool_calls=(ToolCall("edit", "idea", args, turn_generation=turn_generation),),
@@ -114,16 +124,44 @@ async def test_camera_delete_while_project_edit_is_pending(fleet, tokens, delete
         )
         await rt.pet.run_brain_turn(rid, turn, chat=SimpleNamespace(decide=revise))
         assert offered == [project.revision]
+        if after_commit:
+            committed = rt.memory.get_project(rid, project.id)
+            assert (committed.summary, committed.revision) == (description, project.revision + 1)
+            # An independent record with identical words is not a camera derivative.
+            story = rt.memory.create_project(rid, "Fiction", description)
+            await remove()
         assert rt.memory.get_episode(rid, target) is None
         after = rt.memory.get_project(rid, project.id)
 
     reopened = create_app(fleet)
     async with reopened.router.lifespan_context(reopened):
-        fresh = reopened.state.runtime.memory
+        current = reopened.state.runtime
+        fresh = current.memory
         assert fresh is not rt.memory and fresh.get_episode(rid, target) is None
         saved = fresh.get_project(rid, project.id)
         assert saved == after
         assert saved is not None
+        if after_commit:
+            assert fresh.get_project(rid, story.id) == story
+            prompts = []
+
+            async def read(context, available_tools, *, turn_generation=0):
+                prompts.append({p["id"]: p["summary"] for p in context["active_projects"]})
+                return BrainDecision(action="silence", turn_generation=turn_generation)
+
+            turn = InteractionTurn(
+                rid, current.pet.turn_states[rid].generation, "human",
+                "What are my current projects?", is_directed=True, source_event_id="reopen",
+            )
+            await current.pet.run_brain_turn(rid, turn, chat=SimpleNamespace(decide=read))
+            shown, = prompts
+            assert shown[story.id] == description
+            assert shown[project.id] == saved.summary
+            if delete_source:
+                assert description not in saved.summary
+            else:
+                assert saved == committed
+            return
         expected = (project.summary, project.revision) if delete_source else (
             description, project.revision + 1,
         )
