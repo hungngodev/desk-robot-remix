@@ -1,22 +1,28 @@
-"""DOT-093: deleting a camera memory must also retire its prompt copy."""
+"""DOT-093: editing or deleting a camera memory must also retire its prompt copy."""
 
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 
 import httpx
 import pytest
 from desk_robot.api import create_app
 from desk_robot.proactive_brain import BrainDecision, InteractionTurn, ToolCall
+from desk_robot.sleep_clock import validate_elapsed_with_sleep
 from desk_robot.vision import SceneChange
 from test_pet import ChangingCamera, wait_for
 
 
 @asynccontextmanager
-async def _camera_session(fleet, tokens, delete_source):
+async def _camera_session(fleet, tokens, edit_source, mutation):
     rid = "robot-01"
     description = "A visitor walked up to the desk."
 
+    comparisons = 0
+
     async def compare(before, after):
+        nonlocal comparisons
+        comparisons += 1
         return SceneChange("person", description, .96)
 
     async def silent(context, available_tools, *, turn_generation=0):
@@ -46,55 +52,78 @@ async def _camera_session(fleet, tokens, delete_source):
         assert checkpoint.summary(pet, rid)["description"] == description
         assert rt.memory.remember(rid, "book", "A book", kind="scene",
                                   source_robot=rid, witnessed=True)
-        target = source if delete_source else "book"
+        target = source if edit_source else "book"
 
-        async def remove():
-            response = await client.delete(f"/v1/pet/{rid}/memories/{target}")
-            assert response.status_code == 200 and response.json()["removed"]
-            assert rt.memory.get_episode(rid, target) is None
-            assert rt.memory.get_episode(rid, "book" if delete_source else source) is not None
+        async def mutate():
+            path = f"/v1/pet/{rid}/memories/{target}"
+            if mutation == "correct":
+                before = rt.memory.get_episode(rid, target)
+                provenance = rt.memory.get_camera_provenance(rid, target)
+                assert (provenance is not None) == edit_source
+                text = "A coat was on the chair." if edit_source else "A notebook"
+                response = await client.patch(path, json={"summary": text})
+                assert response.status_code == 200 and response.json()["corrected"] is True
+                current = rt.memory.get_episode(rid, target)
+                assert current == replace(before, summary=text) and current.operator_edited
+                assert rt.memory.get_camera_provenance(rid, target) == provenance
+            else:
+                response = await client.delete(path)
+                assert response.status_code == 200 and response.json()["removed"]
+                assert rt.memory.get_episode(rid, target) is None
+            assert rt.memory.get_episode(rid, "book" if edit_source else source) is not None
 
-        yield rt, rid, description, remove, target
+        try:
+            yield rt, rid, description, mutate, target
+        finally:
+            assert comparisons == 1, "a second scene comparison confounded the fixture"
 
 
-@pytest.mark.parametrize("delete_source", [False, True])
-async def test_next_prompt_after_camera_episode_delete(fleet, tokens, delete_source):
+@pytest.mark.parametrize("mutation", ["delete", "correct"])
+@pytest.mark.parametrize("edit_source", [False, True], ids=["book", "source"])
+async def test_next_prompt_after_camera_episode_edit(fleet, tokens, edit_source, mutation):
     prompts = []
 
     async def record(context, available_tools, *, turn_generation=0):
+        age, _ = validate_elapsed_with_sleep(
+            checkpoint.received_at, checkpoint.received_continuous_at, require_continuous=True,
+        )
+        assert age is not None and age <= pet.max_observation_age
         prompts.append(context["observations"].get("latest_change"))
         return BrainDecision(action="silence", turn_generation=turn_generation)
 
-    async with _camera_session(fleet, tokens, delete_source) as session:
-        rt, rid, description, remove, _ = session
+    async with _camera_session(fleet, tokens, edit_source, mutation) as session:
+        rt, rid, description, mutate, _ = session
         pet = rt.pet
-        await remove()
+        checkpoint = pet.states[rid].scene_checkpoint
+        await mutate()
         turn = InteractionTurn(
             rid, pet.turn_states[rid].generation, "human", "How is your day going?",
-            is_directed=True, source_event_id="after-delete",
+            is_directed=True, source_event_id="after-edit",
         )
         await pet.run_brain_turn(rid, turn, chat=SimpleNamespace(decide=record))
         latest, = prompts
-        if delete_source:
+        if edit_source:
             assert latest is None
         else:
             assert latest["description"] == description
 
 
-@pytest.mark.parametrize("delete_source", [False, True])
-async def test_camera_delete_while_project_edit_is_pending(fleet, tokens, delete_source):
-    await _journal_delete(fleet, tokens, delete_source, after_commit=False)
+@pytest.mark.parametrize("mutation", ["delete", "correct"])
+@pytest.mark.parametrize("edit_source", [False, True], ids=["book", "source"])
+async def test_camera_edit_while_project_edit_is_pending(fleet, tokens, edit_source, mutation):
+    await _journal_edit(fleet, tokens, edit_source, mutation, after_commit=False)
 
 
-@pytest.mark.parametrize("delete_source", [False, True])
-async def test_camera_delete_after_project_edit_commits(fleet, tokens, delete_source):
-    await _journal_delete(fleet, tokens, delete_source, after_commit=True)
+@pytest.mark.parametrize("mutation", ["delete", "correct"])
+@pytest.mark.parametrize("edit_source", [False, True], ids=["book", "source"])
+async def test_camera_edit_after_project_edit_commits(fleet, tokens, edit_source, mutation):
+    await _journal_edit(fleet, tokens, edit_source, mutation, after_commit=True)
 
 
-async def _journal_delete(fleet, tokens, delete_source, *, after_commit):
+async def _journal_edit(fleet, tokens, edit_source, mutation, *, after_commit):
     offered = []
-    async with _camera_session(fleet, tokens, delete_source) as session:
-        rt, rid, description, remove, target = session
+    async with _camera_session(fleet, tokens, edit_source, mutation) as session:
+        rt, rid, description, mutate, target = session
         project = rt.memory.create_project(rid, "Visitor journal", "Keep a desk sketch")
 
         async def revise(context, available_tools, *, turn_generation=0):
@@ -111,7 +140,7 @@ async def _journal_delete(fleet, tokens, delete_source, *, after_commit):
             }
             # Operator mutation after prompt capture, before the planner returns.
             if not after_commit:
-                await remove()
+                await mutate()
             return BrainDecision(
                 action="tool", turn_generation=turn_generation,
                 tool_calls=(ToolCall("edit", "idea", args, turn_generation=turn_generation),),
@@ -129,15 +158,18 @@ async def _journal_delete(fleet, tokens, delete_source, *, after_commit):
             assert (committed.summary, committed.revision) == (description, project.revision + 1)
             # An independent record with identical words is not a camera derivative.
             story = rt.memory.create_project(rid, "Fiction", description)
-            await remove()
-        assert rt.memory.get_episode(rid, target) is None
+            await mutate()
+        episode = rt.memory.get_episode(rid, target)
+        assert (episode is None) == (mutation == "delete")
         after = rt.memory.get_project(rid, project.id)
 
     reopened = create_app(fleet)
     async with reopened.router.lifespan_context(reopened):
         current = reopened.state.runtime
         fresh = current.memory
-        assert fresh is not rt.memory and fresh.get_episode(rid, target) is None
+        assert fresh is not rt.memory and fresh.get_episode(rid, target) == episode
+        if mutation == "correct":
+            assert fresh.get_episode(rid, target).operator_edited
         saved = fresh.get_project(rid, project.id)
         assert saved == after
         assert saved is not None
@@ -157,12 +189,12 @@ async def _journal_delete(fleet, tokens, delete_source, *, after_commit):
             shown, = prompts
             assert shown[story.id] == description
             assert shown[project.id] == saved.summary
-            if delete_source:
+            if edit_source:
                 assert description not in saved.summary
             else:
                 assert saved == committed
             return
-        expected = (project.summary, project.revision) if delete_source else (
+        expected = (project.summary, project.revision) if edit_source else (
             description, project.revision + 1,
         )
         assert (saved.summary, saved.revision) == expected
