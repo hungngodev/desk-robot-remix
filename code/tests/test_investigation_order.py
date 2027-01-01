@@ -294,3 +294,58 @@ async def test_quiet_choice_after_visual_investigation(tmp_path, monkeypatch, ca
     rows = fresh.list_outcomes(_ROBOT)
     assert [r.outcome for r in rows] == ([] if case == "idle" else [outcome])
     assert all(r.chosen_action == "silence" and r.feedback is None for r in rows)
+
+
+async def test_newer_abstention_retires_prior_look_before_private_write(tmp_path, monkeypatch):
+    from desk_robot.memory import MemoryStore
+    from test_phase7_virtual_sessions import _make_settings
+    from test_project_brain_tool_outcome import _project_app
+    from test_project_week import _measure_activity, _record_view, _set_scene
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = _make_settings(tmp_path)
+    settings.vision_model = "test-local-vision"
+    images = []
+
+    def model(request):
+        body = json.loads(request.content)
+        if body["model"] == settings.vision_model:
+            image, = body["messages"][0]["images"]
+            images.append(image)
+            return _say(json.dumps({
+                "answer": "I see a blue key.", "visually_supported": len(images) == 1,
+                "confidence": 0.9,
+            }))
+        rows = _activity_prompt(request).get("tool_results", [])
+        if len(rows) < 2:
+            call = _look_call()
+            call["id"] = "second" if rows else "first"
+            call["function"]["arguments"]["focus"] = "blue key"
+        elif len(rows) == 2:
+            first, second = rows
+            assert first["ok"] and first["data"]["visible_matches"] == ["blue key"]
+            assert not second["ok"] and second["error"] == "observation_unavailable"
+            assert not second["data"]
+            call = {"id": "save", "function": {
+                "name": "idea", "arguments": _record_view({"id": game.id}, "first"),
+            }}
+        else:
+            return _say('{"action":"silence"}')
+        assert call["function"]["name"] in {t["function"]["name"] for t in body["tools"]}
+        return httpx.Response(200, json={"message": {"tool_calls": [call]}})
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as provider,
+        _project_app(settings, token, provider) as (rt, post, _, _),
+    ):
+        rt.pet.scene.client = provider
+        await _set_scene(post, "red_tape_blue_keys")
+        game = rt.memory.create_project(_ROBOT, "Find changes")
+        *_, receipts = await _measure_activity(rt, desk=False)
+        assert len(images) == 2 and images[0] == images[1]
+        first, second, edit = receipts
+        assert first["ok"] and not second["ok"]
+        assert edit["name"] == "idea" and not edit["ok"]
+        assert edit["project_result"] == "project_observation_unavailable"
+    assert MemoryStore(tmp_path / "memory", [_ROBOT]).get_project(_ROBOT, game.id) == game
