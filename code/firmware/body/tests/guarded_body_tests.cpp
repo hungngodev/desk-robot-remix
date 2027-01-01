@@ -4060,6 +4060,8 @@ static void eight_lane_optical_words_are_read_only_and_expire() {
   CHECK(!body.state().armed); // diagnostic cannot grant any motor authority
 }
 
+static desk_robot::ImuAttitudeLimits reload_guided_imu();
+
 static void mpu_slow_lift_stops_before_drive_lease_expires() {
   using desk_robot::BodyProfile;
   for (const auto profile : {BodyProfile::StepperGuarded, BodyProfile::DcGuarded}) {
@@ -4136,7 +4138,7 @@ static void mpu_slow_lift_stops_before_drive_lease_expires() {
     boot_body.require_imu_for_motion(true);
     boot_body.require_imu_attitude_guard(true);
     boot_body.set_imu_identity(4, 0x68, 0);
-    CHECK(boot_body.configure_imu_attitude_limits({{0, 0, 16384}, 800, 12000, 20000}));
+    CHECK(boot_body.configure_imu_attitude_limits(reload_guided_imu()));
     for (std::uint32_t now : {50U, 100U}) {
       imu.at_ms = now;
       fresh(boot_guard, now);
@@ -5002,6 +5004,23 @@ struct FixedCalibrationStorage {
   }
 };
 using ImuCalibrationStorage = FixedCalibrationStorage<28>;
+
+// Same upright sample and bounds as the guided setup in test_body_setup.py.
+static desk_robot::ImuAttitudeLimits reload_guided_imu() {
+  const desk_robot::CliffCalibrationOwner owner{{2, 1, 2, 3, 4, 5}};
+  const desk_robot::ImuAttitudeLimits good{{0, 0, 16384}, 789, 12288, 20480};
+  ImuCalibrationStorage store;
+  CHECK(desk_robot::write_stored_imu_calibration(store, owner, good));
+  const auto saved = store.bytes;
+  auto invalid = good;
+  invalid.upright_accel[2] = 0;
+  CHECK(!desk_robot::write_stored_imu_calibration(store, owner, invalid));
+  CHECK(store.bytes == saved && store.length == saved.size());
+  desk_robot::ImuAttitudeLimits loaded{};
+  CHECK(desk_robot::read_stored_imu_calibration(store, owner, loaded));
+  CHECK(desk_robot::encode_stored_imu_calibration(loaded, owner) == saved);
+  return loaded;
+}
 
 static void installed_imu_storage_requires_owner_and_verified_write() {
   const desk_robot::CliffCalibrationOwner owner{{2, 1, 2, 3, 4, 5}};
