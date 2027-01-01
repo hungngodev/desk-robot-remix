@@ -1777,10 +1777,13 @@ async def test_owner_correction_does_not_replay_observation_reply(tmp_path, monk
         assert (await ask("new", "Another round?"))["text"] == "Original"
 
 
-@pytest.mark.parametrize("case", ["visible", "hidden", "visible-corrected", "hidden-corrected"])
+@pytest.mark.parametrize("case", [
+    "visible", "hidden", "visible-corrected", "hidden-corrected", "visible-quiet",
+])
 async def test_rediscovered_project_keeps_owner_revision(tmp_path, monkeypatch, case):
     token, _ = _set_env_tokens(monkeypatch)
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    rounds = []
     title = "Moon puzzle"
     corrected = case.endswith("-corrected")
     hidden = case.startswith("hidden")
@@ -1788,6 +1791,7 @@ async def test_rediscovered_project_keeps_owner_revision(tmp_path, monkeypatch, 
     def model(request):
         ctx = _activity_prompt(request)
         rows = ctx.get("tool_results", [])
+        rounds.append([r.get("project_result") for r in rows])
         if not rows:
             shown = {p["id"] for p in ctx["active_projects"]}
             assert (game.id in shown) == (not hidden)
@@ -1798,9 +1802,12 @@ async def test_rediscovered_project_keeps_owner_revision(tmp_path, monkeypatch, 
             shown = {p["id"]: p["revision"] for p in ctx["active_projects"]}
             if shown.get(prior["project_id"], 1) > 1:
                 return _say('{"action":"silence"}')
-            return _native_project_calls([{
+            edit = {
                 "op": "update_project", "project_id": prior["project_id"], "summary": "Try blue.",
-            }], prefix="revise")
+            }
+            if case == "visible-quiet":
+                edit["on_success"] = {"action": "silence"}
+            return _native_project_calls([edit], prefix="revise")
         return _say('{"action":"silence"}')
 
     async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, _):
@@ -1819,10 +1826,17 @@ async def test_rediscovered_project_keeps_owner_revision(tmp_path, monkeypatch, 
             return results
 
         monkeypatch.setattr(ActiveToolRegistry, "execute_batch", after_lookup)
-        await _opportunity(rt)
+        state = await _opportunity(rt)
         saved = rt.memory.get_project(_ROBOT, game.id)
         assert saved.summary == ("Keep green." if corrected else "Try blue.")
         assert saved.revision == 2
+        if case in {"visible", "visible-quiet"}:
+            assert state.last_activity_decision == "tool_only"
+            assert not rt.conversation.speaker.spoken
+    if case in {"visible", "visible-quiet"}:
+        async with _authorized_project_session(tmp_path, token, model) as (reopened, _, _, _):
+            assert reopened.memory.get_project(_ROBOT, game.id) == saved
+        assert len(rounds) == (2 if case == "visible-quiet" else 3), rounds
 
 
 @pytest.mark.parametrize("expected", [None, 2])
