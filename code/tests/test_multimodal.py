@@ -6332,7 +6332,7 @@ async def test_stream_preserves_a_faint_object_and_only_confirms_it_if_persisten
 
 @pytest.mark.parametrize("scene", [
     "static", "flicker", "occlusion", "change",
-    "static-hue", "brief-hue", "lasting-hue", "brief-bright",
+    "static-hue", "brief-hue", "lasting-hue", "brief-bright", "brief-hue-2fps",
 ])
 async def test_stream_during_spoken_visual_question(monkeypatch, scene):
     from desk_robot import multimodal
@@ -6349,7 +6349,8 @@ async def test_stream_during_spoken_visual_question(monkeypatch, scene):
         return result
 
     monkeypatch.setattr(multimodal, "_prepare", prepare)
-    color_case = scene in ("static-hue", "brief-hue", "lasting-hue", "brief-bright")
+    publish_all = scene == "brief-hue-2fps"
+    color_case = publish_all or scene in ("static-hue", "brief-hue", "lasting-hue", "brief-bright")
     if color_case:
         def tile(y, cr):
             photo = Image.new("YCbCr", (160, 120), (128, 128, 128))
@@ -6409,6 +6410,9 @@ async def test_stream_during_spoken_visual_question(monkeypatch, scene):
     visual = MultimodalOrchestrator(
         config(), {rid: head, "robot-02": Head()}, vision, asyncio.Lock(),
     )
+    if publish_all:
+        # Change publication cadence only. The five input frames and voice onset are identical.
+        visual.hub.speaking_fps = 2.0
     visual.start_streams()
     try:
         await asyncio.wait_for(finished.wait(), 5)
@@ -6437,9 +6441,14 @@ async def test_stream_during_spoken_visual_question(monkeypatch, scene):
             assert wire == [frames] and answer["answer"] == reply
             assert answer["latest_frame_age_ms"] == 0
             assert answer["frames_used"] == len(frames)
+            if publish_all:
+                assert stats["stream_frames_selected"] == 5 and not stats["stream_frames_skipped"]
+                assert [(f.received_at, f.jpeg) for f in visual.hub.frames[rid]] == [
+                    (101, red), (101.5, green), (102, red),
+                ]
             expected = {"static-hue": [red, red], "lasting-hue": [red, green]}
             assert frames == expected.get(scene, [red, green, red]), (
-                scene, [f.received_at for f in visual.hub.frames[rid]],
+                scene, [(f.received_at, f.motion_fraction) for f in visual.hub.frames[rid]],
                 stats["stream_frames_selected"], stats["stream_frames_skipped"],
                 answer["oldest_frame_age_ms"], [f == green for f in frames],
             )
