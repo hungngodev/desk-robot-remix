@@ -219,7 +219,8 @@ async def test_mixed_read_and_edit_use_only_current_completed_evidence(tmp_path,
 
 
 @pytest.mark.parametrize(("case", "outcome"), [
-    ("idle", "silence"), ("seen", "tool_only"), ("abstain", "tool_failed"),
+    ("idle", "silence"), ("seen", "tool_only"),
+    ("miss", "tool_only"), ("abstain", "tool_failed"),
 ])
 async def test_quiet_choice_after_visual_investigation(tmp_path, monkeypatch, case, outcome):
     import base64
@@ -227,6 +228,7 @@ async def test_quiet_choice_after_visual_investigation(tmp_path, monkeypatch, ca
     from desk_robot.memory import MemoryStore
     from test_phase7_virtual_sessions import _make_settings
     from test_project_brain_tool_outcome import _project_app
+    from test_project_week import _set_scene
 
     token, _ = _set_env_tokens(monkeypatch)
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
@@ -242,7 +244,8 @@ async def test_quiet_choice_after_visual_investigation(tmp_path, monkeypatch, ca
             assert base64.b64decode(image, validate=True).startswith(b"\xff\xd8")
             images.append(len(image))
             return _say(json.dumps({
-                "answer": "I see a red key.", "visually_supported": case == "seen",
+                "answer": "No red key is visible." if case == "miss" else "I see a red key.",
+                "visually_supported": case != "abstain",
                 "confidence": 0.9,
             }))
         rows = _activity_prompt(request).get("tool_results", [])
@@ -256,9 +259,11 @@ async def test_quiet_choice_after_visual_investigation(tmp_path, monkeypatch, ca
 
     async with (
         httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as provider,
-        _project_app(settings, token, provider) as (rt, _, _, projects),
+        _project_app(settings, token, provider) as (rt, post, _, projects),
     ):
         rt.pet.scene.client = provider
+        if case == "miss":
+            await _set_scene(post, "red_tape_blue_keys")
         state = await _opportunity(rt)
         assert not rt.conversation.speaker.spoken
         assert await projects() == []
@@ -272,7 +277,13 @@ async def test_quiet_choice_after_visual_investigation(tmp_path, monkeypatch, ca
             assert len(prompts) == 2 and len(images) == 1
             row, = prompts[1]
             assert row["name"] == "look"
-            if case == "seen":
+            if case == "miss":
+                data = row["data"]
+                assert row["ok"] and row["status"] == "observed"
+                assert data["captured"] and data["source"] == "virtual_desk"
+                assert data["detected"] is False and data["visible_matches"] == []
+                assert "reason" not in data and data["description"] == "No red key is visible."
+            elif case == "seen":
                 assert row["data"]["description"] == "I see a red key."
                 assert row["ok"] and row["data"]["visible_matches"] == ["red key"]
             else:
