@@ -756,6 +756,80 @@ async def test_mac_operator_stop_owns_the_obsolete_model_turn(
             else:
                 await voice.close()
 
+
+@pytest.mark.parametrize("cancel_close", [False, True])
+async def test_device_teardown_reaps_stalled_helper(tmp_path, monkeypatch, cancel_close):
+    _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    # Same protocol in both arms. Simulate stalled EOF cleanup, with a hard exit of its own.
+    helper = """
+import json, sys, threading
+grant = json.loads(input())
+print(json.dumps(dict(event="mic", epoch=grant["epoch"], status="listening")), flush=True)
+sys.stdin.read()
+threading.Event().wait(12)
+"""
+    async with _open_app(create_app(settings)) as (rt, _):
+        ready = asyncio.get_running_loop().create_future()
+        leave, waiting = asyncio.Event(), asyncio.Event()
+        event = MacVoice.event
+
+        async def observe(voice, message):
+            await event(voice, message)
+            if message.get("event") == "mic" and not ready.done():
+                ready.set_result((voice, asyncio.current_task()))
+
+        monkeypatch.setattr(MacVoice, "event", observe)
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", helper,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        )
+        wait = proc.wait
+
+        async def observe_wait():
+            waiting.set()
+            return await wait()
+
+        async def session():
+            async with _device_session(rt, proc):
+                await leave.wait()
+
+        monkeypatch.setattr(proc, "wait", observe_wait)
+        closing = asyncio.create_task(session())
+        reader = None
+        try:
+            voice, reader = await asyncio.wait_for(asyncio.shield(ready), 3)
+            assert rt.mac_mic == "listening" and rt.conversation.speaker.output is voice
+            leave.set()
+            await asyncio.wait_for(waiting.wait(), 2)
+            assert proc.stdin.is_closing() and proc.returncode is None
+            if cancel_close:
+                closing.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(asyncio.shield(closing), 5)
+            else:
+                await asyncio.wait_for(asyncio.shield(closing), 5)
+            # Allow independently owned cleanup to use the real two-second fallback.
+            done, _ = await asyncio.wait({reader}, timeout=3)
+            assert done and proc.returncode is not None, (proc.returncode, voice.connected)
+            assert not voice.connected and rt.conversation.speaker.output is None
+            assert rt.virtual_media.mic_changed is None and rt.mic_permission_choice is None
+            assert rt.mac_mic == "unavailable"
+        finally:
+            leave.set()
+            proc.stdin.close()
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            await asyncio.wait_for(wait(), 3)
+            await asyncio.gather(closing, return_exceptions=True)
+            if reader is not None:
+                await asyncio.gather(reader, return_exceptions=True)
+
+
 async def test_reader_failure_closes_input_and_keeps_typed_pet_available(tmp_path, monkeypatch):
     _set_env_tokens(monkeypatch)
     settings = _make_settings(tmp_path)
