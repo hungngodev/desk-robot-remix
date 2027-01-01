@@ -676,9 +676,12 @@ async def _durable_turn_session(tmp_path, auth, planner):
             await voice.close()
 
 
-@pytest.mark.parametrize("reopen", [False, True], ids=["retained", "reopen"])
-@pytest.mark.parametrize("failed", [False, True], ids=["complete", "failed-answer"])
-async def test_completed_recall_retry_boundary(tmp_path, monkeypatch, capsys, reopen, failed):
+@pytest.mark.parametrize(("boundary", "failed"), [
+    ("retained", False), ("reopen", False), ("retained", True), ("reopen", True),
+    ("capacity", False),
+], ids=["complete-retained", "complete-reopen", "failed-answer-retained",
+        "failed-answer-reopen", "complete-capacity"])
+async def test_completed_recall_retry_boundary(tmp_path, monkeypatch, capsys, boundary, failed):
     token, _ = _set_env_tokens(monkeypatch)
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
     auth = {"Authorization": f"Bearer {token}"}
@@ -687,6 +690,8 @@ async def test_completed_recall_retry_boundary(tmp_path, monkeypatch, capsys, re
     receipts = []
 
     async def planner(context):
+        if context["text"] != question:
+            return _decision("silence")
         if not context.get("tool_results"):
             return _tools(_call("notes", "recall", op="read", event_ids=["lantern-note"]))
         row, = context["tool_results"]
@@ -720,16 +725,25 @@ async def test_completed_recall_retry_boundary(tmp_path, monkeypatch, capsys, re
         full = (answer, (2, 1, 1, 1))
         initial = await measure(session, "original", unavailable=failed)
         assert initial == ((None, (2, 1, 0, 0)) if failed else full)
-        if not reopen:
+        if boundary == "capacity":
+            _, _, ask, calls, audio, _, _ = session
+            for i in range(pet_brain._MAX_COMPLETED_TURNS_PER_ROBOT):
+                if i == pet_brain._MAX_COMPLETED_TURNS_PER_ROBOT - 1:
+                    assert await measure(session, "original") == ("", (0, 0, 0, 0))
+                text = f"Notebook entry {i}."
+                reply = (await ask(f"note-{i}", text)).raise_for_status().json()
+                assert reply["action"] == "silence" and calls[-1] == text
+            assert len(audio) == len(receipts) == 1
+        if boundary != "reopen":
             retry = await measure(session, "original")
             assert await measure(session, "fresh") == full
-    if reopen:
+    if boundary == "reopen":
         async with _durable_turn_session(tmp_path, auth, planner) as session:
             assert session[0].memory.get_episode(_ROBOT, "lantern-note").summary == answer
             retry = await measure(session, "original")
             assert await measure(session, "fresh") == full
     with capsys.disabled():
-        print("B3 Recall retry: reopen/failed, model/receipt/TTS/play", reopen, failed, retry[1])
+        print("B3 Recall retry: model/receipt/TTS/play", boundary, failed, retry[1])
     assert retry == (full if failed else ("", (0, 0, 0, 0)))
 
 
