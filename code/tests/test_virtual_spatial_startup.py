@@ -811,3 +811,43 @@ async def test_approach_ack_after_body_swap(tmp_path, monkeypatch, clock):
         assert not coord.has_motion_authority(ROBOT)
         assert job.state in {"failed", "cancelled"} and job.result is None
         assert rt.memory.get_project(ROBOT, journal.id) == journal
+
+@pytest.mark.parametrize("sleep_s", [0, 6])
+async def test_first_status_after_sleep(tmp_path, clock, monkeypatch, sleep_s):
+    from desk_robot.api import create_app
+    from test_phase7_virtual_sessions import _open_app, _set_env_tokens
+
+    token, _ = _set_env_tokens(monkeypatch)
+    settings = virtual_settings(tmp_path, "desk")
+    settings.chat_backend = settings.speaker_backend = "simulated"
+    monkeypatch.delenv(settings.speech_bridge_token_env, raising=False)
+    async with _open_app(create_app(settings)) as (rt, client):
+        async def ready():
+            response = await client.get(
+                f"/v1/robots/{ROBOT}/status", headers={"Authorization": f"Bearer {token}"},
+            )
+            payload = response.raise_for_status().json()
+            assert not payload["armed"] and payload["safety"]["ready"]
+            assert payload["ranges"]["valid_mask"] == 31
+            return payload["capabilities"]["spatial"]["ready"]
+
+        await rt.apply_owner_permissions(ROBOT, camera_enabled=True, motion_enabled=True)
+        sp = rt.spatial
+        assert not sp.check_host_suspend(ROBOT)
+        assert await ready()
+        state = sp.state(ROBOT)
+        start, heading = sp.localized_pose_cell_heading(ROBOT, state.last_navigation_pose)
+        clock.now += 0.2
+        monkeypatch.setattr(spatial_runtime, "continuous_monotonic", lambda: clock.now + sleep_s)
+        first = await ready()
+        before = sp.grid_summary(ROBOT)
+        route, _, _ = sp.plan_navigation(ROBOT, start=start, heading=heading, goal=start)
+        second = await ready()
+        assert not before["motor_authorized"] and not before["navigation_authorized"]
+        assert not route.may_execute and not rt.coordinator.jobs
+        assert not any(c.startswith("drive ") for c in rt.coordinator.heads[ROBOT].commands)
+        if sleep_s:
+            assert route.status == "rejected" and not second, (route.reason, second)
+            assert not first, (first, before["anchored"], route.reason, second)
+        else:
+            assert first and second and route.status == "planned", route.reason
