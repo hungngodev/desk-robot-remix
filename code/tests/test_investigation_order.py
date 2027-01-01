@@ -157,3 +157,62 @@ async def test_scheduled_openai_sighting_uses_shown_revision(tmp_path, monkeypat
         assert receipt["ok"], (receipt.get("error"), game["revision"])
         assert receipt["data"]["observation_recorded"]
         assert (game["revision"], game["observed_label"]) == (shown + 1, "red key")
+
+
+@pytest.mark.parametrize("case", ["prior", "pending", "retired"])
+async def test_mixed_read_and_edit_use_only_current_completed_evidence(tmp_path, monkeypatch, case):
+    from desk_robot.memory import MemoryStore
+    from test_project_week import _measure_activity, _record_view, _set_scene
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    batches = []
+
+    def model(request):
+        body = json.loads(request.content)
+        if not batches:
+            return _say('{"action":"silence"}')
+        calls = batches.pop(0)
+        offered = {t["function"]["name"] for t in body["tools"]}
+        assert all(call["function"]["name"] in offered for call in calls)
+        if case == "retired" and len(calls) == 2:
+            rt.virtual_media.retire_desk_view(_ROBOT)
+        return httpx.Response(200, json={"message": {"tool_calls": calls}})
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, _):
+        await _set_scene(post, "red_tape_blue_keys")
+        game = rt.memory.create_project(_ROBOT, "Find changes")
+        hit, other = _look_call(), _look_call()
+        hit["function"]["arguments"]["focus"] = "blue key"
+        other["id"] = "other"
+        other["function"]["arguments"]["focus"] = "red tape"
+        reference = other["id"] if case == "pending" else hit["id"]
+        write = {"id": "save", "function": {
+            "name": "idea", "arguments": _record_view({"id": game.id}, reference),
+        }}
+        batches.extend([[hit], [other, write]])
+        *_, receipts = await _measure_activity(rt, desk=False)
+        assert not batches and not rt.conversation.speaker.spoken
+        live = rt.memory.get_project(_ROBOT, game.id)
+        first = receipts[0]
+        assert first["ok"] and first["data"]["visible_matches"] == ["blue key"]
+    saved = MemoryStore(tmp_path / "memory", [_ROBOT]).get_project(_ROBOT, game.id)
+    assert saved == live
+    if case == "retired":
+        assert not any(r["ok"] and r["name"] == "idea" for r in receipts)
+        assert saved == game
+        return
+    _, second, edit = receipts
+    assert second["ok"] and second["data"]["visible_matches"] == ["red tape"]
+    assert first["data"]["received_at"] < second["data"]["received_at"]
+    assert first["data"]["source_epoch"] == second["data"]["source_epoch"]
+    assert edit["name"] == "idea"
+    if case == "prior":
+        assert edit["ok"]
+        assert saved.observation_event_id and saved.observation_source == "virtual_desk"
+        assert edit["data"]["observation_recorded"]
+        assert saved.revision == game.revision + 1 and saved.observed_label == "blue key"
+    else:
+        assert not edit["ok"]
+        assert edit["project_result"] == "project_observation_unavailable"
+        assert saved == game
