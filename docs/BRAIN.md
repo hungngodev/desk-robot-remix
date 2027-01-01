@@ -52,7 +52,7 @@ Pip is one individual with one local decision loop. Its physical body is the pro
 | **Hermes Agent** | Typed JSON tool schemas (`TOOL_SCHEMAS` for all 7 active tools) and a **unified endpoint transport** (`model_endpoint_url`, `ollama` or OpenAI-compatible `/v1/chat/completions`) shared across live and simulated turns. |
 | **ACT-R Petrov O(1)** | `petrov_base_level_activation(created_at, last_access_at, access_count, now, decay=0.5)` in `code/laptop/src/desk_robot/memory.py` (`lag_1 ** -d` plus integral tail approximation `(n - 1) * (lag_n ** (1 - d) - lag_1 ** (1 - d)) / ((1 - d) * span)` under `log`) scores recurring and recent SQLite records in O(1) without unbounded timestamp arrays. |
 | **Pipecat** | Strict numeric priority isolation (`PRIORITY_STOP=0`, `PRIORITY_HUMAN_SPEECH=1`, `PRIORITY_TOOL_REPLY=2`, `PRIORITY_INITIATIVE=3`) ensures background initiative never starves human speech, tool replies, or stop signals. |
-| **Qwen-Live-Harness / Gemini Live** | Speech onset (`kVadOnset`) immediately advances `turn_generation` and cancels queued model/tool work; stale results are dropped. Separate **playback receipts** distinguish transmitted bytes (`physical_playback_verified=False` on bridge `/speak`) from head-confirmed playback (`playback_completed_seq` in `/api/status` probed by `KokoroHeadSpeaker` with uint32 wrap handling -> `last_playback_confirmed`) so unconfirmed reminders become `ambiguous`, never blindly repeated. |
+| **Qwen-Live-Harness / Gemini Live** | Speech onset (`kVadOnset`) immediately advances `turn_generation` and cancels queued model/tool work; stale results are dropped. Separate **playback receipts** distinguish transmitted bytes (`physical_playback_verified=False` on bridge `/speak`) from confirmation for the exact utterance so unconfirmed reminders become `ambiguous`, never blindly repeated. |
 | **Reachy Mini / Microduck** | Head-local `ExpressionStyle` (`blink_cadence_s`, `gaze_curiosity`, `resting_mood`) persisted in ESP-IDF NVS (`dr_expr`) drives autonomous blink/gaze offline, and mid-speech `kVadOnset` immediately shifts eyes into attentive listening without waiting for a Mac round-trip. |
 
 ## Default runtime invariants
@@ -145,14 +145,14 @@ Claims and attempt settlements in `memory.py` use `BEGIN IMMEDIATE` compare-and-
 armed ──claim_standing_intent──▶ claimed
   ▲                                ├──mark_standing_intent_delivered──▶ delivered (or armed if delivery_count + 1 < max_deliveries)
   ├──release_standing_intent_claim─┤
-  │                                └──mark_standing_intent_ambiguous──▶ ambiguous ──record_standing_intent_checkin (checkin_count=0 → 1)──▶ max 1 check-in
+  │                                └──mark_standing_intent_ambiguous──▶ ambiguous ──reserve_standing_intent_checkin (checkin_count=0 → 1)──▶ max 1 check-in
 armed | claimed | ambiguous ──cancel_standing_intent──▶ canceled
 armed (deadline_at <= now)  ──expire_due_intents──────▶ expired
 ```
 
 - A retained automatic firsthand observation captures the matching armed reminder revisions in its original SQLite insert transaction. Its single original owner may wait for the group to release the floor; social deferral does not rematch it. Only its own definitely-unsent claim release can resume the same cue against the exact returned armed revision. A claim must still identify that retained firsthand episode with its original summary and unchanged edit generation in the claim transaction. Its original receipt age, device/source grant and exact pending or accepted operator episode mutation gate the first possible speech transfer. This source check does not retract audio already handed off.
 - Mark a reminder `delivered` when its speaker confirms the matching attempt. The virtual Mac speaker requires the current clip and a matching device completion.
-- A bridge transmission or head-wide playback counter alone leaves a physical reminder `ambiguous`. Interruption during delivery also leaves it ambiguous. Allow **at most one** discreet check-in (“Did you catch my earlier reminder?”).
+- A bridge transmission or head-wide playback counter alone leaves a physical reminder `ambiguous`. Interruption during delivery also leaves it ambiguous. Reserve **at most one** discreet check-in (“Did you catch my earlier reminder?”). A reservation can be refunded before an attempt or after a denied local handoff when no player took the clip. An uncertain hardware handoff stays spent.
 
 ### Linked forgetting cascade
 
@@ -336,7 +336,7 @@ P3  Initiative / heartbeat    -> ambient ideas, observations, activity reconside
 ```
 
 - **Head mid-speech listening eyes:** `FaceWakeKind::kVadOnset` is accepted during `kDeviceStateSpeaking` so eyes react immediately before a Mac round-trip.
-- **Head playback receipt:** `/api/status` exposes monotonic `playback_completed_seq` (incremented on actual `kDeviceStateSpeaking -> !kDeviceStateSpeaking` completion). `KokoroHeadSpeaker` probes `playback_completed_seq` (with uint32 wrap handling) to set `last_playback_confirmed` separately from bridge `/speak` transmission (`physical_playback_verified=False`).
+- **Head playback receipt:** `/api/status` exposes monotonic `playback_completed_seq` (incremented on actual `kDeviceStateSpeaking -> !kDeviceStateSpeaking` completion). `KokoroHeadSpeaker` probes `playback_completed_seq` (with uint32 wrap handling) to track head-wide progress. Neither that counter nor bridge `/speak` transmission (`physical_playback_verified=False`) confirms a particular reminder attempt.
 - **Optional RGB LED mood link:** when `CONFIG_DESK_ROBOT_RGB_HEART_ENABLED` is fitted, mood color tracks idle/listening state separately from highest-priority mic-mute/privacy and fault LEDs.
 - **Per-device audio ownership:** `speaker_lock_for(device_id)` and `pet._speech_tasks[robot_id]` isolate speakers across pets while strictly serializing each single head.
 - **Tool-authenticated voice-turn routing:** Xiaozhi overlay `startToChat` runs `handle_user_intent()` first and then routes registered robot utterances directly via `desk_robot_bridge.forward_unified_turn()` to `POST /v1/pet/{robot_id}/voice-turn` whenever `unified_turn_configured()` is true (loopback Mac URL + distinct `DESK_ROBOT_TOOL_TOKEN` and HMAC `DESK_ROBOT_SPEECH_TOKEN`; never reads operator tokens; zero feature flag).
