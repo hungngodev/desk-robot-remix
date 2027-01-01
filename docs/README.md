@@ -68,7 +68,7 @@ cmake --build /tmp/body-host --parallel 2 && ctest --test-dir /tmp/body-host --o
 python3 code/scripts/verify_room_station_host.py
 ```
 
-Read-only WROOM USB inspection (motors disconnected/on stand):
+Read-only WROOM USB inspection from `code/` (motors disconnected/on stand):
 `uv run --extra dev python scripts/serial_bench.py --port /dev/ttyUSB0 --inspect --samples 10`
 
 ## Repo map

@@ -20,7 +20,7 @@ flowchart TD
   T -->|fresh generation-tagged result| PB
   D -->|reply + mood| H["Head (XIAO Sense)\nOLED + ExpressionStyle (NVS dr_expr) • MAX98357A • optional RGB mood LED"]
   H -->|sent • playback_completed_seq • interrupted| PB
-  T -->|bounded navigate proposal| K["Coordinator.navigate (pickup_authorized=False)"]
+  T -->|bounded navigate proposal| K["Coordinator.approach → navigate (pickup_authorized=False)"]
   K -->|bounded step| W["WROOM32 safety guard + latch"]
   PB -->|metadata only, 7 days| O["Brief outcome log"]
   U["Human speech / kVadOnset"] -->|P1 preempt + listening eyes| H
@@ -52,7 +52,7 @@ Pip is one individual with one local decision loop. Its physical body is the pro
 | **Hermes Agent** | Typed JSON tool schemas (`TOOL_SCHEMAS` for all 7 active tools) and a **unified endpoint transport** (`model_endpoint_url`, `ollama` or OpenAI-compatible `/v1/chat/completions`) shared across live and simulated turns. |
 | **ACT-R Petrov O(1)** | `petrov_base_level_activation(created_at, last_access_at, access_count, now, decay=0.5)` in `code/laptop/src/desk_robot/memory.py` (`lag_1 ** -d` plus integral tail approximation `(n - 1) * (lag_n ** (1 - d) - lag_1 ** (1 - d)) / ((1 - d) * span)` under `log`) scores recurring and recent SQLite records in O(1) without unbounded timestamp arrays. |
 | **Pipecat** | Strict numeric priority isolation (`PRIORITY_STOP=0`, `PRIORITY_HUMAN_SPEECH=1`, `PRIORITY_TOOL_REPLY=2`, `PRIORITY_INITIATIVE=3`) ensures background initiative never starves human speech, tool replies, or stop signals. |
-| **Qwen-Live-Harness / Gemini Live** | Speech onset (`kVadOnset`) immediately advances `turn_generation` and cancels queued model/tool work; stale results are dropped. Separate **playback receipts** distinguish transmitted bytes (`physical_playback_verified=False` on bridge `/speak`) from head-confirmed playback (`playback_completed_seq` in `/api/status` probed by `KokoroHeadSpeaker` with uint32 wrap handling -> `last_playback_confirmed`) so unconfirmed reminders become `ambiguous`, never blindly repeated. |
+| **Qwen-Live-Harness / Gemini Live** | Speech onset (`kVadOnset`) immediately advances `turn_generation` and cancels queued model/tool work; stale results are dropped. Separate **playback receipts** distinguish transmitted bytes (`physical_playback_verified=False` on bridge `/speak`) from confirmation for the exact utterance so unconfirmed reminders become `ambiguous`, never blindly repeated. |
 | **Reachy Mini / Microduck** | Head-local `ExpressionStyle` (`blink_cadence_s`, `gaze_curiosity`, `resting_mood`) persisted in ESP-IDF NVS (`dr_expr`) drives autonomous blink/gaze offline, and mid-speech `kVadOnset` immediately shifts eyes into attentive listening without waiting for a Mac round-trip. |
 
 ## Default runtime invariants
@@ -127,9 +127,10 @@ A reconnect, skipped phrase, conflicting edit or changed privacy scope ends this
 
 ### When a reminder becomes due
 
-“Remind me in five minutes to check the tea” schedules one timer. “Remind me when you see the tea” waits for an observation. Seeing tea cannot trigger the timer. Explicit relative delays use the same duration parser as timed Quiet and support up to 24 hours.
+“Remind me in five minutes to check the tea” schedules one timer. “Remind me when you see the tea” waits for an observation. Seeing tea cannot trigger the timer. For a new spoken timer, explicit relative delays use the same duration parser as timed Quiet and support up to 24 hours.
 
 - A timer has a `due_at` in Unix seconds. An optional `deadline_at` sets the expiry. A prior record with only an expiry must be given a due time before it can fire.
+- The reminder API takes an absolute `due_at`, not a relative delay. The `remind` tool also uses an absolute `due_at` when editing a timer. Omit an unchanged timestamp; `deadline_at: null` clears the expiry. Check `GET /v1/pet/{id}/reminders` for the stored times rather than inferring them from an acknowledgment.
 - The activity loop checks for due timers about once a second. It can recover an overdue timer after restart. Human speech, Quiet and STOP take priority. A canceled, changed or expired reminder cannot use an older delivery attempt.
 - Before claiming a due timer, the local HTTP adapter checks the selected model in the provider’s catalog. If the endpoint is remote, unreachable or missing that model, the timer stays armed. A listing cannot guarantee that inference will succeed. See the [outage and restart tests](../code/tests/test_standing_intents_and_actr.py).
 - On the local Mac, try “Remind me in a bit to stir the tea.” After Pip asks for the delay, “In five minutes” can finish that request. A spoken question needs a matching playback receipt. Answer in the same conversation on the very next turn within 60 seconds. An intervening turn, STOP, forgetting the request or restarting discards the question. The [reminder tool](../code/laptop/src/desk_robot/pet_brain.py) links a successful save to the original request.
@@ -144,16 +145,18 @@ Claims and attempt settlements in `memory.py` use `BEGIN IMMEDIATE` compare-and-
 armed ──claim_standing_intent──▶ claimed
   ▲                                ├──mark_standing_intent_delivered──▶ delivered (or armed if delivery_count + 1 < max_deliveries)
   ├──release_standing_intent_claim─┤
-  │                                └──mark_standing_intent_ambiguous──▶ ambiguous ──record_standing_intent_checkin (checkin_count=0 → 1)──▶ max 1 check-in
+  │                                └──mark_standing_intent_ambiguous──▶ ambiguous ──reserve_standing_intent_checkin (checkin_count=0 → 1)──▶ max 1 check-in
 armed | claimed | ambiguous ──cancel_standing_intent──▶ canceled
 armed (deadline_at <= now)  ──expire_due_intents──────▶ expired
 ```
 
 - A retained automatic firsthand observation captures the matching armed reminder revisions in its original SQLite insert transaction. Its single original owner may wait for the group to release the floor; social deferral does not rematch it. Only its own definitely-unsent claim release can resume the same cue against the exact returned armed revision. A claim must still identify that retained firsthand episode with its original summary and unchanged edit generation in the claim transaction. Its original receipt age, device/source grant and exact pending or accepted operator episode mutation gate the first possible speech transfer. This source check does not retract audio already handed off.
 - Mark a reminder `delivered` when its speaker confirms the matching attempt. The virtual Mac speaker requires the current clip and a matching device completion.
-- A bridge transmission or head-wide playback counter alone leaves a physical reminder `ambiguous`. Interruption during delivery also leaves it ambiguous. Allow **at most one** discreet check-in (“Did you catch my earlier reminder?”).
+- A bridge transmission or head-wide playback counter alone leaves a physical reminder `ambiguous`. Interruption during delivery also leaves it ambiguous. Reserve **at most one** discreet check-in (“Did you catch my earlier reminder?”). A reservation can be refunded before an attempt or after a denied local handoff when no player took the clip. An uncertain hardware handoff stays spent.
 
 ### Linked forgetting cascade
+
+The `pet forget` command calls `POST /v1/pet/{id}/forget`. It clears linked context but **retains the stored episode**. To delete the episode itself and clear linked context, use `DELETE /v1/pet/{id}/memories/{event_id}` with operator access. The [session tests](../code/tests/test_phase7_virtual_sessions.py) check both outcomes.
 
 `"don't remember this"` / `"keep this between us"` (and `forget_episode` / `POST /v1/pet/{id}/forget`) invoke `_forget_linked_context_tx()` inside one atomic transaction:
 1. Deletes matching rows from `short_lived_ideas` (`source_event_id IN (...)`).
@@ -171,11 +174,11 @@ Deleting an older shared memory that backs a reminder excludes disputed evidence
 | --- | --- | --- |
 | `look` | Read (concurrent) | Capture/inspect a fresh camera frame from the enabled sensor (checked for age & consent; `verified_motion=False`). |
 | `inspect` | Read (concurrent) | Fetch bounded read-only hardware/job receipts (`target`: `status`, `aux_status`, `pickup_status`) with `FUEL_SAMPLE_MAX_AGE_MS` freshness enforcement, `head_unreachable` handling, and truthfulness vetoes (`verified_motion=False`, `verified_charging=False`). |
-| `recall` | Read (concurrent) | **2-step search-then-read** query against local per-pet SQLite (FTS5 + ACT-R Petrov O(1)) and spatial sightings (`scope`: `all\|memory\|spatial` for independent consent isolation); respects privacy fence and Q21 local answer on remote endpoints. |
+| `recall` | Read (concurrent) | Use `search` with `scope` set to `all`, `memory` or `spatial`. Use `read` with nonempty `event_ids` for full episode details. A spatial sighting records history, not current presence. The Q21 local-answer rule still applies on remote endpoints. |
 | `express` | Write (serial) | Send `/api/face` mood cue and optionally push compact `ExpressionStyle` via `POST /api/expression_style` (NVS `dr_expr`; head owns offline blink/listening/gaze). |
-| `remind` | Write (serial) | Full CRUD (`create`/`update`/`cancel`/`list`) for standing intents (`scope: private|shared`, directed requests only; Q10 Mac confirmation for unverified later edits/cancels; Q11 neutral cue for bystander). |
-| `idea` | Write (serial) | `save`/`revisit`/`retire` short-lived privacy-scoped ideas (zero obligation or motion authority). |
-| `approach` | Write (serial) | The tool passes the target and step budget to `Coordinator.navigate()` once. The coordinator owns localization, planning, movement and cancellation. A queued job retains `pickup_authorized=False` and `verified_motion=False`. |
+| `remind` | Write (serial) | Full CRUD (`create`/`update`/`cancel`/`list`) for standing intents (`scope`: `private` or `shared`, directed requests only; Q10 Mac confirmation for unverified later edits/cancels; Q11 neutral cue for bystander). |
+| `idea` | Write (serial) | Use `save`, `revisit` or `retire` for short-lived ideas. Use `promote_project` for a new project and `update_project`, `pause_project` or `retire_project` with `project_id` for an existing one. None grants motion authority. |
+| `approach` | Write (serial) | The tool passes the target and step budget to `Coordinator.approach()`, which checks the current turn and authorizes one job before calling `navigate()`. The coordinator owns localization, planning, movement and cancellation. A queued job retains `pickup_authorized=False` and `verified_motion=False`. |
 
 Every await preserves `robot_id`, `turn_generation`, `consent_revision`, and `call_id`. Read-only tools (`look`, `inspect`, `recall`) run concurrently; write tools execute serially and stop immediately if `turn_generation` advances.
 
@@ -301,12 +304,15 @@ and results. When Pip skips looking, the scored frame is a control only.
 `quiet_after_tools_days` requires an explicit choice. Blank completions have
 their own count, and a missed deadline is a deferral.
 
-For the first isolated sighting, the replay sends six synthetic first-turn
-requests in mirrored order. It keeps the original observation, substitutes a
-different object at the same timestamp, then omits the observation. It skips
-labels mentioned elsewhere in the request. Only a valid single desk search
-can match a remembered object. `follows_history` requires both searches for
-each label to follow that label and both control searches to choose neither.
+For the first isolated sighting, the replay sends two synthetic first-turn
+requests per condition in mirrored order. It keeps the original observation,
+substitutes a different object at the same timestamp, then omits the
+observation. It skips labels mentioned elsewhere in the request. Read the
+`choices` by condition, not as independent weeks. Compare `first_choice`
+before interpreting `target`: a valid desk Look with a null target matched
+neither label. It need not be a survey. A different choice, including
+deliberate silence, is not a failed search. Check for a fixed preference
+by comparing both substitutions with the no-observation control.
 The proposals execute no tools. Advancing a project still requires an actual
 later decision and a verified result during the autonomous week.
 
@@ -330,7 +336,7 @@ P3  Initiative / heartbeat    -> ambient ideas, observations, activity reconside
 ```
 
 - **Head mid-speech listening eyes:** `FaceWakeKind::kVadOnset` is accepted during `kDeviceStateSpeaking` so eyes react immediately before a Mac round-trip.
-- **Head playback receipt:** `/api/status` exposes monotonic `playback_completed_seq` (incremented on actual `kDeviceStateSpeaking -> !kDeviceStateSpeaking` completion). `KokoroHeadSpeaker` probes `playback_completed_seq` (with uint32 wrap handling) to set `last_playback_confirmed` separately from bridge `/speak` transmission (`physical_playback_verified=False`).
+- **Head playback receipt:** `/api/status` exposes monotonic `playback_completed_seq` (incremented on actual `kDeviceStateSpeaking -> !kDeviceStateSpeaking` completion). `KokoroHeadSpeaker` probes `playback_completed_seq` (with uint32 wrap handling) to track head-wide progress. Neither that counter nor bridge `/speak` transmission (`physical_playback_verified=False`) confirms a particular reminder attempt.
 - **Optional RGB LED mood link:** when `CONFIG_DESK_ROBOT_RGB_HEART_ENABLED` is fitted, mood color tracks idle/listening state separately from highest-priority mic-mute/privacy and fault LEDs.
 - **Per-device audio ownership:** `speaker_lock_for(device_id)` and `pet._speech_tasks[robot_id]` isolate speakers across pets while strictly serializing each single head.
 - **Tool-authenticated voice-turn routing:** Xiaozhi overlay `startToChat` runs `handle_user_intent()` first and then routes registered robot utterances directly via `desk_robot_bridge.forward_unified_turn()` to `POST /v1/pet/{robot_id}/voice-turn` whenever `unified_turn_configured()` is true (loopback Mac URL + distinct `DESK_ROBOT_TOOL_TOKEN` and HMAC `DESK_ROBOT_SPEECH_TOKEN`; never reads operator tokens; zero feature flag).
@@ -374,7 +380,7 @@ Read the current revision before editing constraints. The update replaces the fu
 
 ### Mac Operator, Review, Virtual UI & Tool API routes (`api_pet_routes.py`, `api_virtual_ui.py`)
 
-- Operator (`DESK_ROBOT_API_TOKEN`): `GET /v1/pets`, `GET /v1/pet/{id}/profile`, `GET /v1/pet/{id}/outcomes`, `GET /v1/pet/{id}/outcomes/{outcome_id}`, `POST /v1/pet/{id}/feedback`, `POST /v1/pet/{id}/behavior`, `POST /v1/pet/{id}/behavior/undo`, `POST /v1/pet/{id}/habits/reset`, `GET/POST /v1/pet/{id}/reminders`, `DELETE /v1/pet/{id}/reminders/{intent_id}`, `POST /v1/pet/{id}/turn`, `POST /v1/pet/{id}/forget`, `POST /v1/pet/{id}/attention`, `GET /v1/pet/{id}/context`, `GET/POST/DELETE /v1/pet/{id}/ideas`, `GET /v1/pet/{id}/projects`, `POST /v1/pet/{id}/projects/{project_id}`, `GET/POST /v1/pet/{id}/habits`, `GET/POST /v1/pet/{id}/constraints`, `POST /v1/pet/{id}/review-selection`, `DELETE /v1/pet/{id}/review-selection/{selection_id}`, `GET /v1/review/{selection_id}` (read-only scoped review, purged on `/forget`)
+- Operator (`DESK_ROBOT_API_TOKEN`): `GET /v1/pets`, `GET /v1/pet/{id}/profile`, `GET /v1/pet/{id}/outcomes`, `GET /v1/pet/{id}/outcomes/{outcome_id}`, `POST /v1/pet/{id}/feedback`, `POST /v1/pet/{id}/behavior`, `POST /v1/pet/{id}/behavior/undo`, `POST /v1/pet/{id}/habits/reset`, `GET/POST /v1/pet/{id}/reminders`, `DELETE /v1/pet/{id}/reminders/{intent_id}`, `POST /v1/pet/{id}/turn`, `POST /v1/pet/{id}/forget`, `DELETE /v1/pet/{id}/memories/{event_id}`, `POST /v1/pet/{id}/attention`, `GET /v1/pet/{id}/context`, `GET/POST /v1/pet/{id}/ideas`, `DELETE /v1/pet/{id}/ideas/{idea_id}`, `GET /v1/pet/{id}/projects`, `POST /v1/pet/{id}/projects/{project_id}`, `GET/POST /v1/pet/{id}/habits`, `GET/POST /v1/pet/{id}/constraints`, `POST /v1/pet/{id}/review-selection`, `DELETE /v1/pet/{id}/review-selection/{selection_id}`, `GET /v1/review/{selection_id}` (read-only scoped review, purged on `/forget`)
 - Remote-capable assistant review: the operator's `POST /v1/pet/{id}/review-selection` with `remote_inference: true` returns a wholly made-up example, without a selection ID, original interaction details, or real timing or status. Review and edit the example before manually sharing it. It does not diagnose the actual selected interaction, and nothing is shared automatically. For an entirely local assistant, select the actual outcome with `remote_inference: false` instead.
 - Virtual UI (CSRF-protected loopback session): `GET /ui`, `GET /ui/api/pet/{id}/state`, `POST /ui/api/pet/{id}/turn`, `POST /ui/api/pet/{id}/permissions`, `POST /ui/api/pet/{id}/quiet`, `POST /ui/api/pet/{id}/stop`, `POST /ui/api/pet/{id}/start` (virtual interactive pet resume; if a switched body remains paused, use **Resume pet** once the prior task finishes; Motion stays off), `GET /ui/api/pet/{id}/desk`, `POST /ui/api/pet/{id}/desk/action`
 - Signed voice-turn bridge (`DESK_ROBOT_TOOL_TOKEN` + HMAC `DESK_ROBOT_SPEECH_TOKEN` receipt, rejects operator token): `POST /v1/pet/{robot_id}/voice-turn` (`motor_authorized=False`, `pickup_authorized=False`)
