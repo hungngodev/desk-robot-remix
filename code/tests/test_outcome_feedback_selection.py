@@ -236,7 +236,8 @@ def test_timing_feedback_is_independent_of_the_topic(tmp_path, text, expected):
     assert reopened.get_effective_behavior(_RID) == profile
 
     revised = reopened.save_behavior_revision(
-        _RID, profile.revision, character="A curious cloud watcher.", preferences=profile.preferences,
+        _RID, profile.revision, character="A curious cloud watcher.",
+        preferences=profile.preferences,
     )
     revised_store = MemoryStore(tmp_path, [_RID])
     assert _signal(revised_store) == advice
