@@ -2080,6 +2080,19 @@ async def _check_project_controls(settings, token, provider, prompts, project, s
             }), flush=True)
 
 
+def _first_prompt(prompts, stage):
+    if not prompts:
+        raise AssertionError(f"{stage}: no_request")
+    return prompts[0]
+
+
+def test_week_distinguishes_missing_admission_from_a_silent_reply():
+    prompt = {"role": "initiative"}
+    assert _first_prompt([prompt], "day 3") is prompt
+    with pytest.raises(AssertionError, match="day 3: no_request"):
+        _first_prompt([], "day 3")
+
+
 async def _compare_history(settings, token, provider, prompts, seed, set_day, start_day):
     """Fork a closed test store. Only rendered pixels and remembered evidence can reach Pip."""
     names = {"blue block", "red keys", "blue keys", "red tape", "wrapped candy"}
@@ -2095,7 +2108,8 @@ async def _compare_history(settings, token, provider, prompts, seed, set_day, st
             assert labels == ([visible.removesuffix("s")] if visible else [])
             current = await projects()
             prior = {p["id"]: p for p in previous}
-            trace = _observation_trace(prompts[0], receipts, prior, current, view["capture_window"])
+            first = _first_prompt(prompts, config.memory_dir.parent.name)
+            trace = _observation_trace(first, receipts, prior, current, view["capture_window"])
             print(json.dumps({
                 "history_case": config.memory_dir.parent.name, "visible": labels,
                 "first_tool": receipts[0]["name"] if receipts else None,
@@ -2324,7 +2338,8 @@ async def _week(
                 text = " ".join(line for _, line in spoken)
                 current = await projects()
                 trace = _observation_trace(
-                    prompts[0], receipts, previous, current, view.get("capture_window"),
+                    _first_prompt(prompts, f"day {day}"), receipts, previous, current,
+                    view.get("capture_window"),
                 )
                 if paired:
                     pairs[day] = (copy, previous, view, requests[0], offered.copy(), trace)
@@ -2456,7 +2471,7 @@ async def _week(
                 assert {p["id"]: p for p in await projects()} == prior
                 state, _, view, receipts = await play_day(rt, post, day)
                 trace = _observation_trace(
-                    prompts[0], receipts, prior, await projects(),
+                    _first_prompt(prompts, f"paired day {day}"), receipts, prior, await projects(),
                     view["capture_window"],
                 )
                 print(json.dumps({
@@ -2827,7 +2842,12 @@ async def test_matched_sighting_replay_keeps_original_week_independent(
     tmp_path, monkeypatch, capsys,
 ):
     pytest.importorskip("mujoco")
+    probes = []
+    capturing = False
+
     def model(request):
+        if capturing:
+            probes.append(json.loads(request.content))
         context = _activity_prompt(request)
         if receipts := context.get("tool_results"):
             data = receipts[-1].get("data", {})
@@ -2843,8 +2863,46 @@ async def test_matched_sighting_replay_keeps_original_week_independent(
             call["function"]["arguments"]["focus"] = prior["label"].replace("block", "cube")
         return httpx.Response(200, json={"message": {"tool_calls": [call]}})
 
+    compare = _compare_first_choice
+
+    async def capture(*args):
+        nonlocal capturing
+        capturing = True
+        try:
+            await compare(*args)
+        finally:
+            capturing = False
+
+    monkeypatch.setitem(globals(), "_compare_first_choice", capture)
     await _week(tmp_path, monkeypatch, httpx.MockTransport(model),
                 owner=False, mujoco=True, compare_history=True)
+    # Compare all outbound fields except the intended observation change.
+    original, alternate, absent, *reverse = probes
+
+    def wire(value):
+        return json.dumps(value, ensure_ascii=False)
+
+    assert list(map(wire, reverse)) == list(map(wire, (absent, alternate, original)))
+    context = json.loads(original["messages"][-1]["content"])
+    project, = context["active_projects"]
+    label = project["observation"]["label"]
+
+    def with_context():
+        messages = original["messages"]
+        user = dict(messages[-1], content=wire(context))
+        return dict(original, messages=[*messages[:-1], user])
+
+    swapped = json.loads(alternate["messages"][-1]["content"])["active_projects"][0]
+    other = swapped["observation"]["label"]
+    assert label != other
+    project["observation"]["label"] = other
+    assert wire(with_context()) == wire(alternate)
+    observation = project.pop("observation")
+    assert wire(with_context()) == wire(absent)
+    project["observation"] = dict(observation, label=label)
+    project["title"] = f"Find the {label}"
+    assert _history_variants(with_context()) is None
+
     rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     revisit = next(row for row in rows if row.get("day") == 5)
     assert len(revisit["model_timing"]) == revisit["requests"]
