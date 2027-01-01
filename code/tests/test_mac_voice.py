@@ -505,10 +505,25 @@ async def test_native_outcome_style_requires_exact_confirmed_event(tmp_path, mon
                 )
                 if case == "positive_then_negative":
                     assert style() == before
+                    learned = {"signal": "positive", "event_id": first[:64]}
+                    for event, feedback in ((first, "Helpful"), (second, "Not helpful")):
+                        row, = outcomes(event)
+                        result = await post(path + "/feedback", {
+                            "event_id": event, "outcome_id": row.id, "feedback": feedback,
+                        })
+                        assert (result["updated"], result["outcome_id"]) == (1, row.id)
+                        assert memory.get_outcome(rid, row.id).feedback == feedback
+                        assert memory.feedback_source_event(rid, learned) == first
+                    await voice.event({"event": "ended", "id": clip_b["id"], "played": True})
+                    assert not speaker.last_playback_confirmed_for(rid)
+                    assert outcomes(second)[0].outcome == "spoken"
+                    assert memory.feedback_source_event(rid, learned) == first
                     await post(path + "/forget", {"event_ids": [second]})
                     assert style() == before
+                    assert memory.feedback_source_event(rid, learned) == first
                     (await user.delete(path + "/memories/" + first)).raise_for_status()
                     assert style() is None
+                    assert all(h.key != "feedback_signal" for h in memory.list_habits(rid))
                 elif case == "positive_then_positive":
                     after = style()
                     assert after is not None and after.source == "confirmed_outcome"
