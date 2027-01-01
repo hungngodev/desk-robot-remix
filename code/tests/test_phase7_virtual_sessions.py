@@ -2673,20 +2673,26 @@ async def test_camera_switch_retires_old_observations_but_keeps_simulated_vision
         async def finish_cycle(_):
             state.enabled = False
 
+        admitted = Mock(wraps=state.gate.observe_reduced)
+        monkeypatch.setattr(state.gate, "observe_reduced", admitted)
         monkeypatch.setattr(head, "snapshot", capture)
         monkeypatch.setattr(pet_camera, "asyncio", SimpleNamespace(
-            sleep=finish_cycle, CancelledError=asyncio.CancelledError,
+            sleep=finish_cycle, to_thread=asyncio.to_thread, CancelledError=asyncio.CancelledError,
         ))
         for source in ("none", "webcam", "virtual_desk"):
             media.set_source(rid, source)
             state.enabled = True
             await pet._observe(rid, state.generation)
+            assert state.last_error is None
+            assert admitted.call_count == len(observed)
         assert observed == ["webcam", "virtual_desk"]
         assert not pet._camera_generation_current(rid, old)
         prior = pet._sync_visual_generation(rid)
         media.set_camera_enabled(rid, False)
         state.enabled = True
         await pet._observe(rid, state.generation)
+        assert state.last_error is None
+        assert admitted.call_count == 3
         assert observed == ["webcam", "virtual_desk", "virtual_desk"]
         assert not pet._camera_generation_current(rid, prior)
         assert media.latest_frame(rid) is None
