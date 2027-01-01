@@ -238,7 +238,9 @@ async def test_explicit_read_allows_urgent_simulated_halt_before_sqlite_release(
                 assert not worker.is_alive() and not errors
 
 
-@pytest.mark.parametrize("retire", ["sharing", "forget", "stop", "newer_turn"])
+@pytest.mark.parametrize("retire", [
+    "sharing", "forget", "stop", "newer_turn", "recipient_fault", "peer_fault",
+])
 async def test_explicit_read_retires_held_worker_without_next_id(settings, tokens, retire):
     _local_settings(settings)
     settings.fleet_text_sharing_enabled = True
@@ -267,7 +269,16 @@ async def test_explicit_read_retires_held_worker_without_next_id(settings, token
         try:
             await asyncio.wait_for(entered.wait(), 2.0)
             assert runtime.conversation.has_pending_memory_reads()
-            if retire == "sharing":
+            if retire in {"recipient_fault", "peer_fault"}:
+                target = recipient if retire == "recipient_fault" else source
+                turns = runtime.pet.turn_states
+                before = {rid: turns[rid].generation for rid in (source, recipient)}
+                runtime.coordinator._record_local_fault(target, {
+                    "robot_id": target,
+                    "safety": {"required": True, "ready": False, "fault": "floor_out_of_range"},
+                })
+                assert {rid for rid in before if turns[rid].generation != before[rid]} == {target}
+            elif retire == "sharing":
                 settings.fleet_text_sharing_enabled = False
             elif retire == "forget":
                 removed = await client.delete(
@@ -280,7 +291,7 @@ async def test_explicit_read_retires_held_worker_without_next_id(settings, token
             else:
                 newer, _ = await _turn(client, runtime, operator, recipient, "newer-turn")
                 assert newer.status_code == 200, newer.text
-            if retire in {"stop", "newer_turn"}:
+            if retire in {"stop", "newer_turn", "recipient_fault"}:
                 # The caller settles independently of the still-owned read worker.
                 await asyncio.wait_for(asyncio.shield(old), 1.0)
                 assert runtime.conversation.has_pending_memory_reads()
@@ -289,10 +300,14 @@ async def test_explicit_read_retires_held_worker_without_next_id(settings, token
             await runtime.conversation.drain_memory_reads()
         reply, contexts = await old
         assert reply.status_code == 200, reply.text
+        assert not runtime.conversation.has_pending_memory_reads()
+        if retire == "peer_fault":
+            assert set(_episodes(reply, contexts)) == {PEER_EVENT, OWN_EVENT}
+            assert read_ids == [PEER_EVENT, OWN_EVENT]
+            return
         assert PEER_TEXT not in reply.text
         assert PEER_TEXT not in json.dumps(contexts[-1].get("tool_results", []))
         assert OWN_EVENT not in read_ids
-        assert not runtime.conversation.has_pending_memory_reads()
 
 
 @pytest.mark.parametrize("remote", [False, True])
