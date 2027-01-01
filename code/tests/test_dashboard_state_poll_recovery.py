@@ -633,10 +633,19 @@ async def _shutdown_cycle(ui_poll_settings, robot, cycle, previous):
                         draining.set()
                         await drain()
 
+                    writes_draining = asyncio.Event()
+                    drain_writes = owner.drain
+
+                    async def on_write_drain():
+                        writes_draining.set()
+                        await drain_writes()
+
+                    owner.drain = on_write_drain
                     rt.conversation.drain_memory_reads = on_drain
                     close = asyncio.create_task(lifespan.__aexit__(None, None, None))
                     await asyncio.wait_for(draining.wait(), 2)
                     assert stops == [key] and not close.done(), cycle
+                    assert speaker.last_playback_receipt_for(rid).status == "aborted"
                     assert rt.conversation.has_pending_memory_reads() and owner.has_pending()
                     assert not speaker.finish_playback(rid, key, "test-player", True)
                     await asyncio.wait_for(clip, 2)
@@ -644,6 +653,10 @@ async def _shutdown_cycle(ui_poll_settings, robot, cycle, previous):
                     assert not speaker.spoken and not write.done()
                 finally:
                     release_read.set()
+        # Releasing the read must not let shutdown outrun the admitted write.
+        await asyncio.wait_for(writes_draining.wait(), 2)
+        assert not rt.conversation.has_pending_memory_reads()
+        assert owner.has_pending() and not write.done() and not close.done(), cycle
         release.set()
         assert (await asyncio.wait_for(write, 2)).committed
         await asyncio.wait_for(asyncio.shield(close), 5)
@@ -654,8 +667,10 @@ async def _shutdown_cycle(ui_poll_settings, robot, cycle, previous):
     finally:
         release.set()
         speaker.cancel_local_playback(rid)
-        if close is None:
-            await lifespan.__aexit__(None, None, None)
-        else:
-            await close
-        await asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            if close is None:
+                await lifespan.__aexit__(None, None, None)
+            else:
+                await close
+        finally:
+            await asyncio.gather(*tasks, return_exceptions=True)
