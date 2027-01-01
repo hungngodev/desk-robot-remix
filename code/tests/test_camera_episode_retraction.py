@@ -8,8 +8,10 @@ import httpx
 import pytest
 from desk_robot.api import create_app
 from desk_robot.proactive_brain import BrainDecision, InteractionTurn, ToolCall
+from desk_robot.simulator import SimulatedSpeaker
 from desk_robot.sleep_clock import validate_elapsed_with_sleep
 from desk_robot.vision import SceneChange
+from standing_cue_fixture import match_stored_standing_cue
 from test_pet import ChangingCamera, wait_for
 
 
@@ -241,3 +243,30 @@ def test_reopened_owner_words_survive_replaced_sighting(tmp_path, deleted):
         assert row["next_experiment"] == "Why red?"
     else:
         assert "observation" not in row and row["next_experiment"] == "Round two"
+
+
+@pytest.mark.parametrize("edit_source", [False, True], ids=["book", "visitor"])
+@pytest.mark.parametrize("scope", ["private", "shared"])
+async def test_forget_keeps_fresh_bystander_protection(fleet, tokens, edit_source, scope):
+    async with _camera_session(fleet, tokens, edit_source, "delete") as session:
+        rt, rid, _, mutate, _ = session
+        checkpoint = rt.pet.states[rid].scene_checkpoint
+        speaker = SimulatedSpeaker(confirm_playback=True)
+        rt.conversation.speaker = speaker
+        reminder = rt.memory.create_standing_intent(
+            rid, "visual", "red notebook", "Pack the notebook.",
+            source_event_id="packing-request", scope=scope,
+        )
+        await mutate()
+        delivered = await match_stored_standing_cue(rt.pet, rid, "Red notebook on desk")
+        age, _ = validate_elapsed_with_sleep(
+            checkpoint.received_at, checkpoint.received_continuous_at, require_continuous=True,
+        )
+        assert age is not None and age <= rt.pet.max_observation_age
+        saved = rt.memory.get_standing_intent(reminder.id)
+        if scope == "private":
+            assert not delivered and not speaker.spoken
+            assert saved == reminder
+        else:
+            assert delivered == [reminder.id] and speaker.spoken == [(rid, reminder.message)]
+            assert saved.state == "delivered" and saved.delivery_count == 1
