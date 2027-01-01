@@ -738,7 +738,8 @@ def test_current_habit_database_can_learn_and_forget_after_reopen(tmp_path):
     ("Bad time.", {"signal": "timing_negative"}),
     ("Good timing. I didn't like that idea.", {"signal": "timing_positive", "topic": "negative"}),
     ("I liked that idea. Wrong moment.", {"signal": "timing_negative", "topic": "positive"}),
-], ids=["unanswered", "rated-next-day", "topic-no", "topic-yes"])
+    ("I didn't like that idea. Good timing.", {"signal": "timing_positive", "topic": "negative"}),
+], ids=["unanswered", "rated-next-day", "topic-no", "topic-yes", "topic-no-reversed"])
 async def test_delivered_invitation_needs_explicit_feedback(tmp_path, monkeypatch, rating, signal):
     import json
 
@@ -787,16 +788,21 @@ async def test_delivered_invitation_needs_explicit_feedback(tmp_path, monkeypatc
         assert len(prompts) == 2 and not rt.conversation.speaker.spoken
         assert all(p["role"] == "initiative" for p in prompts)
         assert advice() == ([expected] if rating else [])
+        if signal and "topic" in signal:
+            profile = rt.memory.get_effective_behavior(_RID)
+            saved = await post(_PET + "/behavior", {
+                "expected_revision": profile.revision,
+                "character": character,
+                "preferences": list(profile.preferences),
+            })
+            assert saved["revision"] > profile.revision and saved["character"] == character
 
     fresh = MemoryStore(tmp_path / "memory", [_RID])
     assert _signal(fresh) == expected
     assert fresh.get_outcome(_RID, row.id).feedback == rating
 
     if signal and "topic" in signal:
-        profile = fresh.get_effective_behavior(_RID)
-        fresh.save_behavior_revision(
-            _RID, profile.revision, character=character, preferences=profile.preferences,
-        )
+        assert fresh.get_effective_behavior(_RID).character == character
         now += 86400
         for reset in (False, True):
             async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, _):
