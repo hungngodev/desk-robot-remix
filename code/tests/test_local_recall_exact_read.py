@@ -514,7 +514,7 @@ async def test_recall_after_deleting_an_older_location(settings, tokens, query):
 
 @pytest.mark.parametrize("remove_old", [False, True])
 async def test_location_support_across_query_wording(
-    settings, tokens, tmp_path, capsys, remove_old,
+    settings, tokens, tmp_path, capsys, remove_old, monkeypatch,
 ):
     from unittest.mock import patch
 
@@ -662,6 +662,7 @@ async def test_location_support_across_query_wording(
             {"function": {"name": name, "arguments": args}},
         ]}})
 
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
     root = tmp_path / "initiative-rephrase"
     _copy_store(settings, root)
     async with _authorized_project_session(root, tokens["DESK_ROBOT_API_TOKEN"], model) as session:
