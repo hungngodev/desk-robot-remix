@@ -2658,6 +2658,110 @@ async def test_camera_failure_does_not_release_authenticated_human_speech():
         await service.close()
 
 
+@pytest.mark.parametrize("held", [False, True], ids=["idle", "decoding"])
+async def test_human_planner_during_stream_decode(
+    settings, tokens, mock_http_network, monkeypatch, held,
+):
+    import threading
+    from unittest.mock import AsyncMock
+
+    from desk_robot import multimodal, runtime
+    from desk_robot.api import create_app
+    from desk_robot.simulator import SimulatedHead, SimulatedSpeaker
+
+    settings.robots = settings.robots[:1]
+    settings.mode = "hardware"
+    settings.pet_autostart_enabled = False
+    settings.camera_enabled = settings.voice_vision_tools_enabled = True
+    settings.model_endpoint_url = "http://127.0.0.1:11434"
+    settings.model_name = "fixture-planner"
+    settings.model_api_format = "ollama"
+    settings.vision_model = "fixture-vision"
+    for robot in settings.robots:
+        robot.motion_enabled = False
+    rid = settings.robots[0].id
+    heads = {r.id: SimulatedHead(r.id) for r in settings.robots}
+    entered, release = threading.Event(), threading.Event()
+    consumed = asyncio.Event()
+    worker = None
+    requests = []
+    question = "What should we talk about?"
+
+    async def feed():
+        yield image(square=True), time.monotonic()
+        consumed.set()
+        await asyncio.Event().wait()
+
+    def decode(jpeg):
+        entered.set()
+        if held and not release.wait(5):
+            raise RuntimeError("Decoder not released")
+        return _prepare(jpeg)
+
+    def model(request):
+        if request.url.path == "/api/status":
+            assert request.method == "GET" and not request.content
+            return httpx.Response(200, json={"cloud": {"disabled": True}})
+        assert request.url.path == "/api/chat"
+        body = json.loads(request.content)
+        assert body["model"] == settings.model_name
+        assert not any(m.get("images") for m in body["messages"])
+        context = json.loads(body["messages"][1]["content"])
+        assert context["role"] == "human" and context["text"] == question
+        requests.append(time.monotonic())
+        return httpx.Response(200, json={"message": {"content": '{"action":"silence"}'}})
+
+    heads[rid].stream_frames = feed
+    heads[rid].snapshot = AsyncMock(side_effect=AssertionError("Unexpected fallback"))
+    monkeypatch.setattr(multimodal, "_prepare", decode)
+    async with mock_http_network(model):
+        owner = runtime.Runtime(settings, heads=heads, speaker=SimulatedSpeaker(), vision=object())
+        visual = owner.multimodal
+        app = create_app(settings, runtime=owner)
+        app.state.runtime = owner
+        app.state.operator_token = tokens["DESK_ROBOT_API_TOKEN"]
+        app.state.tool_token = tokens["DESK_ROBOT_TOOL_TOKEN"]
+        try:
+            visual.start_streams()
+            assert await asyncio.to_thread(entered.wait, 2)
+            if held:
+                worker, = visual._preprocess_futures
+                assert worker.running()
+            else:
+                await asyncio.wait_for(consumed.wait(), 2)
+                assert visual.hub.frames[rid]
+            assert visual.stream_owns_camera(rid)
+            start = time.monotonic()
+            await owner._on_voice_interrupt(rid, "speech_start")
+            assert visual.hub.user_active(rid, time.monotonic())
+            await owner._on_voice_interrupt(rid, "speech_end")
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app), base_url="http://127.0.0.1", trust_env=False,
+            ) as client:
+                reply = await client.post(
+                    f"/v1/pet/{rid}/turn", json={"event_id": "desk-human", "text": question},
+                    headers={"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]},
+                )
+            result = reply.raise_for_status().json()
+            assert result["action"] == "silence" and result["event_id"] == "desk-human"
+            assert len(requests) == 1 and not owner.conversation.speaker.spoken
+            outcomes = owner.memory.list_outcomes(rid)
+            terminal, = [row for row in outcomes if row.event_id == "desk-human"]
+            assert (terminal.chosen_action, terminal.outcome) == ("silence", "silence")
+            if held:
+                assert not worker.done() and not consumed.is_set()
+            print("D5 synthetic onset to planner ms", held, round(1000 * (requests[0] - start), 2))
+            assert visual.stream_owns_camera(rid) and not owner.coordinator.jobs
+            heads[rid].snapshot.assert_not_awaited()
+        finally:
+            release.set()
+            try:
+                if worker is not None:
+                    await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(worker)), 2)
+            finally:
+                await owner.close()
+
+
 async def test_jpeg_resize_worker_cannot_block_new_vad_on_event_loop(monkeypatch):
     import threading
 

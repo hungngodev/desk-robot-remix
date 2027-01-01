@@ -252,6 +252,39 @@ def test_full_read_only_room_frame_has_provenance_not_actuator_authority():
     assert "soil" not in evidence.summary
 
 
+@pytest.mark.parametrize("asc", [None, False, True], ids=["unknown", "off", "on"])
+def test_room_cue_keeps_bme_after_scd_recovery(asc):
+    decoder = RoomStationDecoder()
+    hub = CameraFrameHub(["robot-01"])
+    bme = "BME688 23.0 C, 41% RH, 100000 Pa"
+    scd = "SCD40 CO2 700 ppm, 22.0 C, 40% RH"
+    for seq in (1, 2, 3):
+        packet = frame(seq, 1000 * seq)
+        sensors = packet["readings"]
+        sensors["ld2410c"] = sensors["amg8833"] = {"valid": False}
+        sensors["bme688"].update(temp_c=23, humidity_pct=41, pressure_pa=100000)
+        if seq == 2:
+            sensors["scd40"] = {"valid": False}
+        else:
+            sensors["scd40"].update(
+                co2_ppm=700, temp_c=22, humidity_pct=40, asc_exposure_verified=False,
+            )
+            if seq == 3 and asc is not None:
+                sensors["scd40"]["asc_enabled"] = asc
+        sample = accept(packet, decoder=decoder, now=float(seq))
+        assert sample.readings["bme688"]["valid"]
+        assert sample.readings["scd40"]["valid"] is (seq != 2)
+        hub.remember_room(sample)
+        row, = hub.interaction_timeline("robot-01", now=float(seq))
+        assert row["station_seq"] == seq and bme in row["content"]
+        assert (scd in row["content"]) is (seq != 2)
+        cue = compose_brain_context([], [], [row]).interaction
+        assert (scd in cue) is (seq != 2)
+        if seq == 3 and asc is not None:
+            assert "exposure unverified" in cue
+        assert bme in cue, (asc, seq, cue)
+
+
 def test_partial_room_cue_fits_both_climate_sources_at_maximum_width():
     payload = frame()
     readings = payload["readings"]
