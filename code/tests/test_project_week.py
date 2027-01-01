@@ -1411,6 +1411,59 @@ async def test_pending_project_edit_cannot_restore_forgotten_view(
         assert not receipts
 
 
+@pytest.mark.parametrize("seed", ["owner", "initiative"])
+async def test_scheduled_promotion_preserves_the_idea_origin(tmp_path, monkeypatch, seed):
+    token, _ = _set_env_tokens(monkeypatch)
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    thought = "Compare the shadows of the two pencils."
+    receipts = []
+
+    def model(request):
+        context = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        if rows := context.get("tool_results"):
+            row, = rows
+            assert row["ok"] and row["name"] == "idea"
+            receipts.append(row["data"])
+            return _say('{"action":"silence"}')
+        if not receipts:
+            assert context["role"] == ("human" if seed == "owner" else "initiative")
+            return _native_project_calls([{"op": "save", "summary": thought, "ttl_s": 172800}])
+        assert context["role"] == "initiative" and "text" not in context
+        idea, = context["ideas"]
+        assert idea["id"] == original.id and idea["summary"] == thought
+        return _native_project_calls([{
+            "op": "promote_project", "idea_id": idea["id"], "title": "Shadow study",
+            "summary": thought, "next_experiment": "Compare the lengths.",
+        }])
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, ask, projects):
+        if seed == "owner":
+            await ask("owner-seed", f"Save this idea: {thought}")
+        else:
+            await _opportunity(rt)
+        original, = rt.memory.list_active_ideas(_ROBOT)
+        assert original.source_event_id
+        assert (original.source_event_id == "owner-seed") == (seed == "owner")
+        assert receipts[0]["idea_id"] == original.id and original.expires_at == now + 172800
+        assert not await projects()
+
+    now += 86460
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
+        await _opportunity(rt)
+        game, = await projects()
+        assert len(receipts) == 2 and receipts[1]["created"]
+        assert game["id"] == receipts[1]["project_id"] and game["revision"] == 1
+        assert game["origin_idea_id"] == original.id and game["summary"] == thought
+        assert game["source_event_id"] and game["source_event_id"] != original.source_event_id
+        assert game["evidence_source"] == "initiative" and not game["observed_label"]
+        assert not rt.conversation.speaker.spoken and not rt.coordinator.jobs
+
+    now += 86400
+    async with _authorized_project_session(tmp_path, token, model) as (_, _, _, projects):
+        assert await projects() == [game]
+
+
 @pytest.mark.parametrize("elapsed,ttl,rewrite", [
     (900, None, False), (900, None, True), (86460, 172800, False),
 ])
