@@ -23,7 +23,6 @@ from desk_robot.pet import PetController
 from desk_robot.pet_brain import build_active_tool_registry
 from desk_robot.proactive_brain import InteractionTurn, ToolCall, TurnState
 from desk_robot.scene_motion import scene_change_mask
-from desk_robot.sleep_clock import continuous_monotonic
 from desk_robot.transport import HttpHead
 from desk_robot.vision import VISION_ABSTENTION, OllamaScene, VisualChangeGate
 from PIL import Image, ImageDraw
@@ -217,7 +216,9 @@ async def test_snapshot_keeps_original_stream_receipt_and_device_clock(already_s
     "case", ["expired", "prior_turn", "missing", "abstains", "initiative", "disabled",
              "idle-recent", "idle-refresh"],
 )
-async def test_direct_physical_brain_look_uses_canonical_same_turn_camera(case, monkeypatch, capsys):
+async def test_direct_physical_brain_look_uses_canonical_same_turn_camera(
+    case, monkeypatch, capsys,
+):
     from desk_robot.brain_arbiter import PRIORITY_INITIATIVE
 
     idle = case.startswith("idle-")
@@ -313,7 +314,9 @@ async def test_direct_physical_brain_look_uses_canonical_same_turn_camera(case, 
                     monkeypatch.setattr("desk_robot.multimodal.time", SimpleNamespace(
                         monotonic=lambda: received_at, time=time.time,
                     ))
-                    monkeypatch.setattr("desk_robot.multimodal.continuous_monotonic", lambda: now_cont)
+                    monkeypatch.setattr(
+                        "desk_robot.multimodal.continuous_monotonic", lambda: now_cont,
+                    )
                     admitted = turn_state.try_advance(priority=PRIORITY_INITIATIVE)
                     assert admitted is not None
                     turn = InteractionTurn(
@@ -340,7 +343,8 @@ async def test_direct_physical_brain_look_uses_canonical_same_turn_camera(case, 
                     assert result.ok and not result.data["verified_motion"]
                     requests = mm._metrics[rid]["camera_requests"]
                     with capsys.disabled():
-                        print("Idle Look:", case, submitted, requests, result.data["latest_frame_age_ms"])
+                        print("Idle Look:", case, submitted, requests,
+                              result.data["latest_frame_age_ms"])
                     assert requests == int(submitted == ["current blue"])
         finally:
             await mm.close()
@@ -6327,7 +6331,8 @@ async def test_stream_preserves_a_faint_object_and_only_confirms_it_if_persisten
 
 
 @pytest.mark.parametrize("scene", [
-    "static", "flicker", "occlusion", "change", "static-hue", "brief-hue", "lasting-hue", "brief-bright",
+    "static", "flicker", "occlusion", "change",
+    "static-hue", "brief-hue", "lasting-hue", "brief-bright",
 ])
 async def test_stream_during_spoken_visual_question(monkeypatch, scene):
     from desk_robot import multimodal
