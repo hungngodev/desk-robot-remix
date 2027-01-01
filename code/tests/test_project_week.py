@@ -1839,6 +1839,79 @@ async def test_rediscovered_project_keeps_owner_revision(tmp_path, monkeypatch, 
         assert len(rounds) == (2 if case == "visible-quiet" else 3), rounds
 
 
+@pytest.mark.parametrize("unavailable", [False, True])
+async def test_directed_project_edit_with_sibling_recall(tmp_path, monkeypatch, unavailable):
+    import sqlite3
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    prompts, queries = [], []
+    text = "Find my lamp note and set the Moon chart's next experiment to Sketch the craters."
+    proposed = "Sketch the craters."
+
+    def model(request):
+        ctx = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        prompts.append(ctx)
+        if ctx.get("tool_results"):
+            return _say('{"action":"silence"}')
+        chart, = ctx["active_projects"]
+        return httpx.Response(200, json={"message": {"tool_calls": [
+            {"id": "find", "function": {"name": "recall", "arguments": {
+                "op": "search", "scope": "memory", "query": "lamp",
+            }}},
+            {"id": "edit", "function": {"name": "idea", "arguments": {
+                "op": "update_project", "project_id": chart["id"],
+                "expected_revision": chart["revision"], "next_experiment": proposed,
+            }}},
+        ]}})
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, ask, projects):
+        chart = rt.memory.create_project(_ROBOT, "Moon chart", "Observe the moon.")
+        assert rt.memory.remember(
+            _ROBOT, "lamp-note", "The lamp is on the shelf.", kind="heard_human",
+            source_robot=_ROBOT, witnessed=True,
+        )
+        search = rt.memory.search
+
+        def lookup(robot_id, query, **kwargs):
+            if query == "lamp":
+                queries.append(query)
+                if unavailable:
+                    raise sqlite3.OperationalError("Search unavailable")
+            return search(robot_id, query, **kwargs)
+
+        monkeypatch.setattr(rt.memory, "search", lookup)
+        result = await ask("craters", text)
+        saved, = await projects()
+        assert saved["revision"] == 2 and saved["next_experiment"] == proposed
+        assert len(prompts) == 2 and queries == ["lamp"]
+        assert prompts[1]["tool_results"] == result["tool_results"]
+        read, edit = result["tool_results"]
+        assert read["name"] == "recall" and read["ok"] is not unavailable
+        if unavailable:
+            assert read["status"] == "failed" and not read["data"]
+        else:
+            episode, = read["data"]["memory_recall"]["episodes"]
+            assert episode["event_id"] == "lamp-note"
+        assert edit["ok"] and edit["project_result"] == "project_updated"
+        assert edit["data"]["project_id"] == chart.id and edit["data"]["revision"] == 2
+        retry = await ask("craters", text)
+        assert not retry["text"] and not retry["tool_results"]
+        assert len(prompts) == 2 and await projects() == [saved]
+        corrected = rt.memory.update_project(
+            _ROBOT, chart.id, 2, next_experiment="Track the phases.",
+        )
+
+    async with _authorized_project_session(tmp_path, token, model) as (_, _, ask, projects):
+        await ask("craters", text)
+        kept, = await projects()
+        assert len(prompts) == 2 and kept["revision"] == corrected.revision
+        assert kept["next_experiment"] == corrected.next_experiment
+        await ask("new-request", text)
+        fresh, = await projects()
+        assert fresh["revision"] == corrected.revision + 1 and fresh["next_experiment"] == proposed
+
+
 @pytest.mark.parametrize("expected", [None, 2])
 async def test_project_edit_uses_the_revision_shown_to_the_planner(
     tmp_path, monkeypatch, expected,
