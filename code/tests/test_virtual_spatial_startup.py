@@ -764,3 +764,50 @@ async def test_approach_ack_after_body_swap(tmp_path, monkeypatch, clock):
             for e in state.observations
         )
         assert not coord.has_motion_authority(ROBOT)
+
+        assert [c for c in old.commands if c.startswith("drive ")] == ["drive 40 40 200"]
+        assert not any(c.startswith("drive ") for c in restored.commands)
+        rt.pet.states[ROBOT].enabled = True
+        clock.now = max(clock.now, time.monotonic()) + 0.1
+        await rt.pet._touch_from_body(ROBOT, rt.pet.states[ROBOT].generation)
+        clock.now += 0.01
+        start, heading = rt.spatial.localized_pose_cell_heading(ROBOT, state.last_navigation_pose)
+        assert heading == 0
+        initial_x = restored.world.x_mm
+        frame = restored.camera_identity[1]
+        before = set(coord.jobs)
+
+        class PulseClock:
+            def __getattr__(self, name):
+                return getattr(asyncio, name)
+
+            async def sleep(self, delay):
+                if delay == 0.05:
+                    clock.now += delay
+                else:
+                    await asyncio.sleep(delay)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(controller, "asyncio", PulseClock())
+            response = await ask("approach-restored", "Approach the red key.")
+            fresh, = response["tool_results"]
+            assert fresh["name"] == "approach"
+            assert fresh["ok"] and fresh["data"]["dispatched"] and not fresh["pickup_authorized"]
+            assert fresh["status"] == "queued" and not fresh["verified_motion"]
+            current = coord.jobs[fresh["data"]["job_id"]]
+            assert current.robot_id == ROBOT and current.id == fresh["data"]["job_id"]
+            assert set(coord.jobs) - before == {current.id} and current.id != job.id
+            await asyncio.wait_for(asyncio.shield(coord.tasks[current.id]), 5)
+
+        assert current.state == "succeeded", current.error
+        assert current.result["final_cell"] == (start[0] + 1, start[1])
+        assert current.result["target_observed"] and not current.result["arrived"]
+        assert restored.camera_identity[1] > frame
+        assert 10 <= restored.world.x_mm - initial_x < 30
+        assert not restored.world.armed and restored.world.motor == (0, 0)
+        assert [c for c in old.commands if c.startswith("drive ")] == ["drive 40 40 200"]
+        assert not any(c.startswith(("drive ", "arm", "lift ", "grip ")) for c in new.commands)
+        assert [(h.world.x_mm, h.world.y_mm) for h in heads] == positions
+        assert not coord.has_motion_authority(ROBOT)
+        assert job.state in {"failed", "cancelled"} and job.result is None
+        assert rt.memory.get_project(ROBOT, journal.id) == journal
