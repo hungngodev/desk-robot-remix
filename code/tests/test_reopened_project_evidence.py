@@ -146,6 +146,104 @@ async def test_project_edit_after_lost_answer(tmp_path, monkeypatch, boundary):
         assert (final["id"], final["revision"], final["next_experiment"]) == (chart.id, 4, old)
 
 
+@pytest.mark.parametrize("boundary", ["complete", "before-second", "after-second"])
+async def test_cancel_between_project_edits(tmp_path, monkeypatch, boundary):
+    cancel = boundary != "complete"
+    second_committed = boundary != "before-second"
+    token, _ = _set_env_tokens(monkeypatch)
+    rid = "robot-01"
+    both, correction = "Update both projects.", "Correct the moon chart."
+    reached, release = asyncio.Event(), asyncio.Event()
+    requests, writes = [], []
+    run = ActiveToolRegistry._run_one
+
+    async def barrier(registry, call, *args, **kwargs):
+        if call.call_id == "pair_1" and boundary != "after-second":
+            reached.set()
+            await release.wait()
+        writes.append(call.call_id)
+        result = await run(registry, call, *args, **kwargs)
+        assert result.ok and result.data["updated"]
+        if call.call_id == "pair_1" and boundary == "after-second":
+            reached.set()
+            await release.wait()
+        return result
+
+    def model(request):
+        ctx = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        requests.append(ctx["text"])
+        if rows := ctx.get("tool_results"):
+            assert all(row["ok"] and row["data"]["updated"] for row in rows)
+            return httpx.Response(200, json={"message": {"content": '{"action":"silence"}'}})
+        shown = {p["id"]: p for p in ctx["active_projects"]}
+        assert shown.keys() == {kite.id, moon.id}
+        pair = ctx["text"] == both
+        edits = [(kite.id, "New kite"), (moon.id, "New chart")] if pair else [
+            (moon.id, "Corrected chart")
+        ]
+        return _native_project_calls([
+            {"op": "update_project", "project_id": key, "expected_revision": shown[key]["revision"],
+             "summary": summary} for key, summary in edits
+        ], prefix="pair" if pair else "fresh")
+
+    async def snapshot(projects):
+        return {p["id"]: (p["revision"], p["summary"]) for p in await projects()}
+
+    monkeypatch.setattr(ActiveToolRegistry, "_run_one", barrier)
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, ask, projects):
+        kite = rt.memory.create_project(rid, "Paper kite", "Old kite")
+        moon = rt.memory.create_project(rid, "Moon chart", "Old chart")
+        task = asyncio.create_task(ask("original", both))
+        try:
+            await asyncio.wait_for(reached.wait(), 3)
+            expected = {kite.id: (2, "New kite"), moon.id: (1, "Old chart")}
+            if boundary == "after-second":
+                expected[moon.id] = (2, "New chart")
+            assert await snapshot(projects) == expected
+            assert writes == (["pair_0", "pair_1"] if boundary == "after-second" else ["pair_0"])
+            if cancel:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 3)
+            else:
+                release.set()
+                result = await asyncio.wait_for(task, 3)
+                assert [row["call_id"] for row in result["tool_results"]] == ["pair_0", "pair_1"]
+                expected[moon.id] = (2, "New chart")
+        finally:
+            release.set()
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert await snapshot(projects) == expected
+        assert writes == (["pair_0", "pair_1"] if second_committed else ["pair_0"])
+        assert len(requests) == (1 if cancel else 2)
+        before = requests.copy(), writes.copy()
+        await post(f"/v1/pet/{rid}/projects/{kite.id}", {
+            "expected_revision": 2, "summary": "Owner correction",
+        })
+        expected[kite.id] = (3, "Owner correction")
+        assert await snapshot(projects) == expected and not rt.conversation.speaker.spoken
+        if cancel:
+            with pytest.raises(httpx.HTTPStatusError) as retry:
+                await ask("original", both)
+            assert retry.value.response.status_code == 503
+            assert retry.value.response.json()["detail"] == "Pet brain turn unavailable"
+        else:
+            await ask("original", both)
+        assert (requests, writes) == before and await snapshot(projects) == expected
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, ask, projects):
+        assert await snapshot(projects) == expected
+        replay = await ask("original", both)
+        assert replay["action"] == "silence" and not replay["tool_results"]
+        assert (requests, writes) == before and await snapshot(projects) == expected
+        await ask("fresh-correction", correction)
+        expected[moon.id] = (expected[moon.id][0] + 1, "Corrected chart")
+        assert writes == before[1] + ["fresh_0"]
+        assert await snapshot(projects) == expected and not rt.conversation.speaker.spoken
+
+
 def test_reopened_project_edit_requires_current_continuation(tmp_path):
     rid = "robot-01"
     store = MemoryStore(tmp_path, [rid])
