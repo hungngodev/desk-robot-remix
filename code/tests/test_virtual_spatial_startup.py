@@ -757,6 +757,93 @@ def _advance_drive(clock):
     return PulseClock()
 
 
+@pytest.mark.parametrize("edge", ["none", "ordinary", "typed-quiet", "duration"])
+async def test_curiosity_drive_renewal_after_quiet(tmp_path, monkeypatch, clock, edge):
+    from test_phase7_virtual_sessions import _set_env_tokens
+    from test_project_brain_tool_outcome import _project_app
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = virtual_settings(tmp_path, "desk")
+    entered, release = asyncio.Event(), asyncio.Event()
+    questions = []
+
+    def plan(request):
+        ctx = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        questions.append(ctx["text"])
+        if ctx["text"] == "How many days are in a week?":
+            return _go_plan(request)
+        return httpx.Response(200, json={"message": {"content": '{"action":"silence"}'}})
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(plan), trust_env=False) as client,
+        _project_app(settings, token, client) as (rt, post, ask, _),
+    ):
+        head = rt.coordinator.heads[ROBOT]
+        pulse = _advance_drive(clock)
+        sleep = pulse.sleep
+        state = rt.pet.turn_states[ROBOT]
+        rt.pet.states[ROBOT].enabled = True
+        clock.now = time.monotonic() + 0.1
+        await post(f"/ui/api/pet/{ROBOT}/permissions", {
+            "camera_enabled": True, "motion_enabled": True,
+        })
+        await rt.pet._touch_from_body(ROBOT, rt.pet.states[ROBOT].generation)
+
+        start = head.world.x_mm
+        initial = rt.pet.states[ROBOT].quiet_revision
+
+        async def hold(delay):
+            await sleep(delay)
+            if delay == 0.05 and not entered.is_set() and any(
+                c.startswith("drive ") for c in head.commands
+            ):
+                head.sync_world()
+                if head.world.x_mm <= start:
+                    return
+                entered.set()
+                await release.wait()
+
+        monkeypatch.setattr(pulse, "sleep", hold)
+        monkeypatch.setattr(controller, "asyncio", pulse)
+        try:
+            await ask("calendar", "How many days are in a week?")
+            job, = rt.coordinator.jobs.values()
+            task = rt.coordinator.tasks[job.id]
+            await asyncio.wait_for(entered.wait(), 3)
+            before, offset, rounds = state.generation, len(head.commands), len(questions)
+            assert job.state == "running" and not rt.conversation.timed_quiet_active(ROBOT)
+            if edge == "typed-quiet":
+                reply = await ask("quiet", "Please be quiet for five minutes")
+                assert not reply["text"] and len(questions) == rounds
+            elif edge == "ordinary":
+                await ask("new", "What month follows May?")
+                assert len(questions) > rounds
+            elif edge == "duration":
+                response = await post(f"/v1/pet/{ROBOT}/timed-quiet", {"duration_s": 300})
+                assert not response["motor_authorized"]
+            assert (state.generation > before) is (edge in ("ordinary", "typed-quiet"))
+            quiet = edge in ("typed-quiet", "duration")
+            assert rt.conversation.timed_quiet_active(ROBOT) is quiet
+            if edge == "duration":
+                assert rt.pet.states[ROBOT].quiet_revision > initial
+        finally:
+            release.set()
+        _, pending = await asyncio.wait({task}, timeout=5)
+        assert not pending and job._terminal_stop == "acknowledged", (edge, job.state, job.error)
+        assert rt.conversation.timed_quiet_active(ROBOT) is quiet
+        assert not any(head.world.motor) and not rt.coordinator.has_motion_authority(ROBOT)
+        renewals = [c for c in head.commands[offset:] if c.startswith("drive ")]
+        if edge == "none":
+            assert renewals and job.state == "succeeded"
+            assert 10 <= head.world.x_mm - start < 30
+        else:
+            assert not renewals, (edge, len(renewals), job.state, job.error)
+            assert job.state in {"cancelled", "failed"} and not job.result, job.error
+            if edge in ("ordinary", "typed-quiet"):
+                assert job.state == "cancelled" and "superseding turn" in (job.error or "")
+
+
 @pytest.mark.parametrize("case", ["motion-off", "regrant-retry", "regrant-new"])
 async def test_approach_event_after_reopen(tmp_path, monkeypatch, clock, case):
     from test_phase7_virtual_sessions import _set_env_tokens
