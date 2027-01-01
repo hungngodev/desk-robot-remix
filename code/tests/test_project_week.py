@@ -1820,9 +1820,13 @@ def _response_kind(message):
             args = fn.get("arguments")
             if fn.get("name") == "stay_silent" and args == {}:
                 return "explicit_silence"
-            if (fn.get("name") == "idea" and isinstance(args, dict)
-                    and args.get("on_success") == {"action": "silence"}):
-                return "conditional_silence"
+            if fn.get("name") == "idea":
+                try:
+                    idea, = OllamaChat._parse_native_tool_calls(calls, ("idea",), 0)
+                except ModelDecisionError:
+                    return "native_call"
+                if idea.arguments.get("on_success") == {"action": "silence"}:
+                    return "conditional_silence"
         return "native_call"
     text = (message.get("content") or "").strip()
     if not text:
@@ -3089,6 +3093,7 @@ async def test_matched_sighting_replay_keeps_original_week_independent(
 @pytest.mark.parametrize("lab,scenario", [
     pytest.param(False, "baseline", id="False"),
     pytest.param(True, "baseline", id="True"),
+    pytest.param(False, "encoded-day2", id="encoded-day2"),
     pytest.param(False, "two-projects", id="two-projects"),
     pytest.param(True, "observation-replaces-proposal", id="observation-replaces-proposal"),
     pytest.param(True, "rejected-reset", id="rejected-reset"),
@@ -3145,10 +3150,11 @@ async def test_no_owner_week_separates_private_work_and_speech(
                 }])
             return _say("Considering a new game privately.")
         if day == 2:
-            return _native_project_calls([{
+            idea = {
                 "op": "promote_project", "title": "Patterns", "next_experiment": "Hide blue.",
                 "on_success": {"action": "silence"},
-            }])
+            }
+            return _native_project_calls([json.dumps(idea) if scenario == "encoded-day2" else idea])
         if day == 3:
             if lab:
                 return httpx.Response(200, json={"message": {"tool_calls": [_look_call()]}})
