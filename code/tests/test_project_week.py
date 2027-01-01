@@ -2443,6 +2443,8 @@ async def _week(
                 if day != 1:
                     assert {p["id"]: p for p in await projects()} == previous
                 if owner and day in (3, 6):
+                    if saved["next_experiment"]:
+                        seen_proposals.add((saved["id"], saved["next_experiment"].strip()))
                     edit = {"state": "paused" if day == 3 else "active"}
                     if day == 3:
                         edit.update(
@@ -2660,8 +2662,14 @@ async def _week(
         return saved, origin, timing, topic
 
 
-@pytest.mark.parametrize("origin", ["initiative", "owner_requested_save"])
-async def test_autonomous_project_week(tmp_path, monkeypatch, origin):
+@pytest.mark.parametrize(("origin", "revisit"), [
+    pytest.param("initiative", False, id="initiative"),
+    pytest.param("owner_requested_save", False, id="owner_requested_save"),
+    pytest.param("initiative", True, id="owner-correction-revisit"),
+])
+async def test_autonomous_project_week(tmp_path, monkeypatch, capsys, origin, revisit):
+    invitation = "Ready to play the Block game with the blue block?"
+    proposal = "Compare shadows."
     day = 0
     project_id = None
 
@@ -2678,6 +2686,8 @@ async def test_autonomous_project_week(tmp_path, monkeypatch, origin):
                 project_id = result["data"]["project_id"]
                 respond = _invite if context["role"] == "initiative" else _say
                 return respond("Want to guess which block moved?")
+            if day == 2:
+                return _invite(invitation)
             return _invite("Let's swap roles. Could you hide the violet block?")
         if context["role"] == "initiative":
             day += 1
@@ -2694,7 +2704,13 @@ async def test_autonomous_project_week(tmp_path, monkeypatch, origin):
             assert "playback unverified" in context["historical_context"]
             assert "latest 86460s ago" in context["historical_context"]
             assert context["active_projects"][0]["next_experiment"] == "Hide blue."
-            return _invite("Ready to play the Block game with the blue block?")
+            if not revisit:
+                return _invite(invitation)
+            game, = context["active_projects"]
+            return _native_project_calls([{
+                "op": "update_project", "project_id": game["id"],
+                "expected_revision": game["revision"], "next_experiment": proposal,
+            }])
         if day == 3:
             assert "blue block" not in json.dumps(context)
             assert "Block game" not in json.dumps(context)
@@ -2713,15 +2729,22 @@ async def test_autonomous_project_week(tmp_path, monkeypatch, origin):
             return _native_project_calls([{
                 "op": "update_project", "project_id": game["id"],
                 "expected_revision": game["revision"], "summary": "Propose a harder variation.",
+                **({"next_experiment": proposal} if revisit else {}),
             }])
         return _say('{"action":"silence"}')
 
     game, source, timing, topic = await _week(tmp_path, monkeypatch, httpx.MockTransport(model))
     assert source == origin
     assert timing == [1, 2, 3, 6] and topic == [6]
-    assert game["state"] == "active" and game["revision"] == 4
+    assert game["state"] == "active" and game["revision"] == (5 if revisit else 4)
     assert game["summary"] == "Propose a harder variation."
     assert "too easy" in game["last_verified_step"]
+    if revisit:
+        assert game["next_experiment"] == proposal
+        report = json.loads(capsys.readouterr().out.splitlines()[-1])
+        assert report["proposal_changed_days"] == [2, 6]
+        assert report["summary_changed_days"] == [6]
+        assert report["exact_proposal_revisit_days"] == [6]
 
 
 async def test_equal_revision_history_forks(tmp_path, monkeypatch):
