@@ -838,7 +838,8 @@ async def test_pending_prior_correction_cannot_outrank_accepted_current_final_ta
                     })
                     result = followup.raise_for_status().json()
                     row, = result["tool_results"]
-                    assert row["name"] == "recall" and row["ok"] and row["data"]["scope"] == "memory"
+                    assert row["name"] == "recall" and row["ok"]
+                    assert row["data"]["scope"] == "memory"
                     assert rt.memory.list_active_ideas(RID)[0].source_event_id == A
                     recall.assert_awaited_once()
                     query = recall.await_args.kwargs["query_hint"]
