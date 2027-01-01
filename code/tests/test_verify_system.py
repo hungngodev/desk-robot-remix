@@ -1,6 +1,7 @@
 """Verification runner must never turn failed CI into a fake accepted robot."""
 import importlib.util
 import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -881,3 +882,28 @@ def test_lab_verification_requires_executed_cases_even_on_exit_zero(tmp_path, mo
         assert record["executed"] == {"tests/test_camera.py": 1, "tests/test_power.py": 1}
     else:
         assert record["error"].startswith("INCOMPLETE:")
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_lab_checks_partial_collection_with_both_modules_present(tmp_path, monkeypatch, partial):
+    monkeypatch.setattr(verify, "CODE", tmp_path)
+    monkeypatch.setattr(verify, "LAB_FILES", ("tests/test_camera.py", "tests/test_power.py"))
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_camera.py").write_text(
+        "def test_frame(): pass\ndef test_second_frame(): pass\n", encoding="utf-8",
+    )
+    (tests / "test_power.py").write_text("def test_sweep(): pass\n", encoding="utf-8")
+    options = "addopts = -k 'not second_frame'" if partial else ""
+    (tmp_path / "pytest.ini").write_text(f"[pytest]\n{options}\n", encoding="utf-8")
+
+    record = verify.run(*verify.steps("lab", tmp_path)[0])
+    expected = {"test_frame", "test_second_frame", "test_sweep"}
+    report = tmp_path / "lab.xml"
+    if not report.exists():
+        assert partial and not record["pass"] and "INCOMPLETE" in (record["error"] or ""), record
+        return
+    ran = {case.get("name") for case in ET.parse(report).iter("testcase")}
+    assert record["exit_code"] == 0, record["output_tail"]
+    assert ran == expected or (partial and ran == expected - {"test_second_frame"})
+    assert record["pass"] == (ran == expected), (ran, record.get("executed"))
