@@ -48,6 +48,7 @@ async def until(predicate, timeout=3):
         "repeat_optional_voice",
         "vad_held_voice",
         "stop",
+        "stop_lookup",
         "new_topic",
     ],
 )
@@ -154,6 +155,31 @@ async def test_accepted_pending_correction_survives_optional_observation(
     ):
         rt = app.state.runtime
         ts = rt.pet.turn_states[RID]
+        if lane == "stop_lookup":
+            returned = asyncio.Event()
+            build = rt.pet._build_active_tool_registry
+
+            def gated_build(*args, **kwargs):
+                registry = build(*args, **kwargs)
+                look_handler = registry._handlers["look"]
+
+                async def late_look(call, turn):
+                    data = await look_handler(call, turn)
+                    if turn.source_event_id == "pending-correction":
+                        assert data["visible_matches"] == ["red key"]
+                        held.set()
+                        while not release.is_set():
+                            try:
+                                await release.wait()
+                            except asyncio.CancelledError:
+                                continue  # The observation already completed.
+                        returned.set()
+                    return data
+
+                registry._handlers["look"] = late_look
+                return registry
+
+            monkeypatch.setattr(rt.pet, "_build_active_tool_registry", gated_build)
         rt.conversation.chat.client = rt.conversation.speaker.client = provider
         speaker = rt.conversation.speaker
         voice = MacVoice(rt, sink)
@@ -190,6 +216,37 @@ async def test_accepted_pending_correction_survives_optional_observation(
             await asyncio.wait_for(held.wait(), 3)
             assert ts.pending_target == "red keys" and ts.active_target == "red block"
             before = ts.generation
+            if lane == "stop_lookup":
+                page = (await operator.get("/ui")).raise_for_status().text
+                headers = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui(page)}
+                stopped = await asyncio.wait_for(
+                    operator.post(f"/ui/api/pet/{RID}/stop", headers=headers), 3,
+                )
+                stopped.raise_for_status()
+                assert not returned.is_set() and ts.generation > before
+                assert ts.pending_target is None
+                release.set()
+                await asyncio.wait_for(returned.wait(), 3)
+                origin = (await asyncio.wait_for(old, 3)).raise_for_status().json()
+                assert origin["action"] == "silence" and not origin["text"]
+                assert not origin["tool_results"]
+                retry = await operator.post(API + "/turn", json={
+                    "text": "Not the red block. Red keys instead.",
+                    "event_id": "pending-correction",
+                })
+                replay = retry.raise_for_status().json()
+                assert replay["event_id"] == origin["event_id"] == "pending-correction"
+                assert replay["action"] == "silence" and not replay["text"]
+                assert not replay["tool_results"] and not replay["tool_calls"]
+                assert [has for _, t, _, has in model_rounds if "Red keys instead" in t] == [False]
+                assert ts.pending_target is None and ts.active_target != "red keys"
+                new_topic = await operator.post(API + "/turn", json={
+                    "text": "Change topic to the blue mug.", "event_id": "fresh-after-stop",
+                })
+                assert new_topic.raise_for_status().json()["active_target"] == "blue mug"
+                assert ts.active_target == "blue mug" and plays.empty() and not spoken_requests
+                assert not rt.coordinator.has_motion_authority(RID)
+                return
             signal = (
                 (
                     await operator.post(
