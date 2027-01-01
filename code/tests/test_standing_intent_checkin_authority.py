@@ -135,6 +135,20 @@ async def test_natural_checkin_authority(tmp_path, monkeypatch, disposition):
                 assert restored["attempt_id"] == prior["attempt_id"]
                 assert (await rows())[unrelated["id"]] == unrelated
                 assert await witness() == source
+                observed = []
+                if initial_count:
+                    # Housekeeping starts before eligibility. Observe the spent row at selection.
+                    list_intents = fresh.memory.list_standing_intents
+                    owner_thread = threading.get_ident()
+
+                    def observe(robot_id, states=None):
+                        items = list_intents(robot_id, states=states)
+                        if (robot_id == RID and states == ("ambiguous",)
+                                and threading.get_ident() == owner_thread and not observed):
+                            observed.append((fresh.pet.states[RID].activity_silences, items))
+                        return items
+
+                    monkeypatch.setattr(fresh.memory, "list_standing_intents", observe)
                 fresh_voice = await start_voice(fresh, fresh_native)
                 try:
                     await until(lambda: RID in fresh.pet._last_housekeeping_at)
@@ -161,6 +175,12 @@ async def test_natural_checkin_authority(tmp_path, monkeypatch, disposition):
                         await ack(fresh_voice, clip, True)
                         assert await asyncio.wait_for(check, 5) == [target["id"]]
                     else:
+                        await until(lambda: (
+                            observed and fresh.pet.states[RID].activity_silences > observed[0][0]
+                            and RID not in fresh.pet._speech_tasks
+                        ))
+                        item, = [row for row in observed[0][1] if row.id == target["id"]]
+                        assert item.checkin_count == 1 and item.attempt_id == prior["attempt_id"]
                         await until(lambda: all(
                             task.done() or owner[1] != "standing_intent_checkin"
                             for task, owner in fresh.pet._owned_task_meta.items()
@@ -171,6 +191,8 @@ async def test_natural_checkin_authority(tmp_path, monkeypatch, disposition):
                     else:
                         assert syntheses == [REMINDER, CHECKIN]
                     final = (await rows())[target["id"]]
+                    if initial_count:
+                        assert final == restored
                     assert final["state"] == "ambiguous" and final["checkin_count"] == 1
                     assert final["attempt_id"] == prior["attempt_id"]
                     assert final["delivery_count"] == 0
