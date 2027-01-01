@@ -1,5 +1,6 @@
 """Check which evidence and effects survive a new store or a new turn."""
 
+import asyncio
 import json
 import time
 from types import SimpleNamespace
@@ -8,6 +9,7 @@ import httpx
 import pytest
 from desk_robot.memory import MemoryStore
 from desk_robot.pet_brain import _load_local_active_projects
+from desk_robot.proactive_brain import ActiveToolRegistry
 from test_memory_retention_status import record
 from test_phase7_virtual_sessions import _set_env_tokens
 from test_project_brain_tool_outcome import _authorized_project_session, _native_project_calls
@@ -61,18 +63,20 @@ def test_reopened_journal_keeps_independent_same_words(tmp_path, retract):
     check(MemoryStore(tmp_path, [rid]), retract)
 
 
-async def test_project_edit_after_lost_answer(tmp_path, monkeypatch):
+@pytest.mark.parametrize("boundary", ["lost_answer", "before_dispatch", "before_receipt"])
+async def test_project_edit_after_lost_answer(tmp_path, monkeypatch, boundary):
     token, _ = _set_env_tokens(monkeypatch)
     old, new = "Sketch the craters.", "Track the phases."
-    receipts = []
+    receipts, requests = [], []
 
     def model(request):
         ctx = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        requests.append(ctx.get("text"))
         if rows := ctx.get("tool_results"):
             receipt, = rows
             assert receipt["ok"] and receipt["data"]["updated"]
             receipts.append(receipt)
-            if len(receipts) == 1:
+            if boundary == "lost_answer" and len(receipts) == 1:
                 return httpx.Response(503, json={"error": "Lost answer"})
             return httpx.Response(200, json={"message": {"content": '{"action":"silence"}'}})
         chart, = ctx["active_projects"]
@@ -83,25 +87,60 @@ async def test_project_edit_after_lost_answer(tmp_path, monkeypatch):
 
     async with _authorized_project_session(tmp_path, token, model) as (rt, _, ask, projects):
         chart = rt.memory.create_project("robot-01", "Moon chart")
-        with pytest.raises(httpx.HTTPStatusError) as lost:
-            await ask("original", old)
-        assert lost.value.response.status_code == 503
+        if boundary == "lost_answer":
+            with pytest.raises(httpx.HTTPStatusError) as lost:
+                await ask("original", old)
+            assert lost.value.response.status_code == 503
+            assert receipts[0]["data"]["project_id"] == chart.id
+        else:
+            reached = asyncio.Event()
+            dispatch = ActiveToolRegistry.execute_batch
+
+            async def pause(registry, calls, *args, **kwargs):
+                call, = calls
+                assert call.name == "idea"
+                if boundary == "before_receipt":
+                    result, = await dispatch(registry, calls, *args, **kwargs)
+                    assert result.ok and result.data["updated"]
+                    assert result.call_id == call.call_id
+                reached.set()
+                await asyncio.Event().wait()  # Caller disappears at this boundary.
+
+            with monkeypatch.context() as patch:
+                patch.setattr(ActiveToolRegistry, "execute_batch", pause)
+                task = asyncio.create_task(ask("original", old))
+                try:
+                    await asyncio.wait_for(reached.wait(), 3)
+                    held, = await projects()
+                    assert held["revision"] == (1 if boundary == "before_dispatch" else 2)
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                assert task.cancelled() and not receipts
+            if boundary == "before_dispatch":
+                await ask("original", old)
+                assert receipts[0]["data"]["project_id"] == chart.id
         saved, = await projects()
         assert (saved["revision"], saved["next_experiment"]) == (2, old)
-        assert receipts[0]["data"]["project_id"] == chart.id
 
         await ask("correction", new)
         corrected, = await projects()
         assert (corrected["revision"], corrected["next_experiment"]) == (3, new)
-        with pytest.raises(httpx.HTTPStatusError) as retry:
-            await ask("original", old)
-        assert retry.value.response.status_code == 503
+        prior = len(requests)
+        if boundary == "lost_answer":
+            with pytest.raises(httpx.HTTPStatusError) as retry:
+                await ask("original", old)
+            assert retry.value.response.status_code == 503
+        else:
+            assert (await ask("original", old))["action"] == "silence"
+        assert len(requests) == prior
         assert await projects() == [corrected]
 
     async with _authorized_project_session(tmp_path, token, model) as (_, _, ask, projects):
         assert (await ask("original", old))["action"] == "silence"
         assert await projects() == [corrected]
-        assert len(receipts) == 2
+        assert len(requests) == prior
+        assert len(receipts) == (1 if boundary == "before_receipt" else 2)
         await ask("fresh", old)
         final, = await projects()
         assert (final["id"], final["revision"], final["next_experiment"]) == (chart.id, 4, old)
