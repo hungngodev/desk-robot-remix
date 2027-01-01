@@ -884,8 +884,9 @@ def test_lab_verification_requires_executed_cases_even_on_exit_zero(tmp_path, mo
         assert record["error"].startswith("INCOMPLETE:")
 
 
-@pytest.mark.parametrize("partial", [False, True])
-def test_lab_checks_partial_collection_with_both_modules_present(tmp_path, monkeypatch, partial):
+@pytest.mark.parametrize("selection", ["full", "partial", "override"])
+def test_lab_checks_partial_collection_with_both_modules_present(tmp_path, monkeypatch, selection):
+    partial = selection != "full"
     monkeypatch.setattr(verify, "CODE", tmp_path)
     monkeypatch.setattr(verify, "LAB_FILES", ("tests/test_camera.py", "tests/test_power.py"))
     tests = tmp_path / "tests"
@@ -897,13 +898,22 @@ def test_lab_checks_partial_collection_with_both_modules_present(tmp_path, monke
     options = "addopts = -k 'not second_frame'" if partial else ""
     (tmp_path / "pytest.ini").write_text(f"[pytest]\n{options}\n", encoding="utf-8")
 
-    record = verify.run(*verify.steps("lab", tmp_path)[0])
+    name, argv, cwd, timeout = verify.steps("lab", tmp_path)[0]
+    if selection == "override":
+        # Counterfactual only: leave the configured runner and its normal failure visible.
+        index = argv.index("--junitxml")
+        argv[index:index] = ["-o", "addopts="]
+    record = verify.run(name, argv, cwd, timeout)
     expected = {"test_frame", "test_second_frame", "test_sweep"}
     report = tmp_path / "lab.xml"
     if not report.exists():
-        assert partial and not record["pass"] and "INCOMPLETE" in (record["error"] or ""), record
+        assert selection == "partial" and not record["pass"]
+        assert "INCOMPLETE" in (record["error"] or ""), record
         return
     ran = {case.get("name") for case in ET.parse(report).iter("testcase")}
     assert record["exit_code"] == 0, record["output_tail"]
+    if selection == "override":
+        assert ran == expected and record["pass"], record
+        return
     assert ran == expected or (partial and ran == expected - {"test_second_frame"})
     assert record["pass"] == (ran == expected), (ran, record.get("executed"))
