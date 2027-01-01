@@ -1062,7 +1062,7 @@ async def test_project_selects_one_observed_subject_from_a_survey(
             red = next(hit for hit in hits if hit.observed_label == "red key")
             monkeypatch.setattr(vision, "survey", AsyncMock(return_value=[*hits, red]))
         before = await projects()
-        await _opportunity(rt)
+        *_, measured = await _measure_activity(rt, desk=False)
         after = await projects()
         if choice in {"red key", "blue key"}:
             project, = after
@@ -1073,6 +1073,16 @@ async def test_project_selects_one_observed_subject_from_a_survey(
             assert after == before
             assert received == [False]
         assert not rt.conversation.speaker.spoken
+        if not new and choice == "red key":
+            edit, = [row["edit"] for row in measured if "edit" in row]
+            assert edit["observed_label"] == choice
+            prior = {row["id"]: row for row in before}
+            actual = _observation_trace({}, measured, prior, after)
+            assert actual["stored_observations"] == [["Colors", choice, True]]
+            # Both were visible. Only the selected one was recorded by this edit.
+            swapped = dict(after[0], observed_label="blue key")
+            other = _observation_trace({}, measured, prior, [swapped])
+            assert other["stored_observations"] == [["Colors", "blue key", False]]
 
 
 @pytest.mark.parametrize("case", ["focused", "parallel", "ambiguous", "empty"])
