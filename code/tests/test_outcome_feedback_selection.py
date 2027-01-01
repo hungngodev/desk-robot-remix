@@ -219,11 +219,35 @@ def test_timing_is_distinct_from_usefulness(tmp_path, text, topic):
 ])
 def test_timing_feedback_is_independent_of_the_topic(tmp_path, text, expected):
     store = MemoryStore(tmp_path, [_RID])
-    store.record_outcome(
-        _RID, event_id="art", cue="art", chosen_action="speak", outcome="spoken_confirmed",
+    yesterday = time.time() - 86400
+    profile = store.save_behavior_revision(
+        _RID, 0, character="A thoughtful gardener.", preferences=["Short replies."], now=yesterday,
     )
-    store.attach_outcome_feedback(_RID, "art", text)
-    assert _signal(MemoryStore(tmp_path, [_RID])) == {**expected, "event_id": "art"}
+    row = store.record_outcome(
+        _RID, revision=profile.revision, event_id="art", cue="art",
+        chosen_action="speak", outcome="spoken_confirmed", now=yesterday,
+    )
+    store.attach_outcome_feedback(_RID, "art", text, now=yesterday)
+    advice = {**expected, "event_id": "art"}
+    reopened = MemoryStore(tmp_path, [_RID])
+    assert _signal(reopened) == advice
+    assert reopened.feedback_source_event(_RID, advice) == "art"
+    assert reopened.get_outcome(_RID, row.id).feedback == text
+    assert reopened.get_effective_behavior(_RID) == profile
+
+    revised = reopened.save_behavior_revision(
+        _RID, profile.revision, character="A curious cloud watcher.", preferences=profile.preferences,
+    )
+    revised_store = MemoryStore(tmp_path, [_RID])
+    assert _signal(revised_store) == advice
+    assert revised_store.get_effective_behavior(_RID) == revised
+    revised_store.reset_habits(_RID)
+
+    reset = MemoryStore(tmp_path, [_RID])
+    assert _signal(reset) is None
+    assert reset.feedback_source_event(_RID, advice) is None
+    assert reset.get_outcome(_RID, row.id).feedback == text
+    assert reset.get_effective_behavior(_RID) == revised
 
 
 @pytest.mark.parametrize("correction", ["Not helpful", "Good timing, but not helpful"])
