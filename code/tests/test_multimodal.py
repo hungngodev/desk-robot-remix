@@ -6294,3 +6294,73 @@ async def test_stream_preserves_a_faint_object_and_only_confirms_it_if_persisten
         assert not head.captures and not vision.calls
     finally:
         await visual.close()
+
+
+@pytest.mark.parametrize("scene", ["static", "flicker", "occlusion", "change"])
+async def test_stream_during_spoken_visual_question(monkeypatch, scene):
+    from desk_robot import multimodal
+
+    rid, stamp = "robot-01", 100.0
+    finished = asyncio.Event()
+    monkeypatch.setattr(multimodal, "time", SimpleNamespace(monotonic=lambda: stamp))
+    monkeypatch.setattr(multimodal, "continuous_monotonic", lambda: stamp)
+    decoded = []
+
+    def prepare(data):
+        result = _prepare(data)
+        decoded.append(stamp)
+        return result
+
+    monkeypatch.setattr(multimodal, "_prepare", prepare)
+    base = image(square=True)
+    blank = image()
+    with Image.open(BytesIO(base)) as source:
+        brighter = BytesIO()
+        source.point(lambda v: min(v + 20, 255)).save(brighter, "JPEG", quality=95)
+    tail = {
+        "static": (base, base), "flicker": (brighter.getvalue(), base),
+        "occlusion": (blank, base), "change": (blank, blank),
+    }[scene]
+
+    class Feed(Head):
+        async def stream_frames(self):
+            nonlocal stamp
+            for index, data in enumerate((base, base, base, *tail)):
+                if index == 2:
+                    stamp = 100.75
+                    visual.voice_started(rid)
+                stamp = 100.0 + index * 0.5
+                yield data, stamp
+            finished.set()
+            await asyncio.Event().wait()
+
+    head, vision = Feed(), Vision()
+    visual = MultimodalOrchestrator(
+        config(), {rid: head, "robot-02": Head()}, vision, asyncio.Lock(),
+    )
+    visual.start_streams()
+    try:
+        await asyncio.wait_for(finished.wait(), 5)
+        stats = visual.status(rid)["software_timings"]
+        changed = scene in ("occlusion", "change")
+        assert stats["stream_frames_received"] == len(decoded) == 5
+        assert stats["stream_frames_selected"] == (5 if changed else 4), scene
+        assert stats["stream_frames_skipped"] == (0 if changed else 1)
+        assert not vision.calls and not head.captures
+        answer = await visual.look(rid, "What changed?")
+        assert len(vision.calls) == 1 and not head.captures
+        frames = vision.calls[0][1]
+        assert len(frames) == answer["frames_used"] == (3 if scene == "occlusion" else 2)
+        assert answer["latest_frame_age_ms"] == 0
+        assert answer["oldest_frame_age_ms"] == (1000 if changed else 1500)
+        samples = []
+        for jpeg in frames:
+            with Image.open(BytesIO(jpeg)) as photo:
+                samples.append(photo.convert("L").getpixel((50, 40)) < 64)
+        assert samples == {
+            "static": [True, True], "flicker": [True, True],
+            "occlusion": [True, False, True], "change": [True, False],
+        }[scene]
+    finally:
+        visual.voice_ended(rid)
+        await visual.close()
