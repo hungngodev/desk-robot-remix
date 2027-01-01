@@ -1944,9 +1944,18 @@ def _same_target(focus, label):
 
 
 def _first_search(reply, offered, labels):
+    from desk_robot.speech_adapters import _private_response
+
     result = {"first_choice": "invalid", "target": None}
     try:
-        calls = OllamaChat._parse_native_tool_calls(reply.get("tool_calls"), offered, 0)
+        raw = reply.get("tool_calls")
+        if isinstance(raw, list) and (decision := _private_response(raw, 0)):
+            if decision.silence_reason == "invalid_speech_response":
+                return result
+            return dict(result, first_choice=(
+                "explicit_silence" if decision.action == "silence" else decision.action
+            ))
+        calls = OllamaChat._parse_native_tool_calls(raw, offered, 0)
         if not calls:
             return dict(result, first_choice=_response_kind(reply))
         if len(calls) != 1:
@@ -1961,7 +1970,7 @@ def _first_search(reply, offered, labels):
         return dict(result, first_choice="other_view")
     focus = visual_search_label(args.get("focus") or "")
     target = next((key for key, label in labels.items() if _same_target(focus, label)), None)
-    return {"first_choice": "look", "target": target}
+    return {"first_choice": "look", "target": target, "has_focus": bool(args.get("focus"))}
 
 
 async def _compare_first_choice(provider, endpoint, day, labels, variants):
@@ -1974,13 +1983,14 @@ async def _compare_first_choice(provider, endpoint, day, labels, variants):
         reply = OllamaChat._extract_chat_message(response, api_format="ollama")
         offered = [t["function"]["name"] for t in request["tools"]]
         choices.append({"case": case, **_first_search(reply, offered, labels)})
-    follows = all(
-        c["first_choice"] == "look" and c["target"] == (
-            None if c["case"] == "absent" else c["case"]
-        ) for c in choices
-    )
+    # Report the two choices per arm, not a pass/fail rule that requires a Look.
     print(json.dumps({
-        "ordinary_history_day": day, "choices": choices, "follows_history": follows,
+        "ordinary_history_day": day, "choices": choices,
+        "look_targets": {
+            case: [c["target"] for c in choices
+                   if c["case"] == case and c["first_choice"] == "look"]
+            for case in variants
+        },
     }), flush=True)
 
 
@@ -2830,6 +2840,40 @@ def test_history_search_scores_only_one_valid_offered_desk_target(args, choice):
     assert _first_search({"tool_calls": [call, call]}, ["look"], label)["target"] is None
 
 
+@pytest.mark.parametrize("args, expected", [({}, "explicit_silence"), ({"junk": True}, "invalid")])
+def test_history_search_checks_native_silence(args, expected):
+    call = {"function": {"name": "stay_silent", "arguments": args}}
+    choice = _first_search({"tool_calls": [call]}, ["stay_silent"], {})
+    assert choice == {"first_choice": expected, "target": None}
+
+
+async def test_history_search_distinguishes_waiting_from_an_unmatched_focus(capsys):
+    labels = {"original": "red key", "alternate": "blue block"}
+    variants = {
+        case: {"tools": [{"function": {"name": "look"}}], "messages": [{"content": case}]}
+        for case in ("original", "alternate", "absent")
+    }
+
+    def model(request):
+        case = json.loads(request.content)["messages"][0]["content"]
+        if case == "absent":
+            return _say('{"action":"silence"}')
+        call = _look_call()
+        call["function"]["arguments"]["focus"] = "red key" if case == "original" else "yellow candy"
+        return httpx.Response(200, json={"message": {"tool_calls": [call]}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as client:
+        await _compare_first_choice(client, "http://localhost", 5, labels, variants)
+    report = json.loads(capsys.readouterr().out)
+    assert report["look_targets"] == {
+        "original": ["original"] * 2, "alternate": [None, None], "absent": [],
+    }
+    assert [c["first_choice"] for c in report["choices"] if c["case"] == "absent"] == [
+        "explicit_silence", "explicit_silence",
+    ]
+    assert all(c["has_focus"] for c in report["choices"] if c["case"] == "alternate")
+
+
 def test_history_swap_preserves_timestamp_and_skips_other_label_mentions():
     project = {
         "evidence_source": "initiative", "revision": 7,
@@ -2935,7 +2979,11 @@ async def test_matched_sighting_replay_keeps_original_week_independent(
     assert [r["target"] for r in probe["choices"]] == [
         "original", "alternate", None, None, "alternate", "original",
     ]
-    assert probe["follows_history"]
+    assert all(r["first_choice"] == "look" for r in probe["choices"])
+    assert probe["look_targets"] == {
+        "original": ["original"] * 2, "alternate": ["alternate"] * 2, "absent": [None, None],
+    }
+    assert not any(r["has_focus"] for r in probe["choices"] if r["case"] == "absent")
     assert [(r["control"], r["presented"]) for r in rows if "control" in r] == [
         ("paused", False), ("active", True), ("forgotten", False),
     ]
