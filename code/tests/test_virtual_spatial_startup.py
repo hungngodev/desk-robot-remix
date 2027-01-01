@@ -668,3 +668,99 @@ async def test_body_swap_rejects_an_unexpired_query_after_reanchoring(tmp_path, 
         assert current.confirmed_floor_mm is None and current.search_hint_mm is None
         assert not route.cells and not rt.coordinator.has_motion_authority(ROBOT)
         assert not any(cmd.startswith("drive ") for cmd in replacement.commands)
+
+
+async def test_approach_ack_after_body_swap(tmp_path, monkeypatch, clock):
+    from test_phase7_virtual_sessions import _set_env_tokens
+    from test_project_brain_tool_outcome import _project_app
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = virtual_settings(tmp_path, "desk")
+    entered, release = asyncio.Event(), asyncio.Event()
+    held = []
+
+    def planner(request):
+        context = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        if context.get("tool_results"):
+            return httpx.Response(200, json={"message": {"content": '{"action":"silence"}'}})
+        call = {"name": "approach", "arguments": {"target": "red key", "max_steps": 1}}
+        return httpx.Response(200, json={"message": {"tool_calls": [{"function": call}]}})
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(planner), trust_env=False) as provider,
+        _project_app(settings, token, provider) as (rt, post, ask, _),
+    ):
+        ui = f"/ui/api/pet/{ROBOT}"
+        coord = rt.coordinator
+        old = coord.heads[ROBOT]
+        command = old.command
+        journal = rt.memory.create_project(ROBOT, "Find the red key")
+
+        async def hold(text):
+            ack = await command(text)
+            if text.startswith("drive ") and not entered.is_set():
+                x = old.world.x_mm
+                clock.now += 0.1
+                old.sync_world()
+                assert ack["ok"] and old.world.x_mm > x
+                held.append(asyncio.current_task())
+                entered.set()
+                while not release.is_set():
+                    try:
+                        await release.wait()
+                    except asyncio.CancelledError:
+                        continue  # Only the already-accepted transport reply is delayed.
+            return ack
+
+        monkeypatch.setattr(old, "command", hold)
+        rt.pet.states[ROBOT].enabled = True
+        clock.now = time.monotonic() + 0.1
+        await post(ui + "/permissions", {"camera_enabled": True, "motion_enabled": True})
+        await rt.pet._touch_from_body(ROBOT, rt.pet.states[ROBOT].generation)
+        assert rt.spatial.state(ROBOT).map_to_odom is not None
+        try:
+            reply = await ask("approach-before-swap", "Approach the red key.")
+            row, = reply["tool_results"]
+            assert row["status"] == "queued" and not row["verified_motion"]
+            job = coord.jobs[row["data"]["job_id"]]
+            task = coord.tasks[job.id]
+            await asyncio.wait_for(entered.wait(), 3)
+            assert job.state == "running"
+            swap = await asyncio.wait_for(post(ui + "/desk/action", {"action": "swap_body"}), 8)
+            assert swap["ok"] and not held[0].done()
+            new = coord.heads[ROBOT]
+            assert new is not old and new.world.body_boot != old.world.body_boot
+            assert not settings.robot(ROBOT).motion_enabled
+            assert rt.spatial.state(ROBOT).map_to_odom is None
+            heads = (old, new)
+            assert all(not h.world.armed and h.world.motor == (0, 0) for h in heads)
+            positions = [(h.world.x_mm, h.world.y_mm) for h in heads]
+        finally:
+            release.set()
+            await asyncio.wait_for(asyncio.gather(*held, return_exceptions=True), 3)
+        _, pending = await asyncio.wait({task}, timeout=5)
+        assert not pending and (task.cancelled() or task.exception() is None)
+        assert job.state in {"failed", "cancelled"} and job.result is None
+        assert [(h.world.x_mm, h.world.y_mm) for h in heads] == positions
+        assert not any(c.startswith(("drive ", "arm", "lift ", "grip ")) for c in new.commands)
+        assert rt.memory.get_project(ROBOT, journal.id) == journal
+        await post(ui + "/stop", {})
+        assert not coord.has_motion_authority(ROBOT)
+
+        # Restore the game, not the old pose or permission.
+        assert (await post(ui + "/desk/action", {"action": "swap_body"}))["ok"]
+        restored = coord.heads[ROBOT]
+        assert restored is not old and restored is not new
+        assert not settings.robot(ROBOT).motion_enabled
+        assert rt.spatial.state(ROBOT).map_to_odom is None
+        await post(ui + "/permissions", {"camera_enabled": True, "motion_enabled": True})
+        state = rt.spatial.state(ROBOT)
+        assert state.map_to_odom and state.viewpoints
+        assert state.body_boot == restored.world.body_boot
+        assert any(
+            e.label == "red keys" and e.camera_boot == restored.world.head_boot
+            and e.epoch == state.epoch and e.floor_mm is not None
+            for e in state.observations
+        )
+        assert not coord.has_motion_authority(ROBOT)
