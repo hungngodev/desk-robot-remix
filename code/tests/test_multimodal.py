@@ -6334,7 +6334,28 @@ async def test_stream_during_spoken_visual_question(monkeypatch, scene):
             finished.set()
             await asyncio.Event().wait()
 
-    head, vision = Feed(), Vision()
+    calls, wire = [], []
+    reply = "A camera view is visible."
+
+    def record(request):
+        assert request.method == "POST" and request.url.path == "/api/chat"
+        payload = json.loads(request.content)
+        assert payload["model"] == "local-vlm"
+        message, = payload["messages"]
+        wire.append([base64.b64decode(x) for x in message["images"]])
+        result = {"answer": reply, "visually_supported": True, "confidence": 0.9}
+        return httpx.Response(200, json={"message": {"content": json.dumps(result)}})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(record), trust_env=False)
+    vision = OllamaScene(client, url="http://local:11434", model="local-vlm")
+    original = vision.answer
+
+    async def observe(question, jpeg_frames, *, admit=None):
+        calls.append((question, jpeg_frames.copy()))
+        return await original(question, jpeg_frames, admit=admit)
+
+    monkeypatch.setattr(vision, "answer", observe)
+    head = Feed()
     visual = MultimodalOrchestrator(
         config(), {rid: head, "robot-02": Head()}, vision, asyncio.Lock(),
     )
@@ -6345,10 +6366,20 @@ async def test_stream_during_spoken_visual_question(monkeypatch, scene):
         changed = scene in ("occlusion", "change")
         assert stats["stream_frames_received"] == len(decoded) == 5
         assert [t for t, _ in decoded] == [100, 100.5, 101, 101.5, 102]
-        assert not vision.calls and not head.captures
+        assert not calls and not wire and not head.captures
         answer = await visual.look(rid, "What changed?")
-        assert len(vision.calls) == 1 and not head.captures
-        frames = vision.calls[0][1]
+        (question, frames), = calls
+        assert question == "What changed?" and not head.captures
+        expected = {
+            "static": [base, base], "flicker": [base, base],
+            "occlusion": [base, blank, base], "change": [base, blank],
+        }[scene]
+        assert frames == [_prepare(x)[0] for x in expected]
+        assert wire == ([] if scene == "change" else [frames])
+        assert answer["answer"] == (VISION_ABSTENTION if scene == "change" else reply)
+        metrics = visual.status(rid)["software_timings"]
+        assert metrics["visual_questions"] == metrics["visual_answers"] == 1
+        assert metrics["visual_errors"] == 0
         if scene == "flicker":
             before, bright, restored = (gray for _, gray in decoded[-3:])
             assert before == restored
@@ -6365,7 +6396,7 @@ async def test_stream_during_spoken_visual_question(monkeypatch, scene):
             diagnostics["ring"] = [
                 (f.received_at, f.motion_fraction) for f in visual.hub.frames[rid]
             ]
-            diagnostics["stub"] = (len(frames), answer["oldest_frame_age_ms"])
+            diagnostics["adapter"] = (len(frames), len(wire), answer["oldest_frame_age_ms"])
         assert stats["stream_frames_selected"] == (5 if changed else 4), (
             str(diagnostics) if scene == "flicker" else scene
         )
@@ -6384,3 +6415,4 @@ async def test_stream_during_spoken_visual_question(monkeypatch, scene):
     finally:
         visual.voice_ended(rid)
         await visual.close()
+        await client.aclose()
