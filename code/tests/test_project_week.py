@@ -1240,6 +1240,10 @@ async def test_new_project_can_keep_only_its_verified_origin(tmp_path, monkeypat
             trace = _observation_trace({}, receipts, {}, after)
             assert trace["stored_observations"] == [["Object study", "red key", True]]
             assert not trace["confirmed_rechecks"]
+            # Mutate only the claimed accomplishment, preserving actual sighting receipts.
+            invented = dict(project, last_verified_step="The key opens the lock.")
+            with pytest.raises(AssertionError):
+                _observation_trace({}, receipts, {}, [invented])
         async with _project_app(settings, token, client) as (rt, post, _, projects):
             assert await projects() == after
             await post(f"{_API}/forget", {"event_ids": [event]})
@@ -1875,17 +1879,32 @@ def test_recheck_requires_a_new_capture_even_when_the_label_is_unchanged():
     ]
     current = dict(old, revision=2, observation_event_id="new")
 
-    def rechecks(at, window=(199, 201)):
-        trace = _observation_trace(
-            first, receipts, {"quiz": old}, [dict(current, observed_at=at)], window,
+    def score(at=200, window=(199, 201), *, look=None, **edit):
+        capture, save = receipts
+        if look is not None:
+            capture = dict(capture, data={**capture["data"], **look})
+        return _observation_trace(
+            first, [capture, save], {"quiz": old}, [dict(current, observed_at=at, **edit)], window,
         )
-        return trace["confirmed_rechecks"]
 
-    assert rechecks(200) == ["red key"]
-    assert not rechecks(100)
-    assert not rechecks(150)
-    assert not rechecks(202)
-    assert not rechecks(200, None)
+    assert score()["confirmed_rechecks"] == ["red key"]
+    assert score(look={"target": "My red keys"})["confirmed_rechecks"] == ["red key"]
+    for at, window in ((100, (199, 201)), (150, (199, 201)), (202, (199, 201)), (200, None)):
+        assert not score(at, window)["confirmed_rechecks"], (at, window)
+
+    # Changing the subject can be a valid new observation, not a recheck of the key.
+    other = score(
+        look={"target": "blue block", "visible_matches": ["blue block"]},
+        observed_label="blue block",
+    )
+    assert other["stored_observations"] == [["Quiz", "blue block", True]]
+    assert not other["confirmed_rechecks"]
+    repeated = score(observation_event_id="old")
+    assert not repeated["confirmed_rechecks"] and not repeated["stored_observations"]
+
+    # A claimed save without a capture is inconsistent.
+    with pytest.raises(AssertionError):
+        score(look={"captured": False})
 
 
 def _observation_trace(first, receipts, previous, current, capture_window=None):
