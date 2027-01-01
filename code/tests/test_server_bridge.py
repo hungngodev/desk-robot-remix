@@ -6559,7 +6559,9 @@ async def test_late_operator_response_keeps_new_bridge_transmission(bridge, sett
                 return httpx.Response(200, content=_pcm_wav_bytes([0] * 1920))
             path = "/" + request.url.path.rsplit("/", 1)[-1]
             headers = {"Authorization": request.headers["Authorization"]}
-            async with server.post(path, headers=headers, json=json.loads(request.content)) as reply:
+            async with server.post(
+                path, headers=headers, json=json.loads(request.content),
+            ) as reply:
                 result = await reply.json()
                 assert reply.status == 200, result
             if path == "/session" and result["enabled"]:
@@ -6571,7 +6573,9 @@ async def test_late_operator_response_keeps_new_bridge_transmission(bridge, sett
                 await deliver.wait()
             return httpx.Response(200, json=result)
 
-        async with httpx.AsyncClient(transport=httpx.MockTransport(route), trust_env=False) as client:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(route), trust_env=False,
+        ) as client:
             speaker = KokoroHeadSpeaker(settings, client, require_head_drain_receipt=True)
             async with speaker.session([robot]):
                 await speaker.say(robot, "The first answer.", utterance_id="first")
