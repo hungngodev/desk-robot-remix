@@ -2381,6 +2381,7 @@ async def _week(
     origin = "no_project"
     timing, topic = [], []
     changes = {"summary": [], "next_experiment": []}
+    seen_proposals, revisits = set(), []
     private_work, idle, deferred, empty = [], [], [], []
     quiet_after_tools, empty_after_tools = [], []
     pairs = {}
@@ -2457,6 +2458,11 @@ async def _week(
                     saved = next(p for p in await projects() if p["id"] == updated["id"])
                     previous[saved["id"]] = saved
                     assert not rt.conversation.speaker.spoken
+                # Compare retained wording per project, not semantic novelty or progress.
+                seen_proposals.update(
+                    (p["id"], p["next_experiment"].strip()) for p in previous.values()
+                    if p["next_experiment"]
+                )
                 state, elapsed, view, receipts = await play_day(rt, post, day)
                 spoken = rt.conversation.speaker.spoken
                 text = " ".join(line for _, line in spoken)
@@ -2508,6 +2514,8 @@ async def _week(
                     for field, value in retained.items():
                         if value and value == p[field].strip() and value != old[field].strip():
                             changes[field].append(day)
+                            if field == "next_experiment" and (p["id"], value) in seen_proposals:
+                                revisits.append(day)
                 if not text and writes and state.last_activity_decision in (
                     "tool_only", "tool_partial",
                 ):
@@ -2640,6 +2648,7 @@ async def _week(
             "summary_changed_days": sorted(set(changes["summary"])),
             "proposal_changed_days": sorted(set(changes["next_experiment"])),
             "proposal_changes": len(changes["next_experiment"]),
+            "exact_proposal_revisit_days": sorted(set(revisits)),
             "private_work_days": private_work,
             "silent_without_tools_days": idle, "empty_days": empty, "deferred": deferred,
             "quiet_after_tools_days": quiet_after_tools,
@@ -3147,6 +3156,8 @@ async def test_matched_sighting_replay_keeps_original_week_independent(
     pytest.param(False, "baseline", id="False"),
     pytest.param(True, "baseline", id="True"),
     pytest.param(False, "encoded-day2", id="encoded-day2"),
+    pytest.param(False, "revisit", id="revisit"),
+    pytest.param(False, "new-step", id="new-step"),
     pytest.param(False, "two-projects", id="two-projects"),
     pytest.param(True, "observation-replaces-proposal", id="observation-replaces-proposal"),
     pytest.param(True, "rejected-reset", id="rejected-reset"),
@@ -3155,6 +3166,7 @@ async def test_matched_sighting_replay_keeps_original_week_independent(
 async def test_no_owner_week_separates_private_work_and_speech(
     tmp_path, monkeypatch, capsys, lab, scenario,
 ):
+    later = {"revisit": "Hide blue.", "new-step": "Compare shadows."}.get(scenario)
     second = scenario == "two-projects"
     rejected = scenario == "rejected-reset"
     reset = rejected or scenario == "observation-replaces-proposal"
@@ -3227,6 +3239,13 @@ async def test_no_owner_week_separates_private_work_and_speech(
         if day == 5:
             return _native_project_calls([{"op": "promote_project", "title": "PATTERNS"}])
         if day == 6:
+            if later:
+                game, = context["active_projects"]
+                assert game["next_experiment"] == "Alternate colors."
+                return _native_project_calls([{
+                    "op": "update_project", "project_id": game["id"],
+                    "expected_revision": game["revision"], "next_experiment": later,
+                }])
             return _say("   ")
         if day == 8:
             game, = context["active_projects"]
@@ -3269,13 +3288,16 @@ async def test_no_owner_week_separates_private_work_and_speech(
         assert views[-1]["proposals"] == ["Hide blue."]
         assert report["proposal_changed_days"] == [3]
         return
-    assert report["proposal_changed_days"] == [3]
-    assert report["proposal_changes"] == (2 if second else 1)
+    assert report["proposal_changed_days"] == ([3, 6] if later else [3])
+    assert report["proposal_changes"] == (2 if second or later else 1)
+    assert report["exact_proposal_revisit_days"] == ([6] if scenario == "revisit" else [])
     assert report["confirmed_recheck_days"] == ([15] if lab else [])
     work_days = ([1] if second else []) + [2, 3] + ([4] if reset else []) + ([15] if lab else [])
+    if later:
+        work_days.append(6)
     assert report["private_work_days"] == work_days
     assert report["silent_without_tools_days"] == [7]
-    assert report["empty_days"] == [6]
+    assert report["empty_days"] == ([] if later else [6])
     assert report["quiet_after_tools_days"] == work_days
     assert report["empty_after_tools_days"] == [5]
 
