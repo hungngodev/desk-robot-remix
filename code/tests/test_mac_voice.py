@@ -2030,3 +2030,47 @@ async def test_mac_broken_pipe_never_marks_clip_transmitted(tmp_path, monkeypatc
             assert speaker.last_playback_receipt_for(voice.rid).status == "aborted"
         finally:
             await voice.close()
+
+
+@pytest.mark.parametrize("question", [
+    "Where did you last see the blue bike?",
+    "Do you remember where you last saw the blue bike?",
+])
+async def test_mac_last_sighting_reaches_recall(tmp_path, monkeypatch, capsys, question):
+    prompts = []
+    summary = "The blue bike was beside the cedar shelf."
+
+    async def model(request):
+        body = json.loads(request.content)
+        prompts.append(body)
+        if len(prompts) == 1:
+            return httpx.Response(200, json={"message": {"tool_calls": [{"function": {
+                "name": "recall", "arguments": {
+                    "op": "search", "scope": "memory", "query": "blue bike",
+                },
+            }}]}})
+        return httpx.Response(200, json={"message": {"content": "I last saw it by the shelf."}})
+
+    release = asyncio.Event()
+    async with _voice_replay(tmp_path, monkeypatch, model, release) as (rt, voice, emit, clips, _):
+        rid = voice.rid
+        assert rt.memory.remember(
+            rid, "past-bike", summary, kind="scene", source_robot=rid, witnessed=True,
+        )
+        await emit("onset", 1, text=question.split()[0])
+        await emit("words", 1, text=question)
+        key = await asyncio.wait_for(clips.get(), 5)
+        await emit("ended", 1, id=key, played=True)
+        await asyncio.wait_for(voice.turn, 5)
+        first, final = prompts
+        context = json.loads(first["messages"][-1]["content"])
+        assert context["text"] == question
+        assert "recall" in {tool["function"]["name"] for tool in first["tools"]}
+        with capsys.disabled():
+            print("Mac Recall hint:", question, "memory_search" in context)
+        receipt, = json.loads(final["messages"][-1]["content"])["tool_results"]
+        assert receipt["ok"] and receipt["name"] == "recall"
+        episodes = receipt["data"]["memory_recall"]["episodes"]
+        assert any(r["event_id"] == "past-bike" and r["summary"] == summary for r in episodes)
+        assert rt.conversation.speaker.last_playback_confirmed_for(rid) and clips.empty()
+        assert not rt.coordinator.has_motion_authority(rid)
