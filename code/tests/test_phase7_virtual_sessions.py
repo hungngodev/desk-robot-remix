@@ -2645,6 +2645,69 @@ async def test_queued_approach_keeps_look_authority_across_own_motion(tmp_path, 
         await rt.close()
 
 
+@pytest.mark.parametrize("source", ["virtual_desk", "webcam"])
+async def test_reset_retires_decoded_onboard_frame(tmp_path, monkeypatch, source):
+    from desk_robot import pet_camera
+
+    _set_env_tokens(monkeypatch)
+    cfg = _make_settings(tmp_path)
+    cfg.pet_autostart_enabled = False
+    monkeypatch.delenv(cfg.speech_bridge_token_env, raising=False)
+    async with _open_app(create_app(cfg)) as (rt, client):
+        rid = cfg.robots[0].id
+        media, head, state = rt.virtual_media, rt.coordinator.heads[rid], rt.pet.states[rid]
+        csrf = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui((await client.get("/ui")).text)}
+        media.set_camera_enabled(rid, True)
+        media.set_source(rid, source)
+        head._clock = None
+        if source == "webcam":
+            webcam = media.ingest_frame(rid, await head.snapshot(), source="webcam")
+        revision = media.desk_view_revision(rid)
+        generation = state.generation
+        entered, release = Event(), Event()
+        reduce_frame = state.gate._reduced
+        decoded = []
+
+        def hold(jpeg):
+            gray = reduce_frame(jpeg)
+            decoded.append(gray)
+            entered.set()
+            assert release.wait(5)
+            return gray
+
+        async def end_cycle(_):
+            state.enabled = False
+
+        monkeypatch.setattr(pet_camera, "asyncio", SimpleNamespace(
+            sleep=end_cycle, to_thread=asyncio.to_thread, CancelledError=asyncio.CancelledError,
+        ))
+        accepted = Mock(wraps=state.gate.observe_reduced)
+        monkeypatch.setattr(state.gate, "observe_reduced", accepted)
+        monkeypatch.setattr(state.gate, "_reduced", hold)
+        state.enabled = True
+        task = asyncio.create_task(rt.pet._observe(rid, generation))
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            response = await client.post(f"/ui/api/pet/{rid}/desk/action", headers=csrf, json={
+                "action": "reset", "scene": "red_tape_blue_keys",
+            })
+            assert response.raise_for_status().json()["pet_generation"] == generation
+            assert media.desk_view_revision(rid) > revision and rt.pet.heads[rid] is head
+            if source == "webcam":
+                assert media.latest_frame(rid) is webcam and media.current_frame(rid, webcam)
+        finally:
+            release.set()
+            await asyncio.wait_for(task, 3)
+        assert state.last_error is None and len(decoded) == 1
+        fresh = await head.snapshot()
+        assert decoded[0] != reduce_frame(fresh)
+        assert accepted.call_count == 0, (source, state.stale_camera_events)
+        state.enabled = True
+        await asyncio.wait_for(rt.pet._observe(rid, generation), 3)
+        assert state.last_error is None and accepted.call_count == 1
+        assert accepted.call_args.args[1] == reduce_frame(fresh)
+
+
 async def test_camera_switch_retires_old_observations_but_keeps_simulated_vision(
     tmp_path, monkeypatch,
 ):
