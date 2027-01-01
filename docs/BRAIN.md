@@ -304,9 +304,12 @@ their own count, and a missed deadline is a deferral.
 For the first isolated sighting, the replay sends six synthetic first-turn
 requests in mirrored order. It keeps the original observation, substitutes a
 different object at the same timestamp, then omits the observation. It skips
-labels mentioned elsewhere in the request. Only a valid single desk search
-can match a remembered object. `follows_history` requires both searches for
-each label to follow that label and both control searches to choose neither.
+labels mentioned elsewhere in the request. Read the six `choices` as two
+proposals per condition, not six independent weeks. Compare `first_choice`
+before interpreting `target`: a valid desk Look with a null target matched
+neither label. It need not be a survey. A different choice, including
+deliberate silence, is not a failed search. Check for a fixed preference
+by comparing both substitutions with the no-observation control.
 The proposals execute no tools. Advancing a project still requires an actual
 later decision and a verified result during the autonomous week.
 
