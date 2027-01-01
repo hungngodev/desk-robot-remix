@@ -19,13 +19,13 @@ _REPORT = "The violin is in the cedar cabinet."
 _QUESTION = "Do you remember my violin?"
 
 
-def _prepare(settings, speaker, *, peer_report=False, report=_REPORT):
+def _prepare(settings, speaker, *, peer_report=False, report=_REPORT, kind="user_fact"):
     settings.model_endpoint_url = "https://inert-model.invalid"
     settings.robots[0].device_id = "synthetic-head"
     robot = settings.robots[0].id
     memory = MemoryStore(settings.memory_dir, [r.id for r in settings.robots])
     assert memory.remember(
-        robot, "offline-violin", report, kind="user_fact",
+        robot, "offline-violin", report, kind=kind,
         source_robot=settings.robots[1].id if peer_report else robot,
         witnessed=not peer_report,
     )
@@ -47,6 +47,30 @@ def _prepare(settings, speaker, *, peer_report=False, report=_REPORT):
         source_event_id="local-recall",
     )
     return pet, turn, contexts
+
+
+async def test_local_narration_distinguishes_a_dream_from_a_report(settings, tmp_path):
+    replies = {}
+    for kind in ("user_fact", "fictional_dream"):
+        cfg = settings.model_copy(deep=True, update={"memory_dir": tmp_path / kind})
+        speaker = SimulatedSpeaker(confirm_playback=True)
+        pet, turn, contexts = _prepare(cfg, speaker, kind=kind)
+        try:
+            rid = turn.robot_id
+            episode, = pet.memory.search(rid, "violin")
+            assert episode.kind == kind and episode.summary == _REPORT
+            reply = await pet.run_brain_turn(rid, turn)
+            assert not contexts and not pet.conversation.histories.get(rid)
+            if reply.text:
+                assert speaker.spoken == [(rid, reply.text)]
+                assert speaker.last_playback_receipt_for(rid).confirmed
+            else:
+                assert not speaker.spoken
+            replies[kind] = reply.text
+        finally:
+            await pet.close()
+    assert _REPORT in replies["user_fact"]
+    assert replies["fictional_dream"] != replies["user_fact"], replies
 
 
 @pytest.mark.parametrize("retire", [False, True])
