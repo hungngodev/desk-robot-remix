@@ -1067,3 +1067,44 @@ async def test_rotated_pickup_replay_preserves_successful_returns():
                     if r["outcome"] == "placed"}
     assert {kind for _, kind in baseline} == {"key", "candy"}
     assert baseline <= placed, baseline - placed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("yaw, expected", [(0, (1300, 162)), (math.pi * 1000, (162, 1300))])
+async def test_dock_range_and_beacon_at_opposite_headings(yaw, expected):
+    pytest.importorskip("mujoco")
+    from desk_robot.desk_lab import LabDesk
+    from desk_robot.dock_ir import validate_motion_ir
+    from desk_robot.virtual_desk import VirtualDeskHead
+
+    world = LabDesk(
+        x_mm=300, y_mm=300, yaw_mrad=yaw,
+        objects={"block": DeskObject("block", 520, 450, (235, 25, 25), "block")},
+    )
+    head = VirtualDeskHead("pip", world)
+    try:
+        world.step(300)
+        status = await head.status()
+        front, sides = status["ranges"], status["side_ranges"]
+        # The dock face is at 120 + 18 mm. The opposite ray has no hit.
+        assert front["valid_mask"] & 16 and sides["valid_mask"] & 4
+        assert (front["mm"][4], sides["mm"][2]) == expected
+        assert not sides["motion_certified"]
+        both = await head.ir_status()
+        assert both["match"] and both["left_age_ms"] == both["right_age_ms"] == 0
+        assert both["provenance_source"] == "virtual"
+        for key in ("motor_authorized", "charging_authorized", "physical_qualified"):
+            assert both[key] is False
+        with pytest.raises(ValueError, match="Virtual NEC"):
+            validate_motion_ir(both, "pip", expected_dock_id=1, elapsed_ms=0)
+
+        world.set_dock_state(left_ir=False)
+        world.step(300)
+        masked = await head.ir_status()
+        assert not masked["match"] and not masked["left_valid"] and masked["right_valid"]
+        assert masked["left_seq"] == both["left_seq"] and masked["left_age_ms"] == 300
+        assert masked["right_seq"] > both["right_seq"] and masked["right_age_ms"] == 0
+        assert (world.x_mm, world.y_mm, world.yaw_mrad) == pytest.approx((300, 300, yaw))
+        assert not world.armed and world.motor == (0, 0) and not head.commands
+    finally:
+        world.release_camera()
