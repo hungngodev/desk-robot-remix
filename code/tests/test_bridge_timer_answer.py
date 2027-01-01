@@ -65,7 +65,9 @@ async def test_timer_question_channel(settings, case):
         await pet.close()
 
 
-@pytest.mark.parametrize("case", ["mac-answer", "bridge-full", "bridge-answer"])
+@pytest.mark.parametrize("case", [
+    "mac-answer", "bridge-full", "bridge-answer", "bridge-promise", "bridge-comment",
+])
 async def test_timer_question_through_routes(tmp_path, monkeypatch, case):
     operator, tool = _set_env_tokens(monkeypatch)
     speech = "s" * 40
@@ -80,6 +82,8 @@ async def test_timer_question_through_routes(tmp_path, monkeypatch, case):
     if case == "bridge-full":
         words = "Remind me in five minutes to stir the tea."
     proposed = []
+    promise = "Okay, I'll remind you in five minutes."
+    comment = "Five minutes sounds like a good break."
 
     def provider(request):
         assert request.url.path == "/api/chat"
@@ -87,6 +91,9 @@ async def test_timer_question_through_routes(tmp_path, monkeypatch, case):
         ctx = json.loads(next(m["content"] for m in reversed(messages) if m["role"] == "user"))
         if ctx["text"] == question:
             decision = {"action": "speak", "text": "How long?"}
+        elif case in {"bridge-promise", "bridge-comment"}:
+            proposed.append(ctx["text"])
+            decision = {"action": "speak", "text": promise if case == "bridge-promise" else comment}
         elif not ctx.get("tool_results"):
             proposed.append(ctx["text"])
             decision = {"action": "tool", "tool_calls": [{"name": "remind", "arguments": {
@@ -97,7 +104,8 @@ async def test_timer_question_through_routes(tmp_path, monkeypatch, case):
             decision = {"action": "silence"}
         return httpx.Response(200, json={"message": {"content": json.dumps(decision)}})
 
-    runtime = Runtime(settings, speaker=SimulatedSpeaker(confirm_playback=True))
+    speaker = SimulatedSpeaker(confirm_playback=True)
+    runtime = Runtime(settings, speaker=speaker)
     async with (
         _open_app(create_app(settings, runtime=runtime)) as (rt, client),
         httpx.AsyncClient(transport=httpx.MockTransport(provider), trust_env=False) as model,
@@ -133,7 +141,14 @@ async def test_timer_question_through_routes(tmp_path, monkeypatch, case):
         if case != "mac-answer":
             assert proposed == [words]
         rows = rt.memory.list_standing_intents(rid)
-        if case == "bridge-answer":
+        if case in {"bridge-promise", "bridge-comment"}:
+            assert not rows
+            answer = reply.json()["text"]
+            if case == "bridge-comment":
+                assert answer == comment and (rid, comment) in speaker.spoken
+            else:
+                assert (promise in answer, (rid, promise) in speaker.spoken) == (False, False)
+        elif case == "bridge-answer":
             assert not rows, [(r.source_event_id, r.trigger_kind, r.state) for r in rows]
         else:
             timer, = rows
