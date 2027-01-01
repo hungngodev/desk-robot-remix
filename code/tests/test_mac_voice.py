@@ -1570,14 +1570,17 @@ async def test_mac_interruption_retires_a_pending_survey_save(tmp_path, monkeypa
         assert not rt.coordinator.has_motion_authority(rid)
 
 
-@pytest.mark.parametrize("order", ["settled", "adjacent", "late"])
+@pytest.mark.parametrize("order", ["settled", "adjacent", "late", "reconnect"])
 async def test_mac_reply_at_clip_boundary(tmp_path, monkeypatch, order):
     invitation = "Want to play a maze game?"
+    fresh_reply = "A fresh puzzle."
     prompts = []
 
     def planner(request):
         prompts.append(json.loads(json.loads(request.content)["messages"][-1]["content"]))
-        text = invitation if len(prompts) == 1 else '{"action":"silence"}'
+        text = invitation if len(prompts) == 1 else (
+            fresh_reply if order == "reconnect" else '{"action":"silence"}'
+        )
         return httpx.Response(200, json={"message": {"content": text}})
 
     async with _voice_replay(tmp_path, monkeypatch, planner, asyncio.Event()) as replay:
@@ -1597,6 +1600,40 @@ async def test_mac_reply_at_clip_boundary(tmp_path, monkeypatch, order):
         first = voice.turn
         utterance = speaker.last_playback_receipt_for(rid).utterance_id
         assert speaker.playback_key(rid) == clip
+        if order == "reconnect":
+            assert speaker.last_playback_receipt_for(rid).status == "transmitted"
+            await asyncio.wait_for(voice.close(), 3)
+            assert first.done() and speaker.output is None
+            assert speaker.playback_key(rid) is None
+            assert not speaker.last_playback_confirmed_for(rid, utterance_id=utterance)
+            fresh = MacVoice(rt, voice.send)
+            fresh.attach()
+            try:
+                assert fresh.owner != voice.owner
+                await _menu_ack(fresh, True)
+                epoch = fresh.media.status(rid)["mic_epoch"]
+                await fresh.event(dict(event="onset", epoch=epoch, phrase=1))
+                await fresh.event(dict(event="words", epoch=epoch, phrase=1,
+                                       text="Suggest another game."))
+                key = await asyncio.wait_for(clips.get(), 3)
+                current = speaker.last_playback_receipt_for(rid)
+                assert key != clip and current.utterance_id != utterance
+                assert current.status == "transmitted" and not current.confirmed
+                # The retired channel cannot confirm even the current clip.
+                await emit("ended", 1, id=clip, played=True)
+                await emit("ended", 1, id=key, played=True)
+                assert not accepted
+                await fresh.event(dict(event="ended", id=clip, played=True))
+                assert accepted == [False] and speaker.playback_key(rid) == key
+                await fresh.event(dict(event="ended", id=key, played=True))
+                assert accepted == [False, True]
+                await asyncio.wait_for(fresh.turn, 3)
+                assert speaker.last_playback_confirmed_for(rid, utterance_id=current.utterance_id)
+                assert [row["text"] for row in speaker.spoken] == [fresh_reply]
+                assert [p["text"] for p in prompts] == ["Suggest a game.", "Suggest another game."]
+            finally:
+                await fresh.close()
+            return
         if order != "late":
             await emit("ended", 1, id=clip, played=True)
             assert accepted == [True]
