@@ -2146,10 +2146,12 @@ async def _compare_history(settings, token, provider, prompts, seed, set_day, st
     for day, item in ((start_day + 2, "blue block"), (15, "red keys")):
         set_day(day)
         controls = []
+        shown_revisions = {}
         for key, (branch, rows) in branches.items():
             probe = _copy_store(branch, root / f"{key}-{day}")
             current = await tick(probe, item, rows)
             first = prompts[0].copy()
+            shown_revisions[key] = [p["revision"] for p in first.get("active_projects", [])]
             first["active_projects"] = [
                 {k: v for k, v in project.items() if k not in {"revision", "observation"}}
                 for project in first.get("active_projects", [])
@@ -2159,7 +2161,10 @@ async def _compare_history(settings, token, provider, prompts, seed, set_day, st
                 assert await projects() == current
         differing = [k for k in set().union(*controls)
                      if any(c.get(k) != controls[0].get(k) for c in controls)]
-        print(json.dumps({"probe_day": day, "other_context_changes": sorted(differing)}))
+        print(json.dumps({
+            "probe_day": day, "shown_revisions": shown_revisions,
+            "other_context_changes": sorted(differing),
+        }))
 
 
 def _model_timing(start_ns, end_ns, reply):
@@ -2945,7 +2950,13 @@ async def test_matched_sighting_replay_keeps_original_week_independent(
             assert cases[f"{name}-{day}"]["look_results"][0][0] is None
     assert rows[-1]["recorded_days"] == [4, 5, 6, 7, 15]
     assert rows[-1]["confirmed_recheck_days"] == [5, 6, 7, 15]
-    assert [row["other_context_changes"] for row in rows if "probe_day" in row] == [[], []]
+    probes_by_day = [row for row in rows if "probe_day" in row]
+    assert [row["other_context_changes"] for row in probes_by_day] == [[], []]
+    for probe in probes_by_day:
+        revisions = probe["shown_revisions"]
+        empty, = revisions["empty"]
+        assert revisions["block"] == revisions["key"] == [empty + 1]
+        assert revisions["forgotten"] == [empty + 2]
 
 
 @pytest.mark.parametrize("lab,second,reset", [
