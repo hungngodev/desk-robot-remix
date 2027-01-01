@@ -267,8 +267,9 @@ async def test_permission_confirmation_outlives_display_failure(
                 assert saved() == previous
                 if failure == "storage":
                     assert response.json() == {"detail": "Input permissions could not be saved"}
-                    unchanged = (await browser.get(path + "/state")).raise_for_status().json()
-                    assert unchanged["media"][key] is previous[key]
+                    # Revocation is immediate; a grant waits for a durable commit.
+                    live = (await browser.get(path + "/state")).raise_for_status().json()
+                    assert live["media"][key] is (previous[key] and next_value)
             else:
                 assert response.json()["media"][key] is next_value
                 assert saved() == {**previous, key: next_value}
