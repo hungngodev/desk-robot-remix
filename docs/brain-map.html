@@ -569,7 +569,7 @@
             <g class="node tone-warn" data-node="tool-approach" tabindex="0" role="button" aria-label="approach tool">
               <rect class="box" x="474" y="328" width="368" height="70"/>
               <text class="title" x="492" y="354">7. approach(target, max_steps?)</text>
-              <text class="sub" x="492" y="373">spatial.plan_navigation → Coordinator.navigate</text>
+              <text class="sub" x="492" y="373">Coordinator.approach → navigate</text>
               <text class="sub" x="492" y="388">motion_enabled=True required · pickup_authorized=False</text>
             </g>
           </svg>
@@ -932,7 +932,7 @@
     "loop-body": {
       kicker: "Live Loop · Hardware Guard",
       title: "Coordinator → WROOM32",
-      body: "Motion proposals enter Coordinator.navigate(). WROOM32 owns local cliff/obstacle stops, NC bumper, 250 ms drive pulse cap, 500/200 ms watchdogs, optional-accessory auto-discovery, and USB-only rearm.",
+      body: "Admitted approach requests enter Coordinator.navigate(). WROOM32 owns local cliff/obstacle stops, NC bumper, 250 ms drive pulse cap, 500/200 ms watchdogs, optional-accessory auto-discovery, and USB-only rearm.",
       source: "controller.py · code/firmware/body/src/main.cpp",
       contract: "<1904-byte UART JSON (kReplyCapacity=1904)",
       safety: "HARDWARE_CUTOFF_QUALIFIED=0 · inhibit_unqualified_motor_cutoff()",
@@ -1020,9 +1020,9 @@
     "tool-approach": {
       kicker: "Active Tool 7 / 7 · Write",
       title: "approach(target, max_steps?)",
-      body: "Plans a safe desk route via spatial.plan_navigation() and calls bounded Coordinator.navigate() when motion is active, pose anchored, and route clear.",
+      body: "Coordinator.approach() checks the current turn and authorizes one navigation job. The coordinator owns localization, route planning and movement. A queued job does not prove arrival.",
       source: "pet_brain.py::handle_approach · controller.py",
-      contract: "returns route_status, progress, pickup_authorized=False",
+      contract: "when queued: job_id, job_state, pickup_authorized=False, verified_motion=False",
       safety: "motion_enabled=True required · pickup is request-only",
       bullets: [
         "STOP, local fault, or moved object preempts immediately.",
