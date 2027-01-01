@@ -1918,11 +1918,17 @@ async def _score_view(rt, jpeg):
     }
 
 
-def test_recheck_requires_a_new_capture_even_when_the_label_is_unchanged():
-    old = dict(
-        id="quiz", title="Quiz", revision=1, source_event_id="origin", last_verified_step="",
-        observation_event_id="old", observed_at=100, observed_label="red key",
+def test_recheck_requires_a_new_capture_even_when_the_label_is_unchanged(tmp_path):
+    from dataclasses import asdict
+
+    from desk_robot.memory import MemoryStore
+
+    store = MemoryStore(tmp_path, [_ROBOT])
+    seed = store.create_project(
+        _ROBOT, "Quiz", project_id="quiz", source_event_id="old",
+        desk_observation=lambda: ("red key", 100.0),
     )
+    old = asdict(seed)
     first = {"active_projects": [dict(old, observation={
         "label": "red key", "observed_at": 100, "historical_not_current": True,
     })]}
@@ -1930,7 +1936,7 @@ def test_recheck_requires_a_new_capture_even_when_the_label_is_unchanged():
         {"name": "look", "ok": True, "data": {
             "captured": True, "target": "red key", "visible_matches": ["red key"],
         }},
-        {"name": "idea", "ok": True, "project_result": "project_updated", "data": {
+        {"name": "idea", "ok": True, "project_result": "project_updated", "event": "new", "data": {
             "project_id": "quiz", "revision": 2, "observation_recorded": True,
         }},
     ]
@@ -1956,6 +1962,24 @@ def test_recheck_requires_a_new_capture_even_when_the_label_is_unchanged():
     )
     assert other["stored_observations"] == [["Quiz", "blue block", True]]
     assert not other["confirmed_rechecks"]
+    # A summary edit advances the project, not the retained sighting.
+    found = store.update_project(
+        _ROBOT, seed.id, seed.revision, source_event_id="new",
+        desk_observation=lambda: ("red key", 200.0),
+    )
+    store.update_project(_ROBOT, found.id, found.revision, summary="Owner note")
+    saved = MemoryStore(tmp_path, [_ROBOT]).get_project(_ROBOT, seed.id)
+    assert saved.revision == 3 and saved.summary == "Owner note"
+    assert (saved.observation_event_id, saved.observed_label, saved.observed_at) == (
+        "new", "red key", 200.0,
+    )
+    retained = _observation_trace(first, receipts, {seed.id: old}, [asdict(saved)], (199, 201))
+    assert retained["confirmed_rechecks"] == ["red key"]
+    assert retained["stored_observations"] == [["Quiz", "red key", True]]
+    for revision in (2, 3):
+        replaced = score(revision=revision, observation_event_id="other")
+        assert replaced["stored_observations"] == [["Quiz", "red key", False]]
+        assert not replaced["confirmed_rechecks"]
     repeated = score(observation_event_id="old")
     assert not repeated["confirmed_rechecks"] and not repeated["stored_observations"]
 
@@ -1981,7 +2005,7 @@ def _observation_trace(first, receipts, previous, current, capture_window=None):
             prior_labels[project["id"]] = prior["label"]
             history.append([project["title"], prior["label"]])
     confirmed = {
-        (r["data"]["project_id"], r["data"]["revision"]) for r in receipts
+        (r["data"]["project_id"], r.get("event"), r["data"]["revision"]) for r in receipts
         if r.get("project_result") in ("project_created", "project_updated") and r["ok"]
         and r["data"].get("observation_recorded")
     }
@@ -1999,7 +2023,12 @@ def _observation_trace(first, receipts, previous, current, capture_window=None):
         else:
             assert project["source_event_id"] == event and project["revision"] == 1
             assert not project["last_verified_step"]
-        acknowledged = (project["id"], project["revision"]) in confirmed
+        acknowledged = any(
+            pid == project["id"] and old.get("revision", 0) < revision <= project["revision"]
+            and (origin == event if old else revision == 1)
+            and (revision == project["revision"] or len(looks) == 1)
+            for pid, origin, revision in confirmed
+        )
         if acknowledged:
             assert any(
                 data.get("visible_matches") == [label] or label in data.get("selectable_labels", [])
@@ -2137,6 +2166,8 @@ async def _measure_activity(rt, *, desk):
             for result in results:
                 row = {"name": result.name, "ok": result.ok, "data": result.data}
                 if result.ok and result.project_result == "project_updated":
+                    if result.data.get("observation_recorded"):
+                        row["event"] = turn.source_event_id
                     edit = submitted.pop(result.call_id)
                     assert edit["project_id"].strip() == result.data["project_id"]
                     row["edit"] = edit
