@@ -2332,13 +2332,15 @@ def _model_timing(start_ns, end_ns, reply):
 async def test_week_rejects_partial_silence(tmp_path, monkeypatch, capsys, fields):
     def model(request):
         return httpx.Response(200, json={
-            "message": {"content": '{"action":"silence"}'}, **fields,
+            "message": {"content": '{"action":"silence"}'}, "eval_duration": 2_000_000, **fields,
         })
 
     with pytest.raises(AssertionError, match="ModelDecisionError"):
         await _week(tmp_path, monkeypatch, httpx.MockTransport(model), owner=False)
     rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-    assert [row["response"] for row in rows if "response" in row] == ["invalid_response"]
+    failed, = [row for row in rows if "response" in row]
+    assert failed["response"] == "invalid_response" and failed["completed"] is False
+    assert failed["eval_ms"] == 2 and failed["finish"] == fields.get("done_reason")
     assert not any("silent_without_tools_days" in row for row in rows)
 
 
@@ -2409,9 +2411,18 @@ async def _week(
             )
         except ModelDecisionError:
             # Preserve the failed attempt without crediting its inner draft.
-            model_calls[response.request] = (start, _model_timing(start, end, None))
+            try:
+                raw = response.json()
+            except (ValueError, RecursionError):
+                raw = None
+            partial = raw if isinstance(raw, dict) else {}
+            timing = _model_timing(start, end, partial)
+            timing["completed"] = False
+            model_calls[response.request] = (start, timing)
             responses.append("invalid_response")
-            print(json.dumps({"response": responses[-1]}), flush=True)
+            print(json.dumps({
+                "response": responses[-1], "finish": partial.get("done_reason"), **timing,
+            }), flush=True)
             return
         reply = response.json()
         if transport is None and reply.get("model") != settings.model_name:
