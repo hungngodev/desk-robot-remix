@@ -2690,3 +2690,78 @@ async def test_change_virtual_body_retires_pose_turn_audio_and_motion(tmp_path, 
         assert rt.virtual_media.status(rid)["mic_epoch"] > old_mic
         assert not rt.pet._camera_generation_current(rid, old_epoch)
         assert rt.memory.get_project(rid, project.id) is not None
+
+
+@pytest.mark.parametrize("red_visible", [True, False], ids=["red-present", "blue-instead"])
+async def test_same_query_tracks_selected_pixels(tmp_path, monkeypatch, red_visible):
+    from PIL import Image
+
+    _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    settings.vision_model = ""
+    speaker = SimulatedSpeaker(confirm_playback=True)
+    question, focus = "Can you see the red keys?", "red keys"
+    yes, no = "I see a red key.", "I do not see a matching red key."
+    roles, selected = [], []
+
+    def model(request):
+        messages = json.loads(request.content)["messages"]
+        tail = messages[-1]
+        roles.append(tail["role"])
+        if tail["role"] == "user":
+            assert json.loads(tail["content"])["text"] == question
+            return httpx.Response(200, json={"message": {"content": "", "tool_calls": [{
+                "id": "same-look", "function": {"name": "look", "arguments": {"focus": focus}},
+            }]}})
+        assert tail["role"] == "tool" and tail["tool_name"] == "look"
+        assert messages[-2]["tool_calls"][0]["function"]["arguments"]["focus"] == focus
+        # Respond from the projected receipt, not the fixture's target identity.
+        if tail["content"].startswith("red key."):
+            text = yes
+        else:
+            assert tail["content"].startswith("No matching items in view.")
+            text = no
+        return httpx.Response(200, json={"message": {"content": json.dumps({
+            "action": "speak", "text": text,
+        })}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as local:
+        runtime = await Runtime.create(settings, chat=OllamaChat(settings, local), speaker=speaker)
+        async with _open_app(create_app(settings, runtime=runtime)) as (rt, client):
+            rid = "robot-01"
+            hdr = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui((await client.get("/ui")).text)}
+            path = f"/ui/api/pet/{rid}"
+            reset = await client.post(
+                path + "/desk/action", headers=hdr, json={"action": "reset", "scene": "default"},
+            )
+            reset.raise_for_status()
+            world = rt.coordinator.heads[rid].world
+            world.move_object("blue keys", 520, 300)
+            world.set_occluded("blue keys" if red_visible else "red keys", True)
+            jpeg = world.render_pet_camera()
+            with Image.open(BytesIO(jpeg)) as im:
+                r, g, b = im.convert("RGB").getpixel((160, 119))
+            assert (r - max(g, b) if red_visible else b - max(r, g)) > 100
+            detect = rt.coordinator.vision.detect
+
+            async def observe(pixels, label):
+                selected.append((pixels, label))
+                return await detect(pixels, label)
+
+            monkeypatch.setattr(rt.coordinator.vision, "detect", observe)
+            response = (await client.post(path + "/turn", headers=hdr, json={
+                "event_id": "same-query", "text": question,
+            })).raise_for_status().json()
+            assert roles == ["user", "tool"]
+            assert len(selected) == 1 and selected[0][1] == focus
+            assert selected[0][0] == jpeg
+            row, = [item for item in response["tool_results"] if item["name"] == "look"]
+            data = row["data"]
+            assert row["ok"] and data["source"] == "virtual_desk" and data["captured"]
+            assert data["detected"] is red_visible
+            assert data["visible_matches"] == (["red key"] if red_visible else [])
+            if not red_visible:
+                assert "blue key" in data["scene_labels"]
+                assert "reason" not in data and not data["boxes"]
+            assert response["text"] == speaker.spoken[-1][1] == (yes if red_visible else no)
