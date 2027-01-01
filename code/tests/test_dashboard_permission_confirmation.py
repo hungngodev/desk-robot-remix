@@ -117,13 +117,14 @@ function statusUnavailable(retry) {
     await click(camera); confirmed(camera); statusUnavailable(false);
     await click(camera); confirmed(camera); statusUnavailable(false);
     assert.equal(reads, 2, 'terminal status requires reopening, not another read');
-  } else if (scenario === 'superseded') {
-    const first = click(camera); await tick();
-    await click(camera); confirmed(camera);
-    release('old-camera'); await first;
+  } else if (scenario === 'superseded' || scenario === 'late_failure') {
+    const first = click(field); await tick();
+    await click(field); confirmed(field);
+    release('old-choice'); await first;
+    assert.ok(!logs.some(row => row[1] === 'Permission not confirmed'));
     // A superseded save receipt must not initiate another display read.
     assert.equal(reads, 2);
-    confirmed(camera);
+    confirmed(field);
   } else {
     await click(field);
     if (scenario.startsWith('confirmed')) {
@@ -166,6 +167,8 @@ function statusUnavailable(retry) {
         ("camera_enabled", "denied_save"),
         ("camera_enabled", "siblings"),
         ("camera_enabled", "superseded"),
+        ("camera_enabled", "late_failure"),
+        ("mic_enabled", "late_failure"),
         ("camera_enabled", "stale_status"),
         ("camera_enabled", "terminal"),
     ],
@@ -205,6 +208,7 @@ async def test_permission_confirmation_outlives_display_failure(
         initial = scenario.startswith("confirmed") or scenario in {
             "siblings",
             "superseded",
+            "late_failure",
             "stale_status",
             "terminal",
         }
@@ -300,10 +304,12 @@ async def test_permission_confirmation_outlives_display_failure(
             # display owner tried another read. It must not be requested.
             await status(failure="network")
             await choice(field, True)
-        elif scenario == "superseded":
-            await choice(field, False, hold="old-camera")
+        elif scenario in {"superseded", "late_failure"}:
+            failure = "storage" if scenario == "late_failure" else None
+            await choice(field, False, failure=failure, hold="old-choice")
             await choice(field, False)
             await status()
+            assert saved()[field] is False
         elif initial:
             await choice(field, False)
             await status(failure=scenario.removeprefix("confirmed_"))
