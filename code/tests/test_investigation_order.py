@@ -16,14 +16,20 @@ from test_project_week import (
 )
 
 
-@pytest.mark.parametrize("steps", [
-    ("look",),
-    ("express", "look"),
-    ("look", "express"),
-], ids=["look", "express-first", "express-last"])
-async def test_expression_position_preserves_private_edit_opportunity(tmp_path, monkeypatch, steps):
+@pytest.mark.parametrize(("steps", "rounds", "attach"), [
+    pytest.param(("look",), None, True, id="look"),
+    pytest.param(("express", "look"), None, True, id="express-first"),
+    pytest.param(("look", "express"), None, True, id="express-last"),
+    pytest.param(("inspect", "look"), None, True, id="inspect-first"),
+    pytest.param(("look", "inspect"), None, True, id="inspect-last"),
+    pytest.param(("express", "look"), 3, True, id="matched-first"),
+    pytest.param(("look", "express"), 3, True, id="matched-last"),
+    pytest.param(("look", "express"), 3, False, id="proposal-only"),
+])
+async def test_private_edit_after_look(tmp_path, monkeypatch, steps, rounds, attach):
     token, _ = _set_env_tokens(monkeypatch)
     offers = []
+    outcomes = []
 
     def model(request):
         body = json.loads(request.content)
@@ -35,12 +41,17 @@ async def test_expression_position_preserves_private_edit_opportunity(tmp_path, 
             if steps[index] == "look":
                 call = _look_call()
                 call["function"]["arguments"]["focus"] = "red key"
+            elif steps[index] == "inspect":
+                call = {"id": "status", "function": {
+                    "name": "inspect", "arguments": {"target": "status"},
+                }}
             else:
                 call = {"function": {"name": "express", "arguments": {"mood": "thinking"}}}
             return httpx.Response(200, json={"message": {"tool_calls": [call]}})
         if index == len(steps):
             context = _activity_prompt(request)
             results = context["tool_results"]
+            assert sorted(row["name"] for row in results) == sorted(steps)
             assert all(row["ok"] for row in results)
             look, = [row for row in results if row["name"] == "look"]
             assert look["data"]["visible_matches"] == ["red key"]
@@ -48,16 +59,30 @@ async def test_expression_position_preserves_private_edit_opportunity(tmp_path, 
                 project, = context["active_projects"]
                 return _native_project_calls([{
                     "op": "update_project", "project_id": project["id"],
-                    "look_call_id": look["call_id"], "next_experiment": "Compare with yesterday",
+                    "next_experiment": "Compare with yesterday",
+                    **({"look_call_id": look["call_id"]} if attach else {}),
                 }])
+        else:
+            for row in _activity_prompt(request).get("tool_results", []):
+                if row["name"] == "idea":
+                    outcomes.append((row["ok"], row.get("project_result")))
         return _say('{"action":"silence"}')
 
     async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
         rt.memory.create_project(_ROBOT, "Find changes")
+        if rounds is not None:
+            # Diagnostic control only: offer equal rounds, never extend the deadline.
+            run = rt.pet.run_brain_turn
+
+            async def matched(*args, **kwargs):
+                return await run(*args, **kwargs, max_tool_rounds=rounds)
+
+            monkeypatch.setattr(rt.pet, "run_brain_turn", matched)
         await _opportunity(rt)
         game, = await projects()
         assert not rt.conversation.speaker.spoken
         assert "idea" in offers[len(steps)], (offers, game["revision"])
+        assert len(outcomes) == 1 and outcomes[0][0], (steps, outcomes, game["revision"])
         assert game["revision"] == 2
-        assert game["observed_label"] == "red key"
+        assert game["observed_label"] == ("red key" if attach else None)
         assert game["next_experiment"] == "Compare with yesterday"
