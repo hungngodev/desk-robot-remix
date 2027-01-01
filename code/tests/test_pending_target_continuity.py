@@ -562,7 +562,7 @@ async def test_actual_native_final_target_continues_while_old_diagnostic_owned(
     [
         "parked-then-signed", "none-then-signed", "parked-then-typed",
         "parked-then-signed-forget", "signed-restore-after-tool", "signed-followup",
-        "signed-unrelated",
+        "signed-unrelated", "typed-unrelated",
     ],
 )
 async def test_pending_prior_correction_cannot_outrank_accepted_current_final_target(
@@ -579,8 +579,8 @@ async def test_pending_prior_correction_cannot_outrank_accepted_current_final_ta
         "New independent topic: the crimson mug.",
         "What about it?",
     )
-    implicit_target = variant in {"signed-followup", "signed-unrelated"}
-    unrelated = variant == "signed-unrelated"
+    unrelated = variant in {"signed-unrelated", "typed-unrelated"}
+    implicit_target = unrelated or variant == "signed-followup"
     if implicit_target:
         X = "cerulean notebook"
         PA = "Actually, the cerulean notebook instead."
@@ -681,6 +681,10 @@ async def test_pending_prior_correction_cannot_outrank_accepted_current_final_ta
                 assert ctx["active_target"] == Y
             return reply({"action": "silence", "active_target": Y})
         assert prompt == PC
+        if unrelated and not ctx.get("tool_results"):
+            return reply({"action": "tool", "tool_calls": [
+                {"name": "recall", "arguments": {"scope": "memory"}},
+            ]})
         return reply({"action": "silence"})
 
     async def bridge_http(request):
@@ -792,7 +796,7 @@ async def test_pending_prior_correction_cannot_outrank_accepted_current_final_ta
                 else:
                     payload["active_target"] = Y
                 body = json.dumps(payload, separators=(",", ":")).encode()
-                if variant == "parked-then-typed":
+                if variant in {"parked-then-typed", "typed-unrelated"}:
                     b = asyncio.create_task(
                         user.post(URL + "/turn", headers=auth, json=json.loads(body))
                     )
@@ -822,6 +826,24 @@ async def test_pending_prior_correction_cannot_outrank_accepted_current_final_ta
                     b_release.set()
                     response = (await asyncio.wait_for(b, 3)).raise_for_status().json()
                     prompt = next(ctx for ctx in traces if ctx["text"] == PB)
+                    from unittest.mock import AsyncMock
+
+                    from desk_robot import pet_brain
+
+                    settled = state.active_target_reference
+                    recall = AsyncMock(wraps=pet_brain.proactive_memory_recall_receipt)
+                    monkeypatch.setattr(pet_brain, "proactive_memory_recall_receipt", recall)
+                    followup = await user.post(URL + "/turn", headers=auth, json={
+                        "event_id": C, "text": PC,
+                    })
+                    result = followup.raise_for_status().json()
+                    row, = result["tool_results"]
+                    assert row["name"] == "recall" and row["ok"] and row["data"]["scope"] == "memory"
+                    assert rt.memory.list_active_ideas(RID)[0].source_event_id == A
+                    recall.assert_awaited_once()
+                    query = recall.await_args.kwargs["query_hint"]
+                    assert query not in {"green notebook", X}, query
+                    assert settled is None and result["active_target"] is None
                     assert prompt.get("active_target") is None
                     assert response["active_target"] is None
                     assert state.active_target_reference is None
