@@ -733,8 +733,15 @@ def test_current_habit_database_can_learn_and_forget_after_reopen(tmp_path):
     assert {h.key: h.value for h in reopened.list_habits(_RID)} == {"tempo": 3}
 
 
-@pytest.mark.parametrize("rated", [False, True], ids=["unanswered", "rated-next-day"])
-async def test_delivered_invitation_needs_explicit_feedback(tmp_path, monkeypatch, rated):
+@pytest.mark.parametrize(("rating", "signal"), [
+    (None, None),
+    ("Bad time.", {"signal": "timing_negative"}),
+    ("Good timing. I didn't like that idea.", {"signal": "timing_positive", "topic": "negative"}),
+    ("I liked that idea. Wrong moment.", {"signal": "timing_negative", "topic": "positive"}),
+], ids=["unanswered", "rated-next-day", "topic-no", "topic-yes"])
+async def test_delivered_invitation_needs_explicit_feedback(tmp_path, monkeypatch, rating, signal):
+    import json
+
     from test_project_brain_tool_outcome import _authorized_project_session
     from test_project_week import _activity_prompt, _invite, _opportunity, _say
 
@@ -745,9 +752,16 @@ async def test_delivered_invitation_needs_explicit_feedback(tmp_path, monkeypatc
     monkeypatch.setattr(time, "time", lambda: now)
     monkeypatch.setattr(time, "localtime", lambda t=None: localtime(now if t is None else t))
     invitation = "Would you like to try origami?"
-    prompts = []
+    prompts, systems = [], []
+    character = "A curious cloud watcher."
+
+    def advice():
+        return [
+            h["value"] for h in prompts[-1].get("habits", []) if h["key"] == "feedback_signal"
+        ]
 
     def model(request):
+        systems.append(json.loads(request.content)["messages"][0]["content"])
         prompts.append(_activity_prompt(request))
         return _invite(invitation) if len(prompts) == 1 else _say('{"action":"silence"}')
 
@@ -759,24 +773,39 @@ async def test_delivered_invitation_needs_explicit_feedback(tmp_path, monkeypatc
         assert row.event_id and row.feedback is None and _signal(rt.memory) is None
 
     now += 86400
-    expected = {"signal": "timing_negative", "event_id": row.event_id} if rated else None
+    expected = dict(signal, event_id=row.event_id) if signal else None
     async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, _):
         assert rt.memory.get_outcome(_RID, row.id).feedback is None
         assert _signal(rt.memory) is None
-        if rated:
+        if rating:
             result = await post(_PET + "/feedback", {
-                "event_id": row.event_id, "outcome_id": row.id, "feedback": "Bad time.",
+                "event_id": row.event_id, "outcome_id": row.id, "feedback": rating,
             })
             assert result["updated"] == 1 and result["outcome_id"] == row.id
             assert rt.memory.feedback_source_event(_RID, expected) == row.event_id
         await _opportunity(rt)
         assert len(prompts) == 2 and not rt.conversation.speaker.spoken
         assert all(p["role"] == "initiative" for p in prompts)
-        advice = [
-            h["value"] for h in prompts[-1].get("habits", []) if h["key"] == "feedback_signal"
-        ]
-        assert advice == ([expected] if rated else [])
+        assert advice() == ([expected] if rating else [])
 
     fresh = MemoryStore(tmp_path / "memory", [_RID])
     assert _signal(fresh) == expected
-    assert fresh.get_outcome(_RID, row.id).feedback == ("Bad time." if rated else None)
+    assert fresh.get_outcome(_RID, row.id).feedback == rating
+
+    if signal and "topic" in signal:
+        profile = fresh.get_effective_behavior(_RID)
+        fresh.save_behavior_revision(
+            _RID, profile.revision, character=character, preferences=profile.preferences,
+        )
+        now += 86400
+        for reset in (False, True):
+            async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, _):
+                assert _signal(rt.memory) == expected
+                if reset:
+                    await post(_PET + "/habits/reset", {})
+                before = len(prompts)
+                await _opportunity(rt)
+                assert len(prompts) == before + 1 and prompts[-1]["role"] == "initiative"
+                assert character in systems[-1]
+                assert advice() == ([] if reset else [expected])
+                assert rt.memory.get_outcome(_RID, row.id).feedback == rating
