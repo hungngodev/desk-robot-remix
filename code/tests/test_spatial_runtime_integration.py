@@ -947,6 +947,49 @@ async def _setup_hardware_pose_runtime(settings, tmp_path, head: _HardwarePoseHe
     return rt
 
 
+@pytest.mark.parametrize("turn_sign", [-1, 1], ids=["aligned", "inverted"])
+async def test_shifted_route_checks_body_turn_before_forward(settings, tmp_path, turn_sign):
+    from desk_robot.spatial_frames import PlanarTransform
+
+    class BodyPose(_HardwarePoseHead):
+        async def status(self):
+            result = await super().status()
+            result["setup"] = {"imu": True, "lift": True, "grip": True, "dir": True}
+            return result
+
+        async def command(self, cmd):
+            receipt = await super().command(cmd)
+            if cmd in ("drive 20 -20 100", "drive -20 20 100"):
+                left, right = map(int, cmd.split()[1:3])
+                self.yaw_mrad += round(math.copysign(1000 * math.pi / 2, right - left))
+            return receipt
+
+    rid = "robot-01"
+    head = BodyPose(rid, x_mm=20, y_mm=-20, ignore_turn=True)
+    transform = PlanarTransform("map", "odom", 40.0, 20.0, math.pi / 2)
+    rt = await _setup_hardware_pose_runtime(settings, tmp_path, head, transform)
+    try:
+        settings.robots[0].dock_turn_sign = turn_sign
+        await rt.coordinator.operator_arm(rid)
+        job = rt.coordinator.navigate(rid, goal=(2, 2))
+        await asyncio.wait_for(rt.coordinator.tasks[job.id], timeout=5)
+        drives = [cmd for cmd in head.commands if cmd.startswith("drive ")]
+        if turn_sign == 1:
+            assert job.state == "failed"
+            assert "diverges from route state" in (job.error or "")
+            assert drives == ["drive 20 -20 100"]
+            assert (head.x_mm, head.y_mm, head.yaw_mrad) == (20, -20, -1571)
+            assert not rt.spatial.state(rid).grid.anchored
+        else:
+            assert job.state == "succeeded", job.error
+            assert drives == ["drive -20 20 100", "drive 20 20 100"]
+            assert (head.x_mm, head.y_mm, head.yaw_mrad) == (20, 0, 1571)
+            assert job.result["final_cell"] == (2, 2)
+            assert job.result["final_heading"] == 2
+    finally:
+        await rt.close()
+
+
 async def test_hardware_navigate_derives_shifted_start_and_heading_from_localized_pose(settings, tmp_path):
     """Hardware navigation derives initial cell and heading from map_to_odom + live PoseReceipt."""
     import math
