@@ -1858,3 +1858,68 @@ async def test_desk_look_does_not_consume_or_replace_webcam(tmp_path, enabled, r
             hub.ingest_frame(rid, _make_jpeg(), source="webcam")
     finally:
         await rt.close()
+
+
+@pytest.mark.parametrize("switch", ["camera_enabled", "mic_enabled"])
+async def test_desk_during_pending_webcam_look(tmp_path, monkeypatch, switch):
+    entered, release = asyncio.Event(), asyncio.Event()
+    jpeg = _make_jpeg()
+    rid = "robot-01"
+
+    async def answer(prompt, frames):
+        if frames == [jpeg]:
+            entered.set()
+            await release.wait()
+            return "Webcam demonstration."
+        return "Virtual scene."
+
+    async with _open_input_permissions(tmp_path, monkeypatch, True, True) as (rt, client, op):
+        headers = await _permission_ui_headers(client)
+        monkeypatch.setattr(rt.pet.settings, "vision_model", "mock-vlm")
+        monkeypatch.setattr(rt.pet, "scene", SimpleNamespace(answer=answer))
+        hub = rt.virtual_media
+        hub.set_source(rid, "webcam")
+        frame = hub.ingest_frame(rid, jpeg, source="webcam")
+        state = rt.pet.turn_states[rid]
+        state.on_human_speech_onset()
+        gen = state.generation
+        turn = InteractionTurn(rid, gen, "human", "Compare both views.", is_directed=True)
+
+        async def look(view):
+            call = ToolCall(view, "look", {"view": view, "focus": "red keys"}, gen)
+            result, = await build_active_tool_registry(rt.pet, rid).execute_batch(
+                [call], turn, state, endpoint_url=rt.pet.settings.model_endpoint_url,
+            )
+            return result
+
+        pending = asyncio.create_task(look("selected"))
+        try:
+            async with asyncio.timeout(5):
+                await entered.wait()
+                response = await client.post(
+                    _PERMISSION_UI + "/permissions", headers=headers, json={switch: False},
+                )
+                assert response.status_code == 200
+                media = (await _current_input_state(client, op))["media"]
+                assert media[switch] is False
+                desk = await look("virtual_desk")
+                assert desk.ok and desk.data["source"] == "virtual_desk"
+                assert desk.data["captured"] and desk.data["can_locate_on_virtual_desk"]
+                assert media["source_epoch"] == frame.source_epoch + int(switch == "camera_enabled")
+                assert desk.data["source_epoch"] == media["source_epoch"]
+                assert not pending.done() and state.generation == gen
+                release.set()
+                result = await pending
+        finally:
+            release.set()
+            if not pending.done():
+                pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+        if switch == "camera_enabled":
+            assert media["mic_enabled"] and hub.latest_frame(rid) is None
+            assert result.status == "canceled" and result.data == {}
+            assert result.error == "camera_consent_revoked_or_superseded"
+        else:
+            assert media["camera_enabled"] and hub.latest_frame(rid) is frame
+            assert result.ok and result.data["source"] == "webcam"
+            assert result.data["description"] == "Webcam demonstration."
