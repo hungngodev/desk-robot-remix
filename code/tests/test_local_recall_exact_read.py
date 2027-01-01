@@ -377,3 +377,54 @@ async def test_expanding_a_dream_keeps_it_distinct_from_a_sighting(settings, tok
         assert details[OWN_EVENT]["witnessed"] is True
         assert details["dream"]["kind"] == "fictional_dream"
         assert details["dream"]["witnessed"] is False
+
+
+@pytest.mark.parametrize("query", ["bike", "bicycle"])
+async def test_recall_after_deleting_an_older_location(settings, tokens, query):
+    _local_settings(settings)
+    rid = settings.robots[0].id
+    auth = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
+    now = time.time()
+    samples = {
+        "rack": "A blue bicycle beside the amber rack.",
+        "shelf": "A blue bike beside the cedar shelf.",
+        "helmet": "A bicycle helmet in the closet.",
+    }
+    for stage in ("live", "reopened"):
+        async with AsyncExitStack() as stack:
+            rt, client = await _open_runtime(stack, settings)
+            db = rt.memory
+            if stage == "live":
+                for i, (eid, summary) in enumerate(samples.items()):
+                    assert db.remember(
+                        rid, eid, summary, kind="scene", source_robot=rid,
+                        witnessed=True, observed_at=now - 1000 + i,
+                    )
+                for i in range(51):
+                    assert db.remember(
+                        rid, f"tap-{i}", f"Desk tap {i}", kind="touch",
+                        source_robot=rid, witnessed=True, observed_at=now - 100 + i,
+                    )
+                assert not set(samples).intersection(m.event_id for m in db.recent(rid, limit=50))
+            raw = {m.event_id: m for m in db.search(rid, query, limit=12, own_only=True)}
+            result = await _turn(
+                client, rt, auth, rid, f"notes-{stage}",
+                {"op": "search", "scope": "memory", "query": query},
+                text=f"Find my saved notes about the {query}.",
+            )
+            shown = _episodes(*result, search=True)
+            # Require the literal match, not a specific synonym policy or order.
+            expected = {"shelf"} if query == "bike" else {"helmet"}
+            if stage == "live" and query == "bicycle":
+                expected.add("rack")
+            assert expected <= shown.keys() <= raw.keys()
+            for eid in samples.keys() & shown.keys():
+                assert shown[eid]["summary"] == raw[eid].summary == samples[eid]
+                assert shown[eid]["observed_at"] == raw[eid].observed_at
+                assert shown[eid]["witnessed"] is True
+            if stage == "live":
+                removed = await client.delete(f"/v1/pet/{rid}/memories/rack", headers=auth)
+                assert removed.raise_for_status().json()["removed"]
+            else:
+                assert db.get_episode(rid, "rack") is None and "rack" not in raw
+                assert "amber rack" not in json.dumps(result[1])
