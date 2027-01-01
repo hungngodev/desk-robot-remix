@@ -1116,3 +1116,79 @@ async def test_actual_silent_terminal_releases_peer_floor_only_after_decision(
             release.set()
             release_model.set()
             await rt.memory_admission.drain()
+
+
+@pytest.mark.parametrize("resist", [False, True])
+async def test_shutdown_owns_scheduled_provider_until_settled(tmp_path, monkeypatch, resist):
+    from test_phase7_virtual_sessions import _make_settings, _set_env_tokens
+    from test_project_brain_tool_outcome import _native_project_calls
+    from test_project_week import _activity_prompt, _opportunity, _say
+
+    _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = settings.camera_enabled = False
+    app = create_app(settings)
+    entered, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def provider(request):
+        assert _activity_prompt(request)["role"] == "initiative"
+        calls.append(asyncio.current_task())
+        if len(calls) > 1:
+            return _say('{"action":"silence"}')
+        entered.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            if not resist:
+                raise
+            await asyncio.wait_for(release.wait(), 10)
+        return _native_project_calls([{"op": "promote_project", "title": "Late puzzle"}])
+
+    transport = httpx.MockTransport(provider)
+    async with httpx.AsyncClient(transport=transport, trust_env=False) as model:
+        try:
+            try:
+                async with app.router.lifespan_context(app):
+                    old = app.state.runtime
+                    old.conversation.chat.client = model
+                    old.pet.states[RID].enabled = True
+                    old.pet.set_voice_monitor_ready(True)
+                    await old.pet._reconsider_activity()
+                    owner = old.pet._speech_tasks[RID]
+                    await asyncio.wait_for(entered.wait(), 3)
+                    admission = old.pet._proactive_chat_admission
+                    assert admission.active() == {calls[0]} and calls[0] is not owner
+                    assert not owner.done()
+                assert cancelled.is_set() and owner.done() and old.process_shutdown_confirmed
+                active_at_close = calls[0] in admission.active()
+            except (RuntimeError, TimeoutError) as exc:
+                if not resist or not cancelled.is_set() or old.process_shutdown_confirmed:
+                    raise
+                assert "shutdown unconfirmed" in str(exc) or "did not stop" in str(exc)
+                assert calls[0] in admission.active()
+                release.set()
+                await asyncio.gather(calls[0], return_exceptions=True)
+                await old.close()
+                assert old.process_shutdown_confirmed
+                active_at_close = False
+
+            async with app.router.lifespan_context(app):
+                fresh = app.state.runtime
+                assert fresh is not old
+                fresh.conversation.chat.client = model
+                await _opportunity(fresh)
+                assert len(calls) == 2
+                overlap = not calls[0].done()
+                release.set()
+                await asyncio.gather(calls[0], return_exceptions=True)
+                assert not admission.active()
+                assert not fresh.memory.list_projects(RID)
+                assert not old.conversation.speaker.spoken
+                assert not fresh.conversation.speaker.spoken
+                assert not active_at_close and not overlap, (active_at_close, overlap)
+        finally:
+            release.set()
+            await asyncio.gather(*calls, return_exceptions=True)
