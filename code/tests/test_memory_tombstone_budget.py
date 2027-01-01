@@ -246,6 +246,15 @@ def test_forget_status_and_search_across_overlapping_reader_and_restart(
     assert remember(store, pet, event)
     assert remember(store, peer, event)
 
+    journal = store.create_project(pet, "Independent journal")
+    paused = store.update_project(pet, journal.id, journal.revision, state="paused")
+    reminder = store.create_standing_intent(
+        pet, "observation", "notebook", "Check notebook", source_event_id="owner-request",
+    )
+    store.record_outcome(
+        pet, cue="synthetic", chosen_action="silence", outcome="model_chose_silence", now=100,
+    )
+
     fenced = Event()
     original = MemoryStore._fence_episode_replay
 
@@ -263,6 +272,11 @@ def test_forget_status_and_search_across_overlapping_reader_and_restart(
                 ).fetchone() == ("Original observation concurrent",)
                 deleted = pool.submit(store.forget_episode, pet, event)
                 assert fenced.wait(timeout=5)
+                # The delete owns a real writer slot, not just a queued callback.
+                with open_database(root / f"{pet}.sqlite3") as probe:
+                    probe.execute("PRAGMA busy_timeout=0")
+                    with pytest.raises(sqlite3.OperationalError, match="locked"):
+                        probe.execute("BEGIN IMMEDIATE")
             finally:
                 # The already-started read may see its old snapshot. Release
                 # it before awaiting the writer's committed deletion receipt.
@@ -279,6 +293,15 @@ def test_forget_status_and_search_across_overlapping_reader_and_restart(
         assert read_fence(root, pet) == (1, 0)
         assert current.get_episode(peer, event) is not None
         assert len(current.search(peer, "concurrent")) == 1
+
+    # Prove selective retirement before a second tombstone seals all new writes.
+    assert remember(store, pet, "independent-new")
+    assert store.prune_old_outcomes(pet, now=100 + 604800) == 0
+    assert store.prune_old_outcomes(pet, now=100 + 604801) == 1
+    fresh = MemoryStore(root, [pet, peer])
+    assert fresh.get_project(pet, journal.id) == paused
+    assert fresh.get_standing_intent(reminder.id) == reminder
+    assert fresh.get_episode(pet, "independent-new") is not None
 
     assert not store.forget_episode(pet, "unknown")
     assert read_fence(root, pet) == (2, 1)
