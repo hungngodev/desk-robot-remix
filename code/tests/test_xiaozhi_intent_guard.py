@@ -23,11 +23,19 @@ def source_function(name: str):
     spec.loader.exec_module(installer)
     root = ROOT / "upstream/xiaozhi-esp32-server/main/xiaozhi-server"
     path = {
+        "handleAbortMessage": "core/handle/abortHandle.py",
+        "checkWakeupWords": "core/handle/helloHandle.py",
+        "_finish_wakeup_reply": "core/handle/helloHandle.py",
         "chat": "core/connection.py",
         "_merge_tool_calls": "core/connection.py",
         "startToChat": "core/handle/receiveAudioHandle.py",
     }.get(name, "core/handle/intentHandler.py")
-    source = installer.files(root)[path]
+    changes = installer.files(root)
+    unmanaged = {"checkWakeupWords", "_finish_wakeup_reply", "handleAbortMessage"}
+    if name in unmanaged and path not in changes:
+        source = (root / path).read_text(encoding="utf-8")
+    else:
+        source = changes[path]
     module = ast.parse(source)
     target = next(
         node for node in ast.walk(module)
@@ -125,12 +133,26 @@ async def test_pinned_tool_worker_cannot_speak_outside_original_human_turn(
     assert reports
 
 
-@pytest.mark.parametrize("phase", ["turn", "reconnect", "current", "nonrobot"])
-@pytest.mark.parametrize("intent", [None, "continue_chat", "desk_robot_situation"])
+@pytest.mark.parametrize(("intent", "phase"), [
+    (intent, phase)
+    for intent in (None, "continue_chat", "desk_robot_situation")
+    for phase in ("turn", "reconnect", "current", "nonrobot")
+] + [(None, "wake_turn"), (None, "wake_reconnect")])
 async def test_pinned_intent_rechecks_owner_after_slow_detection(
     monkeypatch, phase, intent,
 ):
     detected, resume = asyncio.Event(), asyncio.Event()
+    waking = asyncio.Event()
+    during_wake = phase.startswith("wake_")
+
+    async def wakeup(*_args):
+        if during_wake:
+            waking.set()
+            await resume.wait()
+        else:
+            await asyncio.sleep(0)
+        return False
+
     bridge = ModuleType("desk_robot_bridge")
     bridge.voice_turn_generation = {"head-01": 4}
     bridge.robot_for_device = lambda device: (
@@ -161,7 +183,7 @@ async def test_pinned_intent_rechecks_owner_after_slow_detection(
     namespace = {
         "json": json,
         "check_direct_exit": lambda *args: asyncio.sleep(0, result=False),
-        "checkWakeupWords": lambda *args: asyncio.sleep(0, result=False),
+        "checkWakeupWords": wakeup,
         "remove_punctuation_and_length": lambda text: (None, text),
         "analyze_intent_with_llm": analyze,
         "process_intent_result": handle,
@@ -173,15 +195,17 @@ async def test_pinned_intent_rechecks_owner_after_slow_detection(
     task = asyncio.create_task(namespace["handle_user_intent"](
         conn, "Do you see my key?"
     ))
-    await asyncio.wait_for(detected.wait(), 1)
-    if phase == "reconnect":
+    await asyncio.wait_for((waking if during_wake else detected).wait(), 1)
+    if phase in {"reconnect", "wake_reconnect"}:
         bridge.connections["head-01"] = object()
     elif phase != "current":
         bridge.voice_turn_generation["head-01"] = 5
     conn.sentence_id = "newer"
     resume.set()
     handled = await asyncio.wait_for(task, 1)
-    if phase in {"turn", "reconnect"}:
+    if during_wake:
+        assert not detected.is_set(), "Retired turn started intent classification"
+    if phase in {"turn", "reconnect"} or during_wake:
         assert handled is True and received == []
         assert conn.sentence_id == "newer"
     else:
@@ -276,6 +300,9 @@ def test_pinned_chat_routes_text_chunks_and_structured_tools_separately(monkeypa
     ("stt", ["abort", "intent", "stt"]),
     ("worker", ["abort", "intent", "stt"]),
     ("current", ["abort", "intent", "stt", "hello"]),
+    ("unified", ["abort", "stt", "PetBrain"]),
+    ("legacy", ["abort", "stt", "hello"]),
+    ("legacy_prefetch", ["abort"]),
     ("nonrobot", ["abort", "intent", "stt", "hello"]),
 ])
 async def test_pinned_ordinary_chat_rechecks_owner_at_handoff(
@@ -305,7 +332,9 @@ async def test_pinned_ordinary_chat_rechecks_owner_at_handoff(
 
     async def boundary(stage):
         seen.append(stage)
-        if phase == stage or (phase == "nonrobot" and stage == "stt"):
+        if phase in {"legacy", "unified"} and reconnect and stage == "stt":
+            retire()
+        elif phase == stage or (phase == "nonrobot" and stage == "stt"):
             retire()
         return False
 
@@ -315,15 +344,49 @@ async def test_pinned_ordinary_chat_rechecks_owner_at_handoff(
         "handle_user_intent": lambda *_: boundary("intent"),
         "send_stt_message": lambda *_: boundary("stt"),
     }
+    if phase in {"legacy", "unified", "legacy_prefetch"}:
+        conn.intent_type = "function_call"
+        bridge.unified_turn_configured = lambda: phase == "unified"
+        context_reads = []
+
+        async def legacy_context(_conn):
+            context_reads.append(_conn.device_id)
+            if phase == "legacy_prefetch":
+                assert _conn is conn and bridge.connections["head"] is conn
+                assert bridge.voice_turn_generation["head"] == 4
+                seen.append("prefetch")
+                retire()
+                await asyncio.sleep(0)
+
+        bridge.inject_live_context_into_legacy_llm = legacy_context
+        bridge.forward_unified_turn = lambda *a, **kw: boundary("PetBrain")
+        namespace.update(
+            uuid=uuid,
+            remove_punctuation_and_length=lambda text: (None, text),
+            check_direct_exit=lambda *args: asyncio.sleep(0, result=False),
+            checkWakeupWords=lambda *args: asyncio.sleep(0, result=False),
+        )
+        exec(source_function("handle_user_intent"), namespace)
     exec(source_function("startToChat"), namespace)
     await namespace["startToChat"](conn, "hello")
+    if phase == "legacy_prefetch":
+        assert context_reads == ["head"]
+        # A refactor may move prefetch after STT, never dispatch after retirement.
+        assert not queue and seen in ([*expected, "prefetch"], [*expected, "stt", "prefetch"])
+        assert conn.client_abort and conn.sentence_id == "newer"
+        return
     if phase == "worker":
         retire()
-    assert len(queue) == int(phase in {"worker", "current", "nonrobot"})
+    if phase in {"legacy", "unified"} and reconnect:
+        assert not queue and seen == expected[:-1] and conn.client_abort
+        return
+    assert len(queue) == int(phase in {"worker", "current", "nonrobot", "legacy"})
     for fn, args in queue:
         await asyncio.to_thread(fn, *args)
     assert seen == expected
-    if phase in {"current", "nonrobot"}:
+    if phase in {"legacy", "unified"}:
+        assert context_reads == (["head"] if phase == "legacy" else [])
+    if phase in {"current", "nonrobot", "legacy", "unified"}:
         assert conn.client_abort is False
     else:
         assert conn.client_abort is True and conn.sentence_id == "newer"
@@ -404,3 +467,107 @@ async def test_intent_dispatch_generation_boundary(monkeypatch, phase):
         assert spoken == ["current result"]
     else:
         assert invoked == spoken == history == []
+
+
+@pytest.mark.parametrize("phase", [
+    "current", "turn", "reconnect", "abort", "prior_abort", "abort_again",
+])
+async def test_pinned_wake_reply_keeps_its_original_owner(monkeypatch, phase):
+    prior = [SimpleNamespace(role="user", content="Which notebook?"),
+             SimpleNamespace(role="assistant", content="The blue one.")]
+    history, audio, pending, starts = list(prior), [], [], []
+    entered, release = asyncio.Event(), asyncio.Event()
+    conn = SimpleNamespace(
+        device_id="head", tts=object(), intent_type="function_call",
+        config={"enable_wakeup_words_response_cache": True, "wakeup_words": ["hello pip"]},
+        client_abort=False, sentence_id="initial", dialogue=SimpleNamespace(put=history.append),
+        logger=SimpleNamespace(bind=lambda **kw: SimpleNamespace(info=lambda *_: None)),
+    )
+    bridge = ModuleType("desk_robot_bridge")
+    bridge.connections = {"head": conn}
+    bridge.voice_turn_generation = {"head": 4}
+    bridge.robot_for_device = lambda _: "robot-01"
+    monkeypatch.setitem(sys.modules, "desk_robot_bridge", bridge)
+
+    async def start(_conn, state):
+        starts.append(state)
+
+    async def load_audio(path, *, use_cache):
+        assert path == "fixture" and use_cache and starts == ["start"]
+        entered.set()
+        await release.wait()
+        return [b"fixture"]
+
+    def spawn(coro):
+        task = asyncio.create_task(coro)
+        pending.append(task)
+        return task
+
+    async def send(_conn, kind, packets, text):
+        audio.append((kind, packets, text))
+
+    cached = {"file_path": "fixture", "time": 100, "text": "Hello there."}
+    namespace = dict(
+        uuid=uuid, json=json, time=SimpleNamespace(time=lambda: 100),
+        asyncio=SimpleNamespace(create_task=spawn, CancelledError=asyncio.CancelledError),
+        check_direct_exit=lambda *_: asyncio.sleep(0, result=False),
+        remove_punctuation_and_length=lambda text: (None, text),
+        wakeup_words_config=SimpleNamespace(get_wakeup_response=lambda _: cached),
+        WAKEUP_CONFIG={"refresh_time": 60}, TAG="test", Message=SimpleNamespace,
+        SentenceType=SimpleNamespace(FIRST="first", LAST="last"),
+        send_tts_message=start, audio_to_data=load_audio, sendAudioMessage=send,
+    )
+    for name in ("_finish_wakeup_reply", "checkWakeupWords", "handle_user_intent"):
+        exec(source_function(name), namespace)
+
+    stops = []
+
+    async def record_stop(payload):
+        stops.append(json.loads(payload))
+
+    conn.session_id = "original"
+    conn.websocket = SimpleNamespace(send=record_stop)
+    conn.clear_queues = lambda: None
+    conn.clearSpeakStatus = lambda: None
+    exec(source_function("handleAbortMessage"), namespace)
+
+    async def abort():
+        await namespace["handleAbortMessage"](conn)
+        assert stops == [{"type": "tts", "state": "stop", "session_id": "original"}]
+        stops.clear()
+        assert conn.client_abort and conn.sentence_id == "initial"
+        assert bridge.connections["head"] is conn and bridge.voice_turn_generation["head"] == 4
+
+    if phase in {"prior_abort", "abort_again"}:
+        await abort()
+    owner = asyncio.create_task(namespace["handle_user_intent"](conn, "hello pip"))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert history == prior and not audio
+        if phase == "turn":
+            bridge.voice_turn_generation["head"] += 1
+        elif phase == "reconnect":
+            bridge.connections["head"] = object()
+        if phase in {"abort", "abort_again"}:
+            await abort()
+        elif phase in {"turn", "reconnect"}:
+            conn.client_abort = True
+            conn.sentence_id = "newer"
+        release.set()
+        assert await asyncio.wait_for(owner, 2)
+    finally:
+        release.set()
+        await asyncio.gather(owner, return_exceptions=True)
+        await asyncio.gather(*pending)
+    assert starts == ["start"]
+    if phase in {"current", "prior_abort"}:
+        assert not conn.client_abort
+        assert history == [*prior, SimpleNamespace(role="assistant", content="Hello there.")]
+        assert audio == [("first", [b"fixture"], "Hello there."), ("last", [], None)]
+    else:
+        expected_id = "initial" if phase in {"abort", "abort_again"} else "newer"
+        observed = conn.client_abort, conn.sentence_id, history, audio
+        assert observed == (True, expected_id, prior, []), (
+            conn.client_abort, conn.sentence_id == expected_id, len(history) - len(prior),
+            [a[0] for a in audio],
+        )
