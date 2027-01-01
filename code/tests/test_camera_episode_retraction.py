@@ -266,7 +266,11 @@ async def test_forget_keeps_fresh_bystander_protection(fleet, tokens, edit_sourc
         saved = rt.memory.get_standing_intent(reminder.id)
         if scope == "private":
             assert not delivered and not speaker.spoken
-            assert saved == reminder
+            # A known-unsent claim can be released without consuming the reminder.
+            assert saved is not None and saved.revision >= reminder.revision
+            assert replace(
+                saved, revision=reminder.revision, updated_at=reminder.updated_at,
+            ) == reminder
         else:
             assert delivered == [reminder.id] and speaker.spoken == [(rid, reminder.message)]
             assert saved.state == "delivered" and saved.delivery_count == 1
