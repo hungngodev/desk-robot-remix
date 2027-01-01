@@ -6296,7 +6296,9 @@ async def test_stream_preserves_a_faint_object_and_only_confirms_it_if_persisten
         await visual.close()
 
 
-@pytest.mark.parametrize("scene", ["static", "flicker", "occlusion", "change"])
+@pytest.mark.parametrize("scene", [
+    "static", "flicker", "occlusion", "change", "static-hue", "brief-hue", "lasting-hue", "brief-bright",
+])
 async def test_stream_during_spoken_visual_question(monkeypatch, scene):
     from desk_robot import multimodal
 
@@ -6308,19 +6310,32 @@ async def test_stream_during_spoken_visual_question(monkeypatch, scene):
 
     def prepare(data):
         result = _prepare(data)
-        decoded.append((stamp, result[1]))
+        decoded.append((stamp, data, result[1]))
         return result
 
     monkeypatch.setattr(multimodal, "_prepare", prepare)
-    base = image(square=True)
-    blank = image()
-    with Image.open(BytesIO(base)) as source:
-        brighter = BytesIO()
-        source.point(lambda v: min(v + 20, 255)).save(brighter, "JPEG", quality=95)
-    tail = {
-        "static": (base, base), "flicker": (brighter.getvalue(), base),
-        "occlusion": (blank, base), "change": (blank, blank),
-    }[scene]
+    color_case = scene in ("static-hue", "brief-hue", "lasting-hue", "brief-bright")
+    if color_case:
+        def tile(y, cr):
+            photo = Image.new("YCbCr", (160, 120), (128, 128, 128))
+            photo.paste((y, 116, cr), (32, 32, 80, 64))
+            out = BytesIO()
+            photo.save(out, "JPEG", quality=100, subsampling=0)
+            return out.getvalue()
+
+        base = tile(48, 152)
+        event = tile(160 if scene == "brief-bright" else 48, 104)
+        tail = (base if scene == "static-hue" else event, event if scene == "lasting-hue" else base)
+    else:
+        base = image(square=True)
+        blank = image()
+        with Image.open(BytesIO(base)) as source:
+            brighter = BytesIO()
+            source.point(lambda v: min(v + 20, 255)).save(brighter, "JPEG", quality=95)
+        tail = {
+            "static": (base, base), "flicker": (brighter.getvalue(), base),
+            "occlusion": (blank, base), "change": (blank, blank),
+        }[scene]
 
     class Feed(Head):
         async def stream_frames(self):
@@ -6365,11 +6380,35 @@ async def test_stream_during_spoken_visual_question(monkeypatch, scene):
         stats = visual.status(rid)["software_timings"]
         changed = scene in ("occlusion", "change")
         assert stats["stream_frames_received"] == len(decoded) == 5
-        assert [t for t, _ in decoded] == [100, 100.5, 101, 101.5, 102]
+        assert not stats["stream_reconnects"]
+        assert [raw for _, raw, _ in decoded] == [base, base, base, *tail]
+        assert [t for t, _, _ in decoded] == [100, 100.5, 101, 101.5, 102]
         assert not calls and not wire and not head.captures
         answer = await visual.look(rid, "What changed?")
         (question, frames), = calls
         assert question == "What changed?" and not head.captures
+        if color_case:
+            before, during = decoded[2][2], decoded[3][2]
+            if scene == "brief-bright":
+                assert multimodal.propose_keyframe(before, during).mask
+                assert multimodal.propose_keyframe(during, before).mask
+            else:
+                assert before == during
+            red, green = _prepare(base)[0], _prepare(event)[0]
+            for jpeg, sign in ((red, 1), (green, -1)):
+                with Image.open(BytesIO(jpeg)) as photo:
+                    r, g, _ = photo.getpixel((50, 40))
+                    assert sign * (r - g) > 30
+            assert wire == [frames] and answer["answer"] == reply
+            assert answer["latest_frame_age_ms"] == 0
+            assert answer["frames_used"] == len(frames)
+            expected = {"static-hue": [red, red], "lasting-hue": [red, green]}
+            assert frames == expected.get(scene, [red, green, red]), (
+                scene, [f.received_at for f in visual.hub.frames[rid]],
+                stats["stream_frames_selected"], stats["stream_frames_skipped"],
+                answer["oldest_frame_age_ms"], [f == green for f in frames],
+            )
+            return
         expected = {
             "static": [base, base], "flicker": [base, base],
             "occlusion": [base, blank, base], "change": [base, blank],
@@ -6381,7 +6420,7 @@ async def test_stream_during_spoken_visual_question(monkeypatch, scene):
         assert metrics["visual_questions"] == metrics["visual_answers"] == 1
         assert metrics["visual_errors"] == 0
         if scene == "flicker":
-            before, bright, restored = (gray for _, gray in decoded[-3:])
+            before, bright, restored = (gray for _, _, gray in decoded[-3:])
             assert before == restored
             with Image.open(BytesIO(base)) as source:
                 control = BytesIO()
