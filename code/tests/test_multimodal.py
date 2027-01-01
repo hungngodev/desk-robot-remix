@@ -1813,6 +1813,80 @@ async def test_temporal_look_delivers_labeled_event_and_actual_latest(
             await service.close()
 
 
+async def test_temporal_regrant_waits_for_revoked_post_without_publishing_it(
+    settings, small_patch, monkeypatch,
+):
+    settings.voice_vision_tools_enabled = True
+    settings.vision_model = "local-vlm"
+    rid = settings.robots[0].id
+    now = 102.25
+    monkeypatch.setattr("desk_robot.multimodal.time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr("desk_robot.multimodal.continuous_monotonic", lambda: now + 100)
+    entered, release = asyncio.Event(), asyncio.Event()
+    sent = []
+
+    async def record(request):
+        (message,) = json.loads(request.content)["messages"]
+        sent.append([base64.b64decode(value) for value in message["images"]])
+        answer = "The patch returned."
+        if len(sent) == 1:
+            entered.set()
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    continue  # Both revocation and waiter cleanup may cancel the provider.
+            answer = "A light patch appeared."
+        reply = {"answer": answer, "visually_supported": True, "confidence": .9}
+        return httpx.Response(200, json={"message": {"content": json.dumps(reply)}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(record)) as client:
+        scene = OllamaScene(client, url="http://local:11434", model="local-vlm")
+        head = Head()
+        service = MultimodalOrchestrator(settings, {rid: head}, scene, asyncio.Lock())
+
+        def offer(first, middle):
+            for age, frame in zip((2.25, 1.25, .25), (first, middle, first), strict=True):
+                service.hub.offer_prepared(
+                    rid, frame, now - age, source="speech",
+                    received_continuous_at=now - age + 100,
+                )
+
+        blank, patch = map(_prepare, small_patch)
+        offer(blank, patch)
+        old = asyncio.create_task(service.look(rid, "What changed?"))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            assert sent == [[blank[0], patch[0], blank[0]]]
+            (worker,) = service._model_admission.active()
+            settings.voice_vision_tools_enabled = False
+            settings.voice_vision_tools_enabled = True
+            with pytest.raises(RuntimeError, match="Camera consent revoked"):
+                await asyncio.wait_for(old, timeout=2)
+            assert not service.hub.frames[rid] and not service.inference_lock.locked()
+            assert not service.hub.tool_history[rid]
+            now += 3
+            offer(patch, blank)
+            with pytest.raises(RuntimeError, match="unfinished revoked call"):
+                await service.look(rid, "What changed?")
+            assert len(sent) == 1 and not worker.done()
+            release.set()
+            done, _ = await asyncio.wait({worker}, timeout=2)
+            assert worker in done and worker.result() == "A light patch appeared."
+            assert not service.hub.tool_history[rid]
+            assert service._metrics[rid]["visual_answers"] == 0
+            fresh = await service.look(rid, "What changed?")
+            assert fresh["answer"] == "The patch returned." and fresh["frames_used"] == 3
+            assert len(sent) == 2 and sent[1] == [patch[0], blank[0], patch[0]]
+            assert head.captures == 0 and service._metrics[rid]["visual_answers"] == 1
+        finally:
+            release.set()
+            if not old.done():
+                old.cancel()
+            await asyncio.gather(old, return_exceptions=True)
+            await service.close()
+
+
 async def test_temporal_look_accepts_detailed_latest_after_blank_but_checks_every_jpeg(
     small_patch, monkeypatch,
 ):
