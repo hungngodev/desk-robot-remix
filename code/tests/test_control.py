@@ -2926,9 +2926,14 @@ async def simulated_motion_clock(monkeypatch):
         timer.cancel()
 
 
-@pytest.mark.parametrize("release_frozen,dropped", [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize("release_frozen,dropped,lost_terminal", [
+    pytest.param(False, False, False, id="False-False"),
+    pytest.param(True, False, False, id="True-False"),
+    pytest.param(False, True, False, id="False-True"),
+    pytest.param(False, True, True, id="drop-with-overlapping-stop"),
+])
 async def test_tactile_pickup_fleet_owner_covers_contact_release_and_halt(
-    settings, tmp_path, release_frozen, dropped, simulated_motion_clock,
+    settings, tmp_path, release_frozen, dropped, lost_terminal, simulated_motion_clock,
 ):
     """Replay real Mac grasp code with synthetic WROOM and live-frame receipts."""
     import json
@@ -3018,9 +3023,15 @@ async def test_tactile_pickup_fleet_owner_covers_contact_release_and_halt(
             commanded_grip = int(value.split()[1])
         elif value.startswith("lift "):
             commanded_lift = int(value.split()[1])
-        if value == "halt" and not halt_pending.done():
-            halt_pending.set_result(None)
-            await allow_halt.wait()
+        if value == "halt":
+            if not halt_pending.done():
+                halt_pending.set_result(None)
+                await allow_halt.wait()
+                if lost_terminal:
+                    raise RuntimeError("Lost pickup HALT receipt")
+            elif lost_terminal:
+                # The second HALT has reached the simulated body. Lose only the first reply.
+                allow_halt.set()
         return receipt
 
     head.status = status
@@ -3097,8 +3108,23 @@ async def test_tactile_pickup_fleet_owner_covers_contact_release_and_halt(
         with pytest.raises(OperationError, match="one moving pet"):
             c.manual(peer.id, "drive 10 10 100")
         assert peer.commands == []
-        allow_halt.set()
+        if lost_terminal:
+            urgent = await c._tracked_stop(head.id, explicit_recovery=False)
+            assert urgent["ok"] and allow_halt.is_set()
+        else:
+            allow_halt.set()
         await c.tasks[job.id]
+        if lost_terminal:
+            assert "STOP failed" in job.error and not head.armed
+            assert not any(event.startswith("stop acknowledged;") for event in job.events)
+            assert c.host_stop_state(head.id)["state"] == "unconfirmed"
+            assert c.host_stop_state(peer.id)["state"] == "fleet_blocked"
+            assert c._fleet_motion_owner == job.id
+            with pytest.raises(OperationError, match="one moving pet"):
+                c.manual(peer.id, "drive 10 10 100")
+            assert not peer.commands
+            assert (await c.stop(head.id))["ok"]
+            assert c.host_stop_state(head.id)["state"] == "idle_or_confirmed"
         if dropped:
             assert job.state == "failed"
             assert job.result is None
