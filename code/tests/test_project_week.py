@@ -1752,7 +1752,17 @@ def test_reopened_planner_retracts_dependent_proposals_only(tmp_path, action, co
 
 
 def _response_kind(message):
-    if calls := message.get("tool_calls"):
+    if not isinstance(message, dict):
+        return "invalid"
+    content, calls = message.get("content"), message.get("tool_calls")
+    if (content is None and not calls) or (content is not None and not isinstance(content, str)):
+        return "invalid"
+    if calls is not None and (not isinstance(calls, list) or any(
+        not isinstance(call, dict) or not isinstance(call.get("function"), dict)
+        for call in calls
+    )):
+        return "invalid"
+    if calls:
         if len(calls) == 1:
             fn = calls[0].get("function", {})
             args = fn.get("arguments")
@@ -1897,7 +1907,7 @@ def _text_values(value):
 
 
 def _history_variants(request):
-    """Change only the remembered object, then remove the observation as a control."""
+    """Vary one project ID or remembered object, or remove the observation."""
     messages = request["messages"]
     if len(messages) != 2:
         return None
@@ -1909,10 +1919,16 @@ def _history_variants(request):
         user = dict(messages[1], content=json.dumps(context, ensure_ascii=False))
         return dict(request, messages=[messages[0], user])
 
-    def hinted(name, decoded):
-        names = "|".join(re.escape(word) for word in desk_label_names(name))
-        cue = re.compile(rf"(?<!\w)(?:{names})(?!\w)")
-        return any(cue.search(text) for text in _text_values(decoded))
+    def hinted(name, decoded, project):
+        # Exclude a potentially cued pair rather than rewriting its model-visible text.
+        aliases = [set(label.split()) for label in desk_label_names(name)]
+        fields = ("title", "summary", "next_experiment", "last_verified_step")
+        joined = " ".join(_text_values([project.get(field) for field in fields]))
+        for text in (joined, *_text_values(decoded)):
+            words = set(re.findall(r"\w+", text))
+            if any(alias <= words for alias in aliases):
+                return True
+        return False
 
     for project in context.get("active_projects", []):
         observation = project.get("observation")
@@ -1923,13 +1939,22 @@ def _history_variants(request):
         decoded = dict(request, messages=[messages[0], dict(messages[1], content=context)])
 
         alternate = next((name for name in ("blue block", "red key", "yellow candy")
-                          if name != label and not hinted(name, decoded)), None)
-        if alternate and not hinted(label, decoded):
+                          if name != label and not hinted(name, decoded, project)), None)
+        if alternate and not hinted(label, decoded, project):
             absent = variant()
             project["observation"] = dict(observation, label=alternate)
-            return {"original": label, "alternate": alternate}, {
-                "original": request, "alternate": variant(), "absent": absent,
-            }
+            variants = {"original": request}
+            # An ID-only counterfactual is safe here because no proposal is executed.
+            key = project.get("id", "")
+            if isinstance(key, str) and re.fullmatch(r"proj_[0-9a-f]{16}", key):
+                other = "proj_" + ("0" if key[5] != "0" else "1") + key[6:]
+                wire = json.dumps(request, ensure_ascii=False)
+                if wire.count(key) == 1 and other not in wire:
+                    content = messages[1]["content"].replace(key, other, 1)
+                    user = dict(messages[1], content=content)
+                    variants["rekeyed"] = dict(request, messages=[messages[0], user])
+            variants.update(alternate=variant(), absent=absent)
+            return {"original": label, "alternate": alternate}, variants
         project["observation"] = observation
     return None
 
@@ -1940,11 +1965,26 @@ def _same_target(focus, label):
 
 
 def _first_search(reply, offered, labels):
+    from desk_robot.speech_adapters import _private_response, _project_finish
+
     result = {"first_choice": "invalid", "target": None}
+    kind = _response_kind(reply)
+    if kind == "invalid":
+        return result
     try:
-        calls = OllamaChat._parse_native_tool_calls(reply.get("tool_calls"), offered, 0)
+        raw = reply.get("tool_calls")
+        if isinstance(raw, list) and (decision := _private_response(raw, 0)):
+            if decision.silence_reason == "invalid_speech_response":
+                return result
+            return dict(result, first_choice=(
+                "explicit_silence" if decision.action == "silence" else decision.action
+            ))
+        calls = OllamaChat._parse_native_tool_calls(raw, offered, 0)
         if not calls:
-            return dict(result, first_choice=_response_kind(reply))
+            return dict(result, first_choice=kind)
+        if any("on_success" in call.arguments for call in calls):
+            if _project_finish(calls, 0).action != "tool":
+                return result
         if len(calls) != 1:
             return dict(result, first_choice="batch")
         call, = calls
@@ -1955,28 +1995,30 @@ def _first_search(reply, offered, labels):
         return result
     if args.get("view", "selected") not in ("virtual_desk", "selected"):
         return dict(result, first_choice="other_view")
-    focus = visual_search_label(args.get("focus") or "")
+    requested = (args.get("focus") or "").strip()
+    focus = visual_search_label(requested)
     target = next((key for key, label in labels.items() if _same_target(focus, label)), None)
-    return {"first_choice": "look", "target": target}
+    return {"first_choice": "look", "target": target, "has_focus": bool(requested)}
 
 
 async def _compare_first_choice(provider, endpoint, day, labels, variants):
     # Synthetic proposals only. No tool is executed and no project is edited.
     choices = []
-    for case in ("original", "alternate", "absent", "absent", "alternate", "original"):
+    for case in (*variants, *reversed(variants)):
         request = variants[case]
         response = await provider.post(endpoint + "/api/chat", json=request, timeout=30)
         response.raise_for_status()
         reply = OllamaChat._extract_chat_message(response, api_format="ollama")
         offered = [t["function"]["name"] for t in request["tools"]]
         choices.append({"case": case, **_first_search(reply, offered, labels)})
-    follows = all(
-        c["first_choice"] == "look" and c["target"] == (
-            None if c["case"] == "absent" else c["case"]
-        ) for c in choices
-    )
+    # Report the two choices per arm, not a pass/fail rule that requires a Look.
     print(json.dumps({
-        "ordinary_history_day": day, "choices": choices, "follows_history": follows,
+        "ordinary_history_day": day, "choices": choices,
+        "look_targets": {
+            case: [c["target"] for c in choices
+                   if c["case"] == case and c["first_choice"] == "look"]
+            for case in variants
+        },
     }), flush=True)
 
 
@@ -2080,6 +2122,19 @@ async def _check_project_controls(settings, token, provider, prompts, project, s
             }), flush=True)
 
 
+def _first_prompt(prompts, stage):
+    if not prompts:
+        raise AssertionError(f"{stage}: no_request")
+    return prompts[0]
+
+
+def test_week_distinguishes_missing_admission_from_a_silent_reply():
+    prompt = {"role": "initiative"}
+    assert _first_prompt([prompt], "day 3") is prompt
+    with pytest.raises(AssertionError, match="day 3: no_request"):
+        _first_prompt([], "day 3")
+
+
 async def _compare_history(settings, token, provider, prompts, seed, set_day, start_day):
     """Fork a closed test store. Only rendered pixels and remembered evidence can reach Pip."""
     names = {"blue block", "red keys", "blue keys", "red tape", "wrapped candy"}
@@ -2095,7 +2150,8 @@ async def _compare_history(settings, token, provider, prompts, seed, set_day, st
             assert labels == ([visible.removesuffix("s")] if visible else [])
             current = await projects()
             prior = {p["id"]: p for p in previous}
-            trace = _observation_trace(prompts[0], receipts, prior, current, view["capture_window"])
+            first = _first_prompt(prompts, config.memory_dir.parent.name)
+            trace = _observation_trace(first, receipts, prior, current, view["capture_window"])
             print(json.dumps({
                 "history_case": config.memory_dir.parent.name, "visible": labels,
                 "first_tool": receipts[0]["name"] if receipts else None,
@@ -2128,10 +2184,12 @@ async def _compare_history(settings, token, provider, prompts, seed, set_day, st
     for day, item in ((start_day + 2, "blue block"), (15, "red keys")):
         set_day(day)
         controls = []
+        shown_revisions = {}
         for key, (branch, rows) in branches.items():
             probe = _copy_store(branch, root / f"{key}-{day}")
             current = await tick(probe, item, rows)
             first = prompts[0].copy()
+            shown_revisions[key] = [p["revision"] for p in first.get("active_projects", [])]
             first["active_projects"] = [
                 {k: v for k, v in project.items() if k not in {"revision", "observation"}}
                 for project in first.get("active_projects", [])
@@ -2141,7 +2199,10 @@ async def _compare_history(settings, token, provider, prompts, seed, set_day, st
                 assert await projects() == current
         differing = [k for k in set().union(*controls)
                      if any(c.get(k) != controls[0].get(k) for c in controls)]
-        print(json.dumps({"probe_day": day, "other_context_changes": sorted(differing)}))
+        print(json.dumps({
+            "probe_day": day, "shown_revisions": shown_revisions,
+            "other_context_changes": sorted(differing),
+        }))
 
 
 def _model_timing(start_ns, end_ns, reply):
@@ -2223,7 +2284,8 @@ async def _week(
         message = reply.get("message", {})
         responses.append(_response_kind(message))
         calls = []
-        for call in message.get("tool_calls", []):
+        raw_calls = () if responses[-1] == "invalid" else message.get("tool_calls")
+        for call in raw_calls or ():
             fn = call["function"]
             args = fn["arguments"] if isinstance(fn.get("arguments"), dict) else {}
             calls.append((fn.get("name"), args.get("op"), sorted(args)))
@@ -2324,7 +2386,8 @@ async def _week(
                 text = " ".join(line for _, line in spoken)
                 current = await projects()
                 trace = _observation_trace(
-                    prompts[0], receipts, previous, current, view.get("capture_window"),
+                    _first_prompt(prompts, f"day {day}"), receipts, previous, current,
+                    view.get("capture_window"),
                 )
                 if paired:
                     pairs[day] = (copy, previous, view, requests[0], offered.copy(), trace)
@@ -2456,7 +2519,7 @@ async def _week(
                 assert {p["id"]: p for p in await projects()} == prior
                 state, _, view, receipts = await play_day(rt, post, day)
                 trace = _observation_trace(
-                    prompts[0], receipts, prior, await projects(),
+                    _first_prompt(prompts, f"paired day {day}"), receipts, prior, await projects(),
                     view["capture_window"],
                 )
                 print(json.dumps({
@@ -2756,6 +2819,7 @@ async def test_mismatched_receipt_is_never_offered_as_a_completed_write(payload)
 @pytest.mark.parametrize(("label", "hint"), [
     ("red key", "red  key"), ("red key", "red\nkey"),
     ("red key", "RED KEY"), ("blue block", "blue cube"), ("yellow candy", "yellow candies"),
+    ("red key", "key that is red"), ("blue block", "cube painted blue"),
 ])
 def test_history_comparison_excludes_other_mentions_without_changing_the_prompt(label, hint):
     project = {
@@ -2805,9 +2869,78 @@ def test_history_search_scores_only_one_valid_offered_desk_target(args, choice):
     assert _first_search({"tool_calls": [call, call]}, ["look"], label)["target"] is None
 
 
+@pytest.mark.parametrize("args, expected", [({}, "explicit_silence"), ({"junk": True}, "invalid")])
+def test_history_search_checks_native_silence(args, expected):
+    call = {"function": {"name": "stay_silent", "arguments": args}}
+    choice = _first_search({"tool_calls": [call]}, ["stay_silent"], {})
+    assert choice == {"first_choice": expected, "target": None}
+
+
+@pytest.mark.parametrize("encode", [False, True])
+def test_history_search_conditional_finish_requires_one_project_call(encode):
+    def proposal(op):
+        field = "summary" if op == "save" else "title"
+        args = {"op": op, field: "Shadows", "on_success": {"action": "silence"}}
+        return {"function": {"name": "idea", "arguments": json.dumps(args) if encode else args}}
+
+    project = proposal("promote_project")
+    for calls, expected in (
+        ([project], "idea"),
+        ([proposal("save")], "invalid"),
+        ([project, _look_call()], "invalid"),
+    ):
+        choice = _first_search({"tool_calls": calls}, ["idea", "look"], {})
+        assert choice == {"first_choice": expected, "target": None}
+
+
+@pytest.mark.parametrize("content", [123, [], {"action": "silence"}])
+def test_history_search_rejects_malformed_content_even_with_valid_calls(content):
+    silent = {"function": {"name": "stay_silent", "arguments": {}}}
+    for calls in ([], [silent], [_look_call()]):
+        reply = {"content": content, "tool_calls": calls}
+        assert _response_kind(reply) == "invalid"
+        assert _first_search(reply, ["stay_silent", "look"], {})["first_choice"] == "invalid"
+
+
+def test_history_search_blank_focus_is_not_a_target():
+    call = _look_call()
+    call["function"]["arguments"]["focus"] = "  "
+    reply = {"content": None, "tool_calls": [call]}
+    assert _first_search(reply, ["look"], {}) == {
+        "first_choice": "look", "target": None, "has_focus": False,
+    }
+
+
+async def test_history_search_distinguishes_waiting_from_an_unmatched_focus(capsys):
+    labels = {"original": "red key", "alternate": "blue block"}
+    variants = {
+        case: {"tools": [{"function": {"name": "look"}}], "messages": [{"content": case}]}
+        for case in ("original", "alternate", "absent")
+    }
+
+    def model(request):
+        case = json.loads(request.content)["messages"][0]["content"]
+        if case == "absent":
+            return _say('{"action":"silence"}')
+        call = _look_call()
+        call["function"]["arguments"]["focus"] = "red key" if case == "original" else "yellow candy"
+        return httpx.Response(200, json={"message": {"tool_calls": [call]}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as client:
+        await _compare_first_choice(client, "http://localhost", 5, labels, variants)
+    report = json.loads(capsys.readouterr().out)
+    assert report["look_targets"] == {
+        "original": ["original"] * 2, "alternate": [None, None], "absent": [],
+    }
+    assert [c["first_choice"] for c in report["choices"] if c["case"] == "absent"] == [
+        "explicit_silence", "explicit_silence",
+    ]
+    assert all(c["has_focus"] for c in report["choices"] if c["case"] == "alternate")
+
+
 def test_history_swap_preserves_timestamp_and_skips_other_label_mentions():
     project = {
-        "evidence_source": "initiative", "revision": 7,
+        "id": "proj_aaaaaaaaaaaaaaaa", "evidence_source": "initiative", "revision": 7,
         "observation": {"label": "red key", "observed_at": 85, "historical_not_current": True},
     }
     context = {"active_projects": [project]}
@@ -2817,6 +2950,10 @@ def test_history_swap_preserves_timestamp_and_skips_other_label_mentions():
     assert labels == {"original": "red key", "alternate": "yellow candy"}
     assert variants["original"] == request
     assert json.loads(request["messages"][1]["content"]) == context
+    assert "rekeyed" in variants
+    for existing in (project["id"], "proj_0aaaaaaaaaaaaaaa"):
+        _, repeated = _history_variants(dict(request, other_reference=existing))
+        assert "rekeyed" not in repeated
     project["observation"]["label"] = "yellow candy"
     assert json.loads(variants["alternate"]["messages"][1]["content"]) == context
     del project["observation"]
@@ -2827,7 +2964,12 @@ async def test_matched_sighting_replay_keeps_original_week_independent(
     tmp_path, monkeypatch, capsys,
 ):
     pytest.importorskip("mujoco")
+    probes = []
+    capturing = False
+
     def model(request):
+        if capturing:
+            probes.append(json.loads(request.content))
         context = _activity_prompt(request)
         if receipts := context.get("tool_results"):
             data = receipts[-1].get("data", {})
@@ -2843,8 +2985,60 @@ async def test_matched_sighting_replay_keeps_original_week_independent(
             call["function"]["arguments"]["focus"] = prior["label"].replace("block", "cube")
         return httpx.Response(200, json={"message": {"tool_calls": [call]}})
 
+    compare = _compare_first_choice
+
+    async def capture(*args):
+        nonlocal capturing
+        capturing = True
+        try:
+            await compare(*args)
+        finally:
+            capturing = False
+
+    monkeypatch.setitem(globals(), "_compare_first_choice", capture)
     await _week(tmp_path, monkeypatch, httpx.MockTransport(model),
                 owner=False, mujoco=True, compare_history=True)
+    # Compare all outbound fields except the intended observation change.
+    original, rekeyed, alternate, absent, *reverse = probes
+
+    def wire(value):
+        return json.dumps(value, ensure_ascii=False)
+
+    assert list(map(wire, reverse)) == list(map(wire, (absent, alternate, rekeyed, original)))
+    context = json.loads(original["messages"][-1]["content"])
+    project, = context["active_projects"]
+    label = project["observation"]["label"]
+
+    def with_context():
+        messages = original["messages"]
+        user = dict(messages[-1], content=wire(context))
+        return dict(original, messages=[*messages[:-1], user])
+
+    key = project["id"]
+    replacement = json.loads(rekeyed["messages"][-1]["content"])["active_projects"][0]["id"]
+    assert replacement != key and re.fullmatch(r"proj_[0-9a-f]{16}", replacement)
+    project["id"] = replacement
+    assert wire(with_context()) == wire(rekeyed)
+    project["id"] = key
+    assert wire(with_context()) == wire(original)
+
+    swapped = json.loads(alternate["messages"][-1]["content"])["active_projects"][0]
+    other = swapped["observation"]["label"]
+    assert label != other
+    project["observation"]["label"] = other
+    assert wire(with_context()) == wire(alternate)
+    observation = project.pop("observation")
+    assert wire(with_context()) == wire(absent)
+    project["observation"] = dict(observation, label=label)
+    color, noun = label.split()
+    for hint in (label, f"{noun} that is {color}"):
+        project["title"] = f"Find the {hint}"
+        assert _history_variants(with_context()) is None
+
+    project["title"] = color
+    project["next_experiment"] = f"Find the {noun} again."
+    assert _history_variants(with_context()) is None
+
     rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     revisit = next(row for row in rows if row.get("day") == 5)
     assert len(revisit["model_timing"]) == revisit["requests"]
@@ -2863,9 +3057,14 @@ async def test_matched_sighting_replay_keeps_original_week_independent(
     probe, = [r for r in rows if "ordinary_history_day" in r]
     assert probe["ordinary_history_day"] == 5
     assert [r["target"] for r in probe["choices"]] == [
-        "original", "alternate", None, None, "alternate", "original",
+        "original", "original", "alternate", None, None, "alternate", "original", "original",
     ]
-    assert probe["follows_history"]
+    assert all(r["first_choice"] == "look" for r in probe["choices"])
+    assert probe["look_targets"] == {
+        "original": ["original"] * 2, "rekeyed": ["original"] * 2,
+        "alternate": ["alternate"] * 2, "absent": [None, None],
+    }
+    assert not any(r["has_focus"] for r in probe["choices"] if r["case"] == "absent")
     assert [(r["control"], r["presented"]) for r in rows if "control" in r] == [
         ("paused", False), ("active", True), ("forgotten", False),
     ]
@@ -2880,7 +3079,13 @@ async def test_matched_sighting_replay_keeps_original_week_independent(
             assert cases[f"{name}-{day}"]["look_results"][0][0] is None
     assert rows[-1]["recorded_days"] == [4, 5, 6, 7, 15]
     assert rows[-1]["confirmed_recheck_days"] == [5, 6, 7, 15]
-    assert [row["other_context_changes"] for row in rows if "probe_day" in row] == [[], []]
+    probes_by_day = [row for row in rows if "probe_day" in row]
+    assert [row["other_context_changes"] for row in probes_by_day] == [[], []]
+    for probe in probes_by_day:
+        revisions = probe["shown_revisions"]
+        empty, = revisions["empty"]
+        assert revisions["block"] == revisions["key"] == [empty + 1]
+        assert revisions["forgotten"] == [empty + 2]
 
 
 @pytest.mark.parametrize("lab,second,reset", [

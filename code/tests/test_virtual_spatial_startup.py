@@ -132,9 +132,13 @@ async def test_virtual_profile_starts_unmapped_then_measures_a_step(
 
         monkeypatch.setattr(controller, "asyncio", Clock())
         if target == "brain":
+            rounds = []
+
             class Planner:
                 async def decide(self, context, tools, *, turn_generation):
-                    if context.get("tool_results"):
+                    receipts = context.get("tool_results") or ()
+                    rounds.append((turn_generation, [(r["name"], r["ok"]) for r in receipts]))
+                    if receipts:
                         return BrainDecision(action="silence")
                     return BrainDecision(action="tool", tool_calls=(
                         ToolCall("see", "look", {"focus": "red keys"}),
@@ -148,9 +152,19 @@ async def test_virtual_profile_starts_unmapped_then_measures_a_step(
             clock.now += 301
             await pet._touch_from_body(ROBOT, pet.states[ROBOT].generation)
             assert state.anchor_id != old_anchor and state.grid.anchored
+            anchor = state.anchor_id
             result = await pet.run_brain_turn(ROBOT, InteractionTurn(
                 ROBOT, 0, "human", "Look for and approach the red keys.", is_directed=True,
             ))
+            assert len(result.tool_results) == 2, {
+                "rounds": rounds, "action": result.action,
+                "same_anchor": state.anchor_id == anchor,
+                "returned": [r["name"] for r in result.tool_results],
+                "turn": (result.turn_generation, pet.turn_states[ROBOT].generation),
+                "jobs": [(j.state, j._terminal_stop) for j in rt.coordinator.jobs.values()],
+                "delta_x_mm": head.world.x_mm - initial_x,
+                "motor_active": any(head.world.motor),
+            }
             look, approach = result.tool_results
             assert look["data"]["detected"], look
             assert look["data"]["visible_matches"] == ["red key"]
@@ -409,6 +423,87 @@ def test_survey_alias_never_guesses_among_labels_or_discards_qualifiers():
     seen = {"red keys", "blue keys", "yellow candy"}
     for target in ("keys", "red blue keys", "green key", "key near laptop", "red"):
         assert virtual_desk.survey_label(target, seen) == target
+
+
+@pytest.mark.parametrize("grant", ["none", "motion_only", "survey"])
+async def test_reopened_history_cannot_grant_motion(tmp_path, monkeypatch, clock, grant):
+    from test_phase7_virtual_sessions import _set_env_tokens
+    from test_project_brain_tool_outcome import _project_app
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    seed = await launch(tmp_path, "desk")
+    try:
+        chart = seed.memory.create_project(ROBOT, "Desk journal")
+        saved = seed.memory.update_project(
+            ROBOT, chart.id, chart.revision, source_event_id="prior-view",
+            desk_observation=lambda: ("red key", time.time() - 20),
+        )
+    finally:
+        await seed.close()
+    seen, requests = [], []
+
+    def planner(request):
+        body = json.loads(request.content)
+        ctx = json.loads(body["messages"][-1]["content"])
+        requests.append(ctx)
+        if len(requests) == 1:
+            assert not ctx.get("tool_results")
+            project, = ctx["active_projects"]
+            assert project["id"] == chart.id and project["revision"] == 2
+            past = project["observation"]
+            assert past["historical_not_current"] and past["label"] == "red key"
+            assert "approach" in {t["function"]["name"] for t in body["tools"]}
+            return httpx.Response(200, json={"message": {"content": "", "tool_calls": [{
+                "id": "check", "function": {"name": "approach", "arguments": {
+                    "target": past["label"], "max_steps": 1,
+                }},
+            }]}})
+        assert len(requests) == 2 and ctx.get("tool_results")
+        seen.extend(ctx["tool_results"])
+        return httpx.Response(200, json={"message": {"content": '{"action":"silence"}'}})
+
+    cfg = virtual_settings(tmp_path, "desk")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(planner), trust_env=False) as local:
+        async with _project_app(cfg, token, local) as (rt, post, ask, _):
+            rt.pet.states[ROBOT].enabled = True
+            assert rt.memory is not seed.memory and rt.memory.get_project(ROBOT, chart.id) == saved
+            assert not cfg.robot(ROBOT).motion_enabled
+            clock.now = time.monotonic() + 0.1
+            if grant != "none":
+                await post(f"/ui/api/pet/{ROBOT}/permissions", {
+                    "camera_enabled": grant == "survey", "motion_enabled": True,
+                })
+            assert cfg.robot(ROBOT).motion_enabled == (grant != "none")
+            await rt.pet._touch_from_body(ROBOT, rt.pet.states[ROBOT].generation)
+            state = rt.spatial.state(ROBOT)
+            if grant == "survey":
+                assert state.map_to_odom is not None and state.grid.anchored
+                assert state.virtual_survey and state.viewpoints
+                assert any(
+                    e.label == "red keys" and e.floor_mm and e.projection_qualified
+                    and e.host_boot_id == rt.spatial.host_boot_id
+                    for e in state.observations
+                )
+            else:
+                assert state.map_to_odom is None and not state.observations
+            request = ("revisit", "Approach the red key from your journal.")
+            reply = await ask(*request)
+            row, = reply["tool_results"]
+            assert seen == [row] and row["name"] == "approach"
+            assert not row["verified_motion"] and not row["pickup_authorized"]
+            if grant == "survey":
+                assert row["ok"] and row["data"]["dispatched"]
+                assert row["status"] == "queued"
+                assert set(rt.coordinator.jobs) == {row["data"]["job_id"]}
+            else:
+                assert not row["ok"] and row["status"] == "refused"
+                assert row["error"] == "approach_requires_active_motion_and_pose"
+                assert not rt.coordinator.jobs and not rt.coordinator.has_motion_authority(ROBOT)
+            ids = set(rt.coordinator.jobs)
+            retry = await ask(*request)
+            assert retry["action"] == "silence" and not retry["tool_results"]
+            assert len(requests) == 2 and set(rt.coordinator.jobs) == ids
 
 
 @pytest.mark.parametrize("mixed", [False, True])

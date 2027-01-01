@@ -404,6 +404,7 @@ async def test_only_the_next_direct_timer_answer_completes_the_request(settings,
         elif case == "two-delays":
             answer = "In five or ten minutes."
         robot = other if case == "other-pet" else rid
+        start = len(speaker.spoken)
         result = await submit(
             answer, "answer", robot=robot, directed=case != "not-directed",
             model=chat if case == "spoken" else Proposal(),
@@ -412,6 +413,8 @@ async def test_only_the_next_direct_timer_answer_completes_the_request(settings,
             "spoken", "typed", "spoken-without-initial-tool", "calendar", "single-receipt",
         ):
             assert result.tool_results[0]["data"]["created"]
+            if case == "single-receipt":
+                assert result.text == "Done." and speaker.spoken[start:] == [(rid, "Done.")]
             await submit(answer, "answer", model=Proposal())
             await submit(answer, "duplicate", model=Proposal())
             saved, = store.list_standing_intents(rid)
@@ -421,6 +424,12 @@ async def test_only_the_next_direct_timer_answer_completes_the_request(settings,
         else:
             assert not store.list_standing_intents(rid)
             assert not store.list_standing_intents(other)
+            if case == "outage":
+                row, = result.tool_results
+                assert row["name"] == "remind" and row["ok"] and row["data"]["created"] is False
+                # The same acknowledgment must not confirm an unsaved timer.
+                observed = result.text == "Done.", (rid, "Done.") in speaker.spoken[start:]
+                assert observed == (False, False), (result.text, speaker.spoken[start:])
     finally:
         await pet.close()
 
@@ -972,3 +981,67 @@ def test_discovery_vocabulary_stays_with_its_camera_on_reopen(tmp_path, source, 
     for query, item in items.items():
         claim = reopened.claim_standing_intent(item, "attempt", source=("sighting", caption))
         assert (claim is not None) == (query in expected), query
+
+
+@pytest.mark.parametrize("forget", [False, True], ids=["evict-only", "owner-forget"])
+async def test_evicted_request_timer_delivery_after_reopen(settings, monkeypatch, forget):
+    from test_memory_retention_status import record
+
+    ids = [r.id for r in settings.robots]
+    rid = ids[0]
+    wall = [1_800_000_000.0]
+    monkeypatch.setattr(time, "time", lambda: wall[0])
+    db = MemoryStore(settings.memory_dir, ids)
+    assert db.remember(
+        rid, "tea-request", "Remind me to drain tea.", kind="heard_human",
+        source_robot=rid, witnessed=True, observed_at=wall[0] - 1000,
+    )
+    tea = db.create_standing_intent(
+        rid, "timer", "tea", "Drain tea.", due_at=wall[0] + 20, source_event_id="tea-request",
+    )
+    other = db.create_standing_intent(
+        rid, "timer", "plant", "Water the plant.", due_at=wall[0] + 40, source_event_id="plant",
+    )
+    for i in range(249):
+        assert record(db, rid, f"later_{i}", wall[0] - 500 + i)
+    assert db.count(rid) == 250 and db.get_episode(rid, "tea-request") is not None
+    assert record(db, rid, "later_249", wall[0] - 251)
+    assert db.count(rid) == 250 and db.get_episode(rid, "tea-request") is None
+    assert db.get_standing_intent(tea.id) == tea
+    if forget:
+        # The episode row is already absent; Forget still retires linked context.
+        assert db.forget_episode(rid, "tea-request") is False
+
+    db = MemoryStore(settings.memory_dir, ids)
+    assert db.event_replay_fenced(rid, "tea-request") is forget
+    assert db.get_standing_intent(tea.id) == (None if forget else tea)
+    speaker = SimulatedSpeaker(confirm_playback=True)
+    pet = PetController(
+        settings, heads={r: SimulatedHead(r) for r in ids}, scene=None,
+        conversation=Conversation(settings, SimulatedChat(), speaker, memory=db), memory=db,
+    )
+    pet.voice_monitor_ready = True
+    pet.states[rid].enabled = True
+    try:
+        for elapsed in (0, 20, 0, 20, 0):
+            wall[0] += elapsed
+            await pet._offer_due_timers()
+            await asyncio.gather(*[
+                task for task, (robot, kind) in pet._owned_task_meta.items()
+                if robot == rid and kind in ("standing_floor", "standing_intent")
+            ])
+            expected = [] if forget or wall[0] < tea.due_at else [(rid, tea.message)]
+            if wall[0] >= other.due_at:
+                expected.append((rid, other.message))
+            assert speaker.spoken == expected
+    finally:
+        await pet.close()
+    db = MemoryStore(settings.memory_dir, ids)
+    saved = db.get_standing_intent(tea.id)
+    if forget:
+        assert saved is None
+    else:
+        assert (saved.state, saved.delivery_count) == ("delivered", 1)
+    independent = db.get_standing_intent(other.id)
+    assert (independent.state, independent.delivery_count) == ("delivered", 1)
+    assert db.due_timer(rid) is None
