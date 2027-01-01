@@ -462,7 +462,7 @@ async def test_ui_poll_revalidates_actual_cookie_expiry_after_read(ui_poll_setti
 
 
 @pytest.mark.parametrize("cancelled", [False, True], ids=["attached", "detached"])
-async def test_ui_poll_runtime_close_drains_actual_read(ui_poll_settings, cancelled):
+async def test_ui_poll_runtime_close_drains_actual_read(ui_poll_settings, cancelled, monkeypatch):
     app = create_app(ui_poll_settings)
     ui = f"/ui/api/pet/{ui_poll_settings.robots[0].id}"
     lifespan = app.router.lifespan_context(app)
@@ -483,8 +483,16 @@ async def test_ui_poll_runtime_close_drains_actual_read(ui_poll_settings, cancel
                         with pytest.raises(asyncio.CancelledError):
                             await poll
                     assert rt.conversation.has_pending_memory_reads()
+                    draining = asyncio.Event()
+                    drain = rt.conversation.drain_memory_reads
+
+                    async def observe_drain():
+                        draining.set()
+                        await drain()
+
+                    monkeypatch.setattr(rt.conversation, "drain_memory_reads", observe_drain)
                     close = asyncio.create_task(lifespan.__aexit__(None, None, None))
-                    await asyncio.sleep(0.03)
+                    await asyncio.wait_for(draining.wait(), 2)
                     assert not close.done() and not app.state.runtime_started
                     assert rt.conversation.has_pending_memory_reads()
                     release.set()
