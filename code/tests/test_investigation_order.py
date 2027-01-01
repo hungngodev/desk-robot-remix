@@ -88,7 +88,12 @@ async def test_private_edit_after_look(tmp_path, monkeypatch, steps, rounds, att
         assert game["next_experiment"] == "Compare with yesterday"
 
 
-@pytest.mark.parametrize("revision", [{}, {"expected_revision": None}], ids=["omitted", "null"])
+@pytest.mark.parametrize("revision", [
+    pytest.param({}, id="omitted"),
+    pytest.param({"expected_revision": None}, id="null"),
+    pytest.param({"expected_revision": 2}, id="shown"),
+    pytest.param({"expected_revision": 1}, id="stale"),
+])
 async def test_scheduled_openai_sighting_uses_shown_revision(tmp_path, monkeypatch, revision):
     from test_phase7_virtual_sessions import _make_settings
     from test_project_brain_tool_outcome import _project_app
@@ -97,6 +102,7 @@ async def test_scheduled_openai_sighting_uses_shown_revision(tmp_path, monkeypat
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
     settings = _make_settings(tmp_path)
     settings.model_api_format = "openai"
+    shown = 2 if revision.get("expected_revision") else 1
     outcomes = []
 
     def model(request):
@@ -110,7 +116,7 @@ async def test_scheduled_openai_sighting_uses_shown_revision(tmp_path, monkeypat
             look, = results
             assert look["ok"] and look["data"]["visible_matches"] == ["red key"]
             project, = context["active_projects"]
-            assert project["revision"] == 1
+            assert project["revision"] == shown
             name = "idea"
             arguments = {
                 "op": "update_project", "project_id": project["id"],
@@ -136,11 +142,18 @@ async def test_scheduled_openai_sighting_uses_shown_revision(tmp_path, monkeypat
         httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as provider,
         _project_app(settings, token, provider) as (rt, _, _, projects),
     ):
-        rt.memory.create_project(_ROBOT, "Find changes")
+        seed = rt.memory.create_project(_ROBOT, "Find changes")
+        if shown == 2:
+            rt.memory.update_project(_ROBOT, seed.id, seed.revision, summary="Watch both keys.")
         await _opportunity(rt)
         game, = await projects()
         receipt, = outcomes
         assert receipt["name"] == "idea"
+        if revision.get("expected_revision") == 1:
+            assert not receipt["ok"] and receipt["project_result"] == "project_revision_conflict"
+            assert game["summary"] == "Watch both keys."
+            assert (game["revision"], game["observed_label"]) == (2, None)
+            return
         assert receipt["ok"], (receipt.get("error"), game["revision"])
         assert receipt["data"]["observation_recorded"]
-        assert (game["revision"], game["observed_label"]) == (2, "red key")
+        assert (game["revision"], game["observed_label"]) == (shown + 1, "red key")
