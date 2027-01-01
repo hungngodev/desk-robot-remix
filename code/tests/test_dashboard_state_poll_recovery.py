@@ -7,7 +7,7 @@ import sqlite3
 import subprocess
 import threading
 import time
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 
 import httpx
@@ -565,9 +565,12 @@ async def test_ui_poll_uses_existing_bounded_read_capacity(ui_poll_settings):
 
 async def test_shutdown_retires_clip_before_detached_read_and_write(ui_poll_settings):
     robot = ui_poll_settings.robots[0]
+    baseline = asyncio.all_tasks()
     previous = None
     for cycle in range(5):
         previous = await _shutdown_cycle(ui_poll_settings, robot, cycle, previous)
+        remaining = asyncio.all_tasks() - baseline
+        assert not remaining, (cycle, [task.get_name() for task in remaining])
 
 
 async def _shutdown_cycle(ui_poll_settings, robot, cycle, previous):
@@ -584,9 +587,12 @@ async def _shutdown_cycle(ui_poll_settings, robot, cycle, previous):
     entered, release = threading.Event(), threading.Event()
     note = f"shutdown-{cycle}"
     tasks = []
-    close = None
+    close = worker = None
+    cancel_waiter = cycle in (1, 3)
 
     def persist():
+        nonlocal worker
+        worker = threading.current_thread()
         entered.set()
         assert release.wait(5), "Write not released"
         assert rt.memory.remember(
@@ -614,6 +620,8 @@ async def _shutdown_cycle(ui_poll_settings, robot, cycle, previous):
         ))
         tasks.append(write)
         assert await asyncio.to_thread(entered.wait, 2)
+        assert worker is not None and worker.is_alive()
+        assert {clip, write} <= asyncio.all_tasks() - {asyncio.current_task()}
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app), base_url="http://127.0.0.1", trust_env=False,
         ) as client:
@@ -651,16 +659,28 @@ async def _shutdown_cycle(ui_poll_settings, robot, cycle, previous):
                     await asyncio.wait_for(clip, 2)
                     assert not speaker.last_playback_receipt_for(rid).confirmed
                     assert not speaker.spoken and not write.done()
+                    if cancel_waiter:
+                        assert close.cancel()
                 finally:
                     release_read.set()
         # Releasing the read must not let shutdown outrun the admitted write.
         await asyncio.wait_for(writes_draining.wait(), 2)
         assert not rt.conversation.has_pending_memory_reads()
         assert owner.has_pending() and not write.done() and not close.done(), cycle
+        if cancel_waiter:
+            assert close.cancel()
         release.set()
         assert (await asyncio.wait_for(write, 2)).committed
-        await asyncio.wait_for(asyncio.shield(close), 5)
+        if cancel_waiter:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(close), 5)
+            assert close.cancelled()
+        else:
+            await asyncio.wait_for(asyncio.shield(close), 5)
+        assert not app.state.runtime_lifespan_active and app.state.runtime_lifespan_owner is None
         assert rt.process_shutdown_confirmed and rt.client.is_closed, cycle
+        assert not worker.is_alive(), (cycle, worker.name)
+        assert speaker.playback_key(rid) is None and clip_keys.empty(), cycle
         assert not owner.has_pending() and not rt.conversation.has_pending_memory_reads(), cycle
         assert rt.memory.get_episode(rid, note) is not None
         return note, key
@@ -670,6 +690,9 @@ async def _shutdown_cycle(ui_poll_settings, robot, cycle, previous):
         try:
             if close is None:
                 await lifespan.__aexit__(None, None, None)
+            elif cancel_waiter:
+                with suppress(asyncio.CancelledError):
+                    await close
             else:
                 await close
         finally:
