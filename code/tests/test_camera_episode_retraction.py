@@ -374,3 +374,59 @@ async def test_scheduled_recall_edit_after_source_decision(tmp_path, monkeypatch
             assert after == project
         else:
             assert after.summary == detail and after.revision == project.revision + 1
+
+
+@pytest.mark.parametrize("mutation", ["delete", "correct"])
+@pytest.mark.parametrize("edit_source", [False, True], ids=["book", "source"])
+async def test_camera_recall_after_cold_restart(fleet, tokens, edit_source, mutation):
+    async with _camera_session(fleet, tokens, edit_source, mutation) as session:
+        rt, rid, description, mutate, target, _ = session
+        change = rt.pet.states[rid].scene_checkpoint.change
+        source = rt.pet._stored_change_event_ids[(rid, id(change))]
+        original = rt.memory.get_episode(rid, source)
+        evidence = rt.memory.get_camera_provenance(rid, source)
+        assert original.summary == description and evidence is not None
+        await mutate()
+
+    fleet.pet_autostart_enabled = False
+    app = create_app(fleet)
+    async with app.router.lifespan_context(app):
+        fresh = app.state.runtime
+        assert fresh.memory is not rt.memory
+        prompts = []
+
+        async def read(context, available_tools, *, turn_generation=0):
+            prompts.append(context)
+            if context.get("tool_results"):
+                return BrainDecision(action="silence", turn_generation=turn_generation)
+            return BrainDecision(
+                action="tool", turn_generation=turn_generation,
+                tool_calls=(ToolCall("history", "recall", {
+                    "op": "read", "event_ids": [source, "book"],
+                }, turn_generation),),
+            )
+
+        turn = InteractionTurn(
+            rid, fresh.pet.turn_states[rid].generation, "human",
+            "Check the saved visitor and book notes.", is_directed=True,
+            source_event_id="cold-review",
+        )
+        await fresh.pet.run_brain_turn(rid, turn, chat=SimpleNamespace(decide=read))
+        first, second = prompts
+        assert not first["observations"].get("latest_change")
+        receipt, = second["tool_results"]
+        assert receipt["name"] == "recall" and receipt["ok"]
+        rows = {row["event_id"]: row for row in receipt["data"]["episodes"]}
+        expected = {source: description, "book": "A book"}
+        if mutation == "delete":
+            del expected[target]
+        else:
+            expected[target] = "A coat was on the chair." if edit_source else "A notebook"
+        assert {key: row["summary"] for key, row in rows.items()} == expected
+        stored = fresh.memory.get_camera_provenance(rid, source)
+        if source in rows:
+            current = fresh.memory.get_episode(rid, source)
+            assert current.operator_edited is (edit_source and mutation == "correct")
+            assert stored == evidence and rows[source]["created_at"] == original.observed_at
+        else:
+            assert stored is None
