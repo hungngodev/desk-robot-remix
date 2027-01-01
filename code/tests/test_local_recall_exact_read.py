@@ -798,3 +798,49 @@ async def test_recalled_report_is_not_a_current_reading(
         spoken = rt.conversation.speaker.spoken
         assert spoken == ([(rid, answer)] if allowed else []), (reply.json()["text"], spoken)
         assert reply.json()["text"] == (answer if allowed else "")
+
+
+@pytest.mark.parametrize("search", [False, True], ids=["exact", "search"])
+async def test_camera_origin_after_reopen(settings, tokens, search):
+    from standing_cue_fixture import seed_witness
+
+    _local_settings(settings)
+    settings.pet_autostart_enabled = False
+    settings.fleet_text_sharing_enabled = False
+    rid = settings.robots[0].id
+    auth = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    caption = "Silver compass beside the notebook."
+    async with AsyncExitStack() as stack:
+        rt, _ = await _open_runtime(stack, settings)
+        head, _ = seed_witness(rt.memory, rid, caption, cue_source=None)
+        desk, _ = seed_witness(rt.memory, rid, caption, cue_source="virtual")
+
+    async with AsyncExitStack() as stack:
+        fresh, client = await _open_runtime(stack, settings)
+        assert fresh.memory is not rt.memory
+        with fresh.memory._connect(rid) as db:
+            stored = dict(db.execute(
+                "SELECT event_id, reminder_source FROM memories WHERE event_id IN (?, ?)",
+                (head, desk),
+            ))
+        assert stored == {head: "head", desk: "virtual"}
+        assert all(fresh.memory.get_camera_provenance(rid, key) for key in stored)
+        args = (
+            {"op": "search", "scope": "memory", "query": "silver compass"}
+            if search else {"op": "read", "event_ids": [head, desk]}
+        )
+        reply, prompts = await _turn(
+            client, fresh, auth, rid, "origin", args, text="Compare these saved observations.",
+        )
+        rows = _episodes(reply, prompts, search=search)
+        assert set(rows) == set(stored), rows
+        assert not reply.json()["motor_authorized"] and not reply.json()["text"]
+        for row in rows.values():
+            assert row["kind"] == "scene" and row["summary"] == caption and row["witnessed"]
+        # Distinct IDs and timestamps identify events, not the world they describe.
+        incidental = {"event_id", "created_at", "observed_at"}
+        evidence = {
+            key: {k: v for k, v in row.items() if k not in incidental}
+            for key, row in rows.items()
+        }
+        assert evidence[head] != evidence[desk], evidence
