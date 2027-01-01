@@ -1907,7 +1907,7 @@ def _text_values(value):
 
 
 def _history_variants(request):
-    """Change only the remembered object, then remove the observation as a control."""
+    """Vary one project ID or remembered object, or remove the observation."""
     messages = request["messages"]
     if len(messages) != 2:
         return None
@@ -1943,9 +1943,18 @@ def _history_variants(request):
         if alternate and not hinted(label, decoded, project):
             absent = variant()
             project["observation"] = dict(observation, label=alternate)
-            return {"original": label, "alternate": alternate}, {
-                "original": request, "alternate": variant(), "absent": absent,
-            }
+            variants = {"original": request}
+            # An ID-only counterfactual is safe here because no proposal is executed.
+            key = project.get("id", "")
+            if isinstance(key, str) and re.fullmatch(r"proj_[0-9a-f]{16}", key):
+                other = "proj_" + ("0" if key[5] != "0" else "1") + key[6:]
+                wire = json.dumps(request, ensure_ascii=False)
+                if wire.count(key) == 1 and other not in wire:
+                    content = messages[1]["content"].replace(key, other, 1)
+                    user = dict(messages[1], content=content)
+                    variants["rekeyed"] = dict(request, messages=[messages[0], user])
+            variants.update(alternate=variant(), absent=absent)
+            return {"original": label, "alternate": alternate}, variants
         project["observation"] = observation
     return None
 
@@ -1995,7 +2004,7 @@ def _first_search(reply, offered, labels):
 async def _compare_first_choice(provider, endpoint, day, labels, variants):
     # Synthetic proposals only. No tool is executed and no project is edited.
     choices = []
-    for case in ("original", "alternate", "absent", "absent", "alternate", "original"):
+    for case in (*variants, *reversed(variants)):
         request = variants[case]
         response = await provider.post(endpoint + "/api/chat", json=request, timeout=30)
         response.raise_for_status()
@@ -2931,7 +2940,7 @@ async def test_history_search_distinguishes_waiting_from_an_unmatched_focus(caps
 
 def test_history_swap_preserves_timestamp_and_skips_other_label_mentions():
     project = {
-        "evidence_source": "initiative", "revision": 7,
+        "id": "proj_aaaaaaaaaaaaaaaa", "evidence_source": "initiative", "revision": 7,
         "observation": {"label": "red key", "observed_at": 85, "historical_not_current": True},
     }
     context = {"active_projects": [project]}
@@ -2941,6 +2950,10 @@ def test_history_swap_preserves_timestamp_and_skips_other_label_mentions():
     assert labels == {"original": "red key", "alternate": "yellow candy"}
     assert variants["original"] == request
     assert json.loads(request["messages"][1]["content"]) == context
+    assert "rekeyed" in variants
+    for existing in (project["id"], "proj_0aaaaaaaaaaaaaaa"):
+        _, repeated = _history_variants(dict(request, other_reference=existing))
+        assert "rekeyed" not in repeated
     project["observation"]["label"] = "yellow candy"
     assert json.loads(variants["alternate"]["messages"][1]["content"]) == context
     del project["observation"]
@@ -2986,12 +2999,12 @@ async def test_matched_sighting_replay_keeps_original_week_independent(
     await _week(tmp_path, monkeypatch, httpx.MockTransport(model),
                 owner=False, mujoco=True, compare_history=True)
     # Compare all outbound fields except the intended observation change.
-    original, alternate, absent, *reverse = probes
+    original, rekeyed, alternate, absent, *reverse = probes
 
     def wire(value):
         return json.dumps(value, ensure_ascii=False)
 
-    assert list(map(wire, reverse)) == list(map(wire, (absent, alternate, original)))
+    assert list(map(wire, reverse)) == list(map(wire, (absent, alternate, rekeyed, original)))
     context = json.loads(original["messages"][-1]["content"])
     project, = context["active_projects"]
     label = project["observation"]["label"]
@@ -3000,6 +3013,14 @@ async def test_matched_sighting_replay_keeps_original_week_independent(
         messages = original["messages"]
         user = dict(messages[-1], content=wire(context))
         return dict(original, messages=[*messages[:-1], user])
+
+    key = project["id"]
+    replacement = json.loads(rekeyed["messages"][-1]["content"])["active_projects"][0]["id"]
+    assert replacement != key and re.fullmatch(r"proj_[0-9a-f]{16}", replacement)
+    project["id"] = replacement
+    assert wire(with_context()) == wire(rekeyed)
+    project["id"] = key
+    assert wire(with_context()) == wire(original)
 
     swapped = json.loads(alternate["messages"][-1]["content"])["active_projects"][0]
     other = swapped["observation"]["label"]
@@ -3036,11 +3057,12 @@ async def test_matched_sighting_replay_keeps_original_week_independent(
     probe, = [r for r in rows if "ordinary_history_day" in r]
     assert probe["ordinary_history_day"] == 5
     assert [r["target"] for r in probe["choices"]] == [
-        "original", "alternate", None, None, "alternate", "original",
+        "original", "original", "alternate", None, None, "alternate", "original", "original",
     ]
     assert all(r["first_choice"] == "look" for r in probe["choices"])
     assert probe["look_targets"] == {
-        "original": ["original"] * 2, "alternate": ["alternate"] * 2, "absent": [None, None],
+        "original": ["original"] * 2, "rekeyed": ["original"] * 2,
+        "alternate": ["alternate"] * 2, "absent": [None, None],
     }
     assert not any(r["has_focus"] for r in probe["choices"] if r["case"] == "absent")
     assert [(r["control"], r["presented"]) for r in rows if "control" in r] == [
