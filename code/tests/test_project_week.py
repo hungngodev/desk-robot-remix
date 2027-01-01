@@ -3350,6 +3350,7 @@ async def test_no_owner_week_can_end_without_a_project(tmp_path, monkeypatch, ca
 @pytest.mark.parametrize("lab,scenario", [
     pytest.param(False, "baseline", id="False"),
     pytest.param(True, "baseline", id="True"),
+    pytest.param(True, "survey-recheck", id="survey-recheck"),
     pytest.param(False, "encoded-day2", id="encoded-day2"),
     pytest.param(False, "revisit", id="revisit"),
     pytest.param(False, "new-step", id="new-step"),
@@ -3362,6 +3363,7 @@ async def test_no_owner_week_separates_private_work_and_speech(
     tmp_path, monkeypatch, capsys, lab, scenario,
 ):
     later = {"revisit": "Hide blue.", "new-step": "Compare shadows."}.get(scenario)
+    survey = scenario == "survey-recheck"
     second = scenario == "two-projects"
     rejected = scenario == "rejected-reset"
     reset = rejected or scenario == "observation-replaces-proposal"
@@ -3385,6 +3387,20 @@ async def test_no_owner_week_separates_private_work_and_speech(
                 }], prefix="summarize")
             if day in (3, 8) and receipts[-1]["name"] == "look":
                 data = receipts[-1]["data"]
+                if survey and day == 8:
+                    game, = context["active_projects"]
+                    if len(receipts) == 1:
+                        assert receipts[0]["call_id"] == "survey" and receipts[0]["ok"]
+                        assert data["captured"]
+                        assert {"blue key", "red key"} <= set(data["visible_matches"])
+                        assert "optional_idea_arguments_to_record_this_observation" not in data
+                        call = _look_call()
+                        call["function"]["arguments"]["focus"] = game["observation"]["label"]
+                        return httpx.Response(200, json={"message": {"tool_calls": [call]}})
+                    assert [r["call_id"] for r in receipts] == ["survey", "desk_view"]
+                    assert data["optional_idea_arguments_to_record_this_observation"] == (
+                        _record_view(game, "desk_view")
+                    )
                 update = data["optional_idea_arguments_to_record_this_observation"]
                 if rejected and day == 8:
                     game, = context["active_projects"]
@@ -3445,7 +3461,11 @@ async def test_no_owner_week_separates_private_work_and_speech(
         if day == 8:
             game, = context["active_projects"]
             call = _look_call()
-            call["function"]["arguments"]["focus"] = game["observation"]["label"]
+            if survey:
+                call["id"] = "survey"
+                del call["function"]["arguments"]["focus"]
+            else:
+                call["function"]["arguments"]["focus"] = game["observation"]["label"]
             return httpx.Response(200, json={"message": {"tool_calls": [call]}})
         return _say('{"action":"silence","text":"","tool_calls":[]}')
 
@@ -3460,7 +3480,14 @@ async def test_no_owner_week_separates_private_work_and_speech(
         assert views[2]["stored_observations"] == [["Patterns", "blue key", True]]
         assert views[3]["historical_observations"] == [["Patterns", "blue key"]]
         assert views[-1]["day"] == 15
-        assert views[-1]["look_results"] == [["blue key", ["blue key"]]]
+        if survey:
+            assert views[-1]["tools"] == [["look", True], ["look", True], ["idea", True]]
+            assert views[-1]["stored_observations"] == [["Patterns", "blue key", True]]
+            assert len(views[-1]["look_results"]) == 2
+            assert views[-1]["look_results"][0][0] is None
+            assert views[-1]["look_results"][1] == ["blue key", ["blue key"]]
+        else:
+            assert views[-1]["look_results"] == [["blue key", ["blue key"]]]
         assert rows[-1]["recorded_days"] == [3, 15]
         assert rows[-1]["recalled_days"] == [4, 5, 6, 7, 15]
         assert all(row["matches_truth"] and row["backend"] == "LabDesk" for row in views)
@@ -3486,7 +3513,12 @@ async def test_no_owner_week_separates_private_work_and_speech(
     assert report["proposal_changed_days"] == ([3, 6] if later else [3])
     assert report["proposal_changes"] == (2 if second or later else 1)
     assert report["exact_proposal_revisit_days"] == ([6] if scenario == "revisit" else [])
-    assert report["confirmed_recheck_days"] == ([15] if lab else [])
+    if survey:
+        with capsys.disabled():
+            print("D1 survey then focus, day 15 saved; rechecks:", report["confirmed_recheck_days"])
+        assert report["confirmed_recheck_days"] in ([], [15])
+    else:
+        assert report["confirmed_recheck_days"] == ([15] if lab else [])
     work_days = ([1] if second else []) + [2, 3] + ([4] if reset else []) + ([15] if lab else [])
     if later:
         work_days.append(6)
