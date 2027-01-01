@@ -207,7 +207,9 @@ async def test_revised_target_not_eligible_from_old_camera_source(tmp_path, monk
                     admitted = consider(robot_id, change, *args, **kwargs)
                     checkpoint = state.scene_checkpoint
                     if checkpoint and checkpoint.change is change and change.description == summary:
-                        revisions.append(checkpoint.desk_revision)
+                        context = rt.pet.build_working_context(RID)
+                        latest = context["observations"].get("latest_change")
+                        revisions.append((checkpoint.desk_revision, latest))
                     return admitted
 
                 monkeypatch.setattr(rt.pet, "_consider_speech", record)
@@ -215,7 +217,13 @@ async def test_revised_target_not_eligible_from_old_camera_source(tmp_path, monk
                 await wait(lambda: revisions or state.last_scene_frame_at != watermark)
                 if not hide:
                     assert revisions
-                assert all(revision == captured_view for revision in revisions), revisions
+                for revision, latest in revisions:
+                    if hide:
+                        assert (revision, latest) == (captured_view, None)
+                    else:
+                        assert revision == captured_view and latest is not None
+                        assert latest["historical_not_current"] is True
+                        assert latest["description"] == summary[:200]
                 return
             if case == "before-insert":
                 assert first["observed_at"] < current().created_at
