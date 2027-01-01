@@ -1777,20 +1777,62 @@ def test_launch_terminates_only_session_started_processes(tmp_path, monkeypatch)
     assert already.terminated is False
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-async def test_desk_look_does_not_consume_or_replace_webcam(tmp_path, enabled):
+@pytest.mark.parametrize(("enabled", "revoke"), [
+    (False, None), (True, None), (True, False), (True, True),
+])
+async def test_desk_look_does_not_consume_or_replace_webcam(tmp_path, enabled, revoke):
     rid = "robot-01"
-    settings = _virtual_settings(tmp_path)
+    settings = _virtual_settings(tmp_path, vision_model="mock-vlm" if revoke is not None else "")
     settings.camera_enabled = enabled
     settings.pet_autostart_enabled = False
-    rt = Runtime(settings, chat=SimulatedChat(), speaker=SimulatedSpeaker())
+    jpeg = _make_jpeg()
+    question = "Describe the synthetic webcam frame."
+    seen = []
+
+    async def answer(prompt, frames):
+        seen.append(prompt)
+        if prompt == question:
+            assert frames == [jpeg]
+            if revoke:
+                hub.set_camera_enabled(rid, False)
+            return "Synthetic webcam description."
+        assert len(frames) == 1 and frames[0] != jpeg
+        return "Fresh rendered desk description."
+
+    rt = Runtime(
+        settings, chat=SimulatedChat(), speaker=SimulatedSpeaker(),
+        scene=SimpleNamespace(answer=answer) if revoke is not None else None,
+    )
     try:
         hub = rt.virtual_media
         webcam = None
         if enabled:
             hub.set_source(rid, "webcam")
-            webcam = hub.ingest_frame(rid, _make_jpeg(), source="webcam")
+            webcam = hub.ingest_frame(rid, jpeg, source="webcam")
         turn_state = rt.pet.turn_states[rid]
+        if revoke is not None:
+            turn_state.on_human_speech_onset()
+            gen = turn_state.generation
+            before = InteractionTurn(rid, gen, "human", question, is_directed=True)
+            probe = ToolCall("webcam", "look", {"question": question}, gen)
+            observed, = await build_active_tool_registry(rt.pet, rid).execute_batch(
+                [probe], before, turn_state, endpoint_url=settings.model_endpoint_url,
+            )
+            assert seen == [question]
+            if revoke:
+                assert not observed.ok and observed.data == {}
+                assert observed.status == "canceled"
+                assert observed.error == "camera_consent_revoked_or_superseded"
+                assert not hub.status(rid)["camera_enabled"]
+                assert hub.latest_frame(rid) is None
+                webcam = None
+            else:
+                assert observed.ok and observed.status == "observed"
+                assert observed.data["source"] == "webcam"
+                assert observed.data["description"] == "Synthetic webcam description."
+                assert observed.data["source_epoch"] == webcam.source_epoch
+                assert not observed.data["can_locate_on_virtual_desk"]
+                assert hub.latest_frame(rid) is webcam
         turn_state.on_human_speech_onset()
         turn = InteractionTurn(
             rid, turn_state.generation, "human", "Check the game", is_directed=True,
@@ -1805,7 +1847,10 @@ async def test_desk_look_does_not_consume_or_replace_webcam(tmp_path, enabled):
         assert result.data["source"] == "virtual_desk"
         assert result.data["can_locate_on_virtual_desk"]
         assert hub.latest_frame(rid) is webcam
-        assert hub.status(rid)["latest_frame_source"] == ("webcam" if enabled else None)
+        assert hub.status(rid)["latest_frame_source"] == ("webcam" if webcam is not None else None)
+        if revoke is not None:
+            assert len(seen) == 2
+            assert result.data["description"] == "Fresh rendered desk description."
         if webcam is not None:
             assert not hub.can_locate_on_virtual_desk(rid, webcam)
         hub.set_camera_enabled(rid, False)
@@ -1813,3 +1858,68 @@ async def test_desk_look_does_not_consume_or_replace_webcam(tmp_path, enabled):
             hub.ingest_frame(rid, _make_jpeg(), source="webcam")
     finally:
         await rt.close()
+
+
+@pytest.mark.parametrize("switch", ["camera_enabled", "mic_enabled"])
+async def test_desk_during_pending_webcam_look(tmp_path, monkeypatch, switch):
+    entered, release = asyncio.Event(), asyncio.Event()
+    jpeg = _make_jpeg()
+    rid = "robot-01"
+
+    async def answer(prompt, frames):
+        if frames == [jpeg]:
+            entered.set()
+            await release.wait()
+            return "Webcam demonstration."
+        return "Virtual scene."
+
+    async with _open_input_permissions(tmp_path, monkeypatch, True, True) as (rt, client, op):
+        headers = await _permission_ui_headers(client)
+        monkeypatch.setattr(rt.pet.settings, "vision_model", "mock-vlm")
+        monkeypatch.setattr(rt.pet, "scene", SimpleNamespace(answer=answer))
+        hub = rt.virtual_media
+        hub.set_source(rid, "webcam")
+        frame = hub.ingest_frame(rid, jpeg, source="webcam")
+        state = rt.pet.turn_states[rid]
+        state.on_human_speech_onset()
+        gen = state.generation
+        turn = InteractionTurn(rid, gen, "human", "Compare both views.", is_directed=True)
+
+        async def look(view):
+            call = ToolCall(view, "look", {"view": view, "focus": "red keys"}, gen)
+            result, = await build_active_tool_registry(rt.pet, rid).execute_batch(
+                [call], turn, state, endpoint_url=rt.pet.settings.model_endpoint_url,
+            )
+            return result
+
+        pending = asyncio.create_task(look("selected"))
+        try:
+            async with asyncio.timeout(5):
+                await entered.wait()
+                response = await client.post(
+                    _PERMISSION_UI + "/permissions", headers=headers, json={switch: False},
+                )
+                assert response.status_code == 200
+                media = (await _current_input_state(client, op))["media"]
+                assert media[switch] is False
+                desk = await look("virtual_desk")
+                assert desk.ok and desk.data["source"] == "virtual_desk"
+                assert desk.data["captured"] and desk.data["can_locate_on_virtual_desk"]
+                assert media["source_epoch"] == frame.source_epoch + int(switch == "camera_enabled")
+                assert desk.data["source_epoch"] == media["source_epoch"]
+                assert not pending.done() and state.generation == gen
+                release.set()
+                result = await pending
+        finally:
+            release.set()
+            if not pending.done():
+                pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+        if switch == "camera_enabled":
+            assert media["mic_enabled"] and hub.latest_frame(rid) is None
+            assert result.status == "canceled" and result.data == {}
+            assert result.error == "camera_consent_revoked_or_superseded"
+        else:
+            assert media["camera_enabled"] and hub.latest_frame(rid) is frame
+            assert result.ok and result.data["source"] == "webcam"
+            assert result.data["description"] == "Webcam demonstration."

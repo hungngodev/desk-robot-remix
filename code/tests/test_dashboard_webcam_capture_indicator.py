@@ -53,7 +53,7 @@ function rpc(url, opts={}, owner="primary") {
   const {html,jpeg}=await bootstrap;
   const elements=new Map(), timers=[], logs=[], tracks=[];
   let currentTrack=null, releaseVideo=null, openCount=0, stopCount=0;
-  let uploads=0;
+  let uploads=0, holdStatus=false, releaseStatus=null;
   const currentIndicator=()=>element('indicators').innerHTML;
   function element(id) {
     if(!elements.has(id)) elements.set(id,{
@@ -94,7 +94,12 @@ function rpc(url, opts={}, owner="primary") {
         assert.equal(element('webcamPreview').srcObject,null);
         uploads++;
       }
-      return rpc(url,opts);
+      const response=await rpc(url,opts);
+      if(holdStatus && url.endsWith('/state')){
+        holdStatus=false;
+        await new Promise(resolve=>releaseStatus=resolve);
+      }
+      return response;
     },
   });
   const pulse=async()=>{
@@ -145,10 +150,29 @@ function rpc(url, opts={}, owner="primary") {
   assert.equal(uploads,1,'retired epoch must not attempt an upload');
   const second=await capture();
   assert.equal(openCount,3);assert.equal(stopCount,3);assert.equal(uploads,2);
+  // The same page has confirmed Camera OFF, but its following GET has not rendered.
+  holdStatus=true;
+  const off=element('camBtn').onclick();
+  await until(()=>releaseStatus!==null);
+  const before=openCount;
+  releaseVideo=null;
+  const blocked=element('browserCamBtn').onclick();
+  await tick();
+  const openedWhileOff=openCount-before;
+  releaseStatus();
+  await off;
+  if(releaseVideo) releaseVideo();
+  await blocked;
+  assert.equal(uploads,2);
+  await element('camBtn').onclick();
+  await capture();
+  assert.equal(uploads,3);
   element('sourceSel').onchange({target:{value:'virtual_desk'}});
   await until(()=>element('sourceSel').value==='virtual_desk');
   assert.match(currentIndicator(),/cam: idle/);
-  process.stdout.write(JSON.stringify({kind:'result',first,second,openCount,stopCount,uploads})+'\n');
+  process.stdout.write(JSON.stringify({
+    kind:'result',first,second,openCount,stopCount,uploads,openedWhileOff
+  })+'\n');
   rl.close();
 })().catch(err=>{console.error(err);process.exitCode=1;rl.close()});
 """
@@ -249,11 +273,10 @@ async def test_actual_ui_webcam_indicator_tracks_one_shot_capture(tmp_path, toke
             if process.returncode is None:
                 process.kill()
                 await process.wait()
-        assert len(captures) == 2
+        assert len(captures) == 3
         assert captures[1]["source_epoch"] > captures[0]["source_epoch"]
-        assert len(permission_changes) == 2
-        assert not permission_changes[0]["camera_enabled"]
-        assert permission_changes[1]["camera_enabled"]
+        assert [m["camera_enabled"] for m in permission_changes] == [False, True, False, True]
+        assert captures[2]["source_epoch"] == permission_changes[3]["source_epoch"]
         assert permission_changes[0]["source_epoch"] > captures[0]["source_epoch"]
         assert all(m["source"] == "webcam" for m in permission_changes)
         assert all(m["latest_frame_source"] is None for m in permission_changes)
@@ -271,3 +294,4 @@ async def test_actual_ui_webcam_indicator_tracks_one_shot_capture(tmp_path, toke
         for cycle in ("first", "second"):
             assert "cam: capturing" in result[cycle]["whileLive"], result
             assert "cam: idle" in result[cycle]["afterClose"], result
+        assert result["openedWhileOff"] == 0, result

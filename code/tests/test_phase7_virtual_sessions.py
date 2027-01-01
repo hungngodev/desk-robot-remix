@@ -297,6 +297,111 @@ async def test_s01_bootstrap_restart_single_pet_and_motion_off(tmp_path, monkeyp
         assert list(rt2.coordinator.heads.keys()) == ["robot-01"]
 
 
+async def test_s01_motion_resets_when_missing_services_recover(
+    tmp_path, monkeypatch, mock_http_network,
+):
+    from desk_robot.config import load_settings
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    auth = {"Authorization": f"Bearer {token}"}
+    rid = "robot-01"
+    api, ui = f"/v1/pet/{rid}", f"/ui/api/pet/{rid}"
+    character = "Curious about paper puzzles."
+
+    async def boot(event):
+        online = event == "recovered"
+        settings = load_settings(
+            ROOT / "code/config/virtual-pet.toml",
+            overrides={
+                "memory_dir": tmp_path / "memory", "trials_file": tmp_path / "trials.csv",
+                "pet_autostart_enabled": False,
+            },
+        )
+        speaker = SimulatedSpeaker(confirm_playback=True)
+        calls = []
+
+        def model(request):
+            assert request.url.host == "127.0.0.1" and request.url.port == 11434
+            calls.append((request.method, request.url.path))
+            if request.url.path == "/api/status":
+                assert request.method == "GET" and not request.content
+                return httpx.Response(200, json={"cloud": {"disabled": True}})
+            if request.url.path == "/api/tags":
+                name = settings.model_name if online else "other-model"
+                return httpx.Response(200, json={"models": [{"name": name}]})
+            body = json.loads(request.content)
+            assert body["model"] == settings.model_name == "qwen3:8b"
+            prompt, = (m["content"] for m in body["messages"] if m["role"] == "system")
+            if event == "initial":
+                assert "Mèo" not in prompt and "concise answers" not in prompt
+            else:
+                assert "Mèo" in prompt and character in prompt and "concise answers" in prompt
+                assert json.loads(body["messages"][1]["content"])["robot_id"] == rid
+            if not online:
+                return httpx.Response(404, json={"error": "Selected model missing"})
+            reply = {"action": "speak", "text": "Back online."}
+            return httpx.Response(200, json={"message": {"content": json.dumps(reply)}})
+
+        async with mock_http_network(model):
+            rt = await Runtime.create(settings, speaker=speaker)
+            assert isinstance(rt.conversation.chat, OllamaChat)
+            assert rt.conversation.chat.client is rt.client
+            async with _open_app(create_app(settings, runtime=rt)) as (_, client):
+                page = (await client.get("/ui")).raise_for_status()
+                csrf = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui(page.text)}
+                state = (await client.get(ui + "/state")).raise_for_status().json()
+                assert not state["motion_enabled"] and not settings.robot(rid).motion_enabled
+                route = f"/v1/robots/{rid}/aux"
+                if online:
+                    healthy = (await client.get(route, headers=auth)).raise_for_status().json()
+                    assert healthy["climate"]["valid"] is True
+                monkeypatch.setattr(rt.coordinator.heads[rid], "aux_status", None)
+                missing = (await client.get(route, headers=auth)).raise_for_status().json()
+                assert missing["available"] is False
+                assert await rt.conversation.chat.local_model_available() is online
+                turn = await client.post(api + "/turn", headers=auth, json={
+                    "event_id": event, "text": "Hello!",
+                })
+                assert calls == [
+                    ("GET", "/api/tags"), ("GET", "/api/status"), ("POST", "/api/chat"),
+                ]
+                if online:
+                    assert turn.raise_for_status().json()["text"] == "Back online."
+                    assert speaker.spoken == [(rid, "Back online.")]
+                    receipt = speaker.last_playback_receipt_for(rid)
+                    assert receipt.status == "completed" and receipt.confirmed
+                else:
+                    assert turn.status_code == 503 and not speaker.spoken
+                    assert speaker.last_playback_receipt_for(rid) is None
+                    assert turn.json() == {"detail": "Model backend unavailable"}
+                if event == "initial":
+                    saved = await client.post(api + "/behavior", headers=auth, json={
+                        "expected_revision": 0, "name": "Mèo", "character": character,
+                        "preferences": ["concise answers"],
+                    })
+                    saved.raise_for_status()
+                    grant = await client.post(ui + "/permissions", headers=csrf,
+                                              json={"motion_enabled": True})
+                    assert grant.raise_for_status().json()["motion_enabled"]
+                    assert settings.robot(rid).motion_enabled
+                profile = (await client.get(api + "/profile", headers=auth)).raise_for_status()
+                stored = profile.json()
+                assert stored["robot_id"] == rid and stored["character"] == character
+                assert stored["preferences"] == ["concise answers"]
+                pets = (await client.get("/v1/pets", headers=auth)).raise_for_status()
+                pet, = pets.json()["pets"]
+                assert (pet["name"], pet["revision"], pet["preferences_count"]) == ("Mèo", 1, 1)
+                assert not rt.coordinator.jobs and not rt.coordinator.has_motion_authority(rid)
+                world = rt.coordinator.heads[rid].world
+                assert not world.armed and not any(world.motor)
+            assert rt.client.is_closed
+
+    await boot("initial")
+    await boot("still-offline")
+    await boot("recovered")
+
+
 # --- S02: Conversation barge-in correction & stale lookup discard ---
 
 
@@ -1697,6 +1802,71 @@ async def test_s12_dock_verification_and_stopped_observation(tmp_path, monkeypat
 # --- S13: Optional sensor fault isolation & reconnect recovery ---
 
 
+async def test_optional_climate_zero_is_not_an_unavailable_reading(tmp_path, monkeypatch):
+    token, _ = _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    receipts = []
+
+    def model(request):
+        context = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        if not context.get("tool_results"):
+            return httpx.Response(200, json={"message": {"content": "", "tool_calls": [{
+                "id": "climate",
+                "function": {"name": "inspect", "arguments": {"target": "aux_status"}},
+            }]}})
+        receipt, = context["tool_results"]
+        receipts.append(receipt)
+        return httpx.Response(200, json={"message": {"content": '{"action":"silence"}'}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as local:
+        runtime = await Runtime.create(
+            settings, chat=OllamaChat(settings, local), speaker=SimulatedSpeaker(),
+        )
+        async with _open_app(create_app(settings, runtime=runtime)) as (rt, client):
+            await client.get("/ui")
+            head = rt.coordinator.heads["robot-01"]
+            read = head.aux_status
+            headers = {"Authorization": f"Bearer {token}"}
+
+            async def sample():
+                packet = await read()
+                climate = packet["climate"]
+                climate["temp_centi"] = 0
+                if case == "no-clock":
+                    del climate["age_ms"]
+                if case == "stale":
+                    climate.update(valid=False, age_ms=1000)
+                return packet
+
+            for case in ("zero", "no-clock", "stale", "absent", "recovered"):
+                monkeypatch.setattr(head, "aux_status", None if case == "absent" else sample)
+                raw = await client.get("/v1/robots/robot-01/aux", headers=headers)
+                assert raw.status_code == 200
+                state = await client.get("/ui/api/pet/robot-01/state")
+                assert state.status_code == 200 and not state.json()["motion_enabled"]
+                response = await client.post("/v1/pet/robot-01/turn", headers=headers, json={
+                    "event_id": case, "text": "What is the temperature?",
+                })
+                assert response.status_code == 200
+                receipt, = response.json()["tool_results"]
+                seen = receipts.pop()
+                assert not receipts and seen["name"] == receipt["name"] == "inspect"
+                assert seen["ok"] == receipt["ok"] and seen["data"] == receipt["data"]
+                if case == "absent":
+                    assert raw.json()["available"] is False
+                    assert not receipt["ok"] and not receipt["data"]
+                    continue
+                assert raw.json()["climate"]["temp_centi"] == 0
+                assert receipt["ok"]
+                values = receipt["data"]["data"]
+                assert "proximity" in values
+                if case in ("zero", "recovered"):
+                    assert values["sht41"] == {"temp_centi": 0, "rh_centi": 4400}
+                else:
+                    assert "sht41" not in values
+
+
 async def test_s13_optional_input_fault_isolation_and_reconnect():
     world = VirtualDeskWorld()
     head = VirtualDeskHead("robot-01", world)
@@ -2676,3 +2846,105 @@ async def test_change_virtual_body_retires_pose_turn_audio_and_motion(tmp_path, 
         assert rt.virtual_media.status(rid)["mic_epoch"] > old_mic
         assert not rt.pet._camera_generation_current(rid, old_epoch)
         assert rt.memory.get_project(rid, project.id) is not None
+
+
+@pytest.mark.parametrize("change", ["reset", "swap_body"])
+async def test_fresh_fuel_after_desk_change(tmp_path, monkeypatch, change):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    cfg = _make_settings(tmp_path)
+    cfg.pet_autostart_enabled = False
+    rt = Runtime(cfg, chat=SimulatedChat(), speaker=SimulatedSpeaker())
+    rid = cfg.robots[0].id
+    async with _open_app(create_app(cfg, runtime=rt)) as (_, client):
+        csrf = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui((await client.get("/ui")).text)}
+
+        async def sample(elapsed_ms):
+            head = rt.coordinator.heads[rid]
+            head._clock = None
+            head.world.step(elapsed_ms)
+            response = await client.get(
+                f"/v1/robots/{rid}/aux", headers={"Authorization": f"Bearer {token}"},
+            )
+            raw = response.raise_for_status().json()
+            power = raw["power"]
+            assert power["fuel_valid"] and power["fuel_age_ms"] < 500
+            return raw["force"]["boot_id"], power["fuel_seq"]
+
+        before = await sample(1000)
+        assert before[1] >= 5
+        initial = await rt.pet._proactive_tool_receipt(rid, "aux_status")
+        assert "fuel_gauge" in initial["data"]
+        response = await client.post(
+            f"/ui/api/pet/{rid}/desk/action", headers=csrf, json={"action": change},
+        )
+        response.raise_for_status()
+        # Allow a new conversion even if a scene-only reset keeps the clock.
+        after = await sample(250)
+        assert (before[0] == after[0]) == (change == "reset")
+        fresh = await rt.pet._proactive_tool_receipt(rid, "aux_status")
+        assert "fuel_gauge" in fresh["data"], (before, after, sorted(fresh["data"]))
+
+
+@pytest.mark.parametrize("change", ["undock", "reset"])
+async def test_three_new_clear_samples_after_desk_change(tmp_path, monkeypatch, change):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    cfg = _make_settings(tmp_path)
+    cfg.pet_autostart_enabled = False
+    rid = cfg.robots[0].id
+    auth = {"Authorization": f"Bearer {token}"}
+    async with _open_app(create_app(cfg)) as (rt, client):
+        csrf = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui((await client.get("/ui")).text)}
+        head = rt.coordinator.heads[rid]
+        head._clock = None
+        state = rt.pet.states[rid]
+        generation = state.generation
+
+        async def action(**payload):
+            response = await client.post(
+                f"/ui/api/pet/{rid}/desk/action", headers=csrf, json=payload,
+            )
+            response.raise_for_status()
+
+        async def observe(ms):
+            assert state.enabled and state.generation == generation and rt.pet.heads[rid] is head
+            head.world.step(ms)
+            sample = await head.aux_status()
+            assert sample["dock"]["valid"] and sample["dock"]["age_ms"] < 500
+            await rt.pet._observe_aux(rid, generation, sample, source_head=head)
+            status = (await client.get(f"/v1/pet/{rid}", headers=auth)).raise_for_status().json()
+            assert not status["charging_verified"] and not cfg.robot(rid).motion_enabled
+            return sample, status
+
+        # Drive the production observer directly, without a concurrent polling loop.
+        state.enabled = True
+        try:
+            await action(
+                action="set_dock_state", seated=True, contact=True, charging_current_ma=450,
+            )
+            seated, initial = await observe(10_000)
+            assert seated["dock"]["seq"] > 31
+            assert initial["dock_seated"] and initial["dock_motion_inhibited"]
+            assert rt.coordinator.dock_inhibited(rid)
+            if change == "reset":
+                await action(action="reset")
+            else:
+                await action(
+                    action="set_dock_state", seated=False, contact=False, charging_current_ma=0,
+                )
+
+            readings = []
+            for _ in range(3):
+                packet, view = await observe(1000)
+                assert packet["force"]["boot_id"] == seated["force"]["boot_id"]
+                pins = ("left_seated", "right_seated", "input_good", "charge_indicated")
+                assert not any(packet["dock"][p] for p in pins)
+                readings.append((
+                    packet["dock"]["seq"], view["dock_seated"], view["dock_motion_inhibited"],
+                ))
+            trace = seated["dock"]["seq"], readings
+            assert [r[2] for r in readings] == [True, True, False], trace
+            assert all(r[1] is False for r in readings) and not rt.coordinator.dock_inhibited(rid)
+        finally:
+            state.enabled = False
