@@ -278,6 +278,7 @@ def test_pinned_chat_routes_text_chunks_and_structured_tools_separately(monkeypa
     ("current", ["abort", "intent", "stt", "hello"]),
     ("unified", ["abort", "stt", "PetBrain"]),
     ("legacy", ["abort", "stt", "hello"]),
+    ("legacy_prefetch", ["abort"]),
     ("nonrobot", ["abort", "intent", "stt", "hello"]),
 ])
 async def test_pinned_ordinary_chat_rechecks_owner_at_handoff(
@@ -319,13 +320,19 @@ async def test_pinned_ordinary_chat_rechecks_owner_at_handoff(
         "handle_user_intent": lambda *_: boundary("intent"),
         "send_stt_message": lambda *_: boundary("stt"),
     }
-    if phase in {"legacy", "unified"}:
+    if phase in {"legacy", "unified", "legacy_prefetch"}:
         conn.intent_type = "function_call"
         bridge.unified_turn_configured = lambda: phase == "unified"
         context_reads = []
 
         async def legacy_context(_conn):
             context_reads.append(_conn.device_id)
+            if phase == "legacy_prefetch":
+                assert _conn is conn and bridge.connections["head"] is conn
+                assert bridge.voice_turn_generation["head"] == 4
+                seen.append("prefetch")
+                retire()
+                await asyncio.sleep(0)
 
         bridge.inject_live_context_into_legacy_llm = legacy_context
         bridge.forward_unified_turn = lambda *a, **kw: boundary("PetBrain")
@@ -338,6 +345,12 @@ async def test_pinned_ordinary_chat_rechecks_owner_at_handoff(
         exec(source_function("handle_user_intent"), namespace)
     exec(source_function("startToChat"), namespace)
     await namespace["startToChat"](conn, "hello")
+    if phase == "legacy_prefetch":
+        assert context_reads == ["head"]
+        # A refactor may move prefetch after STT, never dispatch after retirement.
+        assert not queue and seen in ([*expected, "prefetch"], [*expected, "stt", "prefetch"])
+        assert conn.client_abort and conn.sentence_id == "newer"
+        return
     if phase == "worker":
         retire()
     if phase in {"legacy", "unified"} and reconnect:
