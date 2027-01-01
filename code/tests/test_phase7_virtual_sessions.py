@@ -2853,3 +2853,58 @@ async def test_fresh_fuel_after_desk_change(tmp_path, monkeypatch, change):
         assert (before[0] == after[0]) == (change == "reset")
         fresh = await rt.pet._proactive_tool_receipt(rid, "aux_status")
         assert "fuel_gauge" in fresh["data"], (before, after, sorted(fresh["data"]))
+
+
+@pytest.mark.parametrize("change", ["undock", "reset"])
+async def test_three_new_clear_samples_after_desk_change(tmp_path, monkeypatch, change):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    cfg = _make_settings(tmp_path)
+    cfg.pet_autostart_enabled = False
+    rid = cfg.robots[0].id
+    auth = {"Authorization": f"Bearer {token}"}
+    async with _open_app(create_app(cfg)) as (rt, client):
+        csrf = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui((await client.get("/ui")).text)}
+        head = rt.coordinator.heads[rid]
+        head._clock = None
+        state = rt.pet.states[rid]
+        generation = state.generation
+
+        async def action(**payload):
+            response = await client.post(f"/ui/api/pet/{rid}/desk/action", headers=csrf, json=payload)
+            response.raise_for_status()
+
+        async def observe(ms):
+            assert state.enabled and state.generation == generation and rt.pet.heads[rid] is head
+            head.world.step(ms)
+            sample = await head.aux_status()
+            assert sample["dock"]["valid"] and sample["dock"]["age_ms"] < 500
+            await rt.pet._observe_aux(rid, generation, sample, source_head=head)
+            status = (await client.get(f"/v1/pet/{rid}", headers=auth)).raise_for_status().json()
+            assert not status["charging_verified"] and not cfg.robot(rid).motion_enabled
+            return sample, status
+
+        # Drive the production observer directly, without a concurrent polling loop.
+        state.enabled = True
+        try:
+            await action(action="set_dock_state", seated=True, contact=True, charging_current_ma=450)
+            seated, initial = await observe(10_000)
+            assert seated["dock"]["seq"] > 31
+            assert initial["dock_seated"] and initial["dock_motion_inhibited"]
+            assert rt.coordinator.dock_inhibited(rid)
+            if change == "reset":
+                await action(action="reset")
+            else:
+                await action(action="set_dock_state", seated=False, contact=False, charging_current_ma=0)
+
+            readings = []
+            for _ in range(3):
+                packet, view = await observe(1000)
+                assert packet["force"]["boot_id"] == seated["force"]["boot_id"]
+                pins = ("left_seated", "right_seated", "input_good", "charge_indicated")
+                assert not any(packet["dock"][p] for p in pins)
+                readings.append((packet["dock"]["seq"], view["dock_seated"], view["dock_motion_inhibited"]))
+            assert [r[2] for r in readings] == [True, True, False], (seated["dock"]["seq"], readings)
+            assert all(r[1] is False for r in readings) and not rt.coordinator.dock_inhibited(rid)
+        finally:
+            state.enabled = False
