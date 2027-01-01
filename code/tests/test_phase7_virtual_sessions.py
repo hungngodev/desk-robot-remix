@@ -2802,3 +2802,83 @@ async def test_same_query_tracks_selected_pixels(tmp_path, monkeypatch, red_visi
                 assert "blue key" in data["scene_labels"]
                 assert "reason" not in data and not data["boxes"]
             assert response["text"] == speaker.spoken[-1][1] == (yes if red_visible else no)
+
+
+@pytest.mark.parametrize("case", ["desk", "webcam", "proposal"])
+async def test_identical_pixels_do_not_transfer_project_authority(tmp_path, monkeypatch, case):
+    import base64
+
+    from test_project_brain_tool_outcome import _native_project_calls, _project_app
+    from test_project_week import _activity_prompt, _look_call, _measure_activity, _say, _set_scene
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = _make_settings(tmp_path)
+    settings.vision_model = "fixture-vision"
+    rid = "robot-01"
+    api = f"/ui/api/pet/{rid}"
+    desk = case == "desk"
+    caption = "A blue key is visible."
+    images = []
+
+    def model(request):
+        body = json.loads(request.content)
+        if body["model"] == settings.vision_model:
+            encoded, = body["messages"][0]["images"]
+            images.append(base64.b64decode(encoded, validate=True))
+            return _say(json.dumps({
+                "answer": caption, "visually_supported": True, "confidence": 0.9,
+            }))
+        context = _activity_prompt(request)
+        rows = context.get("tool_results", [])
+        if not rows:
+            call = _look_call()
+            call["function"]["arguments"] = {
+                "view": "virtual_desk" if desk else "selected", "focus": "blue key",
+            }
+            return httpx.Response(200, json={"message": {"tool_calls": [call]}})
+        if rows[-1]["name"] == "look":
+            project, = context["active_projects"]
+            edit = {"op": "update_project", "project_id": project["id"]}
+            if case == "proposal":
+                edit["summary"] = rows[-1]["data"]["description"]
+            else:
+                edit["look_call_id"] = rows[-1]["call_id"]
+            return _native_project_calls([edit])
+        return _say('{"action":"silence"}')
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as provider,
+        _project_app(settings, token, provider) as (rt, post, _, _),
+    ):
+        rt.pet.scene.client = provider
+        await _set_scene(post, "red_tape_blue_keys")
+        await post(api + "/permissions", {"camera_enabled": True})
+        meta = await post(api + "/media/source", {"source": "webcam"})
+        pixels = rt.coordinator.heads[rid].world.render_pet_camera()
+        uploaded = await post(api + "/media/frame", {
+            "source": "webcam", "expected_epoch": meta["source_epoch"],
+            "jpeg_base64": base64.b64encode(pixels).decode("ascii"),
+        })
+        assert uploaded["accepted"] and not uploaded["can_locate_on_virtual_desk"]
+        before = rt.memory.create_project(rid, "Desk journal")
+        *_, receipts = await _measure_activity(rt, desk=False)
+        look, write = receipts
+        assert look["ok"] and images == [pixels]
+        assert look["data"]["source"] == ("virtual_desk" if desk else "webcam")
+        assert look["data"]["description"] == caption
+        assert look["data"]["can_locate_on_virtual_desk"] is desk
+        assert not rt.coordinator.jobs and not rt.coordinator.has_motion_authority(rid)
+
+    saved = MemoryStore(settings.memory_dir, [rid]).get_project(rid, before.id)
+    if case == "webcam":
+        assert not write["ok"] and write["project_result"] == "project_observation_unavailable"
+        assert saved == before
+    else:
+        assert write["ok"] and saved.revision == before.revision + 1
+        assert bool(write["data"].get("observation_recorded")) is desk
+        if desk:
+            assert saved.observed_label == "blue key" and saved.observation_source == "virtual_desk"
+        else:
+            assert saved.summary == caption and saved.observation_event_id is None
+            assert saved.observed_label is None and saved.observed_at is None
