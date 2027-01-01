@@ -6308,7 +6308,7 @@ async def test_stream_during_spoken_visual_question(monkeypatch, scene):
 
     def prepare(data):
         result = _prepare(data)
-        decoded.append(stamp)
+        decoded.append((stamp, result[1]))
         return result
 
     monkeypatch.setattr(multimodal, "_prepare", prepare)
@@ -6344,12 +6344,32 @@ async def test_stream_during_spoken_visual_question(monkeypatch, scene):
         stats = visual.status(rid)["software_timings"]
         changed = scene in ("occlusion", "change")
         assert stats["stream_frames_received"] == len(decoded) == 5
-        assert stats["stream_frames_selected"] == (5 if changed else 4), scene
-        assert stats["stream_frames_skipped"] == (0 if changed else 1)
+        assert [t for t, _ in decoded] == [100, 100.5, 101, 101.5, 102]
         assert not vision.calls and not head.captures
         answer = await visual.look(rid, "What changed?")
         assert len(vision.calls) == 1 and not head.captures
         frames = vision.calls[0][1]
+        if scene == "flicker":
+            before, bright, restored = (gray for _, gray in decoded[-3:])
+            assert before == restored
+            with Image.open(BytesIO(base)) as source:
+                control = BytesIO()
+                source.save(control, "JPEG", quality=95)
+            recoded = _prepare(control.getvalue())[1]
+            shifted = bytes(min(v + 20, 255) for v in before)
+            diagnostics = {}
+            for name, sample in (("recoded", recoded), ("shifted", shifted), ("actual", bright)):
+                forward = multimodal.propose_keyframe(before, sample).fraction
+                reverse = multimodal.propose_keyframe(sample, before).fraction
+                diagnostics[name] = (forward, reverse)
+            diagnostics["ring"] = [
+                (f.received_at, f.motion_fraction) for f in visual.hub.frames[rid]
+            ]
+            diagnostics["stub"] = (len(frames), answer["oldest_frame_age_ms"])
+        assert stats["stream_frames_selected"] == (5 if changed else 4), (
+            str(diagnostics) if scene == "flicker" else scene
+        )
+        assert stats["stream_frames_skipped"] == (0 if changed else 1)
         assert len(frames) == answer["frames_used"] == (3 if scene == "occlusion" else 2)
         assert answer["latest_frame_age_ms"] == 0
         assert answer["oldest_frame_age_ms"] == (1000 if changed else 1500)
