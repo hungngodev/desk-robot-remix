@@ -137,6 +137,52 @@ async def test_honest_desk_vision_red_tape_blue_keys_occlusion_and_spectator():
     assert await vis.detect(await h.snapshot(), "red keys") == []
 
 
+@pytest.mark.parametrize("change", ["reference", "dim", "partial", "hidden"])
+async def test_partial_key_cannot_ground_a_nonexistent_block(change):
+    from io import BytesIO
+
+    from desk_robot.virtual_desk import ground_desk_view
+    from desk_robot.virtual_media import VirtualMediaHub
+    from PIL import Image
+
+    world = VirtualDeskWorld()
+    world.reset("default")
+    visible = Image.open(BytesIO(world.render_pet_camera())).convert("RGB")
+    world.set_occluded("red keys", True)
+    hidden = Image.open(BytesIO(world.render_pet_camera())).convert("RGB")
+    if change == "partial":
+        box = (140, 110, 162, 128)
+        visible.paste(hidden.crop(box), box)
+    elif change == "hidden":
+        visible = hidden
+    elif change == "dim":
+        visible = visible.point(lambda x: round(x * 0.9))
+
+    data = BytesIO()
+    visible.save(data, "JPEG", quality=95)
+    hub = VirtualMediaHub(["robot-01"])
+    frame = hub.record_desk_view("robot-01", data.getvalue(), hub.desk_epoch("robot-01"))
+    assert frame.source == "virtual_desk" and frame.jpeg_bytes == data.getvalue()
+    with Image.open(BytesIO(frame.jpeg_bytes)) as pixels:
+        for x, present in ((154, change in {"reference", "dim"}), (166, change != "hidden")):
+            red, green, blue = pixels.getpixel((x, 119))
+            assert (red - max(green, blue) > 100) == present
+        red, green, blue = pixels.getpixel((115, 119))
+        assert blue - max(red, green) > 100
+
+    vision = HonestDeskVision()
+    survey, _ = await ground_desk_view(vision, frame, "")
+    assert "blue key" in survey["visible_matches"]
+    unsupported, match = await ground_desk_view(vision, frame, "spoon")
+    assert unsupported["reason"] == "unsupported_label" and match is None
+    key, subject = await ground_desk_view(vision, frame, "red key")
+    if change != "partial":
+        assert key["detected"] is (change != "hidden")
+        assert subject == (None if change == "hidden" else "red key")
+    block, evidence = await ground_desk_view(vision, frame, "red block")
+    assert evidence is None and not block["detected"], (survey, block, evidence)
+
+
 async def test_same_color_neighbors_with_a_closed_ring_stay_distinct():
     world = VirtualDeskWorld()
     world.move_object("red keys", 510, 280)
