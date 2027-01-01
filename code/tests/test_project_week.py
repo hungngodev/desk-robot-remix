@@ -683,6 +683,8 @@ async def test_idle_look_supports_only_its_observed_object(
     ([["look"]], "The red mug is visible.", False),
     ([["look"]], "I see a blue block.", False),
     ([["look"]], "A blue key is visible.", True),
+    pytest.param([["look"]], "I saw a blue key just now.", True, id="just-seen"),
+    pytest.param([["look"]], "I saw a blue key yesterday.", False, id="invented-yesterday"),
     ([["look"]], "Is a blue block visible?", True),
     ([["look"]], "My next idea is on hold.", True),
     ([["look"]], "The game is on the calendar.", True),
@@ -739,6 +741,8 @@ async def test_desk_claims_are_independent_of_tool_batching(
     async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as provider:
         async with _project_app(settings, token, provider) as (rt, post, ask, _):
             await _set_scene(post, "red_tape_blue_keys")
+            if claim.startswith("I saw a blue key"):
+                assert rt.memory.count(_ROBOT) == 0 and not rt.memory.list_projects(_ROBOT)
             head = rt.coordinator.heads[_ROBOT]
             snapshot = head.snapshot
 
@@ -759,14 +763,15 @@ async def test_desk_claims_are_independent_of_tool_batching(
 
 
 @pytest.mark.parametrize("backend", ["desk", "mujoco"])
-@pytest.mark.parametrize(("scene", "hide", "expected"), [
-    ("default", ("blue keys",), "red key"),
-    ("red_tape_blue_keys", (), "blue key"),
-    ("default", (), None),
-    ("red_tape_blue_keys", ("blue keys",), None),
+@pytest.mark.parametrize(("scene", "hide", "expected", "report_past"), [
+    ("default", ("blue keys",), "red key", False),
+    ("red_tape_blue_keys", (), "blue key", False),
+    ("default", (), None, False),
+    ("red_tape_blue_keys", ("blue keys",), None, False),
+    pytest.param("red_tape_blue_keys", (), "blue key", True, id="supported-yesterday"),
 ])
 async def test_game_uses_only_a_unique_past_sighting_after_restart(
-    tmp_path, monkeypatch, backend, scene, hide, expected,
+    tmp_path, monkeypatch, backend, scene, hide, expected, report_past,
 ):
     if backend == "mujoco":
         pytest.importorskip("mujoco")
@@ -787,6 +792,8 @@ async def test_game_uses_only_a_unique_past_sighting_after_restart(
             directed.append(messages)
             if len(directed) == 1:
                 return httpx.Response(200, json={"message": {"tool_calls": [_look_call()]}})
+            if report_past:
+                return _say('{"action":"speak","text":"I saw a blue key yesterday."}')
             return _say('{"action":"silence"}')
         context = _activity_prompt(request)
         if results := context.get("tool_results"):
@@ -845,7 +852,9 @@ async def test_game_uses_only_a_unique_past_sighting_after_restart(
                         [(_ROBOT, words[expected])] if expected else []
                     )
                     await _set_scene(post, hide=("red keys", "blue keys"))
-                    await ask("game-history", "Which keys did we see yesterday? Check again now.")
+                    answer = await ask(
+                        "game-history", "Which keys did we see yesterday? Check again now.",
+                    )
                     first_prompt, second_prompt = directed
                     for messages in (first_prompt, second_prompt):
                         prior, = json.loads(messages[1]["content"])["active_projects"]
@@ -861,6 +870,9 @@ async def test_game_uses_only_a_unique_past_sighting_after_restart(
                     assert second_prompt[-1]["role"] == "tool"
                     assert "No matching items in view" in second_prompt[-1]["content"]
                     assert await projects() == [saved]
+                    if report_past:
+                        assert answer["text"] == "I saw a blue key yesterday."
+                        assert rt.conversation.speaker.spoken[-1] == (_ROBOT, answer["text"])
 
 
 @pytest.mark.parametrize("question", [None, "What can you see right now?"])
