@@ -619,3 +619,53 @@ async def test_location_support_across_query_wording(
         if label == "literal":
             assert ranks["candidates"][1] and ranks["receipt"][1], ranks
             assert ranks["voice-short"][1], ranks
+
+
+async def test_completed_group_edit_keeps_unrelated_dialogue(fleet, tokens):
+    from types import SimpleNamespace
+
+    from desk_robot.simulator import SimulatedSpeaker
+
+    fleet.robots = fleet.robots[:3]
+    _local_settings(fleet)
+    fleet.pet_autostart_enabled = False
+    fleet.fleet_text_sharing_enabled = True
+    a, b, c = (robot.id for robot in fleet.robots)
+    auth = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    marker = "I prefer cobalt paper."
+    question, answer = "What shall we fold?", "A paper boat."
+
+    async def reply(history):
+        assert marker in str(history)
+        if any(marker in row["content"] and f"Source robot: {a};" in row["content"]
+               for row in history):
+            return "Then we can use cobalt for the sail."
+        return marker
+
+    async with AsyncExitStack() as stack:
+        rt, client = await _open_runtime(stack, fleet)
+        agent = rt.conversation
+        agent.chat = SimpleNamespace(reply=reply)
+        agent.speaker = SimulatedSpeaker(confirm_playback=True)
+        rt.memory.set_core_fact(a, "private_preference", marker)
+        await agent.run([a, b], "Discuss paper choices", 2)
+        assert agent.active is None and marker in str(agent.histories[b])
+        assert agent.speaker.spoken == [(a, marker), (b, "Then we can use cobalt for the sail.")]
+
+        # Group start replaces history. Establish C's independent pair only afterwards.
+        first, _ = await _turn(client, rt, auth, c, "fold", text=question, answer=answer)
+        assert first.raise_for_status().json()["text"] == answer
+        assert agent.speaker.spoken[-1] == (c, answer)
+        assert agent.speaker.last_playback_receipt_for(c).confirmed
+        prior = [{"role": "user", "content": question}, {"role": "assistant", "content": answer}]
+        assert agent.histories[c] == prior and set(agent.histories) == {a, b, c}
+
+        edit = await client.put(
+            f"/v1/pet/{a}/core-memory/private_preference", headers=auth,
+            json={"value": "I prefer green paper."},
+        )
+        assert edit.raise_for_status().json()["changed"]
+        assert not agent.histories.get(a) and not agent.histories.get(b)
+        fresh, prompts = await _turn(client, rt, auth, c, "fold-next", text="How do we start?")
+        fresh.raise_for_status()
+        assert prompts[0].get("prior_dialogue") == prior
