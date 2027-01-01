@@ -2916,6 +2916,46 @@ async def test_equal_revision_history_forks(tmp_path, monkeypatch, capsys):
         same = json.dumps(requests["miss"]) == json.dumps(requests["untried"])
         print("A1 miss vs untried, same request:", same)
 
+    # Can a second request recover what the first prompt omitted?
+    token, _ = _set_env_tokens(monkeypatch)
+    recalled = {}
+    roots = {name: tmp_path / str(i) for i, name in enumerate(requests)}
+    _copy_store(_make_settings(roots["untried"]), tmp_path / "control")
+    for branch in ("miss", "untried", "control"):
+        bodies = []
+
+        def planner(request):
+            bodies.append(json.loads(request.content))
+            if len(bodies) == 1:
+                return httpx.Response(200, json={"message": {"tool_calls": [{
+                    "id": "history", "function": {"name": "recall", "arguments": {
+                        "op": "search", "scope": "memory", "query": "blue key",
+                    }},
+                }]}})
+            return _say('{"action":"silence"}')
+
+        root = roots.get(branch, tmp_path / "control")
+        async with _authorized_project_session(root, token, planner) as (rt, _, _, projects):
+            before, = await projects()
+            assert before["revision"] == 2
+            if branch == "control":
+                assert rt.memory.remember(
+                    _ROBOT, "positive", "I put the blue key in the tray.", kind="heard_human",
+                    source_robot=_ROBOT, witnessed=True,
+                )
+            await _opportunity(rt)
+            assert len(bodies) == 2 and not rt.conversation.speaker.spoken
+            assert await projects() == [before]
+            result, = json.loads(bodies[1]["messages"][1]["content"])["tool_results"]
+            assert result["name"] == "recall" and result["ok"]
+            episodes = result["data"]["memory_recall"]["episodes"]
+            if branch == "control":
+                assert any(row["event_id"] == "positive" for row in episodes)
+            recalled[branch] = bodies[1], len(episodes)
+    with capsys.disabled():
+        print("A1 Recall miss/untried:", recalled["miss"][1], recalled["untried"][1],
+              "same request:", recalled["miss"][0] == recalled["untried"][0])
+
 
 @pytest.mark.parametrize("unavailable", [False, True])
 async def test_first_project_outcome_includes_sibling_recall(tmp_path, monkeypatch, unavailable):
