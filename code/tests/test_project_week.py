@@ -1956,7 +1956,7 @@ def _same_target(focus, label):
 
 
 def _first_search(reply, offered, labels):
-    from desk_robot.speech_adapters import _private_response
+    from desk_robot.speech_adapters import _private_response, _project_finish
 
     result = {"first_choice": "invalid", "target": None}
     kind = _response_kind(reply)
@@ -1973,6 +1973,9 @@ def _first_search(reply, offered, labels):
         calls = OllamaChat._parse_native_tool_calls(raw, offered, 0)
         if not calls:
             return dict(result, first_choice=kind)
+        if any("on_success" in call.arguments for call in calls):
+            if _project_finish(calls, 0).action != "tool":
+                return result
         if len(calls) != 1:
             return dict(result, first_choice="batch")
         call, = calls
@@ -2862,6 +2865,23 @@ def test_history_search_checks_native_silence(args, expected):
     call = {"function": {"name": "stay_silent", "arguments": args}}
     choice = _first_search({"tool_calls": [call]}, ["stay_silent"], {})
     assert choice == {"first_choice": expected, "target": None}
+
+
+@pytest.mark.parametrize("encode", [False, True])
+def test_history_search_conditional_finish_requires_one_project_call(encode):
+    def proposal(op):
+        field = "summary" if op == "save" else "title"
+        args = {"op": op, field: "Shadows", "on_success": {"action": "silence"}}
+        return {"function": {"name": "idea", "arguments": json.dumps(args) if encode else args}}
+
+    project = proposal("promote_project")
+    for calls, expected in (
+        ([project], "idea"),
+        ([proposal("save")], "invalid"),
+        ([project, _look_call()], "invalid"),
+    ):
+        choice = _first_search({"tool_calls": calls}, ["idea", "look"], {})
+        assert choice == {"first_choice": expected, "target": None}
 
 
 @pytest.mark.parametrize("content", [123, [], {"action": "silence"}])
