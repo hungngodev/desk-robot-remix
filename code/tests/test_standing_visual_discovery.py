@@ -191,3 +191,57 @@ async def test_explicit_virtual_target_uses_virtual_evidence(tmp_path):
         ) is not None
     finally:
         await pet.close()
+
+
+@pytest.mark.parametrize("remove", ["none", "demo", "seen"])
+async def test_identical_key_descriptions_keep_separate_authority(tmp_path, remove):
+    cfg, memory, _, speaker, _, pet = _make_pet(tmp_path)
+    text = "Red keys on the mat"
+    robots = list(pet.heads)
+    try:
+        item = memory.create_standing_intent(RID, "visual", "red keys", MESSAGE)
+        assert memory.remember(
+            RID, "story", "Red keys on the shelf", kind="fictional_dream",
+            source_robot=RID, witnessed=True,
+        )
+        assert [row.event_id for row in memory.search(RID, "shelf")] == ["story"]
+        assert memory.correct_episode(RID, "story", text)
+        demo, *_ = await compare_and_store(pet, text, "demonstration", "Red keys")
+        seen, *_ = await compare_and_store(pet, text, "discovery", "Red keys")
+        assert not demo.matched_intents and seen.matched_intents == (item,)
+        ids = {"demo": demo.event_id, "seen": seen.event_id, "story": "story"}
+        assert len(set(ids.values())) == 3
+        assert {row.event_id for row in memory.search(RID, "red keys")} == set(ids.values())
+        if remove != "none":
+            assert memory.forget_episode(RID, ids[remove])
+        keep = {eid for name, eid in ids.items() if name != remove}
+
+        def check_sources(db):
+            assert not db.search(RID, "shelf")
+            rows = db.search(RID, "red keys")
+            assert {row.event_id for row in rows} == keep
+            assert all(row.summary == text for row in rows)
+            assert db.witnessed_episode_revision(RID, "story") is None
+            for name, eid in ids.items():
+                camera = name not in ("story", remove)
+                assert (db.get_camera_provenance(RID, eid) is not None) == camera
+                if camera:
+                    assert db.witnessed_episode_revision(RID, eid) == (text, 0)
+
+        check_sources(memory)
+    finally:
+        await pet.close()
+
+    reopened = MemoryStore(cfg.memory_dir, robots)
+    check_sources(reopened)
+    for source in (("story", text), (demo.event_id, text), (seen.event_id, "Red keys elsewhere")):
+        assert reopened.claim_standing_intent(item, "denied", source=source) is None
+        assert reopened.get_standing_intent(item.id) == item
+    claim = reopened.claim_standing_intent(item, "found", source=(seen.event_id, text))
+    if remove == "seen":
+        assert claim is None and reopened.get_standing_intent(item.id) == item
+    else:
+        assert claim and claim.state == "claimed" and claim.revision == item.revision + 1
+        assert claim.delivery_count == 0 and claim.attempt_id == "found"
+        assert reopened.get_standing_intent(item.id) == claim
+    assert not speaker.spoken
