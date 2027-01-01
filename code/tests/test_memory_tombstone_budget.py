@@ -1,12 +1,16 @@
 """Bounded persistent deletion fences must never resurrect private facts."""
 
+import asyncio
 import sqlite3
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from threading import Event
 
 import desk_robot.memory as memory_module
+import httpx
 import pytest
+from desk_robot.api import create_app
 from desk_robot.memory import (
     EpisodeMemoryMutationSuperseded,
     MemoryStore,
@@ -458,3 +462,63 @@ def test_legacy_oversized_episode_mutation_ledger_seals_on_reopen(tmp_path, monk
         assert db.execute("SELECT COUNT(*) FROM episode_mutations").fetchone() == (4,)
     with pytest.raises(MemoryWriteSealed):
         remember(reopened, pet, "new")
+
+
+@pytest.mark.parametrize("target", ["queued", "book"])
+async def test_forget_before_admitted_episode_runs(settings, tokens, target):
+    settings.pet_autostart_enabled = False
+    rid = settings.robots[0].id
+    auth = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
+    entered, release = Event(), Event()
+    inserted = []
+
+    def initialize():
+        entered.set()
+        assert release.wait(5), "Optional write was not released"
+
+    app = create_app(settings)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://testserver", trust_env=False,
+        ) as client,
+    ):
+        rt = app.state.runtime
+        db, writer = rt.memory, rt.memory_admission
+        assert remember(db, rid, "book")
+        journal = db.create_project(rid, "Independent journal")
+        paused = db.update_project(rid, journal.id, journal.revision, state="paused")
+        reminder = db.create_standing_intent(rid, "observation", "notebook", "Check notebook")
+        outcome = db.record_outcome(
+            rid, cue="synthetic", chosen_action="silence", outcome="model_chose_silence", now=100,
+        )
+        writer._optional_executor.shutdown(wait=True)
+        writer._optional_executor = ThreadPoolExecutor(max_workers=1, initializer=initialize)
+        task = asyncio.create_task(writer.submit_optional(
+            request_id="queued", robot_id=rid, source="body", kind="touch_tap",
+            consent_epoch=0, observed_at=time.monotonic(), coalescable=False,
+            write=lambda: inserted.append(remember(db, rid, "queued")),
+        ))
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            assert writer.metrics()["pending_count"] == 1 and not inserted
+            response = await client.delete(f"/v1/pet/{rid}/memories/{target}", headers=auth)
+            assert response.raise_for_status().json()["removed"] is (target == "book")
+            assert db.event_replay_fenced(rid, target) and not inserted
+            assert db.prune_old_outcomes(rid, now=604900) == 0
+            release.set()
+            receipt = await asyncio.wait_for(task, 3)
+            # Completing the callback alone is not proof of a successful insert.
+            assert receipt.committed and inserted == [target == "book"]
+            assert db.prune_old_outcomes(rid, now=604901) == 1
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+    fresh = MemoryStore(settings.memory_dir, [robot.id for robot in settings.robots])
+    assert fresh.event_replay_fenced(rid, target)
+    assert fresh.get_episode(rid, target) is None
+    assert fresh.get_episode(rid, "book" if target == "queued" else "queued") is not None
+    assert fresh.get_project(rid, journal.id) == paused
+    assert fresh.get_standing_intent(reminder.id) == reminder
+    assert fresh.get_outcome(rid, outcome.id, now=100) is None
