@@ -2136,3 +2136,69 @@ async def test_mac_last_sighting_reaches_recall(tmp_path, monkeypatch, capsys, q
         assert any(r["event_id"] == "past-bike" and r["summary"] == summary for r in episodes)
         assert rt.conversation.speaker.last_playback_confirmed_for(rid) and clips.empty()
         assert not rt.coordinator.has_motion_authority(rid)
+
+
+
+@pytest.mark.parametrize("case", ["idle", "roaming", "explicit-stop"])
+async def test_spoken_quiet_survives_its_own_roaming_stop(tmp_path, monkeypatch, case):
+    async with _mac_menu(tmp_path, monkeypatch, initial=True) as (rt, client, voice, sent):
+        roaming = case != "idle"
+        rid = voice.rid
+        coord = rt.coordinator
+        world = coord.heads[rid].world
+        await rt.apply_owner_permissions(rid, camera_enabled=True, motion_enabled=True)
+        await _menu_ack(voice, True)
+        epoch = voice.media.status(rid)["mic_epoch"]
+        decide = AsyncMock(side_effect=AssertionError("Quiet requires no inference"))
+        monkeypatch.setattr(rt.conversation.chat, "decide", decide)
+        entered, release = asyncio.Event(), asyncio.Event()
+        health = coord._health_for_job
+
+        async def hold(job, *, require_front_clearance=False):
+            result = await health(job, require_front_clearance=require_front_clearance)
+            if require_front_clearance:
+                entered.set()
+                await release.wait()
+            return result
+
+        monkeypatch.setattr(coord, "_health_for_job", hold)
+        try:
+            if roaming:
+                await coord.operator_arm(rid)
+                job = coord.explore(rid)
+                await asyncio.wait_for(entered.wait(), 3)
+                assert job.state == "running" and world.armed and not any(world.motor)
+            assert not rt.conversation.timed_quiet_active(rid)
+            await voice.event(dict(event="onset", epoch=epoch, phrase=1, text="Be quiet"))
+            phrase, reserved = voice.pending
+            _, stopped = await asyncio.wait_for(asyncio.shield(voice.preemption), 4)
+            assert stopped == ((rid,) if roaming else ())
+            if roaming:
+                assert job._terminal_stop == "acknowledged"
+                assert coord.tasks[job.id].done() and not coord.has_motion_authority(rid)
+                assert not world.armed and not any(world.motor)
+            assert voice.pending and voice.pending[0] == 1
+            if case == "explicit-stop":
+                prior = rt.pet.turn_states[rid].generation
+                (await client.post(f"/v1/robots/{rid}/stop")).raise_for_status()
+                assert rt.pet.turn_states[rid].generation > prior
+                assert voice.media.status(rid)["mic_epoch"] == epoch
+            await voice.event(dict(
+                event="words", epoch=epoch, phrase=phrase, text="Be quiet for five minutes.",
+            ))
+            if voice.turn is not None:
+                await asyncio.wait_for(voice.turn, 3)
+            decide.assert_not_awaited()
+            assert not any(cmd["op"] == "play" for cmd in sent)
+            path = rt.settings.memory_dir / "timed_quiet.json"
+            if case == "explicit-stop":
+                assert not rt.conversation.timed_quiet_active(rid)
+                assert not path.exists() or rid not in json.loads(path.read_text())["by_robot"]
+                return
+            assert rt.conversation.timed_quiet_active(rid), (
+                reserved, rt.pet.turn_states[rid].generation, voice.turn,
+            )
+            saved = json.loads(path.read_text())
+            assert saved["by_robot"][rid]["event_ids"] == [f"mac_{voice.owner}_1"]
+        finally:
+            release.set()
