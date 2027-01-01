@@ -5005,10 +5005,47 @@ struct FixedCalibrationStorage {
 };
 using ImuCalibrationStorage = FixedCalibrationStorage<28>;
 
-// Same upright sample and bounds as the guided setup in test_body_setup.py.
+// Replay the command sequence checked against configure_imu by test_body_setup.py.
 static desk_robot::ImuAttitudeLimits reload_guided_imu() {
   const desk_robot::CliffCalibrationOwner owner{{2, 1, 2, 3, 4, 5}};
-  const desk_robot::ImuAttitudeLimits good{{0, 0, 16384}, 789, 12288, 20480};
+  const char* const transcript[] = {
+#include "guided_imu_commands.inc"
+  };
+  desk_robot::CliffGuard guard;
+  CHECK(guard.configure(config()));
+  desk_robot::BodyControl body(desk_robot::BodyProfile::StepperGuarded, &guard);
+  body.set_boot_epoch(7);
+  body.require_imu_for_motion(true);
+  body.require_imu_attitude_guard(true);
+  body.set_imu_identity(4, 0x68, 0);
+  desk_robot::BerryReading imu{};
+  imu.model = desk_robot::BerryModel::Mpu6050;
+  imu.valid = true;
+  imu.low_g_status_valid = true;
+  imu.accel[2] = 16384;
+  std::uint32_t now = 0;
+  for (const auto* line : transcript) {
+    const std::string command(line);
+    if (command == "status") {
+      now += 50U;
+      fresh(guard, now);
+      imu.at_ms = now;
+      body.set_imu(imu);
+    }
+    const auto reply = send(body, command, now, true);
+    if (command == "status") {
+      CHECK(reply.find("\"acc\":[0,0,16384]") != std::string::npos);
+    } else {
+      CHECK(reply == "OK " + command.substr(0, command.find(' ')));
+    }
+    CHECK(!body.state().armed && !body.state().servos_attached);
+    CHECK(body.state().left == 0 && body.state().right == 0 && body.drive_remaining(now) == 0);
+  }
+  CHECK(now == 400 && body.imu_attitude_configured());
+  const auto good = body.imu_attitude_limits();
+  const desk_robot::ImuAttitudeLimits expected{{0, 0, 16384}, 789, 12288, 20480};
+  CHECK(desk_robot::encode_stored_imu_calibration(good, owner) ==
+        desk_robot::encode_stored_imu_calibration(expected, owner));
   ImuCalibrationStorage store;
   CHECK(desk_robot::write_stored_imu_calibration(store, owner, good));
   const auto saved = store.bytes;

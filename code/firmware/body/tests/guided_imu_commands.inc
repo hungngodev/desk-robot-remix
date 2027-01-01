@@ -1,0 +1,13 @@
+"disarm",
+"status",
+"status",
+"status",
+"status",
+"status",
+"status",
+"status",
+"status",
+"calimureset",
+"calimu 0 0 16384",
+"calimubounds 789 12288 20480",
+"calimucommit"
