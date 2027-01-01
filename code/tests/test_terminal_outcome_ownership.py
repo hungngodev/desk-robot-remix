@@ -478,6 +478,12 @@ async def test_actual_optional_history_quota_and_directed_visible_result(
             grouped = await asyncio.wait_for(group, 4)
             assert len(grouped["transcript"]) == held_history
             assert len(rt.conversation.speaker.spoken) == previous_spoken + held_history
+            if not hold_peer:
+                # Group return can precede peer persistence. Keep RID's writes held.
+                async with asyncio.timeout(3):
+                    while rt.conversation.group_activity_timeline(PEER)[0]["memory_write_pending"]:
+                        await asyncio.sleep(0.01)
+                assert not rt.conversation.group_activity_timeline(PEER)[0]["memory_write_failures"]
             assert admission.metrics()["pending_count"] == total_pending
             assert admission._optional_in_flight[(RID, False)] == held_history
             assert admission._optional_in_flight.get((PEER, False), 0) == (
