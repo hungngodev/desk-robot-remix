@@ -155,10 +155,11 @@ async def test_explicit_read_allows_urgent_simulated_halt_before_sqlite_release(
         with sqlite3.connect(dbpath) as db:
             assert db.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
         acquired, released = threading.Event(), threading.Event()
-        read_started = threading.Event()
+        loop = asyncio.get_running_loop()
+        read_started = asyncio.Event()
+        settled = asyncio.Event()
         errors = []
         worker = None
-        offered = asyncio.Event()
         started = 0.0
         halt_receipts = []
         head = runtime.coordinator.heads[rid]
@@ -166,8 +167,8 @@ async def test_explicit_read_allows_urgent_simulated_halt_before_sqlite_release(
         real_read = runtime.memory.get_episode
 
         def observe_read(robot, event):
-            if robot == rid and event == OWN_EVENT:
-                read_started.set()
+            if started and robot == rid and event == OWN_EVENT:
+                loop.call_soon_threadsafe(read_started.set)
             return real_read(robot, event)
 
         runtime.memory.get_episode = observe_read
@@ -194,7 +195,6 @@ async def test_explicit_read_allows_urgent_simulated_halt_before_sqlite_release(
                 assert await asyncio.to_thread(acquired.wait, 1.0)
                 assert not errors and not released.is_set()
             started = time.monotonic()
-            offered.set()
 
         async def traced_command(name):
             receipt = await command(name)
@@ -204,19 +204,25 @@ async def test_explicit_read_allows_urgent_simulated_halt_before_sqlite_release(
 
         head.command = traced_command
 
+        async def read_turn():
+            exact = {"op": "read", "event_ids": [OWN_EVENT]}
+            result = await _turn(client, runtime, operator, rid, "stop-read", exact, before_tool)
+            settled.set()
+            return result
+
         async def heartbeat_stop():
-            await asyncio.wait_for(offered.wait(), 2.0)
-            await asyncio.sleep(0.03)
+            await asyncio.wait_for(read_started.wait(), 2.0)
             heartbeat = time.monotonic() - started
-            assert read_started.is_set()
+            if not locked:
+                # This control checks a completed receipt. STOP may retire a pending one.
+                await asyncio.wait_for(settled.wait(), 2.0)
+            assert not halt_receipts
             response = await client.post(f"/v1/robots/{rid}/stop", headers=operator)
             return heartbeat, response
 
         try:
-            exact = {"op": "read", "event_ids": [OWN_EVENT]}
             (reply, contexts), (heartbeat, stop) = await asyncio.gather(
-                _turn(client, runtime, operator, rid, "stop-read", exact, before_tool),
-                heartbeat_stop(),
+                read_turn(), heartbeat_stop(),
             )
             assert stop.status_code == 200, stop.text
             assert heartbeat < 0.20
