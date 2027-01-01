@@ -137,11 +137,11 @@ async def test_honest_desk_vision_red_tape_blue_keys_occlusion_and_spectator():
     assert await vis.detect(await h.snapshot(), "red keys") == []
 
 
-@pytest.mark.parametrize("change", ["reference", "dim", "partial", "hidden"])
+@pytest.mark.parametrize("change", ["reference", "dim", "partial", "hidden", "block"])
 async def test_partial_key_cannot_ground_a_nonexistent_block(change):
     from io import BytesIO
 
-    from desk_robot.virtual_desk import ground_desk_view
+    from desk_robot.virtual_desk import DeskObject, ground_desk_view
     from desk_robot.virtual_media import VirtualMediaHub
     from PIL import Image
 
@@ -150,7 +150,10 @@ async def test_partial_key_cannot_ground_a_nonexistent_block(change):
     visible = Image.open(BytesIO(world.render_pet_camera())).convert("RGB")
     world.set_occluded("red keys", True)
     hidden = Image.open(BytesIO(world.render_pet_camera())).convert("RGB")
-    if change == "partial":
+    if change == "block":
+        world.objects["red block"] = DeskObject("red block", 622, 282, (235, 25, 25), "block")
+        visible = Image.open(BytesIO(world.render_pet_camera())).convert("RGB")
+    elif change == "partial":
         box = (140, 110, 162, 128)
         visible.paste(hidden.crop(box), box)
     elif change == "hidden":
@@ -164,11 +167,17 @@ async def test_partial_key_cannot_ground_a_nonexistent_block(change):
     frame = hub.record_desk_view("robot-01", data.getvalue(), hub.desk_epoch("robot-01"))
     assert frame.source == "virtual_desk" and frame.jpeg_bytes == data.getvalue()
     with Image.open(BytesIO(frame.jpeg_bytes)) as pixels:
-        for x, present in ((154, change in {"reference", "dim"}), (166, change != "hidden")):
+        full = change in {"reference", "dim"}
+        for x, present in ((154, full), (166, full or change == "partial")):
             red, green, blue = pixels.getpixel((x, 119))
             assert (red - max(green, blue) > 100) == present
         red, green, blue = pixels.getpixel((115, 119))
         assert blue - max(red, green) > 100
+        if change == "block":
+            for x in range(163, 172):
+                for y in range(99, 108):
+                    red, green, blue = pixels.getpixel((x, y))
+                    assert red >= 160 and max(green, blue) <= 90
 
     vision = HonestDeskVision()
     survey, _ = await ground_desk_view(vision, frame, "")
@@ -177,10 +186,15 @@ async def test_partial_key_cannot_ground_a_nonexistent_block(change):
     assert unsupported["reason"] == "unsupported_label" and match is None
     key, subject = await ground_desk_view(vision, frame, "red key")
     if change != "partial":
-        assert key["detected"] is (change != "hidden")
-        assert subject == (None if change == "hidden" else "red key")
+        assert key["detected"] is full
+        assert subject == ("red key" if full else None)
     block, evidence = await ground_desk_view(vision, frame, "red block")
-    assert evidence is None and not block["detected"], (survey, block, evidence)
+    if change == "block":
+        assert evidence == "red block", block
+        (left, top, right, bottom), = block["boxes"]
+        assert left <= 167 < right and top <= 103 < bottom
+    else:
+        assert evidence is None and not block["detected"], (survey, block, evidence)
 
 
 async def test_same_color_neighbors_with_a_closed_ring_stay_distinct():
