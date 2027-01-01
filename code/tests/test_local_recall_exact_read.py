@@ -100,6 +100,7 @@ def _episodes(response, contexts, *, search=False):
 
 @pytest.mark.parametrize(("case", "answer"), [
     pytest.param("unchanged", "", id="unchanged"),
+    pytest.param("pending-edit", "Let's draw the outline first.", id="answered-pending-edit"),
     pytest.param("private-edit", "", id="private-edit"),
     pytest.param("shared-edit", "", id="shared-edit"),
     pytest.param("unchanged", "Let's draw the outline first.", id="answered"),
@@ -140,16 +141,23 @@ async def test_fresh_peer_prompt_after_independent_correction(settings, tokens, 
             ack = speaker.last_playback_receipt_for(b)
             assert ack.robot_id == b and ack.status == "completed" and ack.confirmed
             prior.append({"role": "assistant", "content": answer})
-        before, prompts = await _turn(client, rt, auth, b, "before", exact)
-        expected = {OWN_EVENT, PEER_EVENT} if shared else {OWN_EVENT}
-        assert set(_episodes(before, prompts)) == expected
-        assert prompts[0]["prior_dialogue"][:len(prior)] == prior
-        assert rt.conversation.active is None or rt.conversation.active.done()
-        if case != "unchanged":
+
+        async def correct_source():
             patch = await client.patch(
                 f"/v1/pet/{a}/memories/{PEER_EVENT}", headers=auth, json={"summary": corrected},
             )
             assert patch.raise_for_status().json()["corrected"]
+
+        before, prompts = await _turn(
+            client, rt, auth, b, "before", exact,
+            before_tool=correct_source if case == "pending-edit" else None,
+        )
+        expected = {OWN_EVENT, PEER_EVENT} if shared else {OWN_EVENT}
+        assert set(_episodes(before, prompts)) == expected
+        assert prompts[0]["prior_dialogue"][:len(prior)] == prior
+        assert rt.conversation.active is None or rt.conversation.active.done()
+        if case in {"private-edit", "shared-edit"}:
+            await correct_source()
 
         retained = []
         for stage in ("live", "reopened"):
