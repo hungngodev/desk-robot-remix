@@ -1783,19 +1783,26 @@ async def test_touch_reboot_without_zero_recovers_and_rejects_retired_boot(
     class RebootHead:
         def __init__(self):
             # First new-boot sample is already 1; stale boot 10 returns late.
+            # Direct touch remains valid through the optional CAP1188 outage.
             self.rows = [
-                (10, 100, 15, 4),
-                (11, 1, 0, 0),
-                (11, 2, 1, 0),
-                (10, 101, 16, 5),
-                (11, 3, 1, 1),
+                # boot, total, taps, holds, CAP valid, active mask, rising count
+                (10, 100, 15, 4, True, 0, 8),
+                (11, 1, 0, 0, True, 0, 0),
+                (11, 2, 1, 0, False, 0, 0),
+                (10, 101, 16, 5, True, 1, 9),
+                (11, 3, 1, 1, True, 1, 0),  # recover at pad 1, no new contact
+                (11, 3, 1, 1, True, 3, 1),  # pad 2 rises independently
             ]
 
         async def status(self):
-            boot_id, count, taps, holds = self.rows.pop(0)
+            boot_id, count, taps, holds, good, mask, events = self.rows.pop(0)
             return {
                 "imu": {"boot_id": boot_id},
                 "side_ranges": {"boot_id": boot_id},
+                "extras": {
+                    "mask": 0, "bumper": False, "bumps": 0, "reed": False, "reed_count": 0,
+                    "pir": False, "pir_count": 0, "cap_ok": good, "cap": mask, "cap_events": events,
+                },
                 "touch": {
                     "active": False, "count": count,
                     "tap_count": taps, "double_count": 0,
@@ -1814,11 +1821,13 @@ async def test_touch_reboot_without_zero_recovers_and_rejects_retired_boot(
     state.enabled = True
     state.generation = 3
     try:
-        for _ in range(5):
+        observed = ("touch_tap", "touch_hold", "petting_zone")
+        for expected in ((0, 0, 0), (0, 0, 0), (1, 0, 0), (1, 0, 0), (1, 1, 0), (1, 1, 1)):
             await pet._touch_from_body("robot-01", 3)
-        kinds = [entry.kind for entry in memory.recent("robot-01")]
-        assert kinds.count("touch_tap") == 1
-        assert kinds.count("touch_hold") == 1
+            kinds = [entry.kind for entry in memory.recent("robot-01")]
+            assert tuple(kinds.count(k) for k in observed) == expected
+        zone, = [entry for entry in memory.recent("robot-01") if entry.kind == "petting_zone"]
+        assert "pad 2" in zone.summary
         assert pet.status("robot-01")["quiet"]
         assert state.last_touch_count == 3
         assert state.last_touch_boot_id == 11
@@ -1839,6 +1848,7 @@ async def test_touch_burst_starts_over_only_on_accepted_boot(
     clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
     monkeypatch.setattr("desk_robot.pet.time", clock)
     monkeypatch.setattr("desk_robot.multimodal.time", clock)
+    monkeypatch.setattr("desk_robot.attention.time", clock)
     robot, peer = "robot-01", "robot-02"
     head = SimulatedHead(robot)
     ids = [r.id for r in fleet.robots]
@@ -1892,6 +1902,14 @@ async def test_touch_burst_starts_over_only_on_accepted_boot(
         assert f"{next_kind} burst" in pet.attention.timeline(robot, now)[0]["content"]
         assert stops == [robot] * 3 and state.quiet
         assert [m.kind for m in memory.recent(robot)] == ["touch_tap", next_kind, "touch_hold"]
+
+        await poll(904)
+        await poll(904, taps=2)
+        batch = hub.recent_events(robot, now)[-1]
+        await poll(904, taps=2)  # replay the same two counted single taps
+        assert stops == [robot] * 4
+        assert batch["kind"] == "touch_tap"
+        assert batch.get("count", 1) == hub.recent_events(robot, now)[-1].get("count", 1) == 2
     finally:
         state.enabled = False
         await pet.close()
@@ -5663,7 +5681,8 @@ async def test_optional_counters_reject_stale_replays_and_handle_uint32_wrap_and
         await pet.close()
 
 
-async def test_cap1188_rejects_stale_replays_and_handles_uint32_wrap(fleet, tmp_path):
+@pytest.mark.parametrize("sample", ["epochless", "steady", "interrupted"])
+async def test_cap1188_rejects_stale_replays_and_handles_uint32_wrap(fleet, tmp_path, sample):
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
     conversation = Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory)
     pet = PetController(fleet, {}, conversation, memory, KeyScene())
@@ -5671,22 +5690,30 @@ async def test_cap1188_rejects_stale_replays_and_handles_uint32_wrap(fleet, tmp_
     state.enabled = True
     state.generation = 4
     def cap_payload(cap, good, events):
-        return {"extras": {
+        boot = {} if sample == "epochless" else {
+            "imu": {"boot_id": 7}, "side_ranges": {"boot_id": 7},
+        }
+        return {**boot, "extras": {
             "mask": 0, "bumper": False, "bumps": 0, "reed": False, "reed_count": 0,
             "pir": False, "pir_count": 0,
             "cap": cap, "cap_ok": good, "cap_events": events,
         }}
     try:
+        original_mask = 1 if sample == "epochless" else 0
         # Baseline 11
-        await pet._observe_optional("robot-01", 4, cap_payload(1, True, 11))
+        await pet._observe_optional("robot-01", 4, cap_payload(original_mask, True, 11))
         assert not any(m.kind == "petting_zone" for m in memory.recent("robot-01"))
 
         # Event at 12 (pad 1 touched)
         await pet._observe_optional("robot-01", 4, cap_payload(1, True, 12))
         assert len([m for m in memory.recent("robot-01") if m.kind == "petting_zone"]) == 1
 
-        # Stale backwards count 11: rejected, baseline and mask preserved
-        await pet._observe_optional("robot-01", 4, cap_payload(1, True, 11))
+        if sample == "interrupted":
+            # The board keeps count 12 while the CAP reading is invalid.
+            await pet._observe_optional("robot-01", 4, cap_payload(0, False, 12))
+
+        # Earlier same-boot packet: it cannot make count 12 new again.
+        await pet._observe_optional("robot-01", 4, cap_payload(original_mask, True, 11))
         assert len([m for m in memory.recent("robot-01") if m.kind == "petting_zone"]) == 1
 
         # Duplicate count 12: rejected, no new event
@@ -5697,6 +5724,9 @@ async def test_cap1188_rejects_stale_replays_and_handles_uint32_wrap(fleet, tmp_
         await pet._observe_optional("robot-01", 4, cap_payload(2, True, 13))
         assert len([m for m in memory.recent("robot-01") if m.kind == "petting_zone"]) == 2
 
+        # Keep the original epochless wrap test separate from recovery semantics.
+        if sample != "epochless":
+            return
         # Uint32 wrap: 0xffffffff -> 0
         await pet._observe_optional("robot-01", 4, cap_payload(0, False, 0))  # cap_ok=False clears baseline
         await pet._observe_optional("robot-01", 4, cap_payload(1, True, 0xffffffff))  # baseline
