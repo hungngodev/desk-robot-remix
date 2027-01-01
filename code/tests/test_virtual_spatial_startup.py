@@ -749,9 +749,15 @@ async def test_approach_ack_after_body_swap(tmp_path, monkeypatch, clock):
     settings = virtual_settings(tmp_path, "desk")
     entered, release = asyncio.Event(), asyncio.Event()
     held = []
+    rounds = 0
+
+    def plan(request):
+        nonlocal rounds
+        rounds += 1
+        return _go_plan(request)
 
     async with (
-        httpx.AsyncClient(transport=httpx.MockTransport(_go_plan), trust_env=False) as provider,
+        httpx.AsyncClient(transport=httpx.MockTransport(plan), trust_env=False) as provider,
         _project_app(settings, token, provider) as (rt, post, ask, _),
     ):
         ui = f"/ui/api/pet/{ROBOT}"
@@ -839,10 +845,35 @@ async def test_approach_ack_after_body_swap(tmp_path, monkeypatch, clock):
         initial_x = restored.world.x_mm
         frame = restored.camera_identity[1]
         before = set(coord.jobs)
+        rounds = 0
+        stop_reads = []
+        read_stop = rt.pet.host_stop_state
+
+        def trace_stop(robot_id=None):
+            status = read_stop(robot_id)
+            owner = coord.jobs.get(coord._fleet_motion_owner)
+            point = (
+                rounds, status["state"], status["blocked"], state.epoch,
+                owner._terminal_stop if owner else None,
+                coord._stop_confirmations.pending.get(ROBOT, 0),
+            )
+            if not stop_reads or stop_reads[-1] != point:
+                stop_reads.append(point)
+            return status
 
         with monkeypatch.context() as patch:
+            patch.setattr(rt.pet, "host_stop_state", trace_stop)
             patch.setattr(controller, "asyncio", _advance_drive(clock))
             response = await ask("approach-restored", "Approach the red key.")
+            assert len(response["tool_results"]) == 1, {
+                "rounds": rounds, "stop_reads": stop_reads,
+                "map": (state.epoch, state.invalidated_reason),
+                "drives": sum(c.startswith("drive ") for c in restored.commands),
+                "jobs": [
+                    (j.id, j.state, j._terminal_stop)
+                    for j in coord.jobs.values() if j.id not in before
+                ],
+            }
             fresh, = response["tool_results"]
             assert fresh["name"] == "approach"
             assert fresh["ok"] and fresh["data"]["dispatched"] and not fresh["pickup_authorized"]
