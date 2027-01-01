@@ -296,3 +296,81 @@ async def test_forget_keeps_fresh_bystander_protection(fleet, tokens, edit_sourc
         else:
             assert delivered == [reminder.id] and speaker.spoken == [(rid, reminder.message)]
             assert saved.state == "delivered" and saved.delivery_count == 1
+
+
+@pytest.mark.parametrize("forget", [False, True], ids=["retained", "deleted"])
+async def test_scheduled_recall_edit_after_source_decision(tmp_path, monkeypatch, forget):
+    from desk_robot.runtime import Runtime
+    from test_phase7_virtual_sessions import _make_settings, _open_app, _set_env_tokens
+    from test_project_brain_tool_outcome import _native_project_calls
+    from test_project_week import _activity_prompt, _measure_activity, _say
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = settings.camera_enabled = False
+    rid, source = "robot-01", "violin-report"
+    detail = "The violin case is in the cedar cabinet."
+    proposals = []
+
+    async def planner(request):
+        prompt = _activity_prompt(request)
+        assert prompt["role"] == "initiative"
+        rows = prompt.get("tool_results", [])
+        if not rows:
+            assert b"cedar cabinet" not in request.content
+            call = {"name": "recall", "arguments": {
+                "op": "search", "scope": "memory", "query": "violin",
+            }}
+            return httpx.Response(200, json={"message": {"tool_calls": [{"function": call}]}})
+        if rows[-1]["name"] == "idea":
+            return _say('{"action":"silence"}')
+        receipt, = rows
+        assert receipt["name"] == "recall" and receipt["ok"]
+        card, = receipt["data"]["memory_recall"]["episodes"]
+        assert card["event_id"] == source and card["summary"] == detail
+        shown, = prompt["active_projects"]
+        assert shown["id"] == project.id and shown["revision"] == project.revision
+        # Settle the deletion after Recall, before returning this same model decision.
+        if forget:
+            response = await client.delete(f"/v1/pet/{rid}/memories/{source}")
+            assert response.raise_for_status().json()["removed"]
+        proposals.append(card["event_id"])
+        return _native_project_calls([{
+            "op": "update_project", "project_id": shown["id"], "summary": card["summary"],
+        }])
+
+    runtime = Runtime(settings, speaker=SimulatedSpeaker(confirm_playback=True))
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(planner), trust_env=False) as provider,
+        _open_app(create_app(settings, runtime=runtime)) as (rt, client),
+    ):
+        client.headers["Authorization"] = f"Bearer {token}"
+        rt.conversation.chat.client = provider
+        project = rt.memory.create_project(rid, "Music notebook", "Choose a subject")
+        assert rt.memory.remember(
+            rid, source, detail, kind="heard_human", source_robot=rid, witnessed=True,
+        )
+        # Keep the requested detail out of the initial recent-memory preview.
+        for i in range(13):
+            assert rt.memory.remember(
+                rid, f"desk-{i}", f"Notebook page {i}", kind="heard_human",
+                source_robot=rid, witnessed=True,
+            )
+        *_, receipts = await _measure_activity(rt, desk=False)
+        assert proposals == [source] and not rt.conversation.speaker.spoken
+        assert receipts[0]["name"] == "recall" and receipts[0]["ok"]
+        edits = [r for r in receipts if r["name"] == "idea" and r["ok"]]
+        assert len(edits) == (0 if forget else 1), receipts
+        after = rt.memory.get_project(rid, project.id)
+
+    reopened = _make_settings(tmp_path)
+    reopened.pet_autostart_enabled = reopened.camera_enabled = False
+    async with _open_app(create_app(reopened)) as (fresh, _):
+        assert fresh.memory is not rt.memory
+        assert (fresh.memory.get_episode(rid, source) is None) is forget
+        assert fresh.memory.get_project(rid, project.id) == after
+        if forget:
+            assert after == project
+        else:
+            assert after.summary == detail and after.revision == project.revision + 1
