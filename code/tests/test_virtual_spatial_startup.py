@@ -132,9 +132,13 @@ async def test_virtual_profile_starts_unmapped_then_measures_a_step(
 
         monkeypatch.setattr(controller, "asyncio", Clock())
         if target == "brain":
+            rounds = []
+
             class Planner:
                 async def decide(self, context, tools, *, turn_generation):
-                    if context.get("tool_results"):
+                    receipts = context.get("tool_results") or ()
+                    rounds.append((turn_generation, [(r["name"], r["ok"]) for r in receipts]))
+                    if receipts:
                         return BrainDecision(action="silence")
                     return BrainDecision(action="tool", tool_calls=(
                         ToolCall("see", "look", {"focus": "red keys"}),
@@ -148,9 +152,19 @@ async def test_virtual_profile_starts_unmapped_then_measures_a_step(
             clock.now += 301
             await pet._touch_from_body(ROBOT, pet.states[ROBOT].generation)
             assert state.anchor_id != old_anchor and state.grid.anchored
+            anchor = state.anchor_id
             result = await pet.run_brain_turn(ROBOT, InteractionTurn(
                 ROBOT, 0, "human", "Look for and approach the red keys.", is_directed=True,
             ))
+            assert len(result.tool_results) == 2, {
+                "rounds": rounds, "action": result.action,
+                "same_anchor": state.anchor_id == anchor,
+                "returned": [r["name"] for r in result.tool_results],
+                "turn": (result.turn_generation, pet.turn_states[ROBOT].generation),
+                "jobs": [(j.state, j._terminal_stop) for j in rt.coordinator.jobs.values()],
+                "delta_x_mm": head.world.x_mm - initial_x,
+                "motor_active": any(head.world.motor),
+            }
             look, approach = result.tool_results
             assert look["data"]["detected"], look
             assert look["data"]["visible_matches"] == ["red key"]
