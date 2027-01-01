@@ -113,7 +113,9 @@ async def test_natural_checkin_authority(tmp_path, monkeypatch, disposition):
 
         async def witness(description=CUE):
             response = (await user.get(API + "/memories?limit=50")).raise_for_status().json()
-            return next(record for record in response["records"] if record["summary"] == description)
+            return next(
+                record for record in response["records"] if record["summary"] == description
+            )
 
         async def ack(voice, clip, played):
             await voice.event({"event": "ended", "id": clip["id"], "played": played})
@@ -359,9 +361,11 @@ async def test_natural_checkin_authority(tmp_path, monkeypatch, disposition):
                     if tag == (RID, "standing_intent") and not t.done()
                 )
                 claimed = (await rows())[new["id"]]
-                assert claimed["state"] == "claimed" and claimed["attempt_id"] != prior["attempt_id"]
+                assert claimed["state"] == "claimed"
+                assert claimed["attempt_id"] != prior["attempt_id"]
                 receipt = speaker.last_playback_receipt_for(RID)
-                assert receipt.status == "transmitted" and receipt.utterance_id == claimed["attempt_id"]
+                assert receipt.status == "transmitted"
+                assert receipt.utterance_id == claimed["attempt_id"]
                 for stale in (old, plays(native)[0]):
                     await ack(voice, stale, True)
                     assert speaker.playback_key(RID) == current["id"]
