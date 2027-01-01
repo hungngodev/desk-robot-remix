@@ -1437,6 +1437,24 @@ async def test_q8_kokoro_head_speaker_playback_completed_seq_and_wrap(tmp_path, 
             ) == []
             assert speech_submissions == ["Grab your blue keys."]
 
+            # A successful check-in is not an acknowledgement of the original.
+            original = memory.get_standing_intent(intent_ok.id)
+            seq_queue.extend([11, 12])
+            assert await pet.check_ambiguous_standing_intents(robot.id) == [original.id]
+            receipt = speaker.last_playback_receipt_for(robot.id)
+            assert not seq_queue and receipt.before_seq == 11
+            assert speaker.last_playback_confirmed_for(robot.id) is True
+            assert receipt.status == "transmitted" and not receipt.user_acknowledged
+            assert not speaker.last_playback_confirmed_for(
+                robot.id, utterance_id=receipt.utterance_id,
+            )
+            spent = memory.get_standing_intent(original.id)
+            assert spent.state == "ambiguous" and spent.attempt_id == original.attempt_id
+            assert spent.delivery_count == 0 and spent.checkin_count == 1
+            assert await pet.check_ambiguous_standing_intents(robot.id) == []
+            assert memory.get_standing_intent(original.id) == spent
+            assert len(speech_submissions) == 2 and "blue keys" not in speech_submissions[1].lower()
+
             # Case B: uint32 wraparound still counts as generic head progress.
             seq_queue.extend([0xFFFFFFFF, 0])
             async with speaker.session([robot]):
