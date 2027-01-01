@@ -214,9 +214,13 @@ async def test_snapshot_keeps_original_stream_receipt_and_device_clock(already_s
 
 
 @pytest.mark.parametrize(
-    "case", ["expired", "prior_turn", "missing", "abstains", "initiative", "disabled"],
+    "case", ["expired", "prior_turn", "missing", "abstains", "initiative", "disabled",
+             "idle-recent", "idle-refresh"],
 )
-async def test_direct_physical_brain_look_uses_canonical_same_turn_camera(case, monkeypatch):
+async def test_direct_physical_brain_look_uses_canonical_same_turn_camera(case, monkeypatch, capsys):
+    from desk_robot.brain_arbiter import PRIORITY_INITIATIVE
+
+    idle = case.startswith("idle-")
     rid = "robot-01"
     peer = "robot-02"
     question = "What is beside my mug?"
@@ -284,15 +288,18 @@ async def test_direct_physical_brain_look_uses_canonical_same_turn_camera(case, 
                 prior, original_time = await anext(stream)
                 mm._sync_camera_boot(rid)
                 age = 7.0 if case in ("expired", "missing") else 0.0
+                if idle:
+                    age = 0.0 if case == "idle-recent" else 0.7
                 mm.hub.offer_prepared(
                     rid, _prepare(prior), original_time - age, source="speech",
                     source_identity=head._last_camera,
-                    received_continuous_at=continuous_monotonic() - age,
+                    received_continuous_at=head._stream_received_continuous_at - age,
                 )
                 mm.hub.offer(
                     peer, image("green", square=True), time.monotonic(), source="proactive",
                 )
-                mm._voice_turn_at[rid] = time.monotonic()
+                if not idle:
+                    mm._voice_turn_at[rid] = time.monotonic()
                 if case == "missing":
                     await stream.aclose()
                 else:
@@ -300,12 +307,26 @@ async def test_direct_physical_brain_look_uses_canonical_same_turn_camera(case, 
                     assert pixels == fresh and received_at >= mm._voice_turn_at[rid]
 
                 turn_state = TurnState()
-                turn_state.on_human_speech_onset()
-                direction = case != "initiative"
-                turn = InteractionTurn(
-                    rid, turn_state.generation, "human" if direction else "initiative",
-                    question, is_directed=direction,
-                )
+                if idle:
+                    # Freeze only the selector at receipt 11; the ring still holds 10.
+                    now_cont = head._stream_received_continuous_at
+                    monkeypatch.setattr("desk_robot.multimodal.time", SimpleNamespace(
+                        monotonic=lambda: received_at, time=time.time,
+                    ))
+                    monkeypatch.setattr("desk_robot.multimodal.continuous_monotonic", lambda: now_cont)
+                    admitted = turn_state.try_advance(priority=PRIORITY_INITIATIVE)
+                    assert admitted is not None
+                    turn = InteractionTurn(
+                        rid, admitted.value, "initiative", "", priority=PRIORITY_INITIATIVE,
+                        is_directed=False,
+                    )
+                else:
+                    turn_state.on_human_speech_onset()
+                    direction = case != "initiative"
+                    turn = InteractionTurn(
+                        rid, turn_state.generation, "human" if direction else "initiative",
+                        question, is_directed=direction,
+                    )
                 host = SimpleNamespace(
                     settings=settings, states={rid: object()}, turn_states={rid: turn_state},
                     multimodal=mm, heads=heads, scene=scene,
@@ -314,6 +335,13 @@ async def test_direct_physical_brain_look_uses_canonical_same_turn_camera(case, 
                 registry = build_active_tool_registry(host, rid)
                 tool = ToolCall("direct-look", "look", {"question": question}, turn.turn_generation)
                 result, = await registry.execute_batch([tool], turn, turn_state)
+                if idle:
+                    turn_state.finish(turn.turn_generation)
+                    assert result.ok and not result.data["verified_motion"]
+                    requests = mm._metrics[rid]["camera_requests"]
+                    with capsys.disabled():
+                        print("Idle Look:", case, submitted, requests, result.data["latest_frame_age_ms"])
+                    assert requests == int(submitted == ["current blue"])
         finally:
             await mm.close()
 
@@ -325,7 +353,9 @@ async def test_direct_physical_brain_look_uses_canonical_same_turn_camera(case, 
         if case == "disabled":
             assert result.error == "camera_consent_disabled"
     else:
-        expected = "current blue"
+        # Reuse is permitted, not required. Refresh must reach the newer packet.
+        reused = case == "idle-recent" and not mm._metrics[rid]["camera_requests"]
+        expected = "prior red" if reused else "current blue"
         assert submitted == [expected]
         assert result.ok and result.data["description"] == expected
         assert result.data["captured"] is True
