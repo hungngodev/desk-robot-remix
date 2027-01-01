@@ -128,6 +128,7 @@ async def test_accepted_pending_correction_survives_optional_observation(
                 }
             )
         if "blue mug" in text:
+            assert context.get("active_target") is None and not result
             return decision({"action": "silence", "active_target": "blue mug"})
         assert text == FOLLOWUP, text
         if not result:
@@ -186,7 +187,7 @@ async def test_accepted_pending_correction_survives_optional_observation(
         voice.attach()
         epoch = rt.virtual_media.status(RID)["mic_epoch"]
         await voice.event({"event": "mic", "status": "listening", "epoch": epoch})
-        old = fresh = None
+        old = fresh = duplicate = None
         try:
             (await operator.post(API + "/start")).raise_for_status()
             await until(lambda: rt.pet.states[RID].last_safety_ready is True)
@@ -204,19 +205,21 @@ async def test_accepted_pending_correction_survives_optional_observation(
                 .json()
             )
             assert prior["active_target"] == "red block" and ts.active_target == "red block"
-            old = asyncio.create_task(
-                operator.post(
-                    API + "/turn",
-                    json={
-                        "text": "Not the red block. Red keys instead.",
-                        "event_id": "pending-correction",
-                    },
-                )
-            )
+            correction = {
+                "text": "Not the red block. Red keys instead.",
+                "event_id": "pending-correction",
+            }
+            old = asyncio.create_task(operator.post(API + "/turn", json=correction))
             await asyncio.wait_for(held.wait(), 3)
             assert ts.pending_target == "red keys" and ts.active_target == "red block"
             before = ts.generation
             if lane == "stop_lookup":
+                # Join the original while its captured pixels are still held. A retry
+                # after settlement alone would exercise only the completed cache.
+                owner = rt.pet._turn_replies[RID].pending["pending-correction"]
+                duplicate = asyncio.create_task(operator.post(API + "/turn", json=correction))
+                await until(lambda: owner.waiter_count == 1 or duplicate.done())
+                assert not duplicate.done() and ts.generation == before
                 page = (await operator.get("/ui")).raise_for_status().text
                 headers = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui(page)}
                 stopped = await asyncio.wait_for(
@@ -230,14 +233,12 @@ async def test_accepted_pending_correction_survives_optional_observation(
                 origin = (await asyncio.wait_for(old, 3)).raise_for_status().json()
                 assert origin["action"] == "silence" and not origin["text"]
                 assert not origin["tool_results"]
-                retry = await operator.post(API + "/turn", json={
-                    "text": "Not the red block. Red keys instead.",
-                    "event_id": "pending-correction",
-                })
-                replay = retry.raise_for_status().json()
-                assert replay["event_id"] == origin["event_id"] == "pending-correction"
-                assert replay["action"] == "silence" and not replay["text"]
-                assert not replay["tool_results"] and not replay["tool_calls"]
+                joined = (await asyncio.wait_for(duplicate, 3)).raise_for_status().json()
+                retry = await operator.post(API + "/turn", json=correction)
+                for replay in (joined, retry.raise_for_status().json()):
+                    assert replay["event_id"] == origin["event_id"] == "pending-correction"
+                    assert replay["action"] == "silence" and not replay["text"]
+                    assert not replay["tool_results"] and not replay["tool_calls"]
                 assert [has for _, t, _, has in model_rounds if "Red keys instead" in t] == [False]
                 assert ts.pending_target is None and ts.active_target != "red keys"
                 new_topic = await operator.post(API + "/turn", json={
@@ -361,7 +362,7 @@ async def test_accepted_pending_correction_survives_optional_observation(
             assert not rt.coordinator.has_motion_authority(RID)
         finally:
             release.set()
-            for task in (old, fresh):
+            for task in (old, fresh, duplicate):
                 if task and not task.done():
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
