@@ -2990,13 +2990,15 @@ async def test_matched_sighting_replay_keeps_original_week_independent(
     pytest.param(True, "baseline", id="True"),
     pytest.param(False, "two-projects", id="two-projects"),
     pytest.param(True, "observation-replaces-proposal", id="observation-replaces-proposal"),
+    pytest.param(True, "rejected-reset", id="rejected-reset"),
     pytest.param(False, "proposal-then-summary", id="proposal-then-summary"),
 ])
 async def test_no_owner_week_separates_private_work_and_speech(
     tmp_path, monkeypatch, capsys, lab, scenario,
 ):
     second = scenario == "two-projects"
-    reset = scenario == "observation-replaces-proposal"
+    rejected = scenario == "rejected-reset"
+    reset = rejected or scenario == "observation-replaces-proposal"
     followup = scenario == "proposal-then-summary"
     if lab:
         pytest.importorskip("mujoco")
@@ -3018,6 +3020,15 @@ async def test_no_owner_week_separates_private_work_and_speech(
             if day in (3, 8) and receipts[-1]["name"] == "look":
                 data = receipts[-1]["data"]
                 update = data["optional_idea_arguments_to_record_this_observation"]
+                if rejected and day == 8:
+                    game, = context["active_projects"]
+                    assert game["next_experiment"] == "Alternate colors."
+                    # The observation restores the baseline. A rejected sibling
+                    # mentioning that value must not get credit for proposing it.
+                    return _native_project_calls([update, {
+                        "op": "update_project", "project_id": game["id"],
+                        "expected_revision": game["revision"], "next_experiment": "Hide blue.",
+                    }])
                 if reset and day == 8:
                     return _native_project_calls([update])
                 return _native_project_calls([{**update, "next_experiment": "Alternate colors."}])
@@ -3092,6 +3103,12 @@ async def test_no_owner_week_separates_private_work_and_speech(
         assert report["summary_changed_days"] == [3]
     else:
         assert report["summary_changed_days"] == ([4] if reset else [])
+    if rejected:
+        assert views[-1]["tools"][-2:] == [["idea", True], ["idea", False]]
+        assert views[-1]["project_results"][-1] == "project_revision_conflict"
+        assert views[-1]["proposals"] == ["Hide blue."]
+        assert report["proposal_changed_days"] == [3]
+        return
     assert report["proposal_changed_days"] == [3]
     assert report["proposal_changes"] == (2 if second else 1)
     assert report["confirmed_recheck_days"] == ([15] if lab else [])
