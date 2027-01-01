@@ -2202,3 +2202,82 @@ async def test_spoken_quiet_survives_its_own_roaming_stop(tmp_path, monkeypatch,
             assert saved["by_robot"][rid]["event_ids"] == [f"mac_{voice.owner}_1"]
         finally:
             release.set()
+
+
+@pytest.mark.parametrize("case", ["confirmed", "uncertain", "offline"])
+async def test_visual_reminder_after_helper_restart(tmp_path, monkeypatch, case):
+    from desk_robot.pet_brain import check_ambiguous_standing_intents
+    from standing_cue_fixture import match_stored_standing_cue
+
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    rid = "robot-01"
+    online, played = case != "offline", case != "uncertain"
+
+    def catalog(request):
+        assert request.method == "GET" and request.url.path == "/api/tags"
+        if not online:
+            return httpx.Response(503)
+        return httpx.Response(200, json={"models": [{"name": rt.settings.model_name}]})
+
+    async def settle(coro):
+        task = asyncio.create_task(coro)
+        clip = asyncio.create_task(clips.get())
+        try:
+            done, _ = await asyncio.wait({task, clip}, timeout=4,
+                                         return_when=asyncio.FIRST_COMPLETED)
+            assert done
+            if clip in done:
+                speaker = rt.conversation.speaker
+                assert speaker.playback_key(rid) == clip.result()
+                assert speaker.last_playback_receipt_for(rid).status == "transmitted"
+                await emit("ended", 0, id=clip.result(), played=played)
+            ids = await asyncio.wait_for(task, 4)
+            return ids, clip in done
+        finally:
+            for pending in (clip, task):
+                if not pending.done():
+                    pending.cancel()
+            await asyncio.gather(clip, task, return_exceptions=True)
+
+    def sight():
+        return match_stored_standing_cue(rt.pet, rid, "red keys", cue_source="virtual")
+
+    async with _voice_replay(tmp_path, monkeypatch, catalog, asyncio.Event()) as replay:
+        rt, _, emit, clips, _ = replay
+        rt.pet.set_voice_monitor_ready(True)
+        item = rt.memory.create_standing_intent(rid, "virtual", "red keys", "Pack the keys.")
+        assert await rt.conversation.chat.local_model_available() is online
+        ids, sent = await settle(sight())
+        saved = rt.memory.get_standing_intent(item.id)
+        if online:
+            assert sent and ids == ([item.id] if played else [])
+            assert saved.state == ("delivered" if played else "ambiguous")
+            assert saved.delivery_count == int(played)
+        sent_first = sent
+        offline_ok = not sent and ids == [] and saved == item
+
+    was_online = online
+    online = True
+    played = True
+    async with _voice_replay(tmp_path, monkeypatch, catalog, asyncio.Event()) as replay:
+        rt, _, emit, clips, _ = replay
+        rt.pet.set_voice_monitor_ready(True)
+        assert await rt.conversation.chat.local_model_available()
+        assert rt.memory.get_standing_intent(item.id) == saved and clips.empty()
+        ids, sent = await settle(sight())
+        check, asked = await settle(check_ambiguous_standing_intents(rt.pet, rid))
+        assert await settle(check_ambiguous_standing_intents(rt.pet, rid)) == ([], False)
+        end = rt.memory.get_standing_intent(item.id)
+        words = [row["text"] for row in rt.conversation.speaker.spoken]
+        if saved.state == "ambiguous":
+            assert not sent and not ids and check == [item.id] and asked
+            assert len(words) == 1 and "keys" not in words[0].casefold()
+            assert end.attempt_id == saved.attempt_id
+            assert end.state == "ambiguous" and end.delivery_count == 0 and end.checkin_count == 1
+        elif saved.state == "delivered":
+            assert not sent and not ids and not words and not check and not asked
+            assert end.delivery_count == 1
+        else:
+            assert ids == [item.id] and sent and words == [item.message]
+            assert end.delivery_count == 1 and not check and not asked
+        assert was_online or offline_ok, (sent_first, saved.state, saved.delivery_count)
