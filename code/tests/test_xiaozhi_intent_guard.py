@@ -23,11 +23,17 @@ def source_function(name: str):
     spec.loader.exec_module(installer)
     root = ROOT / "upstream/xiaozhi-esp32-server/main/xiaozhi-server"
     path = {
+        "checkWakeupWords": "core/handle/helloHandle.py",
+        "_finish_wakeup_reply": "core/handle/helloHandle.py",
         "chat": "core/connection.py",
         "_merge_tool_calls": "core/connection.py",
         "startToChat": "core/handle/receiveAudioHandle.py",
     }.get(name, "core/handle/intentHandler.py")
-    source = installer.files(root)[path]
+    changes = installer.files(root)
+    if path == "core/handle/helloHandle.py" and path not in changes:
+        source = (root / path).read_text(encoding="utf-8")
+    else:
+        source = changes[path]
     module = ast.parse(source)
     target = next(
         node for node in ast.walk(module)
@@ -459,3 +465,76 @@ async def test_intent_dispatch_generation_boundary(monkeypatch, phase):
         assert spoken == ["current result"]
     else:
         assert invoked == spoken == history == []
+
+
+@pytest.mark.parametrize("phase", ["current", "turn", "reconnect"])
+async def test_pinned_wake_reply_keeps_its_original_owner(monkeypatch, phase):
+    history, audio, pending, starts = [], [], [], []
+    entered, release = asyncio.Event(), asyncio.Event()
+    conn = SimpleNamespace(
+        device_id="head", tts=object(), intent_type="function_call",
+        config={"enable_wakeup_words_response_cache": True, "wakeup_words": ["hello pip"]},
+        client_abort=False, sentence_id="initial", dialogue=SimpleNamespace(put=history.append),
+        logger=SimpleNamespace(bind=lambda **kw: SimpleNamespace(info=lambda *_: None)),
+    )
+    bridge = ModuleType("desk_robot_bridge")
+    bridge.connections = {"head": conn}
+    bridge.voice_turn_generation = {"head": 4}
+    bridge.robot_for_device = lambda _: "robot-01"
+    monkeypatch.setitem(sys.modules, "desk_robot_bridge", bridge)
+
+    async def start(_conn, state):
+        starts.append(state)
+
+    async def load_audio(path, *, use_cache):
+        assert path == "fixture" and use_cache and starts == ["start"]
+        entered.set()
+        await release.wait()
+        return [b"fixture"]
+
+    def spawn(coro):
+        task = asyncio.create_task(coro)
+        pending.append(task)
+        return task
+
+    async def send(_conn, kind, packets, text):
+        audio.append((kind, packets, text))
+
+    cached = {"file_path": "fixture", "time": 100, "text": "Hello there."}
+    namespace = dict(
+        uuid=uuid, json=json, time=SimpleNamespace(time=lambda: 100),
+        asyncio=SimpleNamespace(create_task=spawn, CancelledError=asyncio.CancelledError),
+        check_direct_exit=lambda *_: asyncio.sleep(0, result=False),
+        remove_punctuation_and_length=lambda text: (None, text),
+        wakeup_words_config=SimpleNamespace(get_wakeup_response=lambda _: cached),
+        WAKEUP_CONFIG={"refresh_time": 60}, TAG="test", Message=SimpleNamespace,
+        SentenceType=SimpleNamespace(FIRST="first", LAST="last"),
+        send_tts_message=start, audio_to_data=load_audio, sendAudioMessage=send,
+    )
+    for name in ("_finish_wakeup_reply", "checkWakeupWords", "handle_user_intent"):
+        exec(source_function(name), namespace)
+    owner = asyncio.create_task(namespace["handle_user_intent"](conn, "hello pip"))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert not history and not audio
+        if phase == "turn":
+            bridge.voice_turn_generation["head"] += 1
+        elif phase == "reconnect":
+            bridge.connections["head"] = object()
+        if phase != "current":
+            conn.client_abort = True
+            conn.sentence_id = "newer"
+        release.set()
+        assert await asyncio.wait_for(owner, 2)
+    finally:
+        release.set()
+        await asyncio.gather(owner, return_exceptions=True)
+        await asyncio.gather(*pending)
+    assert starts == ["start"]
+    if phase == "current":
+        assert [entry.content for entry in history] == ["Hello there."]
+        assert audio == [("first", [b"fixture"], "Hello there."), ("last", [], None)]
+    else:
+        assert (conn.client_abort, conn.sentence_id, history, audio) == (True, "newer", [], []), (
+            conn.client_abort, conn.sentence_id == "newer", len(history), [a[0] for a in audio],
+        )
