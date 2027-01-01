@@ -430,3 +430,52 @@ async def test_camera_recall_after_cold_restart(fleet, tokens, edit_source, muta
             assert stored == evidence and rows[source]["created_at"] == original.observed_at
         else:
             assert stored is None
+
+
+@pytest.mark.parametrize("edit_source", [False, True], ids=["book", "source"])
+async def test_camera_reply_after_delete(fleet, tokens, edit_source):
+    async with _camera_session(fleet, tokens, edit_source, "delete") as session:
+        rt, rid, description, mutate, target, _ = session
+        checkpoint = rt.pet.states[rid].scene_checkpoint
+        grants = []
+
+        class DelayedSpeaker(SimulatedSpeaker):
+            @asynccontextmanager
+            async def session(self, robots):
+                # After the answer was planned, before the actual permission recheck.
+                assert not self.spoken and self.last_playback_receipt_for(rid) is None
+                await mutate()
+                assert rt.memory.get_episode(rid, target) is None
+                grants.append(target)
+                async with super().session(robots):
+                    yield
+
+        speaker = DelayedSpeaker(confirm_playback=True)
+        rt.conversation.speaker = speaker
+
+        async def answer(context, available_tools, *, turn_generation=0):
+            latest = context["observations"]["latest_change"]
+            assert latest["description"] == description
+            return BrainDecision(
+                action="speak", text=latest["description"], turn_generation=turn_generation,
+            )
+
+        turn = InteractionTurn(
+            rid, rt.pet.turn_states[rid].generation, "human", "What just happened?",
+            is_directed=True, source_event_id="late-description",
+        )
+        result = await rt.pet.run_brain_turn(rid, turn, chat=SimpleNamespace(decide=answer))
+        assert grants == [target]
+        age, _ = validate_elapsed_with_sleep(
+            checkpoint.received_at, checkpoint.received_continuous_at,
+            require_continuous=True,
+        )
+        assert age is not None and age <= rt.pet.max_observation_age
+        if edit_source:
+            assert description not in result.text and all(
+                description not in text for _, text in speaker.spoken
+            ), (result.text, speaker.spoken)
+        else:
+            assert result.text == description and speaker.spoken == [(rid, description)]
+            assert speaker.last_playback_receipt_for(rid).confirmed
+
