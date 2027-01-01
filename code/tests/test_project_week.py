@@ -2658,6 +2658,80 @@ async def test_autonomous_project_week(tmp_path, monkeypatch, origin):
     assert "too easy" in game["last_verified_step"]
 
 
+async def test_equal_revision_history_forks(tmp_path, monkeypatch):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = _make_settings(tmp_path / "seed")
+    now = time.mktime((2026, 2, 1, 14, 0, 0, 0, 0, -1))
+    localtime = time.localtime
+    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setattr(time, "localtime", lambda t=None: localtime(now if t is None else t))
+    probing = False
+    probes = []
+
+    def model(request):
+        if probing:
+            probes.append(json.loads(request.content))
+            return _say('{"action":"silence"}')
+        context = _activity_prompt(request)
+        rows = context.get("tool_results", [])
+        if not rows:
+            call = _look_call()
+            call["function"]["arguments"]["focus"] = "blue key"
+            return httpx.Response(200, json={"message": {"tool_calls": [call]}})
+        if len(rows) == 1:
+            look, = rows
+            project, = context["active_projects"]
+            edit = {"op": "update_project", "project_id": project["id"],
+                    "next_experiment": "Repeat later."}
+            if look["data"]["visible_matches"] == ["blue key"]:
+                edit["look_call_id"] = look["call_id"]
+            return _native_project_calls([edit])
+        return _say('{"action":"silence"}')
+
+    branches, frames = [], []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as client:
+        async with _project_app(settings, token, client) as (rt, _, _, _):
+            seed = rt.memory.create_project(_ROBOT, "Patterns", next_experiment="Compare shapes.")
+        for hit in (True, False):
+            config = _copy_store(settings, tmp_path / str(len(branches)))
+            async with _project_app(config, token, client) as (rt, post, _, projects):
+                await _set_scene(post, "red_tape_blue_keys", hide=() if hit else ("blue keys",))
+                state, *_, receipts = await _measure_activity(rt, desk=False)
+                look, write = receipts
+                assert look["ok"] and look["data"]["captured"]
+                assert look["data"]["detected"] is hit
+                assert look["data"]["visible_matches"] == (["blue key"] if hit else [])
+                assert write["ok"] and write["project_result"] == "project_updated"
+                assert bool(write["data"].get("observation_recorded")) is hit
+                current, = await projects()
+                assert current["id"] == seed.id and current["revision"] == 2
+                assert current["next_experiment"] == "Repeat later."
+                assert state.last_activity_decision == "tool_only"
+                branches.append((config, current))
+
+        probing = True
+        now += 86400
+        for config, saved in branches:
+            async with _project_app(config, token, client) as (rt, post, _, projects):
+                assert await projects() == [saved]
+                await _set_scene(post, "red_tape_blue_keys")
+                frames.append(await rt.coordinator.heads[_ROBOT].snapshot())
+                await _opportunity(rt)
+                assert await projects() == [saved] and not rt.conversation.speaker.spoken
+
+    assert frames[0] == frames[1]
+    found, inconclusive = probes
+    context = json.loads(found["messages"][1]["content"])
+    assert context["role"] == "initiative" and not context.get("tool_results")
+    project, = context["active_projects"]
+    assert project["revision"] == 2
+    observed = project.pop("observation")
+    assert observed["label"] == "blue key" and observed["historical_not_current"]
+    found["messages"][1]["content"] = json.dumps(context, ensure_ascii=False)
+    assert json.dumps(found, ensure_ascii=False) == json.dumps(inconclusive, ensure_ascii=False)
+
+
 @pytest.mark.parametrize("unavailable", [False, True])
 async def test_first_project_outcome_includes_sibling_recall(tmp_path, monkeypatch, unavailable):
     import sqlite3
