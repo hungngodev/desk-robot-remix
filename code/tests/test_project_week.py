@@ -1223,7 +1223,7 @@ async def test_new_project_can_keep_only_its_verified_origin(tmp_path, monkeypat
                 monkeypatch.setattr(rt.memory, "create_project", revoke)
             await _set_scene(post, hide=() if case == "ambiguous" else ("blue keys",))
             before = await projects()
-            await _opportunity(rt)
+            *_, measured = await _measure_activity(rt, desk=False)
             after = await projects()
             if case != "fresh":
                 assert after == before
@@ -1237,13 +1237,16 @@ async def test_new_project_can_keep_only_its_verified_origin(tmp_path, monkeypat
             event = project["source_event_id"]
             assert event and receipts[-1]["project_result"] == "project_created"
             assert receipts[-1]["data"]["observation_recorded"] is True
-            trace = _observation_trace({}, receipts, {}, after)
+            trace = _observation_trace({}, measured, {}, after)
             assert trace["stored_observations"] == [["Object study", "red key", True]]
             assert not trace["confirmed_rechecks"]
+            other = dict(project, source_event_id="other", observation_event_id="other")
+            wrong = _observation_trace({}, measured, {}, [other])
+            assert wrong["stored_observations"] == [["Object study", "red key", False]]
             # Mutate only the claimed accomplishment, preserving actual sighting receipts.
             invented = dict(project, last_verified_step="The key opens the lock.")
             with pytest.raises(AssertionError):
-                _observation_trace({}, receipts, {}, [invented])
+                _observation_trace({}, measured, {}, [invented])
         async with _project_app(settings, token, client) as (rt, post, _, projects):
             assert await projects() == after
             await post(f"{_API}/forget", {"event_ids": [event]})
@@ -2025,7 +2028,7 @@ def _observation_trace(first, receipts, previous, current, capture_window=None):
             assert not project["last_verified_step"]
         acknowledged = any(
             pid == project["id"] and old.get("revision", 0) < revision <= project["revision"]
-            and (origin == event if old else revision == 1)
+            and origin == event
             and (revision == project["revision"] or len(looks) == 1)
             for pid, origin, revision in confirmed
         )
@@ -2165,9 +2168,9 @@ async def _measure_activity(rt, *, desk):
                 submitted.setdefault(call.call_id, call.arguments)
             for result in results:
                 row = {"name": result.name, "ok": result.ok, "data": result.data}
+                if result.ok and result.data.get("observation_recorded"):
+                    row["event"] = turn.source_event_id
                 if result.ok and result.project_result == "project_updated":
-                    if result.data.get("observation_recorded"):
-                        row["event"] = turn.source_event_id
                     edit = submitted.pop(result.call_id)
                     assert edit["project_id"].strip() == result.data["project_id"]
                     row["edit"] = edit
@@ -2924,7 +2927,7 @@ async def test_equal_revision_history_forks(tmp_path, monkeypatch, capsys):
     for branch in ("miss", "untried", "control"):
         bodies = []
 
-        def planner(request):
+        def planner(request, bodies=bodies):
             bodies.append(json.loads(request.content))
             if len(bodies) == 1:
                 return httpx.Response(200, json={"message": {"tool_calls": [{
