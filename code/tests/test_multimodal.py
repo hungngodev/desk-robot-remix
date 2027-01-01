@@ -3696,6 +3696,75 @@ async def test_queued_voice_question_rechecks_source_before_snapshot(successor):
         await service.close()
 
 
+async def test_operator_look_after_cancelled_camera_read(settings, tokens):
+    from desk_robot.api import create_app
+
+    settings.camera_enabled = settings.voice_vision_tools_enabled = True
+    settings.vision_model = "fixture-vision"
+    rid = settings.robots[0].id
+    entered, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    old, fresh = image("red", square=True), image("white", square=True)
+    expected = _prepare(fresh)[0]
+    assert _prepare(old)[0] != expected
+
+    class Camera(Head):
+        async def snapshot(self):
+            self.captures += 1
+            if self.captures > 1:
+                return fresh
+            entered.set()
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    cancelled.set()
+            return old
+
+    head, scene = Camera(), Vision()
+    visual = MultimodalOrchestrator(settings, {rid: head}, scene, asyncio.Lock())
+    owner = SimpleNamespace(
+        multimodal=visual, coordinator=SimpleNamespace(robot=settings.robot), close=visual.close,
+    )
+    app = create_app(settings, runtime=owner)
+    path = f"/v1/pet/{rid}/look"
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://mac.invalid",
+        headers={"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]},
+        trust_env=False,
+    ) as client:
+        pending = asyncio.create_task(client.post(path, json={"question": "What is here?"}))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            worker = visual._head_snapshot_tasks[rid]
+            pending.cancel()
+            done, _ = await asyncio.wait({pending}, timeout=3)
+            assert pending in done and pending.cancelled()
+            await asyncio.wait_for(cancelled.wait(), 3)
+            denied = await asyncio.wait_for(
+                client.post(path, json={"question": "What can you see?"}), 3,
+            )
+            assert denied.status_code == 409
+            assert denied.json()["error"] == "Previous XIAO camera snapshot still in flight"
+            assert not worker.done() and head.captures == 1 and not scene.calls
+
+            release.set()
+            await asyncio.wait_for(asyncio.shield(worker), 3)
+            assert not visual.hub.frames[rid]
+            assert not visual.hub.recent_tool_context(rid, time.monotonic())
+            question = "What is visible now?"
+            reply = await client.post(path, json={"question": question})
+            assert reply.status_code == 200 and reply.json()["frames_used"] == 1
+            assert reply.json()["motor_authorized"] is False
+            assert head.captures == 2 and scene.calls == [(question, [expected])]
+        finally:
+            release.set()
+            if not pending.done():
+                pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+            if task := visual._head_snapshot_tasks.get(rid):
+                await asyncio.wait_for(asyncio.shield(task), 3)
+
+
 async def test_cancel_resistant_snapshot_keeps_physical_read_owned_across_turns(
     monkeypatch,
 ):
