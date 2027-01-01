@@ -4036,12 +4036,14 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
         await c.close()
 
 
-@pytest.mark.parametrize("slip_phase", ["lift_up", "hold_interval"])
+@pytest.mark.parametrize("slip_phase", ["lift_up", "sixth_read", "hold_interval"])
 async def test_hardware_pickup_fails_promptly_on_slip_during_lift_and_hold(
-    settings, tmp_path, slip_phase, simulated_motion_clock,
+    settings, tmp_path, slip_phase, simulated_motion_clock, monkeypatch, capsys,
 ):
     """Tactile loss during lift_up or hold_seconds aborts promptly without jaw re-close."""
     import json
+
+    from desk_robot import controller
 
     clock = simulated_motion_clock
     calibration = json.loads(settings.robots[0].calibration.read_text())
@@ -4107,6 +4109,22 @@ async def test_hardware_pickup_fails_promptly_on_slip_during_lift_and_hold(
                 lift_cmd_at = clock.now_s
         return receipt
 
+    interval = controller.await_hold_interval
+    hold_started = None
+    injections = []
+
+    async def observe_interval(seconds, **kwargs):
+        nonlocal hold_started
+        if seconds != calibration["hold_seconds"]:
+            return await interval(seconds, **kwargs)
+        hold_started = clock.now_s
+        try:
+            return await interval(seconds, **kwargs)
+        finally:
+            hold_started = None
+
+    monkeypatch.setattr(controller, "await_hold_interval", observe_interval)
+
     async def aux_status():
         nonlocal aux_seq, hold_aux_reads, slip_triggered
         aux_seq += 1
@@ -4117,9 +4135,15 @@ async def test_hardware_pickup_fails_promptly_on_slip_during_lift_and_hold(
             if slip_phase == "lift_up" and lift_polls >= 1:
                 adc = 100
                 slip_triggered = True
-            elif slip_phase == "hold_interval" and lift_polls >= 1 and hold_aux_reads >= 6:
+            elif slip_phase == "sixth_read" and lift_polls >= 1 and hold_aux_reads >= 6:
                 adc = 100
                 slip_triggered = True
+            elif slip_phase == "hold_interval" and hold_started is not None:
+                assert clock.now_s > hold_started
+                adc = 100
+                slip_triggered = True
+            if slip_triggered and not injections:
+                injections.append((hold_aux_reads, hold_started is not None))
         return {"robot_id": "robot-01", "force": {
             "jaw_valid": True, "calibrated": False, "adc": [0, adc],
             "jaw_seq": aux_seq, "jaw_age_ms": 0, "boot_id": 1,
@@ -4153,8 +4177,12 @@ async def test_hardware_pickup_fails_promptly_on_slip_during_lift_and_hold(
         assert job.state == "failed"
         assert "object_lost" in job.error
         assert slip_triggered
-        assert hold_aux_reads >= (1 if slip_phase == "lift_up" else 6)
+        with capsys.disabled():
+            print("Synthetic slip: phase, sample, inside hold", slip_phase, injections)
         if slip_phase == "hold_interval":
+            assert injections[0][1]
+        assert hold_aux_reads >= (1 if slip_phase == "lift_up" else 6)
+        if slip_phase != "lift_up":
             assert since_lift < calibration["hold_seconds"] - 1.0
         lift_idx = head.commands.index(f"lift {up_angle}")
         assert not any(cmd.startswith("grip ") for cmd in head.commands[lift_idx:])
