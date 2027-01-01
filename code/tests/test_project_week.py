@@ -1752,7 +1752,17 @@ def test_reopened_planner_retracts_dependent_proposals_only(tmp_path, action, co
 
 
 def _response_kind(message):
-    if calls := message.get("tool_calls"):
+    if not isinstance(message, dict):
+        return "invalid"
+    content, calls = message.get("content"), message.get("tool_calls")
+    if (content is None and not calls) or (content is not None and not isinstance(content, str)):
+        return "invalid"
+    if calls is not None and (not isinstance(calls, list) or any(
+        not isinstance(call, dict) or not isinstance(call.get("function"), dict)
+        for call in calls
+    )):
+        return "invalid"
+    if calls:
         if len(calls) == 1:
             fn = calls[0].get("function", {})
             args = fn.get("arguments")
@@ -1909,10 +1919,12 @@ def _history_variants(request):
         user = dict(messages[1], content=json.dumps(context, ensure_ascii=False))
         return dict(request, messages=[messages[0], user])
 
-    def hinted(name, decoded):
+    def hinted(name, decoded, project):
         # Exclude a potentially cued pair rather than rewriting its model-visible text.
         aliases = [set(label.split()) for label in desk_label_names(name)]
-        for text in _text_values(decoded):
+        fields = ("title", "summary", "next_experiment", "last_verified_step")
+        joined = " ".join(_text_values([project.get(field) for field in fields]))
+        for text in (joined, *_text_values(decoded)):
             words = set(re.findall(r"\w+", text))
             if any(alias <= words for alias in aliases):
                 return True
@@ -1927,8 +1939,8 @@ def _history_variants(request):
         decoded = dict(request, messages=[messages[0], dict(messages[1], content=context)])
 
         alternate = next((name for name in ("blue block", "red key", "yellow candy")
-                          if name != label and not hinted(name, decoded)), None)
-        if alternate and not hinted(label, decoded):
+                          if name != label and not hinted(name, decoded, project)), None)
+        if alternate and not hinted(label, decoded, project):
             absent = variant()
             project["observation"] = dict(observation, label=alternate)
             return {"original": label, "alternate": alternate}, {
@@ -1947,6 +1959,9 @@ def _first_search(reply, offered, labels):
     from desk_robot.speech_adapters import _private_response
 
     result = {"first_choice": "invalid", "target": None}
+    kind = _response_kind(reply)
+    if kind == "invalid":
+        return result
     try:
         raw = reply.get("tool_calls")
         if isinstance(raw, list) and (decision := _private_response(raw, 0)):
@@ -1957,7 +1972,7 @@ def _first_search(reply, offered, labels):
             ))
         calls = OllamaChat._parse_native_tool_calls(raw, offered, 0)
         if not calls:
-            return dict(result, first_choice=_response_kind(reply))
+            return dict(result, first_choice=kind)
         if len(calls) != 1:
             return dict(result, first_choice="batch")
         call, = calls
@@ -1968,9 +1983,10 @@ def _first_search(reply, offered, labels):
         return result
     if args.get("view", "selected") not in ("virtual_desk", "selected"):
         return dict(result, first_choice="other_view")
-    focus = visual_search_label(args.get("focus") or "")
+    requested = (args.get("focus") or "").strip()
+    focus = visual_search_label(requested)
     target = next((key for key, label in labels.items() if _same_target(focus, label)), None)
-    return {"first_choice": "look", "target": target, "has_focus": bool(args.get("focus"))}
+    return {"first_choice": "look", "target": target, "has_focus": bool(requested)}
 
 
 async def _compare_first_choice(provider, endpoint, day, labels, variants):
@@ -2256,7 +2272,8 @@ async def _week(
         message = reply.get("message", {})
         responses.append(_response_kind(message))
         calls = []
-        for call in message.get("tool_calls", []):
+        raw_calls = () if responses[-1] == "invalid" else message.get("tool_calls")
+        for call in raw_calls or ():
             fn = call["function"]
             args = fn["arguments"] if isinstance(fn.get("arguments"), dict) else {}
             calls.append((fn.get("name"), args.get("op"), sorted(args)))
@@ -2847,6 +2864,24 @@ def test_history_search_checks_native_silence(args, expected):
     assert choice == {"first_choice": expected, "target": None}
 
 
+@pytest.mark.parametrize("content", [123, [], {"action": "silence"}])
+def test_history_search_rejects_malformed_content_even_with_valid_calls(content):
+    silent = {"function": {"name": "stay_silent", "arguments": {}}}
+    for calls in ([], [silent], [_look_call()]):
+        reply = {"content": content, "tool_calls": calls}
+        assert _response_kind(reply) == "invalid"
+        assert _first_search(reply, ["stay_silent", "look"], {})["first_choice"] == "invalid"
+
+
+def test_history_search_blank_focus_is_not_a_target():
+    call = _look_call()
+    call["function"]["arguments"]["focus"] = "  "
+    reply = {"content": None, "tool_calls": [call]}
+    assert _first_search(reply, ["look"], {}) == {
+        "first_choice": "look", "target": None, "has_focus": False,
+    }
+
+
 async def test_history_search_distinguishes_waiting_from_an_unmatched_focus(capsys):
     labels = {"original": "red key", "alternate": "blue block"}
     variants = {
@@ -2958,6 +2993,10 @@ async def test_matched_sighting_replay_keeps_original_week_independent(
     for hint in (label, f"{noun} that is {color}"):
         project["title"] = f"Find the {hint}"
         assert _history_variants(with_context()) is None
+
+    project["title"] = color
+    project["next_experiment"] = f"Find the {noun} again."
+    assert _history_variants(with_context()) is None
 
     rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     revisit = next(row for row in rows if row.get("day") == 5)
