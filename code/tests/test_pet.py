@@ -5681,7 +5681,8 @@ async def test_optional_counters_reject_stale_replays_and_handle_uint32_wrap_and
         await pet.close()
 
 
-async def test_cap1188_rejects_stale_replays_and_handles_uint32_wrap(fleet, tmp_path):
+@pytest.mark.parametrize("sample", ["epochless", "steady", "interrupted"])
+async def test_cap1188_rejects_stale_replays_and_handles_uint32_wrap(fleet, tmp_path, sample):
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
     conversation = Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory)
     pet = PetController(fleet, {}, conversation, memory, KeyScene())
@@ -5689,22 +5690,28 @@ async def test_cap1188_rejects_stale_replays_and_handles_uint32_wrap(fleet, tmp_
     state.enabled = True
     state.generation = 4
     def cap_payload(cap, good, events):
-        return {"extras": {
+        boot = {"imu": {"boot_id": 7}, "side_ranges": {"boot_id": 7}} if sample != "epochless" else {}
+        return {**boot, "extras": {
             "mask": 0, "bumper": False, "bumps": 0, "reed": False, "reed_count": 0,
             "pir": False, "pir_count": 0,
             "cap": cap, "cap_ok": good, "cap_events": events,
         }}
     try:
+        original_mask = 1 if sample == "epochless" else 0
         # Baseline 11
-        await pet._observe_optional("robot-01", 4, cap_payload(1, True, 11))
+        await pet._observe_optional("robot-01", 4, cap_payload(original_mask, True, 11))
         assert not any(m.kind == "petting_zone" for m in memory.recent("robot-01"))
 
         # Event at 12 (pad 1 touched)
         await pet._observe_optional("robot-01", 4, cap_payload(1, True, 12))
         assert len([m for m in memory.recent("robot-01") if m.kind == "petting_zone"]) == 1
 
-        # Stale backwards count 11: rejected, baseline and mask preserved
-        await pet._observe_optional("robot-01", 4, cap_payload(1, True, 11))
+        if sample == "interrupted":
+            # The board keeps count 12 while the CAP reading is invalid.
+            await pet._observe_optional("robot-01", 4, cap_payload(0, False, 12))
+
+        # Earlier same-boot packet: it cannot make count 12 new again.
+        await pet._observe_optional("robot-01", 4, cap_payload(original_mask, True, 11))
         assert len([m for m in memory.recent("robot-01") if m.kind == "petting_zone"]) == 1
 
         # Duplicate count 12: rejected, no new event
@@ -5715,6 +5722,9 @@ async def test_cap1188_rejects_stale_replays_and_handles_uint32_wrap(fleet, tmp_
         await pet._observe_optional("robot-01", 4, cap_payload(2, True, 13))
         assert len([m for m in memory.recent("robot-01") if m.kind == "petting_zone"]) == 2
 
+        # Keep the original epochless wrap test separate from recovery semantics.
+        if sample != "epochless":
+            return
         # Uint32 wrap: 0xffffffff -> 0
         await pet._observe_optional("robot-01", 4, cap_payload(0, False, 0))  # cap_ok=False clears baseline
         await pet._observe_optional("robot-01", 4, cap_payload(1, True, 0xffffffff))  # baseline
