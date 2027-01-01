@@ -23,6 +23,7 @@ _BROWSER = r"""
 const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
 const {html, responses, scenario} = JSON.parse(fs.readFileSync(0, 'utf8'));
 const elements = new Map(), timers=[], logs=[];
+let answer, turns=0;
 let calls=0, opens=0, stops=0, posts=0, finishVideo;
 const tick = () => new Promise(setImmediate);
 const stream = {getTracks(){return [{stop(){stops++}}]}};
@@ -48,6 +49,12 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
   window:{setTimeout(cb,ms){timers.push([cb,ms])},addEventListener(){}},
   crypto:{randomUUID(){return 'fixture'}},
   async fetch(url,opts) {
+    if(url.endsWith('/turn')){
+      assert.equal(JSON.parse(opts.body).text,'What follows May?');
+      turns++;
+      await new Promise(resolve=>answer=resolve);
+      return {ok:true,status:200,json:async()=>({action:'speak',text:'June.'})};
+    }
     if(url.endsWith('/desk')){
       return {ok:true,status:200,json:async()=>({desk:{objects:{},robot:{}}})};
     }
@@ -68,6 +75,26 @@ const pulse=async()=>{
 (async()=>{
   await tick();
   assert.equal(calls,1);assert.match(element('indicators').innerHTML,/Mac mic: listening/);
+  if (scenario.startsWith('typed-')){
+    element('turnInput').value='What follows May?';
+    element('turnForm').onsubmit({preventDefault(){}});
+    await tick();
+    assert.equal(turns,1);
+    assert.deepEqual(logs,['What follows May?']);
+    await pulse();
+    if (scenario==='typed-reset'){
+      assert.match(element('indicators').innerHTML,/status unavailable.*retrying/i);
+      await pulse();
+    }
+    const denied=scenario==='typed-denied';
+    assert.equal(calls,scenario==='typed-reset'?3:2);
+    if (!denied) assert.match(element('indicators').innerHTML,/Mac mic: listening/);
+    else assert.equal(timers.length,0);
+    answer();await tick();
+    assert.equal(turns,1);
+    assert.equal(logs.filter(t=>t==='June.').length,denied?0:1,JSON.stringify(logs));
+    return;
+  }
   const click=element('browserCamBtn').onclick();await tick();
   assert.equal(opens,1);assert.equal(stops,0);
   if (scenario==='steady'){
@@ -109,7 +136,10 @@ const pulse=async()=>{
 
 
 @pytest.mark.parametrize(
-    "scenario", ["transient", "network", "steady", "unauthorized", "malformed"]
+    "scenario", [
+        "transient", "network", "steady", "unauthorized", "malformed",
+        "typed-steady", "typed-reset", "typed-denied",
+    ]
 )
 async def test_actual_native_status_recovers_after_transient_dashboard_poll_failure(
     tmp_path, tokens, monkeypatch, scenario
@@ -173,12 +203,18 @@ async def test_actual_native_status_recovers_after_transient_dashboard_poll_fail
                 responses.extend([{"status": 503, "body": None}, {"network": True}])
             if scenario == "network":
                 responses.append({"network": True})
-            if scenario == "unauthorized":
+            if scenario in ("unauthorized", "typed-denied"):
                 denied = await browser.get(
                     path + "/state", headers={"Origin": "https://foreign.invalid"}
                 )
                 assert denied.status_code == 403
                 responses.append({"status": denied.status_code, "body": denied.json()})
+            elif scenario.startswith("typed-"):
+                if scenario == "typed-reset":
+                    responses.append({"network": True})
+                # Same live session, no intervening permission, body or turn change.
+                for _ in range(2):
+                    responses.append({"status": 200, "body": await state()})
             elif scenario == "malformed":
                 responses.append({"status": 200, "malformed": True})
             else:
