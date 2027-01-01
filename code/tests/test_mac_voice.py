@@ -2281,3 +2281,153 @@ async def test_visual_reminder_after_helper_restart(tmp_path, monkeypatch, case)
             assert ids == [item.id] and sent and words == [item.message]
             assert end.delivery_count == 1 and not check and not asked
         assert was_online or offline_ok, (sent_first, saved.state, saved.delivery_count)
+
+
+async def test_mac_long_history_after_helper_replacement(tmp_path, monkeypatch):
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    prompts, history = [], []
+
+    def model(request):
+        prompts.append(json.loads(json.loads(request.content)["messages"][-1]["content"]))
+        msg = {"content": f"Puzzle suggestion {len(prompts)}."}
+        return httpx.Response(200, json={"message": msg})
+
+    async with _voice_replay(tmp_path, monkeypatch, model, asyncio.Event()) as replay:
+        rt, old, _, clips, _ = replay
+        speaker, rid = rt.conversation.speaker, old.rid
+
+        async def submit(owner, n, text):
+            epoch = owner.media.status(rid)["mic_epoch"]
+            await owner.event(dict(event="onset", epoch=epoch, phrase=n))
+            await owner.event(dict(event="words", epoch=epoch, phrase=n, text=text))
+
+        async def turn(owner, n, text, confirm=True, retired=None):
+            count = len(prompts)
+            await submit(owner, n, text)
+            key = await asyncio.wait_for(clips.get(), 5)
+            assert len(prompts) == count + 1 and prompts[-1]["text"] == text
+            assert prompts[-1].get("prior_dialogue", []) == history[-12:]
+            receipt = speaker.last_playback_receipt_for(rid)
+            assert receipt.status == "transmitted" and not receipt.confirmed
+            if retired is not None:
+                assert retired != key
+                await old.event(dict(event="ended", id=key, played=True))
+                await owner.event(dict(event="ended", id=retired, played=True))
+                assert speaker.playback_key(rid) == key
+                assert speaker.last_playback_receipt_for(rid) == receipt
+            if confirm:
+                await owner.event(dict(event="ended", id=key, played=True))
+                await asyncio.wait_for(owner.turn, 5)
+                assert speaker.spoken[-1]["text"] == f"Puzzle suggestion {count + 1}."
+                history.extend([
+                    {"role": "user", "content": text},
+                    {"role": "assistant", "content": speaker.spoken[-1]["text"]},
+                ])
+            else:
+                await asyncio.wait_for(owner.close(), 5)
+                assert owner.turn.done()
+                assert speaker.output is None and speaker.playback_key(rid) is None
+            assert speaker.last_playback_confirmed_for(
+                rid, utterance_id=receipt.utterance_id) is confirm
+            assert rt.conversation.histories[rid] == history[-20:]
+            assert clips.empty()
+            return key
+
+        for n in range(1, 12):
+            await turn(old, n, f"Suggest a puzzle for card {n}.")
+        retired = await turn(old, 12, "Suggest one more puzzle.", False)
+        fresh = MacVoice(rt, old.send)
+        fresh.attach()
+        try:
+            assert fresh.owner != old.owner and rt.mac_mic == "starting"
+            await submit(fresh, 1, "Unready phrase.")
+            assert fresh.turn is None and len(prompts) == 12 and clips.empty()
+            assert fresh.last_phrase == 0 and fresh.pending is None
+            await _menu_ack(fresh, True)
+            await turn(fresh, 1, "Suggest a fresh puzzle.", retired=retired)
+            await turn(fresh, 2, "Describe another puzzle.")
+            assert len(speaker.spoken) == 13 and len(prompts) == 14
+        finally:
+            await fresh.close()
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+async def test_project_feedback_after_mac_completion(tmp_path, monkeypatch, confirmed):
+    import test_project_week as w
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    rid, text = w._ROBOT, "Fancy a puzzle?"
+    prompts = []
+
+    def model(request):
+        prompts.append(w._activity_prompt(request))
+        if len(prompts) == 1:
+            return w._native_project_calls([{
+                "op": "promote_project", "title": "Puzzle",
+                "on_success": {"action": "speak", "text": text},
+            }])
+        return w._say('{"action":"silence"}')
+
+    async with _voice_replay(tmp_path, monkeypatch, model, asyncio.Event()) as replay:
+        rt, voice, emit, clips, _ = replay
+        speaker = rt.conversation.speaker
+        task = asyncio.create_task(w._measure_activity(rt, desk=False))
+        try:
+            clip = await asyncio.wait_for(clips.get(), 5)
+            prior = speaker.last_playback_receipt_for(rid)
+            assert prior.status == "transmitted" and speaker.playback_key(rid) == clip
+            await emit("ended", 0, id=clip, played=confirmed)
+            state, _, _, _, rows = await asyncio.wait_for(task, 5)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        assert len(prompts) == 1 and state.last_activity_decision == "speak"
+        assert prompts[0]["role"] == "initiative" and prompts[0]["event"] is None
+        assert not prompts[0]["is_directed"]
+        assert state.activity_silences == 0 and state.spoken == 1
+        assert len(speaker.spoken) == int(confirmed)
+        receipt = speaker.last_playback_receipt_for(rid)
+        assert receipt.utterance_id == prior.utterance_id
+        assert receipt.status == ("completed" if confirmed else "uncertain")
+        assert receipt.confirmed is confirmed and not receipt.user_acknowledged
+        assert speaker.last_playback_confirmed_for(
+            rid, utterance_id=prior.utterance_id) is confirmed
+        await asyncio.wait_for(rt.memory_admission.drain(), 3)
+        saved, = rt.memory.list_projects(rid)
+        write, = rows
+        assert write["ok"] and write["project_result"] == "project_created"
+        assert saved.id == write["data"]["project_id"] and saved.revision == 1
+        assert saved.title == "Puzzle" and saved.evidence_source == "initiative"
+        assert not saved.last_verified_step and not saved.observation_event_id
+
+    async with w._authorized_project_session(tmp_path, token, model) as (rt, post, _, _):
+        assert list(rt.memory.list_projects(rid)) == [saved]
+        outcome, = rt.memory.list_outcomes(rid)
+        assert outcome.chosen_action == "speak" and outcome.event_id == saved.source_event_id
+        assert outcome.outcome == ("spoken_confirmed" if confirmed else "spoken")
+        own, = rt.memory.recent_own_utterances(rid)
+        assert own.summary == text
+        habits = {h.key: h.value for h in rt.memory.list_habits(rid)}
+        assert "feedback_signal" not in habits
+        style = {"role": "initiative", "outcome": "spoken"}
+        assert habits.get("last_response_style") == (style if confirmed else None)
+        result = await post(f"{w._API}/feedback", {
+            "event_id": outcome.event_id, "outcome_id": outcome.id, "feedback": "Helpful",
+        })
+        assert result["updated"] == 1 and result["rules_mutated"] is False
+        rated = rt.memory.get_outcome(rid, outcome.id)
+        assert rated.feedback == "Helpful" and rated.outcome == outcome.outcome
+        learned = {h.key: h.value for h in rt.memory.list_habits(rid)}
+        signal = {"signal": "positive", "event_id": outcome.event_id[:64]}
+        assert learned.get("feedback_signal") == (signal if confirmed else None)
+        await w._opportunity(rt)
+        assert len(prompts) == 2
+        past = prompts[-1]["historical_context"]
+        assert "playback unverified" in past and text not in past
+        assert list(rt.memory.list_projects(rid)) == [saved] and not rt.conversation.speaker.spoken
+        assert "Sends=1, distinct=1, questions=1." in past
+        project, = prompts[-1]["active_projects"]
+        assert project["id"] == saved.id
+        assert project.get("origin_turn_feedback") == ("positive" if confirmed else None)
