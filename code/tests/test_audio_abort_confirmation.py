@@ -578,7 +578,6 @@ async def test_production_runtime_hardware_enforces_head_drain_receipt_before_su
     """DRX-010: hardware Runtime() sets require_head_drain_receipt=True by default."""
     monkeypatch.setenv(settings.speech_bridge_token_env, "z" * 32)
     settings.mode = "hardware"
-    settings.pet_quiet_hours = None
     settings.memory_dir = tmp_path / "memory"
     settings.trials_file = tmp_path / "trials.jsonl"
     for robot in settings.robots:
